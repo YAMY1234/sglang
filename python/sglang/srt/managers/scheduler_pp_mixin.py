@@ -138,6 +138,10 @@ class SchedulerPPMixin:
     # stage's own push of that batch, which may read the slot in place).
     _pp_ce: Optional[pp_ce_push.PPCEPush] = None
     _pp_ce_in_use: Optional[Tuple[int, int]] = None
+    # SGLANG_PP_LAUNCH_CREDIT: the bound in force (0: none), and the micro-batches the first stage launched or the
+    # last stage finished, counted whenever the credit word exists so a bound switched on later starts aligned.
+    _pp_launch_credit: int = 0
+    _pp_credit_count: int = 0
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -354,6 +358,9 @@ class SchedulerPPMixin:
                     self._pp_bound_host_lead()
                     if early_send:
                         self._pp_pd_flush_early_sends()
+                if self._pp_launch_credit and self.pp_group.is_first_rank:
+                    # Before ingest too, so what lands while it waits joins this batch.
+                    self._pp_wait_launch_credit(early_send)
                 if overlap_input_wait:
                     self._pp_overlap_input_wait(pp_decouple.relay_inbox())
                 recv_reqs = self.ingest_requests()
@@ -503,6 +510,8 @@ class SchedulerPPMixin:
                         self._pp_send_proxy_to_next_stage(result)
                 elif cur_batch:
                     self._pp_ce_release_input()
+                if cur_batch:
+                    self._pp_count_launch_credit()
                 if cur_batch and self._pp_host_lead_max:
                     self._pp_launch_events.append(self._pp_handoff_event())
 
@@ -817,9 +826,11 @@ class SchedulerPPMixin:
                 device_id=self.device_module.current_device(),
                 slots=max(2, tensor_bound),
                 slot_mb=self._pp_ce_slot_mb(),
+                credit_k=self._pp_launch_credit_bound(envs.SGLANG_PP_LAUNCH_CREDIT.get()),
             )
             if self._pp_ce is not None:
                 self._pp_ce.log_extra = self._pp_mem_stats
+                self._pp_launch_credit = self._pp_ce.credit_k
         pp_rank = get_parallel().pp_rank
         # Proxy and output dicts from the previous stage (PP0: outputs from the last);
         # the thread takes their CPU-group part, the loop the device tensors.
@@ -950,8 +961,13 @@ class SchedulerPPMixin:
         if len(fields) > 2 and bool(fields[2]) != self._pp_early_send_when_ready:
             logger.info("PP early send when ready -> %s (%s)", bool(fields[2]), self._pp_host_lead_file)
             self._pp_early_send_when_ready = bool(fields[2])
-        # A fifth switches SGLANG_ATTN_RES_FAST_INHERIT (the K3 attention-residual bank's inherit copy); a fourth is
-        # reserved for the launch credit bound.
+        # A fourth switches the launch credit bound; it needs the credit word set up at boot.
+        if len(fields) > 3 and self._pp_ce is not None and self._pp_ce.credit_k:
+            bound = self._pp_launch_credit_bound(fields[3])
+            if bound != self._pp_launch_credit:
+                logger.info("PP launch credit %d -> %d (%s)", self._pp_launch_credit, bound, self._pp_host_lead_file)
+                self._pp_launch_credit = bound
+        # A fifth switches SGLANG_ATTN_RES_FAST_INHERIT (the K3 attention-residual bank's inherit copy).
         if len(fields) > 4 and bool(fields[4]) != envs.SGLANG_ATTN_RES_FAST_INHERIT.get():
             logger.info("K3 attn-res fast inherit -> %s (%s)", bool(fields[4]), self._pp_host_lead_file)
             envs.SGLANG_ATTN_RES_FAST_INHERIT.set(bool(fields[4]))
@@ -968,6 +984,35 @@ class SchedulerPPMixin:
         with pp_bubble_diag.wait("host_lead"):
             while len(events) >= self._pp_host_lead_max:
                 events.popleft().synchronize()
+
+    @staticmethod
+    def _pp_launch_credit_bound(value: int) -> int:
+        return get_parallel().pp_size + 1 if value < 0 else value
+
+    def _pp_wait_launch_credit(self: Scheduler, early_send: bool) -> None:
+        """SGLANG_PP_LAUNCH_CREDIT (first stage): build the next micro-batch only once fewer than the bound of those
+        launched have not finished on the last stage. Early KV sends whose forward ended go out meanwhile."""
+        ce = self._pp_ce
+        if self._pp_credit_count - ce.credit_seen < self._pp_launch_credit:
+            return
+        with pp_bubble_diag.wait("launch_credit"):
+            ce.credit_wait(
+                launched=self._pp_credit_count,
+                k=self._pp_launch_credit,
+                between=self._pp_pd_flush_early_sends if early_send else None,
+            )
+
+    def _pp_count_launch_credit(self: Scheduler) -> None:
+        """After a stage launched a micro-batch (and on the last stage released its input slot): the first stage
+        counts it; the last stage counts it and stores the count into the first stage's word after the forward."""
+        ce = self._pp_ce
+        if ce is None or not ce.credit_k:
+            return
+        if self.pp_group.is_first_rank:
+            self._pp_credit_count += 1
+        elif self.pp_group.is_last_rank:
+            self._pp_credit_count += 1
+            ce.credit_return(self.forward_stream, self._pp_credit_count)
 
     def _pp_overlap_input_wait(self: Scheduler, inbox: Optional[PPRecvInbox]) -> None:
         """While the next input is still upstream, send the early KV chunks whose

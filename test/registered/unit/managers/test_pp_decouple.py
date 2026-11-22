@@ -527,6 +527,133 @@ class TestPPDebugFileFastInherit(CustomTestCase):
             self.assertTrue(envs.SGLANG_ATTN_RES_FAST_INHERIT.get())
 
 
+class TestPPLaunchCredit(CustomTestCase):
+    def _ce(self, reads):
+        from sglang.srt.managers.pp_ce_push import PPCEPush
+
+        ce = PPCEPush.__new__(PPCEPush)
+        ce.credit_seen, ce.reads, it = 0, [], iter(reads)
+        ce._credit_read = lambda: ce.reads.append(next(it)) or ce.reads[-1]
+        return ce
+
+    def test_the_first_stage_waits_while_k_launched_have_not_finished_on_the_last(self):
+        """SGLANG_PP_LAUNCH_CREDIT: the first stage builds its next micro-batch only once fewer than K of those it
+        launched are unfinished on the last stage; it reads the word only when the count it last saw leaves no
+        credit, and runs other host work between reads."""
+        from unittest.mock import patch
+
+        ce = self._ce([3, 5, 6, 9])
+        between = []
+        with patch("time.sleep"):
+            self.assertTrue(ce.credit_wait(launched=10, k=5, between=lambda: between.append(1)))
+            self.assertEqual((ce.reads, len(between), ce.credit_seen), ([3, 5, 6], 2, 6))
+            self.assertFalse(ce.credit_wait(launched=10, k=5))
+            self.assertEqual(ce.reads, [3, 5, 6])
+            self.assertFalse(ce.credit_wait(launched=11, k=5))
+            self.assertEqual(ce.reads, [3, 5, 6, 9])
+
+    def test_the_last_stage_stores_its_forward_count_in_stream_order(self):
+        from unittest.mock import patch
+
+        from sglang.srt.managers.pp_ce_push import PPCEPush
+
+        ce = PPCEPush.__new__(PPCEPush)
+        stores, cur = [], []
+
+        class _On:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                cur.append(self.stream)
+
+            def __exit__(self, *exc):
+                cur.pop()
+
+        ce._credit_view = SimpleNamespace(fill_=lambda v: stores.append((cur[-1], v)))
+        with patch("torch.cuda.stream", _On):
+            ce.credit_return("forward", 1)
+            ce.credit_return("forward", 2)
+        self.assertEqual(stores, [("forward", 1), ("forward", 2)])
+
+    def test_setup_hands_the_first_stage_word_to_the_last_stage_only(self):
+        from unittest.mock import patch
+
+        from sglang.srt.managers import pp_ce_push
+
+        sent, attached = [], []
+        word = {"credit": ("fabric", 4)}
+
+        def group(rank):
+            return SimpleNamespace(
+                rank_in_group=rank,
+                world_size=4,
+                cpu_group=None,
+                send_object=lambda obj, dst, async_send, tag: sent.append((rank, dst, obj, tag)) or [],
+                recv_object=lambda src, tag: dict(word) if src == 0 else None,
+            )
+
+        ce = SimpleNamespace(attach_credit=lambda got, first_rank: attached.append((got, first_rank)))
+        with patch("sglang.srt.utils.cuda_vmm_utils.all_ranks_ok", lambda group, ok: ok):
+            for rank in range(4):
+                self.assertTrue(pp_ce_push._exchange_credit(ce, pp_group=group(rank), tag=7, exports=dict(word)))
+        self.assertEqual(sent, [(0, 3, word, 7)])
+        self.assertEqual(attached, [(word, 0)])
+
+    def _scheduler(self, first, last, bound, credit_k=None):
+        log = []
+        scheduler = SchedulerPPMixin()
+        scheduler.pp_group = SimpleNamespace(is_first_rank=first, is_last_rank=last)
+        scheduler.forward_stream = "forward"
+        scheduler._pp_ce = SimpleNamespace(
+            credit_k=bound if credit_k is None else credit_k,
+            credit_seen=0,
+            gated=2,
+            credit_wait=lambda launched, k, between: log.append(("wait", launched, k, between)),
+            credit_return=lambda stream, count: log.append(("return", stream, count)),
+        )
+        scheduler._pp_launch_credit = bound
+        return scheduler, log
+
+    def test_the_first_stage_counts_launches_and_waits_only_without_credit(self):
+        s, log = self._scheduler(first=True, last=False, bound=2)
+        s._pp_pd_flush_early_sends = "flush-early-sends"
+        s._pp_wait_launch_credit(early_send=True)
+        s._pp_count_launch_credit()
+        s._pp_count_launch_credit()
+        s._pp_wait_launch_credit(early_send=True)
+        s._pp_wait_launch_credit(early_send=False)
+        self.assertEqual(log, [("wait", 2, 2, "flush-early-sends"), ("wait", 2, 2, None)])
+
+    def test_the_last_stage_returns_one_credit_per_forward_on_the_forward_stream(self):
+        s, log = self._scheduler(first=False, last=True, bound=9)
+        s._pp_count_launch_credit()
+        s._pp_count_launch_credit()
+        self.assertEqual(log, [("return", "forward", 1), ("return", "forward", 2)])
+        for first, last, credit_k in ((False, False, 9), (True, False, 0), (False, True, 0)):
+            s, log = self._scheduler(first=first, last=last, bound=0, credit_k=credit_k)
+            s._pp_count_launch_credit()
+            self.assertEqual((log, s._pp_credit_count), ([], 0))
+
+    def test_the_debug_file_switches_the_bound_only_with_the_word_set_up(self):
+        """A fourth field of SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE sets the bound (-1: pp_size + 1); counting goes on
+        while it is 0, so switching it on later starts from aligned counts."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sglang.srt.managers import scheduler_pp_mixin
+
+        with tempfile.NamedTemporaryFile("w", suffix=".lead", delete=False) as f:
+            f.write("0 2 1 -1")
+        for credit_k, want in ((9, 9), (0, 0)):
+            s, _ = self._scheduler(first=True, last=False, bound=0, credit_k=credit_k)
+            s._pp_host_lead_file, s._pp_host_lead_read_at, s._pp_host_lead_max = f.name, 0.0, 0
+            s._pp_launch_events, s._pp_early_send_when_ready = deque(), True
+            with patch.object(scheduler_pp_mixin, "get_parallel", lambda: SimpleNamespace(pp_size=8)):
+                s._pp_reread_host_lead_max()
+            self.assertEqual(s._pp_launch_credit, want)
+
+
 class _StageModel:
     """One PP stage's allocator and radix tree, driven by per-epoch operations."""
 

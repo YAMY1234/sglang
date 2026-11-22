@@ -11,6 +11,12 @@ stage (FABRIC handles, so it also maps across an NVLink domain). Micro-batch `se
 No kernel stays resident while a side waits (a stream wait-value occupies no SM), so the forward's cooperative
 kernels never queue behind the hand-off, and neither host waits. The tensors' shapes travel with the host metadata
 the stages already exchange; a message larger than a slot falls back to NCCL.
+
+Launch credit (SGLANG_PP_LAUNCH_CREDIT): the first stage also exports one 32-bit word to the last stage, which stores
+its forward count there right after each forward, in stream order. The first stage reads it on the host before it
+builds a micro-batch and waits while K or more of its micro-batches have not finished on the last stage. A credit
+comes back only from the last stage's forward of a micro-batch the first stage already launched, so the wait never
+depends on the first stage's own later work.
 """
 
 from __future__ import annotations
@@ -258,6 +264,7 @@ class PPCEPush:
         peer_slot_bytes: int,
         has_prev: bool,
         has_next: bool,
+        credit_k: int = 0,
     ) -> None:
         self.rank = rank
         self.device_id = device_id
@@ -310,6 +317,14 @@ class PPCEPush:
         self._gate_thread: Optional[threading.Thread] = None
         # Local staging words for signal(): [0] the push stream's full flags, [1] the release's free flags.
         self._scratch = torch.zeros(64, dtype=torch.int32, device=f"cuda:{device_id}")
+        # Launch credit (0: off): the first stage's word with the last stage's forward count, the last stage's view
+        # of it, and the count the first stage last read.
+        self.credit_k = credit_k
+        self.credit_va: Optional[int] = None
+        self._credit_view: Optional[torch.Tensor] = None
+        self.credit_seen = 0
+        self._credit_stream: Optional[int] = None
+        self._credit_host: Optional[torch.Tensor] = None
 
     def allocate(self) -> Dict[str, Tuple[bytes, int]]:
         """Allocate and export this stage's memory; returns {name: (fabric handle, size)} for the neighbours."""
@@ -321,6 +336,10 @@ class PPCEPush:
         if self.has_next:
             self.free_va, size, fab = _alloc_exported(self.device_id, 4 * self.slots)
             self._exports["free"] = (fab, size)
+        if self.credit_k and not self.has_prev:
+            self.credit_va, size, fab = _alloc_exported(self.device_id, 4)
+            self._exports["credit"] = (fab, size)
+            self._zero(self.credit_va, 4)
         for va in (self.full_va, self.free_va):
             if va is not None:
                 self._zero(va, 4 * self.slots)
@@ -353,6 +372,42 @@ class PPCEPush:
             self._peer_free_view = tensor_from_pointer(
                 self.peer_free_va, 4 * self.slots, shape=(self.slots,), dtype=torch.int32, device_id=self.device_id
             )
+
+    def attach_credit(self, first_exports: Dict[str, Tuple[bytes, int]], first_rank: int) -> None:
+        """Last stage: map the first stage's credit word."""
+        from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
+
+        fab, size = first_exports["credit"]
+        va = _import(self.device_id, fab, size, first_rank)
+        self._credit_view = tensor_from_pointer(va, 4, shape=(1,), dtype=torch.int32, device_id=self.device_id)
+
+    def credit_return(self, stream: torch.cuda.Stream, count: int) -> None:
+        """Last stage, after its forward number `count` (from 1) on `stream`: a one-thread store in stream order, as
+        release() does; stream memory operations cannot target memory imported from another node."""
+        with torch.cuda.stream(stream):
+            self._credit_view.fill_(count)
+
+    def _credit_read(self) -> int:
+        if self._credit_stream is None:
+            self._credit_stream = self.drv.stream_create()
+            self._credit_host = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self.drv.read(self._credit_stream, self._credit_host.data_ptr(), self.credit_va)
+        return int(self._credit_host[0])
+
+    def credit_wait(self, launched: int, k: int, between: Optional[Callable[[], None]] = None) -> bool:
+        """First stage, before building a micro-batch: wait on the host while `launched` - (micro-batches done on the
+        last stage) >= k, calling `between` between reads. Returns whether it waited."""
+        if launched - self.credit_seen < k:
+            return False
+        waited = False
+        while True:
+            self.credit_seen = self._credit_read()
+            if launched - self.credit_seen < k:
+                return waited
+            waited = True
+            if between is not None:
+                between()
+            time.sleep(self._GATE_POLL_S)
 
     # ---- producer ----
 
@@ -594,6 +649,24 @@ class PPCEPush:
         self.drv.signal(stream, self.peer_free_va + 4 * slot, self._scratch.data_ptr() + 128, seq + 1)
 
 
+def _exchange_credit(ce: PPCEPush, *, pp_group, tag: int, exports: Dict[str, Tuple[bytes, int]]) -> bool:
+    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+
+    rank, last = pp_group.rank_in_group, pp_group.world_size - 1
+    ok = True
+    if rank == 0:
+        for w in pp_group.send_object({"credit": exports["credit"]}, dst=last, async_send=True, tag=tag):
+            w.work.wait()
+    elif rank == last:
+        got = pp_group.recv_object(src=0, tag=tag)
+        try:
+            ce.attach_credit(got, first_rank=0)
+        except Exception as exc:
+            logger.warning("PP CE push: mapping the launch credit word failed on PP%d: %s", rank, exc)
+            ok = False
+    return all_ranks_ok(pp_group.cpu_group, ok)
+
+
 def _warm_ring_p2p(pp_group, device_id: int) -> None:
     """Create the NCCL point-to-point communicator of every ring pair (rank, rank + 1 mod size) now.
     NCCL builds a pair's communicator on its first send and both ranks must join it; with activations
@@ -612,10 +685,13 @@ def _warm_ring_p2p(pp_group, device_id: int) -> None:
     torch.cuda.synchronize(device_id)
 
 
-def setup_ce_push(*, pp_group, device_id: int, slots: int, slot_mb: Sequence[int]) -> Optional[PPCEPush]:
+def setup_ce_push(
+    *, pp_group, device_id: int, slots: int, slot_mb: Sequence[int], credit_k: int = 0
+) -> Optional[PPCEPush]:
     """Collective over the PP group (every stage calls it once, before any relay receive thread starts):
-    allocate, exchange FABRIC handles with both neighbours, map. Returns None on every stage if any stage fails,
-    so all stages keep NCCL. slot_mb: one slot size for every stage's input ring, or one per stage."""
+    allocate, exchange FABRIC handles with both neighbours (and the credit word, first to last stage), map.
+    Returns None on every stage if any stage fails, so all stages keep NCCL. slot_mb: one slot size for every
+    stage's input ring, or one per stage."""
     from sglang.srt.distributed.communication_tags import P2PTag
     from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
 
@@ -630,6 +706,7 @@ def setup_ce_push(*, pp_group, device_id: int, slots: int, slot_mb: Sequence[int
         peer_slot_bytes=slot_mb[(rank + 1) % size] << 20,
         has_prev=rank > 0,
         has_next=rank + 1 < size,
+        credit_k=credit_k,
     )
     exports: Dict[str, Tuple[bytes, int]] = {}
     try:
@@ -664,14 +741,18 @@ def setup_ce_push(*, pp_group, device_id: int, slots: int, slot_mb: Sequence[int
         ok = False
     if not all_ranks_ok(pp_group.cpu_group, ok):
         return None
+    if credit_k:
+        if not _exchange_credit(ce, pp_group=pp_group, tag=tag, exports=exports):
+            return None
     _warm_ring_p2p(pp_group, device_id)
     ce.enable_checksum(rank)
     logger.info(
-        "PP CE push on PP%d: %d slots x %.0f MiB input ring, copy-engine pushes to PP%s (%s MiB slots)",
+        "PP CE push on PP%d: %d slots x %.0f MiB input ring, copy-engine pushes to PP%s (%s MiB slots), launch credit %d",
         rank,
         slots,
         ce.slot_bytes / (1 << 20),
         rank + 1 if rank + 1 < size else "-",
         slot_mb[rank + 1] if rank + 1 < size else "-",
+        credit_k,
     )
     return ce

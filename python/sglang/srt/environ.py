@@ -921,7 +921,8 @@ class Envs:
     # PP PD prefill: a stage builds its next batch only once fewer than this many of its forwards
     # are queued or running on its GPU (0 = no bound). Admission then stays near its forward.
     SGLANG_PP_HOST_LEAD_MAX = EnvInt(0)
-    # Debug (A/B in one run): a file whose integer replaces SGLANG_PP_HOST_LEAD_MAX, re-read every 5 s.
+    # Debug (A/B in one run): a file whose integer replaces SGLANG_PP_HOST_LEAD_MAX, re-read every 5 s; optional further
+    # fields set SGLANG_PP_CE_PUSH_GATED, SGLANG_PP_PD_EARLY_SEND_WHEN_READY and SGLANG_PP_LAUNCH_CREDIT.
     SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE = EnvStr(None)
     # PP PD prefill: every proxy message carries its micro-batch's identity (request count, new
     # tokens, a hash of the rids) and the next stage asserts it is the batch it is about to run.
@@ -936,6 +937,11 @@ class Envs:
     # longest, since only the relay window bounds it); 2: every stage, each releasing its input slot right after
     # its forward with a flag-store kernel instead of a copy-engine signal.
     SGLANG_PP_CE_PUSH_GATED = EnvInt(0)
+    # Under SGLANG_PP_CE_PUSH, PP PD prefill: the first stage builds a micro-batch only while fewer than this many
+    # of its micro-batches have not finished on the last stage (0: off; -1: pp_size + 1). The last stage writes its
+    # forward count into a word the first stage owns; the first stage reads it on the host. When the first stage is
+    # not the slowest, admission then waits at the head instead of admitted requests queueing inside the pipeline.
+    SGLANG_PP_LAUNCH_CREDIT = EnvInt(0)
     # MiB per slot of a stage's CE input ring: one value for every stage, one per stage (indexed
     # by the receiving stage; PP0's entry is unused), or "auto" (each stage's previous stage's
     # largest proxy at the prefill token budget). A larger message goes over NCCL.
