@@ -124,6 +124,11 @@ class DPBudget:
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self.inflight_weight = envs.SGLANG_DP_LB_INFLIGHT_WEIGHT.get()
+        if self.inflight_weight != 1.0:
+            logger.info(
+                f"DP balance: in-flight PD decode requests weigh {self.inflight_weight}"
+            )
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -131,9 +136,13 @@ class DPBudget:
             if load.timestamp == self.last_timestamp[load.dp_rank]:
                 continue
             self.last_timestamp[load.dp_rank] = load.timestamp
-            self.total_requests[load.dp_rank] = (
-                load.num_running_reqs + load.num_waiting_reqs
-            )
+            total = load.num_running_reqs + load.num_waiting_reqs
+            disagg = load.disaggregation
+            if self.inflight_weight != 1.0 and disagg is not None:
+                total -= (1.0 - self.inflight_weight) * (
+                    disagg.decode_prealloc_queue_reqs + disagg.decode_transfer_queue_reqs
+                )
+            self.total_requests[load.dp_rank] = total
             self.total_tokens[load.dp_rank] = load.num_total_tokens
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):

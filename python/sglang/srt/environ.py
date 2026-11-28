@@ -2288,6 +2288,10 @@ class Envs:
     SGLANG_DECODE_DP_ADMIT_BALANCE = EnvBool(False)
     SGLANG_DECODE_DP_ADMIT_SLACK = EnvInt(2)
     SGLANG_DECODE_DP_ADMIT_MAX_HOLD_MS = EnvInt(500)
+    # PD decode, --load-balance-method total_requests: the weight of a request still in
+    # the prealloc or transfer queue against a running one. Its KV lands at a time the
+    # dispatcher cannot see, so counting it fully leaves the running batches uneven.
+    SGLANG_DP_LB_INFLIGHT_WEIGHT = EnvFloat(1.0)
     # PD with --dsv41-encoder-only-prefill, set alike on prefill, decode and the tail
     # server: a shared tail server runs every late-fed request's last window through
     # the late layers and sends their SWA and DSpark captures to decode as PP rank 1;

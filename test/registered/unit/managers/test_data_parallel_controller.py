@@ -26,6 +26,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -34,7 +35,7 @@ from sglang.srt.managers.data_parallel_controller import (
     WorkerPortHandshake,
 )
 from sglang.srt.managers.io_struct import ActiveRanksOutput
-from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.load_snapshot import DisaggregationMetrics, LoadSnapshot
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -325,6 +326,31 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
         )
         self.assertEqual(budget.total_requests, [10, 2, 30])
         self.assertEqual(budget.total_tokens, [100, 50, 300])
+
+    def test_inflight_weight_discounts_decode_prealloc_and_transfer(self):
+        def decode_load(dp_rank, running, waiting, prealloc, transfer):
+            return _load(
+                dp_rank=dp_rank,
+                timestamp=1.0,
+                num_running_reqs=running,
+                num_waiting_reqs=waiting,
+                disaggregation=DisaggregationMetrics(
+                    mode="decode",
+                    decode_prealloc_queue_reqs=prealloc,
+                    decode_transfer_queue_reqs=transfer,
+                ),
+            )
+
+        # Rank 0 runs 10 with 6 in flight; rank 1 runs 14 with 2 in flight.
+        loads = [decode_load(0, 10, 7, 2, 4), decode_load(1, 14, 3, 0, 2)]
+        budget = DPBudget(num_dp_ranks=2)
+        budget.update_budget(loads)
+        self.assertEqual(budget.total_requests, [17, 17])
+        with envs.SGLANG_DP_LB_INFLIGHT_WEIGHT.override(0.5):
+            budget = DPBudget(num_dp_ranks=2)
+        budget.update_budget(loads)
+        self.assertEqual(budget.total_requests, [14.0, 16.0])
+        self.assertEqual(budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS), 0)
 
 
 class TestRoundRobinScheduler(CustomTestCase):
