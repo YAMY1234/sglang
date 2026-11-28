@@ -43,8 +43,10 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
 )
@@ -203,6 +205,10 @@ class MambaComponent(TreeComponent):
             result.best_match_node, self.component_type
         )
         if src_index is None:
+            # A source from an earlier match of an unadmitted request may have
+            # been evicted and its slot reused since; never carry it over.
+            if params.req is not None:
+                params.req.kv.mamba_cow_src_index = None
             return result
         req = params.req
         assert req is not None
@@ -274,17 +280,21 @@ class MambaComponent(TreeComponent):
         Full KV and any existing host backup are retained. The tail, forks,
         locked nodes (including a pending backup chain's write-through locks),
         and device leaves are preserved, so the cap is a best-effort soft
-        limit. Freed slots are collected into the caller's dicts.
+        limit. Freed slots are collected into the caller's dicts. With
+        ``mamba_path_cap_counts_host``, host copies count toward the cap too and
+        a capped state loses its host copy unless it is locked or in flight.
         """
         cap = self.mamba_max_states_per_path
         if cap < 0:
             return
 
         ct = self.component_type
+        count_host = self.tree_core.mamba_path_cap_counts_host
         holders = []
         node = tail
         while node is not None and node is not self.tree_core.root_node:
-            if node.component_data[ct].value is not None:
+            cd = node.component_data[ct]
+            if cd.value is not None or (count_host and cd.host_value is not None):
                 holders.append(node)
             node = node.parent
 
@@ -300,23 +310,54 @@ class MambaComponent(TreeComponent):
                 continue
             if node in self.tree_core.evictable_device_leaves:
                 continue
-            self.tree_core._evict_component_and_detach_lru(
-                node,
-                self,
-                device_frees,
-                host_frees,
-                target=EvictLayer.DEVICE,
-                tracker=tracker,
-                cache_actions=cache_actions,
+            cd = node.component_data[ct]
+            free_host = (
+                count_host
+                and cd.host_value is not None
+                and cd.host_lock_ref == 0
+                and node.write_through_pending_id is None
+                and node.load_back_pending_id is None
             )
-            self.tree_core._cascade_evict(
-                node,
-                self,
-                tracker,
-                device_frees,
-                host_frees,
-                cache_actions=cache_actions,
-            )
+            has_device = cd.value is not None
+            if not has_device and not free_host:
+                continue
+            if has_device:
+                self.tree_core._evict_component_and_detach_lru(
+                    node,
+                    self,
+                    device_frees,
+                    host_frees,
+                    target=EvictLayer.DEVICE,
+                    tracker=tracker,
+                    cache_actions=cache_actions,
+                )
+                self.tree_core._cascade_evict(
+                    node,
+                    self,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                )
+            if free_host:
+                self.tree_core._evict_component_and_detach_lru(
+                    node,
+                    self,
+                    device_frees,
+                    host_frees,
+                    target=EvictLayer.HOST,
+                    tracker=tracker,
+                    cache_actions=cache_actions,
+                )
+                self.tree_core._cascade_evict(
+                    node,
+                    self,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                    target=EvictLayer.HOST,
+                )
             excess -= 1
 
     def redistribute_on_node_split(
@@ -601,6 +642,23 @@ class MambaComponent(TreeComponent):
             return None
         return previous_cache_len, pool.get_mamba_ping_pong_other_idx(keep_idx)
 
+    @staticmethod
+    def _skip_chunk_checkpoint(req: Req, cache_len: int) -> bool:
+        """SGLANG_MAMBA_CHUNK_CKPT: none skips every mid-prefill chunk state, last
+        keeps only the one whose remaining input fits in one more chunk. A state the
+        forward tracked at the branching point is a fork checkpoint, not a chunk
+        state, and is always kept."""
+        mode = envs.SGLANG_MAMBA_CHUNK_CKPT.get()
+        remaining = len(req.origin_input_ids) - req.extend_end
+        if mode == "all" or remaining <= 0:  # the input end or a decode checkpoint
+            return False
+        if cache_len == req.mamba_branching_seqlen:
+            return False
+        if mode == "none":
+            return True
+        assert mode == "last", f"SGLANG_MAMBA_CHUNK_CKPT={mode!r}: all, none or last"
+        return remaining > get_schedule().chunked_prefill_size
+
     def prepare_for_caching_req(
         self,
         req: Req,
@@ -645,7 +703,7 @@ class MambaComponent(TreeComponent):
                 insert_params.mamba_value = active_value
             return cache_len
         else:
-            if cache_len is None:
+            if cache_len is None or self._skip_chunk_checkpoint(req, cache_len):
                 return 0
             # Donate the mamba index to the radix cache instead of copying.
             if self.int8_ckpt_pool is not None:
@@ -821,10 +879,32 @@ class MambaComponent(TreeComponent):
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
-        # A called-off load-back returns the slot prepare allocated and clears req (the H->D copy never ran).
-        if not success and prep.allocated_mamba_slot is not None:
+        if success or req is None:
+            return
+        # A refused load-back leaves req at its device anchor (req.last_node), which
+        # holds a device state unless it is the root: extend from that state.
+        anchor_state = (
+            None
+            if req.last_node is None
+            else self.tree_core.get_component_device_value(
+                req.last_node, self.component_type
+            )
+        )
+        if anchor_state is not None:
+            if self.cache._mamba_demote_watch and req.mamba_host_hit_length > 0:
+                self.cache.mamba_retention_counts["lb_refused_nonzero_prefix"] += 1
+            # The deferred CoW fills prepare's slot, or the one allocated at admission.
+            req.kv.mamba_cow_src_index = anchor_state
+            req.kv.mamba_needs_clear = False
+            return
+        req.kv.mamba_cow_src_index = None
+        # The H->D copy never ran: return the slot prepare allocated; a slot the
+        # request already held starts cleared, as a prefix at the root does.
+        if prep.allocated_mamba_slot is not None:
             self.cache.req_to_token_pool.mamba_allocator.free(prep.allocated_mamba_slot)
             req.kv.mamba_pool_idx = None
+        elif req.kv.holds_mamba:
+            req.kv.mamba_needs_clear = True
 
     def prepare_buffer_load_back(
         self, req: Req, staged: list[PoolTransfer]
@@ -1086,6 +1166,10 @@ class MambaComponent(TreeComponent):
                     result.host_frees,
                     result.cache_actions,
                 )
+                if self.cache._mamba_path_cap_counts_host:
+                    self.cache.mamba_retention_counts["path_cap_host_frees"] += len(
+                        result.host_frees.get(self.component_type, ())
+                    )
             finally:
                 self.cache._apply_eviction_result(result)
             return

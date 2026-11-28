@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.prefill_budget import (
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_memory_pool import init_unified_swa_pools
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -249,6 +250,71 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNone(adder.new_chunked_req)
         self.assertEqual(adder.rem_chunk_tokens, 0)
         self.assertGreaterEqual(adder.rem_total_tokens, 0)
+
+    def test_branch_split_never_opens_a_second_chunked_request(self):
+        # SGLANG_MAMBA_BRANCH_TRACK_SPLIT cuts a request that would finish in one
+        # forward, but not while the continuation's chunked prefill is unfinished.
+        for has_chunked, end, chunked in ((True, 1024, False), (False, 512, True)):
+            adder = self.create_shortest_prefill_adder()
+            waiting = self.create_shared_req("waiting")
+            waiting.full_untruncated_fill_ids = list(range(1024))
+            waiting.mamba_branching_seqlen = 512
+            with (
+                self.subTest(has_chunked=has_chunked),
+                envs.SGLANG_MAMBA_BRANCH_TRACK_SPLIT.override(True),
+                get_context().override_server_args(_mamba_cache_chunk_size=64),
+            ):
+                if has_chunked:
+                    continuation = self.create_shared_req("continuation")
+                    continuation.full_untruncated_fill_ids = list(range(16384))
+                    adder.chunked_req_limit = 2560
+                    self.assertIs(adder.add_chunked_req(continuation), continuation)
+                adder.add_one_req(
+                    waiting, has_chunked_req=has_chunked, truncation_align_size=None
+                )
+                self.assertEqual(waiting.extend_end, end)
+                self.assertIs(adder.new_chunked_req, waiting if chunked else None)
+
+    def test_branch_split_over_delivered_load_back_closes_the_batch(self):
+        """A branch-split request whose HiCache load-back delivers more than promised
+        stays the batch's only chunked request. Otherwise a later long request became
+        the chunked one, and the split request ran as finished with a partial input:
+        its PD last-chunk send stopped short of num_kv_indices and never concluded."""
+        PAGE, HOST_HIT, LOADED = 64, 4096, 4160
+        adder = self._create_delayer_adder(
+            available_tokens=100_000,
+            delayer=None,
+            page_size=PAGE,
+            rem_chunk_tokens=16384,
+        )
+        split = self._create_host_hit_req(host_hit=HOST_HIT, tail=6144)
+        split.mamba_branching_seqlen = 8192
+        self.mock_tree_cache.init_load_back.side_effect = lambda params: (
+            LOADED,
+            split.last_node,
+        )
+        long = self._create_delayer_req(32768, rid="long")
+        admitted = []
+        with (
+            envs.SGLANG_MAMBA_BRANCH_TRACK_SPLIT.override(True),
+            get_context().override_server_args(_mamba_cache_chunk_size=PAGE),
+        ):
+            for req in (split, long):
+                if adder.budget_state() == AddReqResult.OTHER:
+                    break
+                res = adder.add_one_req(req, False, None)
+                admitted = list(adder.can_run_list)
+                if res != AddReqResult.CONTINUE:
+                    break
+        self.assertEqual((split.prefix_len, split.extend_end), (LOADED, LOADED + 4096))
+        self.assertEqual(admitted, [split])
+        self.assertIs(adder.new_chunked_req, split)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+        # Whatever chunk budget is left, a batch never takes a second chunked request.
+        adder.rem_chunk_tokens = 12288
+        self.assertIs(adder.add_one_req(long, False, None), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [split])
+        self.assertIs(adder.new_chunked_req, split)
 
     def test_shortest_prefill_rejects_second_unfinished_chunk(self):
         adder = self.create_shortest_prefill_adder(chunk_tokens=512)
@@ -1924,6 +1990,165 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNone(result)
         self.assertEqual((req.prefix_len, req.extend_end), (0, 200))
         self.assertIn(req, adder.can_run_list)
+
+    def test_add_chunked_req_cuts_the_last_forward_at_the_branching_point(self):
+        # SGLANG_MAMBA_BRANCH_TRACK_SPLIT on a continuing chunk (the path the next
+        # chunk takes, also across PP micro-batches): stop at the branching point.
+        for split, end, kept in ((False, 8096, None), (True, 6144, "req")):
+            adder, req = self._build_hybrid_swa_chunked_req(
+                page_size=64,
+                rem_swa=0,
+                rem_chunk=16384,
+                extend_input_len=8096,
+                is_hybrid_swa=False,
+            )
+            req.prefix_len, req.mamba_branching_seqlen = 4096, 6144
+            with (
+                self.subTest(split=split),
+                envs.SGLANG_MAMBA_BRANCH_TRACK_SPLIT.override(split),
+                get_context().override_server_args(_mamba_cache_chunk_size=64),
+            ):
+                result = adder.add_chunked_req(req)
+                self.assertEqual(req.extend_end, end)
+                self.assertIs(result, req if kept else None)
+                if split:
+                    self.assertEqual(adder.rem_chunk_tokens, 0)
+
+    # Prefill KV exhaustion (K3.1 c640 PD jobs died in alloc_extend with
+    # "Prefill out of memory"): a continuation forced into a spent budget
+    # (#44823 park) and SPF admissions spending a chunk's tail.
+    PAGE = 64
+
+    def _kv_adder(self, *, available, rem_chunk_tokens=65536, park=True, tail=True):
+        override = get_context().override_server_args(
+            schedule_policy="shortest-prefill-first"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_tree_cache.evictable_size.return_value = 0
+        self.mock_token_allocator.available_size.return_value = available
+        for env, value in (
+            (envs.SGLANG_K31_PARK_CHUNKED_PREFILL, park),
+            (envs.SGLANG_K31_PF_SPF_RESERVE_CHUNKED_TAIL, tail),
+        ):
+            ctx = env.override(value)
+            ctx.__enter__()
+            self.addCleanup(ctx.__exit__, None, None, None)
+        return self.create_adder(
+            self.create_running_batch(),
+            page_size=self.PAGE,
+            rem_input_tokens=1 << 20,
+            rem_chunk_tokens=rem_chunk_tokens,
+        )
+
+    def _continuation(self, *, prefix_len, remaining):
+        req = self.create_shared_req("chunked")
+        req.prefix_len = prefix_len
+        req.extend_end = prefix_len
+        req.full_untruncated_fill_ids = list(range(prefix_len + remaining))
+        return req
+
+    def _tail(self, remaining, max_new=4):
+        return remaining + self.PAGE + max_new
+
+    def test_spent_budget_parks_continuation(self):
+        # Seen in a served run: pool and evictable both 0, 36224 tokens left in the chunk.
+        for park in (False, True):
+            with self.subTest(park=park):
+                adder = self._kv_adder(available=0, park=park)
+                req = self._continuation(prefix_len=39040, remaining=36224)
+                result = adder.add_chunked_req(req)
+                if not park:
+                    # The gap: a full chunk is admitted with nothing allocatable.
+                    self.assertIsNone(result)
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_len, 36224)
+                else:
+                    self.assertIs(result, req)
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertEqual(req.extend_end, 39040)
+                    self.assertEqual(
+                        adder.memory_budget.total_offset, self._tail(36224)
+                    )
+
+    def _tail_then_new_req(self, *, tail, host_hit_length=0):
+        # SPF caps the chunk to leave chunk budget for a new request; without
+        # the tail reservation it takes the pages the next chunk needs.
+        adder = self._kv_adder(available=100032, rem_chunk_tokens=131072, tail=tail)
+        chunked = self._continuation(prefix_len=32768, remaining=65536)
+        adder.chunked_req_limit = 32768
+        self.assertIs(adder.add_chunked_req(chunked), chunked)
+        new = self.create_shared_req("new", max_new_tokens=16)
+        new.full_untruncated_fill_ids = list(range(40000))
+        if host_hit_length:
+            new.host_hit_length = host_hit_length
+            new.best_match_node = new.last_node
+            new.needs_host_load_back.return_value = True
+            self.mock_tree_cache.init_load_back.return_value = (
+                host_hit_length,
+                new.last_node,
+            )
+        result = adder.add_one_req(
+            new, has_chunked_req=True, truncation_align_size=None
+        )
+        return adder, chunked, new, result
+
+    def test_spf_new_request_cannot_take_chunked_tail(self):
+        for host_hit_length in (0, 30016):
+            for tail in (False, True):
+                with self.subTest(tail=tail, host_hit=host_hit_length):
+                    self.mock_tree_cache.init_load_back.reset_mock()
+                    adder, chunked, new, result = self._tail_then_new_req(
+                        tail=tail, host_hit_length=host_hit_length
+                    )
+                    if not tail:
+                        # The gap: 100032 - 32768 - 40000 = 27264 tokens remain
+                        # for a 32768-token tail.
+                        self.assertEqual(adder.can_run_list, [chunked, new])
+                    else:
+                        # Host-hit tokens count like extend tokens, and the
+                        # load-back is never issued for a rejected request.
+                        self.assertIs(result, AddReqResult.NO_TOKEN)
+                        self.assertEqual(adder.can_run_list, [chunked])
+                        self.mock_tree_cache.init_load_back.assert_not_called()
+                        self.assertEqual(
+                            adder.memory_budget.total_offset,
+                            32768 + self.PAGE + self._tail(32768),
+                        )
+
+    def test_spf_new_chunked_request_reserves_its_tail(self):
+        adder = self._kv_adder(available=1 << 20, rem_chunk_tokens=8192)
+        req = self.create_shared_req("long")
+        req.full_untruncated_fill_ids = list(range(20000))
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(req.extend_len, 8192)
+        self.assertEqual(
+            adder.memory_budget.total_offset,
+            8192 + self.PAGE + self._tail(adder.ceil_paged_tokens(20000 - 8192)),
+        )
+
+    def test_spf_chunk_not_shrunk_for_request_without_kv_headroom(self):
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunked = self._continuation(prefix_len=32768, remaining=65536)
+        short = self.create_shared_req("short")
+        short.origin_input_ids = short.full_untruncated_fill_ids = list(range(512))
+        short.num_matched_prefix_tokens = 0
+        for available, limited in ((1 << 20, True), (65536 + 512, False)):
+            with self.subTest(available=available):
+                adder = self._kv_adder(available=available)
+                limit = policy.shortest_prefill_chunk_limit(
+                    chunked, [short], 65536, self.PAGE, adder=adder
+                )
+                self.assertEqual(limit, 65536 - 512 if limited else None)
 
     def _adder_with_extend_lens(self, extend_lens):
         adder = PrefillAdder.__new__(PrefillAdder)

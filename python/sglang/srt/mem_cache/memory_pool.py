@@ -59,7 +59,7 @@ from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
-from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.layout.token_major import (
 from sglang.srt.mem_cache.utils import (
     get_mla_kv_buffer_triton,
     maybe_init_custom_mem_pool,
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -513,6 +514,56 @@ class MambaPool:
     # class-level default because UnifiedMambaPool skips MambaPool.__init__.
     _slot_siblings: Tuple = ()
 
+    # SGLANG_OPT_KDA_PENDING_FOLD: [slots + 1] int32 accepted ring rows per slot that
+    # the next verify folds (the last entry absorbs null rows); None when off.
+    kda_fold_pending: Optional[torch.Tensor] = None
+    # Stream of the commits that write kda_fold_pending (the scheduler's forward
+    # stream under overlap); None = the caller's stream.
+    kda_flush_stream = None
+
+    def _on_kda_flush_stream(self, fn, slots: torch.Tensor, *, wait_back: bool):
+        cur = torch.cuda.current_stream()
+        stream = self.kda_flush_stream
+        if stream is None or stream == cur:
+            fn(slots)
+            return
+        # Behind every commit already enqueued there, and behind the caller's
+        # writes of `slots`.
+        stream.wait_stream(cur)
+        slots.record_stream(stream)
+        with torch.cuda.stream(stream):
+            fn(slots)
+        if wait_back:
+            cur.wait_stream(stream)
+
+    def reset_kda_pending(self, slots: torch.Tensor) -> None:
+        """A slot changes owner: drop the pending rows a finished owner's last
+        commit may still record."""
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            reset_kda_pending,
+        )
+
+        self._on_kda_flush_stream(
+            lambda idx: reset_kda_pending(pending=self.kda_fold_pending, slots=idx),
+            slots.reshape(-1),
+            wait_back=False,
+        )
+
+    def flush_kda_pending(self, slots: torch.Tensor) -> None:
+        """Fold the pending rows of `slots` into `temporal` before a reader outside
+        the verify; the caller's stream waits for the fold."""
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            fold_kda_pending,
+        )
+
+        self._on_kda_flush_stream(
+            lambda idx: fold_kda_pending(
+                spec_state=self.mamba_cache, pending=self.kda_fold_pending, slots=idx
+            ),
+            slots.reshape(-1),
+            wait_back=True,
+        )
+
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
         so a slot never changes owner with a stale sibling row attached."""
@@ -823,13 +874,14 @@ class MambaPool:
                             raise ValueError(
                                 f"spec-verify ring length must be a power of two, got {L}"
                             )
-                        if (
-                            speculative_num_draft_tokens is not None
-                            and L < 2 * speculative_num_draft_tokens
-                        ):
+                        # Fold-every-commit rewrites from offset zero; only
+                        # one verify window is live. Other modes need headroom.
+                        min_ring_len = (speculative_num_draft_tokens or 0) * (
+                            1 if self.replayssm_spec_fold else 2
+                        )
+                        if L < min_ring_len:
                             raise ValueError(
-                                f"spec-verify ring too small: {L} < "
-                                f"2 * {speculative_num_draft_tokens} (early-flush margin)"
+                                f"spec-verify ring too small: {L} < {min_ring_len}"
                             )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
@@ -1051,6 +1103,12 @@ class MambaPool:
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
                 else None
             )
+            if self.replayssm_spec_fold and envs.SGLANG_OPT_KDA_PENDING_FOLD.get():
+                self.kda_fold_pending = torch.zeros(
+                    (self.mamba_cache.temporal.shape[1] + 1,),
+                    dtype=torch.int32,
+                    device=device,
+                )
             mem_usage_bytes = self.mamba_cache.mem_usage_bytes()
             if isinstance(self.mamba_cache, self.SpeculativeState):
                 # `intermediate_conv_window` is an as_strided view whose logical
@@ -1148,6 +1206,12 @@ class MambaPool:
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
+        if self.kda_fold_pending is not None:
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                reset_kda_pending,
+            )
+
+            reset_kda_pending(pending=self.kda_fold_pending, slots=indices)
         idx64 = indices.to(torch.int64)
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
@@ -1171,6 +1235,9 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if self.kda_fold_pending is not None:
+            self.flush_kda_pending(src_indices)
+            self.reset_kda_pending(dst_indices)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1205,7 +1272,28 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
+    def copy_slot_side_state(
+        self, src_indices: torch.Tensor, dst_indices: torch.Tensor
+    ) -> None:
+        """The layer-independent part of copy_from: ReplaySSM cursor and slot siblings."""
+        if self.replayssm_write_pos is not None:
+            self.replayssm_write_pos[dst_indices] = 0
+        for sibling in self._slot_siblings:
+            sibling.copy_slots(src_indices, dst_indices)
+
+    def copy_layer_slots(
+        self, layer: int, src_indices: torch.Tensor, dst_indices: torch.Tensor
+    ) -> None:
+        """copy_from's conv + temporal copy for one pool layer."""
+        for conv in self.mamba_cache.conv:
+            conv[layer, dst_indices] = conv[layer, src_indices]
+        temporal = self.mamba_cache.temporal
+        if temporal.numel() > 0:
+            temporal[layer, dst_indices] = temporal[layer, src_indices]
+
     def get_cpu_copy(self, indices):
+        if self.kda_fold_pending is not None:
+            self.flush_kda_pending(indices)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1356,6 +1444,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
     """A memory pool that maps a request to its token locations."""
 
     mamba_pool_cls = MambaPool
+    # (src, dst, mamba layer ids not yet copied) of a per-layer COW in flight; class-level
+    # defaults because subclasses (the PD decode pool) skip this __init__.
+    _pending_cow = None
+    _cow_per_layer_logged = False
 
     def __init__(
         self,
@@ -1589,6 +1681,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
                 self.mamba_pool.replayssm_is_flush.index_fill_(0, fresh_rows, 0)
 
         mamba_indices: list[torch.Tensor] = []
+        fresh_mamba_indices: list[torch.Tensor] = []
         mamba_ping_pong_track_buffers: list[torch.Tensor] = []
         for req in reqs:
             if req.kv.holds_mamba:  # for radix cache / continuing chunked
@@ -1600,6 +1693,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
                 )
                 req.kv.mamba_pool_idx = mid[0]
                 req.kv.mamba_needs_clear = True
+                fresh_mamba_indices.append(mid[0])
                 # GDN ReplaySSM: a freshly (re)assigned slot starts an empty
                 # ring. write_pos=0 means "ring empty", so the decode kernel
                 # ignores ring contents and reads only the checkpoint state
@@ -1620,6 +1714,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             assert len(select_index) == len(mamba_ping_pong_track_buffers), (
                 "Not enough space for mamba ping pong idx, try to increase --mamba-full-memory-ratio."
             )
+        if fresh_mamba_indices and self.mamba_pool.kda_fold_pending is not None:
+            self.mamba_pool.reset_kda_pending(torch.stack(fresh_mamba_indices))
         # Device rows: indexing a device tensor with a Python list syncs the host.
         rows = async_h2d(select_index, dtype=torch.int64, device=self.device)
         mamba_index_tensor = torch.stack(mamba_indices).to(dtype=torch.int32)
@@ -1673,6 +1769,14 @@ class HybridReqToTokenPool(ReqToTokenPool):
         assert layer_id in self.mamba_map
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        if self._pending_cow is not None and layer_id in self._pending_cow[2]:
+            src_index, dst_index, pending = self._pending_cow
+            self.mamba_pool.copy_layer_slots(
+                self.mamba_map[layer_id], src_index, dst_index
+            )
+            pending.discard(layer_id)
+            if not pending:
+                self._pending_cow = None
         return self.mamba_map[layer_id]
 
     def mamba2_layer_cache(self, layer_id: int):
@@ -1721,9 +1825,35 @@ class HybridReqToTokenPool(ReqToTokenPool):
             self.layer_transfer_counter is not None
             and self.layer_transfer_counter.consumer_index >= 0
         ):
+            if (
+                envs.SGLANG_HICACHE_COW_PER_LAYER.get()
+                and type(self.mamba_pool).copy_from is MambaPool.copy_from
+                and self.mamba_pool.kda_fold_pending is None
+            ):
+                # Side state rides the first Mamba layer's transfer; each layer's
+                # conv / temporal is copied by mamba2_layer_index after its own
+                # load event, so the forward never waits for the whole load-back.
+                assert self._pending_cow is None, "a per-layer COW was not flushed"
+                if not self._cow_per_layer_logged:
+                    self._cow_per_layer_logged = True
+                    logger.info("HiCache: Mamba COW copies per layer behind load-back")
+                first_mamba_layer = min(self.mamba_map)
+                self.layer_transfer_counter.wait_until(
+                    first_mamba_layer - self.start_layer
+                )
+                self.mamba_pool.copy_slot_side_state(src_index, dst_index)
+                self._pending_cow = (src_index, dst_index, set(self.mamba_map))
+                return
             last_mamba_layer = max(self.mamba_map)
             self.layer_transfer_counter.wait_until(last_mamba_layer - self.start_layer)
         self.mamba_pool.copy_from(src_index, dst_index)
+
+    def flush_pending_cow(self) -> None:
+        """Copy the layers of a per-layer COW that the forward did not read."""
+        if self._pending_cow is None:
+            return
+        for layer_id in sorted(self._pending_cow[2]):
+            self.mamba2_layer_index(layer_id)
 
     def get_speculative_mamba2_params_all_layers(self) -> MambaPool.SpeculativeState:
         return self.mamba_pool.get_speculative_mamba2_params_all_layers()
@@ -2005,6 +2135,9 @@ class KvBufferDesc:
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
     post_capture_active: bool = False
+    # Under DCP, rows are owner rows (loc // dcp_size) rather than raw widened
+    # locs; PD transfer must then map a draft like the target.
+    rows_are_dcp_collapsed: bool = False
     # Whether get_cpu_copy/load_cpu_copy carry the recurrent state. False when the
     # state lives on the request pool instead, and the caller has to move it.
     cpu_copy_carries_mamba: bool = False
@@ -4254,6 +4387,7 @@ class HybridLinearKVPool(KVCache):
         tail_extra_slots: int = 0,
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
+        kv_scale_pow2: bool = False,
         start_layer: Optional[int] = None,
         full_kv_pool_class: Optional[type] = None,
         quant_method=None,
@@ -4261,6 +4395,8 @@ class HybridLinearKVPool(KVCache):
         # full-attention layers instead of constructing one internally.
         full_kv_pool: Optional[KVCache] = None,
         post_capture_active: bool = False,
+        # HiSparse only: forwarded to a HiSparseDSATokenToKVPool full pool.
+        host_to_device_ratio: Optional[int] = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4316,6 +4452,11 @@ class HybridLinearKVPool(KVCache):
                 if full_kv_pool_class is not None
                 else DSATokenToKVPool
             )
+            hisparse_kwargs = (
+                {}
+                if host_to_device_ratio is None
+                else {"host_to_device_ratio": host_to_device_ratio}
+            )
             self.full_kv_pool = DSAPoolClass(
                 size=size,
                 page_size=self.page_size,
@@ -4332,6 +4473,8 @@ class HybridLinearKVPool(KVCache):
                 tail_extra_slots=tail_extra_slots,
                 max_running_requests=max_running_requests,
                 skip_topk_layers=skip_topk_layers,
+                kv_scale_pow2=kv_scale_pow2,
+                **hisparse_kwargs,
             )
         else:
             MLAPoolClass = (
@@ -4456,6 +4599,25 @@ class HybridLinearKVPool(KVCache):
 
     def maybe_get_custom_mem_pool(self):
         return self.full_kv_pool.maybe_get_custom_mem_pool()
+
+    def register_mapping(self, mapping: torch.Tensor) -> None:
+        self.full_kv_pool.register_mapping(mapping)
+
+    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.full_kv_pool._translate_loc_to_hisparse_device(indices)
+
+    def translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.full_kv_pool.translate_loc_to_hisparse_device(indices)
+
+    def translate_loc_from_full_to_hisparse_device(
+        self, indices: torch.Tensor
+    ) -> torch.Tensor:
+        return self.full_kv_pool.translate_loc_from_full_to_hisparse_device(indices)
+
+    def translate_loc_from_full_to_compressed(
+        self, indices: torch.Tensor
+    ) -> torch.Tensor:
+        return self.full_kv_pool.translate_loc_from_full_to_compressed(indices)
 
     def _transfer_full_attention_id(self, layer_id: int):
         if layer_id not in self.full_attention_layer_id_mapping:
@@ -4783,6 +4945,10 @@ class MLATokenToKVPool(KVCache):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
+        # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
+        self.kv_scale_pow2 = False
+        # raw fp8 rows written by a cast-on-store scatter (Kimi-K3.1 trtllm)
+        self.fp8_cast_on_write = False
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
             and dtype == torch.float8_e4m3fn
@@ -4919,6 +5085,12 @@ class MLATokenToKVPool(KVCache):
     dcp_replicated = False
 
     @property
+    def rows_are_dcp_collapsed(self) -> bool:
+        # Either the plan resolved the owner rule or the sharded kernel does;
+        # a replicated draft pool keeps raw widened rows.
+        return get_parallel().dcp_enabled and not self.dcp_replicated
+
+    @property
     def _write_loc_dcp_span(self) -> int:
         """How many logical ids one stored row spans in the write-loc space."""
         if self.write_loc_is_dcp_resolved or self.dcp_replicated:
@@ -5004,13 +5176,33 @@ class MLATokenToKVPool(KVCache):
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
             cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
-                cache_k_nope, cache_k_rope
+                cache_k_nope, cache_k_rope, pow2_scale=self.kv_scale_pow2
             )
 
             # Reuse existing two-tensor write kernel (works with FP8 byte layout)
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
+        elif (
+            self.fp8_cast_on_write
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+        ):
+            if self.write_loc_is_dcp_resolved or self.dcp_replicated:
+                world, rank = 1, 0
+            else:
+                world = get_parallel().attn_dcp_size
+                rank = get_parallel().attn_dcp_rank
+            set_mla_kv_buffer_cast_triton(
+                dst_buffer.view(self.dtype),
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
         else:
             if cache_k_nope.dtype != self.dtype:
                 cache_k_nope = cache_k_nope.to(self.dtype)
@@ -5058,16 +5250,13 @@ class MLATokenToKVPool(KVCache):
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ):
-        if loc_2d.ndim != 2 or commit_lens.shape != (loc_2d.shape[0],):
-            raise ValueError(f"{tuple(loc_2d.shape)=} {tuple(commit_lens.shape)=}")
-        if cache_k_nope.shape[0] != loc_2d.numel():
-            raise ValueError(f"{tuple(cache_k_nope.shape)=} {tuple(loc_2d.shape)=}")
-        # Rows past commit_lens go to the reserved slot 0,
-        # which this pool's MLA writes skip, as they do for CUDA-graph padding.
+        """Write the first commit_lens[i] rows of each loc_2d [bs, n] row.
+
+        The other rows go to the reserved padding slot 0, which keeps shapes
+        static and avoids a host sync on commit_lens.
+        """
         offsets = torch.arange(loc_2d.shape[1], device=loc_2d.device)
-        loc = torch.where(
-            offsets < commit_lens[:, None].to(torch.int64), loc_2d.to(torch.int64), 0
-        ).reshape(-1)
+        loc = torch.where(offsets < commit_lens[:, None], loc_2d, 0).reshape(-1)
         self.set_mla_kv_buffer(
             layer, KVWriteLoc(loc, physical=True), cache_k_nope, cache_k_rope
         )
@@ -5324,6 +5513,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
         dcp_replicated: bool = False,
+        kv_scale_pow2: bool = False,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
@@ -5344,6 +5534,15 @@ class DSATokenToKVPool(MLATokenToKVPool):
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
         )
+        self.kv_scale_pow2 = kv_scale_pow2
+        # kv_scale_pow2 marks Kimi-K3.1; its raw fp8 layout (trtllm) casts the
+        # bf16 rows inside the scatter kernel.
+        self.fp8_cast_on_write = (
+            kv_scale_pow2
+            and _is_cuda
+            and dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+        )
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
@@ -5360,7 +5559,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_size = get_parallel().attn_dcp_size
             index_buf_size = (
                 size
-                if dcp_replicated
+                # K3.1 shards index-K by token like the MLA KV
+                if dcp_replicated or dsa_shards_index_k()
                 else (size + self.page_size) * dcp_size - self.page_size
             )
         self.index_buf_size = index_buf_size
@@ -5641,12 +5841,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 tail_score.device, non_blocking=True
             )
 
+    def _index_k_rows(self, indices):
+        """Logical slots -> index-K buffer rows. Index-K sharded by token like the
+        MLA KV (K3.1 DCP) keeps this rank's rows, as the KV copy does."""
+        if not dsa_shards_index_k():
+            return indices
+        return maybe_dcp_kernel_indices(
+            indices, self._write_loc_dcp_span, get_parallel().attn_dcp_rank
+        )
+
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         # Retraction reuses index-cache pages; offload index/scale with KV so resume cannot read another request's entries.
         kv_cache_cpu = super().get_cpu_copy(indices, mamba_indices=mamba_indices)
         cpu_copy = {
             "kv": kv_cache_cpu,
-            "index_k": self.index_key_cache.cpu_copy(indices),
+            "index_k": self.index_key_cache.cpu_copy(self._index_k_rows(indices)),
         }
         compress_tail = self._get_compress_tail_cpu_copy(req_pool_index)
         if compress_tail is not None:
@@ -5667,7 +5876,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             mamba_indices=mamba_indices,
             req_pool_index=req_pool_index,
         )
-        self.index_key_cache.load_cpu_copy(kv_cache_cpu_dict["index_k"], indices)
+        self.index_key_cache.load_cpu_copy(
+            kv_cache_cpu_dict["index_k"], self._index_k_rows(indices)
+        )
         self._load_compress_tail_cpu_copy(
             kv_cache_cpu_dict.get("tail_k"),
             kv_cache_cpu_dict.get("tail_score"),

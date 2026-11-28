@@ -41,6 +41,16 @@
 #include <cooperative_groups.h>
 #endif
 
+#ifndef SGL_TOPK_ONE_CTA_PER_SM  // 1 when an SM holds one 1024-thread block (set at JIT time from the device)
+#define SGL_TOPK_ONE_CTA_PER_SM 0
+#endif
+
+// 1: the large-tie radix select resolves equal scores to the smallest indices
+// (built only into the module the DSA decode context-parallel merge uses)
+#ifndef SGL_TOPK_STABLE_TIES
+#define SGL_TOPK_STABLE_TIES 0
+#endif
+
 namespace sglang {
 
 namespace device::topk {
@@ -191,6 +201,7 @@ struct TopKConfig {
   static constexpr uint32_t kTopKItems = (kMaxTopK + kBlockSize - 1) / kBlockSize;
   // tie candidates owned per thread in the strided handle_tie loops
   static constexpr uint32_t kTieItems = kMaxNumTie / kBlockSize;
+  static constexpr bool kStableTies = SGL_TOPK_STABLE_TIES;
   static_assert(kMaxNumTie >= kMaxTopK && kMaxNumTie % kBlockSize == 0 && kBlockSize % kNumWarps == 0);
 
   struct TieHandleSmem {
@@ -336,7 +347,11 @@ struct TopKConfig {
 
   /// Exact radix select over the tie candidates: each thread owns kItems
   /// strided elements (inactive beyond num_ties). Requires
-  /// num_ties <= kItems * kBlockSize.
+  /// num_ties <= kItems * kBlockSize. Rounds 0-3 select on the score; equal
+  /// scores at the k-th place fill the last slots arbitrarily, unless
+  /// kStableTies: then, while they still outnumber the free slots, rounds 4-7
+  /// select on the inverted index, so they resolve to the smallest indices (the
+  /// `is_greater` order of the small-tie paths).
   template <uint32_t kItems>
   SGL_DEVICE static void radix_tie_select(  //
       const TieValue* tie_buffer,
@@ -368,17 +383,19 @@ struct TopKConfig {
     __syncthreads();
     uint32_t total_active = num_ties;
 
+    constexpr int kRounds = kStableTies ? 8 : 4;
 #pragma unroll
-    for (int round = 0; round < 4; round++) {
-      const uint32_t shift = 24 - round * 8;
+    for (int round = 0; round < kRounds; round++) {
+      const uint32_t shift = 24 - (round % 4) * 8;
       const auto hist_idx = round % 2;
       const auto histogram = smem->histogram[hist_idx];
+      const auto radix_key = [&](uint32_t i) { return round < 4 ? key[i] : ~idx[i]; };
 
 #pragma unroll
       for (uint32_t i = 0; i < kItems; ++i) {
-        if (active[i]) atomicAdd(&histogram[(key[i] >> shift) & 0xFFu], 1);
+        if (active[i]) atomicAdd(&histogram[(radix_key(i) >> shift) & 0xFFu], 1);
       }
-      if (round < 3 && tx < kRadixSize) {
+      if (round < kRounds - 1 && tx < kRadixSize) {
         smem->histogram[hist_idx ^ 1][tx] = 0;
       }
       __syncthreads();
@@ -403,26 +420,29 @@ struct TopKConfig {
       __syncthreads();
 
       const auto [threshold_bin, above_count, equal_count] = smem->match;
-      if (round < 3) total_active = equal_count;
+      total_active = equal_count;
       topk_remain -= above_count;
+      // Stable: once the whole threshold bin fits, take it (round 7 always ends
+      // here since indices are unique). Otherwise round 3 takes it as is.
+      const bool last = kStableTies ? equal_count == topk_remain : round == kRounds - 1;
 
       // 4. Scatter
 #pragma unroll
       for (uint32_t i = 0; i < kItems; ++i) {
         if (!active[i]) continue;
-        const uint32_t bin = (key[i] >> shift) & 0xFFu;
+        const uint32_t bin = (radix_key(i) >> shift) & 0xFFu;
         if (bin > threshold_bin) {
           write_pos[i] = atomicAdd(&smem->counter, 1);
           active[i] = false;
         } else if (bin < threshold_bin) {
           active[i] = false;
-        } else if (round == 3) {
+        } else if (last) {
           write_pos[i] = topk - topk_remain + atomicAdd(&smem->counter_final, 1);
         }
-        // my_bin == thr && round < 3: stay active for next round
+        // my_bin == thr && !last: stay active for next round
       }
 
-      if (round == 3 || topk_remain == 0) break;
+      if (last || topk_remain == 0) break;
     }
 
 #pragma unroll
@@ -517,8 +537,10 @@ struct TopKRadixBase : TopKConfig {
     }
   }
 
-  SGL_DEVICE static void init_histogram(uint32_t (&histogram)[kHistSize], uint32_t tx) {
-    constexpr uint32_t kItems = kHistSize / kBlockSize;
+  template <uint32_t kSize>
+  SGL_DEVICE static void init_histogram(uint32_t (&histogram)[kSize], uint32_t tx) {
+    static_assert(kSize % kBlockSize == 0);
+    constexpr uint32_t kItems = kSize / kBlockSize;
     AlignedVector<uint32_t, kItems> vec;
     vec.fill(0);
     vec.store(histogram, tx);
@@ -529,7 +551,8 @@ struct TopKRadixBase : TopKConfig {
   template <typename Smem, typename Fn>
   SGL_DEVICE static void find_threshold(const uint32_t topk, const uint32_t seq_len, Smem* smem, Fn fn) {
     const auto tx = threadIdx.x;
-    constexpr uint32_t kItems = kHistSize / kBlockSize;
+    // the histogram's own size: the cluster path may bin finer than this base
+    constexpr uint32_t kItems = sizeof(Smem::histogram) / sizeof(uint32_t) / kBlockSize;
     uint32_t local_exc_sum[kItems + 1];
     AlignedVector<uint32_t, kItems> hist_vec;
     hist_vec.load(smem->histogram, tx);
@@ -861,6 +884,361 @@ struct TopKStreaming : TopKRadixBase<12> {
   }
 };
 
+#if !defined(USE_ROCM)
+
+// ---------------------------------------------------------------------------
+// Sampled-threshold path (CUDA only): a 1/8 sample of the row picks a threshold
+// theta, one pass collects every score >= theta into shared memory, and
+// TopKStreaming's selection (coarse histogram, threshold bin, handle_tie) runs on
+// that buffer. Exact whenever topk <= #{score >= theta} <= kCapacity: the k-th
+// largest score is then >= theta.
+// ---------------------------------------------------------------------------
+
+struct TopKSampled : TopKRadixBase<12> {
+  using Base = TopKRadixBase<12>;
+  // A 1/8 sample: 2 adjacent vectors (one 32-byte sector) of every 16.
+  static constexpr uint32_t kSampleShift = 3;
+  static constexpr uint32_t kSampleGroup = 2u << kSampleShift;
+  static constexpr uint32_t kUnroll = 4;  // vectors in flight per thread
+  // collect: 8 in flight when the block has the SM to itself (the kernel then runs (1024, 1), up to 64 registers)
+  static constexpr uint32_t kCollectUnroll = SGL_TOPK_ONE_CTA_PER_SM ? 8 : 4;
+  // Sampled scores >= theta: topk * 9/64 + kSlack, >= 4.8 sigma over topk / 8 for topk <= 2048.
+  static constexpr uint32_t kSlack = 40;
+  // Sampled scores the threshold bin may add past the target before it is cut finer; keeps
+  // #{score >= theta} about 5 sigma under kCapacity at topk 2048.
+  static constexpr uint32_t kRefineSlack = 32;
+  // Fits the 48 KiB static shared memory next to the fallback path's; see SampledCandidatesSmem.
+  static constexpr uint32_t kCapacity = 3584;
+  static constexpr uint32_t kCheckEvery = 4;  // collect rounds between overflow checks
+
+  struct Smem : Base::Smem {
+    uint32_t n_ge;     // scores >= theta, also past kCapacity
+    uint32_t bin;      // coarse bin of the sample's target-th largest score
+    uint32_t s_above;  // sampled scores in coarser bins above it
+    float theta;
+    union {
+      TieValue cand[kCapacity];
+      int32_t staged[kMaxTopK];  // the tie slots' indices, once the candidates are consumed
+    };
+  };
+  static_assert(sizeof(TieValue) * kCapacity >= sizeof(int32_t) * kMaxTopK);
+
+  /// Emits the top-k above the threshold bin as `emit_above(slot, score, index)` and leaves
+  /// the rest as indices (+ problem.bias) in smem->staged[first_staged, topk); returns false,
+  /// having emitted nothing, when theta missed.
+  /// Bench only (kStamp): thread 0 takes the globaltimer into stamps[k] at a phase boundary (after a barrier).
+  template <bool kStamp>
+  SGL_DEVICE static void stamp(uint64_t* stamps, const uint32_t k) {
+    if constexpr (kStamp) {
+      if (threadIdx.x == 0) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(stamps[k]));
+    }
+  }
+
+  /// kStamp (bench only): stamps[0..6] = entry, PDL wait done, theta known, collected, select threshold
+  /// known, above emitted, ties handled; the production instantiations use kStamp = false.
+  template <bool kUsePDL, typename EmitAbove, bool kStamp = false>
+  SGL_DEVICE static bool forward(
+      const TopKProblem& problem,
+      Smem* smem,
+      const EmitAbove& emit_above,
+      uint32_t& first_staged,
+      uint64_t* stamps = nullptr) {
+    const auto tx = threadIdx.x;
+    stamp<kStamp>(stamps, 0);
+    init_histogram(smem->histogram, tx);
+    if (tx == 0) {
+      smem->count_gt = 0;
+      smem->count_eq = 0;
+      smem->n_ge = 0;
+      smem->bin = 0;  // kept when the sample is too small: theta -inf, every score qualifies
+      smem->s_above = 0;
+    }
+    __syncthreads();
+    PDLWaitPrimary<kUsePDL>();
+    stamp<kStamp>(stamps, 1);
+
+    const float theta = sample_threshold(problem, smem);
+    stamp<kStamp>(stamps, 2);
+    init_histogram(smem->histogram, tx);  // for the candidates; sample_threshold ends on a barrier
+    collect(problem, theta, smem);
+    __syncthreads();
+    stamp<kStamp>(stamps, 3);
+    const auto n = smem->n_ge;
+    if (n < problem.topk || n > kCapacity) return false;
+    select_candidates<kUsePDL, EmitAbove, kStamp>(problem, theta, n, smem, emit_above, first_staged, stamps);
+    return true;
+  }
+
+ private:
+  /// Full vectors sampled, and the vector of sample m.
+  SGL_DEVICE static uint32_t num_sampled_vectors(const uint32_t seq_len) {
+    const auto num_full = seq_len / kVecSize;
+    return num_full / kSampleGroup * 2 + min(num_full % kSampleGroup, 2u);
+  }
+  SGL_DEVICE static uint32_t sampled_vector(const uint32_t m) {
+    return m / 2 * kSampleGroup + m % 2;
+  }
+
+  /// `fn(score)` on the sampled vectors, without the input_start head.
+  template <typename F>
+  SGL_DEVICE static void for_each_sample(const TopKProblem& problem, const uint32_t num_sampled, F&& fn) {
+#pragma unroll 1
+    for (uint32_t m0 = threadIdx.x; m0 < num_sampled; m0 += kUnroll * kBlockSize) {
+      vec_t v[kUnroll];
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+        if (const auto m = m0 + u * kBlockSize; m < num_sampled) v[u].load(problem.in, sampled_vector(m));
+      }
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+        const auto m = m0 + u * kBlockSize;
+        if (m >= num_sampled) break;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          if (sampled_vector(m) * kVecSize + j >= problem.input_start) fn(v[u][j]);
+        }
+      }
+    }
+  }
+
+  /// The lower edge of the coarse bin holding the sample's target-th largest score; when
+  /// that bin would overfill the buffer, a second look at the sample cuts it into
+  /// kHistSize equal slices and theta is the edge of the slice holding that score.
+  SGL_DEVICE static float sample_threshold(const TopKProblem& problem, Smem* smem) {
+    constexpr uint32_t kHistItems = kHistSize / kBlockSize;
+    const auto tx = threadIdx.x;
+    const auto num_sampled = num_sampled_vectors(problem.seq_len);
+    const auto num_samples = num_sampled * kVecSize - problem.input_start;  // vector 0 holds the head
+    const uint32_t target = ((problem.topk + (problem.topk >> 3)) >> kSampleShift) + kSlack;
+    for_each_sample(
+        problem, num_sampled, [&](float val) { atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(val)], 1); });
+    __syncthreads();
+    find_threshold(target, num_samples, smem, [&](uint32_t bin) { smem->bin = bin; });
+
+    const auto bin = smem->bin;
+    const auto s_bin = smem->histogram[bin];
+    const float2 bounds = coarse_bin_bounds<kHistBits>(bin);
+    const float lo = bounds.x;
+    const float hi = bounds.y;
+    uint32_t above = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < kHistItems; ++i) {
+      if (const auto b = tx * kHistItems + i; b > bin) above += smem->histogram[b];
+    }
+    above = warp::reduce_sum(above);
+    if (tx % kWarpSize == 0 && above != 0) atomicAdd(&smem->s_above, above);
+    __syncthreads();  // also ends the histogram reads: the buffer overwrites it next
+    const auto s_above = smem->s_above;
+    const bool unbounded = lo == -infinity_value() || hi == infinity_value();
+    if (s_above + s_bin <= target + kRefineSlack || unbounded) return lo;
+
+    init_histogram(smem->histogram, tx);
+    if (tx == 0) smem->theta = lo;
+    __syncthreads();
+    const float scale = kHistSize / (hi - lo);
+    for_each_sample(problem, num_sampled, [&](float val) {
+      if (val >= lo && val < hi) {
+        atomicAdd(&smem->histogram[min(static_cast<uint32_t>((val - lo) * scale), kHistSize - 1)], 1);
+      }
+    });
+    __syncthreads();
+    // s_above < target <= s_above + s_bin, so the slice exists
+    find_threshold(
+        target - s_above, s_bin, smem, [&](uint32_t slice) { smem->theta = lo + static_cast<float>(slice) / scale; });
+    return smem->theta;
+  }
+
+  /// Appends every score >= theta to smem->cand (warp-aggregated), counting all of them in n_ge.
+  SGL_DEVICE static void collect(const TopKProblem& problem, const float theta, Smem* smem) {
+    if constexpr (kCollectUnroll == 8) {
+      collect_masked(problem, theta, smem);
+    } else {
+      collect_per_score(problem, theta, smem);
+    }
+  }
+
+  /// collect for kCollectUnroll == 8 (one block per SM): the compares pack into a bit mask and only the set bits are
+  /// written, each value re-read from L1 (per-score write blocks made the loop issue-bound; a register array indexed
+  /// by a runtime bit would go to local memory).
+  SGL_DEVICE static void collect_masked(const TopKProblem& problem, const float theta, Smem* smem) {
+    constexpr uint32_t kU = 8;
+    constexpr uint32_t kStride = kU * kBlockSize;
+    static_assert(kU * kVecSize <= 32, "one mask bit per score of a round");
+    const auto tx = threadIdx.x;
+    const auto lane_id = tx % kWarpSize;
+    const auto num_full = problem.seq_len / kVecSize;
+    // warp-uniform trip count: the warp scan below needs every lane
+#pragma unroll 1
+    for (uint32_t base = 0; base < num_full; base += kStride) {
+      vec_t v[kU];
+      if (base + kStride <= num_full) {  // block-uniform: a full round needs no bounds
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) v[u].load(problem.in, base + u * kBlockSize + tx);
+      } else {
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) {
+          if (const auto vi = base + u * kBlockSize + tx; vi < num_full) {
+            v[u].load(problem.in, vi);
+          } else {
+            v[u].fill(padding_value());  // NaN is never >= theta
+          }
+        }
+      }
+      uint32_t mask = 0;
+#pragma unroll
+      for (uint32_t u = 0; u < kU; ++u) {
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          mask |= (v[u][j] >= theta ? 1u : 0u) << (u * kVecSize + j);
+        }
+      }
+      const uint32_t count = __popc(mask);
+      const auto inc = warp::inclusive_sum(count, lane_id);
+      uint32_t pos = 0;
+      if (lane_id == kWarpSize - 1 && inc != 0) pos = atomicAdd(&smem->n_ge, inc);
+      pos = __shfl_sync(0xFFFFFFFFu, pos, kWarpSize - 1) + inc - count;
+#pragma unroll 1
+      for (; mask != 0; mask &= mask - 1, ++pos) {
+        const auto k = static_cast<uint32_t>(__ffs(mask)) - 1u;
+        const auto idx = (base + k / kVecSize * kBlockSize + tx) * kVecSize + k % kVecSize;
+        if (pos < kCapacity) smem->cand[pos] = {problem.in[idx], idx};
+      }
+      // the row is redone on the exact path anyway
+      const bool check = base / kStride % kCheckEvery == kCheckEvery - 1;
+      if (check && broadcast(*reinterpret_cast<volatile uint32_t*>(&smem->n_ge)) > kCapacity) break;
+    }
+    if (const auto idx = num_full * kVecSize + tx; idx < problem.seq_len) {
+      const auto val = problem.in[idx];
+      if (val >= theta) {
+        const auto pos = atomicAdd(&smem->n_ge, 1);
+        if (pos < kCapacity) smem->cand[pos] = {val, idx};
+      }
+    }
+  }
+
+  /// collect for kCollectUnroll == 4 (two blocks per SM): one predicated write per score.
+  SGL_DEVICE static void collect_per_score(const TopKProblem& problem, const float theta, Smem* smem) {
+    constexpr uint32_t kStride = kUnroll * kBlockSize;
+    const auto tx = threadIdx.x;
+    const auto lane_id = tx % kWarpSize;
+    const auto num_full = problem.seq_len / kVecSize;
+    // warp-uniform trip count: the warp scan below needs every lane
+#pragma unroll 1
+    for (uint32_t base = 0; base < num_full; base += kStride) {
+      vec_t v[kUnroll];
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+        if (const auto vi = base + u * kBlockSize + tx; vi < num_full) {
+          v[u].load(problem.in, vi);
+        } else {
+          v[u].fill(padding_value());  // NaN is never >= theta
+        }
+      }
+      uint32_t count = 0;
+#pragma unroll
+      for (uint32_t u = 0; u < kUnroll; ++u) {
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          count += v[u][j] >= theta ? 1u : 0u;
+        }
+      }
+      const auto inc = warp::inclusive_sum(count, lane_id);
+      uint32_t pos = 0;
+      if (lane_id == kWarpSize - 1 && inc != 0) pos = atomicAdd(&smem->n_ge, inc);
+      pos = __shfl_sync(0xFFFFFFFFu, pos, kWarpSize - 1) + inc - count;
+      if (count != 0) {
+#pragma unroll
+        for (uint32_t u = 0; u < kUnroll; ++u) {
+#pragma unroll
+          for (uint32_t j = 0; j < kVecSize; ++j) {
+            if (v[u][j] >= theta) {
+              if (pos < kCapacity) smem->cand[pos] = {v[u][j], (base + u * kBlockSize + tx) * kVecSize + j};
+              ++pos;
+            }
+          }
+        }
+      }
+      // the row is redone on the exact path anyway
+      const bool check = base / kStride % kCheckEvery == kCheckEvery - 1;
+      if (check && broadcast(*reinterpret_cast<volatile uint32_t*>(&smem->n_ge)) > kCapacity) break;
+    }
+    if (const auto idx = num_full * kVecSize + tx; idx < problem.seq_len) {
+      const auto val = problem.in[idx];
+      if (val >= theta) {
+        const auto pos = atomicAdd(&smem->n_ge, 1);
+        if (pos < kCapacity) smem->cand[pos] = {val, idx};
+      }
+    }
+  }
+
+  /// One output slot per lane with `pred`; every lane of the warp must call it.
+  SGL_DEVICE static uint32_t warp_append(const bool pred, uint32_t* counter) {
+    const auto lane_id = threadIdx.x % kWarpSize;
+    const auto mask = __ballot_sync(0xFFFFFFFFu, pred);
+    uint32_t base = 0;
+    if (lane_id == 0 && mask != 0) base = atomicAdd(counter, __popc(mask));
+    return __shfl_sync(0xFFFFFFFFu, base, 0) + __popc(mask & ((1u << lane_id) - 1u));
+  }
+
+  /// TopKStreaming's phases 2-4 on the n buffered candidates. An overflowing threshold bin
+  /// goes to refine_ties, whose rescans of the row keep to the candidates through v_lo >= theta.
+  template <bool kUsePDL, typename EmitAbove, bool kStamp = false>
+  SGL_DEVICE static void select_candidates(
+      const TopKProblem& problem,
+      const float theta,
+      const uint32_t n,
+      Smem* smem,
+      const EmitAbove& emit_above,
+      uint32_t& first_staged,
+      uint64_t* stamps = nullptr) {
+    const auto tx = threadIdx.x;
+    const auto topk = problem.topk;
+    for (uint32_t i = tx; i < n; i += kBlockSize) {
+      atomicAdd(&smem->histogram[extract_coarse_bin<kHistBits>(smem->cand[i].value)], 1);
+    }
+    __syncthreads();
+    find_threshold(topk, n, smem, [&](uint32_t bin) {
+      const float2 bounds = coarse_bin_bounds<kHistBits>(bin);
+      smem->v_lo = fmaxf(bounds.x, theta);
+      smem->v_hi = bounds.y;
+    });
+
+    // The tie buffer overlays the histogram, which find_threshold has consumed.
+    const auto v_lo = smem->v_lo;
+    const auto v_hi = smem->v_hi;
+    stamp<kStamp>(stamps, 4);
+    PDLTriggerSecondary<kUsePDL>();
+#pragma unroll 1
+    for (uint32_t i0 = 0; i0 < n; i0 += kBlockSize) {
+      const auto i = i0 + tx;
+      const auto c = i < n ? smem->cand[i] : TieValue::invalid();
+      const bool above = c.value >= v_hi;
+      const bool tie = !above && c.value >= v_lo;
+      const auto gt = warp_append(above, &smem->count_gt);
+      const auto eq = warp_append(tie, &smem->count_eq);
+      if (above && gt < topk) emit_above(gt, c.value, c.idx);
+      if (tie && eq < kMaxNumTie) smem->tie_values[eq] = c;
+    }
+    __syncthreads();
+    stamp<kStamp>(stamps, 5);
+    first_staged = smem->count_gt;
+    // The staged slots overlay the candidates, consumed above.
+    auto staged = problem;
+    staged.out = smem->staged;
+    if (smem->count_eq > kMaxNumTie) [[unlikely]] {
+      refine_ties(staged, smem, v_lo, v_hi, smem->count_eq);
+    }
+    const auto count_gt = smem->count_gt;
+    const auto count_eq = smem->count_eq;
+    const auto remain_topk = count_gt < topk ? topk - count_gt : 0;
+    handle_tie(smem->tie_values, staged, count_gt, min(count_eq, kMaxNumTie), remain_topk, &smem->tie_handle);
+    if constexpr (kStamp) __syncthreads();
+    stamp<kStamp>(stamps, 6);
+  }
+};
+
+#endif  // !USE_ROCM
+
 // ---------------------------------------------------------------------------
 // Cluster path: very long seq_len, small batch. `kClusterSize` blocks cooperate
 // on one batch element via distributed shared memory (one cluster per element).
@@ -876,10 +1254,15 @@ struct TopKStreaming : TopKRadixBase<12> {
 
 #if SUPPORT_CLUSTER
 
-template <uint32_t N>
+// kBits: the coarse bin width (fp16 key bits). Finer bins overflow the 2048-entry tie buffer less often
+// but cost a larger DSMEM fold.
+template <uint32_t N, uint32_t kBits = 10>
 struct TopKCluster : TopKRadixBase<10> {
  public:
   static constexpr uint32_t kClusterSize = N;
+  static constexpr uint32_t kCoarseBits = kBits;
+  static constexpr uint32_t kCoarseSize = 1u << kBits;
+  static_assert(kBits >= 10 && kBits <= 12 && kCoarseSize % kBlockSize == 0);
   static constexpr uint32_t kMaxSeqLen = std::numeric_limits<uint32_t>::max();
   struct Smem {
     uint32_t count_eq;
@@ -890,7 +1273,7 @@ struct TopKCluster : TopKRadixBase<10> {
     float v_hi;
     uint32_t warp_sum[kNumWarps];
     union {
-      alignas(16) uint32_t histogram[kHistSize];
+      alignas(16) uint32_t histogram[kCoarseSize];
       TieHandleSmem tie_handle;
       int32_t stage_out_idxs[kMaxTopK];
     };
@@ -936,7 +1319,7 @@ struct TopKCluster : TopKRadixBase<10> {
 
     // Phase 1: Load and build histogram over this rank's contiguous chunk.
     for_each_input<N>(problem.in, problem.seq_len, [&](float val, uint32_t) {
-      const auto bin = extract_coarse_bin<kHistBits>(val);
+      const auto bin = extract_coarse_bin<kCoarseBits>(val);
       atomicAdd(&smem->histogram[bin], 1);
     });
 
@@ -945,10 +1328,12 @@ struct TopKCluster : TopKRadixBase<10> {
     if (this_rank != 0) {
       const auto smem_0 = cluster.map_shared_rank(smem, 0);
       // Phase 2. atomic flush all histogram into rank 0
-      static_assert(kHistSize == kBlockSize);  // one bin per thread
-
-      if (const auto count = smem->histogram[tx]; count != 0) {
-        atomicAdd(&smem_0->histogram[tx], count);
+      constexpr uint32_t kFoldItems = kCoarseSize / kBlockSize;
+#pragma unroll
+      for (uint32_t k = 0; k < kFoldItems; ++k) {
+        if (const auto count = smem->histogram[tx + k * kBlockSize]; count != 0) {
+          atomicAdd(&smem_0->histogram[tx + k * kBlockSize], count);
+        }
       }
 
       barrier_cluster_arrive_release();  // bar-1 arrive
@@ -1010,7 +1395,7 @@ struct TopKCluster : TopKRadixBase<10> {
 
       // Phase 3. rank-0 find threshold and write to local smem for other ranks to read
       find_threshold(problem.topk, problem.seq_len, smem, [&](uint32_t threshold_bin) {
-        const auto [v_lo, v_hi] = coarse_bin_bounds<kHistBits>(threshold_bin);
+        const auto [v_lo, v_hi] = coarse_bin_bounds<kCoarseBits>(threshold_bin);
         smem->v_hi = v_hi;
         smem->v_lo = v_lo;
       });
@@ -1036,7 +1421,7 @@ struct TopKCluster : TopKRadixBase<10> {
         }
       });
 
-      cluster.sync();  // bar-3
+      cluster.sync();     // bar-3
 
       // Phase 4: Handle ties.
       const auto count_gt = smem->count_gt;

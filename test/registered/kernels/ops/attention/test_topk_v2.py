@@ -36,6 +36,8 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
+    topk_lpt_row_map,
+    topk_transform_candidates_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
@@ -568,9 +570,6 @@ def test_topk_v2_ragged_no_row_starts(k: int) -> None:
         assert sorted(explicit[i]) == sorted(implicit[i]), f"row {i} differs"
 
 
-@pytest.mark.skipif(
-    not is_hip(), reason="packed layout is compiled under USE_ROCM only"
-)
 @pytest.mark.parametrize("k", [512, 2048])
 @pytest.mark.parametrize(
     "extend_lens",
@@ -641,9 +640,6 @@ def test_topk_v2_packed_rows(extend_lens: list[int], k: int) -> None:
         _assert_topk_close(window.unsqueeze(0), [ref], [our], 1, [L], k)
 
 
-@pytest.mark.skipif(
-    not is_hip(), reason="packed layout is compiled under USE_ROCM only"
-)
 @pytest.mark.parametrize("residue", [1, 2, 3])
 @pytest.mark.parametrize("boundary", [8192, 16384])
 @torch.inference_mode()
@@ -704,6 +700,543 @@ def test_topk_v2_packed_level_boundary(boundary: int, residue: int) -> None:
             continue
         ref = torch.topk(window, k, sorted=False).indices.tolist()
         _assert_topk_close(window.unsqueeze(0), [ref], [our], 1, [L], k)
+
+
+@pytest.mark.skipif(is_hip(), reason="ROCm split path keeps its own tie merge")
+@pytest.mark.parametrize("num_ties", [129, 700, 1500])
+@pytest.mark.parametrize("seq", [5000, 12000, 40000, 131072])
+@pytest.mark.parametrize("path", ["paged", "ragged", "packed"])
+@torch.inference_mode()
+def test_topk_v2_ties_by_index(path: str, seq: int, num_ties: int) -> None:
+    """With stable_ties, equal scores at the cut resolve to the smallest
+    indices, as a stable sort would, also past the 128 ties the warp paths
+    handle. A run of
+    ``num_ties`` equal scores straddles the k-th place of each row; it stays
+    below the 2048-candidate tie buffer, past which the choice among the
+    candidates of the threshold bin is not defined."""
+    k, batch = 2048, 2
+    g = torch.Generator(device="cuda").manual_seed(seq + num_ties)
+    scores = torch.randn(batch, seq, generator=g, device="cuda")
+    for row in range(batch):
+        cut = scores[row].topk(k - num_ties // 2).values[-1].item()
+        tied = torch.randperm(seq, generator=g, device="cuda")[:num_ties]
+        scores[row, tied] = cut
+    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device="cuda")
+    out = torch.full((batch, k), -2, dtype=torch.int32, device="cuda")
+    zeros = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    if path == "paged":
+        plan = _plan(seq_lens)
+        topk_transform_paged_v2(
+            scores.clone(), seq_lens, None, out, PAGE_SIZE, plan, stable_ties=True
+        )
+    elif path == "ragged":
+        topk_transform_ragged_v2(
+            scores.clone(),
+            seq_lens,
+            out_offsets=zeros,
+            out_indices=out,
+            stable_ties=True,
+        )
+    else:
+        identity = torch.arange(-(-seq // PAGE_SIZE), dtype=torch.int32, device="cuda")
+        topk_transform_packed_v2(
+            scores.clone(),
+            seq_lens,
+            identity.expand(batch, -1).contiguous(),
+            out,
+            PAGE_SIZE,
+            row_starts=zeros,
+            stable_ties=True,
+        )
+    for row in range(batch):
+        expected = torch.sort(-scores[row], stable=True).indices[:k].sort().values
+        actual = out[row].long().sort().values
+        assert torch.equal(actual, expected), f"row {row}: tie order not stable"
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
+@pytest.mark.parametrize("seq", [100, 2048, 5000, 12000, 40000])
+@pytest.mark.parametrize("with_row_starts", [False, True])
+@torch.inference_mode()
+def test_topk_v2_candidates_match_ragged(seq: int, with_row_starts: bool) -> None:
+    """The candidate epilogue selects what the ragged kernel selects and emits
+    (score bits, position * world + rank), (0, -1) padded."""
+    k, batch, world, rank = 2048, 3, 8, 5
+    g = torch.Generator(device="cuda").manual_seed(seq)
+    width = seq + 16
+    scores = torch.randn(batch, width, generator=g, device="cuda")
+    scores[:, 7:400] = scores[:, 7:8]  # ties across the window
+    seq_lens = torch.tensor(
+        [seq, max(seq // 3, 1), 1], dtype=torch.int32, device="cuda"
+    )
+    starts = (
+        torch.tensor([0, 5, 13], dtype=torch.int32, device="cuda")
+        if with_row_starts
+        else None
+    )
+    ragged = torch.empty(batch, k, dtype=torch.int32, device="cuda")
+    topk_transform_ragged_v2(
+        scores.clone(),
+        seq_lens,
+        out_offsets=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+        out_indices=ragged,
+        row_starts=starts,
+        stable_ties=True,
+    )
+    cand = torch.empty(batch, k, 2, dtype=torch.int32, device="cuda")
+    topk_transform_candidates_v2(
+        scores.clone(),
+        seq_lens,
+        out_candidates=cand,
+        world=world,
+        rank=rank,
+        row_starts=starts,
+        stable_ties=True,
+    )
+    # Output slot order is not part of either contract; compare the sets.
+    for row in range(batch):
+        start = 0 if starts is None else int(starts[row])
+        idx = ragged[row].long()
+        idx = idx[idx >= 0].sort().values
+        pos = cand[row, :, 1].long()
+        valid = pos >= 0
+        assert torch.equal(pos[valid].sort().values, idx * world + rank)
+        local = (pos[valid] - rank) // world
+        want_bits = scores[row, start + local].view(torch.int32)
+        assert torch.equal(cand[row, valid, 0], want_bits)
+        assert bool((cand[row, ~valid, 0] == 0).all())
+
+
+def _candidate_sets(scores, seq_lens, k, world, rank, **kwargs):
+    cand = torch.full(
+        (scores.shape[0], k, 2), -7, dtype=torch.int32, device=scores.device
+    )
+    topk_transform_candidates_v2(
+        scores.clone(),
+        seq_lens,
+        out_candidates=cand,
+        world=world,
+        rank=rank,
+        stable_ties=True,
+        **kwargs,
+    )
+    torch.cuda.synchronize()
+    return cand
+
+
+@pytest.mark.skipif(
+    is_hip()
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="CUDA cluster candidate top-k (sm90 / sm100)",
+)
+@pytest.mark.parametrize("cluster_size", [2, 4])
+@pytest.mark.parametrize("dist", ["randn", "ties", "dense_top"] + NARROW_DISTRIBUTIONS)
+@torch.inference_mode()
+def test_topk_v2_candidates_cluster_matches_one_block(
+    dist: str, cluster_size: int
+) -> None:
+    k, world, rank = 2048, 8, 3
+    lens = [65536, 40000, 16385, 12000, 8193, 4097, 2049, 2048, 100, 0]
+    width = max(lens) + 64
+    torch.manual_seed(len(dist) * 31 + cluster_size)
+    if dist == "randn":
+        scores = torch.randn(len(lens), width, device="cuda")
+    elif dist == "ties":
+        scores = torch.randint(0, 200, (len(lens), width), device="cuda").float() / 8
+    elif dist == "dense_top":
+        scores = 10 + 0.3 * torch.randn(len(lens), width, device="cuda")
+    else:
+        scores = _single_bin_scores(dist, len(lens), width, "cuda")
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    ref = _candidate_sets(scores, seq_lens, k, world, rank)
+    for floor in (0, 16384):
+        got = _candidate_sets(
+            scores,
+            seq_lens,
+            k,
+            world,
+            rank,
+            cluster_size=cluster_size,
+            cluster_floor=floor,
+        )
+        for row, n in enumerate(lens):
+            msg = (dist, floor, row, n)
+            got_pos, got_order = got[row, :, 1].sort()
+            valid = got_pos >= 0
+            assert int(valid.sum()) == min(n, k), msg
+            local = (got_pos[valid] - rank) // world
+            assert bool((local >= 0).all() and (local < n).all()), msg
+            assert local.unique().numel() == local.numel(), msg
+            assert torch.equal(
+                got[row, got_order[valid], 0],
+                scores[row, local.long()].view(torch.int32),
+            ), msg
+            assert bool((got[row, got_order[~valid], 0] == 0).all()), msg
+            if n == 0:
+                continue
+            want = scores[row, :n].topk(min(n, k)).values
+            kth_copies = int((scores[row, :n] == want[-1]).sum())
+            if n > k and kth_copies > k:
+                assert torch.equal(
+                    scores[row, local.long()].sort(descending=True).values, want
+                ), msg
+            else:
+                want_pos, _ = ref[row, :, 1].sort()
+                assert torch.equal(got_pos, want_pos), msg
+
+
+# --- sampled-threshold DCP candidates (CUDA) ----------------------------------
+# (length, row_start): rows past 16384 + row_start % 4 take the sampled pass, the
+# rest the one-block paths of the same kernel.
+SAMPLED_ROWS = [
+    (200000, 0),
+    (131075, 1),
+    (65537, 2),
+    (16385, 3),
+    (16384, 0),
+    (16384, 2),
+    (9000, 5),
+    (2049, 6),
+    (2048, 7),
+    (100, 9),
+]
+SAMPLED_DISTRIBUTIONS = [
+    "randn",
+    "skewed",
+    "late_block",
+    "neg_inf_tail",
+    "ties",
+    "dense_top",
+    "neg_inf",
+    "planted",
+] + NARROW_DISTRIBUTIONS
+# every sampled row is redone: too few scores reach theta (planted), or the row has
+# one value (all_equal, or tiny: one fp32 slice), or theta is -inf (neg_inf)
+SAMPLED_ALL_REDONE = {"neg_inf", "planted", "tiny", "all_equal"}
+SAMPLED_NONE_REDONE = {"randn", "skewed", "late_block", "neg_inf_tail"}
+
+
+def _sampled_scores(dist, k, rows, width, g):
+    if dist in NARROW_DISTRIBUTIONS:
+        return _single_bin_scores(dist, len(rows), width, "cuda")
+    x = torch.randn(len(rows), width, generator=g, device="cuda")
+    if dist == "skewed":
+        return torch.exp(2 * x)
+    if dist == "ties":
+        return torch.randint(0, 200, x.shape, generator=g, device="cuda").float() / 8
+    if dist == "dense_top":
+        return 10 + 0.3 * x
+    for i, (n, start) in enumerate(rows):
+        window = x[i, start : start + n]
+        if dist == "late_block":  # the whole top-k in one contiguous block
+            window[-3000:] += 3
+        elif dist == "neg_inf_tail":
+            window[n // 2 :] = float("-inf")
+        elif dist == "neg_inf":  # fewer finite scores than k: the cut is among -inf
+            window[k // 2 :] = float("-inf")
+        elif dist == "planted":  # k // 4 top scores, all on the sampled vectors
+            pos = torch.arange(n, device="cuda")
+            on = pos[((pos + start % 4) // 4) % 16 < 2]
+            pick = on[torch.randperm(on.numel(), generator=g, device="cuda")[: k // 4]]
+            window[pick] = 100 + torch.rand(pick.numel(), generator=g, device="cuda")
+    return x
+
+
+def _dcp_candidates(scores, seq_lens, k, **kwargs):
+    cand = torch.full(
+        (scores.shape[0], k, 2), -7, dtype=torch.int32, device=scores.device
+    )
+    topk_transform_candidates_v2(
+        scores.clone(),
+        seq_lens,
+        out_candidates=cand,
+        world=4,
+        rank=1,
+        cluster_size=0,
+        **kwargs,
+    )
+    torch.cuda.synchronize()
+    return cand
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@pytest.mark.parametrize("stable_ties", [True, False])
+@pytest.mark.parametrize("k", [768, 2048])
+@pytest.mark.parametrize("with_row_starts", [False, True])
+@pytest.mark.parametrize("dist", SAMPLED_DISTRIBUTIONS)
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled(
+    dist: str, with_row_starts: bool, k: int, stable_ties: bool
+) -> None:
+    """The sampled single pass of the DCP candidates selects the exact top-k on every
+    row (with stable ties, the exact path's very set), and redoes on the exact path
+    exactly the rows whose sampled threshold misses: top scores planted on the
+    sampled vectors only, fewer finite scores than k, a row of one value."""
+    rows = [(n, s if with_row_starts else 0) for n, s in SAMPLED_ROWS]
+    width = (max(n + s for n, s in rows) + 3) // 4 * 4
+    seed = SAMPLED_DISTRIBUTIONS.index(dist) * 10007 + k
+    torch.manual_seed(seed)
+    scores = _sampled_scores(
+        dist, k, rows, width, torch.Generator(device="cuda").manual_seed(seed)
+    )
+    seq_lens = torch.tensor([n for n, _ in rows], dtype=torch.int32, device="cuda")
+    starts = (
+        torch.tensor([s for _, s in rows], dtype=torch.int32, device="cuda")
+        if with_row_starts
+        else None
+    )
+    redone = torch.zeros(1, dtype=torch.int32, device="cuda")
+    ref = _dcp_candidates(
+        scores, seq_lens, k, row_starts=starts, stable_ties=stable_ties
+    )
+    got = _dcp_candidates(
+        scores,
+        seq_lens,
+        k,
+        row_starts=starts,
+        stable_ties=stable_ties,
+        sampled=True,
+        overflow_rows=redone,
+    )
+
+    sampled_rows = sum(n > k and n + s % 4 > 16384 for n, s in rows)
+    if dist in SAMPLED_ALL_REDONE:
+        assert int(redone) == sampled_rows, (int(redone), sampled_rows)
+    elif dist in SAMPLED_NONE_REDONE:
+        assert int(redone) == 0, int(redone)
+    _assert_sampled_rows(scores, rows, got, ref, k, stable_ties, dist)
+
+
+def _assert_sampled_rows(scores, rows, got, ref, k, stable_ties, tag):
+    for row, (n, start) in enumerate(rows):
+        msg = (tag, k, row, n, start)
+        window = scores[row, start : start + n]
+        pos, order = got[row, :, 1].long().sort()
+        valid = pos >= 0
+        assert int(valid.sum()) == min(n, k), msg
+        local = (pos[valid] - 1) // 4
+        assert bool((local >= 0).all() and (local < n).all()), msg
+        assert local.unique().numel() == local.numel(), msg
+        assert torch.equal(
+            got[row, order[valid], 0], window[local].view(torch.int32)
+        ), msg
+        assert bool((got[row, order[~valid], 0] == 0).all()), msg
+        want = window.topk(min(n, k)).values
+        assert torch.equal(window[local].sort(descending=True).values, want), msg
+        # past the 2048-entry tie buffer, which equal scores the exact path keeps is not defined
+        if stable_ties and int((window == want[-1]).sum()) <= 2048:
+            stable = torch.sort(-window, stable=True).indices[: min(n, k)].sort().values
+            assert torch.equal(local, stable), msg
+            assert torch.equal(pos, ref[row, :, 1].long().sort().values), msg
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@pytest.mark.parametrize("min_len", [0, 65536])
+@pytest.mark.parametrize("dist", ["randn", "all_equal"])
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled_min_len(dist: str, min_len: int) -> None:
+    """Rows up to ``sampled_min_len`` keep the exact path and longer ones take the sampled
+    pass, each with the exact set; on all-equal rows every sampled row is redone, so the
+    redo count names exactly the rows dispatched to it."""
+    k = 2048
+    lens = [200000, 98304, 65537, 65536, 65535, 40000, 16385, 9000, 100]
+    rows = [(n, i % 4) for i, n in enumerate(lens)]
+    width = (max(n + s for n, s in rows) + 3) // 4 * 4
+    torch.manual_seed(min_len + len(dist))
+    if dist == "randn":
+        scores = torch.randn(len(rows), width, device="cuda")
+    else:
+        scores = _single_bin_scores(dist, len(rows), width, "cuda")
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    starts = torch.tensor([s for _, s in rows], dtype=torch.int32, device="cuda")
+    redone = torch.zeros(1, dtype=torch.int32, device="cuda")
+    ref = _dcp_candidates(scores, seq_lens, k, row_starts=starts, stable_ties=True)
+    got = _dcp_candidates(
+        scores,
+        seq_lens,
+        k,
+        row_starts=starts,
+        stable_ties=True,
+        sampled=True,
+        sampled_min_len=min_len,
+        overflow_rows=redone,
+    )
+    sampled_rows = sum(n > min_len and n + s % 4 > 16384 for n, s in rows)
+    assert int(redone) == (sampled_rows if dist == "all_equal" else 0), int(redone)
+    _assert_sampled_rows(scores, rows, got, ref, k, True, (dist, min_len))
+
+
+def _lpt_map(seq_lens):
+    rows = seq_lens.shape[0]
+    row_map = torch.full((1 + rows + 3,), -5, dtype=torch.int32, device="cuda")
+    topk_lpt_row_map(seq_lens, row_map)
+    torch.cuda.synchronize()
+    lens = seq_lens.tolist()
+    want = sorted(range(rows), key=lambda r: (-lens[r], r))
+    assert int(row_map[0]) == rows, "row map does not carry its row count"
+    assert row_map[1 : 1 + rows].tolist() == want, "row map is not longest-first"
+    assert row_map[1 + rows :].tolist() == [-5] * 3, "row map wrote past its rows"
+    return row_map
+
+
+def _lpt_case(rows, dist, k, seed):
+    width = (max(n + s for n, s in rows) + 3) // 4 * 4
+    torch.manual_seed(seed)
+    scores = _sampled_scores(
+        dist, k, rows, width, torch.Generator(device="cuda").manual_seed(seed)
+    )
+    seq_lens = torch.tensor([n for n, _ in rows], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([s for _, s in rows], dtype=torch.int32, device="cuda")
+    ref = _dcp_candidates(scores, seq_lens, k, row_starts=starts, stable_ties=True)
+    row_map = _lpt_map(seq_lens) if len(rows) <= 1024 else None
+    redone = [torch.zeros(1, dtype=torch.int32, device="cuda") for _ in range(2)]
+    off, on = (
+        _dcp_candidates(
+            scores,
+            seq_lens,
+            k,
+            row_starts=starts,
+            stable_ties=True,
+            sampled=True,
+            overflow_rows=redone[lpt],
+            lpt_row_map=row_map if lpt else None,
+        )
+        for lpt in (0, 1)
+    )
+    assert int(redone[1]) == int(redone[0]), (int(redone[1]), int(redone[0]))
+    return scores, ref, off, on
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@pytest.mark.parametrize("with_row_starts", [False, True])
+@pytest.mark.parametrize("dist", ["randn", "ties", "planted", "all_equal"])
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled_lpt(dist: str, with_row_starts: bool) -> None:
+    """lpt_row_map launches the blocks longest row first: on shuffled rows with repeated
+    lengths (the map ranks ties by row index), every row keeps the exact set and the same
+    rows are redone."""
+    k = 2048
+    base = SAMPLED_ROWS + [(65537, 1), (16385, 0), (200000, 3), (100, 0)]
+    perm = torch.randperm(
+        len(base), generator=torch.Generator().manual_seed(7)
+    ).tolist()
+    rows = [(base[i][0], base[i][1] if with_row_starts else 0) for i in perm]
+    scores, ref, _, on = _lpt_case(rows, dist, k, 31 + len(dist))
+    _assert_sampled_rows(scores, rows, on, ref, k, True, (dist, "lpt"))
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@pytest.mark.parametrize("num_rows", [300, 1024, 1025])
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled_lpt_rows(num_rows: int) -> None:
+    """Every row mapped once at 300 and 1024 rows, and past 1024 rows (no map) the launch
+    keeps its order: same sets either way."""
+    k = 2048
+    g = torch.Generator().manual_seed(num_rows)
+    hi = 140000 if num_rows <= 300 else 20000
+    lens = torch.randint(100, hi, (num_rows,), generator=g).tolist()
+    rows = [(n, i % 4) for i, n in enumerate(lens)]
+    scores, ref, off, on = _lpt_case(rows, "randn", k, num_rows)
+    for row in range(num_rows):
+        assert torch.equal(on[row, :, 1].sort().values, off[row, :, 1].sort().values), (
+            num_rows,
+            row,
+        )
+    _assert_sampled_rows(scores, rows[:40], on, ref, k, True, ("lpt", num_rows))
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled_lpt_graph_replay() -> None:
+    """The row map kernel and the LPT top-k captured in one CUDA graph: each replay maps the
+    lengths in the device buffer at replay time (changed in place between replays, the longest
+    row moving), so every replay selects that replay's exact sets."""
+    k, rows = 2048, 300
+    width = 140000 + 4
+    scores = torch.empty((rows, width), device="cuda")
+    seq_lens = torch.empty(rows, dtype=torch.int32, device="cuda")
+    row_map = torch.zeros(1 + rows, dtype=torch.int32, device="cuda")
+    cand = torch.empty((rows, k, 2), dtype=torch.int32, device="cuda")
+
+    def fill(seed):
+        g = torch.Generator().manual_seed(seed)
+        lens = torch.randint(100, 140000, (rows,), generator=g)
+        lens[seed % rows] = 140000  # the longest row moves between inputs
+        seq_lens.copy_(lens.to(torch.int32))
+        scores.copy_(
+            torch.randn(
+                rows,
+                width,
+                generator=torch.Generator(device="cuda").manual_seed(seed),
+                device="cuda",
+            )
+        )
+        return [(int(n), 0) for n in lens]
+
+    def call():
+        topk_lpt_row_map(seq_lens, row_map)
+        topk_transform_candidates_v2(
+            scores,
+            seq_lens,
+            out_candidates=cand,
+            world=4,
+            rank=1,
+            cluster_size=0,
+            stable_ties=True,
+            sampled=True,
+            lpt_row_map=row_map,
+        )
+
+    fill(1)
+    call()  # compile outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    for seed in (2, 3, 4):
+        lens_rows = fill(seed)
+        snap = scores.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        want = sorted(range(rows), key=lambda r: (-lens_rows[r][0], r))
+        assert row_map.tolist() == [rows] + want, seed
+        ref = _dcp_candidates(snap, seq_lens, k, stable_ties=True)
+        _assert_sampled_rows(
+            snap, lens_rows[:40], cand, ref, k, True, ("lpt-graph", seed)
+        )
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA sampled candidate top-k")
+@pytest.mark.parametrize("case", ["other_rows", "never_built", "out_of_range"])
+@torch.inference_mode()
+def test_topk_v2_candidates_sampled_lpt_foreign_map(case: str) -> None:
+    """A map built for another row count (a forward that skipped the step's map), one never
+    built (zero), or one whose only out-of-range entry sits on the block of that very row:
+    every launch keeps the exact sets."""
+    k = 2048
+    g = torch.Generator().manual_seed(11)
+    lens = torch.randint(100, 120000, (288,), generator=g).tolist()
+    rows = [(n, 0) for n in lens]
+    scores, ref, off, _ = _lpt_case(rows, "randn", k, 288)
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    if case == "other_rows":  # built for 250 rows
+        row_map = torch.zeros(1 + len(rows), dtype=torch.int32, device="cuda")
+        topk_lpt_row_map(seq_lens[:250].flip(0).contiguous(), row_map)
+    elif case == "never_built":
+        row_map = torch.zeros(1 + len(rows), dtype=torch.int32, device="cuda")
+    else:  # the identity map with block 7's entry out of range: block 7 runs row 7 anyway
+        row_map = torch.arange(-1, len(rows), dtype=torch.int32, device="cuda")
+        row_map[0] = len(rows)
+        row_map[1 + 7] = len(rows) + 5
+    got = _dcp_candidates(
+        scores, seq_lens, k, stable_ties=True, sampled=True, lpt_row_map=row_map
+    )
+    for row in range(len(rows)):
+        assert torch.equal(
+            got[row, :, 1].sort().values, off[row, :, 1].sort().values
+        ), (case, row)
+    _assert_sampled_rows(scores, rows[:40], got, ref, k, True, ("lpt-foreign", case))
 
 
 @pytest.mark.skipif(not is_hip(), reason="ROCm split path")

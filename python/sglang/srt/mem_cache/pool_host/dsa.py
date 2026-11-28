@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
@@ -15,6 +15,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -144,6 +145,9 @@ class DSAIndexerPoolHost(HostKVCache):
     """Host-side DSA index buffers only. Slot layout matches the anchor MLA host pool."""
 
     device_pool: DSATokenToKVPool
+    # Grid cap of the host-to-device load kernel (SGLANG_HICACHE_LOAD_BLOCK_QUOTA);
+    # None keeps the kernel default.
+    _load_block_quota: Optional[int] = None
 
     def __init__(
         self,
@@ -169,6 +173,8 @@ class DSAIndexerPoolHost(HostKVCache):
         device_pool = decl.device_pool
         self.device_pool = device_pool
         self.page_size = anchor_host.page_size
+        self.dcp_size = anchor_host.dcp_size
+        self.dcp_rank = anchor_host.dcp_rank
         self.layout = anchor_host.layout
         self.pin_memory = pin_memory
         self.device = device
@@ -204,6 +210,7 @@ class DSAIndexerPoolHost(HostKVCache):
 
         self.can_use_jit = False
         self.can_use_write_back_jit = False
+        self._load_block_quota = envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA.get() or None
         if is_dummy:
             self.index_k_with_scale_buffer = None
             self.index_k_device_ptrs = None
@@ -356,16 +363,13 @@ class DSAIndexerPoolHost(HostKVCache):
     def _get_indexer_page_indices(self, host_indices, device_indices):
         if host_indices.numel() == 0:
             return host_indices, device_indices
-        if host_indices.numel() % self.page_size != 0:
+        page_size = self.logical_page_size
+        if host_indices.numel() % page_size != 0:
             raise ValueError(
                 "Index buffer transfer expects page-aligned indices for DSA."
             )
-        host_page_indices = (
-            host_indices.reshape(-1, self.page_size)[:, 0] // self.page_size
-        )
-        device_page_indices = (
-            device_indices.reshape(-1, self.page_size)[:, 0] // self.page_size
-        )
+        host_page_indices = host_indices.reshape(-1, page_size)[:, 0] // page_size
+        device_page_indices = device_indices.reshape(-1, page_size)[:, 0] // page_size
         return host_page_indices, device_page_indices
 
     if _is_xpu:
@@ -401,6 +405,11 @@ class DSAIndexerPoolHost(HostKVCache):
         )
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
         if use_kernel:
+            quota = (
+                {"block_quota": self._load_block_quota}
+                if self._load_block_quota
+                else {}
+            )
             if self.layout == "layer_first":
                 transfer_kv_per_layer_mla(
                     src=self.index_k_with_scale_buffer[host_layer_id],
@@ -408,6 +417,7 @@ class DSAIndexerPoolHost(HostKVCache):
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     item_size=self.indexer_page_stride_size,
+                    **quota,
                 )
             elif self.layout == "page_first":
                 transfer_kv_per_layer_mla_pf_lf(
@@ -418,6 +428,7 @@ class DSAIndexerPoolHost(HostKVCache):
                     layer_id=host_layer_id,
                     item_size=self.indexer_page_stride_size,
                     src_layout_dim=self.indexer_layout_dim,
+                    **quota,
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
@@ -585,8 +596,13 @@ class DSAIndexerPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    def _storage_page_number(self, index: int) -> int:
+        # L3 indices are logical slots; the indexer buffer holds one physical
+        # page per logical page on each DCP rank.
+        return self._storage_page_index(index) // self.page_size
+
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
-        page_idx = int(index) // self.page_size
+        page_idx = self._storage_page_number(index)
         if self.layout == "layer_first":
             data_page = self.index_k_with_scale_buffer[:, page_idx : page_idx + 1, :]
         elif self.layout in ["page_first", "page_first_direct"]:
@@ -606,7 +622,7 @@ class DSAIndexerPoolHost(HostKVCache):
         ).flatten()
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        page_idx = int(index) // self.page_size
+        page_idx = self._storage_page_number(index)
         if self.layout == "layer_first":
             self.index_k_with_scale_buffer[:, page_idx : page_idx + 1, :] = (
                 data_page.reshape(
@@ -629,7 +645,7 @@ class DSAIndexerPoolHost(HostKVCache):
 
     def get_page_buffer_meta(self, indices):
         """Meta data for zero-copy storage I/O."""
-        assert len(indices) % self.page_size == 0
+        assert len(indices) % self.logical_page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(f"Unsupported layout: {self.layout}")
         ptr_list = []
@@ -638,8 +654,8 @@ class DSAIndexerPoolHost(HostKVCache):
             self.layer_num * self.indexer_page_stride_size * self.indexer_dtype.itemsize
         )
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
-        for i in range(0, len(indices), self.page_size):
-            page_index = int(indices[i]) // self.page_size
+        for i in range(0, len(indices), self.logical_page_size):
+            page_index = self._storage_page_number(indices[i])
             ptr_list.append(base_ptr + page_index * page_stride_bytes)
         return ptr_list, [page_stride_bytes] * len(ptr_list)
 

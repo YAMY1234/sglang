@@ -25,7 +25,8 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_serving, get_spec
+from sglang.srt.runtime_context import get_serving, get_spec, mamba_checkpoint_grid
+from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -218,12 +219,43 @@ def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     )
 
 
+def peek_uncached_tokens(req: Req, tree_cache: BasePrefixCache) -> Optional[int]:
+    """Uncached tokens req would prefill now, read without changing cache state;
+    None when the cache cannot answer read-only."""
+    token_ids = req.origin_input_ids + req.output_ids
+    cached = tree_cache.peek_prefix_len(_req_radix_key(tree_cache, req, token_ids))
+    if cached is None:
+        return None
+    return max(
+        1, len(token_ids) - min(cached, req._compute_max_prefix_len(len(token_ids)))
+    )
+
+
+def _message_boundary_seqlen(
+    *, token_ids: array, state_len: int, grid: int
+) -> Optional[int]:
+    """SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS: the grid depth just past the last
+    boundary token beyond the usable state, kept MIN_GAP below the input end."""
+    end = (len(token_ids) - envs.SGLANG_MAMBA_BRANCH_HEAD_MIN_GAP.get()) // grid * grid
+    if end - grid <= state_len:
+        return None
+    # A state at depth (pos + 1) // grid * grid must stay strictly below end.
+    tail = np.asarray(token_ids[state_len : end - 1], dtype=np.int64)
+    ids = [int(t) for t in envs.SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS.get()]
+    hits = np.flatnonzero(np.isin(tail, ids))
+    if not len(hits):
+        return None
+    depth = (state_len + int(hits[-1]) + 1) // grid * grid
+    return depth if depth > state_len else None
+
+
 def match_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
     token_ids: Optional[array] = None,
     *,
     cow_mamba: bool = False,
+    full_kv_only: bool = False,
     max_prefix_len: Optional[int] = None,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
@@ -235,11 +267,31 @@ def match_kv_cache(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
             cow_mamba=cow_mamba,
             req=req,
+            full_kv_only=full_kv_only,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
+        )
+    # Every branch-point state (split cut, tracked fork checkpoint) keys off this
+    # field, so dropping a shallow one here drops all of them.
+    branching_seqlen = match_result.mamba_branching_seqlen
+    if (
+        branching_seqlen is not None
+        and branching_seqlen < envs.SGLANG_MAMBA_BRANCH_TRACK_MIN_TOKENS.get()
+    ):
+        match_result = match_result._replace(mamba_branching_seqlen=None)
+    if (
+        match_result.mamba_branching_seqlen is None
+        and envs.SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS.get()
+    ):
+        match_result = match_result._replace(
+            mamba_branching_seqlen=_message_boundary_seqlen(
+                token_ids=token_ids,
+                state_len=match_result.device_prefix_len + match_result.host_hit_length,
+                grid=mamba_checkpoint_grid(tree_cache.page_size),
+            )
         )
     req.prefix_len = match_result.device_prefix_len
     (
@@ -260,6 +312,8 @@ def match_kv_cache(
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
+    req.full_kv_hit_length = match_result.full_kv_hit_length
+    req.full_kv_end_node = match_result.last_visited_node_id
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
@@ -318,14 +372,17 @@ def _evict_until_allocatable(
             return total
 
 
-def dsv4_needs_rebootstrap(
+def retraction_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
+    from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    pool = token_to_kv_pool_allocator.get_kvcache()
-    # No DeepSeek-V4 pool keeps a host copy of a request's KV; the prefill recomputes it.
-    return isinstance(pool, DeepSeekV4TokenToKVPool)
+    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
+    # retracted request's KV, so the prefill recomputes it.
+    return isinstance(
+        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
+    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
 
 
 def backup_kv_cache(
@@ -339,7 +396,7 @@ def backup_kv_cache(
     the caller aborts it."""
     if backend == "none":
         return False
-    if dsv4_needs_rebootstrap(token_to_kv_pool_allocator):
+    if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
         if req.multimodal_inputs is not None:
             # The recompute payload carries token ids only; images would be lost.
             return False
@@ -418,6 +475,10 @@ def discard_kv_cache_backup(
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    draft_ring = get_draft_kv_ring()
+    if draft_ring is not None and req.kv.req_pool_idx is not None:
+        # A pending draft KV unstage of this row has no request left to serve.
+        draft_ring.forget_request(int(req.kv.req_pool_idx))
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:

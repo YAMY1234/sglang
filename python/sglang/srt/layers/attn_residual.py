@@ -22,6 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -142,12 +143,16 @@ def _score_kernel(
     for h0 in tl.static_range(0, H, BLOCK_H):
         offs_h = h0 + tl.arange(0, BLOCK_H)
         if j < NVB:
-            v = tl.load(bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h).to(
-                tl.float32
-            )
+            v = tl.load(
+                bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h,
+                mask=offs_h < H,
+                other=0,
+            ).to(tl.float32)
         else:
-            v = tl.load(prefix_ptr + pid_t * stride_pm + offs_h).to(tl.float32)
-        cw = tl.load(cw_ptr + offs_h)
+            v = tl.load(
+                prefix_ptr + pid_t * stride_pm + offs_h, mask=offs_h < H, other=0
+            ).to(tl.float32)
+        cw = tl.load(cw_ptr + offs_h, mask=offs_h < H, other=0)
         sumsq += tl.sum(v * v)
         dotv += tl.sum(v * cw)
     rrms = 1.0 / tl.sqrt(sumsq / H + eps)
@@ -160,7 +165,7 @@ def _combine_kernel(
     bank_ptr,
     scores_ptr,  # [T, MAX_ROWS] fp32
     out_ptr,  # [T, H]
-    NVB,
+    NVB: tl.constexpr,
     stride_pm,
     stride_bm,
     stride_bb,
@@ -191,7 +196,7 @@ def _combine_kernel(
     # Weighted sum for this H chunk
     offs_h = h0 + tl.arange(0, BLOCK_H)
     acc = tl.zeros([BLOCK_H], tl.float32)
-    for j in range(0, NVB + 1):
+    for j in tl.static_range(0, NVB + 1):
         if j < NVB:
             v = tl.load(bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h).to(
                 tl.float32
@@ -244,7 +249,7 @@ def _mix_fused(
         bank.stride(1),
         scores.stride(0),
         H=H,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=min(triton.next_power_of_2(H), 8192),
         num_warps=8,
     )
 
@@ -440,6 +445,24 @@ def _aggregate(
     return _aggregate_fused(prefix_sum, bank, nvb, score_proj, score_norm, out_norm)
 
 
+@triton.jit
+def _copy_rows_pitched_kernel(dst_ptr, src_ptr, row_elems, dst_stride, src_stride, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < row_elems
+    tl.store(dst_ptr + row * dst_stride + offs, tl.load(src_ptr + row * src_stride + offs, mask=mask), mask=mask)
+
+
+def copy_rows_pitched(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """dst[r, :] = src[r, :] for 2D views with unit-stride rows; torch's copy_ into a pitched destination falls back to
+    a scalar elementwise kernel (about 1.3 TB/s on a K3 bank)."""
+    rows, row_elems = src.shape
+    block = 4096
+    _copy_rows_pitched_kernel[(rows, triton.cdiv(row_elems, block))](
+        dst, src, row_elems, dst.stride(0), src.stride(0), BLOCK=block
+    )
+
+
 class AttnResidual:
     """Snapshot bank + aggregation of one K3 attention-residual stream,
     backed by the capability-dispatched kernels above.
@@ -465,7 +488,18 @@ class AttnResidual:
         self.written_on_slice = False
         if block_residual is not None:  # inherited from the previous PP rank
             self.num_valid_blocks = block_residual.size(1)
-            self.block_residual[:, : self.num_valid_blocks, :].copy_(block_residual)
+            dst = self.block_residual[:, : self.num_valid_blocks, :]
+            if (
+                envs.SGLANG_ATTN_RES_FAST_INHERIT.get()
+                and block_residual.is_cuda
+                and block_residual.is_contiguous()
+                and block_residual.numel() > 0
+            ):
+                copy_rows_pitched(
+                    dst.view(num_tokens, -1), block_residual.view(num_tokens, -1)
+                )
+            else:
+                dst.copy_(block_residual)
 
     def write(self, prefix_sum: torch.Tensor, rows: Optional[slice] = None) -> None:
         """Snapshot the pre-attention prefix into the next bank row.

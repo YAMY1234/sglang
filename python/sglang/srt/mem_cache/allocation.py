@@ -172,6 +172,15 @@ def alloc_token_slots(
     return out_cache_loc
 
 
+def paged_extend_num_tokens(prefix_lens, seq_lens, page_size: int) -> int:
+    """Pool tokens a paged extend takes: each request fills its partial last
+    page, then takes whole new pages (``alloc_extend``'s page count)."""
+    return page_size * sum(
+        max(-(-seq // page_size) - -(-prefix // page_size), 0)
+        for prefix, seq in zip(prefix_lens, seq_lens)
+    )
+
+
 def alloc_paged_token_slots_extend(
     tree_cache: BasePrefixCache,
     prefix_lens: torch.Tensor,
@@ -315,9 +324,14 @@ def ensure_mamba_capacity(
 
     # Byte-coordinated for the shared allocator; plain free slots otherwise.
     allocator = req_to_token_pool.mamba_allocator
-    supports_mamba = tree_cache is not None and tree_cache.supports_mamba()
+    # Only a tree that holds Mamba states can give slots back.
+    tree_holds_mamba = (
+        tree_cache is not None
+        and tree_cache.supports_mamba()
+        and not getattr(tree_cache, "request_mamba_only", False)
+    )
     available = allocator.schedulable_available_size()
-    if available < needed and supports_mamba:
+    if available < needed and tree_holds_mamba:
         tree_cache.evict_for_alloc(
             EvictParams(num_tokens=0, mamba_num=needed - available)
         )

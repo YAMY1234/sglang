@@ -1038,6 +1038,10 @@ class ReqKvInfo:
 class Req(ReqDllmMixin):
     """The input and output status of a request."""
 
+    # Decode with SGLANG_PD_DECODE_COMPACT_PROMPT: origin_input_ids holds zeros
+    # before the prompt's last tokens, so nothing may read the rest of it.
+    decode_compact_prompt = False
+
     def __init__(
         self,
         rid: str,
@@ -1237,11 +1241,18 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
+        # Full-KV match regardless of other components, and the tree node it ends at.
+        self.full_kv_hit_length: int = 0
+        self.full_kv_end_node: Optional[Any] = None
         # Total cached prefix length (on-device prefix_len + host_hit_length),
         # capped at the max allowed prefix. Set during prefix matching at schedule
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # Uncached tokens seen by the last prefix match, kept while the request
+        # waits so --pp-min-chunked-prefill-size does not re-match it every
+        # step. None until matched; reset on retraction.
+        self.pp_uncached_hint: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
@@ -2066,6 +2077,7 @@ class Req(ReqDllmMixin):
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.pp_uncached_hint = None
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
@@ -2171,6 +2183,9 @@ class Req(ReqDllmMixin):
         # carries token ``input_ids`` and drops any image/audio/video inputs, so
         # the rebootstrap recompute would not reproduce the original prefix KV
         # for multi-modal requests. Add multi-modal support before enabling it.
+        assert not self.decode_compact_prompt, (
+            "a compact decode prompt cannot be re-prefilled"
+        )
         sp = self.sampling_params
         return {
             "input_ids": [int(x) for x in self.origin_input_ids]
@@ -2296,6 +2311,34 @@ class Req(ReqDllmMixin):
             f"{self.grammar=}, "
             f"{self.sampling_params=})"
         )
+
+
+_BRANCH_TRACK_COUNTS = {
+    "branch_tracked": 0,
+    "branch_tracked_last": 0,
+    "end_preferred": 0,
+    "split_cuts": 0,
+}
+
+
+def count_branch_split_cut() -> None:
+    """An extra prefill forward: an admission cut at the branching point."""
+    _BRANCH_TRACK_COUNTS["split_cuts"] += 1
+
+
+def _count_branch_track(branch_in_forward: bool, prefer_end: bool, last: bool) -> None:
+    """Counts forwards whose branching point competes with the tracked end; logs
+    every 1000 (branch tracked in the input's last forward = end state not cached)."""
+    if not branch_in_forward:
+        return
+    c = _BRANCH_TRACK_COUNTS
+    if prefer_end:
+        c["end_preferred"] += 1
+    else:
+        c["branch_tracked"] += 1
+        c["branch_tracked_last"] += last
+    if (c["branch_tracked"] + c["end_preferred"]) % 1000 == 0:
+        logger.info("Mamba branching track: %s", c)
 
 
 class _MambaRadixCacheV2TrackEntry(NamedTuple):
@@ -3220,17 +3263,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         req.kv.mamba_next_track_idx
                     )
                 )
+            # SGLANG_MAMBA_BRANCH_TRACK_PREFER_END: in the forward that ends the input,
+            # keep the input-end state (what the next turn extends) over the branching point.
+            prefer_end = (
+                envs.SGLANG_MAMBA_BRANCH_TRACK_PREFER_END.get()
+                and seq_end >= len(req.origin_input_ids)
+            )
             if req.mamba_branching_seqlen is not None:
                 # track branching point in this forward if the branching point
                 # is within the current extend batch.
                 branching_seqlen_aligned_mask = (
                     req.mamba_branching_seqlen - req.prefix_len
                 ) % cache_chunk_size == 0
-                if (
+                branch_in_forward = (
                     req.mamba_branching_seqlen > req.prefix_len
                     and req.mamba_branching_seqlen < mamba_track_seqlen
                     and branching_seqlen_aligned_mask
-                ):
+                )
+                _count_branch_track(
+                    branch_in_forward,
+                    prefer_end,
+                    last=seq_end >= len(req.origin_input_ids),
+                )
+                if branch_in_forward and not prefer_end:
                     # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                     # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                     # See _force_track_h() for more details.

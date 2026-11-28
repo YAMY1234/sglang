@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 namespace sglang {
@@ -68,6 +69,13 @@ static_assert(kMinWavesPerSimd > 0, "kBlockSize must cover at least one wave per
 // topk_small_batch_cluster_kernel shadows kOccupancy with its own template
 // parameter and CLUSTER_TOPK_KERNEL relies on that, so leave the CUDA spelling.
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
+#endif
+// The sampled kernel asks for one block per SM where that is all an SM holds: no residency lost, and its
+// 8-deep collect gets up to 64 registers.
+#if defined(USE_ROCM)
+#define SAMPLED_TOPK_KERNEL TOPK_KERNEL
+#else
+#define SAMPLED_TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, SGL_TOPK_ONE_CTA_PER_SM ? 1 : kOccupancy)
 #endif
 
 /// Metadata tensor rows (each 8 B / 2 int32). Row 0 is the global plan result;
@@ -244,6 +252,51 @@ SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const 
   });
 }
 
+using RaggedSmem = impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem>;
+
+/**
+ * \brief Non-trivial (`seq_len > topk`) selection of the ragged window
+ * `score[row_start : row_start + seq_len]`: writes each selected column plus
+ * `offset` into `out`. The head mask is explained at `topk_ragged_kernel`.
+ */
+template <bool kPDL>
+SGL_DEVICE void ragged_window_topk(
+    float* score,
+    const uint32_t row_start,
+    const uint32_t seq_len,
+    const uint32_t topk,
+    int32_t* out,
+    const int32_t offset,
+    RaggedSmem* smem) {
+  constexpr uint32_t kVecSize = impl::TopKStreaming::kVecSize;
+  const auto rem = row_start % kVecSize;
+  if (rem != 0) {
+    // The mask has to land after the indexer has retired
+    // Otherwise it may be accidentally overwritten by DG upstream
+    device::PDLWaitPrimary<kPDL>();
+    static_assert(kVecSize <= kBlockSize, "not enough threads ");
+    if (const auto tx = threadIdx.x; tx < rem) {
+      score[row_start - rem + tx] = impl::padding_value();
+    }
+  }
+  using device::topk::broadcast;
+  const auto problem = TopKProblem{
+      .in = score + (row_start - rem),
+      .out = out,
+      .topk = topk,
+      .seq_len = seq_len + rem,
+      .bias = broadcast(offset - static_cast<int32_t>(rem)),
+      .input_start = broadcast(rem),
+  };
+  if (problem.seq_len <= Register2::kMaxSeqLen) {
+    Register2::forward<kPDL>(problem, smem);
+  } else if (problem.seq_len <= Register4::kMaxSeqLen) {
+    Register4::forward<kPDL>(problem, smem);
+  } else {
+    Streaming::forward<kPDL>(problem, smem);
+  }
+}
+
 /**
  * \brief Ragged (prefill) top-k: select inside a per-row window, emit indices
  * rebased onto the flattened KV.
@@ -274,7 +327,6 @@ SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const 
 template <bool kPDL>
 TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams params) {
   device::enable_smem_spilling();
-  constexpr uint32_t kVecSize = impl::TopKStreaming::kVecSize;
   const auto bx = blockIdx.x;
   // issue all metadata prefetch ahead of time
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
@@ -291,34 +343,9 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
     return;
   }
 
-  const auto rem = row_start % kVecSize;
+  __shared__ RaggedSmem smem;
   const auto score = params.scores + bx * params.score_stride;
-  if (rem != 0) {
-    // The mask has to land after the indexer has retired
-    // Otherwise it may be accidentally overwritten by DG upstream
-    device::PDLWaitPrimary<kPDL>();
-    static_assert(kVecSize <= kBlockSize, "not enough threads ");
-    if (const auto tx = threadIdx.x; tx < rem) {
-      score[row_start - rem + tx] = impl::padding_value();
-    }
-  }
-  using device::topk::broadcast;
-  const auto problem = TopKProblem{
-      .in = score + (row_start - rem),
-      .out = out,
-      .topk = topk,
-      .seq_len = seq_len + rem,
-      .bias = broadcast(offset - static_cast<int32_t>(rem)),
-      .input_start = broadcast(rem),
-  };
-  __shared__ impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem> smem;
-  if (problem.seq_len <= Register2::kMaxSeqLen) {
-    Register2::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= Register4::kMaxSeqLen) {
-    Register4::forward<kPDL>(problem, &smem);
-  } else {
-    Streaming::forward<kPDL>(problem, &smem);
-  }
+  ragged_window_topk<kPDL>(score, row_start, seq_len, topk, out, offset, &smem);
   // PDL trigger secondary at the end the block typically has no use, so ignore it
 }
 
@@ -353,8 +380,6 @@ struct TopKRaggedKpoolParams {
     return transform;
   }
 };
-
-using RaggedSmem = impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Smem>;
 
 // Writes `score` in place: the <= 3 columns ahead of an unaligned window are masked, as in topk_ragged_kernel.
 template <bool kPDL, TopKMode kMode>
@@ -425,9 +450,264 @@ TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoo
       &smem);
 }
 
-#ifdef USE_ROCM
-// Only the ROCm DSA prefill emits this layout today, so CUDA/XPU builds stay
-// unchanged. Nothing below is AMD-specific; the guard can be dropped later.
+/// Candidates for a distributed top-k merge (DSA decode context parallel): the
+/// row's top-k as (fp32 score bits, global position) int32 pairs, where local
+/// position l on rank `cand_rank` is global position `l * cand_world + cand_rank`.
+/// With `cand_page_bits` b > 0, pages of 2^b tokens interleave across ranks instead.
+struct TopKCandidatesParams {
+  float* __restrict__ scores;  // NOTE: may write, as for the ragged layout
+  const int32_t* __restrict__ seq_lens;
+  const int32_t* __restrict__ row_starts;  // null => every window starts at 0
+  int32_t* __restrict__ candidates;        // [rows, topk, 2]
+  int64_t score_stride;
+  uint32_t topk;
+  int32_t cand_world;
+  int32_t cand_rank;
+  uint32_t static_cluster_floor;  // cluster variant only: longer rows split across a cluster
+  int32_t cand_page_bits;
+  int32_t* overflow_rows;  // nullable: rows the cluster (tie buffer) or sampled variant redoes
+  // Push variant only (DSA DCP decode merge, dsa/dcp_topk_merge.cuh): the row's
+  // entries go straight to its candidate block on every rank, not to `candidates`.
+  uint64_t* push_mc = nullptr;                 // multicast address of the merge buffer
+  const int64_t* push_counters = nullptr;      // [push_max_rows] merge calls per row slot
+  int64_t push_slot = 0;                       // entries per row slot
+  int32_t push_max_rows = 0;
+  uint32_t sampled_min_len = 0;  // sampled variant only: rows up to this length stay on the exact path
+  const int32_t* row_map = nullptr;  // kLpt: [1 + rows] {rows built for, the row each block runs} (lpt_row_map_kernel)
+  int64_t* lpt_trace = nullptr;      // bench only, kTrace: [rows, 16] per block, see topk_candidates_sampled_kernel
+  // Push, owner mode (kOwner): [cand_world] each rank's merge buffer; row r goes only to rank r % cand_world, and
+  // this rank's own block of every row is also kept in its own buffer for the merge's output step.
+  const int64_t* push_peers = nullptr;
+
+  SGL_DEVICE int32_t global_position(int32_t local) const {
+    const auto b = cand_page_bits;
+    return (((local >> b) * cand_world + cand_rank) << b) | (local & ((1 << b) - 1));
+  }
+};
+
+/// Where a candidate goes: the [rows, topk, 2] tensor, or (kPush) this rank's
+/// candidate block of the row in every rank's merge buffer, as the merge's
+/// tagged 64-bit entry (score bits << 32 | 24-bit position << 8 | call tag).
+/// kOwner: only into the block in the row owner's buffer (rank bx % cand_world), plus a copy in this rank's own.
+template <bool kPush, bool kOwner = false>
+struct CandidateSink {
+  int2* out;
+  uint64_t* push;
+  uint64_t tag;
+  uint64_t* mine = nullptr;  // kOwner, row owned by another rank: this rank's own copy
+
+  SGL_DEVICE static CandidateSink make(const TopKCandidatesParams& params, const uint32_t bx) {
+    if constexpr (kPush) {
+      // the merge kernel of the previous call has finished with this row slot
+      const int64_t c = params.push_counters[bx];
+      const int64_t row_slot = (c & 1) * params.push_max_rows + bx;
+      const int64_t off = row_slot * params.push_slot + static_cast<int64_t>(params.cand_rank) * params.topk;
+      const auto tag = static_cast<uint64_t>(c % 255) + 1;
+      if constexpr (kOwner) {
+        const auto owner = static_cast<int32_t>(bx % static_cast<uint32_t>(params.cand_world));
+        auto* own = reinterpret_cast<uint64_t*>(params.push_peers[params.cand_rank]) + off;
+        if (owner == params.cand_rank) return {nullptr, own, tag, nullptr};
+        return {nullptr, reinterpret_cast<uint64_t*>(params.push_peers[owner]) + off, tag, own};
+      } else {
+        return {nullptr, params.push_mc + off, tag};
+      }
+    } else {
+      return {reinterpret_cast<int2*>(params.candidates) + bx * static_cast<int64_t>(params.topk), nullptr, 0};
+    }
+  }
+
+  SGL_DEVICE void put(uint32_t slot, int32_t score_bits, int32_t pos) const {
+    if constexpr (kPush) {
+      const uint64_t p = pos >= 0 ? static_cast<uint32_t>(pos) : 0xFFFFFFu;
+      const uint64_t e = (static_cast<uint64_t>(static_cast<uint32_t>(score_bits)) << 32) | (p << 8) | tag;
+      if constexpr (kOwner) {
+        asm volatile("st.relaxed.sys.global.b64 [%0], %1;" ::"l"(push + slot), "l"(e) : "memory");
+        if (mine != nullptr) mine[slot] = e;
+      } else {
+#if SGL_ARCH_HOPPER_OR_GREATER
+        asm volatile("multimem.st.relaxed.sys.global.b64 [%0], %1;" ::"l"(push + slot), "l"(e) : "memory");
+#else
+        __trap();
+#endif
+      }
+    } else {
+      out[slot] = make_int2(score_bits, pos);
+    }
+  }
+};
+
+/**
+ * \brief Ragged top-k emitting merge candidates (see TopKCandidatesParams).
+ * \tparam kPDL whether to use PDL to synchronize with the indexer kernel
+ *
+ * The selection is `topk_ragged_kernel`'s (same window handling and tie order),
+ * staged in shared memory; the epilogue then reads each selected score and
+ * writes (score bits, global position), `(0, -1)` padded.
+ */
+template <bool kPDL, bool kPush = false, bool kOwner = false>
+SGL_DEVICE void
+candidates_one_block(const TopKCandidatesParams& params, const uint32_t bx, RaggedSmem* smem, int32_t* s_topk_indices) {
+  const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  const auto row_start = params.row_starts == nullptr ? 0u : params.row_starts[bx];
+  const auto topk = params.topk;
+  const auto score = params.scores + bx * params.score_stride;
+  const auto emit = [&](const CandidateSink<kPush, kOwner>& sink, uint32_t tx, int32_t idx) {
+    sink.put(tx, idx >= 0 ? __float_as_int(score[row_start + idx]) : 0, idx >= 0 ? params.global_position(idx) : -1);
+  };
+
+  if (seq_len <= topk) {
+    device::PDLWaitPrimary<kPDL>();
+    device::PDLTriggerSecondary<kPDL>();
+    const auto sink = CandidateSink<kPush, kOwner>::make(params, bx);
+    for_each_item(topk, [&](uint32_t tx, uint32_t) { emit(sink, tx, tx < seq_len ? static_cast<int32_t>(tx) : -1); });
+    return;
+  }
+
+  ragged_window_topk<kPDL>(score, row_start, seq_len, topk, s_topk_indices, 0, smem);
+  device::PDLTriggerSecondary<kPDL>();
+  __syncthreads();
+  const auto sink = CandidateSink<kPush, kOwner>::make(params, bx);
+  for_each_item(topk, [&](uint32_t tx, uint32_t) { emit(sink, tx, s_topk_indices[tx]); });
+}
+
+template <bool kPDL, bool kPush = false, bool kOwner = false>
+TOPK_KERNEL void topk_candidates_kernel(const __grid_constant__ TopKCandidatesParams params) {
+  device::enable_smem_spilling();
+  __shared__ RaggedSmem smem;
+  __shared__ int32_t s_topk_indices[kMaxTopK];
+  candidates_one_block<kPDL, kPush, kOwner>(params, blockIdx.x, &smem, s_topk_indices);
+}
+
+#if !defined(USE_ROCM)
+using Sampled = impl::TopKSampled;
+
+union SampledCandidatesSmem {
+  struct {
+    RaggedSmem ragged;
+    int32_t staged[kMaxTopK];
+  } exact;  // rows the sampled path does not take, or misses
+  Sampled::Smem sampled;
+};
+static_assert(sizeof(SampledCandidatesSmem) <= 48 * 1024, "static shared memory limit");
+
+/// `candidates_one_block`, except that rows longer than `sampled_min_len` and past the
+/// register paths take the sampled single pass (impl::TopKSampled), falling back to the
+/// exact path when it misses, counted in `overflow_rows`. Same selected set; slot order differs.
+/// kStamp (bench only): stamps[0..6] as Sampled::forward, stamps[7] after the staged slots are emitted.
+template <bool kPDL, bool kPush, bool kStamp = false, bool kOwner = false>
+SGL_DEVICE void candidates_sampled_one_block(
+    const TopKCandidatesParams& params, const uint32_t bx, SampledCandidatesSmem* smem, uint64_t* stamps = nullptr) {
+  constexpr uint32_t kVecSize = impl::TopKStreaming::kVecSize;
+  const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  const auto row_start = params.row_starts == nullptr ? 0u : static_cast<uint32_t>(params.row_starts[bx]);
+  const auto rem = row_start % kVecSize;
+  const auto topk = params.topk;
+  if (seq_len <= topk || seq_len + rem <= Register4::kMaxSeqLen || seq_len <= params.sampled_min_len) {
+    return candidates_one_block<kPDL, kPush, kOwner>(params, bx, &smem->exact.ragged, smem->exact.staged);
+  }
+
+  // the sink reads the merge's row counter, and the head mask must land after the indexer
+  device::PDLWaitPrimary<kPDL>();
+  const auto score = params.scores + bx * params.score_stride;
+  if (threadIdx.x < rem) score[row_start - rem + threadIdx.x] = impl::padding_value();
+  const auto sink = CandidateSink<kPush, kOwner>::make(params, bx);
+  const auto problem = TopKProblem{
+      .in = score + (row_start - rem),
+      .out = nullptr,
+      .topk = topk,
+      .seq_len = seq_len + rem,
+      .bias = -static_cast<int32_t>(rem),
+      .input_start = rem,
+  };
+  uint32_t first_staged = 0;
+  const auto emit_above = [&](uint32_t slot, float val, uint32_t idx) {
+    sink.put(slot, __float_as_int(val), params.global_position(static_cast<int32_t>(idx - rem)));
+  };
+  if (Sampled::template forward<kPDL, decltype(emit_above), kStamp>(
+          problem, &smem->sampled, emit_above, first_staged, stamps)) {
+    __syncthreads();
+    for (uint32_t slot = first_staged + threadIdx.x; slot < topk; slot += kBlockSize) {
+      const auto idx = smem->sampled.staged[slot];
+      sink.put(slot, __float_as_int(score[row_start + idx]), params.global_position(idx));
+    }
+    if constexpr (kStamp) {
+      __syncthreads();
+      Sampled::stamp<kStamp>(stamps, 7);
+    }
+    return;
+  }
+  if (threadIdx.x == 0 && params.overflow_rows != nullptr) atomicAdd(params.overflow_rows, 1);
+  __syncthreads();  // every thread has read n_ge before the exact path reuses the storage
+  candidates_one_block<kPDL, kPush, kOwner>(params, bx, &smem->exact.ragged, smem->exact.staged);
+}
+
+/// LPT row map, once per decode step (lpt_row_map_kernel, one block): row_map[0] = rows, the count it was built
+/// for, and row_map[1 + r] = the r-th longest row (ties by row index), from seq_lens alone. rows <= kBlockSize.
+/// Every DSA layer's candidates top-k of the step reads it.
+__global__ __launch_bounds__(kBlockSize, 1) void lpt_row_map_kernel(
+    const int32_t* __restrict__ seq_lens, int32_t* __restrict__ row_map, const uint32_t rows) {
+  __shared__ uint32_t len[kBlockSize];
+  const auto tx = threadIdx.x;
+  const auto mine = tx < rows ? static_cast<uint32_t>(seq_lens[tx]) : 0u;
+  len[tx] = mine;
+  __syncthreads();
+  if (tx < rows) {
+    uint32_t rank = 0;
+#pragma unroll 4
+    for (uint32_t j = 0; j < rows; ++j) {  // every lane reads the same len[j]: a broadcast
+      const auto l = len[j];
+      rank += (l > mine || (l == mine && j < tx)) ? 1u : 0u;
+    }
+    row_map[1 + rank] = static_cast<int32_t>(tx);
+  }
+  if (tx == 0) row_map[0] = static_cast<int32_t>(rows);
+}
+
+/// LPT order (kLpt): block b runs row params.row_map[1 + b], so on a two-wave launch (one 1024-thread
+/// block per SM) the longest rows start first and the second wave holds the shortest. The map is read
+/// after the PDL wait, so it may come from any earlier kernel of the stream, the one just before
+/// included. A map built for another row count (row_map[0] != rows), or an entry out of range, falls
+/// back to block b running row b: a map that is late or foreign costs the order, never the result.
+/// kTrace (bench only, with kLpt): thread 0 writes {start, row read, the sampled row's 8 phase stamps (0 when the
+/// row takes another path), end, row} into params.lpt_trace [rows, 16];
+/// the production launch uses kTrace = false and carries no timestamp code.
+template <bool kPDL, bool kPush, bool kLpt = false, bool kTrace = false, bool kOwner = false>
+SAMPLED_TOPK_KERNEL void topk_candidates_sampled_kernel(const __grid_constant__ TopKCandidatesParams params) {
+  device::enable_smem_spilling();
+  __shared__ SampledCandidatesSmem smem;
+  static_assert(kLpt || !kTrace);
+  if constexpr (kLpt) {
+    uint64_t t0 = 0, t1 = 0;
+    uint64_t stamps[8] = {};  // kTrace: the phase boundaries of a sampled row (thread 0)
+    if constexpr (kTrace) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    device::PDLWaitPrimary<kPDL>();  // the map's producer is done (candidates_sampled_one_block waits again: a no-op)
+    const auto rows = gridDim.x;
+    const auto built_for = static_cast<uint32_t>(params.row_map[0]);
+    const auto mapped = static_cast<uint32_t>(params.row_map[1 + blockIdx.x]);
+    const auto row = built_for == rows && mapped < rows ? mapped : blockIdx.x;
+    if constexpr (kTrace) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+    candidates_sampled_one_block<kPDL, kPush, kTrace, kOwner>(params, row, &smem, stamps);
+    if constexpr (kTrace) {
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        uint64_t t2;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+        auto* r = params.lpt_trace + 16 * static_cast<int64_t>(blockIdx.x);
+        r[0] = static_cast<int64_t>(t0);
+        r[1] = static_cast<int64_t>(t1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r[2 + k] = static_cast<int64_t>(stamps[k]);
+        r[10] = static_cast<int64_t>(t2);
+        r[11] = row;
+      }
+    }
+  } else {
+    candidates_sampled_one_block<kPDL, kPush, false, kOwner>(params, blockIdx.x, &smem);
+  }
+}
+#endif  // !USE_ROCM
+
+// Packed DSA extend layout.
 
 /**
  * \brief Parameters of the packed (DSA extend) layout.
@@ -481,7 +761,6 @@ TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams par
       s_topk_indices,
       &smem);
 }
-#endif  // USE_ROCM
 
 /**
  * \brief Main kernel for the short items and epilogue of long items.
@@ -651,6 +930,168 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   }
 }
 
+// NOTE(nvpohanh): DCP-only. Splits a long local row of the per-rank candidate top-k (input of dcp_topk_merge) over
+// a cluster: a DCP decode batch has too few rows to fill the GPU. Keeps the one-block 12-bit selection.
+template <uint32_t N>
+struct TopKCandidatesCluster : impl::TopKRadixBase<12> {
+  using Base = impl::TopKRadixBase<12>;
+  static constexpr uint32_t kHistItems = kHistSize / kBlockSize;
+
+  struct Smem : Base::Smem {
+    uint32_t base_gt;
+    uint32_t base_eq;
+    uint32_t warp_gt[kNumWarps];
+    uint32_t warp_eq[kNumWarps];
+  };
+
+  SGL_DEVICE static void arrive(bool release) {
+    if (release) {
+      asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    } else {
+      asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    }
+  }
+  SGL_DEVICE static void wait() {
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+  }
+
+  SGL_DEVICE static uint32_t block_exclusive_sum(uint32_t v, uint32_t* warp_sums, uint32_t& total) {
+    const auto lane = threadIdx.x % device::kWarpSize;
+    const auto warp_id = threadIdx.x / device::kWarpSize;
+    const auto inc = device::warp::inclusive_sum(v, lane);
+    if (lane == device::kWarpSize - 1) warp_sums[warp_id] = inc;
+    __syncthreads();
+    const auto w = warp_sums[lane];
+    const auto before = device::warp::reduce_sum(lane < warp_id ? w : 0u);
+    total = device::warp::reduce_sum(w);
+    return before + inc - v;
+  }
+
+  template <bool kPDL, typename EmitAbove>
+  SGL_DEVICE static void
+  forward(const TopKProblem& problem, Smem* smem, const EmitAbove& emit_above, uint32_t* first_staged) {
+    const auto tx = threadIdx.x;
+    const auto rank = blockIdx.y;
+    auto cluster = cooperative_groups::this_cluster();
+    Smem* const smem_0 = cluster.map_shared_rank(smem, 0);
+
+    init_histogram(smem->histogram, tx);
+    if (tx == 0) {
+      smem->count_gt = 0;
+      smem->count_eq = 0;
+    }
+    __syncthreads();
+    arrive(rank == 0);
+    device::PDLWaitPrimary<kPDL>();
+
+    for_each_input<N>(problem.in, problem.seq_len, [&](float val, uint32_t) {
+      atomicAdd(&smem->histogram[impl::extract_coarse_bin<kHistBits>(val)], 1);
+    });
+    __syncthreads();
+    wait();
+    if (rank != 0) {
+#pragma unroll
+      for (uint32_t i = 0; i < kHistItems; ++i) {
+        const auto bin = tx * kHistItems + i;
+        if (const auto n = smem->histogram[bin]; n != 0) atomicAdd(&smem_0->histogram[bin], n);
+      }
+    }
+    arrive(true);
+    wait();
+    if (rank == 0) {
+      find_threshold(problem.topk, problem.seq_len, smem, [&](uint32_t threshold_bin) {
+        const auto [v_lo, v_hi] = impl::coarse_bin_bounds<kHistBits>(threshold_bin);
+        smem->v_hi = v_hi;
+        smem->v_lo = v_lo;
+      });
+    }
+    arrive(rank == 0);
+    wait();
+
+    const auto topk = problem.topk;
+    const auto v_hi = smem_0->v_hi;
+    const auto v_lo = smem_0->v_lo;
+    uint32_t n_gt = 0, n_eq = 0;
+    for_each_input<N>(problem.in, problem.seq_len, [&](float val, uint32_t) {
+      n_gt += val >= v_hi ? 1u : 0u;
+      n_eq += (val < v_hi && val >= v_lo) ? 1u : 0u;
+    });
+    uint32_t total_gt, total_eq;
+    auto pos_gt = block_exclusive_sum(n_gt, smem->warp_gt, total_gt);
+    auto pos_eq = block_exclusive_sum(n_eq, smem->warp_eq, total_eq);
+    if (tx == 0) {
+      smem->base_gt = atomicAdd(&smem_0->count_gt, total_gt);
+      smem->base_eq = atomicAdd(&smem_0->count_eq, total_eq);
+    }
+    __syncthreads();
+    pos_gt += smem->base_gt;
+    pos_eq += smem->base_eq;
+    for_each_input<N>(problem.in, problem.seq_len, [&](float val, uint32_t idx) {
+      if (val >= v_hi) {
+        if (pos_gt < topk) [[likely]]
+          emit_above(pos_gt, val, idx);
+        ++pos_gt;
+      } else if (val >= v_lo) {
+        if (pos_eq < kMaxNumTie) [[likely]]
+          smem_0->tie_values[pos_eq] = {val, idx};
+        ++pos_eq;
+      }
+    });
+    device::PDLTriggerSecondary<kPDL>();
+    cluster.sync();
+    if (rank != 0) return;
+
+    *first_staged = smem->count_gt;
+    if (smem->count_eq > kMaxNumTie) [[unlikely]] {
+      refine_ties(problem, smem, v_lo, v_hi, smem->count_eq);
+    }
+    const auto count_gt = smem->count_gt;
+    const auto count_eq = smem->count_eq;
+    const auto remain_topk = count_gt < topk ? topk - count_gt : 0;
+    const auto tie_count = min(count_eq, kMaxNumTie);
+    handle_tie(smem->tie_values, problem, count_gt, tie_count, remain_topk, &smem->tie_handle);
+  }
+};
+
+template <bool kPDL, uint32_t kClusterSize, bool kPush = false>
+__global__ __launch_bounds__(kBlockSize, 1) __cluster_dims__(1, kClusterSize, 1) void topk_dcp_candidates_cluster_kernel(
+    const __grid_constant__ TopKCandidatesParams params, const uint32_t cluster_floor) {
+  device::enable_smem_spilling();
+  using Cluster = TopKCandidatesCluster<kClusterSize>;
+  __shared__ impl::MaxSmem<RaggedSmem, typename Cluster::Smem> smem;
+  __shared__ int32_t s_topk_indices[kMaxTopK];
+  __shared__ uint32_t s_first_staged;
+
+  const auto bx = blockIdx.x;
+  const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  const auto topk = params.topk;
+  if (seq_len <= cluster_floor || seq_len <= topk) {
+    if (blockIdx.y != bx % kClusterSize) return;
+    return candidates_one_block<kPDL, kPush>(params, bx, reinterpret_cast<RaggedSmem*>(&smem), s_topk_indices);
+  }
+
+  // the push sink reads the merge's row counter, so wait for the indexer first
+  if constexpr (kPush) device::PDLWaitPrimary<kPDL>();
+  const auto sink = CandidateSink<kPush>::make(params, bx);
+  const auto score = params.scores + bx * params.score_stride;
+  const auto world = params.cand_world;
+  const auto rank = params.cand_rank;
+  const auto problem = TopKProblem{.in = score, .out = s_topk_indices, .topk = topk, .seq_len = seq_len};
+  Cluster::template forward<kPDL>(
+      problem,
+      reinterpret_cast<typename Cluster::Smem*>(&smem),
+      [&](uint32_t slot, float val, uint32_t idx) {
+        sink.put(slot, __float_as_int(val), static_cast<int32_t>(idx) * world + rank);
+      },
+      &s_first_staged);
+  if (blockIdx.y != 0) return;
+  __syncthreads();
+  for (uint32_t slot = s_first_staged + threadIdx.x; slot < topk; slot += kBlockSize) {
+    const auto idx = s_topk_indices[slot];
+    sink.put(slot, idx >= 0 ? __float_as_int(score[idx]) : 0, idx >= 0 ? idx * world + rank : -1);
+  }
+}
+
 // --- Plan: choose cluster_threshold from the seq_len distribution -----------
 __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     const uint32_t* __restrict__ seq_lens,
@@ -743,6 +1184,68 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
     *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
   }
+}
+
+/**
+ * \brief Candidates (see TopKCandidatesParams) for a few long rows starting at column 0:
+ * rows longer than `static_cluster_floor` are split across the cluster, the rest run one block.
+ * \tparam kBits the cluster pass's coarse bin width (10 / 11 / 12)
+ */
+template <bool kPDL, uint32_t kClusterSize, uint32_t kOccupancy, uint32_t kBits = 10>
+CLUSTER_TOPK_KERNEL void topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params) {
+  device::enable_smem_spilling();
+  const auto bx = blockIdx.x;
+  const auto by = blockIdx.y;
+  __shared__ int32_t s_topk_indices[kMaxTopK];
+  using ClusterN = impl::TopKCluster<kClusterSize, kBits>;
+  __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, typename ClusterN::Smem> smem;
+
+  const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  const auto topk = params.topk;
+  const auto out = reinterpret_cast<int2*>(params.candidates) + bx * static_cast<int64_t>(topk);
+  const float* score = params.scores + bx * params.score_stride;
+  const auto emit = [&](uint32_t tx, int32_t idx) {
+    out[tx] = idx >= 0 ? make_int2(__float_as_int(score[idx]), params.global_position(idx))
+                       : make_int2(0, -1);
+  };
+  auto problem = TopKProblem{.in = score, .out = s_topk_indices, .topk = topk, .seq_len = seq_len};
+  // randomly elect one worker rank to avoid workload imbalance
+  const auto worker_rank = bx % kClusterSize;
+  if (seq_len <= topk) {
+    if (by != worker_rank) return;
+    device::PDLWaitPrimary<kPDL>();
+    device::PDLTriggerSecondary<kPDL>();
+    for_each_item(topk, [&](uint32_t tx, uint32_t) { emit(tx, tx < seq_len ? static_cast<int32_t>(tx) : -1); });
+    return;
+  }
+  if (seq_len <= params.static_cluster_floor) {
+    if (by != worker_rank) return;
+    if (seq_len <= kReg4MaxSeqLen) {
+      Register4::forward<kPDL>(problem, &smem);
+    } else {
+      Streaming::forward<kPDL>(problem, &smem);
+    }
+    device::PDLTriggerSecondary<kPDL>();
+    __syncthreads();
+  } else {
+    auto cluster = cooperative_groups::this_cluster();
+    problem.out = cluster.map_shared_rank(s_topk_indices, 0);
+    ClusterN::template forward<kPDL>(problem, &smem);
+    device::PDLTriggerSecondary<kPDL>();
+    cluster.sync();
+    if (by != 0) return;
+    // The merge needs this rank's exact top-k: past kMaxNumTie the cluster path truncated the
+    // threshold bin (rank 0's count_eq), so redo the row with the exact streaming path.
+    const auto bin_count = reinterpret_cast<typename ClusterN::Smem*>(&smem)->count_eq;
+    __syncthreads();
+    if (bin_count > impl::TopKConfig::kMaxNumTie) {
+      if (threadIdx.x == 0 && params.overflow_rows != nullptr) atomicAdd(params.overflow_rows, 1);
+      problem.out = s_topk_indices;
+      Streaming::template forward<false>(problem, &smem);
+    }
+    __syncthreads();
+  }
+  for_each_item(topk, [&](uint32_t tx, uint32_t) { emit(tx, s_topk_indices[tx]); });
 }
 
 #endif  // SUPPORT_CLUSTER
@@ -1103,8 +1606,13 @@ inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice devic
 }
 #endif  // USE_ROCM
 
-template <bool kUsePDL>
+/// \tparam kStableTies the build's SGL_TOPK_STABLE_TIES. Both builds can be
+/// loaded in one process; as a template argument it keeps their host symbols,
+/// and so the once-per-kernel launch setup below, apart.
+template <bool kUsePDL, bool kStableTies>
 struct TopKKernel {
+  static_assert(kStableTies == impl::TopKConfig::kStableTies);
+
   static void plan(  //
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::TensorView metadata,
@@ -1599,7 +2107,448 @@ struct TopKKernel {
         .launch(topk_ragged_kpool_kernel<kUsePDL>, params);
   }
 
-#ifdef USE_ROCM  // see the packed kernel above
+#if SUPPORT_CLUSTER
+  /// Launches the cluster candidates kernel at coarse bin width kBits; false when no cluster width fits the batch.
+  /// The per-device setup is tagged per width and build: its static flag is shared across same-named JIT modules.
+  template <uint32_t kBits>
+  static bool launch_candidates_cluster(const TopKCandidatesParams& params, uint32_t batch_size, DLDevice device) {
+    using namespace host;
+    if constexpr (kMaxCluster16BatchSize > 0) {
+      if (batch_size <= kMaxCluster16BatchSize) {
+        constexpr uint32_t kClusterSize = 16;
+        const auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize, 1, kBits>;
+        const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
+        using Tag = std::integral_constant<int, static_cast<int>(kBits)>;
+        runtime::init_per_device<Tag>(device, [kernel_ptr] {
+          CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        });
+        LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(kernel, params);
+        return true;
+      }
+    }
+    if constexpr (kNumPersistentClusters > 0) {
+      if (batch_size <= kNumPersistentClusters) {
+        constexpr uint32_t kClusterSize = 8;
+        LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(topk_candidates_cluster_kernel<kUsePDL, kClusterSize, 2, kBits>, params);
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+
+  /**
+   * \brief Ragged top-k emitting distributed-merge candidates: `candidates`
+   * [rows, topk, 2] int32 gets (fp32 score bits, `local * world + rank`) for
+   * every selected local position, `(0, -1)` padded. `scores` is written in
+   * place as for `transform_ragged`.
+   */
+  static void transform_candidates(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
+      const tvm::ffi::TensorView candidates,
+      const int64_t world,
+      const int64_t rank,
+      const int64_t cluster_floor,
+      const int64_t page_bits,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> overflow_rows,
+      const int64_t coarse_bits) {
+    using namespace host;
+    auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_seq_len"};
+    auto S = SymbolicSize{"score_stride"};
+    auto K = SymbolicSize{"topk"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({B, L})  // score
+        .with_strides({S, 1})
+        .with_dtype<float>()
+        .with_device(device_)
+        .verify(scores);
+    TensorMatcher({B})  // seq_lens
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(seq_lens);
+    TensorMatcher({B, K, 2})  // candidates
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(candidates);
+    const int32_t* row_starts_ptr = nullptr;
+    if (row_starts.has_value()) {
+      TensorMatcher({B})  // row_starts
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(row_starts.value());
+      row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
+    }
+
+    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    const auto topk = static_cast<uint32_t>(K.unwrap());
+    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    RuntimeCheck(world >= 1 && rank >= 0 && rank < world, "invalid world/rank");
+    RuntimeCheck(page_bits >= 0 && page_bits < 16, "page_bits must be in [0, 16)");
+    RuntimeCheck(coarse_bits >= 10 && coarse_bits <= 12, "coarse_bits must be 10, 11 or 12");
+    int32_t* overflow_ptr = nullptr;
+    if (overflow_rows.has_value()) {
+      TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(overflow_rows.value());
+      overflow_ptr = static_cast<int32_t*>(overflow_rows.value().data_ptr());
+    }
+
+    const auto params = TopKCandidatesParams{
+        .scores = static_cast<float*>(scores.data_ptr()),
+        .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+        .row_starts = row_starts_ptr,
+        .candidates = static_cast<int32_t*>(candidates.data_ptr()),
+        .score_stride = S.unwrap(),
+        .topk = topk,
+        .cand_world = static_cast<int32_t>(world),
+        .cand_rank = static_cast<int32_t>(rank),
+        .static_cluster_floor = cluster_floor < 0 ? UINT_MAX : static_cast<uint32_t>(cluster_floor),
+        .cand_page_bits = static_cast<int32_t>(page_bits),
+        .overflow_rows = overflow_ptr,
+    };
+    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    const auto device = device_.unwrap();
+#if SUPPORT_CLUSTER
+    const bool use_cluster = cluster_floor >= 0 && row_starts_ptr == nullptr &&
+                             static_cast<uint64_t>(L.unwrap()) > params.static_cluster_floor &&
+                             batch_size <= kClusterMaxBatch;
+    if (use_cluster) {
+      const bool launched = coarse_bits == 12   ? launch_candidates_cluster<12>(params, batch_size, device)
+                            : coarse_bits == 11 ? launch_candidates_cluster<11>(params, batch_size, device)
+                                                : launch_candidates_cluster<10>(params, batch_size, device);
+      if (launched) return;
+    }
+#endif
+    LaunchKernel(batch_size, kBlockSize, device)
+        .config({.use_pdl = kUsePDL})
+        .launch(topk_candidates_kernel<kUsePDL>, params);
+  }
+
+#ifndef USE_ROCM
+  static const int32_t* verify_row_map(const tvm::ffi::TensorView row_map, const uint32_t rows, host::SymbolicDevice& device_) {
+    using namespace host;
+    auto M = SymbolicSize{"row_map_rows"};
+    TensorMatcher({M}).with_dtype<int32_t>().with_device(device_).verify(row_map);
+    RuntimeCheck(M.unwrap() >= 1 + rows, "row_map needs 1 + rows entries");
+    return static_cast<const int32_t*>(row_map.data_ptr());
+  }
+#endif
+
+  /**
+   * \brief The LPT row map of a decode step (`lpt_row_map_kernel`): `row_map[0]` = rows, `row_map[1 + r]` =
+   * the r-th longest of the `seq_lens` rows (ties by row index), for the `row_map` argument of the sampled DCP
+   * candidates launches (which fall back to their own order when `row_map[0]` is not their row count).
+   * One block, rows <= 1024. Launch it once per step on the stream, any time before those launches: they
+   * read the map after their PDL wait.
+   */
+  static void lpt_row_map(const tvm::ffi::TensorView seq_lens, const tvm::ffi::TensorView row_map) {
+    using namespace host;
+    auto B = SymbolicSize{"rows"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
+    const auto rows = static_cast<uint32_t>(B.unwrap());
+#ifdef USE_ROCM
+    static_cast<void>(row_map);
+    RuntimeCheck(false, "the LPT row map needs CUDA");
+#else
+    RuntimeCheck(rows >= 1 && rows <= kBlockSize, "lpt_row_map: rows must be in [1, 1024], got ", rows);
+    const auto* map = verify_row_map(row_map, rows, device_);
+    LaunchKernel(1, kBlockSize, device_.unwrap())
+        .launch(lpt_row_map_kernel, static_cast<const int32_t*>(seq_lens.data_ptr()), const_cast<int32_t*>(map), rows);
+#endif
+  }
+
+  /**
+   * \brief DCP decode variant of `transform_candidates` (token interleave): `cluster_size` 2 / 4
+   * runs rows longer than `cluster_floor` on that many blocks, 0 one block. With `cluster_size` 0,
+   * `sampled` takes rows longer than `sampled_min_len` and past the register paths through the
+   * sampled single pass, counting the rows it redoes on the exact path in `fallback_rows`
+   * (int32 [1], optional); `row_map` (int32, `lpt_row_map`) launches its blocks longest row first (rows <= 1024).
+   */
+  static void transform_candidates_dcp(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
+      const tvm::ffi::TensorView candidates,
+      const int64_t world,
+      const int64_t rank,
+      const int64_t cluster_size,
+      const int64_t cluster_floor,
+      const bool sampled,
+      const int64_t sampled_min_len,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_map,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> lpt_trace) {
+    using namespace host;
+    auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_seq_len"};
+    auto S = SymbolicSize{"score_stride"};
+    auto K = SymbolicSize{"topk"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({B, L})  // score
+        .with_strides({S, 1})
+        .with_dtype<float>()
+        .with_device(device_)
+        .verify(scores);
+    TensorMatcher({B})  // seq_lens
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(seq_lens);
+    TensorMatcher({B, K, 2})  // candidates
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(candidates);
+    const int32_t* row_starts_ptr = nullptr;
+    if (row_starts.has_value()) {
+      TensorMatcher({B})  // row_starts
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(row_starts.value());
+      row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
+    }
+
+    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    const auto topk = static_cast<uint32_t>(K.unwrap());
+    RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
+    RuntimeCheck(world >= 1 && rank >= 0 && rank < world, "invalid world/rank");
+    RuntimeCheck(sampled_min_len >= 0 && sampled_min_len <= UINT32_MAX, "invalid sampled_min_len");
+    int32_t* fallback_ptr = nullptr;
+    if (fallback_rows.has_value()) {
+      TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(fallback_rows.value());
+      fallback_ptr = static_cast<int32_t*>(fallback_rows.value().data_ptr());
+    }
+
+    const auto params = TopKCandidatesParams{
+        .scores = static_cast<float*>(scores.data_ptr()),
+        .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+        .row_starts = row_starts_ptr,
+        .candidates = static_cast<int32_t*>(candidates.data_ptr()),
+        .score_stride = S.unwrap(),
+        .topk = topk,
+        .cand_world = static_cast<int32_t>(world),
+        .cand_rank = static_cast<int32_t>(rank),
+        .overflow_rows = fallback_ptr,
+        .sampled_min_len = static_cast<uint32_t>(sampled_min_len),
+    };
+    const auto rows = static_cast<uint32_t>(B.unwrap());
+#if SUPPORT_CLUSTER
+    if (cluster_size != 0 && rows > 0) {
+      RuntimeCheck(row_starts_ptr == nullptr, "the cluster candidate top-k takes rows starting at column 0");
+      RuntimeCheck(cluster_floor >= 0 && cluster_floor <= UINT32_MAX, "invalid cluster_floor");
+      const auto floor = static_cast<uint32_t>(cluster_floor);
+      const auto launch = [&]<uint32_t kClusterSize>() {
+        LaunchKernel({rows, kClusterSize}, kBlockSize, device_.unwrap())
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(topk_dcp_candidates_cluster_kernel<kUsePDL, kClusterSize>, params, floor);
+      };
+      switch (cluster_size) {
+        case 2:
+          return launch.template operator()<2>();
+        case 4:
+          return launch.template operator()<4>();
+        default:
+          RuntimeCheck(false, "cluster_size must be 0, 2 or 4, got ", cluster_size);
+      }
+    }
+#else
+    RuntimeCheck(cluster_size == 0, "the cluster candidate top-k needs sm90 / sm100");
+    static_cast<void>(cluster_floor);
+#endif
+    if (sampled) {
+#ifdef USE_ROCM
+      static_cast<void>(row_map);
+      static_cast<void>(lpt_trace);
+      RuntimeCheck(false, "the sampled candidate top-k needs CUDA");
+#else
+      if (row_map.has_value() && rows <= kBlockSize) {  // longest rows first (topk_candidates_sampled_kernel)
+        auto lpt = params;
+        lpt.row_map = verify_row_map(row_map.value(), rows, device_);
+        if (lpt_trace.has_value()) {  // bench only: int64 [>= rows, 16], the timestamped instantiation
+          auto G = SymbolicSize{"lpt_trace_blocks"};
+          TensorMatcher({G, 16}).with_dtype<int64_t>().with_device(device_).verify(lpt_trace.value());
+          RuntimeCheck(G.unwrap() >= rows, "lpt_trace has fewer rows than the grid");
+          lpt.lpt_trace = static_cast<int64_t*>(lpt_trace.value().data_ptr());
+          return LaunchKernel(rows, kBlockSize, device_.unwrap())
+              .config({.use_pdl = kUsePDL})
+              .launch(topk_candidates_sampled_kernel<kUsePDL, false, true, true>, lpt);
+        }
+        return LaunchKernel(rows, kBlockSize, device_.unwrap())
+            .config({.use_pdl = kUsePDL})
+            .launch(topk_candidates_sampled_kernel<kUsePDL, false, true>, lpt);
+      }
+      return LaunchKernel(rows, kBlockSize, device_.unwrap())
+          .config({.use_pdl = kUsePDL})
+          .launch(topk_candidates_sampled_kernel<kUsePDL, false>, params);
+#endif
+    }
+    LaunchKernel(rows, kBlockSize, device_.unwrap())
+        .config({.use_pdl = kUsePDL})
+        .launch(topk_candidates_kernel<kUsePDL>, params);
+  }
+
+  /**
+   * \brief `transform_candidates_dcp` that pushes instead of writing `candidates`:
+   * row i's top-`cand_k` entries go to this rank's candidate block of row slot i in
+   * every rank's DCP merge buffer (multicast address `push_mc`; the int64 layout
+   * of dsa/dcp_topk_merge.cuh, `slot` entries per row slot, `max_rows` slots per
+   * parity), tagged with the call of `counters[i]`. The merge kernel that reads
+   * them advances the counters. `sampled` / `sampled_min_len` / `fallback_rows` / `row_map` / `lpt_trace`
+   * (bench only): as in `transform_candidates_dcp`.
+   */
+  static void transform_candidates_dcp_push(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const int64_t push_mc,
+      const tvm::ffi::TensorView counters,
+      const int64_t world,
+      const int64_t rank,
+      const int64_t cand_k,
+      const int64_t slot,
+      const int64_t cluster_size,
+      const int64_t cluster_floor,
+      const bool sampled,
+      const int64_t sampled_min_len,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_map,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> lpt_trace,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> owner_peers) {
+    using namespace host;
+    auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_seq_len"};
+    auto S = SymbolicSize{"score_stride"};
+    auto M = SymbolicSize{"max_rows"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({B, L})  // score
+        .with_strides({S, 1})
+        .with_dtype<float>()
+        .with_device(device_)
+        .verify(scores);
+    TensorMatcher({B})  // seq_lens
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(seq_lens);
+    TensorMatcher({M})  // counters
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(counters);
+
+    RuntimeCheck(S.unwrap() % 4 == 0, "score_stride must be a multiple of 4 (16-byte vectorized load)");
+    RuntimeCheck(cand_k > 0 && cand_k <= kMaxTopK, "cand_k must be in (0, 2048]");
+    RuntimeCheck(world >= 1 && rank >= 0 && rank < world, "invalid world/rank");
+    RuntimeCheck(push_mc != 0 && slot >= world * cand_k, "invalid push buffer");
+    RuntimeCheck(B.unwrap() <= M.unwrap(), "more rows than merge row slots");
+    RuntimeCheck(sampled_min_len >= 0 && sampled_min_len <= UINT32_MAX, "invalid sampled_min_len");
+    int32_t* fallback_ptr = nullptr;
+    if (fallback_rows.has_value()) {
+      TensorMatcher({1}).with_dtype<int32_t>().with_device(device_).verify(fallback_rows.value());
+      fallback_ptr = static_cast<int32_t*>(fallback_rows.value().data_ptr());
+    }
+
+    const auto params = TopKCandidatesParams{
+        .scores = static_cast<float*>(scores.data_ptr()),
+        .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+        .row_starts = nullptr,
+        .candidates = nullptr,
+        .score_stride = S.unwrap(),
+        .topk = static_cast<uint32_t>(cand_k),
+        .cand_world = static_cast<int32_t>(world),
+        .cand_rank = static_cast<int32_t>(rank),
+        .overflow_rows = fallback_ptr,
+        .push_mc = reinterpret_cast<uint64_t*>(push_mc),
+        .push_counters = static_cast<const int64_t*>(counters.data_ptr()),
+        .push_slot = slot,
+        .push_max_rows = static_cast<int32_t>(M.unwrap()),
+        .sampled_min_len = static_cast<uint32_t>(sampled_min_len),
+    };
+    const auto rows = static_cast<uint32_t>(B.unwrap());
+    if (rows == 0) return;
+    if (owner_peers.has_value()) {  // owner mode: row r to rank r % world only (merge_pushed_owner_kernel)
+      TensorMatcher({world}).with_dtype<int64_t>().with_device(device_).verify(owner_peers.value());
+      RuntimeCheck(cluster_size == 0, "the owner-mode push has no cluster variant");
+      auto owner = params;
+      owner.push_peers = static_cast<const int64_t*>(owner_peers.value().data_ptr());
+      return launch_push<true>(owner, rows, sampled, row_map, lpt_trace, device_);
+    }
+#if SUPPORT_CLUSTER
+    if (cluster_size != 0) {
+      RuntimeCheck(cluster_floor >= 0 && cluster_floor <= UINT32_MAX, "invalid cluster_floor");
+      const auto floor = static_cast<uint32_t>(cluster_floor);
+      const auto launch = [&]<uint32_t kClusterSize>() {
+        LaunchKernel({rows, kClusterSize}, kBlockSize, device_.unwrap())
+            .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+            .launch(topk_dcp_candidates_cluster_kernel<kUsePDL, kClusterSize, true>, params, floor);
+      };
+      switch (cluster_size) {
+        case 2:
+          return launch.template operator()<2>();
+        case 4:
+          return launch.template operator()<4>();
+        default:
+          RuntimeCheck(false, "cluster_size must be 0, 2 or 4, got ", cluster_size);
+      }
+    }
+#else
+    RuntimeCheck(cluster_size == 0, "the cluster candidate top-k needs sm90 / sm100");
+    static_cast<void>(cluster_floor);
+#endif
+    launch_push<false>(params, rows, sampled, row_map, lpt_trace, device_);
+  }
+
+  /// transform_candidates_dcp_push's launch after the cluster variant: multicast (kOwner = false) or owner mode.
+  template <bool kOwner>
+  static void launch_push(
+      const TopKCandidatesParams& params,
+      const uint32_t rows,
+      const bool sampled,
+      const tvm::ffi::Optional<tvm::ffi::TensorView>& row_map,
+      const tvm::ffi::Optional<tvm::ffi::TensorView>& lpt_trace,
+      host::SymbolicDevice& device_) {
+    using namespace host;
+    const auto device = device_.unwrap();
+    if (sampled) {
+#ifdef USE_ROCM
+      static_cast<void>(row_map);
+      static_cast<void>(lpt_trace);
+      RuntimeCheck(false, "the sampled candidate top-k needs CUDA");
+#else
+      if (row_map.has_value() && rows <= kBlockSize) {  // longest rows first (topk_candidates_sampled_kernel)
+        auto lpt = params;
+        lpt.row_map = verify_row_map(row_map.value(), rows, device_);
+        if (lpt_trace.has_value()) {  // bench only: int64 [>= rows, 16], the timestamped instantiation
+          auto G = SymbolicSize{"lpt_trace_blocks"};
+          TensorMatcher({G, 16}).with_dtype<int64_t>().with_device(device_).verify(lpt_trace.value());
+          RuntimeCheck(G.unwrap() >= rows, "lpt_trace has fewer rows than the grid");
+          lpt.lpt_trace = static_cast<int64_t*>(lpt_trace.value().data_ptr());
+          return LaunchKernel(rows, kBlockSize, device)
+              .config({.use_pdl = kUsePDL})
+              .launch(topk_candidates_sampled_kernel<kUsePDL, true, true, true, kOwner>, lpt);
+        }
+        return LaunchKernel(rows, kBlockSize, device)
+            .config({.use_pdl = kUsePDL})
+            .launch(topk_candidates_sampled_kernel<kUsePDL, true, true, false, kOwner>, lpt);
+      }
+      return LaunchKernel(rows, kBlockSize, device)
+          .config({.use_pdl = kUsePDL})
+          .launch(topk_candidates_sampled_kernel<kUsePDL, true, false, false, kOwner>, params);
+#endif
+    }
+    LaunchKernel(rows, kBlockSize, device)
+        .config({.use_pdl = kUsePDL})
+        .launch(topk_candidates_kernel<kUsePDL, true, kOwner>, params);
+  }
+
   /**
    * \brief Packed (DSA extend prefill) variant of `transform_paged`: per-row
    * window inside one batch-global score buffer, page-table output, no plan.
@@ -1685,7 +2634,6 @@ struct TopKKernel {
         .config({.use_pdl = kUsePDL})
         .launch(topk_packed_kernel<kUsePDL>, params);
   }
-#endif  // USE_ROCM
 };
 
 }  // namespace sglang

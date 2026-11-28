@@ -2,10 +2,13 @@
 
 import multiprocessing
 import tempfile
+import threading
+import time
 import unittest
 from array import array
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +18,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.utils import DisaggregationMode, pp_sync_polls
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
@@ -24,7 +29,12 @@ from sglang.srt.managers.io_struct import (
     ShutdownReq,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import (
+    FINISH_ABORT,
+    NextBatchPlan,
+    Req,
+    ScheduleBatch,
+)
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -904,6 +914,891 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     )
                 else:
                     scheduler.send_kv_chunk.assert_not_called()
+
+
+class _RelayPPGroup:
+    """In-process PP group: a stage's send_object lands in the next stage's inbox."""
+
+    def __init__(self, rank, size, inboxes):
+        self.rank_in_group = rank
+        self.is_first_rank = rank == 0
+        self.is_last_rank = rank == size - 1
+        self._inboxes = inboxes
+
+    def broadcast_object(self, obj, src=0):
+        # PPConsensusStore shares PP0's address; every stage holds one inbox map.
+        if obj is not None:
+            self._inboxes["store"] = obj
+        return self._inboxes["store"]
+
+    def send_object(self, obj, dst, async_send=False, tag=0):
+        self._inboxes[(dst, tag)].append(obj)
+        return []
+
+    def recv_object(self, src, tag=0):
+        return self._inboxes[(self.rank_in_group, tag)].popleft()
+
+
+class TestPPPrefillReleaseRelay(CustomTestCase):
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_every_stage_releases_what_pp0_decides_from_all_stages(self):
+        ok, sending, failed = KVPoll.Success, KVPoll.Transferring, KVPoll.Failed
+        # Room 1 is done on every stage, room 2 still sends on stage 2, and room 3
+        # failed on stage 1 only.
+        statuses = {1: (ok, ok, ok), 2: (ok, ok, sending), 3: (ok, failed, ok)}
+        pp_size = 3
+        inboxes = defaultdict(deque)
+        stores = [
+            PPConsensusStore(pp_size, k, _RelayPPGroup(k, pp_size, inboxes))
+            for k in range(pp_size)
+        ]
+        try:
+            for room, per_stage in statuses.items():
+                for stage, status in enumerate(per_stage):
+                    stores[stage][room] = status
+            deadline = time.monotonic() + 5
+            while any(
+                stores[0].collect(room) != list(per_stage)
+                for room, per_stage in statuses.items()
+            ):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+            schedulers = []
+            for stage in range(pp_size):
+                kv_mgr = SimpleNamespace(
+                    request_status=stores[stage],
+                    _staging_outstanding={},
+                    defer_decode_allocation=False,
+                    reports_transfer_latency=False,
+                )
+                for check in ("check_status", "check_status_pp_consensus"):
+                    setattr(
+                        kv_mgr,
+                        check,
+                        partial(getattr(CommonKVManager, check), kv_mgr),
+                    )
+                queue = []
+                for room in statuses:
+                    sender = CommonKVSender.__new__(CommonKVSender)
+                    sender.conclude_state = None
+                    sender.bootstrap_room = room
+                    sender.kv_mgr = kv_mgr
+                    sender.trace_ctx = Mock()
+                    sender.clear = Mock()
+                    sender.get_transfer_metric = Mock()
+                    time_stats = Mock()
+                    time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
+                    queue.append(
+                        SimpleNamespace(
+                            rid=f"r{room}",
+                            disagg_kv_sender=sender,
+                            pending_bootstrap=False,
+                            return_routed_experts=False,
+                            return_logprob=False,
+                            finished_reason=None,
+                            cache_request_handle=None,
+                            bootstrap_host="10.0.0.1",
+                            time_stats=time_stats,
+                        )
+                    )
+                scheduler = Scheduler.__new__(Scheduler)
+                scheduler.scheduler_stage_metrics = None
+                scheduler.pp_group = _RelayPPGroup(stage, pp_size, inboxes)
+                scheduler.pp_release_sync_work_list = []
+                scheduler.disagg_prefill_inflight_queue = queue
+                scheduler.tree_cache = Mock()
+                scheduler.output_streamer = Mock()
+                scheduler.handle_inflight_transfer_failure = Mock()
+                scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+                schedulers.append(scheduler)
+
+            with (
+                _single_rank_gloo_group(),
+                published_topology(),
+                patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release,
+                patch(
+                    "sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"
+                ),
+            ):
+                for scheduler in schedulers:
+                    scheduler.attn_cp_cpu_group = dist.group.WORLD
+                    scheduler.attn_tp_cpu_group = dist.group.WORLD
+                # Stages run in pipeline order; each receives PP0's decision.
+                for stage, scheduler in enumerate(schedulers):
+                    with get_parallel().override(pp_size=pp_size, pp_rank=stage):
+                        polls = scheduler._pp_pd_relay_prefill_release_polls()
+                        self.assertEqual(polls, [ok, sending, failed])
+                        done = scheduler.process_disagg_prefill_inflight_queue(
+                            pp_consensus_polls=polls
+                        )
+                    self.assertEqual([req.rid for req in done], ["r1", "r3"])
+                    self.assertEqual(
+                        [req.rid for req in scheduler.disagg_prefill_inflight_queue],
+                        ["r2"],
+                    )
+                    scheduler.handle_inflight_transfer_failure.assert_called_once()
+                    self.assertEqual(
+                        scheduler.handle_inflight_transfer_failure.call_args.args[
+                            0
+                        ].rid,
+                        "r3",
+                    )
+                self.assertEqual(
+                    [c.args[0].rid for c in release.call_args_list], ["r1"] * pp_size
+                )
+
+                # A stage whose inflight queue differs from PP0's fails loudly.
+                extra = Mock(poll_pp_consensus=Mock(return_value=sending))
+                schedulers[0].disagg_prefill_inflight_queue.append(
+                    SimpleNamespace(rid="r4", disagg_kv_sender=extra)
+                )
+                with get_parallel().override(pp_size=pp_size, pp_rank=0):
+                    schedulers[0]._pp_pd_relay_prefill_release_polls()
+                with get_parallel().override(pp_size=pp_size, pp_rank=1):
+                    with self.assertRaises(AssertionError):
+                        schedulers[1]._pp_pd_relay_prefill_release_polls()
+        finally:
+            for store in stores:
+                store.close()
+
+    def test_pp0_fails_a_room_stuck_past_the_transfer_timeout_on_every_stage(self):
+        # SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT: room 2 still sends on stage 2 two
+        # minutes after its last chunk; PP0's consensus poll fails it once, the relay
+        # carries that, and every stage releases it through the Failed path once.
+        # Room 3 also still sends but its last chunk is recent: it waits.
+        ok, sending, failed = KVPoll.Success, KVPoll.Transferring, KVPoll.Failed
+        statuses = {1: (ok, ok, ok), 2: (ok, ok, sending), 3: (ok, ok, sending)}
+        pp_size = 3
+        inboxes = defaultdict(deque)
+        stores = [
+            PPConsensusStore(pp_size, k, _RelayPPGroup(k, pp_size, inboxes))
+            for k in range(pp_size)
+        ]
+        try:
+            for room, per_stage in statuses.items():
+                for stage, status in enumerate(per_stage):
+                    stores[stage][room] = status
+            deadline = time.monotonic() + 5
+            while any(
+                stores[0].collect(room) != list(per_stage)
+                for room, per_stage in statuses.items()
+            ):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+            schedulers, managers = [], []
+            for stage in range(pp_size):
+                kv_mgr = SimpleNamespace(
+                    request_status=stores[stage],
+                    _staging_outstanding={},
+                    defer_decode_allocation=False,
+                    reports_transfer_latency=False,
+                    transfer_timeout=60.0,
+                    failure_lock=threading.Lock(),
+                    _timed_out_rooms=set(),
+                    room_rids={room: f"r{room}" for room in statuses},
+                    pp_rank=stage,
+                    enable_deferred_decode_kv_release=False,
+                    conclude_failure=Mock(),
+                )
+                for method in (
+                    "check_status",
+                    "check_status_pp_consensus",
+                    "fail_room_on_timeout",
+                ):
+                    setattr(
+                        kv_mgr,
+                        method,
+                        partial(getattr(CommonKVManager, method), kv_mgr),
+                    )
+                managers.append(kv_mgr)
+                queue = []
+                for room in statuses:
+                    sender = CommonKVSender.__new__(CommonKVSender)
+                    sender.conclude_state = None
+                    sender.bootstrap_room = room
+                    sender.kv_mgr = kv_mgr
+                    sender._last_chunk_time = time.perf_counter() - (
+                        120 if room == 2 else 1
+                    )
+                    sender.trace_ctx = Mock()
+                    sender.clear = Mock()
+                    sender.get_transfer_metric = Mock()
+                    time_stats = Mock()
+                    time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
+                    queue.append(
+                        SimpleNamespace(
+                            rid=f"r{room}",
+                            disagg_kv_sender=sender,
+                            pending_bootstrap=False,
+                            return_routed_experts=False,
+                            return_logprob=False,
+                            finished_reason=None,
+                            cache_request_handle=None,
+                            bootstrap_host="10.0.0.1",
+                            time_stats=time_stats,
+                        )
+                    )
+                scheduler = Scheduler.__new__(Scheduler)
+                scheduler.scheduler_stage_metrics = None
+                scheduler.pp_group = _RelayPPGroup(stage, pp_size, inboxes)
+                scheduler.pp_release_sync_work_list = []
+                scheduler.disagg_prefill_inflight_queue = queue
+                scheduler.tree_cache = Mock()
+                scheduler.output_streamer = Mock()
+                scheduler.handle_inflight_transfer_failure = Mock()
+                scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+                schedulers.append(scheduler)
+
+            with (
+                _single_rank_gloo_group(),
+                published_topology(),
+                patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release,
+                patch(
+                    "sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"
+                ),
+                self.assertLogs(
+                    "sglang.srt.disaggregation.common.conn", level="ERROR"
+                ) as logs,
+            ):
+                for scheduler in schedulers:
+                    scheduler.attn_cp_cpu_group = dist.group.WORLD
+                    scheduler.attn_tp_cpu_group = dist.group.WORLD
+                for round_ in range(2):
+                    for stage, scheduler in enumerate(schedulers):
+                        with get_parallel().override(pp_size=pp_size, pp_rank=stage):
+                            polls = scheduler._pp_pd_relay_prefill_release_polls()
+                            done = scheduler.process_disagg_prefill_inflight_queue(
+                                pp_consensus_polls=polls
+                            )
+                        if round_ == 0:
+                            self.assertEqual(polls, [ok, failed, sending])
+                            self.assertEqual([req.rid for req in done], ["r1", "r2"])
+                        else:  # released once: room 2 is not polled again
+                            self.assertEqual(polls, [sending])
+                            self.assertEqual(done, [])
+                        self.assertEqual(
+                            [
+                                req.rid
+                                for req in scheduler.disagg_prefill_inflight_queue
+                            ],
+                            ["r3"],
+                        )
+                        scheduler.handle_inflight_transfer_failure.assert_called_once()
+                        self.assertEqual(
+                            scheduler.handle_inflight_transfer_failure.call_args.args[
+                                0
+                            ].rid,
+                            "r2",
+                        )
+                self.assertEqual(
+                    [c.args[0].rid for c in release.call_args_list], ["r1"] * pp_size
+                )
+            # One line for the room, from PP0, naming what it was stuck in.
+            timeouts = [r for r in logs.output if "PD transfer timeout" in r]
+            self.assertEqual(len(timeouts), 1)
+            self.assertIn("room 2 rid r2 stage 0 stuck in Transferring", timeouts[0])
+            self.assertIn("stage statuses Success,Success,Transferring", timeouts[0])
+            managers[0].conclude_failure.assert_called_once()
+            self.assertEqual(
+                managers[0].conclude_failure.call_args.kwargs["bootstrap_room"], 2
+            )
+            for kv_mgr in managers[1:]:
+                kv_mgr.conclude_failure.assert_not_called()
+        finally:
+            for store in stores:
+                store.close()
+
+    def _relay_once(
+        self, statuses, last_ages, *, any_state, pp0_staging=None, rounds=1, inflight_age=None
+    ):
+        """One PP0-decided release pass over 3 stages. A None status: that stage never
+        wrote the room. Returns PP0's polls per round, the rooms each stage failed, and
+        the ERROR log lines."""
+        pp_size = len(next(iter(statuses.values())))
+        inboxes = defaultdict(deque)
+        stores = [
+            PPConsensusStore(pp_size, k, _RelayPPGroup(k, pp_size, inboxes))
+            for k in range(pp_size)
+        ]
+        try:
+            for room, per_stage in statuses.items():
+                for stage, status in enumerate(per_stage):
+                    if status is not None:
+                        stores[stage][room] = status
+            deadline = time.monotonic() + 5
+            while any(
+                stores[0].collect(room) != list(per_stage)
+                for room, per_stage in statuses.items()
+            ):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            schedulers = []
+            for stage in range(pp_size):
+                kv_mgr = SimpleNamespace(
+                    request_status=stores[stage],
+                    _staging_outstanding=dict(pp0_staging or {}) if stage == 0 else {},
+                    defer_decode_allocation=False,
+                    reports_transfer_latency=False,
+                    transfer_timeout=60.0,
+                    transfer_timeout_any_state=any_state,
+                    bootstrap_timeout=3600,
+                    failure_lock=threading.Lock(),
+                    _timed_out_rooms=set(),
+                    room_rids={room: f"r{room}" for room in statuses},
+                    pp_rank=stage,
+                    enable_deferred_decode_kv_release=False,
+                    conclude_failure=Mock(),
+                )
+                for method in ("check_status", "check_status_pp_consensus", "fail_room_on_timeout"):
+                    setattr(kv_mgr, method, partial(getattr(CommonKVManager, method), kv_mgr))
+                queue = []
+                for room in statuses:
+                    sender = CommonKVSender.__new__(CommonKVSender)
+                    sender.conclude_state = None
+                    sender.bootstrap_room = room
+                    sender.kv_mgr = kv_mgr
+                    sender.init_time = time.time()
+                    age = last_ages.get(room)
+                    sender._last_chunk_time = None if age is None else time.perf_counter() - age
+                    since = (inflight_age or {}).get(room)
+                    if since is not None and stage == 0:
+                        sender._inflight_since = time.perf_counter() - since
+                    sender.trace_ctx = Mock()
+                    sender.clear = Mock()
+                    sender.get_transfer_metric = Mock()
+                    time_stats = Mock()
+                    time_stats.compute_and_observe_kv_transfer_metrics.return_value = {}
+                    queue.append(
+                        SimpleNamespace(
+                            rid=f"r{room}", disagg_kv_sender=sender, pending_bootstrap=False,
+                            return_routed_experts=False, return_logprob=False,
+                            finished_reason=None, cache_request_handle=None,
+                            bootstrap_host="10.0.0.1", time_stats=time_stats,
+                        )
+                    )
+                scheduler = Scheduler.__new__(Scheduler)
+                scheduler.scheduler_stage_metrics = None
+                scheduler.pp_group = _RelayPPGroup(stage, pp_size, inboxes)
+                scheduler.pp_release_sync_work_list = []
+                scheduler.disagg_prefill_inflight_queue = queue
+                scheduler.tree_cache = Mock()
+                scheduler.output_streamer = Mock()
+                scheduler.handle_inflight_transfer_failure = Mock()
+                scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+                schedulers.append(scheduler)
+            pp0_polls = []
+            with (
+                _single_rank_gloo_group(),
+                published_topology(),
+                patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
+                patch("sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"),
+                self.assertLogs("sglang.srt.disaggregation", level="WARNING") as logs,
+            ):
+                import logging
+                logging.getLogger("sglang.srt.disaggregation").warning("relay start")
+                for scheduler in schedulers:
+                    scheduler.attn_cp_cpu_group = dist.group.WORLD
+                    scheduler.attn_tp_cpu_group = dist.group.WORLD
+                for _ in range(rounds):
+                    for stage, scheduler in enumerate(schedulers):
+                        with get_parallel().override(pp_size=pp_size, pp_rank=stage):
+                            polls = scheduler._pp_pd_relay_prefill_release_polls()
+                            scheduler.process_disagg_prefill_inflight_queue(
+                                pp_consensus_polls=polls
+                            )
+                        if stage == 0:
+                            pp0_polls.append(polls)
+            failed = [
+                [c.args[0].rid for c in s.handle_inflight_transfer_failure.call_args_list]
+                for s in schedulers
+            ]
+            return pp0_polls, failed, [r for r in logs.output if "PD transfer timeout" in r]
+        finally:
+            for store in stores:
+                store.close()
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_inflight_bootstrapping_consensus_is_a_crash_not_a_hang(self):
+        # A stage that never wrote an inflight room makes PP0's consensus Bootstrapping,
+        # which the inflight queue rejects outright; so the H134 hang, with no crash,
+        # was not this state.
+        ok = KVPoll.Success
+        with self.assertRaisesRegex(RuntimeError, "Unexpected poll state 1 for req r2"):
+            self._relay_once({1: (ok, ok, ok), 2: (ok, ok, None)}, {1: 1, 2: 120}, any_state=True)
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_any_state_deadline_fails_a_room_whose_last_chunk_never_left(self):
+        # Room 2 waits for input on stage 2 and PP0 never enqueued its last chunk, so the
+        # plain deadline (from the last chunk) never starts. ANY_STATE counts from the
+        # room's first inflight poll on PP0 instead and fails it there, on every stage.
+        ok, waiting = KVPoll.Success, KVPoll.WaitingForInput
+        statuses = {1: (ok, ok, ok), 2: (ok, ok, waiting)}
+        polls, failed, lines = self._relay_once(statuses, {1: 1}, any_state=False, rounds=2)
+        self.assertEqual(polls, [[ok, waiting], [waiting]])
+        self.assertEqual(failed, [[], [], []])
+        self.assertEqual(lines, [])
+        polls, failed, lines = self._relay_once(
+            statuses, {1: 1}, any_state=True, inflight_age={2: 120}
+        )
+        self.assertEqual(polls, [[ok, KVPoll.Failed]])
+        self.assertEqual(failed, [["r2"], ["r2"], ["r2"]])
+        (line,) = lines
+        self.assertIn(
+            "room 2 rid r2 stage 0 stuck in WaitingForInput with no last chunk enqueued here",
+            line,
+        )
+        self.assertIn("stage statuses Success,Success,WaitingForInput", line)
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_any_state_deadline_fails_a_success_held_by_staging(self):
+        # Every stage says Success but PP0 still counts a staging chunk: the poll holds it
+        # as Transferring and returns before any deadline. ANY_STATE applies the deadline.
+        ok = KVPoll.Success
+        statuses = {1: (ok, ok, ok), 2: (ok, ok, ok)}
+        polls, failed, lines = self._relay_once(
+            statuses, {1: 1, 2: 120}, any_state=False, pp0_staging={2: 1}, rounds=2
+        )
+        self.assertEqual(polls, [[ok, KVPoll.Transferring], [KVPoll.Transferring]])
+        self.assertEqual(failed, [[], [], []])
+        polls, failed, lines = self._relay_once(
+            statuses, {1: 1, 2: 120}, any_state=True, pp0_staging={2: 1}
+        )
+        self.assertEqual(polls, [[ok, KVPoll.Failed]])
+        self.assertEqual(failed, [["r2"], ["r2"], ["r2"]])
+        (line,) = lines
+        self.assertIn("room 2 rid r2 stage 0 stuck in Transferring", line)
+
+    def test_inflight_diag_logs_every_room_once_per_request(self):
+        # SGLANG_PD_INFLIGHT_DIAG: SIGUSR2 sets a flag; the next inflight pass logs each
+        # room's state on this stage (PP0 also each stage's), then clears the flag.
+        from sglang.srt.disaggregation.prefill import request_inflight_diag
+
+        kv_mgr = SimpleNamespace(
+            request_status={7: KVPoll.Transferring, 8: KVPoll.WaitingForInput},
+            transfer_infos={7: {"a": SimpleNamespace(required_dst_info_num=4)}},
+            _staging_outstanding={7: 1},
+            pp_rank=0,
+        )
+        kv_mgr.describe_room = partial(CommonKVManager.describe_room, kv_mgr)
+        queue = []
+        for room in (7, 8):
+            sender = CommonKVSender.__new__(CommonKVSender)
+            sender.conclude_state = None
+            sender.kv_mgr = kv_mgr
+            sender._last_chunk_time = time.perf_counter() - 30 if room == 7 else None
+            queue.append(
+                SimpleNamespace(
+                    rid=f"r{room}", bootstrap_room=room, disagg_kv_sender=sender,
+                    pending_bootstrap=False,
+                )
+            )
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.output_streamer = Mock()
+        scheduler.disagg_prefill_inflight_queue = queue
+        polls = [KVPoll.Transferring, KVPoll.WaitingForInput]
+        with published_topology(), self.assertLogs(
+            "sglang.srt.disaggregation.prefill", level="WARNING"
+        ) as logs:
+            request_inflight_diag()
+            scheduler.process_disagg_prefill_inflight_queue(pp_consensus_polls=polls)
+            scheduler.process_disagg_prefill_inflight_queue(pp_consensus_polls=polls)
+        lines = [r for r in logs.output if "PD inflight diag" in r]
+        self.assertEqual(len(lines), 3)  # header + two rooms, and nothing on the second pass
+        self.assertIn("PP0, 2 inflight rooms", lines[0])
+        self.assertRegex(
+            lines[1],
+            r"room 7 rid r7 poll 3 conclude None pending_bootstrap False last_chunk_age 3\d\.\ds "
+            r"local Transferring staging_outstanding 1 dst_infos 1/4",
+        )
+        self.assertIn("room 8 rid r8 poll 2", lines[2])
+        self.assertIn("last_chunk_age - local WaitingForInput staging_outstanding 0 dst_infos 0/None", lines[2])
+
+    def test_store_and_status_rules_reach_success_at_twice_the_rooms(self):
+        # Stress repro of the PP consensus store plus update_status at 2 x 48 rooms per
+        # micro-batch: per stage, three threads write each room through the real rules
+        # (scheduler: sender init; bootstrap thread: dst info; worker: Transferring then
+        # Success after the dst info), init and dst info in random order. PP0 must see
+        # every room's consensus reach Success with no stage entry left None. Room 0
+        # never gets stage 2's dst info: its consensus stays Bootstrapping, the state the
+        # bootstrap queue holds such a room in (it never reaches the inflight queue).
+        import random
+
+        pp_size, rooms = 3, list(range(2 * 48 * 4))
+        inboxes = defaultdict(deque)
+        stores = [
+            PPConsensusStore(pp_size, k, _RelayPPGroup(k, pp_size, inboxes))
+            for k in range(pp_size)
+        ]
+        try:
+            managers = []
+            for stage in range(pp_size):
+                mgr = SimpleNamespace(
+                    request_status=stores[stage], _deferred_ack_targets={},
+                    _deferred_ack_poisoned_rooms=set(), _staging_outstanding={},
+                    deferred_bootstrap=None, _timed_out_rooms=set(),
+                )
+                mgr.update_status = partial(CommonKVManager.update_status, mgr)
+                managers.append(mgr)
+
+            def stage_threads(stage, mgr, seed):
+                rng = random.Random(seed)
+                info = {room: threading.Event() for room in rooms}
+
+                def scheduler():
+                    for room in rooms:
+                        mgr.update_status(room, KVPoll.Bootstrapping)
+                        if rng.random() < 0.01:
+                            time.sleep(0.0005)
+
+                def bootstrap():
+                    for room in rng.sample(rooms, len(rooms)):
+                        if room == 0 and stage == 2:
+                            continue
+                        mgr.update_status(room, KVPoll.WaitingForInput)
+                        info[room].set()
+
+                def worker():
+                    for room in rooms:
+                        if room == 0 and stage == 2:
+                            continue
+                        info[room].wait(5)
+                        mgr.update_status(room, KVPoll.Transferring)
+                        mgr.update_status(room, KVPoll.Success)
+
+                return [threading.Thread(target=f) for f in (scheduler, bootstrap, worker)]
+
+            threads = [
+                t for stage, mgr in enumerate(managers) for t in stage_threads(stage, mgr, stage)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+            consensus = partial(CommonKVManager.check_status_pp_consensus, managers[0])
+            deadline = time.monotonic() + 10
+            while any(consensus(room) != KVPoll.Success for room in rooms[1:]):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(consensus(0), KVPoll.Bootstrapping)
+            self.assertEqual(stores[0].collect(0), [KVPoll.Success, KVPoll.Success, KVPoll.Bootstrapping])
+        finally:
+            for store in stores:
+                store.close()
+
+    def test_relay_window_waits_only_rounds_older_than_the_window(self):
+        for window in (1, 3):
+            with self.subTest(window=window):
+                sends = []
+
+                def send_object(obj, dst, async_send=False, tag=0):
+                    sends.append(Mock())
+                    return [SimpleNamespace(work=sends[-1])]
+
+                group = SimpleNamespace(send_object=send_object)
+                work_list = []
+                for k in range(6):
+                    self.assertEqual(
+                        pp_sync_polls([k], group, 0, 3, work_list, window=window), [k]
+                    )
+                    # Round k's send is waited when round k + window opens.
+                    self.assertEqual(
+                        [send.wait.called for send in sends],
+                        [j + window <= k for j in range(k + 1)],
+                    )
+
+
+class _ForwardEvent:
+    """A launched forward's event: ready once the test says the forward ended."""
+
+    def __init__(self):
+        self.ready = False
+        self.synchronizations = 0
+
+    def record(self, stream=None):
+        pass
+
+    def query(self):
+        return self.ready
+
+    def synchronize(self):
+        self.synchronizations += 1
+        self.ready = True
+
+
+class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
+    def __init__(self, is_last_rank):
+        self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+        self.chunked_req = None
+        self.forward_stream_ctx = nullcontext()
+        self.device_module = SimpleNamespace(
+            Event=_ForwardEvent, current_stream=lambda: None
+        )
+        self.disagg_prefill_early_sent_rids = set()
+        self.disagg_prefill_early_send_pending = deque()
+        self.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
+        self.sent = []
+
+        def send(req, last_chunk=False, end_idx=None, **kwargs):
+            # The forward's event rides on the sender to the transfer worker,
+            # which consumes it with the first chunk.
+            sender = req.disagg_kv_sender
+            wait_event = sender._early_send_wait_event
+            sender._early_send_wait_event = None
+            self.sent.append((req.rid, last_chunk, kwargs, wait_event))
+
+        self._send_kv_chunk = send
+
+
+def _early_req(rid, room, status=KVPoll.WaitingForInput, **overrides):
+    kv_mgr = SimpleNamespace(request_status={room: status}, _staging_outstanding={})
+    fields = dict(
+        rid=rid,
+        bootstrap_room=room,
+        origin_input_ids=[1] * 8,
+        extend_end=8,
+        pending_bootstrap=False,
+        metadata_buffer_index=0,
+        discard_output_reason=None,
+        to_finish=None,
+        finished_reason=None,
+        return_logprob=False,
+        return_sampling_mask=False,
+        grammar=None,
+        bootstrap_host="10.0.0.1",
+        disagg_kv_sender=SimpleNamespace(
+            kv_mgr=kv_mgr,
+            supports_host_tensor_indices=True,
+            _early_send_wait_event=None,
+        ),
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class TestPPPrefillEarlySend(CustomTestCase):
+    def test_stage_sends_last_chunk_at_its_forward_and_leaves_aux_to_last_stage(self):
+        done = _early_req("done", 1)
+        chunked = _early_req("chunked", 2, extend_end=4)
+        logprob = _early_req("logprob", 3, return_logprob=True)
+        aborted = _early_req("aborted", 4, to_finish=FINISH_ABORT("abort"))
+        batch = SimpleNamespace(reqs=[done, chunked, logprob, aborted], forward_iter=5)
+        launch_event = _ForwardEvent()
+
+        # A stage before the last sends now, fenced on its forward, without aux.
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage.chunked_req = chunked
+        stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
+        no_aux = dict(first_output_id=None, send_aux=False)
+        self.assertEqual(stage.sent, [("done", True, no_aux, launch_event)])
+        self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done"})
+
+        # The last stage waits for its forward's first token, then sends it as aux.
+        last = _PPEarlySendScheduler(is_last_rank=True)
+        last.chunked_req = chunked
+        result = SimpleNamespace(next_token_ids=torch.tensor([7, 8, 9, 10]))
+        last._pp_pd_early_send_last_chunks(batch, result, launch_event)
+        last._pp_pd_flush_early_sends()
+        self.assertEqual(last.sent, [])
+        (_, ready, _, _), = last.disagg_prefill_early_send_pending
+        ready.ready = True
+        last._pp_pd_flush_early_sends()
+        self.assertEqual(
+            last.sent, [("done", True, dict(first_output_id=7, send_aux=True), None)]
+        )
+        self.assertFalse(last.disagg_prefill_early_send_pending)
+
+        # Before a micro-batch's result is processed its sends are forced out; an
+        # abort that arrived since launch leaves the request to the result path.
+        last = _PPEarlySendScheduler(is_last_rank=True)
+        late = _early_req("late", 5)
+        last._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=[done, late], forward_iter=6),
+            SimpleNamespace(next_token_ids=torch.tensor([3, 4])),
+            launch_event,
+        )
+        late.to_finish = FINISH_ABORT("abort")
+        last._pp_pd_flush_early_sends(block_upto_forward_iter=5)
+        self.assertEqual(last.sent, [])
+        last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
+        self.assertEqual([s[0] for s in last.sent], ["done"])
+        self.assertEqual(last.sent[0][2], dict(first_output_id=3, send_aux=True))
+
+    def test_stage_hands_the_last_chunk_to_the_worker_once_its_forward_ended(self):
+        """SGLANG_PP_PD_EARLY_SEND_WHEN_READY: a FIFO transfer worker must not block on
+        a chunk whose forward is still queued; an abort since launch still sends, so
+        every stage keeps the same early-sent set."""
+        done = _early_req("done", 1)
+        late = _early_req("late", 2)
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage._pp_early_send_when_ready = True
+        first, second = _ForwardEvent(), _ForwardEvent()
+        stage._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=[done], forward_iter=5), None, first
+        )
+        stage._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=[late], forward_iter=6), None, second
+        )
+        stage._pp_pd_flush_early_sends()
+        self.assertEqual(stage.sent, [])
+        self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
+        second.ready = True  # in order: the older forward still holds it back
+        stage._pp_pd_flush_early_sends()
+        self.assertEqual(stage.sent, [])
+        first.ready = True
+        late.to_finish = FINISH_ABORT("abort")
+        stage._pp_pd_flush_early_sends()
+        no_aux = dict(first_output_id=None, send_aux=False)
+        self.assertEqual(
+            stage.sent, [("done", True, no_aux, None), ("late", True, no_aux, None)]
+        )
+        self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done", "late"})
+
+        # Before a micro-batch's result is processed its sends are forced out.
+        pending = _ForwardEvent()
+        stage._pp_pd_early_send_last_chunks(
+            SimpleNamespace(reqs=[_early_req("forced", 3)], forward_iter=7), None, pending
+        )
+        stage._pp_pd_flush_early_sends(block_upto_forward_iter=7)
+        self.assertEqual(stage.sent[-1][0], "forced")
+        self.assertEqual(pending.synchronizations, 1)
+
+    def test_result_skips_the_early_sent_chunk_after_its_transfer_ends(self):
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        req = _early_req("r", 1, status=KVPoll.Transferring)
+        self.assertFalse(stage._settle_early_sent_last_chunk(req, forget=True))
+        stage.disagg_prefill_early_sent_rids.add("r")
+
+        # The checkpoint after it may dedupe (free) pages the transfer still reads.
+        def finish():
+            time.sleep(0.05)
+            req.disagg_kv_sender.kv_mgr.request_status[1] = KVPoll.Success
+
+        threading.Thread(target=finish).start()
+        start = time.monotonic()
+        self.assertTrue(stage._settle_early_sent_last_chunk(req, forget=True))
+        self.assertGreaterEqual(time.monotonic() - start, 0.04)
+        self.assertEqual(stage.disagg_prefill_early_send_stats["waited"], 1)
+        self.assertFalse(stage._settle_early_sent_last_chunk(req, forget=True))
+
+    def test_gate_is_off_by_default_and_needs_pp_mooncake_and_aux_free_results(self):
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage.kv_checksum_computer = None
+        stage.enable_staging = False
+        stage.enable_unified_cache_external_linker = False
+        stage.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        with published_topology(pp_size=2):
+            self.assertFalse(stage._pp_pd_early_send_enabled())
+            with envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.override(True):
+                self.assertTrue(stage._pp_pd_early_send_enabled())
+                stage.spec_algorithm = SpeculativeAlgorithm.EAGLE
+                self.assertFalse(stage._pp_pd_early_send_enabled())
+        with published_topology(pp_size=1):
+            with envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.override(True):
+                stage.spec_algorithm = SpeculativeAlgorithm.DFLASH
+                self.assertFalse(stage._pp_pd_early_send_enabled())
+
+
+class TestDeferredEarlySettle(CustomTestCase):
+    """SGLANG_PP_PD_DEFER_EARLY_SETTLE: a result does not wait for its early-sent last
+    chunk; the checkpoint's device frees wait in the inflight queue instead."""
+
+    @staticmethod
+    def _req(status):
+        kv_mgr = SimpleNamespace(request_status={7: status}, _staging_outstanding={})
+        return SimpleNamespace(
+            rid="r", bootstrap_room=7, disagg_kv_sender=SimpleNamespace(kv_mgr=kv_mgr)
+        )
+
+    def _scheduler(self, cache=None):
+        mixin = SchedulerDisaggregationPrefillMixin
+        sched = SimpleNamespace(
+            disagg_prefill_early_sent_rids={"r"},
+            disagg_prefill_early_send_stats={"early": 1, "waited": 0},
+            _settle_early_sent_last_chunk=Mock(return_value=True),
+            _send_kv_chunk=Mock(),
+            kv_checksum_computer=None,
+            tree_cache=cache,
+        )
+        sched._apply_deferred_frees = lambda req: mixin._apply_deferred_frees(sched, req)
+        return sched
+
+    def test_result_does_not_wait_and_last_chunk_is_not_resent(self):
+        mixin = SchedulerDisaggregationPrefillMixin
+        for enabled, status, deferred in (
+            (True, KVPoll.Transferring, True),
+            (True, KVPoll.Success, True),
+            (False, KVPoll.Transferring, False),
+        ):
+            with self.subTest(enabled=enabled, status=status):
+                sched, req = self._scheduler(), self._req(status)
+                with envs.SGLANG_PP_PD_DEFER_EARLY_SETTLE.override(enabled):
+                    mixin._pp_pd_settle_early_sends(sched, SimpleNamespace(reqs=[req]))
+                self.assertEqual(getattr(req, "disagg_settle_deferred", False), deferred)
+                self.assertEqual(sched._settle_early_sent_last_chunk.called, not deferred)
+                if deferred:
+                    mixin.send_kv_chunk(sched, req, last_chunk=True)
+                    sched._send_kv_chunk.assert_not_called()
+                    sched._settle_early_sent_last_chunk.assert_not_called()
+                    self.assertNotIn("r", sched.disagg_prefill_early_sent_rids)
+
+    def test_ranks_with_different_local_status_defer_alike(self):
+        # PP stages send their own layers: one may have finished while another still sends.
+        mixin = SchedulerDisaggregationPrefillMixin
+        decisions = []
+        for status in (KVPoll.Success, KVPoll.Transferring, KVPoll.WaitingForInput, None):
+            sched, req = self._scheduler(), self._req(status)
+            req.bootstrap_room = 7
+            with envs.SGLANG_PP_PD_DEFER_EARLY_SETTLE.override(True):
+                mixin._pp_pd_settle_early_sends(sched, SimpleNamespace(reqs=[req]))
+            decisions.append(
+                (req.disagg_settle_deferred, sched._settle_early_sent_last_chunk.called)
+            )
+        self.assertEqual(decisions, [(True, False)] * 4)
+
+    def test_checkpoint_frees_are_held_until_the_transfer_ends(self):
+        from sglang.srt.mem_cache.unified_cache.cache_action import FreeDeviceKV
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache as URC
+
+        cache = SimpleNamespace(token_to_kv_pool_allocator=Mock())
+        cache._apply_cache_action = lambda a: URC._apply_cache_action(cache, a)
+        cache._apply_cache_actions = lambda a: URC._apply_cache_actions(cache, a)
+        cache.defer_device_frees = lambda sink: URC.defer_device_frees(cache, sink)
+        cache.apply_deferred_frees = lambda sink: URC.apply_deferred_frees(cache, sink)
+        dup = torch.arange(64)
+
+        def checkpoint(req, c):  # the insert finds the prefix in the tree: free the copy
+            c._apply_cache_actions([FreeDeviceKV(indices=[dup])])
+
+        sched = self._scheduler(cache)
+        req = SimpleNamespace(pending_bootstrap=False, disagg_settle_deferred=True)
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache", checkpoint):
+            SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(sched, req)
+        free = cache.token_to_kv_pool_allocator.free_segment
+        free.assert_not_called()
+        self.assertEqual(len(req.disagg_deferred_frees), 1)
+        sched._apply_deferred_frees(req)  # the inflight queue saw Success or Failed
+        free.assert_called_once_with(dup, start_pos=0)
+        self.assertIsNone(req.disagg_deferred_frees)
+        # outside the deferral, frees go straight to the allocator
+        cache._apply_cache_actions([FreeDeviceKV(indices=[dup])])
+        self.assertEqual(free.call_count, 2)
+
+    def test_idle_pool_log_reports_held_frees(self):
+        sched = self._scheduler()
+        sched.pool_stats_observer = SimpleNamespace(
+            get_pool_stats=lambda: SimpleNamespace(
+                full_num_used=0, full_available_size=900, full_evictable_size=100,
+                full_capacity=1000, mamba_num_used=0, mamba_available_size=8,
+            )
+        )
+        sched.disagg_prefill_inflight_queue = [SimpleNamespace(disagg_deferred_frees=[1])]
+        with self.assertLogs("sglang.srt.disaggregation.prefill", level="INFO") as logs:
+            SchedulerDisaggregationPrefillMixin._log_pool_at_idle(sched)
+        self.assertIn("full used=0 available=900", logs.output[0])
+        self.assertIn("holding deferred frees=1", logs.output[0])
 
 
 if __name__ == "__main__":

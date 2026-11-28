@@ -6,12 +6,13 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import json
 import logging
 import os
 import re
 from array import array
 from collections.abc import Iterable
-from functools import cached_property
+from functools import cached_property, lru_cache
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -21,6 +22,7 @@ from torch import nn
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.model_config import is_kimi_k31
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
@@ -38,7 +40,22 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     AuxHiddenStatePacker,
 )
-from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication import (
+    k3_ar_fusion,
+    k3_sp_collective,
+    k3_sp_rs_overlap,
+)
+from sglang.srt.layers.cp.interleave import (
+    cp_interleave_to_sequence_order,
+    cp_sequence_to_interleave_order,
+    is_interleave_extend,
+)
+from sglang.srt.layers.cp.utils import (
+    cp_gather_after_forward,
+    cp_shard_model_inputs,
+    is_cp_active,
+)
+from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
@@ -61,6 +78,7 @@ from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
     AttnBankState,
+    _bank_rows,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -122,6 +140,11 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods
     AttnForwardMethod,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
+from sglang.srt.models.kimi_k3_basisb import (
+    k31_basisb_enabled,
+    k31_basisb_kda_qkvg_only,
+    k31_basisb_linear_config,
+)
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
     KimiK3VisionTower,
@@ -141,6 +164,9 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
+    linear_attn_parallel_group,
+    linear_attn_tp_rank,
+    linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_hip, is_npu, make_pp_layers
@@ -152,6 +178,9 @@ from sglang.srt.utils.common import (
     set_weight_attrs,
 )
 
+if TYPE_CHECKING:
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import TGVMRanges
+
 logger = logging.getLogger(__name__)
 
 # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
@@ -160,6 +189,203 @@ _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
 _is_hip = is_hip()
 _is_npu = is_npu()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
+
+# Kimi-K3.1 dense GEMMs routed to TGV for every caller of the shape: (n, k) ->
+# ((m_lo, m_hi, tactic), ...), tactic None = the ladder pick.
+# K=7168 shapes up to 64 decode rows on any SM10x (B300, CUDA graph, cold HBM
+# via rotated weights: e.g. m=64 MoE front 16.0 vs 19.4 us, KDA qkvg 16.3 vs
+# 19.6 us).
+_K31_TGV_M_RANGES = {
+    (6144, 7168): ((1, 64, None),),  # KDA fused qkvg
+    (6016, 7168): ((1, 64, None),),  # merged MoE front
+    (1536, 7168): ((1, 64, None),),  # MLA q_a / shared gate_up / output gate
+    (2112, 7168): ((1, 64, None),),  # MLA fused q_a + kv_a
+}
+
+# GB300 (SM103) TP8 decode / DFLASH-verify rows (M = 6 x graph bs) where a fixed
+# TGV tactic beats the cuBLAS / ladder pick. CUDA graph, cold HBM, us per GEMM,
+# old pick -> TGV:
+#   KDA qkvg          M 72-96   18.4-18.6 -> 17.0-17.3 (cuBLAS wins above)
+#   MLA qkv_a         M 72-288  9.6-16.4 -> 9.0-12.6 (cuBLAS ties at 144)
+#   MLA g_proj        M 72-288  8.3-12.0 -> 7.5-9.8 (ties at 108-156)
+#   KDA / MLA o_proj  M 72-84   6.1-6.3 -> 5.6-5.8 (cuBLAS wins above)
+#   latent-up slice   M 84-156  4.8 -> 4.5 (ladder ties above)
+_K31_GB300_TGV_M_RANGES = {
+    (6144, 7168): ((72, 96, 24),),
+    (2112, 7168): ((72, 120, 21), (132, 132, 23), (156, 240, 23), (264, 288, 24)),
+    (1536, 7168): ((72, 192, 21), (240, 288, 23)),
+    (7168, 1536): ((72, 84, 24),),
+    # TP-sharded latent-up slice (k3_ar_fusion.slice_gemm)
+    (896, 3584): ((84, 156, 21),),
+}
+
+# GB300 TP8 KDA [f_a | b] (144 x 7168) on the attention side stream only: a
+# 12-16 CTA TGV streams beside the wide [q,k,v,g] GEMM, where cuBLAS split-K
+# waits for SMs (qkvg + [f_a|b] + f_b 24.1-25.9 -> 19.7-21.8 us at M 72-120,
+# 29.3-34.5 serial -> 23.8-29.9 at 132-288). Not registered globally: run
+# alone, the few CTAs lose, so every other caller of the shape keeps its pick.
+_K31_GB300_BFA_SIDE_TGV_M_RANGES = {
+    (144, 7168): ((72, 128, 21), (129, 256, 23), (257, 288, 24)),
+}
+
+
+def _k31_gb300_tuning(config) -> bool:
+    """Kimi-K3.1 on GB300: _K31_GB300_* tactics and the 288-row side streams.
+    SGLANG_K31_DECODE_GEMM_TACTICS=0 restores the generic picks."""
+    return (
+        is_kimi_k31(config)
+        and get_platform().device_sm == 103
+        and envs.SGLANG_K31_DECODE_GEMM_TACTICS.get()
+    )
+
+
+# Kimi-K3.1 on VR200 (SM107): the decode dense GEMM rows where a
+# fixed TGV tactic beats cuBLAS, through the PD-decode DFLASH verify rows
+# (M = 6 x graph bs, to 1152). This is the "table" / "side" content of
+# sm107_table-stable.json (sgl-project/sglang#50040,
+# benchmark/kimi_k31_vr200/sm107_tables): only the rows with the same tactic
+# at every swept M in two independent sweeps (CUDA graph, weights rotated past
+# L2, a minimum-win threshold); every changed pick was bitwise equal to cuBLAS
+# on SM107. SGLANG_K31_SM107_GEMM_TABLE replaces it with another sweep's JSON.
+_K31_SM107_TGV_M_RANGES = {
+    (6144, 7168): ((132, 192, 24), (624, 624, 24)),
+    (1536, 7168): ((168, 192, 21), (336, 480, 23)),
+    (7168, 1536): ((72, 96, 24),),
+    (2112, 7168): ((528, 528, 24), (912, 960, 28)),
+    (7168, 3584): ((52, 64, 23), (132, 144, 27)),
+}
+# Under SGLANG_K31_SM107_DG_BF16: the TP4-attention decode rows where cuBLAS is
+# slowest (CUDA graph, cold weights, us per GEMM, cuBLAS -> DeepGEMM bf16_gemm_nt,
+# bitwise equal). KDA qkvg runs beside the [f_a | b] side stream, which slows the
+# persistent DeepGEMM kernel by ~11 us, so it takes only M 257-288: there the
+# in-proj block goes 42.0 -> 33.2 us; at M 300-320 DeepGEMM alone is faster
+# (22 vs 34 us) but the block is slower (29.0-29.8 -> 31.8-33.5). o_proj M 225-256
+# 9.2-9.6 -> 8.0-8.1, M 290-320 11.1-11.3 -> 9.2-9.3 (cuBLAS wins at 260-288). TGV
+# tactic 23 takes the latent up_proj at 50-51 rows too (cuBLAS 10.0 -> 7.0, bitwise).
+_K31_SM107_DG_BF16_M_RANGES = {
+    (12288, 7168): ((257, 288),),  # KDA fused qkvg, attention TP4
+    (7168, 3072): ((225, 256), (289, 320)),  # KDA o_proj, attention TP4
+}
+_K31_SM107_DG_SWITCH_TGV_M_RANGES = {
+    (7168, 3584): ((50, 51, 23),),  # latent up_proj, below the table's 52-64
+}
+# Side-stream [f_a | b] beside qkvg on SM107 (the same file's "side"; per-M
+# intersection of both sweeps), used up to SGLANG_K31_SM107_BFA_SIDE_MAX_TOKENS.
+_K31_SM107_BFA_SIDE_TGV_M_RANGES = {
+    (144, 7168): (
+        (108, 120, 21),
+        (132, 132, 23),
+        (156, 192, 23),
+        (336, 336, 24),
+        (672, 768, 28),
+    ),
+}
+# Identifies the built-in table in the init log line.
+_K31_SM107_TABLE_ID = "built-in (sm107_table-stable sha256 358899b1)"
+# The shapes an SM107 table may route: the TP8 attention-side projections and
+# the latent projections; (144, 7168) only on the attention side stream.
+_K31_SM107_TABLE_SHAPES = frozenset(
+    {
+        (6144, 7168),  # KDA fused qkvg
+        (2112, 7168),  # MLA fused q_a + kv_a
+        (1536, 7168),  # MLA g_proj / output gate
+        (7168, 1536),  # KDA / MLA o_proj
+        (2304, 1536),  # MLA q_b
+        (896, 3584),  # TP-sharded latent-up slice
+        (7168, 3584),  # latent up_proj (replicated)
+    }
+)
+_K31_SM107_SIDE_SHAPES = frozenset({(144, 7168)})
+
+
+def _k31_sm107_tuning(config) -> bool:
+    """Kimi-K3.1 on VR200 under SGLANG_K31_SM107_GEMM_TACTICS (default off):
+    the SM107 tactics and the SGLANG_K31_SM107_*_SIDE_MAX_TOKENS side streams."""
+    return (
+        is_kimi_k31(config)
+        and get_platform().device_sm == 107
+        and envs.SGLANG_K31_SM107_GEMM_TACTICS.get()
+    )
+
+
+def _k31_sm107_parse_ranges(section: dict, allowed: frozenset) -> dict:
+    """``{"n,k": [[m_lo, m_hi, tactic], ...]}`` -> the TGV m-range dict; any
+    shape outside ``allowed`` or a range under _K31_TGV_M_RANGES raises."""
+    out = {}
+    for key, ranges in section.items():
+        n, k = (int(v) for v in key.split(","))
+        if (n, k) not in allowed:
+            raise ValueError(f"SM107 GEMM table: shape {(n, k)} is not allowed")
+        # The generic K3.1 ranges stay registered; an SM107 range must sit above.
+        floor = max((hi for _, hi, _ in _K31_TGV_M_RANGES.get((n, k), ())), default=0)
+        rows = []
+        for m_lo, m_hi, tactic in ranges:
+            if not (
+                type(m_lo) is int
+                and type(m_hi) is int
+                and floor < m_lo <= m_hi <= 4096
+                and (tactic is None or (type(tactic) is int and tactic >= 0))
+            ):
+                raise ValueError(
+                    f"SM107 GEMM table: bad range {(m_lo, m_hi, tactic)} for {(n, k)}"
+                )
+            rows.append((m_lo, m_hi, tactic))
+        out[(n, k)] = tuple(rows)
+    return out
+
+
+@lru_cache(maxsize=1)
+def _k31_sm107_tables() -> tuple:
+    """(dense-GEMM m ranges, side-stream [f_a | b] m ranges) for SM107: the JSON
+    at SGLANG_K31_SM107_GEMM_TABLE, else the built-in table."""
+    path = envs.SGLANG_K31_SM107_GEMM_TABLE.get()
+    if path:
+        with open(path) as f:
+            doc = json.load(f)
+        dense = _k31_sm107_parse_ranges(doc["table"], _K31_SM107_TABLE_SHAPES)
+        side = _k31_sm107_parse_ranges(doc.get("side", {}), _K31_SM107_SIDE_SHAPES)
+    else:
+        dense, side = _K31_SM107_TGV_M_RANGES, _K31_SM107_BFA_SIDE_TGV_M_RANGES
+    logger.info(
+        "K3.1 SM107 decode GEMM tactics on (SGLANG_K31_SM107_GEMM_TACTICS=1): "
+        "table=%s dense=%s side=%s side-stream rows bfa<=%d gate<=%d",
+        path or _K31_SM107_TABLE_ID,
+        {f"{n}x{k}": [r[:2] for r in v] for (n, k), v in dense.items()},
+        {f"{n}x{k}": [r[:2] for r in v] for (n, k), v in side.items()},
+        envs.SGLANG_K31_SM107_BFA_SIDE_MAX_TOKENS.get(),
+        envs.SGLANG_K31_SM107_GATE_SIDE_MAX_TOKENS.get(),
+    )
+    return dense, side
+
+
+def _k3_side_stream_max_tokens(config, sm107_max_tokens=None) -> int:
+    """Largest graphed decode / verify batch whose attention side-stream GEMMs
+    (MLA g_proj, KDA [f_a | b] -> f_b) overlap the main stream. Above it the
+    attention core fills the SMs and the overlap only adds sync overhead; on
+    K3.1 GB300 the TGV picks above keep the gate and [f_a | b] cheap enough to
+    hide up to 288 verify rows. ``sm107_max_tokens`` is the SM107 cap's env
+    field, read only under _k31_sm107_tuning."""
+    if not get_platform().is_blackwell:
+        return 64
+    if _k31_gb300_tuning(config):
+        return 288
+    if sm107_max_tokens is not None and _k31_sm107_tuning(config):
+        return sm107_max_tokens.get()
+    return 128
+
+
+def _k3_bfa_side_gemm(
+    x: torch.Tensor, w: torch.Tensor, tgv_tactic: Optional[int]
+) -> torch.Tensor:
+    """[f_a | b] GEMM on the KDA attention side stream: TGV with tgv_tactic,
+    or the tiny GEMM when it is None."""
+    if tgv_tactic is None:
+        from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm
+
+        return kimi_k3_tiny_gemm(x, w)
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import cutedsl_bf16_gemm
+
+    return cutedsl_bf16_gemm(x, w, tactic=tgv_tactic)
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -237,6 +463,12 @@ def _k3_bf16_gemm(
     return torch.mm(x, weight.t(), out=out)
 
 
+# Row window of the TP-sharded MoE front; below 18 rows the gather costs more
+# than the replicated read saves (measured on GB300 TP8).
+_SHARDED_FRONT_MIN_TOKENS = 18
+_SHARDED_FRONT_MAX_TOKENS = 256
+
+
 # Fully fused KDA decode step (kernels/ops/attention/kda_fused_decode). The
 # model hands the output-norm gate to the KDA backend via an attempt-and-verify
 # stash on the attention layer; unconsumed stashes fall back to the unfused
@@ -272,6 +504,23 @@ def _merge_weights_as_views(
         m.weight.data = merged[off : off + n]
         off += n
     return merged, sizes
+
+
+def _lead_with_rows_copy(
+    mods: list, merged: torch.Tensor, first_row: int, rows: int
+) -> torch.Tensor:
+    """A ``[rows + len(merged), H]`` buffer led by a copy of
+    ``merged[first_row : first_row + rows]``, whose ``[rows:]`` view is
+    ``merged``; the module weights are re-pointed into it."""
+    buf = merged.new_empty((rows + merged.shape[0], merged.shape[1]))
+    buf[:rows].copy_(merged[first_row : first_row + rows])
+    buf[rows:].copy_(merged)
+    off = rows
+    for m in mods:
+        n = m.weight.shape[0]
+        m.weight.data = buf[off : off + n]
+        off += n
+    return buf
 
 
 def _dense_mlp_parallel_group() -> str:
@@ -335,11 +584,44 @@ class KimiK3MLP(nn.Module):
         else:
             raise ValueError(f"Unsupported activation: {hidden_act}")
 
+    # Rows whose down_proj runs as DeepGEMM bf16_gemm_nt (SGLANG_K31_MOE_SIDE_DG_ROWS "down").
+    _k31_down_dg_rows = ()
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
         hidden_states = self.act_fn(gate_up)
+        if (
+            _k31_in_rows(hidden_states.shape[0], self._k31_down_dg_rows)
+            and self.down_proj.weight.dtype == torch.bfloat16
+        ):
+            return _k31_dg_bf16_gemm(hidden_states, self.down_proj.weight)
         hidden_states, _ = self.down_proj(hidden_states)
         return hidden_states
+
+
+def _k31_dg_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """x @ weight.T (bf16) by DeepGEMM's bf16_gemm_nt."""
+    import deep_gemm
+
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    deep_gemm.bf16_gemm_nt(x.contiguous(), weight, out)
+    return out
+
+
+def _k31_parse_dg_rows(spec: str) -> dict:
+    """SGLANG_K31_MOE_SIDE_DG_ROWS "up=145-156,160-168;down=129-162" ->
+    {"up": ((145, 156), (160, 168)), "down": ((129, 162),)}."""
+    out = {}
+    for part in filter(None, (p.strip() for p in (spec or "").split(";"))):
+        name, ranges = part.split("=")
+        out[name.strip()] = tuple(
+            tuple(int(v) for v in r.split("-")) for r in ranges.split(",") if r
+        )
+    return out
+
+
+def _k31_in_rows(m: int, rows: tuple) -> bool:
+    return any(lo <= m <= hi for lo, hi in rows)
 
 
 def _add3(
@@ -387,11 +669,12 @@ def _k3_reduce_scatter_add(hidden_states, residual, forward_batch):
     return k3_sp_collective.reduce_scatter_res(hidden_states, residual)
 
 
-def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
+def _route_sp_o_proj_output(o_proj: RowParallelLinear, wrapped: bool) -> None:
     """Under SP-MoE, write o_proj's TP-partial output into K3's persistent
     symmetric buffer whenever K3's tuned reduce-scatter for that row count
     reads through it (the bank's FFN read); otherwise the stage boundary
-    reduce-scatters it from regular memory."""
+    reduce-scatters it from regular memory. ``wrapped``: o_proj carries
+    k3_sp_rs_overlap's wrapper, whose fused GEMM-RS needs neither."""
     if k3_sp_collective.enabled():
         # The table selects NVLS pull RS for larger token buckets.
         # Only those o_proj outputs come from the persistent symmetric
@@ -400,7 +683,10 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
 
         def _sp_o_proj_forward(x, *args, **kwargs):
             output_rows = x.shape[0]
-            if k3_sp_collective.requires_symmetric_rs(
+            # A fused GEMM-RS of these rows reduces out of its own buffer.
+            if not (
+                wrapped and k3_sp_rs_overlap.takes_gemm_rs(o_proj, x)
+            ) and k3_sp_collective.requires_symmetric_rs(
                 output_rows, x.device, x.element_size()
             ):
                 output = k3_sp_collective.get_o_proj_output_buffer(
@@ -414,6 +700,16 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
             return _sp_inner_o_proj_forward(x, *args, **kwargs)
 
         o_proj.forward = _sp_o_proj_forward
+
+
+def _overlaps_sp_o_proj_rs(config: KimiLinearConfig, sp_moe: bool) -> bool:
+    """Whether an SP-MoE layer's o_proj overlaps its GEMM with the
+    reduce-scatter (k3_sp_rs_overlap), whose output the bank's FFN read takes."""
+    return (
+        sp_moe
+        and config.attn_res_block_size is not None
+        and k3_sp_rs_overlap.installs(config.hidden_size)
+    )
 
 
 def _k3_symm_o_proj_out(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
@@ -446,6 +742,152 @@ def _uses_ep_a2a() -> bool:
     )
 
 
+class _K31MoEStart:
+    """Kimi-K3.1 MegaMoE decode block: start order of the routed and shared branches.
+
+    Default off.
+    ``SGLANG_K31_MOE_START`` (read here, at the call site) selects how
+    ``KimiK3MoE._forward_unfused`` issues its two branches inside a captured CUDA
+    graph when the routed experts run through DeepGEMM MegaMoE and the replicated
+    shared experts overlap them on the side stream (SBO):
+
+    - ``prio``: the routed chain (``mega_moe_pre_dispatch`` -> MegaMoE -> latent norm ->
+      latent up projection) runs on a stream of the greatest CUDA priority, forked
+      from and joined back to the current stream. Stream capture copies a stream's
+      priority into its kernel nodes, and torch instantiates graphs with
+      ``cudaGraphInstantiateFlagUseNodePriority`` (pytorch#167346), so the block
+      scheduler dispatches routed CTAs ahead of pending shared-expert CTAs.
+    - ``order``: the shared experts fork after ``mega_moe_pre_dispatch`` instead of
+      after the MoE front, so the MegaMoE launch (PDL-chained to the pre-dispatch)
+      is queued before the shared gate_up GEMM.
+    - ``early``: the shared experts fork before the MoE front, and the front and the
+      routed chain run on the priority stream (implies ``prio``): the shared GEMMs
+      fill the SMs the front's split-K reduce, epilogue and pre-dispatch leave idle.
+
+    Values: unset, ``0`` or ``off`` = off; ``1`` = ``prio,order``; otherwise a ``,``/``+``
+    separated subset of {prio, order, early} (``early`` excludes ``order``). Same
+    kernels, inputs and launch configurations; only graph edges and node priorities
+    change. Every other model, config and path behaves exactly as before.
+    """
+
+    ENV = "SGLANG_K31_MOE_START"
+    TAG = "default off"
+    TOKENS = frozenset({"prio", "order", "early"})
+    OFF = frozenset()
+
+    _streams = {}
+    _logged_on = False
+    _logged_off = False
+
+    @staticmethod
+    @lru_cache(maxsize=8)
+    def parse_mode(value: Optional[str]) -> frozenset:
+        """The set of start-order tokens for one ``SGLANG_K31_MOE_START`` value."""
+        cls = _K31MoEStart
+        if value is None:
+            return cls.OFF
+        text = value.strip().lower()
+        if text in ("", "0", "off", "false", "no", "none"):
+            return cls.OFF
+        if text in ("1", "on", "true", "yes"):
+            text = "prio,order"
+        tokens = frozenset(t for t in re.split(r"[,+\s]+", text) if t)
+        bad = tokens - cls.TOKENS
+        if bad:
+            raise ValueError(
+                f"{cls.ENV}={value!r}: unknown token(s) {sorted(bad)}; "
+                f"use 0/off, 1, or a subset of {sorted(cls.TOKENS)}"
+            )
+        if "early" in tokens and "order" in tokens:
+            raise ValueError(f"{cls.ENV}={value!r}: 'early' and 'order' are exclusive")
+        if "early" in tokens:
+            tokens = tokens | {"prio"}
+        return tokens
+
+    @staticmethod
+    def mode() -> frozenset:
+        return _K31MoEStart.parse_mode(os.environ.get(_K31MoEStart.ENV))
+
+    @staticmethod
+    def on_stream(stream):
+        """``torch.cuda.stream(stream)``, or a no-op that touches no device API."""
+        if stream is None:
+            from contextlib import nullcontext
+
+            return nullcontext()
+        return torch.cuda.stream(stream)
+
+    @staticmethod
+    def _greatest_priority() -> int:
+        try:
+            _least, greatest = torch.cuda.Stream.priority_range()
+            return int(greatest)
+        except Exception:  # older torch: any negative value maps to the top pool
+            return -1
+
+    @staticmethod
+    def routed_stream(create: bool = False):
+        """The process's high-priority routed-chain stream for the current device.
+
+        Created at model init (``create=True``), outside graph capture; a forward
+        that finds none falls back to the default order."""
+        if not torch.cuda.is_available():
+            return None
+        streams = _K31MoEStart._streams
+        device = torch.cuda.current_device()
+        stream = streams.get(device)
+        if stream is None and create:
+            stream = torch.cuda.Stream(priority=_K31MoEStart._greatest_priority())
+            streams[device] = stream
+        return stream
+
+    @staticmethod
+    def prepare_at_init() -> None:
+        """Validate the flag (raises on a bad value) and create the priority stream."""
+        if "prio" in _K31MoEStart.mode():
+            _K31MoEStart.routed_stream(create=True)
+
+    @staticmethod
+    def log_on_once(
+        layer_idx: int, num_tokens: int, tokens: frozenset, shared_stream
+    ) -> None:
+        cls = _K31MoEStart
+        if cls._logged_on:
+            return
+        cls._logged_on = True
+        stream = cls.routed_stream() if "prio" in tokens else None
+        logger.info(
+            "K31 MoE start order on (%s=%s, %s): layer %d, %d rows; routed chain stream "
+            "priority %s (shared-expert stream priority %s); shared experts fork %s",
+            cls.ENV,
+            ",".join(sorted(tokens)),
+            cls.TAG,
+            layer_idx,
+            num_tokens,
+            "unchanged" if stream is None else stream.priority,
+            "?" if shared_stream is None else shared_stream.priority,
+            "before the MoE front"
+            if "early" in tokens
+            else "after mega_moe_pre_dispatch"
+            if "order" in tokens
+            else "after the MoE front",
+        )
+
+    @staticmethod
+    def log_off_once(layer_idx: int, reason: str) -> None:
+        cls = _K31MoEStart
+        if cls._logged_off:
+            return
+        cls._logged_off = True
+        logger.warning(
+            "K31 MoE start order off (%s set, %s): layer %d: %s; the default order runs",
+            cls.ENV,
+            cls.TAG,
+            layer_idx,
+            reason,
+        )
+
+
 class KimiK3MoE(nn.Module):
     """K3 MoE with Latent MoE (experts run in moe_hidden_size space)."""
 
@@ -466,12 +908,20 @@ class KimiK3MoE(nn.Module):
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
+        # Default off: SGLANG_K31_MOE_START.
+        if alt_stream is not None:
+            _K31MoEStart.prepare_at_init()
 
         self.use_latent_moe = _uses_latent_moe(config)
         # Merged front weight ([H, gate_up + E + latent]), built after weight
         # loading by _merge_front_weights().
         self._front_w: Optional[torch.Tensor] = None
         self._front_sizes: Optional[List[int]] = None
+        # [this rank's router + latent rows (a copy) | shared gate_up], the
+        # leading view of _front_w's buffer.
+        self._front_block_w: Optional[torch.Tensor] = None
+        # Read by the online weight updater; set while _front_block_w holds a copy.
+        self._derived_weight_cache_error: Optional[str] = None
         # True when _front_w merges only [gate, routed_expert_down_proj] (the EP
         # a2a pair) rather than the three-way fused-front weight.
         self._front_is_ep_pair = False
@@ -630,7 +1080,7 @@ class KimiK3MoE(nn.Module):
                 hidden_size=config.hidden_size,
                 intermediate_size=shared_intermediate_size,
                 hidden_act=config.hidden_act,
-                quant_config=quant_config,
+                quant_config=k31_basisb_linear_config(quant_config),
                 prefix=f"{prefix}.shared_experts",
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
@@ -683,6 +1133,10 @@ class KimiK3MoE(nn.Module):
             self.routed_expert_down_proj = None
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
+        side_dg = _k31_parse_dg_rows(envs.SGLANG_K31_MOE_SIDE_DG_ROWS.get())
+        self._k31_up_dg_rows = side_dg.get("up", ())
+        if self.shared_experts is not None and self._shared_experts_tp1:
+            self.shared_experts._k31_down_dg_rows = side_dg.get("down", ())
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -693,10 +1147,9 @@ class KimiK3MoE(nn.Module):
             and self.moe_hidden_size == k3_ar_fusion.NORM_DIM
             and hidden_size == 2 * k3_ar_fusion.NORM_DIM
         )
-        # Static eligibility for the column-parallel up_proj tail (gemm_ag):
-        # 1/8-column GEMV + multicast all-gather + spin-add3 replaces the
-        # replicated [3584, 7168] GEMM (~1.5-2x at decode). Dims fixed to
-        # fuse_ar_norm's over TP8; per-batch checks in k3_ar_fusion.
+        # Static eligibility for the column-parallel up_proj tail (gemm_ag).
+        # Dims fixed to fuse_ar_norm's over TP8; per-batch checks in
+        # k3_ar_fusion.gemm_ag_up_fits.
         self._gemm_ag_up_eligible = (
             self.fuse_ar_norm
             and self.tp_size == 8
@@ -728,7 +1181,13 @@ class KimiK3MoE(nn.Module):
         # control of weight layout.
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
-        if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+        # Basis-B shared experts are cast to MXFP8 after this merge runs; a BF16
+        # view taken here would keep the BF16 copy and feed a BF16 front.
+        if (
+            self.shared_experts is not None
+            and get_moe_a2a_backend().is_none()
+            and not k31_basisb_enabled()
+        ):
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -752,10 +1211,25 @@ class KimiK3MoE(nn.Module):
         for prop in (
             "_eligible_for_fused_front",
             "_front_fp32",
+            "_front_shard",
             "_routing_contract_ok",
             "_ep_front_eligible",
         ):
             self.__dict__.pop(prop, None)
+        self._front_block_w = None
+        self._derived_weight_cache_error = None
+        if (shard := self._front_shard) is not None:
+            first_row, rows = shard
+            buf = _lead_with_rows_copy(mods, self._front_w, first_row, rows)
+            self._front_w = buf[rows:]
+            self._front_block_w = buf[: rows + self._front_sizes[0]]
+            self._derived_weight_cache_error = (
+                "Online weight updates are not supported while the TP-sharded "
+                "Kimi-K3 MoE front is active: each MoE layer keeps a copy of its "
+                "router and routed_expert_down_proj rows that in-place weight "
+                "writes do not refresh. Restart with SGLANG_K3_SHARDED_MOE=0 "
+                "to allow online updates."
+            )
 
     @cached_property
     def _routed_needs_reduce(self):
@@ -791,24 +1265,82 @@ class KimiK3MoE(nn.Module):
             and self._front_w.dtype == torch.bfloat16
         )
 
+    @cached_property
+    def _front_shard(self) -> Optional[Tuple[int, int]]:
+        """``(first row, rows)`` of this rank's contiguous block of the merged
+        [router | latent] rows, or None (replicated front only). The rank-major
+        fp32 all-gather of the blocks is exactly the replicated front's
+        [router | latent] columns."""
+        if not (
+            envs.SGLANG_K3_SHARDED_MOE.get()
+            and self._front_fp32
+            and self.tp_size > 1
+            and k3_ar_fusion.enabled()
+        ):
+            return None
+        assert self._front_sizes is not None
+        gate_up_rows, num_experts, latent_rows = self._front_sizes
+        group = get_parallel().tp_group
+        rows, rem = divmod(num_experts + latent_rows, group.world_size)
+        if rem or rows % 4:  # whole 16B fp32 vectors per rank
+            return None
+        return gate_up_rows + group.rank_in_group * rows, rows
+
+    def _sharded_front_covers(self, num_tokens: int) -> bool:
+        # static per M, so each captured CUDA graph bakes in one front
+        shard = self._front_shard
+        return (
+            shard is not None
+            and self._front_block_w is not None
+            and _SHARDED_FRONT_MIN_TOKENS <= num_tokens <= _SHARDED_FRONT_MAX_TOKENS
+            and k3_ar_fusion.moe_front_all_gather_fits(num_tokens, shard[1])
+        )
+
+    def _mega_moe_buffer(self):
+        from sglang.srt.layers.moe.mega_moe import (
+            _get_mega_moe_symm_buffer,
+            _mega_moe_mma_type,
+        )
+
+        return _get_mega_moe_symm_buffer(
+            get_parallel().moe_ep_group.device_group,
+            num_experts=self.experts.num_experts,
+            num_max_tokens_per_rank=(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            ),
+            num_topk=self._mega_top_k,
+            hidden=self.moe_hidden_size,
+            intermediate_hidden=self._mega_intermediate_size,
+            mma_type=_mega_moe_mma_type(self.experts),
+        )
+
     def _forward_mega_experts(
-        self, routed_input: torch.Tensor, topk_output
+        self,
+        routed_input: torch.Tensor,
+        topk_output,
+        *,
+        valid_token_count: Optional[torch.Tensor] = None,
+        after_pre_dispatch=None,
+        decode_tiles: bool = False,
     ) -> torch.Tensor:
         """Routed experts via deep_gemm MegaMoE: fused a2a dispatch + grouped
         GEMMs + SiTU + combine over the EP-group symmetric buffer. Semantically
         equivalent to `self.experts(routed_input, topk_output)` on an a2a
         backend (combine returns fully-summed rows; `_reduce_latent` then only
-        applies the norm)."""
+        applies the norm).
+
+        decode_tiles: this call is captured into a decode / target-verify CUDA
+        graph, so an FP8xFP4 launch takes the raised decode BLOCK_M
+        (_mega_moe_tiles_env, SGLANG_OPT_DEEPGEMM_MEGA_MOE_RAISE_DECODE_BLOCK_M)."""
         import deep_gemm
 
         from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
         from sglang.srt.environ import envs
         from sglang.srt.layers.moe.mega_moe import (
             _configure_mega_moe_deep_gemm_num_sms,
-            _get_mega_moe_symm_buffer,
             _mega_moe_mma_type,
+            _mega_moe_tiles_env,
         )
-        from sglang.srt.runtime_context import get_parallel
 
         # Under SP-MoE these rows are this rank's shard of the batch; an unpadded
         # batch stays on every row.
@@ -822,15 +1354,8 @@ class KimiK3MoE(nn.Module):
             f"{num_max_tokens_per_rank}; K3 has no non-mega fallback — raise "
             f"the env var to cover the per-rank rows"
         )
-        buf = _get_mega_moe_symm_buffer(
-            get_parallel().moe_ep_group.device_group,
-            num_experts=self.experts.num_experts,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            num_topk=self._mega_top_k,
-            hidden=self.moe_hidden_size,
-            intermediate_hidden=self._mega_intermediate_size,
-            mma_type=_mega_moe_mma_type(self.experts),
-        )
+        mma_type = _mega_moe_mma_type(self.experts)
+        buf = self._mega_moe_buffer()
 
         if num_tokens > 0:
             topk_ids_in = topk_output.topk_ids.to(torch.int32)
@@ -843,7 +1368,18 @@ class KimiK3MoE(nn.Module):
                 (0, self._mega_top_k), dtype=torch.float32
             )
 
-        mega_moe_pre_dispatch(
+        valid_rows = None
+        if valid_token_count is not None and mma_type == "mxf4xmxf4":
+            # The graph bucket is static; its live CP prefix changes on replay.
+            # Mask NaNs as well as routes before quantization/dispatch.
+            valid_rows = (
+                torch.arange(num_tokens, device=routed_input.device) < valid_token_count
+            )
+            routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
+            topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
+            topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
+
+        dispatch_args = (
             routed_input,
             topk_ids_in,
             topk_weights_in,
@@ -851,15 +1387,39 @@ class KimiK3MoE(nn.Module):
             buf.x_sf,
             buf.topk_idx,
             buf.topk_weights,
-            quant_group_size=32,
         )
+        if mma_type == "mxf4xmxf4":
+            # The SGLang dispatcher writes FP8; packed E2M1 uses DeepGEMM.
+            deep_gemm.mega_moe_pre_dispatch(
+                *dispatch_args,
+                num_tokens=num_tokens,
+                group_size=32,
+                mma_type=mma_type,
+            )
+        else:
+            mega_moe_pre_dispatch(
+                *dispatch_args,
+                quant_group_size=32,
+                num_token_non_padded=valid_token_count,
+            )
+        if after_pre_dispatch is not None:
+            # SGLANG_K31_MOE_START=order: fork the shared experts here, so the
+            # MegaMoE launch queues ahead of their gate_up GEMM.
+            after_pre_dispatch()
         # At least one row so the tvm-ffi binding sees a non-null data_ptr.
         y = torch.empty(
             (max(num_tokens, 1), self.moe_hidden_size),
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
-        with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        # K3 fuses no shared experts into MegaMoE, so no shared-expert scale
+        # layout has to follow the remapped BLOCK_M; the scoped
+        # DG_MEGA_MOE_TILES only reaches this launch (and the graph it is
+        # captured into).
+        with (
+            _configure_mega_moe_deep_gemm_num_sms(deep_gemm),
+            _mega_moe_tiles_env(buf, num_tokens, decode_tiles and num_tokens > 0),
+        ):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
                 self.experts.mega_l1_weights,
@@ -870,6 +1430,10 @@ class KimiK3MoE(nn.Module):
                 fast_math=True,
             )
         y = y[:num_tokens]
+        # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
+        # the combine writes zeros for a row with no route, so only mxf4 masks.
+        if valid_rows is not None:
+            y.masked_fill_(~valid_rows[:, None], 0)
         if not self.experts.should_fuse_routed_scaling_factor_in_topk:
             if (
                 self.routed_scaling_factor is not None
@@ -1086,11 +1650,44 @@ class KimiK3MoE(nn.Module):
             and not is_in_tc_piecewise_cuda_graph()
         )
 
+    def _k31_moe_start_mode(
+        self, hidden_states: torch.Tensor, fine_grained_overlap: bool
+    ) -> frozenset:
+        """SGLANG_K31_MOE_START tokens for this captured MegaMoE + SBO call, or empty.
+
+        Default off; eager calls keep the default order."""
+        tokens = _K31MoEStart.mode()
+        if not tokens or not torch.cuda.is_current_stream_capturing():
+            return _K31MoEStart.OFF
+        reason = None
+        if not (
+            self._use_mega_moe and self.use_latent_moe and self._sbo_shared_overlap
+        ):
+            reason = "needs MegaMoE, latent MoE and the side-stream shared experts"
+        elif _is_npu or _is_hip or fine_grained_overlap:
+            reason = "CUDA only"
+        elif self._shared_experts_tp_comm or self._routed_needs_reduce:
+            # Their collectives must stay on the current stream.
+            reason = "needs replicated shared experts and no latent all-reduce"
+        elif hidden_states.shape[0] == 0:
+            reason = "no rows"
+        elif "prio" in tokens and _K31MoEStart.routed_stream() is None:
+            reason = "no priority stream (created at model init)"
+        if reason is not None:
+            _K31MoEStart.log_off_once(self.layer_idx, reason)
+            return _K31MoEStart.OFF
+        _K31MoEStart.log_on_once(
+            self.layer_idx, hidden_states.shape[0], tokens, self.alt_stream
+        )
+        return tokens
+
     def _forward_unfused(
         self,
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor],
+        valid_token_count: Optional[torch.Tensor] = None,
+        mega_decode_tiles: bool = False,
     ) -> torch.Tensor:
         """Front section with three separate GEMMs, each reading
         hidden_states: shared-expert MLP, router gate, latent down-proj."""
@@ -1102,6 +1699,7 @@ class KimiK3MoE(nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
+        k31_start = self._k31_moe_start_mode(hidden_states, fine_grained_overlap)
         shared_input = None
         shared_output = None
         shared_event = None
@@ -1135,10 +1733,16 @@ class KimiK3MoE(nn.Module):
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
 
-        def run_experts(expert_input, topk_output):
+        def run_experts(expert_input, topk_output, after_pre_dispatch=None):
             if not fine_grained_overlap:
                 return (
-                    self._forward_mega_experts(expert_input, topk_output)
+                    self._forward_mega_experts(
+                        expert_input,
+                        topk_output,
+                        valid_token_count=valid_token_count,
+                        after_pre_dispatch=after_pre_dispatch,
+                        decode_tiles=mega_decode_tiles,
+                    )
                     if self._use_mega_moe
                     else self.experts(expert_input, topk_output)
                 )
@@ -1195,24 +1799,49 @@ class KimiK3MoE(nn.Module):
 
         # Give the NPU shared-expert branch a head start. At this point
         # hidden_states is the decoder layer's post-attention RMSNorm output.
-        if _is_npu and self._sbo_shared_overlap:
+        if (_is_npu and self._sbo_shared_overlap) or "early" in k31_start:
             issue_shared()
+
+        # SGLANG_K31_MOE_START: the routed chain (and under "early" the front)
+        # on the priority stream, forked where its first input is ready;
+        # off, both contexts are nullcontext.
+        k31_routed = None
+        if "prio" in k31_start:
+            k31_main = torch.cuda.current_stream()
+            k31_routed = _K31MoEStart.routed_stream()
+        k31_front_stream = None
+        if "early" in k31_start:
+            k31_front_stream = k31_routed
+            k31_routed.wait_stream(k31_main)
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
-        routed_input = self._ep_front(hidden_states)
-        if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(hidden_states)
-        topk_output = None
-        if routed_input is not None:
-            topk_output, routed_input = routed_input
-        else:
-            # MoEGate produces fp32 router logits on CUDA (via linear_bf16_fp32
-            # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
-            # fp32 logits reach the radix router from moe_fused_gate.
-            router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
-        if not (_is_npu and self._sbo_shared_overlap):
+        with _K31MoEStart.on_stream(k31_front_stream):
+            routed_input = self._ep_front(hidden_states)
+            # _ep_front_overlap would queue the gate behind the shared experts
+            # on alt_stream; the plain gate below runs the same kernels.
+            if (
+                routed_input is None
+                and not fine_grained_overlap
+                and "early" not in k31_start
+            ):
+                routed_input = self._ep_front_overlap(hidden_states)
+            topk_output = None
+            if routed_input is not None:
+                topk_output, routed_input = routed_input
+            elif hidden_states.shape[0] == 0:
+                # An idle DP-attention rank routes nothing but still enters the EP
+                # dispatch; like DeepseekV2MoE, skip the gate and TopK kernels.
+                topk_output = self.topk.empty_topk_output(hidden_states.device)
+            else:
+                # MoEGate produces fp32 router logits on CUDA (via linear_bf16_fp32
+                # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
+                # fp32 logits reach the radix router from moe_fused_gate.
+                router_logits = self.gate(hidden_states)
+                topk_output = self.topk(hidden_states, router_logits)
+        if not (_is_npu and self._sbo_shared_overlap) and not (
+            k31_start & {"early", "order"}
+        ):
             issue_shared()
 
         if not self.use_latent_moe:
@@ -1229,25 +1858,41 @@ class KimiK3MoE(nn.Module):
                 and self.routed_expert_up_proj is not None
             )
 
-        if routed_input is None:
-            if hidden_states.shape[0] == 0:
-                # Idle DP ranks must still enter the EP dispatch below so the
-                # active replicas can exchange routed tokens.  Ascend's
-                # quantized matmul does not accept an empty activation, so
-                # materialize its shape-only result without launching GEMM.
-                routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+        if k31_routed is not None and "early" not in k31_start:
+            k31_routed.wait_stream(k31_main)
+        with _K31MoEStart.on_stream(k31_routed):
+            if routed_input is None:
+                if hidden_states.shape[0] == 0:
+                    # Idle DP ranks must still enter the EP dispatch below so the
+                    # active replicas can exchange routed tokens.  Ascend's
+                    # quantized matmul does not accept an empty activation, so
+                    # materialize its shape-only result without launching GEMM.
+                    routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+                else:
+                    routed_input, _ = self.routed_expert_down_proj(hidden_states)
+            expert_output = run_experts(
+                routed_input,
+                topk_output,
+                after_pre_dispatch=issue_shared if "order" in k31_start else None,
+            )
+            if expert_output.shape[0] == 0:
+                # The EP combine returns one row per source token.  Keep the
+                # source-side empty result while avoiding empty RMSNorm/up-proj
+                # launches; the collective itself has already completed above.
+                out = hidden_states.new_empty((0, hidden_states.shape[1]))
             else:
-                routed_input, _ = self.routed_expert_down_proj(hidden_states)
-        expert_output = run_experts(routed_input, topk_output)
-        if expert_output.shape[0] == 0:
-            # The EP combine returns one row per source token.  Keep the
-            # source-side empty result while avoiding empty RMSNorm/up-proj
-            # launches; the collective itself has already completed above.
-            out = hidden_states.new_empty((0, hidden_states.shape[1]))
-        else:
-            latent = self._reduce_latent(expert_output)
-            # up_proj is replicated, so the routed output is now fully reduced.
-            out, _ = self.routed_expert_up_proj(latent)
+                latent = self._reduce_latent(expert_output)
+                # up_proj is replicated, so the routed output is now fully reduced.
+                if (
+                    _k31_in_rows(latent.shape[0], self._k31_up_dg_rows)
+                    and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
+                ):
+                    out = _k31_dg_bf16_gemm(latent, self.routed_expert_up_proj.weight)
+                else:
+                    out, _ = self.routed_expert_up_proj(latent)
+        if k31_routed is not None:
+            k31_main.wait_stream(k31_routed)
+            out.record_stream(k31_main)
         wait_and_finalize_shared_experts()
         if shared_output is not None:
             # tp1 shared experts (SP-MoE) are complete per-rank; TP-sharded
@@ -1292,6 +1937,8 @@ class KimiK3MoE(nn.Module):
                     and method._fi_kernel == "trtllm_sm100"
                     and method.flashinfer_mxfp4_moe_precision == "default"
                     and method.hidden_size == self.moe_hidden_size
+                    # the A4W4 path quantizes dense bf16 rows to NVFP4 itself
+                    and not envs.SGLANG_K31_PREFILL_MOE_A4W4.get()
                 )
                 or (
                     runner is not None
@@ -1317,11 +1964,12 @@ class KimiK3MoE(nn.Module):
             and not method.use_marlin
             and method.flashinfer_mxfp4_moe_precision == "default"
             and self.experts.moe_runner_config.activation == "situ"
+            and not envs.SGLANG_K31_PREFILL_MOE_A4W4.get()
         )
 
     def _forward_routed(self, hidden_states, router_logits, routed_input, latent):
         if self._route_quant_fuse_eligible:
-            route_quant_handoff.stage(routed_input)
+            route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
             with zero_copy_context.set_moe_output(latent):
@@ -1337,7 +1985,7 @@ class KimiK3MoE(nn.Module):
         expanded_idx_to_permuted_idx, expert_weights) for the finalize-fused
         all-reduce."""
         if self._route_quant_fuse_eligible:
-            route_quant_handoff.stage(routed_input)
+            route_quant_handoff.stage(routed_input, layer=self.experts)
         try:
             topk_output = self.topk(hidden_states, router_logits)
             return self.experts.forward_deferred_finalize(routed_input, topk_output)
@@ -1362,16 +2010,69 @@ class KimiK3MoE(nn.Module):
         assert self.fuse_ar_norm and norm is not None
         return norm.weight, norm.variance_epsilon
 
+    def _fused_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read hidden_states once through the merged [H, gate_up + E + latent]
+        weight: the shared experts' gate_up, the router logits and the routed
+        input."""
+        fused = _k3_bf16_gemm(
+            hidden_states,
+            self._front_w,
+            out_dtype=torch.float32 if self._front_fp32 else None,
+        )
+        gate_up, router_logits, routed_input = torch.split(
+            fused, self._front_sizes, dim=-1
+        )
+        if hidden_states.shape[0] > 1 and _is_hip and not _aiter_k3_opt:
+            router_logits = router_logits.contiguous()
+        if self._moe_front_needs_dense_bf16:
+            # off an fp32 front the cast allocates the dense buffer, so the
+            # contiguous() behind it is free; off a bf16 front it is the copy
+            routed_input = routed_input.to(hidden_states.dtype).contiguous()
+        return gate_up, router_logits, routed_input
+
+    def _sharded_front_gemm(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(gate_up, block)`` in fp32 from one GEMM over the [block | gate_up]
+        rows."""
+        if TYPE_CHECKING:
+            assert self._front_block_w is not None and self._front_shard is not None
+        rows = self._front_shard[1]
+        front = k3_ar_fusion.slice_gemm(
+            hidden_states, self._front_block_w, torch.float32
+        )
+        block, gate_up = torch.split(front, [rows, front.shape[1] - rows], dim=-1)
+        return gate_up, block
+
+    def _sharded_front_gather(
+        self, block: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """_fused_front's router logits and routed input, from the all-gather
+        of every rank's block."""
+        if TYPE_CHECKING:
+            assert self._front_sizes is not None
+        gathered = k3_ar_fusion.moe_front_all_gather(block)
+        num_experts = self._front_sizes[1]
+        router_logits, routed_input = torch.split(
+            gathered, [num_experts, gathered.shape[1] - num_experts], dim=-1
+        )
+        if self._moe_front_needs_dense_bf16:
+            routed_input = routed_input.to(hidden_states.dtype).contiguous()
+        return router_logits, routed_input
+
     def _forward_fused(
         self, hidden_states: torch.Tensor, *, prefix_sum: Optional[torch.Tensor]
     ) -> torch.Tensor:
         """Fused-front pipeline: read hidden_states once through the merged
-        [H, gate_up + E + latent] weight, then land both TP-partial sums in
-        one flat symmetric [latent | shared] buffer with zero copies — the
-        shared down GEMM writes its slice via out=, the MoE runner writes
-        its top-k sum via the zero-copy context — and all-reduce the pair
-        in a single collective (the symmetric mempool keeps the one-shot
-        allreduce path; same trick as RowParallelLinear)."""
+        [H, gate_up + E + latent] weight (or its TP-sharded form, see
+        _front_shard), then land both TP-partial sums in one flat symmetric
+        [latent | shared] buffer with zero copies — the shared down GEMM writes
+        its slice via out=, the MoE runner writes its top-k sum via the
+        zero-copy context — and all-reduce the pair in a single collective (the
+        symmetric mempool keeps the one-shot allreduce path; same trick as
+        RowParallelLinear)."""
         if TYPE_CHECKING:  # NOTE: precondition for this case
             assert (
                 self._front_w is not None
@@ -1383,20 +2084,11 @@ class KimiK3MoE(nn.Module):
             )
 
         num_tokens, hidden_size = hidden_states.shape
-        fused = _k3_bf16_gemm(
-            hidden_states,
-            self._front_w,
-            out_dtype=torch.float32 if self._front_fp32 else None,
-        )
-        gate_up, router_logits, routed_input = torch.split(
-            fused, self._front_sizes, dim=-1
-        )
-        if num_tokens > 1 and _is_hip and not _aiter_k3_opt:
-            router_logits = router_logits.contiguous()
-        if self._moe_front_needs_dense_bf16:
-            # off an fp32 front the cast allocates the dense buffer, so the
-            # contiguous() behind it is free; off a bf16 front it is the copy
-            routed_input = routed_input.to(hidden_states.dtype).contiguous()
+        sharded = self._sharded_front_covers(num_tokens)
+        if sharded:
+            gate_up, front_block = self._sharded_front_gemm(hidden_states)
+        else:
+            gate_up, router_logits, routed_input = self._fused_front(hidden_states)
         latent_numel = num_tokens * self.moe_hidden_size
         if k3_ar_fusion.enabled():
             # the shared-expert AR is pull-only, so its input must be a
@@ -1424,17 +2116,31 @@ class KimiK3MoE(nn.Module):
             )
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
+            if sharded:
+                # queue the shared experts and their AR before gemm1 fills every
+                # SM; the AR waits for the gather to stay off its NVLink traffic
+                with torch.cuda.stream(self.alt_stream):
+                    self._forward_shared(gate_up, shared_output)
+                router_logits, routed_input = self._sharded_front_gather(
+                    front_block, hidden_states
+                )
+                self.alt_stream.wait_stream(current_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    k3_ar_fusion.all_reduce_low_sm(shared_output)
             if defer_finalize:
                 deferred = self._forward_routed_deferred(
                     hidden_states, router_logits, routed_input
                 )
             else:
                 self._forward_routed(hidden_states, router_logits, routed_input, latent)
-            with torch.cuda.stream(self.alt_stream):
-                self._forward_shared(gate_up, shared_output)
-                # low-SM pull so the side-stream AR leaves the SMs to the
-                # routed GEMMs it overlaps (K3 dims are fixed; tuned here)
-                k3_ar_fusion.all_reduce_low_sm(shared_output, num_blocks=4, unroll=8)
+            if not sharded:
+                with torch.cuda.stream(self.alt_stream):
+                    self._forward_shared(gate_up, shared_output)
+                    # low-SM pull so the side-stream AR leaves the SMs to the
+                    # routed GEMMs it overlaps (K3 dims are fixed; tuned here)
+                    k3_ar_fusion.all_reduce_low_sm(
+                        shared_output, num_blocks=4, unroll=8
+                    )
             current_stream.wait_stream(self.alt_stream)
             # The latent AR must stay serialized after the shared AR (both
             # reuse the v2 pull semaphores); the join above does it.
@@ -1496,22 +2202,65 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
+    def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's CP rows of the complete output, for rows gathered
+        rank-major over the attention-CP group (the TP group under CP-TP group
+        sharing): the stage's output contract when it declares
+        output_on_cp_shards."""
+        num_tokens, hidden_size = hidden_states.shape
+        group = get_parallel().attn_cp_group
+        rank, size = group.rank_in_group, group.world_size
+        # Interleave CP pads every shard to the same length.
+        assert num_tokens % size == 0, (num_tokens, size)
+        rows = num_tokens // size
+        if num_tokens == 0 or not self._eligible_for_fused_front:
+            out = self.forward(hidden_states).tensor_split(size)[rank]
+            assert out.shape == (rows, hidden_size), (out.shape, rows)
+            return out
+        # Fused front over every gathered row, then reduce-scatter the
+        # TP-partial latent and shared sums onto this rank's rows, where the
+        # latent norm, the up projection and the add run.
+        gate_up, router_logits, routed_input = self._fused_front(hidden_states)
+        latent = hidden_states.new_empty((num_tokens, self.moe_hidden_size))
+        shared_output = hidden_states.new_empty((num_tokens, hidden_size))
+        self._forward_routed(hidden_states, router_logits, routed_input, latent)
+        self._forward_shared(gate_up, shared_output)
+        latent_rows = latent.new_empty((rows, self.moe_hidden_size))
+        shared_rows = shared_output.new_empty((rows, hidden_size))
+        group.reduce_scatter_tensor(latent_rows, latent)
+        group.reduce_scatter_tensor(shared_rows, shared_output)
+        out_rows, _ = self.routed_expert_up_proj(self._latent_norm(latent_rows))
+        return out_rows + shared_rows
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor] = None,
+        cp_shard_rows: bool = False,
+        valid_token_count: Optional[torch.Tensor] = None,
+        mega_decode_tiles: bool = False,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
         otherwise (bit-identical either way). A non-latent MoE leaves the
-        residual add to its stage boundary and takes none."""
+        residual add to its stage boundary and takes none.
+
+        cp_shard_rows: the rows are gathered rank-major over the attention-CP
+        group, and only this rank's CP rows of the output are returned."""
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        if cp_shard_rows:
+            return self._forward_cp_shard_rows(hidden_states)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
-            out = self._forward_unfused(hidden_states, prefix_sum=prefix_sum)
+            out = self._forward_unfused(
+                hidden_states,
+                prefix_sum=prefix_sum,
+                valid_token_count=valid_token_count,
+                mega_decode_tiles=mega_decode_tiles,
+            )
         return out.view(num_tokens, hidden_size)
 
 
@@ -1538,15 +2287,21 @@ class KimiK3DeltaAttention(nn.Module):
         # stream (graphed decode/verify only; SM bound as the MLA gate stream).
         self._bfa_alt_stream = bfa_alt_stream
         self._bfa_bs_limit = (
-            (128 if get_platform().is_blackwell else 64)
+            _k3_side_stream_max_tokens(
+                config, envs.SGLANG_K31_SM107_BFA_SIDE_MAX_TOKENS
+            )
             if bfa_alt_stream is not None
             else 0
         )
+        # TGV m ranges of the side-stream [f_a | b] GEMM, set with _bfa_w.
+        self._bfa_side_tgv_m_ranges: Optional[TGVMRanges] = None
         self.tp_size = get_parallel().tp_size
         # KDA is an attention layer: head-sharded params follow the
-        # attention-TP group, matching the mamba state cache sizing.
-        self.attn_tp_size = get_parallel().attn_tp_size
-        self.attn_tp_rank = get_parallel().attn_tp_rank
+        # attention-TP group, matching the mamba state cache sizing. Under
+        # CP-TP group sharing the heads are sharded over the TP group instead.
+        self.head_group = linear_attn_parallel_group()
+        self.head_tp_size = linear_attn_tp_size()
+        self.head_tp_rank = linear_attn_tp_rank()
         self.hidden_size = hidden_size
         self.config = config
         self.head_dim = config.linear_attn_config["head_dim"]
@@ -1557,8 +2312,8 @@ class KimiK3DeltaAttention(nn.Module):
         self.head_v_dim = config.linear_attn_config["head_dim"]
         self.layer_idx = layer_idx
         self.prefix = prefix
-        assert self.num_heads % self.attn_tp_size == 0
-        self.local_num_heads = divide(self.num_heads, self.attn_tp_size)
+        assert self.num_heads % self.head_tp_size == 0
+        self.local_num_heads = divide(self.num_heads, self.head_tp_size)
 
         projection_size = self.head_dim * self.num_heads
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
@@ -1575,7 +2330,15 @@ class KimiK3DeltaAttention(nn.Module):
         # For the full-rank gate (K3) the checkpoint quantizes only the MoE
         # experts; attention linears resolve to UnquantizedLinearMethod, so a
         # non-None quant_config is fine for the merged projection.
-        self.do_fuse_qkvbfg = quant_config is None and self.attn_tp_size == self.tp_size
+        self.do_fuse_qkvbfg = quant_config is None and self.head_tp_size == self.tp_size
+        # Basis B: q/k/v/g, b, f_a and o load-time MXFP8; f_b stays BF16. Under
+        # SGLANG_K31_BASISB_KDA_QKVG_ONLY only q/k/v/g, and [f_a | b] merges as in BF16.
+        self._basisb = self.use_full_rank_gate and k31_basisb_enabled()
+        self._basisb_bfao = self._basisb and not k31_basisb_kda_qkvg_only()
+        qkvg_quant_config = (
+            k31_basisb_linear_config(quant_config) if self._basisb else quant_config
+        )
+        proj_quant_config = qkvg_quant_config if self._basisb_bfao else quant_config
 
         if self.use_full_rank_gate:
             # Fuse only the wide projections [q, k, v, g]: folding b (12/rank)
@@ -1592,20 +2355,20 @@ class KimiK3DeltaAttention(nn.Module):
                     projection_size,
                 ],
                 bias=False,
-                quant_config=quant_config,
-                parallel_group="attn_tp",
+                quant_config=qkvg_quant_config,
+                parallel_group=self.head_group,
                 prefix=f"{prefix}.fused_qkvg_proj",
             )
             self.split_sizes = [
-                3 * projection_size // self.attn_tp_size,
-                projection_size // self.attn_tp_size,
+                3 * projection_size // self.head_tp_size,
+                projection_size // self.head_tp_size,
             ]
             self.b_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.num_heads,
                 bias=False,
-                quant_config=quant_config,
-                parallel_group="attn_tp",
+                quant_config=proj_quant_config,
+                parallel_group=self.head_group,
                 prefix=f"{prefix}.b_proj",
                 # TP8 shards K3's 96 beta rows below the 128-row FP8 block.
                 skip_block_quant_check=self._bfa_uses_block_fp8,
@@ -1614,7 +2377,7 @@ class KimiK3DeltaAttention(nn.Module):
                 self.hidden_size,
                 self.head_dim,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=proj_quant_config,
                 prefix=f"{prefix}.f_a_proj",
             )
             self.f_b_proj = ColumnParallelLinear(
@@ -1622,7 +2385,7 @@ class KimiK3DeltaAttention(nn.Module):
                 projection_size,
                 bias=False,
                 quant_config=quant_config,
-                parallel_group="attn_tp",
+                parallel_group=self.head_group,
                 prefix=f"{prefix}.f_b_proj",
             )
             # Merged [f_a | b] weight, built after weight loading by
@@ -1675,7 +2438,7 @@ class KimiK3DeltaAttention(nn.Module):
                 self.num_k_heads,
                 bias=False,
                 quant_config=quant_config,
-                parallel_group="attn_tp",
+                parallel_group=self.head_group,
                 v_head_size=self.head_v_dim,
                 prefix=f"{prefix}.qkv_proj",
             )
@@ -1692,7 +2455,7 @@ class KimiK3DeltaAttention(nn.Module):
                 projection_size,
                 bias=False,
                 quant_config=quant_config,
-                parallel_group="attn_tp",
+                parallel_group=self.head_group,
                 prefix=f"{prefix}.f_b_proj",
             )
             self.b_proj = ColumnParallelLinear(
@@ -1700,7 +2463,7 @@ class KimiK3DeltaAttention(nn.Module):
                 self.num_heads,
                 bias=False,
                 quant_config=quant_config,
-                parallel_group="attn_tp",
+                parallel_group=self.head_group,
                 prefix=f"{prefix}.b_proj",
             )
 
@@ -1710,7 +2473,7 @@ class KimiK3DeltaAttention(nn.Module):
                     projection_size,
                     bias=False,
                     quant_config=quant_config,
-                    parallel_group="attn_tp",
+                    parallel_group=self.head_group,
                     prefix=f"{prefix}.g_proj",
                 )
             else:
@@ -1726,16 +2489,16 @@ class KimiK3DeltaAttention(nn.Module):
                     projection_size,
                     bias=False,
                     quant_config=quant_config,
-                    parallel_group="attn_tp",
+                    parallel_group=self.head_group,
                     prefix=f"{prefix}.g_b_proj",
                 )
 
         self.dt_bias = nn.Parameter(
-            torch.empty(divide(projection_size, self.attn_tp_size), dtype=torch.float32)
+            torch.empty(divide(projection_size, self.head_tp_size), dtype=torch.float32)
         )
         set_weight_attrs(
             self.dt_bias,
-            {"weight_loader": sharded_weight_loader(0, parallel_group="attn_tp")},
+            {"weight_loader": sharded_weight_loader(0, parallel_group=self.head_group)},
         )
 
         self.qkv_conv1d = MergedColumnParallelLinear(
@@ -1743,7 +2506,7 @@ class KimiK3DeltaAttention(nn.Module):
             output_sizes=[projection_size, projection_size, projection_size],
             bias=False,
             params_dtype=torch.float32,
-            parallel_group="attn_tp",
+            parallel_group=self.head_group,
             prefix=f"{prefix}.qkv_conv1d",
         )
         self.qkv_conv1d.weight.data = self.qkv_conv1d.weight.data.unsqueeze(1)
@@ -1758,7 +2521,7 @@ class KimiK3DeltaAttention(nn.Module):
         def _a_log_weight_loader(
             param: torch.Tensor, loaded_weight: torch.Tensor
         ) -> None:
-            tp_rank = self.attn_tp_rank
+            tp_rank = self.head_tp_rank
             shard_size = param.data.shape[2]  # local_num_heads
             start_idx = tp_rank * shard_size
 
@@ -1782,11 +2545,13 @@ class KimiK3DeltaAttention(nn.Module):
             bias=False,
             # The stage boundary completes the attention-TP sum.
             reduce_results=False,
-            quant_config=quant_config,
-            parallel_group="attn_tp",
+            quant_config=proj_quant_config,
+            parallel_group=self.head_group,
             # Symmetric memory of the attention-TP group, which sums the output;
-            # off under all_reduce_fusion, whose caller owns the output buffer.
-            use_dp_attention_reduce=not self.all_reduce_fusion,
+            # off under all_reduce_fusion, whose caller owns the output buffer,
+            # and when the TP group sums it.
+            use_dp_attention_reduce=not self.all_reduce_fusion
+            and self.head_group == "attn_tp",
             prefix=f"{prefix}.o_proj",
         )
         if self.all_reduce_fusion and not _o_proj_takes_output(self.o_proj):
@@ -1799,9 +2564,9 @@ class KimiK3DeltaAttention(nn.Module):
 
         self.attn = RadixLinearAttention(
             layer_id=self.layer_idx,
-            num_q_heads=self.num_k_heads // self.attn_tp_size,
-            num_k_heads=self.num_k_heads // self.attn_tp_size,
-            num_v_heads=self.num_v_heads // self.attn_tp_size,
+            num_q_heads=self.num_k_heads // self.head_tp_size,
+            num_k_heads=self.num_k_heads // self.head_tp_size,
+            num_v_heads=self.num_v_heads // self.head_tp_size,
             head_q_dim=self.head_k_dim,
             head_k_dim=self.head_k_dim,
             head_v_dim=self.head_v_dim,
@@ -1814,9 +2579,14 @@ class KimiK3DeltaAttention(nn.Module):
         self.attn.lower_bound = config.linear_attn_config.get("gate_lower_bound", None)
         # Set by _prepare_fused_decode() once weights are loaded.
         self._kda_fused_decode_ready = False
+        self._kda_onorm_fold_ready = False
         self._kda_hip_fused_decode_ready = False
+        if _overlaps_sp_o_proj_rs(config, sp_moe):
+            k3_sp_rs_overlap.wrap_o_proj(self.o_proj)
         if sp_moe:
-            _route_sp_o_proj_output(self.o_proj)
+            _route_sp_o_proj_output(
+                self.o_proj, _overlaps_sp_o_proj_rs(config, sp_moe)
+            )
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -1839,7 +2609,7 @@ class KimiK3DeltaAttention(nn.Module):
 
         Called once after weight loading. Block-FP8 inputs are dequantized into
         the BF16 tiny-GEMM buffers here."""
-        if not self.use_full_rank_gate:
+        if not self.use_full_rank_gate or self._basisb_bfao:
             return
         if _is_npu:
             return
@@ -1868,6 +2638,20 @@ class KimiK3DeltaAttention(nn.Module):
             self._bfa_w, sizes = _merge_weights_as_views(mods, pad_rows_to=8)
             self._bfa_f_b_w = self.f_b_proj.weight
         self._bfa_fa_size, self._bfa_b_size = sizes
+        from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
+
+        side_tables = None
+        if _k31_gb300_tuning(self.config):
+            side_tables = _K31_GB300_BFA_SIDE_TGV_M_RANGES
+        elif _k31_sm107_tuning(self.config):
+            side_tables = _k31_sm107_tables()[1]
+        if side_tables is not None and get_bf16_gemm_backend().is_cutedsl():
+            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import TGVMRanges
+
+            m_ranges = TGVMRanges()
+            for m_lo, m_hi, tactic in side_tables.get(tuple(self._bfa_w.shape), ()):
+                m_ranges.append(m_lo=m_lo, m_hi=m_hi, tactic=tactic)
+            self._bfa_side_tgv_m_ranges = m_ranges
 
     def _merge_kda_inproj_weights_hip(self) -> bool:
         """ROCm only: append the [f_a | b] tail to the wide [q,k,v,g] buffer so
@@ -2014,6 +2798,14 @@ class KimiK3DeltaAttention(nn.Module):
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
+            if envs.SGLANG_K31_KDA_ONORM_FOLD_ANY_HEADS.get():
+                # The verify kernel's norm fold is per head (one block owns a head's 128 value rows).
+                layer._k3_onorm_fold_args = (
+                    self.o_norm.weight.data.float().contiguous(),
+                    float(self.o_norm.eps),
+                )
+                self._kda_onorm_fold_ready = True
+                rank0_log("K3 KDA onorm fold for target verify on (SGLANG_K31_KDA_ONORM_FOLD_ANY_HEADS)")
             return
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
@@ -2034,6 +2826,11 @@ class KimiK3DeltaAttention(nn.Module):
             float(self.o_norm.eps),
         )
         self._kda_fused_decode_ready = True
+
+    def _unfused_b_f(self, hidden_states: torch.Tensor, defer_f_b: bool):
+        beta = self.b_proj(hidden_states)[0]
+        f_a = self.f_a_proj(hidden_states)[0]
+        return beta, f_a if defer_f_b else self.f_b_proj(f_a)[0]
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
@@ -2073,8 +2870,12 @@ class KimiK3DeltaAttention(nn.Module):
                     cur = torch.cuda.current_stream()
                     alt.wait_stream(cur)
                     fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    m_ranges = self._bfa_side_tgv_m_ranges
+                    tgv_tactic = (
+                        None if m_ranges is None else m_ranges(hidden_states.shape[0])
+                    )
                     with torch.cuda.stream(alt):
-                        bfa = gemm(hidden_states, w)
+                        bfa = _k3_bfa_side_gemm(hidden_states, w, tgv_tactic=tgv_tactic)
                         forget_gate = (
                             bfa[..., :n_fa]
                             if defer_f_b
@@ -2096,12 +2897,24 @@ class KimiK3DeltaAttention(nn.Module):
                     else gemm(bfa[..., :n_fa], self._bfa_f_b_w)
                 )
                 beta = bfa[..., n_fa : n_fa + n_b]
+            elif (
+                self._basisb_bfao
+                and self._bfa_alt_stream is not None
+                and get_is_capture_mode()
+                and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
+            ):
+                alt = self._bfa_alt_stream
+                cur = torch.cuda.current_stream()
+                alt.wait_stream(cur)
+                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                with torch.cuda.stream(alt):
+                    beta, forget_gate = self._unfused_b_f(hidden_states, defer_f_b)
+                qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
+                cur.wait_stream(alt)
             else:
                 fused_states, _ = self.fused_qkvg_proj(hidden_states)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                beta = self.b_proj(hidden_states)[0]
-                f_a = self.f_a_proj(hidden_states)[0]
-                forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
+                beta, forget_gate = self._unfused_b_f(hidden_states, defer_f_b)
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
             qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
@@ -2117,6 +2930,10 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
+        # Under interleave prefill CP the boundary hands the CP shards
+        # gathered rank-major; the recurrence needs sequence order.
+        gathered_rows = hidden_states.shape[0]
+        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -2143,6 +2960,9 @@ class KimiK3DeltaAttention(nn.Module):
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
         )
+        fused_onorm = fused_onorm or (
+            self._kda_onorm_fold_ready and forward_batch.forward_mode.is_target_verify()
+        )
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
@@ -2165,6 +2985,11 @@ class KimiK3DeltaAttention(nn.Module):
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+        # Back to the boundary's interleave rows before o_proj, whose input is
+        # narrower than its output; o_proj is row-wise.
+        core_attn_out = cp_sequence_to_interleave_order(
+            core_attn_out, forward_batch, gathered_rows
+        )
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
@@ -2174,6 +2999,10 @@ class KimiK3DeltaAttention(nn.Module):
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     """MLA with output gate for K3. Gate is applied in TP-local space before o_proj."""
+
+    # Kimi-K3.1 DSA layers (K3 has no indexer)
+    dsa_decode_absorb_under_indexer = True
+    dcp_v_preproject = True
 
     def __init__(
         self,
@@ -2194,6 +3023,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         # The fused Ascend split+RMSNorm path is not numerically equivalent for
         # Kimi-K3. Other MLA models retain the existing fused fast path.
         self._disable_npu_fused_split_qk_norm = True
+        if getattr(config, "index_topk", None) is not None and (
+            get_parallel().attn_dcp_size > 1
+        ):
+            # K3.1 DSA layers: index-K sharded by token, global top-k merge
+            set_dsa_shards_index_k()
         super().__init__(
             layer_id=layer_idx,
             hidden_size=config.hidden_size,
@@ -2211,6 +3045,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             alt_stream=alt_stream,
         )
+        # forward_absorb_core reads a strided prefill MLA output in its bmm.
+        self.attn_mqa.mla_strided_out_ok = True
         if split_gguf_kv_b:
             del self.fused_qkv_a_proj_with_mqa
             del self.kv_b_proj
@@ -2284,6 +3120,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # Allocate o_proj's output in the attention-TP group's symmetric
             # memory, where the stage boundary sums it.
             self.o_proj.use_dp_attention_reduce = True
+        # Under the output-gate wrap below, so it sees the gated input.
+        if _overlaps_sp_o_proj_rs(config, sp_moe):
+            k3_sp_rs_overlap.wrap_o_proj(self.o_proj)
         if self.use_output_gate:
             projection_size = config.num_attention_heads * config.v_head_dim
             # Shard by attn-TP to match the attention output (DSV2 MLA shards
@@ -2303,11 +3142,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._gate_hidden_states = None
             self._gate_pending_stream = None
             self._gate_alt_stream = gate_alt_stream
-            # Above this token count the attention-core kernels fill the SMs
-            # on their own and the overlap only adds sync overhead (same
-            # bound as deepseek_v4).
             self._gate_bs_limit = (
-                (128 if get_platform().is_blackwell else 64)
+                _k3_side_stream_max_tokens(
+                    config, envs.SGLANG_K31_SM107_GATE_SIDE_MAX_TOKENS
+                )
                 if self._gate_alt_stream is not None
                 else 0
             )
@@ -2334,7 +3172,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
 
             self.o_proj.forward = _gated_o_proj_forward
         if sp_moe:
-            _route_sp_o_proj_output(self.o_proj)
+            _route_sp_o_proj_output(
+                self.o_proj, _overlaps_sp_o_proj_rs(config, sp_moe)
+            )
 
     @staticmethod
     def _split_kv_b_weight_loader(param, loaded_weight) -> None:
@@ -2423,20 +3263,22 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
-def _carries_bank_slices(config: KimiLinearConfig, sp_collective: bool) -> bool:
+def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
     (SGLANG_K3_SP_ATTN_RES): each layer reads its attention input there, then
-    gathers what it read. A rank then holds only its own rows of the bank, so
-    neither a later pipeline rank nor a draft model's capture of the target's
-    hidden states can take them; it is decided at construction. Nor can a
+    gathers what it read. The DSpark and DFLASH aux captures (DFLASH reuses
+    the DSpark taps, see set_dflash_layers_to_capture) mix this rank's bank
+    rows and gather the mixture, so they work on the shards; EAGLE3's capture
+    and pipeline paths need the whole bank. This is decided at construction.
+    Nor can a
     dense layer after an SP-MoE one, whose FFN reads every row of the bank:
-    every layer from the first MoE layer on must be one. ``sp_collective``:
-    whether K3's SP collective is enabled on this rank."""
+    every layer from the first MoE layer on must be one. This layout also
+    works with NCCL: custom collective kernels only fuse the local bank
+    read with the gather, and are not required to keep the bank sharded."""
     if not (
         _shards_moe_rows()
         and config.attn_res_block_size is not None
-        and sp_collective
         and envs.SGLANG_K3_SP_ATTN_RES.get()
         and get_parallel().pp_size == 1
     ):
@@ -2445,7 +3287,7 @@ def _carries_bank_slices(config: KimiLinearConfig, sp_collective: bool) -> bool:
     if True not in moe or not all(moe[moe.index(True) :]):
         return False
     spec = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    return not (spec.is_eagle3() or spec.is_dflash_family())
+    return not spec.is_eagle3()
 
 
 def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
@@ -2458,6 +3300,9 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
         and not (is_dp_attention_enabled() and not _uses_ep_a2a())
+        # A prefill-CP extend gathers the MoE input over attention CP, so
+        # its output rows are not this rank's residual rows.
+        and get_parallel().attn_cp_size == 1
     )
 
 
@@ -2481,9 +3326,7 @@ def _stage_facts(
     ffn_ops = dict(read=NormReadout(reads_before_dp_gather=True))
     if config.attn_res_block_size is not None:
         if bank is None:
-            bank = AttnBankState.facts(
-                reads_slices=_carries_bank_slices(config, sp_collective)
-            )
+            bank = AttnBankState.facts(reads_slices=_carries_bank_slices(config))
         attn_ops = dict(
             read=bank.attn_readout,
             update=bank.attn_update,
@@ -2507,6 +3350,11 @@ def _stage_facts(
                 else bank.ffn_update
             ),
         )
+    if config.is_kda_layer(layer_idx) and linear_attn_parallel_group() == "tp":
+        # KDA heads span the TP group (the group the layer constructor
+        # partitions them over), which is the prefill-CP group: the layer
+        # reads full context and its output sums over TP.
+        attn_ops["tp_group"] = SumGroup.TP
     return (
         declare_attn(**attn_ops),
         declare_ffn(
@@ -2522,6 +3370,11 @@ def _stage_facts(
             # A latent MoE completes its output sum together with
             # the latent reduction its norm needs.
             output_complete=is_moe and _uses_latent_moe(config),
+            # Under CP-TP group sharing it completes that sum onto this rank's
+            # CP rows of a CP extend instead (KimiK3MoE._forward_cp_shard_rows).
+            output_on_cp_shards=is_moe
+            and _uses_latent_moe(config)
+            and get_parallel().enable_cp_tp_group_sharing,
         ),
     )
 
@@ -2547,6 +3400,7 @@ class KimiK3DecoderLayer(nn.Module):
         self._sp_moe = self._is_moe_layer and _shards_moe_rows()
 
         self.all_reduce_fusion = not self._sp_moe and _fuses_attn_all_reduce(config)
+        self._sp_rs_overlap = _overlaps_sp_o_proj_rs(config, self._sp_moe)
 
         # Attention
         if config.is_kda_layer(layer_idx):
@@ -2644,11 +3498,14 @@ class KimiK3DecoderLayer(nn.Module):
                 self.mlp_res_proj,
                 self.mlp_res_norm,
                 writes_block=self.is_block_write_layer,
+                leading_fusions=(
+                    (k3_sp_rs_overlap.presummed_fusion,) if self._sp_rs_overlap else ()
+                ),
                 ffn_input_fusions=self._ffn_input_fusions(),
                 fuses_slice_collectives=self._sp_moe
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
-                reads_slices=_carries_bank_slices(config, sp_collective),
+                reads_slices=_carries_bank_slices(config),
             ).residual_ops()
         attn, ffn = _stage_facts(
             config, layer_idx, sp_collective=sp_collective, bank=bank
@@ -2702,6 +3559,8 @@ class KimiK3DecoderLayer(nn.Module):
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
         )
+        if isinstance(result, tuple):
+            result = result[0]
 
         if qkv_latent_func is not None:
             get_attn_tp_context().clear_attn_inputs()
@@ -2724,11 +3583,37 @@ class KimiK3DecoderLayer(nn.Module):
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        if self._ffn_writes_stream:
+        if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
+            if is_interleave_extend(forward_batch):
+                from sglang.srt.layers.cp.base import get_cp_strategy
+
+                valid_token_count = get_cp_strategy().moe_num_token_non_padded(
+                    forward_batch
+                )
+            else:
+                # Padded rows (a graph bucket, or SP rows rounded up to the
+                # attention-TP size) would otherwise be routed: their stale
+                # contents pile onto a few experts that every rank then waits on.
+                valid_token_count = forward_batch.moe_num_token_non_padded()
+            from sglang.srt.layers.moe.mega_moe import _use_mega_moe_decode_tiles
+
+            hidden_states = self.mlp(
+                hidden_states,
+                prefix_sum=(
+                    residual_batch.written_residual(forward_batch)
+                    if self._ffn_writes_stream
+                    else None
+                ),
+                valid_token_count=valid_token_count,
+                mega_decode_tiles=_use_mega_moe_decode_tiles(forward_batch),
+            )
+        elif self._ffn_writes_stream:
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
             )
+        elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
+            hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
@@ -2751,7 +3636,13 @@ class KimiK3LinearModel(nn.Module):
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
         sp_collective = k3_sp_collective.enabled()
-        self.carries_bank_slices = _carries_bank_slices(config, sp_collective)
+        self.carries_bank_slices = _carries_bank_slices(config)
+        if self.carries_bank_slices:
+            logger.info(
+                "K3 attention-residual bank kept on attention-TP shards "
+                "(SGLANG_K3_SP_ATTN_RES; gathers: %s)",
+                "K3 SP collective" if sp_collective else "NCCL",
+            )
 
         if self.pp_group.is_first_rank:
             embedding_quant_config = (
@@ -2926,6 +3817,7 @@ class KimiK3LinearModel(nn.Module):
                 aux_hidden_states.append(
                     self._dspark_capture_stream(i, hidden_states, forward_batch)
                 )
+        k3_sp_rs_overlap.check_consumed()
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:
@@ -2963,6 +3855,19 @@ class KimiK3LinearModel(nn.Module):
             return hidden_states, aux_hidden_states
         return hidden_states
 
+    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
+        """Bytes per token of the proxy this stage sends on: hidden states, the attention-residual bank (every block
+        up to end_layer) or else the residual, and the captures made so far (one hidden width each)."""
+        blocks = (
+            _cdiv(self.end_layer, self.config.attn_res_block_size)
+            if self.attn_bank is not None
+            else 1
+        )
+        captured = sum(
+            c < self.end_layer - 1 for c in (self.dspark_layers_to_capture or ())
+        )
+        return (1 + blocks + captured) * self.config.hidden_size * itemsize
+
     @property
     def packs_aux_hidden_states(self) -> bool:
         # PP stages keep the list: inherited captures arrive pre-concatenated.
@@ -2991,13 +3896,20 @@ class KimiK3LinearModel(nn.Module):
             score_proj = self.output_attn_res_proj
             score_norm = self.output_attn_res_norm
             nvb = _cdiv(self.end_layer, self.config.attn_res_block_size)
-        return aggregate_stream(
+        bank = self.attn_bank.require()
+        rows = _bank_rows(bank, hidden_states)
+        mixed = aggregate_stream(
             hidden_states,
-            self.attn_bank.require().block_residual,
+            bank.block_residual if rows is None else bank.block_residual[rows],
             nvb,
             score_proj,
             score_norm,
         )
+        # Only the mixture is needed by the draft. Keep the bank sharded and
+        # return owned storage so a later layer's gather cannot overwrite it.
+        if rows is not None:
+            return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
+        return mixed
 
 
 class KimiK3LinearForCausalLM(nn.Module):
@@ -3019,6 +3931,23 @@ class KimiK3LinearForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
+        if is_kimi_k31(config):
+            from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
+                register_tgv_m_ranges,
+            )
+
+            register_tgv_m_ranges(_K31_TGV_M_RANGES)
+            if _k31_gb300_tuning(config):
+                register_tgv_m_ranges(_K31_GB300_TGV_M_RANGES)
+            elif _k31_sm107_tuning(config):
+                register_tgv_m_ranges(_k31_sm107_tables()[0])
+                if envs.SGLANG_K31_SM107_DG_BF16.get():
+                    from sglang.srt.layers.quantization.unquant import (
+                        register_dg_bf16_m_ranges,
+                    )
+
+                    register_tgv_m_ranges(_K31_SM107_DG_SWITCH_TGV_M_RANGES)
+                    register_dg_bf16_m_ranges(_K31_SM107_DG_BF16_M_RANGES)
         if quant_config is not None:
             if isinstance(quant_config, ModelSlimConfig):
                 model_mapping = {
@@ -3069,16 +3998,13 @@ class KimiK3LinearForCausalLM(nn.Module):
             return 0
         return len(self.model.dspark_layers_to_capture) * self.config.hidden_size
 
+    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
+        return self.model.pp_proxy_bytes_per_token(itemsize)
+
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
         if layer_ids is None:
             raise ValueError(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
-            )
-        if self.model.carries_bank_slices:
-            raise RuntimeError(
-                "the model keeps each rank's shard of the rows across SP-MoE "
-                "layers (SGLANG_K3_SP_ATTN_RES), which leaves no layer output "
-                "to capture whole"
             )
         self.capture_aux_hidden_states = True
         self.model.dspark_layers_to_capture = list(layer_ids)
@@ -3099,9 +4025,14 @@ class KimiK3LinearForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
         embeds = input_embeds if input_embeds is not None else inputs_embeds
-        hidden_states = self.model(
-            input_ids, positions, forward_batch, embeds, pp_proxy_tensors
-        )
+        if is_cp_active(forward_batch):
+            hidden_states = self._forward_cp(
+                input_ids, positions, forward_batch, embeds, pp_proxy_tensors
+            )
+        else:
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, embeds, pp_proxy_tensors
+            )
         if self.pp_group.is_last_rank:
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
@@ -3114,6 +4045,47 @@ class KimiK3LinearForCausalLM(nn.Module):
                 aux_hidden_states,
             )
         return hidden_states
+
+    def _forward_cp(
+        self,
+        input_ids: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ):
+        """Prefill CP under CP-TP group sharing: the model owns the CP row
+        layout. Embed every token, run the layers on this rank's CP shard
+        (a later pipeline rank receives the shard), and gather the rows
+        before the logits. DFlash aux captures are taken on the CP-local
+        stream rows and ride the same gather."""
+        if self.pp_group.is_first_rank and embeds is None:
+            embeds = self.model.embed_tokens(input_ids)
+        with cp_shard_model_inputs(embeds, positions, forward_batch, input_ids) as (
+            embeds,
+            positions,
+            input_ids,
+        ):
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, embeds, pp_proxy_tensors
+            )
+        if not self.pp_group.is_last_rank:
+            return hidden_states
+        stream = torch.cuda.current_stream()
+        if not self.capture_aux_hidden_states:
+            return cp_gather_after_forward(hidden_states, forward_batch, stream)
+        hidden_states, aux_hidden_states = hidden_states
+        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+        if isinstance(aux_hidden_states, torch.Tensor):
+            aux_hidden_states = cp_gather_after_forward(
+                aux_hidden_states, forward_batch, stream
+            )
+        else:
+            aux_hidden_states = [
+                cp_gather_after_forward(aux, forward_batch, stream)
+                for aux in aux_hidden_states
+            ]
+        return hidden_states, aux_hidden_states
 
     def prepare_context_parallel_metadata_for_dcp(
         self,
@@ -3337,8 +4309,30 @@ class KimiK3LinearForCausalLM(nn.Module):
                         weight_loader(param, loaded_weight, **kwargs)
             loaded_params.add(name)
 
+        self._check_dsa_indexer_loaded(loaded_params)
         self.post_load_weights()
         return loaded_params
+
+    def _check_dsa_indexer_loaded(self, loaded_params: set[str]) -> None:
+        if getattr(self.config, "dsa_config", None) is None:
+            return
+        expected = {
+            name for name, _ in self.named_parameters() if ".self_attn.indexer." in name
+        }
+        num_dsa_layers = sum(
+            self.config.is_dsa_layer(i)
+            for i in range(self.model.start_layer, self.model.end_layer)
+        )
+        assert num_dsa_layers > 0 or not expected
+        assert len(expected) == 5 * num_dsa_layers, (
+            f"Kimi-K3.1: built {len(expected)} DSA indexer params, expected "
+            f"5 per DSA layer x {num_dsa_layers} layers."
+        )
+        missing = sorted(expected - loaded_params)
+        assert not missing, (
+            f"Kimi-K3.1: {len(missing)} DSA indexer params were not loaded, "
+            f"e.g. {missing[:4]}"
+        )
 
     def post_load_weights(self):
         # Also invoked by loader post-load hooks (DummyModelLoader,
@@ -3382,6 +4376,8 @@ class KimiK3LinearForCausalLM(nn.Module):
             ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
             self_attn.w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
             self_attn.w_vc = w_vc.contiguous().transpose(1, 2)
+            if getattr(self_attn, "_dcp_v_weights", None) is not None:
+                self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
             if _is_hip and (
                 scale_folded_into_weight
@@ -3424,6 +4420,10 @@ class KimiK3LinearForCausalLM(nn.Module):
                 continue
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
+                if layer.mlp._use_mega_moe:
+                    # The shared EP workspace must count against the KV budget,
+                    # not first appear during warmup or graph capture.
+                    layer.mlp._mega_moe_buffer()
                 # Convert the correction bias to fp32 once so the per-call
                 # .to(float32) in topk is a no-op, not one upcast kernel per
                 # MoE layer per step.
@@ -3433,6 +4433,11 @@ class KimiK3LinearForCausalLM(nn.Module):
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
                 layer.self_attn._prepare_fused_decode()
+            if (
+                isinstance(layer.self_attn, KimiK3MLAAttention)
+                and layer.self_attn.indexer is not None
+            ):
+                layer.self_attn.indexer.prepare_merged_k_gate()
 
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
@@ -3443,18 +4448,33 @@ class KimiK3LinearForCausalLM(nn.Module):
                 continue
             from sglang.kernels.ops.attention.fla.kda import (
                 precompile_k3_recompute_w_u_kernel,
+                precompile_k3_triton_one_token_extend,
             )
 
             o_proj_weight = getattr(layer.self_attn.o_proj, "weight", None)
             if o_proj_weight is None:
                 o_proj_weight = layer.self_attn.o_proj.qweight
+            dtype = (
+                getattr(layer.self_attn.o_proj, "params_dtype", None)
+                or o_proj_weight.dtype
+            )
             if precompile_k3_recompute_w_u_kernel(
                 num_heads=layer.self_attn.local_num_heads,
-                dtype=getattr(layer.self_attn.o_proj, "params_dtype", None)
-                or o_proj_weight.dtype,
+                dtype=dtype,
                 device=layer.self_attn.dt_bias.device,
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
+            attn = layer.self_attn
+            if precompile_k3_triton_one_token_extend(
+                num_heads=attn.local_num_heads,
+                head_k_dim=attn.head_k_dim,
+                head_v_dim=attn.head_v_dim,
+                dtype=dtype,
+                A_log=attn.A_log,
+                dt_bias=attn.dt_bias,
+                lower_bound=attn.attn.lower_bound,
+            ):
+                rank0_log("Precompiled the Kimi-K3 Triton one-token KDA extend path.")
             break
 
 
@@ -3551,6 +4571,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.quantization.unquant import precompile_dg_bf16_gemms
+
+        if self.language_model is not None and precompile_dg_bf16_gemms():
+            logger.info("Precompiled K3.1 DeepGEMM BF16 decode GEMMs")
         if self.config.language_only:
             return
         if self.vision_tower.precompile_fused_rope():
@@ -3570,6 +4594,21 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             raise AttributeError("lm_head is not available in encoder-only mode")
         return self.language_model.lm_head
+
+    # CP BCG replays the text body directly, then uses this outer wrapper
+    # for the gather/logits tail. Keep the aux flag live: DFlash enables its
+    # target taps after model construction.
+    @property
+    def pp_group(self):
+        return self.language_model.pp_group
+
+    @property
+    def capture_aux_hidden_states(self):
+        return self.language_model.capture_aux_hidden_states
+
+    @property
+    def logits_processor(self):
+        return self.language_model.logits_processor
 
     def get_pp_proxy_dspark_hidden_size(self) -> int:
         if self.language_model is None:
@@ -3594,6 +4633,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return 0
         return self.language_model.get_aux_hidden_states_width()
+
+    def pp_proxy_bytes_per_token(self, itemsize: int) -> int:
+        return self.language_model.pp_proxy_bytes_per_token(itemsize)
 
     def preprocess_mm_for_encoder(
         self,
@@ -3891,4 +4933,12 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 pass
 
 
-EntryClass = [KimiK3ForConditionalGeneration, KimiK3LinearForCausalLM]
+class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
+    pass
+
+
+EntryClass = [
+    KimiK3ForConditionalGeneration,
+    KimiK31ForConditionalGeneration,
+    KimiK3LinearForCausalLM,
+]

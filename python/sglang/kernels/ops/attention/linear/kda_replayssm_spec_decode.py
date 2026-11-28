@@ -18,22 +18,164 @@ Scheme (fold-every-commit, no circular ring / periodic flush):
     directly as its initial state (no lag, no chunked reconstruction).
 
 The exact-fold is a BITWISE CLONE of ``fused_recurrent_gated_delta_rule_fwd_kernel``'s
-``IS_KDA`` branch (fused_recurrent.py): same [BK, BV] fp32 tile (K rows, V cols),
-same division-form L2 norm (eps inside sqrt), same per-K gate decay
-``h *= exp(gk)``, same decay→delta→rank-1 op order. Given identical inputs the
-folded checkpoint is bit-identical to the recurrent baseline's committed state
-(the delta-rule recurrence is contractive, so no length-dependent error). Do NOT
-reorder into tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction
-trees match.
+``IS_KDA`` branch (fused_recurrent.py): same full-K fp32 rows with num_warps=1, so
+each V column's K reduction matches; BV only partitions independent V columns
+across programs and need not match the recurrent kernel's. Same division-form L2
+norm (eps inside sqrt), same per-K gate decay ``h *= exp(gk)``, same
+decay -> delta -> rank-1 op order. Given identical inputs the folded checkpoint
+is bit-identical to the recurrent baseline's committed state (the delta-rule
+recurrence is contractive, so no length-dependent error). Do NOT reorder into
+tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction trees match.
 
 Linear chain only (dspark γ chain, topk<=1).
 """
 
 from __future__ import annotations
 
+import functools
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
+# Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
+KDA_FOLD_BLOCK_V = 8
+
+# SGLANG_OPT_KDA_REPLAYSSM_FAST_FOLD: value rows per work item of the CUDA row
+# fold (128 = a whole head), its cp.async pipeline depth, the tokens a stage
+# holds (longer accepted windows restage the rest in place) and the CTA width.
+# Measured on VR200 (69 layers x 12 heads, 198 requests): 128/2/8/256 is fastest.
+KDA_FAST_FOLD_ROWS = 128
+KDA_FAST_FOLD_STAGES = 2
+KDA_FAST_FOLD_MAX_TOK = 8
+KDA_FAST_FOLD_THREADS = 256
+
+_LOGGED: set = set()
+
+
+def _log_once(key: str, msg: str, *args) -> None:
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        logger.info(msg, *args)
+
+
+def _fast_fold_eligible(
+    checkpoint_state: torch.Tensor,
+    rawv_cache: torch.Tensor,
+    rawk_cache: torch.Tensor,
+    gk_cache: torch.Tensor,
+    beta_cache: torch.Tensor,
+) -> bool:
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_OPT_KDA_REPLAYSSM_FAST_FOLD.get():
+        return False
+    if not checkpoint_state.is_cuda or torch.version.hip is not None:
+        return False
+    if torch.cuda.get_device_capability(checkpoint_state.device)[0] < 10:
+        return False  # packed f32x2 PTX
+    num_layers, num_slots, HV, V, K = checkpoint_state.shape
+    L = rawv_cache.shape[-2]
+    ok = (
+        V == 128
+        and K == 128
+        and checkpoint_state.dtype == torch.float32
+        and rawv_cache.dtype == torch.bfloat16
+        and rawk_cache.dtype == torch.bfloat16
+        and gk_cache.dtype == torch.float32
+        and beta_cache.dtype == torch.float32
+        and checkpoint_state.stride()[2:] == (V * K, K, 1)
+        and rawv_cache.stride()[2:] == (L * V, V, 1)
+        and rawk_cache.stride()[2:] == (L * K, K, 1)
+        and gk_cache.stride()[2:] == (L * K, K, 1)
+        and beta_cache.stride()[2:] == (L, 1)
+        and L % 4 == 0
+        and all(
+            t.data_ptr() % 16 == 0 and all(s % 4 == 0 for s in t.stride()[:2])
+            for t in (checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache)
+        )
+    )
+    if not ok:
+        _log_once(
+            "fast_fold_ineligible",
+            "KDA ReplaySSM fast fold requested but the pool layout does not fit "
+            "(state %s %s, rawv %s); keeping the Triton fold",
+            tuple(checkpoint_state.shape),
+            checkpoint_state.dtype,
+            rawv_cache.dtype,
+        )
+    return ok
+
+
+@functools.lru_cache(maxsize=None)
+def _jit_fast_fold(rows: int, stages: int, max_tok: int, threads: int, has_track: bool):
+    from sglang.kernels.jit.utils import load_jit
+
+    cls = (
+        f"sglang::kda_fold::KdaReplayFold<{rows}, {stages}, {max_tok}, {threads}, "
+        f"{str(has_track).lower()}>"
+    )
+    return load_jit(
+        "kda_replayssm_fold",
+        str(rows),
+        str(stages),
+        str(max_tok),
+        str(threads),
+        str(int(has_track)),
+        cuda_files=["mamba/kda_replayssm_fold.cuh"],
+        cuda_wrappers=[("run", f"{cls}::run")],
+    )
+
+
+def _commit_fast_fold(
+    checkpoint_state: torch.Tensor,
+    rawv_cache: torch.Tensor,
+    rawk_cache: torch.Tensor,
+    gk_cache: torch.Tensor,
+    beta_cache: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    accept_lens: torch.Tensor,
+    mamba_track_indices: torch.Tensor | None,
+    mamba_steps_to_track: torch.Tensor | None,
+    null_block_id: int,
+) -> None:
+    has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
+    device_index = checkpoint_state.device.index
+    module = _jit_fast_fold(
+        KDA_FAST_FOLD_ROWS,
+        KDA_FAST_FOLD_STAGES,
+        KDA_FAST_FOLD_MAX_TOK,
+        KDA_FAST_FOLD_THREADS,
+        has_track,
+    )
+    _log_once(
+        "fast_fold",
+        "KDA ReplaySSM commit: CUDA row fold (SGLANG_OPT_KDA_REPLAYSSM_FAST_FOLD, "
+        "%d rows x %d stages x %d threads, %d layers x %d heads, track=%s)",
+        KDA_FAST_FOLD_ROWS,
+        KDA_FAST_FOLD_STAGES,
+        KDA_FAST_FOLD_THREADS,
+        checkpoint_state.shape[0],
+        checkpoint_state.shape[2],
+        has_track,
+    )
+    module.run(
+        checkpoint_state,
+        rawv_cache,
+        rawk_cache,
+        gk_cache,
+        beta_cache,
+        ssm_state_indices,
+        accept_lens,
+        mamba_track_indices if has_track else ssm_state_indices,
+        mamba_steps_to_track if has_track else accept_lens,
+        int(null_block_id),
+        0,  # grid: every resident CTA
+        torch.cuda.current_stream(device_index).cuda_stream,
+    )
 
 
 @triton.jit
@@ -122,35 +264,24 @@ def kda_replayssm_exact_fold_kernel(
     )
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
+    p_k = rawk_cache + state_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
+    p_v = rawv_cache + state_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V + o_v
+    p_g = gk_cache + state_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K + o_k
+    p_b = beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
+    nxt_k = tl.load(p_k, mask=mask_k, other=0.0)
+    nxt_v = tl.load(p_v, mask=mask_v, other=0.0)
+    nxt_g = tl.load(p_g, mask=mask_k, other=0.0)
+    nxt_b = tl.load(p_b)
     for t in range(0, n_commit):
-        phys = t.to(tl.int64)
-        b_k = tl.load(
-            rawk_cache
-            + state_idx * stride_rawk_slot
-            + (i_h * MAX_CACHE_LEN + phys) * K
-            + o_k,
-            mask=mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        b_v = tl.load(
-            rawv_cache
-            + state_idx * stride_rawv_slot
-            + (i_hv * MAX_CACHE_LEN + phys) * V
-            + o_v,
-            mask=mask_v,
-            other=0.0,
-        ).to(tl.float32)
-        b_gk = tl.load(
-            gk_cache
-            + state_idx * stride_gk_slot
-            + (i_hv * MAX_CACHE_LEN + phys) * K
-            + o_k,
-            mask=mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        b_beta = tl.load(
-            beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
-        ).to(tl.float32)
+        b_k = nxt_k.to(tl.float32)
+        b_v = nxt_v.to(tl.float32)
+        b_gk = nxt_g.to(tl.float32)
+        b_beta = nxt_b.to(tl.float32)
+        has_next = t + 1 < n_commit
+        nxt_k = tl.load(p_k + (t + 1) * K, mask=mask_k & has_next, other=0.0)
+        nxt_v = tl.load(p_v + (t + 1) * V, mask=mask_v & has_next, other=0.0)
+        nxt_g = tl.load(p_g + (t + 1) * K, mask=mask_k & has_next, other=0.0)
+        nxt_b = tl.load(p_b + (t + 1), mask=has_next, other=0.0)
 
         # --- verbatim recurrent update, IS_KDA branch (see module docstring) ---
         if USE_QK_L2NORM_IN_KERNEL:
@@ -193,16 +324,16 @@ def commit_kda_replayssm_spec(
 ) -> None:
     """Replay each request's accepted window into its fp32 checkpoint in place.
 
-    Tiling clones the recurrent kernel (full-K rows, BV = min(np2(V), 32) cols,
-    num_warps=1) so the folded checkpoint is bit-identical to the recurrent
-    baseline's committed state. With extra_buffer (mamba_track_indices given) the
-    same replay snapshots the interval-crossing state into the track slot in one
-    pass, so no separate track scatter / force-flush is needed.
+    Full-K rows with num_warps=1 keep each V column's K reduction identical to the
+    recurrent kernel, so the folded checkpoint is bit-identical to the recurrent
+    baseline's committed state for any BV. With extra_buffer (mamba_track_indices
+    given) the same replay snapshots the interval-crossing state into the track
+    slot in one pass, so no separate track scatter / force-flush is needed.
     """
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -278,10 +409,26 @@ def commit_kda_replayssm_spec_all_layers(
     the same per-slot recurrent replay. ssm_state_indices / accept_lens / track
     are per-request and shared across layers.
     """
+    if use_qk_l2norm_in_kernel and _fast_fold_eligible(
+        checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache
+    ):
+        _commit_fast_fold(
+            checkpoint_state,
+            rawv_cache,
+            rawk_cache,
+            gk_cache,
+            beta_cache,
+            ssm_state_indices,
+            accept_lens,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            null_block_id,
+        )
+        return
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -343,8 +490,13 @@ def commit_kda_replayssm_after_verify(
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
+    pending: torch.Tensor | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    With ``pending`` (SGLANG_OPT_KDA_PENDING_FOLD) the accepted counts are recorded
+    per slot instead and the next verify folds them; a batch with track indices
+    still folds at once (the track snapshot needs the folded state).
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
@@ -358,20 +510,27 @@ def commit_kda_replayssm_after_verify(
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-    )
+    if pending is not None and mamba_track_indices is None:
+        record_kda_pending(
+            pending=pending, slots=state_batch_indices, accept_lens=accept_lens
+        )
+    else:
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+        )
+        if pending is not None:
+            reset_kda_pending(pending=pending, slots=state_batch_indices)
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
@@ -393,3 +552,39 @@ def commit_kda_replayssm_after_verify(
                 mamba_steps_to_track,
                 src_indices_raw,
             )
+
+
+def record_kda_pending(
+    *, pending: torch.Tensor, slots: torch.Tensor, accept_lens: torch.Tensor
+) -> None:
+    """pending[slot] = accepted rows the next verify folds; null slots (< 0) land in
+    the scratch entry pending[-1], which no verify reads."""
+    rows = torch.where(slots >= 0, slots, pending.numel() - 1).to(torch.int64)
+    pending.index_copy_(0, rows, accept_lens.to(torch.int32))
+
+
+def reset_kda_pending(*, pending: torch.Tensor, slots: torch.Tensor) -> None:
+    """Forget the pending rows of ``slots`` (e.g. a slot that changes owner)."""
+    rows = torch.where(slots >= 0, slots, pending.numel() - 1).to(torch.int64)
+    pending.index_fill_(0, rows.reshape(-1), 0)
+
+
+def fold_kda_pending(*, spec_state, pending: torch.Tensor, slots: torch.Tensor) -> None:
+    """Fold the pending rows of ``slots`` into ``temporal`` (the eager commit fold) and
+    clear them, so a reader of those slots sees the committed state."""
+    slots = slots.reshape(-1).to(torch.int64)
+    commit_kda_replayssm_spec_all_layers(
+        checkpoint_state=spec_state.temporal,
+        rawv_cache=spec_state.replayssm_rawv,
+        rawk_cache=spec_state.replayssm_rawk,
+        gk_cache=spec_state.replayssm_g,
+        beta_cache=spec_state.replayssm_beta,
+        ssm_state_indices=slots,
+        accept_lens=pending[torch.where(slots >= 0, slots, pending.numel() - 1)].to(
+            torch.int64
+        ),
+        max_cache_len=spec_state.replayssm_rawv.shape[-2],
+        num_k_heads=spec_state.replayssm_rawk.shape[2],
+        null_block_id=-1,
+    )
+    reset_kda_pending(pending=pending, slots=slots)

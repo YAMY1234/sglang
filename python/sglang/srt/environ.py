@@ -250,6 +250,15 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
+    """A non-bool child's default: ``best`` under the K3.1 GB switch."""
+    return lambda: (
+        best
+        if envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+        else default
+    )
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -280,6 +289,8 @@ class Envs:
     SGLANG_ROLE_NAMESPACES_OUT = EnvStr(None)
     IS_H200 = EnvBool(False)
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
+    # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
+    SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -335,6 +346,9 @@ class Envs:
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
+    # Name prefix of the usage accounting response headers on the kimi_k3 chat
+    # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
+    SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
     DISABLE_OPENAPI_DOC = EnvBool(False)
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
@@ -575,6 +589,14 @@ class Envs:
     # Static verify graphs stage the draft context-KV commit; the next draft graph
     # writes it on a side stream forked at its head, joined at its first KV store.
     SGLANG_DSPARK_DEFER_CONTEXT_KV = EnvBool(False)
+    # Keep an all-sliding-window GQA DSpark draft's KV in a per-request, page-aligned
+    # ring of window + verify-block rows instead of one row per target slot. Off by
+    # default; resolved at startup, and an unsupported draft or backend raises.
+    SGLANG_DSPARK_DRAFT_KV_RING = EnvBool(False)
+    # With the draft KV ring on a head-sharded PD decode: the staging ring holds this many
+    # requests (slots taken at preallocation, freed after unstage; preallocation waits for
+    # a free slot). 0: one staging block per req pool row.
+    SGLANG_DSPARK_DRAFT_KV_RING_STAGING_SLOTS = EnvInt(0)
     # DSpark draft graph: its in-graph attention-metadata prep runs on a side stream
     # and joins at the first draft KV store, overlapping the embedding.
     SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK = EnvBool(False)
@@ -756,6 +778,9 @@ class Envs:
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
+    # Decode: carry only a prompt's length and last tokens from the TokenizerManager to
+    # the scheduler; the decode server reads nothing else of the prompt.
+    SGLANG_PD_DECODE_COMPACT_PROMPT = EnvBool(False)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     # Retained only to reject the removed setting during startup.
@@ -765,11 +790,86 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # Prefill: fail a room still WaitingForInput / Transferring this many seconds
+    # after its last chunk was enqueued, and bound the transfer workers' CUDA waits
+    # by it; the release consensus then frees its KV on every stage. 0 = off.
+    SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT = EnvFloat(0.0)
+    # Scheduler processes dump all thread stacks to stderr on SIGUSR2 (hang diagnosis).
+    SGLANG_FAULTHANDLER_SIGUSR2 = EnvBool(False)
+    # With SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT under the PP release relay: the deadline also
+    # covers a Success held back by staging, and (from the room's first inflight poll on PP0)
+    # a room whose last chunk was never enqueued there.
+    SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT_ANY_STATE = EnvBool(False)
+    # PD prefill: on SIGUSR2 each scheduler logs every inflight room's transfer state.
+    SGLANG_PD_INFLIGHT_DIAG = EnvBool(False)
+    # Decode: dispatch to the DP rank --load-balance-method picks, ignoring the router's routed_dp_rank.
+    SGLANG_DISAGG_DECODE_IGNORE_ROUTED_DP_RANK = EnvBool(False)
+    # Decode total_tokens LB: if > 0, pick the DP with the fewest requests (running + awaiting KV)
+    # among those whose projected KV fraction stays within the mean + this margin (and <= 0.95).
+    SGLANG_DISAGG_DECODE_LB_ROWS_EPS = EnvFloat(0.0)
     # A wedged RDMA stack fails startup here instead of at the scheduler watchdog.
     SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT = EnvInt(60)
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # Rig only: FakeKVSender takes Mooncake's non-blocking index readback, so a
+    # microbenchmark does not pay the .cpu() sync production never pays.
+    SGLANG_DISAGG_FAKE_SENDER_ASYNC_INDICES = EnvBool(False)
+    # PD decode: cap the KV held by reservations whose prefill KV has not arrived
+    # (transfer queue, the "pre-allocated usage" log field) at this fraction of
+    # the pool; 0 disables. One reservation is always allowed.
+    SGLANG_DISAGG_DECODE_PREALLOC_CAP = EnvFloat(0.0)
+    # PD DCP sends: build Mooncake descriptors from NumPy runs instead of per-run
+    # Python lists (same descriptors; cost no longer grows with Python objects).
+    SGLANG_DISAGG_DCP_VECTORIZED_BLOCKS = EnvBool(False)
+    # Seconds between PD DCP send-stat log lines (descriptor build time, decode
+    # prefix hits); 0 disables.
+    SGLANG_DISAGG_DCP_SEND_STATS_INTERVAL = EnvFloat(0.0)
+    # >0: KV transfer workers wait on CUDA events/streams by query() + sleep of this many us
+    # instead of a spinning synchronize(), so the waiting thread leaves the CPU to the scheduler.
+    SGLANG_DISAGG_TRANSFER_POLL_WAIT_US = EnvInt(0)
+    # Shard prefill KV transfer chunks across the transfer queues by bootstrap room instead of by
+    # destination session, so one decode instance's sends use every worker (default off).
+    SGLANG_DISAGG_TRANSFER_SHARD_BY_ROOM = EnvBool(False)
+    # Shard prefill KV transfer chunks by destination session set, round-robin over the transfer queues on
+    # first sight, so each decode DP group gets its own worker (default off; ignored with SHARD_BY_ROOM).
+    SGLANG_DISAGG_TRANSFER_SHARD_BY_DST_RR = EnvBool(False)
+    # Seconds between "PD transfer time" lines on prefill (0 = off): per request, first chunk enqueued -> last
+    # chunk sent; per chunk, queue wait and dequeue -> sent; on every send path (chunk-packed included).
+    SGLANG_DISAGG_TRANSFER_TIME_STATS_INTERVAL = EnvFloat(0.0)
+    # Run each KV transfer worker thread on its own device stream, so the DCP pack gather's
+    # producer edge orders only after that worker's own work, not the legacy default stream (default off).
+    SGLANG_DISAGG_TRANSFER_WORKER_STREAM = EnvBool(False)
+    # Diagnostic: log the transfer worker's last-chunk timeline for PP PD settles longer than 50 ms.
+    SGLANG_DISAGG_SETTLE_DIAG = EnvBool(False)
+    # PD DCP pack: run the gather on a high-priority stream so it is scheduled ahead of the
+    # in-flight forward's pending blocks (default off).
+    SGLANG_DISAGG_GATHER_STREAM_HIGH_PRIORITY = EnvBool(False)
+    # PP PD prefill: an early-sent last chunk still in transfer does not block the result; the
+    # checkpoint's device frees for that request wait until its transfer ends (default off).
+    SGLANG_PP_PD_DEFER_EARLY_SETTLE = EnvBool(False)
+    # Prefill KV exhaustion. The two K31 switches are sgl-project/sglang#50040's
+    # (default off there): park a chunked continuation whose KV budget is spent
+    # (#44823) instead of forcing a full chunk into a full pool, and, under
+    # shortest-prefill-first, hold a truncated chunk's tail in the budget.
+    # Tokenizer manager: gc.freeze() once after this many finished requests (0 off), so long-lived
+    # objects leave gen2 scans when no post-warm-up /freeze_gc runs (e.g. a Dynamo worker).
+    SGLANG_K31_TM_GC_FREEZE_AFTER = EnvInt(0)
+    SGLANG_K31_PARK_CHUNKED_PREFILL = EnvBool(True)
+    SGLANG_K31_PF_SPF_RESERVE_CHUNKED_TAIL = EnvBool(True)
+    # Shortest-prefill-first: re-match each waiting request at least every N
+    # scheduling passes (new requests at once) instead of every pass; 0 = every pass.
+    SGLANG_SPF_MATCH_REFRESH_PASSES = EnvInt(0)
+    # Shortest-prefill-first anti-starvation: a request that has waited this many
+    # prefilled tokens goes to the head (one at a time, only with no chunk in
+    # flight); its chunks keep SGLANG_SPF_AGED_CHUNK_SHARE of each batch. 0 = off.
+    SGLANG_SPF_AGE_TOKENS = EnvInt(0)
+    SGLANG_SPF_AGED_CHUNK_SHARE = EnvFloat(0.5)
+    # Rate limit for SPF aging: promote at most one aged request per N shortest-prefill passes (0 = every pass).
+    SGLANG_SPF_AGE_EVERY_N = EnvInt(0)
+    # PD prefill backstop: a built batch whose paged KV demand exceeds free plus
+    # evictable pages is undone and retried next step instead of raising.
+    SGLANG_PREFILL_DEFER_ON_KV_SHORTFALL = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -780,6 +880,100 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # PP prefill: PP0 decides each KV transfer's release from every stage's status
+    # (PPConsensusStore) and relays it in one pass, instead of the two-pass ring.
+    SGLANG_PP_PD_PREFILL_RELEASE_RELAY = EnvBool(False)
+    # PP: leave pp_size + pp_async_batch_depth rounds of HiCache, PD bootstrap and
+    # PD release relay sends un-waited, not one (a gloo send completes on the recv).
+    SGLANG_PP_SYNC_WINDOW = EnvBool(False)
+    # PP PD prefill: stages stop waiting on each other's host progress every micro-batch.
+    # Sends stay un-waited up to a window and relay receives run on background threads;
+    # the relay window above is separate (SGLANG_PP_SYNC_WINDOW).
+    SGLANG_PP_DECOUPLE_HOST = EnvBool(False)
+    # Under SGLANG_PP_DECOUPLE_HOST: send rounds per channel left un-waited, and messages
+    # per relay channel received ahead (0 = pp_size + pp_async_batch_depth).
+    SGLANG_PP_DECOUPLE_SEND_WINDOW = EnvInt(0)
+    # Under SGLANG_PP_DECOUPLE_HOST: un-waited rounds for the proxy and output device-tensor
+    # sends, which keep their tensors alive until waited (0 = SGLANG_PP_DECOUPLE_SEND_WINDOW's).
+    SGLANG_PP_DECOUPLE_TENSOR_WINDOW = EnvInt(2)
+    # Under SGLANG_PP_DECOUPLE_HOST: post a stage's NCCL tensor receive only after its previous
+    # forward ends. A receive kernel waits on the GPU for its sender, and resident there it
+    # blocks the forward's cooperative kernels (MoE routing).
+    SGLANG_PP_DECOUPLE_LATE_RECV = EnvBool(False)
+    # PP PD prefill: a stage builds its next batch only once fewer than this many of its forwards
+    # are queued or running on its GPU (0 = no bound). Admission then stays near its forward.
+    SGLANG_PP_HOST_LEAD_MAX = EnvInt(0)
+    # Debug (A/B in one run): a file whose integer replaces SGLANG_PP_HOST_LEAD_MAX, re-read every 5 s.
+    SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE = EnvStr(None)
+    # PP PD prefill: every proxy message carries its micro-batch's identity (request count, new
+    # tokens, a hash of the rids) and the next stage asserts it is the batch it is about to run.
+    SGLANG_PP_CHECK_PROXY_BATCH = EnvBool(False)
+    # Under SGLANG_PP_DECOUPLE_HOST: hand activations to the next stage by copy-engine push into its
+    # input ring (CUDA VMM FABRIC memory, stream wait/write value) instead of NCCL; no kernel stays
+    # resident while a side waits. A message larger than a slot falls back to NCCL.
+    SGLANG_PP_CE_PUSH = EnvBool(False)
+    # Under SGLANG_PP_CE_PUSH: enqueue a push's copies only once the next stage freed its slot (a gate thread waits
+    # on a bare stream wait). Copies parked behind a stream wait hold the GPU's peer copy path and stall every other
+    # peer copy from that GPU, such as PD KV transfers, until the slot frees. 1: the first stage (whose push waits
+    # longest, since only the relay window bounds it); 2: every stage, each releasing its input slot right after
+    # its forward with a flag-store kernel instead of a copy-engine signal.
+    SGLANG_PP_CE_PUSH_GATED = EnvInt(0)
+    # MiB per slot of a stage's CE input ring: one value for every stage, one per stage (indexed
+    # by the receiving stage; PP0's entry is unused), or "auto" (each stage's previous stage's
+    # largest proxy at the prefill token budget). A larger message goes over NCCL.
+    SGLANG_PP_CE_PUSH_SLOT_MB = EnvTuple(("1600",))
+    # Seconds between "PP CE push on PPn: ... fallbacks=F since boot {free memory}" lines (0: no line).
+    SGLANG_PP_CE_PUSH_LOG_INTERVAL = EnvFloat(0.0)
+    # PP layer split: comma list of layers per stage (read by distributed.utils.get_pp_indices).
+    SGLANG_PP_LAYER_PARTITION = EnvStr(None)
+    # PP: choose the layer split at boot from each GPU's measured speed (distributed.pp_partition_auto); the speed
+    # comes from a concurrent burn of BURN_S seconds, or from SPEED (one factor per stage, for rigs and tests).
+    SGLANG_PP_PARTITION_AUTO = EnvBool(False)
+    SGLANG_PP_PARTITION_AUTO_SPEED = EnvTuple(tuple())
+    SGLANG_PP_PARTITION_AUTO_BURN_S = EnvFloat(20.0)
+    # Stretch of the burn's speed spread around 1 to match serving (fitted on rig node pairs).
+    SGLANG_PP_PARTITION_AUTO_BURN_SCALE = EnvFloat(1.0)
+    # Fraction of the reference split's KV token capacity the chosen split must keep (capacity is the stage minimum).
+    SGLANG_PP_PARTITION_AUTO_KV_FLOOR = EnvFloat(1.0)
+    # JSON StageCostModel (per-layer costs and memory); empty = the built-in Kimi-K3.1 prefill model.
+    SGLANG_PP_PARTITION_AUTO_MODEL = EnvStr("")
+    # Debug: per stage, checksum the first N copy-engine messages on both sides of each push (pp_ce_push._CEChecksum).
+    SGLANG_DEBUG_PP_CE_CHECKSUM = EnvInt(0)
+    SGLANG_DEBUG_PP_CE_CHECKSUM_DIR = EnvStr(".")
+    # PP PD prefill: log a digest of allocator and radix tree state every N loop
+    # epochs (0 = off); every stage must log the same digest at the same epoch.
+    SGLANG_DEBUG_PP_STATE_DIGEST_EVERY = EnvInt(0)
+    # PP diagnostics: per-rank host / wait / forward-gap partition and admission
+    # counts, logged every INTERVAL_S; FWD_DIR also writes one CSV row per forward.
+    SGLANG_PP_BUBBLE_DIAG = EnvBool(False)
+    # PP PD prefill (Mooncake): no output ring. Earlier stages process a host
+    # placeholder; the last stage processes its own output and alone sends aux.
+    SGLANG_PP_PD_LOCAL_RESULT = EnvBool(False)
+    SGLANG_PP_BUBBLE_DIAG_INTERVAL_S = EnvFloat(60.0)
+    SGLANG_PP_BUBBLE_DIAG_FWD_DIR = EnvStr(None)
+    # With the diag and its FWD_DIR on: sample the scheduler thread's Python stack at
+    # this rate on the listed PP ranks, folded per diag label into stacks-pp<r>-<pid>.txt,
+    # and time every GC collection on those ranks (logged when over 50 ms).
+    SGLANG_PP_STACK_SAMPLE_HZ = EnvFloat(0.0)
+    # Scheduler: gc.freeze() after this many batches (0 off), then every
+    # SGLANG_SCHED_GC_FREEZE_EVERY batches (0: once); SGLANG_SCHED_GC_THRESHOLD
+    # "g0,g1,g2" sets gc thresholds with it.
+    SGLANG_SCHED_GC_FREEZE_AFTER = EnvInt(0)
+    SGLANG_SCHED_GC_FREEZE_EVERY = EnvInt(0)
+    SGLANG_SCHED_GC_THRESHOLD = EnvStr("")
+    SGLANG_PP_STACK_SAMPLE_RANKS = EnvStr("0")
+    # With the diag on: log any diag span and any loop iteration this many ms over the
+    # rolling median (labels, GC ms, wall time), and time GC on every rank (0 off).
+    SGLANG_PP_DIAG_SLOW_MS = EnvFloat(0.0)
+    # PP PD prefill (Mooncake): each stage sends a request's last KV chunk when its
+    # own forward of that chunk completes, not when the result returns pp_size - 1
+    # micro-batches later; only the last stage, which samples the first token, sends
+    # the first-token metadata (aux).
+    SGLANG_PP_PD_PREFILL_EARLY_SEND = EnvBool(False)
+    # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: a stage before the last hands an early last chunk to the transfer
+    # worker only once its forward completed, as the last stage does, instead of at launch with the forward's
+    # event; a transfer worker blocked on that event holds up every ready chunk queued behind it.
+    SGLANG_PP_PD_EARLY_SEND_WHEN_READY = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -829,6 +1023,78 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # write_back: back up the device LRU tail ahead of eviction, off the eviction path, so
+    # demotes need no D2H wait. The tail is K x the decayed peak of per-step device evictions,
+    # clamped to [MIN_TOKENS, MAX_TOKENS]; each step writes its unbacked part as one batch (at most
+    # MAX_INFLIGHT batches), committed ACK_LAG steps after PP0 sees the copy done.
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD = EnvBool(False)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_K = EnvFloat(2.0)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_MIN_TOKENS = EnvInt(32768)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_MAX_TOKENS = EnvInt(2097152)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_BATCH_MAX_TOKENS = EnvInt(1048576)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_MAX_INFLIGHT = EnvInt(4)
+    SGLANG_HICACHE_DEVICE_WRITE_AHEAD_ACK_LAG = EnvInt(1)
+    # Staged write-back: batch small page copies and merge adjacent host rows.
+    SGLANG_OPT_HICACHE_BATCH_WRITE_BACK_COPY = EnvBool(False)
+    # p-micro rig only: per-launch host / D2H counters and per-op HiCache timings
+    # (PMICRO_HOSTSTAT / PMICRO_HOSTOPS log lines, see mem_cache/pmicro_hoststats.py).
+    SGLANG_PMICRO_HOSTSTATS = EnvBool(False)
+    # Cap on the L3 put bandwidth of the storage backup thread, in GB/s; it sleeps
+    # between put batches to stay under it. 0 (default) leaves puts unpaced.
+    SGLANG_HICACHE_STORAGE_PUT_MAX_GBPS = EnvFloat(0.0)
+    # PD prefill + write_back: Full-leaf eviction backups (D2H) wait only for
+    # work issued before the in-flight forward; 0 (default) waits for that forward too.
+    SGLANG_HICACHE_WB_EVICT_RELAXED_FENCE = EnvBool(False)
+    # write_back device eviction: queue every victim's D2H copy and wait once per
+    # walk instead of once per victim (victims stay host-locked until the wait).
+    SGLANG_HICACHE_WB_EVICT_BATCH = EnvBool(False)
+    # Grid cap for HiCache host-to-device load kernels (MLA/DSA KV, DSA indexer,
+    # Mamba state); 0 keeps each kernel's default (2-4 blocks).
+    SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(0)
+    # Radix COW of Mamba state in a forward with a load-back: copy each layer when the
+    # forward first reads it (after that layer's load event) instead of waiting for the
+    # whole load-back before the first layer.
+    SGLANG_HICACHE_COW_PER_LAYER = EnvBool(False)
+    # Override for the slots in the layer-wise load-back event ring (0: derived, see
+    # layer_load_ring_size); a start_loading reuses the slot of the load this many back.
+    SGLANG_HICACHE_LAYER_LOAD_RING = EnvInt(0)
+    # Grid cap for the Mamba state device-to-host backup kernel; 0 keeps 2 blocks.
+    SGLANG_HICACHE_MAMBA_BACKUP_BLOCK_QUOTA = EnvInt(0)
+    # Build the host Mamba transfer JIT kernel when the host pool is created.
+    SGLANG_HICACHE_PRECOMPILE_TRANSFER_MAMBA = EnvBool(False)
+    # --mamba-max-states-per-path also counts host copies, and a capped state
+    # loses its host copy too (HiCache); 0 (default) caps device states only.
+    SGLANG_MAMBA_PATH_CAP_COUNTS_HOST = EnvBool(False)
+    # write_back: a device-only Mamba state on a leaf whose KV is already on host
+    # is copied to host before the demote; 0 (default) drops it.
+    SGLANG_HICACHE_MAMBA_BACKUP_BEFORE_DEMOTE = EnvBool(False)
+    # Count those demotes (dropped or copied states) in the "HiCache host usage" line.
+    SGLANG_LOG_MAMBA_DEMOTE_DROPS = EnvBool(False)
+    # Mid-prefill chunk Mamba states donated to the radix tree: all (default),
+    # none, or last (only the chunk after which one chunk of input remains).
+    SGLANG_MAMBA_CHUNK_CKPT = EnvStr("all")
+    # When a branching point (KV hit past the deepest Mamba state) falls in the
+    # forward that ends the input, track the input end instead, so the request's
+    # own end state and tail KV reach the tree; off tracks the branching point.
+    SGLANG_MAMBA_BRANCH_TRACK_PREFER_END = EnvBool(False)
+    # Cut a prefill forward that would end the input at the branching point, so
+    # that forward tracks the branching-point state and the next one the input end.
+    SGLANG_MAMBA_BRANCH_TRACK_SPLIT = EnvBool(False)
+    # A branching point shallower than this many tokens gets no branch-point state
+    # (no split cut, no fork checkpoint); 0 (default) keeps every branching point.
+    SGLANG_MAMBA_BRANCH_TRACK_MIN_TOKENS = EnvInt(0)
+    # Comma list of message-boundary token ids (K3.1 <|close|>: 163588). A request
+    # with no branching point gets one at the last boundary past its usable Mamba
+    # state, at least MIN_GAP tokens below the input end; empty (default) = off.
+    SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS = EnvTuple(())
+    SGLANG_MAMBA_BRANCH_HEAD_MIN_GAP = EnvInt(0)
+    # Scales the hierarchical Mamba host pool's share of --hicache-size (the KV
+    # host pools take the rest); unset (default) splits it as the device pools are.
+    SGLANG_HICACHE_MAMBA_HOST_SCALE = EnvFloat(None)
+    # Seconds between "HiCache host usage" log lines (KV and Mamba pools); 0 = off.
+    SGLANG_HICACHE_HOST_USAGE_LOG_INTERVAL = EnvFloat(0.0)
+    # Upload HiCache load/write host indices through a reused pinned buffer (a pageable .to(non_blocking) syncs the stream)
+    SGLANG_HICACHE_PIN_LOAD_INDICES = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -845,6 +1111,83 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
+    # Only affects buffer mode: omit intermediate Mamba storage checkpoints.
+    # Keep complete request endpoints; unknown/manual backup sources stay eligible.
+    SGLANG_HICACHE_MAMBA_REQUEST_END_ONLY = EnvBool(False)
+    # Cache mode: write L3 when a host page is evicted, not at L2 admission; a page
+    # leaves the host pool only after its L3 write is acknowledged.
+    SGLANG_OPT_HICACHE_STORAGE_WRITE_BACK = EnvBool(False)
+    # Host-pool fraction one eviction shortfall writes to L3 ahead of need.
+    # Arbitrary; no evidence this is the right size.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_BATCH_FRACTION = EnvFloat(0.01)
+    # Seconds a write-back process waits at SIGTERM / exit for its L3 writes in
+    # flight before the final stats line; keep it inside the launcher's SIGKILL grace.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_DRAIN_TIMEOUT = EnvFloat(20.0)
+    # Write-back as a dirty-page cleaner (needs the Rust TreeCore): host copies are
+    # not pinned; a page storage lacks is "dirty" and only host-leaf eviction skips
+    # it. Fractions are of the host pool's pages, per rank.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_CLEANER = EnvBool(False)
+    # Begin writing the coldest dirty pages when unissued dirty pages exceed this.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_DIRTY_START_FRACTION = EnvFloat(0.5)
+    # Clean (or free) pages the cleaner aims to keep; below it is a floor breach.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_MIN_CLEAN_FRACTION = EnvFloat(0.3)
+    # Cap on cleaner writes ahead of eviction: written + in flight - host evicted.
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_PREFETCH_BUDGET_FRACTION = EnvFloat(0.5)
+    # Cap on the cleaner's writes in flight per rank (each PP rank writes its own layers).
+    SGLANG_HICACHE_STORAGE_WRITE_BACK_MAX_INFLIGHT_FRACTION = EnvFloat(0.04)
+    # Pages per storage IO call (one NIXL transfer per service carries all of them).
+    SGLANG_HICACHE_STORAGE_BATCH_PAGES = EnvInt(128)
+    # PP>1: PP0 publishes only L3 write acks it had ready this many scheduler steps ago,
+    # so later stages rarely block in the drain on their own puts. 0 (default): no lag.
+    SGLANG_HICACHE_L3_ACK_LAG_STEPS = EnvInt(0)
+    # Cache mode: write L3 from the coldest L2 pages ahead of eviction instead of at
+    # L2 admission, so the two tiers hold different pages. The Rust tree core needs
+    # an extension with peek_host_eviction_candidates.
+    SGLANG_HICACHE_L3_WRITE_ON_HOST_EVICT = EnvBool(False)
+    # Write-on-host-evict: credit an acked write-behind backup to the clean tail
+    # tokens, so acks draining does not retrigger a full tail walk.
+    SGLANG_HICACHE_L3_WB_ACK_CREDIT = EnvBool(False)
+    # Write-on-host-evict: scheduler steps between host-tail write-behind walks.
+    SGLANG_HICACHE_L3_WB_WALK_EVERY = EnvInt(4)
+    # Fraction of the host pool kept free-or-already-in-L3 at the LRU tail. It must
+    # exceed (storage write latency) x (host eviction rate) / (host pool tokens);
+    # 0.05 leaves ~2x headroom for a ~1 s write and a 30M-token pool churning 1M tok/s.
+    SGLANG_HICACHE_L3_EVICT_WRITE_RESERVE_FRACTION = EnvFloat(0.05)
+    # Hybrid (Mamba/KDA) trees under SGLANG_HICACHE_L3_WRITE_ON_HOST_EVICT: a Mamba
+    # host eviction takes a host leaf whole, Full pages too, so also write the host
+    # leaves among the coldest reserve-fraction of Mamba host states ahead of it.
+    SGLANG_HICACHE_L3_WRITE_MAMBA_HOST_LEAVES = EnvBool(False)
+    # Under SGLANG_HICACHE_L3_WRITE_ON_HOST_EVICT a written page is believed in L3
+    # for one to two half-TTLs after its last write (storage evicts unannounced), so
+    # a later host eviction re-writes it; set below the store's turnover. 0: forever.
+    SGLANG_HICACHE_L3_BELIEF_TTL_S = EnvFloat(900.0)
+    # Hybrid (Mamba) trees: when the tree holds KV past the deepest state (the tail state was
+    # dropped, the KV kept), query L3 from the end of that KV instead of from the state, so a
+    # tail L3 wrote on host eviction can resume the request through the tree's stateless KV.
+    SGLANG_HICACHE_L3_READ_PAST_TREE_KV = EnvBool(False)
+    # Preserve actual host-state tombstones while FullHost survives (depth >= 8192).
+    SGLANG_HICACHE_L3_WRITE_STATE_ON_TOMBSTONE = EnvBool(False)
+    # With it: write the tombstone without waiting; its host slot frees when the synced backup
+    # drain takes the ACK (same step on every rank). The reserve is refilled the same way
+    # each step so allocation rarely needs a slot early (then it waits as before).
+    SGLANG_HICACHE_L3_TOMBSTONE_ASYNC = EnvBool(False)
+    SGLANG_HICACHE_L3_TOMBSTONE_RESERVE = EnvInt(16)
+    # Admit a real storage checkpoint by total prefill saved, including reusable tree KV.
+    SGLANG_HICACHE_L3_SAVED_TOKEN_THRESHOLD = EnvBool(False)
+    # Recover checkpoints inside the resident KV span, beyond the deepest live state.
+    SGLANG_HICACHE_L3_READ_WITHIN_TREE_KV = EnvBool(False)
+    # best_effort: admission polls an all-or-nothing (Mamba-carrying) storage read already
+    # staged in host memory may wait for it to finish before cutting (and discarding) it; 0 = off.
+    SGLANG_HICACHE_L3_INFLIGHT_ADMISSION_WAITS = EnvInt(0)
+    # Keyed PP0 lifetime evidence; the output directory must be explicitly provided.
+    SGLANG_HICACHE_L3_LIFETIME_LEDGER = EnvBool(False)
+    SGLANG_HICACHE_L3_LIFETIME_LEDGER_DIR = EnvStr(None)
+    # Diagnostics: PP0 logs the first N L3 lookups (>= 8192 tokens) that found KV pages, with per-pool hit pages.
+    SGLANG_HICACHE_L3_LOOKUP_LOG_N = EnvInt(0)
+    # Diagnostics: PP0 remembers when each page and KDA-state hash was issued to L3 and, per lookup
+    # (>= 8192 tokens), logs where in the queried span states were written; KV-absent lookups up to N.
+    SGLANG_HICACHE_L3_TRACE = EnvBool(False)
+    SGLANG_HICACHE_L3_TRACE_ABSENT_N = EnvInt(300)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # Enable O_DIRECT when opening NIXL POSIX backend files (bypasses OS page cache).
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the
@@ -870,6 +1213,17 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # PD DCP relayout (DCP-1 prefill to DCP-N decode): pack one transfer
+    # chunk's rows for every decode DCP rank with a single gather, and move a
+    # DCP-collapsed draft with the target rows. 0 restores the per-rank pack.
+    SGLANG_DISAGG_DCP_CHUNK_PACK = EnvBool(False)
+    # PD DCP relayout transfer chunk (and pack buffer) in tokens; 0 keeps the
+    # prefill chunk size. Larger chunks send a long request in fewer gathers
+    # and Mooncake calls. Keep tokens * max row bytes <= 65535 KiB (one gather).
+    SGLANG_DISAGG_DCP_PACK_MAX_TOKENS = EnvInt(0)
+    # Mooncake calls per decode DCP rank per chunk on the custom-mem-pool path;
+    # 0 keeps one call per KV/index-K entry. Each call costs a GIL round trip.
+    SGLANG_DISAGG_DCP_SEND_CALLS = EnvInt(0)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
@@ -944,6 +1298,20 @@ class Envs:
     # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
     # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
     SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(False)
+    # MXFP4 trtllm-gen MoE: log the per-expert route counts of every Nth call with at
+    # least MIN_TOKENS rows (prefill chunks), one line per call; 0 off (moe/expert_count_log.py).
+    SGLANG_K31_MOE_EXPERT_COUNT_LOG_INTERVAL = EnvInt(0)
+    SGLANG_K31_MOE_EXPERT_COUNT_MIN_TOKENS = EnvInt(1024)
+    # Routed-expert input dump (layers comma-separated; saves sync the host, warm-up only).
+    SGLANG_K31_MOE_ACT_DUMP_DIR = EnvStr("")
+    SGLANG_K31_MOE_ACT_DUMP_LAYERS = EnvStr("")
+    SGLANG_K31_MOE_ACT_DUMP_CALLS = EnvInt(2)
+    # MXFP4 trtllm-gen MoE (SM107, prefill servers): routed experts run as CuTe DSL grouped GEMMs (permute pass,
+    # FC1 with fused SiTU + MXFP8, FC2) instead of the trtllm-gen body; weights take that layout at load, EP 1 only.
+    SGLANG_K31_PREFILL_MOE_CUTE_FC1 = EnvBool(False)
+    # MXFP4 trtllm-gen MoE (SM107, prefill servers): routed experts run as NVFP4 W4A4 through FlashInfer's CuTe DSL
+    # fused MoE; the MXFP4 experts are repacked to NVFP4 at load without changing any value, EP 1 only.
+    SGLANG_K31_PREFILL_MOE_A4W4 = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1257,6 +1625,8 @@ class Envs:
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
+    # TRT-LLM MLA workspace in MB.
+    SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
@@ -1382,6 +1752,10 @@ class Envs:
     # Resolved lazily so it tracks SGLANG_CACHE_DIR, which is defined below.
     SGLANG_DG_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("deep_gemm"))
     SGLANG_DG_USE_NVRTC = EnvBool(False)
+    # Serve MegaMoE from a header patch set bundled in sglang/srt/dg_mega_patch_data/<set> ("" = stock);
+    # the node-local deep_gemm mirror lives under SGLANG_DG_MEGA_PATCH_ROOT.
+    SGLANG_K31_DG_MEGA_PATCH = EnvStr("")
+    SGLANG_DG_MEGA_PATCH_ROOT = EnvStr("/tmp/sglang-dg-mega-patch")
     SGLANG_USE_DEEPGEMM_BMM = EnvBool(False)
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
@@ -1483,6 +1857,20 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # Opt-in: raise DeepGEMM's BLOCK_M (16/32 -> 64, 64 -> 96) for FP8xFP4 calls in
+    # decode and target-verify CUDA graphs.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_RAISE_DECODE_BLOCK_M = EnvBool(False)
+    # With the raise on: keep BLOCK_M 64 (instead of 96) while the expected tokens per expert
+    # (rows per rank x ranks x top-k / experts) stay below this. 0: always raise.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_BLOCK_M_96_MIN_TOKENS = EnvFloat(0.0)
+    # With the raise on: BLOCK_M for decode-graph calls of at least
+    # ..._LARGE_MIN_ROWS rows per rank (128 or 192; 0: keep the raised 96). Hot experts
+    # past 96 tokens otherwise re-read their weights once per extra M block.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_BLOCK_M_LARGE = EnvInt(0)
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_BLOCK_M_LARGE_MIN_ROWS = EnvInt(128)
+    # Opt-in, SM107: split each FP8xFP4 MegaMoE weight between the GPU's two locality domains
+    # (deep_gemm.localize; DeepGEMM 0.2.5 or newer) so every SM streams die-local weights.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -1542,7 +1930,10 @@ class Envs:
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
     # constructor sizes take precedence over this.
-    SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(16 * 1024)
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(_k31_gb_best(32 * 1024, 16 * 1024))
+    # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
+    # 13 s of startup on K3.1); 0 disables it.
+    SGLANG_WARMUP_BF16_GEMM_MAX_M = EnvInt(16384)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
     # See docs/references/environment_variables.
@@ -1607,6 +1998,65 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Disable the compact-slot SWA window lookup for compact MLA drafts; off by default.
+    SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
+    # Keep an all-sliding-window MLA DFLASH draft's KV in a per-request ring of
+    # window + verify-block rows instead of one row per target slot. On by default;
+    # resolved at startup to off for drafts or backends it does not fit.
+    SGLANG_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # Under DCP, give every rank the whole draft KV ring and attend its own TP
+    # heads locally (no DCP exchange in the draft). Needs the ring and a DCP-1 prefill.
+    SGLANG_K31_DRAFT_NO_DCP = EnvBool(False)
+    # Gather DFLASH candidate top-k in one multicast all-gather.
+    SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Compute a draft block's ring locs in one Triton launch; off by default.
+    SGLANG_OPT_DFLASH_RING_LOCS_FUSED = EnvBool(False)
+    # Capture the DFLASH aux append (draft KV) as CUDA graphs.
+    SGLANG_DFLASH_AUX_GRAPH = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
+    SGLANG_DFLASH_COMMIT_METADATA = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Replay the DFLASH aux graph on a side stream over the draft prep.
+    SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Skip the SWA draft's LSE and zero-KV fixup when DCP is off.
+    SGLANG_OPT_DFLASH_SWA_SKIP_LSE = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Defer the TP gather of an unsoftcapped target-verify vocab shard; off by default.
+    SGLANG_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
+    # Capture the megakernel post-verify tail as CUDA graphs; off by default.
+    SGLANG_OPT_DFLASH_MEGAKERNEL_TAIL_GRAPH = EnvBool(False)
+    # Split the DFLASH draft's context fc across TP by output columns.
+    SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Prefetch the DFLASH draft's small tensors into L2 in its graph.
+    SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # Batch DFLASH decode's small device copies into one SM kernel.
+    SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
+    # KDA ReplaySSM spec commit: fold the accepted ring window with the CUDA
+    # row-parallel kernel (bit-identical to the Triton fold); off by default.
+    SGLANG_OPT_KDA_REPLAYSSM_FAST_FOLD = EnvBool(False)
+    # KDA CuTe DSpARK/DFLASH verify: the phase-1-hoisted kernel (backport of
+    # #49135, bit-identical outputs); off by default.
+    SGLANG_OPT_KDA_MTP_VERIFY_P1_HOIST = EnvBool(False)
+    # KDA ReplaySSM spec commit: record the accepted ring rows per slot and fold
+    # them inside the next P1_HOIST verify (bit-identical); off by default.
+    SGLANG_OPT_KDA_PENDING_FOLD = EnvBool(False)
+    # With SGLANG_OPT_KDA_PENDING_FOLD: schedule the in-verify fold so its ring wait,
+    # barriers and state write-back overlap other work (bit-identical); off by default.
+    SGLANG_OPT_KDA_PENDING_FOLD_OVERLAP = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -1619,7 +2069,7 @@ class Envs:
     # it under live traffic isolates where ranks actually diverge. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
-    SGLANG_SPEC_TP_SYNC = EnvStr("all")
+    SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "all"))
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -1651,6 +2101,13 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
+    # Total seconds to download one media URL (redirects and body included).
+    # Falls back to the legacy REQUEST_TIMEOUT when only that is set.
+    SGLANG_MEDIA_URL_TIMEOUT = EnvFloat(
+        lambda: float(os.getenv("REQUEST_TIMEOUT", "5"))
+    )
+    # Whether client media may name local files (paths or file:// URLs).
+    SGLANG_MEDIA_ALLOW_LOCAL_FILES = EnvBool(True)
 
     # ===================================================================
     # Multimodal CUDA IPC transport
@@ -1675,6 +2132,12 @@ class Envs:
     # mamba pool ratio accordingly. Frees one resident slot per running request,
     # raising max_running_requests. Off = original locking + ratio (escape hatch).
     SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK = EnvBool(False)
+    # PD decode with --disaggregation-decode-enable-radix-cache on a hybrid-SSM
+    # model: the radix tree keeps FULL KV only. Prefill always sends a
+    # request's final recurrent state and decode never computes a prompt, so a
+    # cached prefix only saves KV transfer and no tree-held state is ever read;
+    # each request keeps its own one state slot. Set 0 to keep tree states.
+    SGLANG_DECODE_STATE_FREE_RADIX = EnvBool(True)
 
     # ===================================================================
     # CUDA graphs and execution buffers
@@ -1701,6 +2164,25 @@ class Envs:
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
+    # Admit SM107 (Rubin) to FlashInfer's CuTe DSL KDA prefill (flashinfer#6201), on
+    # FlashInfer v0.7.4's kernel module (#8684 hang and #8599 fixes; vendored).
+    SGLANG_K31_KDA_PREFILL_FI_SM107 = EnvBool(False)
+    # FlashInfer KDA prefill: fill its cu_seqlens contents memo from host lengths
+    # so planning does not read cu_seqlens back. 0 off, 1 on, 2 on + verify (syncs).
+    SGLANG_K31_KDA_SEED_CU_SEQLENS = EnvInt(0)
+    # KDA prefill on FlashInfer: the causal conv writes Q, K and V as separate
+    # contiguous planes instead of one token-major tensor the kernel copies three
+    # times (backport of #46738).
+    SGLANG_KDA_PREFILL_CONV_QKV_PLANES = EnvBool(False)
+    # Prefill causal conv (width 4, no block table): 64 tokens x 512 channels per
+    # program, four token loads in flight per step; bitwise equal to the default.
+    SGLANG_K31_CONV1D_FWD_WIDE = EnvBool(False)
+    # DSA prefill under sharded DCP: gather the KV and index-K rows with one pack
+    # kernel into the all-gather buffer and one reorder kernel out of it, instead
+    # of the cat / pad / transpose / split copies around the all-gather.
+    SGLANG_DSA_DCP_PREFILL_FUSED_GATHER = EnvBool(False)
+    # Build the PTX KDA prefill extension for sm_107a; not measured on SM107 upstream.
+    SGLANG_ENABLE_PTX_KDA_SM107 = EnvBool(False)
     # Experimental: breakable prefill CUDA graphs capture the Triton GDN extend
     # instead of breaking at every GDN layer (layers/attention/linear/
     # gdn_prefill_graph.py).
@@ -2017,6 +2499,47 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # Prefill TRT-LLM MLA: hand a head slice of the padded output to a layer that
+    # opted in (mla_strided_out_ok) instead of copying it with .contiguous().
+    SGLANG_DSA_MLA_PREFILL_STRIDED_OUT = EnvBool(True)
+    # DCP decode top-k: the local top-k selects only the merge's candidates and
+    # pushes them itself; the merge skips the local top-2048 and also returns the
+    # localized rows (dsa/dsa_dcp_sharded.py).
+    SGLANG_DSA_DCP_TOPK_PUSH = EnvBool(False)
+    # DCP4 push: candidates each rank pushes to the merge (multiple of 32, 512..2048).
+    # More candidates make the certificate fail on fewer rows; a failed row runs the
+    # slow fallback (the failing rank's full local top-k) and holds the whole merge.
+    SGLANG_DCP4_PUSH_CAND_K = EnvInt(768)
+    # DCP4 push with SGLANG_DCP4_PUSH_CAND_K == top-k: warps per rank of the merge (0: one).
+    SGLANG_DCP4_PUSH_MERGE_WARPS = EnvInt(0)
+    # DCP push: local rows longer than 16384 pick their candidates in one pass over a threshold
+    # from a 1/8 sample (same set); rows it misses are redone exactly and logged.
+    SGLANG_DSA_DCP_TOPK_PUSH_SAMPLED = EnvBool(False)
+    # Local length a row must exceed to take that pass (0: every row over 16384).
+    SGLANG_DSA_DCP_TOPK_PUSH_SAMPLED_MIN_LEN = EnvInt(65536)
+    # With the sampled pass: launch the local top-k blocks longest row first (where an SM holds one 1024-thread block
+    # per SM, so ~290 rows run as two waves and the second should hold the shortest rows).
+    SGLANG_DSA_DCP_TOPK_PUSH_LPT = EnvBool(False)
+    # Tests: check every LPT launch's row map against its lengths (syncs; raises on a mismatch).
+    SGLANG_DSA_DCP_TOPK_LPT_CHECK = EnvBool(False)
+    # DCP4 push merge with MERGE_WARPS > 0: each row's candidates go only to its owner rank (row % 4), which selects
+    # its t* and sends it to the others; each rank writes its own keys >= t*. Same output, a quarter of the push bytes.
+    SGLANG_DCP4_PUSH_OWNER_MERGE = EnvBool(False)
+    # Debug builds of the owner merge: a spin that lasts ~1 s prints rank / row / call and traps.
+    SGLANG_DCP_MERGE_WATCHDOG = EnvBool(False)
+    # merge_kernel (push off): stage the candidate push in smem, register fallback
+    # for <= 2 failed ranks (sgl-project/sglang#49922); same output. MIN_BLOCKS: its
+    # launch bounds' minimum blocks per SM.
+    SGLANG_K31_DCP_MERGE_STAGED = EnvBool(False)
+    SGLANG_K31_DCP_MERGE_MIN_BLOCKS = EnvInt(1)
+    # Decode steps between the DCP top-k merge's fallback-count log lines; 0 off.
+    SGLANG_DSA_DCP_TOPK_MERGE_LOG_INTERVAL = EnvInt(400)
+    # DCP sparse MLA split into workspace-bounded calls: each call writes its
+    # rows of one output in place of a cat (dsa/dsa_dcp.py).
+    SGLANG_DSA_DCP_ATTN_INPLACE_OUT = EnvBool(False)
+    # Admit SM107 (Rubin) to the prims_ts DSA backend, on FlashInfer prims_ts 784bfaf5
+    # (flashinfer#8186; vendored beside dsa/prims_ts.py for 26bb6dc9 images).
+    SGLANG_ENABLE_PRIMS_TS_SM107 = EnvBool(False)
     # Enabled for supported CUDA KPool geometry; set to 0 to use ordinary metadata.
     SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
@@ -2024,6 +2547,25 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # Packed PAGED prefill top-k from a fused scorer that never writes the score
+    # matrix (kernels/ops/attention/dsa/fused_indexer_topk.py); exact, no host sync.
+    SGLANG_DSA_FUSED_INDEXER_TOPK = EnvBool(False)
+    # Log the fused path's row, repair and compaction counters every N calls (0 = off).
+    SGLANG_DSA_FUSED_INDEXER_TOPK_LOG_INTERVAL = EnvInt(64)
+    # Use the fused path only when the batch's mean row window has at least this many keys
+    # (1-GPU crossover: 0.90x at 48k, 1.02x at 64k, 1.30x at 128k keys per row; 0 = always).
+    SGLANG_DSA_FUSED_INDEXER_TOPK_MIN_MEAN_KEYS = EnvInt(65536)
+    # Debug: every N calls, compare 256 rows with the unfused path and log (0 = off).
+    SGLANG_DSA_FUSED_INDEXER_TOPK_CHECK_INTERVAL = EnvInt(0)
+    # Debug: log the GPU time of the prefill top-k (CUDA events) every N calls (0 = off).
+    SGLANG_DSA_INDEXER_TOPK_TIMING_INTERVAL = EnvInt(0)
+    # Requires a DeepGEMM paged-MQA scheduler supporting batches > SM count
+    # (0.2.3 does); set to 0 for an older DeepGEMM.
+    SGLANG_DSA_FULL_BATCH_MQA = EnvBool(True)
+    # DG-native decode verify (next_n <= 8, 32 heads x 128): paged MQA logits with
+    # one Q block per request (kernels/ops/attention/dsa/paged_mqa_logits_1blk.py),
+    # bitwise DeepGEMM's logits; DeepGEMM streams next_n > 4 requests' KV twice.
+    SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
@@ -2140,27 +2682,99 @@ class Envs:
     # output and the latent|shared MoE reduce; everything else falls back to
     # the regular all-reduce path. Auto-enabled on SM100/SM103 when
     # CustomAllReduceV2 with multicast is available; set 0/1 to override in
-    # either direction. See srt/layers/communication/k3_ar_fusion.py.
-    SGLANG_K3_AR_FUSION = EnvBool(False)
+    # either direction (the K3.1 GB switch forces it on unless set). See
+    # srt/layers/communication/k3_ar_fusion.py.
+    SGLANG_K3_AR_FUSION = EnvBool(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get)
     # K3 SP-MoE fused residual + reduce-scatter and matching all-gather over
     # CustomAllReduceV2's MNNVL push workspace. Auto-probed for checked-in
-    # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
+    # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. On SM107
+    # only an explicit 1 enables it, and only with a checked-in table. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # TP4 push RS / AG at 448-767 global tokens (decode R ~75-127 at 6 rows) with 192 blocks;
+    # measured faster on SM107 at M 540 / 632, same reduction order.
+    SGLANG_OPT_K3_SP_TP4_WIDE_PUSH = EnvBool(False)
+    # DCP MLA decode: push each peer's head partials straight into its
+    # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
+    # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
+    # Rows per call up to SGLANG_DCP_PUSH_COMBINE_MAX_ROWS. See
+    # kernels/ops/attention/dcp_push_combine.py.
+    SGLANG_DCP_PUSH_COMBINE = EnvBool(True)
+    SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
-    # input is all-gathered. Requires SGLANG_K3_SP_COLLECTIVE.
+    # input is all-gathered. Works with NCCL or SGLANG_K3_SP_COLLECTIVE.
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
+    # K3 attention-residual bank on a later pipeline stage: copy the inherited rows into the stage's bank with a
+    # pitched row copy (16-byte vectors) instead of a strided elementwise copy_; bitwise identical. On by default.
+    SGLANG_ATTN_RES_FAST_INHERIT = EnvBool(True)
+    # SP-MoE prefill: compute o_proj's TP-partial output in N column chunks
+    # and reduce-scatter each chunk over attention TP on a side stream while
+    # the next chunk's GEMM runs (0: off). Taken only for eager batches of at
+    # least SGLANG_K3_SP_RS_OVERLAP_MIN_TOKENS rows whose reduce-scatter NCCL
+    # would run (not the K3 SP collective). See
+    # srt/layers/communication/k3_sp_rs_overlap.py.
+    SGLANG_K3_SP_RS_OVERLAP_CHUNKS = EnvInt(0)
+    SGLANG_K3_SP_RS_OVERLAP_MIN_TOKENS = EnvInt(8192)
+    # SP-MoE prefill: run o_proj's GEMM and its attention-TP reduce-scatter as
+    # one CUTLASS kernel whose epilogue reduces through NVLink multicast
+    # (sp_collective_gemm.matmul_reduce_scatter), for eager batches of at least
+    # this many rows (0: off). Takes precedence over the chunked overlap and the
+    # K3 SP collective's reduce-scatter. See k3_sp_rs_overlap.py.
+    SGLANG_K3_SP_GEMM_RS_MIN_TOKENS = EnvInt(0)
     # Merge the router gate and routed_expert_down_proj weights so the K3 MoE
     # front reads hidden_states once, and run the top-k plus the bf16 cast in one
     # epilogue kernel. See kernels/ops/moe/moe_front.py. Default on.
     SGLANG_K3_FUSED_FRONT = EnvBool(True)
+    # TP-shard the K3 MoE front's router + latent-down rows (KimiK3MoE._front_shard)
+    # and the latent up_proj tail above the fused-GEMV range (k3_ar_fusion
+    # gemm_ag_up_fits). Online weight updates are rejected while on.
+    SGLANG_K3_SHARDED_MOE = EnvBool(True)
+    # Kimi-K3.1 on GB300 (SM103): the measured per-M TGV tactics of the decode
+    # dense GEMMs, the side-stream [f_a | b] TGV, and attention side streams up
+    # to 288 rows (kimi_k3._k31_gb300_tuning). 0 restores the generic picks.
+    SGLANG_K31_DECODE_GEMM_TACTICS = EnvBool(True)
+    # Kimi-K3.1 on VR200 (SM107), default off: the per-M TGV tactics of the
+    # decode dense GEMMs measured on SM107 (through the PD-decode DFLASH verify
+    # rows), the side-stream [f_a | b] TGV, and the SM107 attention side-stream
+    # row caps below (kimi_k3._k31_sm107_tuning). Off: SM107 keeps the generic
+    # picks and the 128-row side streams.
+    # Kimi-K3.1, default off: fold the KDA output gated RMSNorm into the target-verify
+    # recurrence kernel for any attention-TP head count (the fully fused decode kernel
+    # is built for 12 heads, which also gated this fold).
+    SGLANG_K31_KDA_ONORM_FOLD_ANY_HEADS = EnvBool(False)
+    # Kimi-K3.1, default off: cast the shared experts and the KDA q/k/v/g/b/f_a/o
+    # projections BF16 -> MXFP8 at load time, bit-identical to ModelOpt's
+    # MXFP8QTensor (the TRT-LLM IBDB checkpoint's precision for these layers).
+    SGLANG_K31_BASISB_MXFP8 = EnvBool(False)
+    # With SGLANG_K31_BASISB_MXFP8, cast only KDA's fused q/k/v/g; b, f_a and o stay BF16
+    # (decode role: separate MXFP8 b and f_a outlast q/k/v/g on the attention side stream).
+    SGLANG_K31_BASISB_KDA_QKVG_ONLY = EnvBool(False)
+    SGLANG_K31_SM107_GEMM_TACTICS = EnvBool(False)
+    # Optional path of a JSON table that replaces the built-in SM107 table.
+    SGLANG_K31_SM107_GEMM_TABLE = EnvStr(None)
+    # Under SGLANG_K31_SM107_GEMM_TACTICS on SM107: KDA q/k/v/g and o_proj at the decode rows
+    # where cuBLAS is slowest go to DeepGEMM bf16_gemm_nt (bitwise equal to cuBLAS there), and
+    # the latent up_proj takes TGV down to 50 rows.
+    SGLANG_K31_SM107_DG_BF16 = EnvBool(False)
+    # Kimi-K3.1 MegaMoE decode: rows ("up=lo-hi,...;down=lo-hi,...") where the latent up_proj and
+    # the replicated shared down_proj run as DeepGEMM bf16_gemm_nt instead of the default BF16
+    # GEMM; from a per-row sweep over the captured graph sizes ("" or unset: off).
+    SGLANG_K31_MOE_SIDE_DG_ROWS = EnvStr("")
+    # Under SGLANG_K31_SM107_GEMM_TACTICS on SM107: the largest graphed rows
+    # whose KDA [f_a | b] GEMM runs on the side stream beside [q,k,v,g]
+    # (default 1152 = the largest verify rows, the stable table's
+    # side_cap_bfa), and whose MLA output gate runs on the side stream beside
+    # attention (default 128, today's cap: raising it measured no gain).
+    SGLANG_K31_SM107_BFA_SIDE_MAX_TOKENS = EnvInt(1152)
+    SGLANG_K31_SM107_GATE_SIDE_MAX_TOKENS = EnvInt(128)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
+    SGLANG_K31_FUSED_ROUTING = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

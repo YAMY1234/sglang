@@ -105,6 +105,10 @@ def host_memory_budget_bytes(
         available_host_memory_bytes(allow_cgroup_fallback=not auto_size)
         - HICACHE_HOST_MEMORY_RESERVE_BYTES
     )
+    # Checking an explicit request: free is sampled now, after sibling ranks' pools,
+    # so splitting it again would count them twice. Sizing calls keep the split.
+    if requested_bytes > 0 and not auto_size:
+        return free
     return free // ranks_per_host()
 
 
@@ -538,6 +542,20 @@ class HostKVCache(abc.ABC):
     def logical_page_size(self) -> int:
         """Page size in that same logical space (the widened DCP page)."""
         return self.page_size * self.dcp_size
+
+    def _storage_page_index(self, index: int) -> int:
+        """Physical slot of the page an L3 key covers; storage backends address
+        pages by logical (widened) slot, one physical page per rank under DCP."""
+        if self.dcp_size == 1:
+            return index
+        index = int(index)
+        if index < 0 or index % self.logical_page_size != 0:
+            raise ValueError(
+                "DCP L3 page start must be a nonnegative logical page boundary."
+            )
+        if index + self.logical_page_size > self.logical_size:
+            raise IndexError("DCP L3 page is outside the host pool.")
+        return index // self.dcp_size
 
     @synchronized
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:

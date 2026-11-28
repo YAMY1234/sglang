@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+from array import array
 from collections import deque
 from contextlib import nullcontext
 from enum import Enum
@@ -26,8 +27,10 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.managers import pp_bubble_diag
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -52,6 +55,15 @@ if is_npu():
 #########################
 FAKE_BOOTSTRAP_HOST = "2.2.2.2"
 
+# Prompt tokens a compact decode request keeps (SGLANG_PD_DECODE_COMPACT_PROMPT): the
+# incremental detokenizer reads the last 5, a watermark context at most the last 64.
+DECODE_PROMPT_TAIL_LEN = 64
+
+
+def expand_decode_prompt(tail, prompt_len: int) -> array:
+    """Full-length ids for a compact decode prompt: zeros, then the kept tail."""
+    return array("q", [0]) * (prompt_len - len(tail)) + array("q", tail)
+
 
 def pp_sync_polls(
     polls: Optional[List[int]],
@@ -59,33 +71,47 @@ def pp_sync_polls(
     pp_rank: int,
     pp_size: int,
     sync_work_list: List,
+    tag: P2PTag = P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+    window: int = 1,
 ) -> List[int]:
     """Synchronize poll states from PP0 through the PP pipeline.
 
     PP0 provides the data. Each later PP rank receives it from the previous
-    rank and asynchronously forwards it to the next rank.
+    rank and asynchronously forwards it to the next rank. With window > 1,
+    sync_work_list holds one list of sends per round and only rounds older
+    than the window are waited.
     """
     if pp_size <= 1:
         assert polls is not None
         return polls
 
-    for p2p_work in sync_work_list:
-        p2p_work.work.wait()
-    sync_work_list.clear()
+    with pp_bubble_diag.wait("polls_drain." + tag.name):
+        if window > 1:
+            sync_work_list.append([])
+            while len(sync_work_list) > window:
+                for p2p_work in sync_work_list.pop(0):
+                    p2p_work.work.wait()
+            round_work_list = sync_work_list[-1]
+        else:
+            for p2p_work in sync_work_list:
+                p2p_work.work.wait()
+            sync_work_list.clear()
+            round_work_list = sync_work_list
 
     data = polls
     if pp_rank > 0:
-        data = pp_group.recv_object(
-            src=pp_rank - 1,
-            tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
-        )
+        with pp_bubble_diag.wait("polls_recv." + tag.name):
+            data = pp_group.recv_object(
+                src=pp_rank - 1,
+                tag=tag,
+            )
     if pp_rank + 1 < pp_size:
-        sync_work_list.extend(
+        round_work_list.extend(
             pp_group.send_object(
                 data,
                 dst=pp_rank + 1,
                 async_send=True,
-                tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                tag=tag,
             )
         )
     return data
@@ -117,6 +143,7 @@ def poll_and_all_reduce_prefill_pp(
     pp_rank: int,
     pp_size: int,
     pp_poll_sync_work_list: List[torch.distributed.Work],
+    window: int = 1,
 ) -> List[int]:
     polls: List[int] = []
     if pp_rank == 0:
@@ -124,8 +151,29 @@ def poll_and_all_reduce_prefill_pp(
         polls = _all_reduce_polls(polls, attn_tp_cpu_group)
         polls = _all_reduce_polls(polls, attn_cp_cpu_group)
     # Propagate PP0's data to other ranks
-    polls = pp_sync_polls(polls, pp_group, pp_rank, pp_size, pp_poll_sync_work_list)
+    polls = pp_sync_polls(
+        polls, pp_group, pp_rank, pp_size, pp_poll_sync_work_list, window=window
+    )
     return polls
+
+
+def pp_sync_window() -> int:
+    """Rounds of PP relay sends left un-waited (SGLANG_PP_SYNC_WINDOW)."""
+    if not envs.SGLANG_PP_SYNC_WINDOW.get():
+        return 1
+    return get_parallel().pp_size + get_parallel().pp_async_batch_depth
+
+
+def poll_pp_consensus_and_all_reduce(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """PP0 only: each room's minimum status over every PP stage, MIN-reduced
+    across attention TP and CP."""
+    polls = _poll_with_failure_injection_pp(pollers)
+    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
+    return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
@@ -581,9 +629,12 @@ class MetadataBuffers:
             self.bootstrap_room[idx].clone(),
         )
 
-    def set_buf(self, req: Req):
-
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -1481,6 +1532,7 @@ def setup_state_kv_args(
     from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
+    kv_args.dsa_index_k_token_bytes = None
     kv_args.state_data_ptrs = []
     kv_args.state_data_lens = []
     kv_args.state_item_lens = []
@@ -1496,6 +1548,15 @@ def setup_state_kv_args(
         if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
         else None
     )
+
+    def set_dsa_index_k_token_bytes(kv_args, pool) -> None:
+        # Per-token bytes of an index-K page: the fp8 keys of every token,
+        # then their scales. A PD DCP relayout moves the two parts separately.
+        if pool.index_kpool != 1:
+            return
+        value_bytes = pool.index_head_dim
+        scale_bytes = pool.index_head_dim // pool.quant_block_size * 4
+        kv_args.dsa_index_k_token_bytes = (value_bytes, scale_bytes)
 
     def append_dsa_tail(pool) -> None:
         if not pool.kpool_use_compress:
@@ -1641,6 +1702,7 @@ def setup_state_kv_args(
                     dsa_lens,
                     dsa_item_lens,
                 )
+                set_dsa_index_k_token_bytes(kv_args, dsa_pool)
                 append_dsa_tail(dsa_pool)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
@@ -1889,6 +1951,26 @@ def setup_state_kv_args(
                 conv_shard_groups,
                 slice_outer_counts,
             )
+
+    # A DFLASH or DSpark draft KV ring ships its last window and its floor, last
+    # on both sides so the component order matches. A PP stage without the draft
+    # keeps empty slots and sends nothing for them.
+    from sglang.srt.speculative.dflash_draft_ring import (
+        draft_kv_ring_enabled,
+        dspark_draft_kv_ring_enabled,
+        get_draft_kv_ring,
+    )
+
+    ring = get_draft_kv_ring()
+    spec_name = str(get_spec().speculative_algorithm).upper()
+    if ring is not None:
+        append_state_component(kv_args, StateType.DRAFT_RING, *ring.ring_buf_infos())
+        append_state_component(kv_args, StateType.REQUEST_ROW, *ring.floor_buf_infos())
+    elif (spec_name == "DFLASH" and draft_kv_ring_enabled()) or (
+        spec_name == "DSPARK" and dspark_draft_kv_ring_enabled()
+    ):
+        append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
+        append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
 
 
 def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:

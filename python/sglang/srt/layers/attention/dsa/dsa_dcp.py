@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
 )
 from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
+from sglang.srt.environ import envs
 
 TRTLLM_MAX_BATCH_ROWS = 65535
 # FlashInfer carves heads * rows * 256 float2 softmax slots out of the workspace per call;
@@ -68,8 +69,10 @@ def dcp_trtllm_sparse_attention(
     block_tables: torch.Tensor,
     seq_lens: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
+    # False also skips the zero-KV-row fixup: every row must own a key.
+    need_lse: bool = True,
     **attention_kwargs,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     import flashinfer.decode
 
     rows, _, heads, _ = query.shape
@@ -83,7 +86,11 @@ def dcp_trtllm_sparse_attention(
             ),
             torch.empty((0, heads), dtype=torch.float32, device=query.device),
         )
-    lse = torch.empty((rows, heads), dtype=torch.float32, device=query.device)
+    lse = (
+        torch.empty((rows, heads), dtype=torch.float32, device=query.device)
+        if need_lse
+        else None
+    )
     workspace = attention_kwargs["workspace_buffer"]
     step = trtllm_rows_per_call(
         workspace_bytes=workspace.numel() * workspace.element_size(), heads=heads
@@ -91,28 +98,43 @@ def dcp_trtllm_sparse_attention(
     if rows > step:
         attention_kwargs["enable_pdl"] = False
     top_k_lens = attention_kwargs.pop("sparse_mla_top_k_lens", None)
+    # several calls write their rows of one output instead of being concatenated
+    out = (
+        torch.empty(
+            (rows, 1, heads, attention_kwargs["kv_lora_rank"]),
+            dtype=out_dtype,
+            device=query.device,
+        )
+        if rows > step and envs.SGLANG_DSA_DCP_ATTN_INPLACE_OUT.get()
+        else None
+    )
     outputs = []
     for start in range(0, rows, step):
         end = min(start + step, rows)
-        output, _ = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+        result = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=query[start:end],
             block_tables=block_tables[start:end],
             seq_lens=seq_lens[start:end],
-            return_lse=True,
-            lse=lse[start:end],
+            return_lse=need_lse,
+            lse=lse[start:end] if need_lse else None,
             sparse_mla_top_k_lens=(
                 None if top_k_lens is None else top_k_lens[start:end]
             ),
+            out=None if out is None else out[start:end],
             **attention_kwargs,
         )
+        output = result[0] if need_lse else result
         output = output.view(end - start, heads, -1)
-        fixup_zero_kv_rows(
-            output,
-            lse[start:end],
-            seq_lens[start:end],
-            cu_seqlens_q[: end - start + 1],
-            1,
-        )
+        if need_lse:
+            fixup_zero_kv_rows(
+                output,
+                lse[start:end],
+                seq_lens[start:end],
+                cu_seqlens_q[: end - start + 1],
+                1,
+            )
         outputs.append(output)
+    if out is not None:
+        return out, lse
     output = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
     return output.view(rows, 1, heads, -1), lse

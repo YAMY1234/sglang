@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import gc
 import json
 import logging
 import os
@@ -63,7 +64,10 @@ from sglang.srt.beam_search.output import (
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.utils import (
+    DECODE_PROMPT_TAIL_LEN,
+    DisaggregationMode,
+)
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
@@ -708,6 +712,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # Finished requests counted toward the one-time post-warm-up gc.freeze (SGLANG_K31_TM_GC_FREEZE_AFTER).
+        self.num_finished_for_gc_freeze = 0
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -1269,8 +1275,39 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             mm_inputs = None
 
         self._validate_one_request(obj, input_ids)
-        return self._create_tokenized_object(
+        decode_prompt_len = None
+        if self._can_compact_decode_prompt(obj, input_ids, input_embeds, mm_inputs):
+            decode_prompt_len = len(input_ids)
+            input_ids = input_ids[-DECODE_PROMPT_TAIL_LEN:]
+        tokenized_obj = self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+        )
+        if decode_prompt_len is not None:
+            tokenized_obj.decode_prompt_len = decode_prompt_len
+        return tokenized_obj
+
+    def _can_compact_decode_prompt(
+        self, obj, input_ids, input_embeds, mm_inputs
+    ) -> bool:
+        """A decode server reads only a prompt's length and last tokens unless the
+        request asks for prompt logprobs, the prompt ids, a session, media, a
+        grammar or a custom logit processor."""
+        return (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and envs.SGLANG_PD_DECODE_COMPACT_PROMPT.get()
+            and isinstance(obj, GenerateReqInput)
+            and input_ids is not None
+            and len(input_ids) > DECODE_PROMPT_TAIL_LEN
+            # The scheduler would cut the end off a longer prompt.
+            and len(input_ids) < (self.max_req_input_len or 0)
+            and input_embeds is None
+            and not mm_inputs
+            and not obj.return_logprob
+            and not obj.return_prompt_token_ids
+            and obj.session_params is None
+            and obj.positional_embed_overrides is None
+            and obj.custom_logit_processor is None
+            and not self._request_has_grammar(obj)
         )
 
     @staticmethod
@@ -2417,6 +2454,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._dispatch_to_scheduler(obj)
         logging.info(f"Config logging: {obj=}")
 
+    def _maybe_freeze_gc_after_warmup(self):
+        # Long-lived import-time objects otherwise get rescanned by every gen2 collection
+        # (no post-warm-up /freeze_gc runs when this process is not SGLang's HTTP server).
+        n = envs.SGLANG_K31_TM_GC_FREEZE_AFTER.get()
+        if n <= 0 or self.num_finished_for_gc_freeze >= n:
+            return
+        self.num_finished_for_gc_freeze += 1
+        if self.num_finished_for_gc_freeze == n:
+            gc.collect()
+            freeze_gc("Tokenizer Manager", get_device().gc_threshold)
+            logger.info(
+                f"K31 TM gc freeze after {n} finished requests: "
+                f"{gc.get_freeze_count()} objects frozen"
+            )
+
     async def freeze_gc(self):
         """Send a freeze_gc message to the scheduler first, then freeze locally."""
         gc_threshold = get_device().gc_threshold
@@ -2772,6 +2824,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
                 del self.rid_to_state[rid]
+                self._maybe_freeze_gc_after_warmup()
 
                 self._release_lora_once(state)
 

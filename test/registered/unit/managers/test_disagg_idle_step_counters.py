@@ -7,7 +7,7 @@ from collections import deque
 from contextlib import nullcontext
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from parameterized import parameterized
 
@@ -23,6 +23,9 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -207,6 +210,43 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
                             scheduler.on_idle.call_count,
                             0 if pending_transfer else 1 + (pattern == "idle_cycle"),
                         )
+
+    def test_pp_prefill_release_relay_replaces_the_ring(self):
+        for relay in (False, True):
+            with self.subTest(relay=relay):
+                schedule = self.make_batches(ForwardMode.EXTEND) + [None] * 2
+                scheduler = self.make_scheduler(schedule)
+                self.prepare_pp_scheduler(scheduler)
+                # The PP prefill loop labels its batch-building span.
+                scheduler.scheduler_stage_metrics = SchedulerStageMetricsRecorder(False)
+                scheduler._pp_pd_relay_prefill_release_polls = Mock(return_value=[3])
+                with (
+                    envs.SGLANG_PP_PD_PREFILL_RELEASE_RELAY.override(relay),
+                    get_parallel().override(pp_size=2, pp_async_batch_depth=0),
+                    patch(
+                        f"{PP_MODULE}.get_disagg",
+                        return_value=SimpleNamespace(
+                            disaggregation_decode_enable_offload_kvcache=False
+                        ),
+                    ),
+                    patch(f"{PP_MODULE}.set_time_batch"),
+                ):
+                    self.run_and_check(
+                        scheduler,
+                        Scheduler.event_loop_pp_disagg_prefill,
+                        ForwardMode.EXTEND,
+                        False,
+                    )
+                ring = scheduler._pp_pd_get_prefill_transferred_ids
+                relayed = scheduler._pp_pd_relay_prefill_release_polls
+                inflight = scheduler.process_disagg_prefill_inflight_queue
+                # One relay per micro-batch replaces the ring's transferred-rid pass.
+                self.assertEqual((ring if not relay else relayed).call_count, 6)
+                (relayed if not relay else ring).assert_not_called()
+                if relay:
+                    self.assertEqual(
+                        inflight.call_args_list, [call(pp_consensus_polls=[3])] * 6
+                    )
 
     def test_pdmux_idle_gap(self):
         for idle_iterations in (0, 1, 2):
@@ -660,7 +700,11 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def prepare_pp_scheduler(self, scheduler):
         enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
-        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.pp_group = SimpleNamespace(is_last_rank=True, is_first_rank=True)
+        scheduler.chunked_prefill_size = 8192
+        scheduler.scheduler_stage_metrics = SchedulerStageMetricsRecorder(False)
+        scheduler.enable_staging = False
+        scheduler._pp_pd_early_send_enabled = lambda: False
         scheduler.forward_stream_ctx = nullcontext()
         scheduler.forward_stream = Mock()
         scheduler.schedule_stream = Mock()
@@ -684,6 +728,46 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         )
         scheduler.disagg_prefill_inflight_queue = []
         scheduler.disagg_decode_transfer_queue = SimpleNamespace(queue=[])
+
+
+class TestPPLaunchWriteBackEvictionFence(CustomTestCase):
+    def test_pp_launch_records_forward_start_and_war_barrier(self):
+        """SGLANG_HICACHE_WB_EVICT_RELAXED_FENCE under PP: each micro-batch launch
+        hands the eviction fence the event before its forward and a WAR-barrier
+        event after it, as the overlap loop's run_batch and barrier do."""
+        order = Mock()
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.pp_bubble_diag = None
+        scheduler._hicache_fence_controller = order.controller
+        scheduler.forward_stream = SimpleNamespace(record_event=lambda: "fwd-start")
+        scheduler.schedule_stream = SimpleNamespace(record_event=lambda: "barrier")
+        scheduler.forward_stream_ctx = nullcontext()
+        scheduler._pp_wait_forward_dependencies = order.wait_dependencies
+        scheduler.run_batch = order.run_batch
+        scheduler.device_module = SimpleNamespace(Event=Mock, current_stream=Mock())
+        scheduler.pp_group = SimpleNamespace(is_last_rank=False)
+        batch = SimpleNamespace(
+            reqs=[], spec_algorithm=SpeculativeAlgorithm.NONE, copy=Mock()
+        )
+        with patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"):
+            scheduler._pp_launch_batch(0, batch, None, [None], deque())
+        self.assertEqual(
+            [c[0] for c in order.mock_calls],
+            [
+                "wait_dependencies",
+                "controller.record_forward_start",
+                "run_batch",
+                "controller.record_war_barrier",
+            ],
+        )
+        order.controller.record_forward_start.assert_called_once_with("fwd-start")
+        order.controller.record_war_barrier.assert_called_once_with("barrier")
+
+        # Without the flag the launch touches no fence state.
+        scheduler._hicache_fence_controller = None
+        with patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"):
+            scheduler._pp_launch_batch(0, batch, None, [None], deque())
 
 
 if __name__ == "__main__":

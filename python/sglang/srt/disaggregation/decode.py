@@ -79,6 +79,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     NextBatchPlan,
@@ -101,13 +102,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
     discard_kv_cache_backup,
-    dsv4_needs_rebootstrap,
     finish_restore_kv_cache,
     kv_to_page_indices,
     match_kv_cache,
     page_align_floor,
     release_kv_cache,
     restore_kv_cache,
+    retraction_needs_rebootstrap,
     start_restore_kv_cache,
     suffix_page_indices,
 )
@@ -136,6 +137,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
 )
+from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
 from sglang.srt.utils.common import async_h2d
 from sglang.srt.utils.network import NetworkAddress
@@ -169,6 +171,11 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.cache_inserted_len = 0
     req.num_matched_prefix_tokens = 0
     req.host_hit_length = 0
+
+
+def prealloc_cap_fits(reserved_tokens: int, fill_len: int, cap_tokens: float) -> bool:
+    # With nothing reserved, admit, so one request larger than the cap still runs.
+    return reserved_tokens == 0 or reserved_tokens + fill_len <= cap_tokens
 
 
 class DecodeReqToTokenPool:
@@ -471,6 +478,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.max_total_num_tokens,
                 self.scheduler.tp_worker.model_runner.swa_max_total_num_tokens,
             )
+        if envs.SGLANG_DISAGG_DECODE_PREALLOC_CAP.get() > 0:
+            logger.info(
+                "Decode prealloc cap: %.3f of %d KV tokens "
+                "(SGLANG_DISAGG_DECODE_PREALLOC_CAP)",
+                envs.SGLANG_DISAGG_DECODE_PREALLOC_CAP.get(),
+                self.max_total_num_tokens,
+            )
 
         enable_kv_checksum = get_disagg().disaggregation_enable_kv_checksum
         self.kv_checksum_signature = 0
@@ -662,6 +676,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.kv_data_lens = kv_data_lens
         kv_args.kv_item_lens = kv_item_lens
         kv_args.num_draft_entries = num_draft_entries
+        kv_args.draft_rows_dcp_collapsed = (
+            self.draft_token_to_kv_pool is not None
+            and self.draft_token_to_kv_pool.rows_are_dcp_collapsed
+        )
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
             draft_token_to_kv_pool=self.draft_token_to_kv_pool,
@@ -827,7 +845,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
             self.scheduler.retire_unadmitted_request(req)
             return
-        if is_retracted and dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator):
+        if is_retracted and retraction_needs_rebootstrap(
+            self.token_to_kv_pool_allocator
+        ):
             if req.output_ids:
                 req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
             req.pd_rebootstrap_in_progress = True
@@ -866,12 +886,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             fill_len = self._pre_alloc_fill_len(req)
             max_prefix_len = fill_len - self._swa_tail_len(fill_len)
         # Match and lock only reusable FULL KV. The entire SWA tail must be
-        # freshly allocated, including when the prefix comes from L2/L3.
+        # freshly allocated, including when the prefix comes from L2/L3. Prefill
+        # always sends the final Mamba state, so a Mamba tree needs no cached
+        # state at the hit: match FULL KV past the last one.
+        full_kv_only = self.tree_cache.supports_full_kv_only_match()
         result = match_kv_cache(
             req,
             self.tree_cache,
             req.origin_input_ids,
-            cow_mamba=self.tree_cache.supports_mamba(),
+            cow_mamba=self.tree_cache.supports_mamba() and not full_kv_only,
+            full_kv_only=full_kv_only,
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
@@ -1446,6 +1470,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(r.req.lora_id for r in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        cap_fraction = envs.SGLANG_DISAGG_DECODE_PREALLOC_CAP.get()
+        prealloc_cap_tokens = (
+            cap_fraction * self.max_total_num_tokens if cap_fraction > 0 else None
+        )
+        reserved_tokens = (
+            self.num_tokens_pre_allocated if prealloc_cap_tokens is not None else 0
+        )
+
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(self.queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1482,6 +1514,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_token_pool.available_size() <= 0:
+                break
+
+            draft_ring = get_draft_kv_ring()
+            if draft_ring is not None and not draft_ring.staging_slot_free():
+                break
+
+            reserve_len = self._pre_alloc_fill_len(decode_req.req)
+            if prealloc_cap_tokens is not None and not prealloc_cap_fits(
+                reserved_tokens, reserve_len, prealloc_cap_tokens
+            ):
                 break
 
             # Reserve enough Mamba capacity for radix COW and tracking buffers
@@ -1713,7 +1755,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.kv.req_pool_idx,
                     total_prefix_len,
                     seq_len,
-                    self.token_to_kv_pool.page_size,
+                    dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
                 )
 
             def _dsa_tail_payload():
@@ -1744,6 +1786,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     int(decode_req.req.kv.req_pool_idx), seq_len
                 )
 
+            def _draft_ring_payload():
+                ring = get_draft_kv_ring()
+                if ring is None:
+                    return None
+                ring.reset_floor(int(decode_req.req.kv.req_pool_idx), seq_len)
+                return ring.transfer_rows(int(decode_req.req.kv.req_pool_idx), seq_len)
+
             def _request_row_payload():
                 return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
 
@@ -1764,6 +1813,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 StateType.MINIMAX_INDEX_K: _minimax_payload,
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                 StateType.SWA_RING: _swa_ring_payload,
+                StateType.DRAFT_RING: _draft_ring_payload,
                 StateType.DSV4_REQUEST_STATE: _request_state_payload,
                 StateType.REQUEST_ROW: _request_row_payload,
                 StateType.BLOCK_SCALE: _full_kv_pages_payload,
@@ -1824,6 +1874,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 **metadata_kwargs,
             )
             num_device_preallocated += 1
+            reserved_tokens += reserve_len
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
@@ -2813,6 +2864,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         kv_manager._staging_handler = self.staging_handler
 
     def _release_request(self, decode_req: DecodeRequest) -> None:
+        draft_ring = get_draft_kv_ring()
+        if draft_ring is not None and decode_req.req.kv.req_pool_idx is not None:
+            draft_ring.release_staging_slot(int(decode_req.req.kv.req_pool_idx))
         # HiSparse host pages are the transfer destination; free them with the KV.
         if self.scheduler.enable_hisparse:
             self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
@@ -2947,6 +3001,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req.req.finished_reason.message
                     )
                 else:
+                    ring = get_draft_kv_ring()
+                    if ring is not None:
+                        # A head-sharded draft ring copies its heads out of the
+                        # staging rows before the request's first draft step.
+                        ring.mark_unstage(decode_req.req.kv.req_pool_idx)
                     transferred_reqs.append(decode_req.req)
             elif poll in [
                 KVPoll.Bootstrapping,

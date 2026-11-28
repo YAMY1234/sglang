@@ -39,6 +39,7 @@ import resource
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -118,6 +119,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 torch_release = pkg_version.parse(torch.__version__).release
+
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except ImportError:
+    pass
 
 
 # ==============================================================================
@@ -1900,8 +1908,30 @@ def get_mm_http_session() -> requests.Session:
 CLIENT_MEDIA_EXCEPTIONS = (
     ValueError,
     UnidentifiedImageError,
+    Image.DecompressionBombError,
     requests.exceptions.RequestException,
 )
+
+
+def _assert_local_media_allowed() -> None:
+    if not envs.SGLANG_MEDIA_ALLOW_LOCAL_FILES.get():
+        raise ValueError("Local media files are not allowed")
+
+
+def read_local_media_file(path: str) -> bytes:
+    """Read a client-named local media file under the URL download limits."""
+    _assert_local_media_allowed()
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ValueError(f"Media path is not a regular file: {path!r}")
+        max_bytes = _media_url_max_file_size_bytes
+        with open(path, "rb") as f:
+            data = f.read(max_bytes + 1) if max_bytes else f.read()
+    except OSError as e:
+        raise ValueError(f"Could not read media file {path!r}: {e}") from e
+    if max_bytes and len(data) > max_bytes:
+        raise ValueError(f"Media file exceeds the {max_bytes} byte limit")
+    return data
 
 
 def load_audio(
@@ -1918,11 +1948,13 @@ def load_audio(
     elif isinstance(audio_file, str) and (
         audio_file.startswith("http://") or audio_file.startswith("https://")
     ):
-        timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+        timeout = envs.SGLANG_MEDIA_URL_TIMEOUT.get()
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
+        _assert_local_media_allowed()
         source = unquote(urlparse(audio_file).path)
     elif isinstance(audio_file, str):
+        _assert_local_media_allowed()
         source = audio_file
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
@@ -2023,7 +2055,18 @@ class VideoData:
     max_long_side_pixel: Optional[int] = None
 
 
-image_extension_names = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+image_extension_names = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+)
 GPUImageDecodeMode = Union[bool, Literal["nvjpeg_fancy"]]
 
 
@@ -2126,7 +2169,7 @@ def _load_image(
                 )
     try:
         image = Image.open(BytesIO(image_bytes))
-    except (OSError, SyntaxError) as e:
+    except (OSError, SyntaxError, Image.DecompressionBombError) as e:
         raise ValueError(f"Could not decode image: {e}") from e
     return _fully_load_pil_image(image)
 
@@ -2135,7 +2178,7 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
     """Force PIL's lazy decode while malformed input is still request-local."""
     try:
         image.load()
-    except (OSError, SyntaxError) as e:
+    except (OSError, SyntaxError, Image.DecompressionBombError) as e:
         raise ValueError(f"Could not decode image: {e}") from e
     return image
 
@@ -2187,11 +2230,14 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     if isinstance(image_file, bytes):
         return image_file
     if image_file.startswith(("http://", "https://")):
-        timeout = int(os.getenv("REQUEST_TIMEOUT", "3"))
+        timeout = envs.SGLANG_MEDIA_URL_TIMEOUT.get()
         return download_remote_media(image_file, timeout=timeout)
-    if image_file.startswith(("file://", "/")):
-        with open(image_file, "rb") as f:
-            return f.read()
+    if image_file.startswith("file://"):
+        return read_local_media_file(unquote(urlparse(image_file).path))
+    # Raw base64 JPEG also starts with "/" ("/9j/..."), so only real files
+    # take the path branch.
+    if image_file.startswith("/") and os.path.isfile(image_file):
+        return read_local_media_file(image_file)
     if isinstance(image_file, str) and image_file.startswith("data:"):
         _, encoded = image_file.split(",", 1)
         return pybase64.b64decode(encoded, validate=True)
@@ -2213,14 +2259,16 @@ def _normalize_video_input(
         return video_file
     elif isinstance(video_file, str):
         if video_file.startswith(("http://", "https://")):
-            timeout = int(os.getenv("REQUEST_TIMEOUT", "10"))
+            timeout = envs.SGLANG_MEDIA_URL_TIMEOUT.get()
             return download_remote_media(video_file, timeout=timeout)
         elif video_file.startswith("data:"):
             _, encoded = video_file.split(",", 1)
             return pybase64.b64decode(encoded, validate=True)
         elif video_file.startswith("file://"):
+            _assert_local_media_allowed()
             return unquote(urlparse(video_file).path)
         elif os.path.isfile(unquote(urlparse(video_file).path)):
+            _assert_local_media_allowed()
             return video_file
         else:
             return pybase64.b64decode(video_file, validate=True)
@@ -4377,6 +4425,56 @@ def configure_gc_warning(warn_threshold_secs):
                 )
 
     gc.callbacks.append(gc_callback)
+
+
+class BatchCountGCFreezer:
+    """gc.freeze() once a process has run `after` batches, then every `every` batches
+    (0: once). A full collection walks every tracked object; frozen ones are skipped,
+    so the long-lived heap built so far stops costing collections. Each freeze first
+    collects the young generations, so their cyclic garbage is not frozen for good."""
+
+    def __init__(
+        self,
+        context: str,
+        after: int,
+        every: int = 0,
+        threshold: Optional[Sequence[int]] = None,
+        log_frozen: bool = False,
+    ):
+        self.context = context
+        self.next_at = after
+        self.every = every
+        # gc.get_freeze_count() walks the whole frozen list (O(heap)): only once, and
+        # only when asked (log_frozen, the PP diag), right after the first freeze.
+        self.log_frozen = log_frozen
+        self.frozen_logged = False
+        if threshold:
+            gc.set_threshold(*threshold)
+        logger.info(
+            "%s GC: freeze after %d batches, every %d; threshold %s",
+            context,
+            after,
+            every,
+            gc.get_threshold(),
+        )
+
+    def on_batch(self, count: int) -> bool:
+        if not self.next_at or count < self.next_at:
+            return False
+        t0 = time.perf_counter()
+        gc.collect(1)
+        gc.freeze()
+        ms = (time.perf_counter() - t0) * 1e3
+        self.next_at = count + self.every if self.every else 0
+        logger.info("%s gc.freeze at batch %d: %.1f ms", self.context, count, ms)
+        if self.log_frozen and not self.frozen_logged:
+            self.frozen_logged = True
+            logger.info(
+                "%s GC: %d objects frozen at the first freeze",
+                self.context,
+                gc.get_freeze_count(),
+            )
+        return True
 
 
 def freeze_gc(context: str, gc_threshold: Optional[Sequence[int]] = None):

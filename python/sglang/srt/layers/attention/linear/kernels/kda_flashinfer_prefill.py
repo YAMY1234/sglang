@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import functools
+import importlib.util
+import itertools
+import logging
+import weakref
 from itertools import accumulate
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -14,6 +20,51 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+# SGLANG_K31_KDA_PREFILL_FI_SM107 runs FlashInfer v0.7.4's CuTe DSL KDA kernel module:
+# 0.7.2's decomp-chain kernel can deadlock (flashinfer#8684) and pass non-finite V
+# padding (#8599). On this path only that module differs, and it is imported lazily.
+_BT16 = "flashinfer.kda_kernels.kda_chunked_bt16"
+_BT16_V074 = (
+    Path(__file__).with_name("flashinfer_kda_v074") / "kda_chunked_bt16.py",
+    "65837616b001b3fdd5856bc936526930f4ae100e",
+)
+_BT16_BLOBS = {
+    "38903d429cbcfa05c3363a760f3c32902532e7cf": "0.7.2",
+    "65837616b001b3fdd5856bc936526930f4ae100e": "v0.7.4",
+}
+# kda_prefill_cute.py at 0.7.2 and v0.7.4: the vendored kernel's callers
+_PREFILL_CUTE_BLOBS = (
+    "150c7edc008ec68d6cf9dd96ac80b62ccace0921",
+    "a46ae62155472a982d0b61e4fcce866518882c88",
+)
+
+
+@functools.cache
+def _use_flashinfer_kda_bt16_v074() -> str:
+    """Load flashinfer.kda_kernels.kda_chunked_bt16 from FlashInfer v0.7.4; returns
+    the image's version of that module."""
+    from flashinfer import kda_prefill_cute
+
+    from sglang.srt.layers.attention.flashinfer_vendored import (
+        git_blob_sha1,
+        load_vendored,
+    )
+
+    spec = importlib.util.find_spec(_BT16)
+    image = spec and _BT16_BLOBS.get(git_blob_sha1(Path(spec.origin).read_bytes()))
+    caller = git_blob_sha1(Path(kda_prefill_cute.__file__).read_bytes())
+    if image is None or caller not in _PREFILL_CUTE_BLOBS:
+        raise RuntimeError(
+            "SGLANG_K31_KDA_PREFILL_FI_SM107 needs FlashInfer 0.7.2 or v0.7.4 "
+            f"{_BT16} and kda_prefill_cute; the image has other versions"
+        )
+    if image == "0.7.2":
+        load_vendored({_BT16: _BT16_V074})
+        logger.info(f"FlashInfer KDA prefill kernel: v0.7.4 from {_BT16_V074[0]}")
+    return image
 
 
 def build_flashinfer_kda_checkpoint_plan(
@@ -58,28 +109,59 @@ def build_flashinfer_kda_checkpoint_plan(
         "KDA checkpoint rows disagree with the prefill tracking metadata"
     )
     metadata.state_checkpoint_cu_starts = torch.tensor(
-        checkpoint_starts, dtype=torch.int64, device=device
-    )
+        checkpoint_starts, dtype=torch.int64, pin_memory=True
+    ).to(device, non_blocking=True)
     metadata.num_state_checkpoints = num_tracked_checkpoints
     metadata.state_checkpoint_every_n_tokens = chunk_size
     metadata.state_checkpoint_indices = torch.tensor(
-        checkpoint_destinations, dtype=torch.int32, device=device
-    )
+        checkpoint_destinations, dtype=torch.int32, pin_memory=True
+    ).to(device, non_blocking=True)
 
 
 class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     """Execute KDA prefill; FlashInfer validates the tensor contract."""
 
     uses_state_checkpoints = True
+    # FlashInfer memoizes cu_seqlens host contents on tensor identity, but casts an
+    # int32 one to a new int64 tensor per call; one int64 tensor per forward hits it.
+    wants_int64_query_start_loc = True
     supports_track_state_snapshot = True
     supports_safe_gate = True
 
     def __init__(self):
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-            raise ValueError("FlashInfer KDA prefill requires SM100 or SM103")
+        from sglang.srt.environ import envs
+
+        capability = torch.cuda.get_device_capability()
+        sm107 = capability == (10, 7) and envs.SGLANG_K31_KDA_PREFILL_FI_SM107.get()
+        if capability not in ((10, 0), (10, 3)) and not sm107:
+            raise ValueError(
+                "FlashInfer KDA prefill requires SM100 or SM103 "
+                "(SM107 with SGLANG_K31_KDA_PREFILL_FI_SM107=1)"
+            )
         from flashinfer import kda
 
+        if envs.SGLANG_K31_KDA_PREFILL_FI_SM107.get():
+            _use_flashinfer_kda_bt16_v074()
+        if sm107:
+            # flashinfer#6201 (in 0.7.3) only adds (10, 7) to this set. A no-op on
+            # FlashInfer >= 0.7.3.
+            from flashinfer import kda_prefill_cute
+
+            kda_prefill_cute._SUPPORTED_COMPUTE_CAPABILITIES.add((10, 7))
+
         self._recurrent_kda = kda.recurrent_kda
+        # FlashInfer reads cu_seqlens back once per tensor to plan its workspace,
+        # a stream sync inside the forward; its contents memo can be filled from host.
+        self._seed_mode = envs.SGLANG_K31_KDA_SEED_CU_SEQLENS.get()
+        self._cu_contents_memo = None
+        if self._seed_mode:
+            module = importlib.import_module(_BT16)
+            self._cu_contents_memo = getattr(module, "_CU_CONTENTS_MEMO", None)
+            logger.info(
+                "KDA prefill cu_seqlens seeded from host (SGLANG_K31_KDA_SEED_CU_SEQLENS=%d): %s",
+                self._seed_mode,
+                "on" if self._cu_contents_memo is not None else f"no memo in {_BT16}, off",
+            )
         # Older FlashInfer installations retain the eager BCG break.
         self.prefill_graph_wrapper_cls = getattr(
             kda, "RecurrentKDAPrefillWrapper", None
@@ -87,6 +169,29 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
 
     def decode(self, *args, **kwargs):
         raise NotImplementedError("FlashInferKDAPrefillKernel is prefill-only")
+
+    def seed_query_start_loc(
+        self, query_start_loc_i64: torch.Tensor, extend_seq_lens_cpu
+    ) -> None:
+        if self._cu_contents_memo is None:
+            return
+        contents = (0, *itertools.accumulate(int(n) for n in extend_seq_lens_cpu))
+        if len(contents) != query_start_loc_i64.numel():
+            return
+        if self._seed_mode >= 2 and tuple(query_start_loc_i64.tolist()) != contents:
+            raise AssertionError(
+                f"query_start_loc {query_start_loc_i64.tolist()} != host {contents}"
+            )
+        try:
+            version = query_start_loc_i64._version
+        except RuntimeError:  # inference tensors track no version counter
+            version = None
+        # Same entry layout FlashInfer's _cu_seqlens_contents writes.
+        self._cu_contents_memo[query_start_loc_i64.data_ptr()] = (
+            weakref.ref(query_start_loc_i64),
+            version,
+            contents,
+        )
 
     def extend(
         self,
@@ -102,6 +207,7 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         lower_bound: float,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
         return_intermediate_states: bool = False,
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
@@ -133,7 +239,9 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             lower_bound=lower_bound,
-            cu_seqlens=query_start_loc,
+            cu_seqlens=(
+                query_start_loc if query_start_loc_i64 is None else query_start_loc_i64
+            ),
             ssm_state_indices=cache_indices.to(torch.int32),
             beta_is_logit=True,
             state_checkpoints=checkpoints,

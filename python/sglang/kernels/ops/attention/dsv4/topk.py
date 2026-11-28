@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    get_jit_cuda_arch,
     is_arch_support_pdl,
     is_hip_runtime,
     load_jit,
@@ -28,16 +29,30 @@ def _jit_topk_v1_module():
     )
 
 
+def _one_cta_per_sm_flag() -> str:
+    # an SM that holds one 1024-thread block: the sampled top-k then runs (1024, 1) with an 8-deep collect
+    one = not is_hip_runtime() and (
+        torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).max_threads_per_multi_processor
+        <= 1024
+    )
+    return f"-DSGL_TOPK_ONE_CTA_PER_SM={int(one)}"
+
+
 @cache_once
-def _jit_topk_v2_module():
+def _jit_topk_v2_module(stable_ties: bool = False):
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
     )
 
-    args = make_cpp_args(is_arch_support_pdl())
+    args = make_cpp_args(is_arch_support_pdl(), stable_ties)
+    extra_cuda_cflags = [
+        f"-DSGL_TOPK_STABLE_TIES={int(stable_ties)}",
+        _one_cta_per_sm_flag(),
+    ]
     # Enable each cluster path only when its occupancy probe reports capacity.
-    extra_cuda_cflags = []
     if is_arch_support_pdl():  # set the persistent cluster size after hopper
         for cluster_size, occupancy in ((8, 2), (16, 1)):
             try:
@@ -53,19 +68,47 @@ def _jit_topk_v2_module():
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
         ("topk_transform_ragged", f"{kernel}::transform_ragged"),
+        ("topk_transform_candidates", f"{kernel}::transform_candidates"),
+        ("topk_transform_candidates_dcp", f"{kernel}::transform_candidates_dcp"),
+        ("topk_transform_packed", f"{kernel}::transform_packed"),
         ("topk_plan", f"{kernel}::plan"),
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
+        ("topk_lpt_row_map", f"{kernel}::lpt_row_map"),
     ]
-    if is_hip_runtime():
-        # transform_packed only exists under USE_ROCM, see topk_v2.cuh
-        wrappers.append(("topk_transform_packed", f"{kernel}::transform_packed"))
     return load_jit(
         make_name("topk_v2"),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
+    )
+
+
+@cache_once
+def _jit_topk_v2_push_module():
+    # the DSA DCP decode merge's candidate push; always stable ties, as the
+    # merge's tie order needs
+    args = make_cpp_args(is_arch_support_pdl(), True)
+    return load_jit(
+        make_name("topk_v2_push"),
+        *args,
+        extra_cuda_cflags=["-DSGL_TOPK_STABLE_TIES=1", _one_cta_per_sm_flag()],
+        cuda_files=["deepseek_v4/topk_v2.cuh"],
+        cuda_wrappers=[
+            (
+                "topk_transform_candidates_dcp_push",
+                f"TopKKernel<{args}>::transform_candidates_dcp_push",
+            ),
+            ("topk_lpt_row_map", f"TopKKernel<{args}>::lpt_row_map"),
+        ],
+    )
+
+
+def _topk_v2_module(stable_ties: bool):
+    # one cache entry per variant, whichever way callers spell the default
+    return (
+        _jit_topk_v2_module(stable_ties=True) if stable_ties else _jit_topk_v2_module()
     )
 
 
@@ -176,6 +219,7 @@ def topk_transform_ragged_v2(
     out_offsets: torch.Tensor,
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
+    stable_ties: bool = False,
 ) -> None:
     """Ragged (prefill) fused top-k for a contiguous-KV score matrix.
 
@@ -202,8 +246,185 @@ def topk_transform_ragged_v2(
             row_starts,
         )
         return
-    module = _jit_topk_v2_module()
+    module = _topk_v2_module(stable_ties)
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
+
+
+def topk_transform_candidates_v2(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    out_candidates: torch.Tensor,
+    world: int,
+    rank: int,
+    row_starts: Optional[torch.Tensor] = None,
+    stable_ties: bool = False,
+    cluster_floor: Optional[int] = None,
+    page_bits: int = 0,
+    overflow_rows: Optional[torch.Tensor] = None,
+    coarse_bits: int = 10,
+    cluster_size: Optional[int] = None,
+    sampled: bool = False,
+    sampled_min_len: int = 0,
+    lpt_row_map: Optional[torch.Tensor] = None,
+    lpt_trace: Optional[torch.Tensor] = None,
+) -> None:
+    """Ragged top-k emitting candidates for a distributed top-k merge.
+
+    Row ``i`` selects the top-k of ``scores[i, ks : ks + seq_lens[i]]`` (``ks
+    = row_starts[i]``, 0 when omitted) exactly as :func:`topk_transform_ragged_v2`
+    does, and writes ``out_candidates[i]`` (``[topk, 2]`` int32) = (fp32 score
+    bits, ``position * world + rank``) per selected position, ``(0, -1)``
+    padded. Local position ``l`` of rank ``rank`` is global position
+    ``l * world + rank`` under decode context parallelism. With ``page_bits`` b,
+    pages of ``2**b`` tokens interleave instead:
+    ``((l >> b) * world + rank) << b | (l & (2**b - 1))``.
+
+    ``cluster_floor`` (no ``row_starts``) splits rows longer than it across a cluster;
+    the selection stays exact. ``overflow_rows`` (int32 [1]) counts rows redone past the
+    tie buffer; ``coarse_bits`` (10 / 11 / 12) is the cluster pass's coarse bin width.
+    ``cluster_size`` selects the DCP decode path, where ``page_bits`` and ``coarse_bits``
+    do not apply. There, with ``cluster_size`` 0, ``sampled`` runs rows longer than both
+    16384 and ``sampled_min_len`` through a sampled-threshold single pass that selects the
+    same set (slot order aside) and redoes on the exact path the rows it cannot certify;
+    ``overflow_rows`` counts those. ``lpt_row_map`` (with ``sampled``, rows <= 1024; from
+    :func:`topk_lpt_row_map`) launches the blocks longest row first, so a launch of more rows
+    than resident blocks queues the shortest; each block reads its row after the PDL wait.
+    ``lpt_trace`` (bench only): int64 [rows, 16], each block's {start, row read, 8 phase stamps
+    of a sampled row, end} in globaltimer ns and its row (see the kernel).
+
+    NOTE: ``scores`` is written in place as for the ragged entry point.
+    """
+    module = _topk_v2_module(stable_ties)
+    if cluster_size is not None:
+        module.topk_transform_candidates_dcp(
+            scores,
+            seq_lens,
+            row_starts,
+            out_candidates,
+            world,
+            rank,
+            int(cluster_size),
+            0 if cluster_floor is None else int(cluster_floor),
+            bool(sampled),
+            int(sampled_min_len),
+            overflow_rows,
+            lpt_row_map,
+            lpt_trace,
+        )
+        return
+    module.topk_transform_candidates(
+        scores,
+        seq_lens,
+        row_starts,
+        out_candidates,
+        world,
+        rank,
+        -1 if cluster_floor is None else int(cluster_floor),
+        int(page_bits),
+        overflow_rows,
+        int(coarse_bits),
+    )
+
+
+def topk_transform_candidates_dcp_push(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    push_mc: int,
+    counters: torch.Tensor,
+    world: int,
+    rank: int,
+    cand_k: int,
+    slot: int,
+    cluster_size: int = 0,
+    cluster_floor: int = 0,
+    sampled: bool = False,
+    sampled_min_len: int = 0,
+    fallback_rows: Optional[torch.Tensor] = None,
+    lpt_row_map: Optional[torch.Tensor] = None,
+    lpt_trace: Optional[torch.Tensor] = None,
+    owner_peers: Optional[torch.Tensor] = None,
+) -> None:
+    """DCP decode top-k that pushes its candidates to the merge.
+
+    Row ``i`` selects the top ``cand_k`` of ``scores[i, :seq_lens[i]]`` exactly
+    as :func:`topk_transform_candidates_v2` with ``stable_ties`` does (local
+    position ``l`` is global position ``l * world + rank``), and writes them,
+    ``(0, -1)`` padded, as tagged int64 entries into this rank's candidate block
+    of row slot ``i`` in every rank's merge buffer (``push_mc``: its multicast
+    address; ``slot`` entries per row slot, ``counters.shape[0]`` row slots per
+    parity; see ``jit/csrc/dsa/dcp_topk_merge.cuh``). ``counters``: [max_rows]
+    int64 merge calls per row slot; the merge advances them. ``sampled``,
+    ``sampled_min_len`` and ``fallback_rows``: as ``sampled``, ``sampled_min_len`` and
+    ``overflow_rows`` of :func:`topk_transform_candidates_v2`, and ``lpt_row_map`` and
+    ``lpt_trace`` (bench only) as there. ``owner_peers`` (owner mode, ``cluster_size`` 0): [world]
+    int64, each rank's merge buffer: row ``i`` goes only to rank ``i % world``, and this rank's
+    block of every row is also kept in its own buffer (``dcp_topk_merge_pushed`` ``owner_mc``).
+    """
+    _jit_topk_v2_push_module().topk_transform_candidates_dcp_push(
+        scores,
+        seq_lens,
+        push_mc,
+        counters,
+        world,
+        rank,
+        cand_k,
+        slot,
+        int(cluster_size),
+        int(cluster_floor),
+        bool(sampled),
+        int(sampled_min_len),
+        fallback_rows,
+        lpt_row_map,
+        lpt_trace,
+        owner_peers,
+    )
+
+
+def topk_lpt_row_map(seq_lens: torch.Tensor, row_map: torch.Tensor) -> None:
+    """The LPT row map of a decode step (int32 [>= 1 + rows]): ``row_map[0]`` = rows and
+    ``row_map[1 + r]`` = the r-th longest of the ``seq_lens`` rows (ties by row index; rows <=
+    1024), one block, for the ``lpt_row_map`` argument of the sampled DCP candidates launches of
+    the step. They read it after their PDL wait, so it may be launched any time before them on the
+    stream, and a launch whose row count differs from ``row_map[0]`` keeps its own order."""
+    _jit_topk_v2_push_module().topk_lpt_row_map(seq_lens, row_map)
+
+
+def candidates_cluster_max_rows() -> int:
+    """The most rows ``candidates_cluster_size`` gives a cluster launch (0: none). It follows this
+    GPU's GPCs, so two GPUs of one SKU can differ."""
+    if is_hip_runtime() or get_jit_cuda_arch().major not in (9, 10):
+        return 0
+    from sglang.kernels.jit.utils.occupancy import (
+        NoSchedulableClustersError,
+        get_max_active_clusters,
+    )
+
+    rows = 0
+    for size in (4, 2):
+        try:
+            rows = max(rows, get_max_active_clusters(size, occupancy=1))
+        except NoSchedulableClustersError:
+            continue
+    return rows
+
+
+def candidates_cluster_size(rows: int) -> int:
+    if rows <= 0 or is_hip_runtime() or get_jit_cuda_arch().major not in (9, 10):
+        return 0
+    from sglang.kernels.jit.utils.occupancy import (
+        NoSchedulableClustersError,
+        get_max_active_clusters,
+    )
+
+    for size in (4, 2):
+        try:
+            if rows <= get_max_active_clusters(size, occupancy=1):
+                return size
+        except NoSchedulableClustersError:
+            continue
+    return 0
 
 
 def topk_transform_paged_v2(
@@ -214,6 +435,8 @@ def topk_transform_paged_v2(
     page_size: int,
     metadata: torch.Tensor,
     out_raw_indices: Optional[torch.Tensor] = None,
+    *,
+    stable_ties: bool = False,
 ) -> None:
     """Fused top-k + optional page-table transform (DeepSeek-V4 top-k v2 kernel).
 
@@ -235,6 +458,11 @@ def topk_transform_paged_v2(
     come from :func:`plan_topk_v2` over the same `seq_lens` values.
     A length of 0 is the valid way to express "no tokens": the row takes the
     trivial path and the output is guaranteed to be all -1.
+
+    Among scores equal to the k-th largest, which fill the last slots is
+    arbitrary, unless ``stable_ties``: then the smallest indices do (the merge
+    of the DSA decode context-parallel top-k relies on it). The same holds for
+    the candidates and packed entry points.
     """
     if is_xpu():
         if out_raw_indices is not None:
@@ -256,7 +484,7 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module()
+    module = _topk_v2_module(stable_ties)
     module.topk_transform_paged(
         scores,
         seq_lens,
@@ -341,6 +569,7 @@ def topk_transform_packed_v2(
     *,
     row_starts: torch.Tensor,
     row_to_batch: Optional[torch.Tensor] = None,
+    stable_ties: bool = False,
 ) -> None:
     """Packed (DSA extend prefill) fused top-k + page-table transform.
 
@@ -361,13 +590,8 @@ def topk_transform_packed_v2(
     invalid for that row and the buffer must have no other consumer, so do not
     pass a view with overlapping rows.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
-
-    ROCm only: the kernel is compiled under ``USE_ROCM`` so that CUDA and XPU
-    builds are untouched. Nothing in it is AMD-specific -- no non-ROCm caller
-    produces this layout today.
     """
-    assert is_hip_runtime(), "topk_transform_packed_v2 is compiled under USE_ROCM only"
-    module = _jit_topk_v2_module()
+    module = _topk_v2_module(stable_ties)
     module.topk_transform_packed(
         scores,
         seq_lens,
