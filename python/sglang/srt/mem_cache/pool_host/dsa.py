@@ -66,14 +66,17 @@ elif _is_xpu:
         transfer_kv_per_layer_mla_pf_lf,
     )
 
+from sglang.srt.mem_cache.dsa_index_k_format import FP8, index_k_token_bytes
+
 logger = logging.getLogger(__name__)
 
 
 def dsa_indexer_bytes_per_token_per_layer(
-    *, index_head_dim: int, quant_block_size: int
+    *, index_head_dim: int, quant_block_size: int, fmt: str = FP8
 ) -> int:
-    # packed index keys plus one fp32 scale per quant block, stored as uint8
-    elems = index_head_dim + index_head_dim // quant_block_size * 4
+    # packed index keys plus their scales (FP8: one fp32 a quant block;
+    # MXFP4: one ue8m0 byte a 32-block), stored as uint8
+    elems = sum(index_k_token_bytes(index_head_dim, quant_block_size, fmt))
     return elems * DSATokenToKVPool.index_k_with_scale_buffer_dtype.itemsize
 
 
@@ -86,9 +89,17 @@ class DSAIndexerHostPoolBuilder:
         packed_draft_device_pools: tuple[DSATokenToKVPool, ...],
     ) -> None:
         target = decl.device_pool
-        target_format = (target.index_head_dim, target.quant_block_size)
+        target_format = (
+            target.index_head_dim,
+            target.quant_block_size,
+            getattr(target, "index_k_format", FP8),
+        )
         for draft in packed_draft_device_pools:
-            draft_format = (draft.index_head_dim, draft.quant_block_size)
+            draft_format = (
+                draft.index_head_dim,
+                draft.quant_block_size,
+                getattr(draft, "index_k_format", FP8),
+            )
             if draft_format != target_format:
                 raise ValueError(
                     f"{decl.pool_name}: packed index key format {draft_format} "
@@ -118,6 +129,7 @@ def make_dsa_indexer_pool_decl(
     index_page_bytes = pool.index_page_size * dsa_indexer_bytes_per_token_per_layer(
         index_head_dim=pool.index_head_dim,
         quant_block_size=pool.quant_block_size,
+        fmt=getattr(pool, "index_k_format", FP8),
     )
     assert index_page_bytes % pool.page_size == 0, (
         f"index page of {index_page_bytes} bytes does not split over "

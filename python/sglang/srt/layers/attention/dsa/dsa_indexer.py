@@ -427,6 +427,59 @@ def _broadcast_indexer_topk_from_rank0(
     return topk_indices
 
 
+def _idx_k_mxfp4() -> bool:
+    """SGLANG_K31_IDX_MXFP4=1: the pool holds MXFP4 index-K rows (read through the
+    pool, so the hybrid wrapper forwards it)."""
+    return getattr(get_token_to_kv_pool(), "index_k_format", "fp8") == "mxfp4"
+
+
+_IDX_MXFP4_DECLINE_LOGGED = [False]
+
+
+def _mxfp4_mqa_logits(q, kv, weights, ks, ke) -> torch.Tensor:
+    """Ragged index logits for MXFP4 index keys: DeepGEMM's FP4 scorer on the MXFP4
+    query (Fp4Query) and MXFP4 rows (int8 [n, 64], int32 [n]); FP32 weights and
+    logits [rows, n]."""
+    import deep_gemm
+
+    logits = deep_gemm.fp8_fp4_mqa_logits(
+        (q.q4, q.sf), kv, weights, ks, ke, False, 0, logits_dtype=torch.float32
+    )
+    n = kv[0].shape[0]
+    if logits.shape[1] < n:
+        raise RuntimeError(f"FP4 mqa logits width {logits.shape[1]} < {n} keys")
+    return logits if logits.shape[1] == n else logits[:, :n]
+
+
+def _mxfp4_paged_mqa_logits(
+    q,
+    kv_cache: torch.Tensor,
+    w: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_len: int,
+    clean_logits: bool = False,
+) -> torch.Tensor:
+    """Paged index logits for MXFP4 index keys (the call form validated on sm_107a): DeepGEMM's FP4
+    paged scorer on the MXFP4 query (Fp4Query [B, next_n, 32, 128]) and the idxk4
+    paged view [pages, 64, 1, 68]; FP32 weights [B * next_n, 32] and logits;
+    context_lens [B, next_n]."""
+    import deep_gemm
+
+    return deep_gemm.fp8_fp4_paged_mqa_logits(
+        (q.q4, q.sf),
+        kv_cache,
+        w,
+        context_lens,
+        block_table,
+        schedule_metadata,
+        max_len,
+        clean_logits,
+        logits_dtype=torch.float32,
+    )
+
+
 def _make_eager_idle_topk_result(
     x: torch.Tensor, index_topk: int, return_indices: bool
 ) -> Optional[torch.Tensor]:
@@ -662,6 +715,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
             get_exec().kernel.dsa_paged_mqa_logits_backend
         )
+        self._check_index_k_format()
 
         # gfx950 fused decode indexer. All three conditions below must hold; the
         # runtime half is dsa/utils.gfx950_fused_indexer_runtime_ok.
@@ -1348,6 +1402,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and out_cache_loc is not None
             # under DCP the store goes through _store_index_k_cache's owner rule
             and not dsa_shards_index_k()
+            # the fused norm + rope + store writes FP8 rows; MXFP4 index keys take
+            # the separate K kernel + _store_index_k_cache
+            and getattr(pool, "index_k_format", "fp8") == "fp8"
             and can_use_dsa_fused_store(torch.bfloat16, out_cache_loc.dtype, page_size)
         ):
             for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
@@ -1452,9 +1509,127 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         current_stream.wait_stream(self.alt_stream)
         return q_fp8, weights
 
+    @staticmethod
+    def _idx_k_is_mxfp4() -> bool:
+        return _idx_k_mxfp4()
+
+    def _mxfp4_prepare_and_store(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        act_quant,
+        enable_dual_stream: bool,
+    ):
+        if not (self.skip_rope and self.bf16_head_gate):
+            raise NotImplementedError(
+                "MXFP4 index keys need the no-RoPE BF16 head-gate indexer"
+            )
+        query, key, _ = self._get_q_k_bf16(
+            q_lora, x, positions, enable_dual_stream, forward_batch=forward_batch
+        )
+        if enable_dual_stream:
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            with torch.cuda.stream(self.alt_stream):
+                self._store_index_k_cache(
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    key=key,
+                    act_quant=act_quant,
+                )
+            out = self._fused_q_quant(
+                query, self._weights_proj_bf16_in_fp32_out(x), positions
+            )
+            current_stream.wait_stream(self.alt_stream)
+            return out
+        self._store_index_k_cache(
+            forward_batch=forward_batch, layer_id=layer_id, key=key, act_quant=act_quant
+        )
+        return self._fused_q_quant(
+            query, self._weights_proj_bf16_in_fp32_out(x), positions
+        )
+
+    def _check_index_k_format(self) -> None:
+        """SGLANG_K31_IDX_MXFP4=1: fail closed at model build where this layer's
+        query / logits paths have no MXFP4 form (the pool checks the platform)."""
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            MXFP4,
+            index_k_format,
+            require_mxfp4,
+        )
+
+        if index_k_format() != MXFP4:
+            return
+        require_mxfp4(
+            "indexer",
+            skip_rope=self.skip_rope,
+            bf16_head_gate=self.bf16_head_gate,
+            n_heads=self.n_heads,
+            index_head_dim=self.head_dim,
+            aiter_paged=self.paged_mqa_logits_backend.is_aiter(),
+            cutedsl_paged=self.paged_mqa_logits_backend.is_cutedsl(),
+            oneblock_paged=bool(envs.SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK.get()),
+        )
+
+    def _mxfp4_ragged_k(self, layer_id, metadata, block_tables, q, seq_len_sum):
+        from sglang.kernels.ops.quantization.dsa_indexer_q_mxfp4 import Fp4Query
+
+        if not isinstance(q, Fp4Query):
+            raise RuntimeError(
+                "SGLANG_K31_IDX_MXFP4=1: the ragged indexer got an FP8 query for "
+                "MXFP4 index keys (fail closed)"
+            )
+        if dsa_shards_index_k():
+            raise NotImplementedError("MXFP4 index keys with DCP-sharded prefill index-K")
+        if q.shape[1] != 32:
+            raise NotImplementedError(f"MXFP4 index query with {q.shape[1]} heads (32)")
+        if not _IDX_MXFP4_DECLINE_LOGGED[0]:
+            _IDX_MXFP4_DECLINE_LOGGED[0] = True
+            logger.info(
+                "K31 IDX MXFP4 ragged: DeepGEMM fp8_fp4_mqa_logits; fused top-k and "
+                "per-window logits DECLINED (no FP4 form): fuse_topk=%s per_window=%s",
+                envs.SGLANG_DSA_FUSE_TOPK.get(),
+                _per_window_logits_requested(),
+            )
+        return get_token_to_kv_pool().get_index_k_mxfp4(
+            layer_id, metadata.get_indexer_seq_len(), block_tables, seq_len_sum
+        )
+
+    def _mxfp4_paged_check(self, q, use_cute_dsl: bool) -> None:
+        from sglang.kernels.ops.quantization.dsa_indexer_q_mxfp4 import Fp4Query
+
+        if not isinstance(q, Fp4Query):
+            raise RuntimeError(
+                "SGLANG_K31_IDX_MXFP4=1: the paged indexer got an FP8 query for "
+                "MXFP4 index keys (fail closed)"
+            )
+        if q.shape[1] != 32:
+            raise NotImplementedError(f"MXFP4 index query with {q.shape[1]} heads (32)")
+        if _is_hip or _is_xpu or self.paged_mqa_logits_backend.is_aiter():
+            raise NotImplementedError("MXFP4 index keys: no aiter / XPU paged FP4 scorer")
+        if use_cute_dsl:
+            raise NotImplementedError("MXFP4 index keys: no CuTe DSL paged FP4 scorer")
+        if envs.SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK.get():
+            raise NotImplementedError(
+                "MXFP4 index keys: no 1-block paged FP4 scorer "
+                "(SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK)"
+            )
+
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if getattr(get_token_to_kv_pool(), "index_k_format", "fp8") == "mxfp4":
+            # MXFP4 index keys take an MXFP4 query (one key format on P and D)
+            if not self.skip_rope:
+                raise NotImplementedError("MXFP4 index keys with the RoPE indexer query")
+            from sglang.kernels.ops.quantization.dsa_indexer_q_mxfp4 import (
+                quantize_query,
+            )
+
+            return quantize_query(q.contiguous(), weights_raw, self.softmax_scale)
         if self.skip_rope:
             return indexer_q_quant_head_gate(
                 q.contiguous(), weights_raw, self.softmax_scale, self.scale_fmt
@@ -1568,6 +1743,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         max_seq_len = block_tables.shape[1] * page_size
         kv_cache_fp8 = self._get_index_k_read_buffer(get_token_to_kv_pool(), layer_id)
+        idx_mxfp4 = _idx_k_mxfp4()
 
         blocksize = page_size
         if (
@@ -1628,6 +1804,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and ctx_2d.shape == (B, next_n)
         )
 
+        if idx_mxfp4:
+            self._mxfp4_paged_check(q_fp8, use_cute_dsl)
         if use_dg_native:
             seqlens_32_2d = ctx_2d
         elif ctx_2d is not None:
@@ -1650,13 +1828,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     seqlens_32_2d, blocksize, self.sm_count
                 )
 
-        assert len(kv_cache_fp8.shape) == 2
         block_kv = page_size
-        num_heads_kv = 1
-        head_dim_with_sf = 132
-        kv_cache_fp8 = kv_cache_fp8.view(
-            kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim_with_sf
-        )
+        if idx_mxfp4:
+            from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import (
+                IDXK4_ROW_BYTES,
+                idxk4_paged_view,
+            )
+
+            kv_cache_fp8 = idxk4_paged_view(
+                kv_cache_fp8.view(-1, page_size * IDXK4_ROW_BYTES), page_size
+            )
+        else:
+            assert len(kv_cache_fp8.shape) == 2
+            num_heads_kv = 1
+            head_dim_with_sf = 132
+            kv_cache_fp8 = kv_cache_fp8.view(
+                kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim_with_sf
+            )
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
 
@@ -1684,7 +1872,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 and batch_size <= 1024
                 and torch.cuda.get_device_capability(q.device)[0] == 10
             ):
-                return resolve_fp8_paged_mqa_logits_fn()(
+                return (
+                    _mxfp4_paged_mqa_logits
+                    if idx_mxfp4
+                    else resolve_fp8_paged_mqa_logits_fn()
+                )(
                     q,
                     kv_cache,
                     w,
@@ -1702,7 +1894,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     chunk_context_lens, blocksize, self.sm_count
                 )
                 logits_chunks.append(
-                    resolve_fp8_paged_mqa_logits_fn()(
+                    (
+                    _mxfp4_paged_mqa_logits
+                    if idx_mxfp4
+                    else resolve_fp8_paged_mqa_logits_fn()
+                )(
                         q[start:end],
                         kv_cache,
                         w[start * chunk_next_n : end * chunk_next_n],
@@ -1925,7 +2121,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
         seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
         max_seq_len = torch.max(indexer_seq_lens_cpu).item()
-        if dsa_shards_index_k():
+        idx_mxfp4 = _idx_k_mxfp4()
+        if idx_mxfp4:
+            k_fp8, k_scale = self._mxfp4_ragged_k(
+                layer_id, metadata, block_tables, q_fp8, seq_len_sum
+            )
+        elif dsa_shards_index_k():
             k_fp8, k_scale = self._dcp_gather_index_k(
                 layer_id, metadata, block_tables, indexer_seq_lens_cpu
             )
@@ -1937,12 +2138,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seq_len_sum,
                 max_seq_len,
             )
-        if _is_fp8_fnuz:
+        if idx_mxfp4:
+            pass  # int8 packed E2M1 rows + int32 UE8M0 words, as DeepGEMM takes them
+        elif _is_fp8_fnuz:
             k_fp8 = k_fp8.view(torch.float8_e4m3fnuz)
         else:
             k_fp8 = k_fp8.view(torch.float8_e4m3fn)
 
-        k_scale = k_scale.view(torch.float32).squeeze(-1)
+        if not idx_mxfp4:
+            k_scale = k_scale.view(torch.float32).squeeze(-1)
         kv_fp8 = (k_fp8, k_scale)
 
         # Check if we need to chunk to avoid OOM
@@ -1959,7 +2163,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._fused_topk_long_rows(
                 indexer_seq_lens_cpu, forward_batch.extend_seq_lens_cpu, q_offset
             )
-            if tp_split is None and self._fused_topk_applies(metadata, q_fp8, k_fp8)
+            if tp_split is None
+            and not idx_mxfp4
+            and self._fused_topk_applies(metadata, q_fp8, k_fp8)
             else None
         )
         if long_rows is not None:
@@ -1989,7 +2195,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not need_chunk and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
-                if _is_hip:
+                if idx_mxfp4:
+                    logits = _mxfp4_mqa_logits(
+                        q_fp8[:q_offset], kv_fp8, weights[:q_offset], ks, ke
+                    )
+                elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
                     kv, scale = kv_fp8
@@ -2078,6 +2288,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             if need_chunk
             and global_topk_offset is not None
+            and not idx_mxfp4
             and _per_window_logits_requested()
             else None
         )
@@ -2100,7 +2311,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             end = min(start + max_rows, row_hi)
 
             with self._with_real_sm_count():
-                if _is_hip:
+                if idx_mxfp4:
+                    logits_chunk = _mxfp4_mqa_logits(
+                        q_fp8[start:end],
+                        kv_fp8,
+                        weights[start:end],
+                        ks[start:end],
+                        ke[start:end],
+                    )
+                elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
                     kv, scale = kv_fp8
@@ -2814,6 +3033,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return
 
         dcp_size, dcp_rank = _index_k_dcp()
+        if getattr(pool, "index_k_format", "fp8") == "mxfp4":
+            self._store_index_k_cache_mxfp4(
+                pool, layer_id, key, out_cache_loc, dcp_size, dcp_rank
+            )
+            return
         if (
             _is_cuda
             and (not _is_fp8_fnuz)
@@ -2887,6 +3111,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             index_k=k_fp8,
             index_k_scale=k_scale,
         )
+
+    @staticmethod
+    def _store_index_k_cache_mxfp4(
+        pool, layer_id: int, key, out_cache_loc, dcp_size: int, dcp_rank: int
+    ) -> None:
+        """MXFP4 index keys (SGLANG_K31_IDX_MXFP4=1): DeepGEMM per_token_cast_to_fp4
+        semantics (UE8M0 scale per 32 elements, E2M1 ties to even) into 68 B rows.
+        Fails closed where no MXFP4 store exists."""
+        if not _is_cuda:
+            raise NotImplementedError("MXFP4 index keys need the CUDA store")
+        if getattr(pool, "index_kpool", 1) != 1:
+            raise NotImplementedError("MXFP4 index keys with index kpool > 1")
+        from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import idxk4_store
+
+        page = pool.index_page_size
+        row_bytes = pool.index_k_value_bytes + pool.index_k_scale_bytes
+        if not out_cache_loc.is_contiguous():
+            out_cache_loc = out_cache_loc.contiguous()
+        if dcp_size > 1:
+            # K3.1 shards index-K by token: the store keeps this rank's rows
+            buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+            idxk4_store(
+                key,
+                buf.view(-1, page * row_bytes),
+                out_cache_loc,
+                page,
+                dcp_size,
+                dcp_rank,
+            )
+            return
+        for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
+            idxk4_store(
+                key if rows is None else key.index_select(0, rows),
+                buf.view(-1, page * row_bytes),
+                loc,
+                page,
+            )
 
     def forward_native(self, *args, **kwargs):
         # The indexer has no pure-torch reference path; it only runs on
@@ -3083,6 +3344,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             return maybe_capture_indexer_topk(layer_id, result)
 
+        elif (
+            _idx_k_mxfp4()
+            and not in_piecewise_or_breakable_cuda_graph
+            and not weights_proj_lora
+            and isinstance(x, torch.Tensor)
+            and not is_cp_active(forward_batch)
+        ):
+            # MXFP4 index keys (SGLANG_K31_IDX_MXFP4=1) where the fused prepare above
+            # does not run (prefill extend): BF16 q / k, the MXFP4 K store, and the
+            # MXFP4 query with its BF16 head gate, so P and D score one key format
+            q_fp8, weights = self._mxfp4_prepare_and_store(
+                x,
+                q_lora,
+                positions,
+                forward_batch,
+                layer_id,
+                act_quant,
+                enable_dual_stream,
+            )
         elif enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle():
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)

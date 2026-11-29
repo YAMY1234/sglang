@@ -43,7 +43,7 @@ class IndexKeyCache:
             num_pages,
             pool.page_size
             // pool.index_kpool
-            * (pool.index_head_dim + pool.index_head_dim // pool.quant_block_size * 4),
+            * (pool.index_k_value_bytes + pool.index_k_scale_bytes),
         )
 
     def _kernel_view(self, buffer: torch.Tensor) -> torch.Tensor:
@@ -72,7 +72,7 @@ class IndexKeyCache:
         src_loc_flat = src_loc.view(-1).long()
         tgt_page, tgt_offset = tgt_loc_flat // page_size, tgt_loc_flat % page_size
         src_page, src_offset = src_loc_flat // page_size, src_loc_flat % page_size
-        key_bytes = page_size * self.pool.index_head_dim
+        key_bytes = page_size * self.pool.index_k_value_bytes
         for index_k in self.buffer:
             if index_k.shape[0] == 0:
                 continue
@@ -112,6 +112,10 @@ class IndexKeyCache:
         seq_len_sum: int,
         max_seq_len: int,
     ):
+        if getattr(self.pool, "index_k_format", "fp8") != "fp8":
+            raise NotImplementedError(
+                "FP8 index-K gather on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         buf = self.get_buffer(layer_id)
         return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
@@ -122,6 +126,31 @@ class IndexKeyCache:
             max_seq_len=max_seq_len,
         )
 
+    def get_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        """MXFP4 index-K rows (packed E2M1 int8 [n, 64], UE8M0 words int32 [n]) of
+        each request's first seq_len tokens, batch-concatenated in GetKAndS's order:
+        request b, token t -> page page_indices[b, t // P], row t % P."""
+        if getattr(self.pool, "index_k_format", "fp8") != "mxfp4":
+            raise RuntimeError("MXFP4 index-K gather on FP8 rows")
+        from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import idxk4_gather
+
+        page = self.pool.index_page_size
+        lens = seq_len_tensor.to(torch.int64)
+        dev = lens.device
+        req = torch.repeat_interleave(
+            torch.arange(lens.shape[0], device=dev), lens, output_size=seq_len_sum
+        )
+        first = torch.cumsum(lens, 0) - lens
+        t = torch.arange(seq_len_sum, device=dev, dtype=torch.int64) - first[req]
+        slots = page_indices[req, t // page].to(torch.int64) * page + t % page
+        return idxk4_gather(self.get_buffer(layer_id), slots, page)
+
     def store_quantized(
         self,
         layer_id: int,
@@ -129,6 +158,10 @@ class IndexKeyCache:
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
+        if getattr(self.pool, "index_k_format", "fp8") != "fp8":
+            raise NotImplementedError(
+                "FP8 index-K store on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         buf = self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
         dsa_index_k_cache.SetKAndS.execute(
             pool=self.pool,

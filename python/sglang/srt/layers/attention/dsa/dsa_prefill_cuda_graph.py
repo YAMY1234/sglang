@@ -183,9 +183,13 @@ def pcg_dsa_indexer_prefill_split(
         from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 
         gate = indexer._weights_proj_bf16_in_fp32_out(x)
-        q_fp8, weights = indexer_q_quant_head_gate(
-            query, gate, indexer.softmax_scale, indexer.scale_fmt
-        )
+        if indexer._idx_k_is_mxfp4():
+            # MXFP4 index keys: the MXFP4 query (Indexer._fused_q_quant's MXFP4 form)
+            q_fp8, weights = indexer._fused_q_quant(query, gate, positions)
+        else:
+            q_fp8, weights = indexer_q_quant_head_gate(
+                query, gate, indexer.softmax_scale, indexer.scale_fmt
+            )
     else:
         q_fp8, q_scale = act_quant(query, indexer.block_size, indexer.scale_fmt)
         weights = (

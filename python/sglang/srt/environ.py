@@ -856,6 +856,9 @@ class Envs:
     # objects leave gen2 scans when no post-warm-up /freeze_gc runs (e.g. a Dynamo worker).
     SGLANG_K31_TM_GC_FREEZE_AFTER = EnvInt(0)
     SGLANG_K31_PARK_CHUNKED_PREFILL = EnvBool(True)
+    # DSA indexer keys stored as MXFP4 (64 B e2m1 + 4 ue8m0 scale bytes a token)
+    # instead of FP8 + FP32 scale (132 B); one format on prefill and decode.
+    SGLANG_K31_IDX_MXFP4 = EnvBool(False)
     SGLANG_K31_PF_SPF_RESERVE_CHUNKED_TAIL = EnvBool(True)
     # Shortest-prefill-first: re-match each waiting request at least every N
     # scheduling passes (new requests at once) instead of every pass; 0 = every pass.

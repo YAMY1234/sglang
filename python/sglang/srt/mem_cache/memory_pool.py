@@ -4555,6 +4555,18 @@ class HybridLinearKVPool(KVCache):
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 
+    @property
+    def index_k_format(self) -> str:
+        return getattr(self.full_kv_pool, "index_k_format", "fp8")
+
+    @property
+    def index_k_value_bytes(self) -> int:
+        return self.full_kv_pool.index_k_value_bytes
+
+    @property
+    def index_k_scale_bytes(self) -> int:
+        return self.full_kv_pool.index_k_scale_bytes
+
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
 
@@ -4851,6 +4863,20 @@ class HybridLinearKVPool(KVCache):
         layer_id = self._transfer_full_attention_id(layer_id)
         return self.full_kv_pool.get_index_k_scale_buffer(
             layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def get_index_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        assert self.use_dsa, "get_index_k_mxfp4 called when use_dsa is False"
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_mxfp4(
+            layer_id, seq_len_tensor, page_indices, seq_len_sum
         )
 
     def get_compress_tail_buffers(
@@ -5546,6 +5572,17 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            index_k_format,
+            index_k_token_bytes,
+        )
+
+        self.index_k_format = index_k_format()
+        self.index_k_value_bytes, self.index_k_scale_bytes = index_k_token_bytes(
+            index_head_dim, self.quant_block_size, self.index_k_format
+        )
+        if self.index_k_format != "fp8":
+            self._check_index_k_format(device, index_kpool, index_kpool_compress)
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
         self.tail_extra_slots = tail_extra_slots
@@ -5719,6 +5756,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
         out_cache_loc: torch.Tensor,
         round_scale: bool = False,
     ) -> None:
+        if self.index_k_format != "fp8":
+            raise NotImplementedError(
+                "kpool FP8 index-K decode update on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             kpool_decode_update_and_maybe_write_cache,
         )
@@ -5791,6 +5832,43 @@ class DSATokenToKVPool(MLATokenToKVPool):
     ):
         return self.index_key_cache.get_k_and_scale(
             layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def _check_index_k_format(
+        self, device, index_kpool: int, index_kpool_compress: bool
+    ) -> None:
+        """SGLANG_K31_IDX_MXFP4=1: fail closed at pool build where a store, gather
+        or logits path has no MXFP4 form (decline matrix in dsa_index_k_format)."""
+        from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            mxfp4_platform_facts,
+            require_mxfp4,
+        )
+
+        try:
+            from sglang.srt.runtime_context import get_disagg
+
+            pd_decode = get_disagg().disaggregation_mode == "decode"
+        except Exception:
+            pd_decode = False  # unknown role: assume it runs prefill (fail closed)
+        require_mxfp4(
+            "pool",
+            index_head_dim=self.index_head_dim,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+            dcp_sharded_prefill=dsa_shards_index_k() and not pd_decode,
+            **mxfp4_platform_facts(device),
+        )
+
+    def get_index_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        return self.index_key_cache.get_k_mxfp4(
+            layer_id, seq_len_tensor, page_indices, seq_len_sum
         )
 
     def set_index_k_scale_buffer(
