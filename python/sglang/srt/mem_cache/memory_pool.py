@@ -4555,6 +4555,18 @@ class HybridLinearKVPool(KVCache):
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 
+    @property
+    def index_k_format(self) -> str:
+        return getattr(self.full_kv_pool, "index_k_format", "fp8")
+
+    @property
+    def index_k_value_bytes(self) -> int:
+        return self.full_kv_pool.index_k_value_bytes
+
+    @property
+    def index_k_scale_bytes(self) -> int:
+        return self.full_kv_pool.index_k_scale_bytes
+
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
 
@@ -4851,6 +4863,20 @@ class HybridLinearKVPool(KVCache):
         layer_id = self._transfer_full_attention_id(layer_id)
         return self.full_kv_pool.get_index_k_scale_buffer(
             layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def get_index_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        assert self.use_dsa, "get_index_k_mxfp4 called when use_dsa is False"
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_mxfp4(
+            layer_id, seq_len_tensor, page_indices, seq_len_sum
         )
 
     def get_compress_tail_buffers(
@@ -5811,6 +5837,17 @@ class DSATokenToKVPool(MLATokenToKVPool):
     ):
         return self.index_key_cache.get_k_and_scale(
             layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def get_index_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        return self.index_key_cache.get_k_mxfp4(
+            layer_id, seq_len_tensor, page_indices, seq_len_sum
         )
 
     def set_index_k_scale_buffer(

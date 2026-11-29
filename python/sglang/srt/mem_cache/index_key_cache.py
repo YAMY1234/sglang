@@ -126,6 +126,31 @@ class IndexKeyCache:
             max_seq_len=max_seq_len,
         )
 
+    def get_k_mxfp4(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+    ):
+        """MXFP4 index-K rows (packed E2M1 int8 [n, 64], UE8M0 words int32 [n]) of
+        each request's first seq_len tokens, batch-concatenated in GetKAndS's order:
+        request b, token t -> page page_indices[b, t // P], row t % P."""
+        if getattr(self.pool, "index_k_format", "fp8") != "mxfp4":
+            raise RuntimeError("MXFP4 index-K gather on FP8 rows")
+        from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import idxk4_gather
+
+        page = self.pool.index_page_size
+        lens = seq_len_tensor.to(torch.int64)
+        dev = lens.device
+        req = torch.repeat_interleave(
+            torch.arange(lens.shape[0], device=dev), lens, output_size=seq_len_sum
+        )
+        first = torch.cumsum(lens, 0) - lens
+        t = torch.arange(seq_len_sum, device=dev, dtype=torch.int64) - first[req]
+        slots = page_indices[req, t // page].to(torch.int64) * page + t % page
+        return idxk4_gather(self.get_buffer(layer_id), slots, page)
+
     def store_quantized(
         self,
         layer_id: int,
