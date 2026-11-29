@@ -19,27 +19,53 @@ IDXK4_ROW_BYTES = 68
 _MUT = {"": 0, "sfp1": 1, "nibswap": 2, "inter": 3, "nodcp": 4}
 
 if triton is not None:
+
     @triton.jit(do_not_specialize=["n", "dcp_size", "dcp_rank"])
-    def _k31_idxk4_store_kernel(x_ptr, loc_ptr, c8_ptr, c32_ptr, n, dcp_size, dcp_rank, PAGE: tl.constexpr, BLOCK_M: tl.constexpr,
-                                MUT: tl.constexpr):
+    def _k31_idxk4_store_kernel(
+        x_ptr,
+        loc_ptr,
+        c8_ptr,
+        c32_ptr,
+        n,
+        dcp_size,
+        dcp_rank,
+        PAGE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        MUT: tl.constexpr,
+    ):
         r = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         rm = r < n
         r64 = r.to(tl.int64)
-        x = tl.load(x_ptr + r64[:, None] * 128 + tl.arange(0, 128)[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        x = tl.load(
+            x_ptr + r64[:, None] * 128 + tl.arange(0, 128)[None, :],
+            mask=rm[:, None],
+            other=0.0,
+        ).to(tl.float32)
         xb = tl.reshape(x, (BLOCK_M, 4, 32))
         am = tl.maximum(tl.max(tl.abs(xb), axis=2), 1e-4)  # clamp_min(1e-4)
         sf = tl.math.div_rn(am, tl.full(am.shape, 6.0, tl.float32))  # IEEE x / 6.0
         bits = sf.to(tl.int32, bitcast=True)
-        e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)  # ceil_to_ue8m0
+        e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(
+            tl.int32
+        )  # ceil_to_ue8m0
         e = tl.minimum(tl.maximum(e, 1), 254)
         if MUT == 1:
             e = e + 1
         sfv = (e << 23).to(tl.float32, bitcast=True)
-        inv = tl.math.div_rn(tl.full(sfv.shape, 1.0, tl.float32), sfv)  # a power of two: exact
+        inv = tl.math.div_rn(
+            tl.full(sfv.shape, 1.0, tl.float32), sfv
+        )  # a power of two: exact
         xs = xb * inv[:, :, None]
         ax = tl.abs(xs)
-        code = ((ax > 0.25).to(tl.int32) + (ax >= 0.75).to(tl.int32) + (ax > 1.25).to(tl.int32) + (ax >= 1.75).to(tl.int32)
-                + (ax > 2.5).to(tl.int32) + (ax >= 3.5).to(tl.int32) + (ax > 5.0).to(tl.int32))  # RTNE (DeepGEMM's edges)
+        code = (
+            (ax > 0.25).to(tl.int32)
+            + (ax >= 0.75).to(tl.int32)
+            + (ax > 1.25).to(tl.int32)
+            + (ax >= 1.75).to(tl.int32)
+            + (ax > 2.5).to(tl.int32)
+            + (ax >= 3.5).to(tl.int32)
+            + (ax > 5.0).to(tl.int32)
+        )  # RTNE (DeepGEMM's edges)
         code = code | (((xs < 0.0) & (code != 0)).to(tl.int32) << 3)
         lo, hi = tl.split(tl.reshape(code, (BLOCK_M, 64, 2)))
         if MUT == 2:
@@ -62,11 +88,17 @@ if triton is not None:
         else:
             pbase = page * (PAGE * 68) + off * 64
             wsf = page * (PAGE * 17) + PAGE * 16 + off
-        tl.store(c8_ptr + pbase[:, None] + tl.arange(0, 64)[None, :], pk.to(tl.int8), mask=own[:, None])
+        tl.store(
+            c8_ptr + pbase[:, None] + tl.arange(0, 64)[None, :],
+            pk.to(tl.int8),
+            mask=own[:, None],
+        )
         tl.store(c32_ptr + wsf, sw, mask=own)
 
     @triton.jit(do_not_specialize=["n"])
-    def _k31_idxk4_gather_kernel(c32_ptr, slot_ptr, pay_ptr, sf_ptr, n, PAGE: tl.constexpr, BLOCK_M: tl.constexpr):
+    def _k31_idxk4_gather_kernel(
+        c32_ptr, slot_ptr, pay_ptr, sf_ptr, n, PAGE: tl.constexpr, BLOCK_M: tl.constexpr
+    ):
         r = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         rm = r < n
         r64 = r.to(tl.int64)
@@ -75,14 +107,29 @@ if triton is not None:
         off = s - page * PAGE
         wbase = page * (PAGE * 17)
         w = tl.arange(0, 16)
-        pw = tl.load(c32_ptr + (wbase + off * 16)[:, None] + w[None, :], mask=rm[:, None], other=0)
+        pw = tl.load(
+            c32_ptr + (wbase + off * 16)[:, None] + w[None, :],
+            mask=rm[:, None],
+            other=0,
+        )
         tl.store(pay_ptr + r64[:, None] * 16 + w[None, :], pw, mask=rm[:, None])
-        tl.store(sf_ptr + r64, tl.load(c32_ptr + wbase + PAGE * 16 + off, mask=rm, other=0), mask=rm)
+        tl.store(
+            sf_ptr + r64,
+            tl.load(c32_ptr + wbase + PAGE * 16 + off, mask=rm, other=0),
+            mask=rm,
+        )
 
 
 def _check_cache(cache, page_size):
-    if cache.dtype != torch.uint8 or cache.dim() != 2 or cache.shape[1] != page_size * IDXK4_ROW_BYTES or not cache.is_contiguous():
-        raise ValueError(f"IDXK4 cache must be contiguous uint8 [pages, {page_size * IDXK4_ROW_BYTES}] (got {cache.dtype} {tuple(cache.shape)})")
+    if (
+        cache.dtype != torch.uint8
+        or cache.dim() != 2
+        or cache.shape[1] != page_size * IDXK4_ROW_BYTES
+        or not cache.is_contiguous()
+    ):
+        raise ValueError(
+            f"IDXK4 cache must be contiguous uint8 [pages, {page_size * IDXK4_ROW_BYTES}] (got {cache.dtype} {tuple(cache.shape)})"
+        )
     if cache.data_ptr() % 16 != 0:
         raise ValueError("IDXK4 cache base must be 16-byte aligned")
 
@@ -94,9 +141,13 @@ def idxk4_store(key, cache, loc, page_size=64, dcp_size=1, dcp_rank=0, mutant=""
     if key.dim() != 2:
         key = key.reshape(-1, key.shape[-1])
     if key.dtype != torch.bfloat16 or key.shape[1] != 128:
-        raise ValueError(f"IDXK4 store needs BF16 [n, 128] keys (got {key.dtype} {tuple(key.shape)})")
+        raise ValueError(
+            f"IDXK4 store needs BF16 [n, 128] keys (got {key.dtype} {tuple(key.shape)})"
+        )
     if loc.dtype != torch.int64 or loc.numel() != key.shape[0]:
-        raise ValueError(f"IDXK4 store needs int64 loc of {key.shape[0]} entries (got {loc.dtype} {loc.numel()})")
+        raise ValueError(
+            f"IDXK4 store needs int64 loc of {key.shape[0]} entries (got {loc.dtype} {loc.numel()})"
+        )
     if not (dcp_size >= 1 and 0 <= dcp_rank < dcp_size):
         raise ValueError(f"invalid dcp_size / dcp_rank {dcp_size} / {dcp_rank}")
     _check_cache(cache, page_size)
@@ -105,8 +156,19 @@ def idxk4_store(key, cache, loc, page_size=64, dcp_size=1, dcp_rank=0, mutant=""
     n = int(key.shape[0])
     if n == 0:
         return
-    _k31_idxk4_store_kernel[(triton.cdiv(n, 32),)](key, loc, cache.view(torch.int8), cache.view(torch.int32), n, int(dcp_size),
-                                                   int(dcp_rank), PAGE=page_size, BLOCK_M=32, MUT=_MUT[mutant], num_warps=4)
+    _k31_idxk4_store_kernel[(triton.cdiv(n, 32),)](
+        key,
+        loc,
+        cache.view(torch.int8),
+        cache.view(torch.int32),
+        n,
+        int(dcp_size),
+        int(dcp_rank),
+        PAGE=page_size,
+        BLOCK_M=32,
+        MUT=_MUT[mutant],
+        num_warps=4,
+    )
 
 
 def idxk4_gather(cache, slots, page_size=64):
@@ -120,12 +182,24 @@ def idxk4_gather(cache, slots, page_size=64):
     pay = torch.empty((n, 16), dtype=torch.int32, device=cache.device)
     sf = torch.empty((n,), dtype=torch.int32, device=cache.device)
     if n:
-        _k31_idxk4_gather_kernel[(triton.cdiv(n, 64),)](cache.view(torch.int32), slots, pay, sf, n, PAGE=page_size, BLOCK_M=64, num_warps=4)
+        _k31_idxk4_gather_kernel[(triton.cdiv(n, 64),)](
+            cache.view(torch.int32),
+            slots,
+            pay,
+            sf,
+            n,
+            PAGE=page_size,
+            BLOCK_M=64,
+            num_warps=4,
+        )
     return pay.view(torch.int8), sf
 
 
 def idxk4_paged_view(cache, page_size=64):
     """[pages, page_size, 1, 68] uint8 view for deep_gemm fp8_fp4_paged_mqa_logits (fused_kv_cache: stride(1) == 68, stride(3) == 1)."""
     _check_cache(cache, page_size)
-    return torch.as_strided(cache, size=(cache.shape[0], page_size, 1, IDXK4_ROW_BYTES),
-                            stride=(cache.stride(0), IDXK4_ROW_BYTES, IDXK4_ROW_BYTES, 1))
+    return torch.as_strided(
+        cache,
+        size=(cache.shape[0], page_size, 1, IDXK4_ROW_BYTES),
+        stride=(cache.stride(0), IDXK4_ROW_BYTES, IDXK4_ROW_BYTES, 1),
+    )
