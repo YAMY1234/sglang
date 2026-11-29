@@ -5735,6 +5735,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
         out_cache_loc: torch.Tensor,
         round_scale: bool = False,
     ) -> None:
+        if self.index_k_format != "fp8":
+            raise NotImplementedError(
+                "kpool FP8 index-K decode update on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             kpool_decode_update_and_maybe_write_cache,
         )

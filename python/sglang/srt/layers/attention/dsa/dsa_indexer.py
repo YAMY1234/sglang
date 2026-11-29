@@ -1348,6 +1348,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and out_cache_loc is not None
             # under DCP the store goes through _store_index_k_cache's owner rule
             and not dsa_shards_index_k()
+            # the fused norm + rope + store writes FP8 rows; MXFP4 index keys take
+            # the separate K kernel + _store_index_k_cache
+            and getattr(pool, "index_k_format", "fp8") == "fp8"
             and can_use_dsa_fused_store(torch.bfloat16, out_cache_loc.dtype, page_size)
         ):
             for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
@@ -2814,6 +2817,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return
 
         dcp_size, dcp_rank = _index_k_dcp()
+        if getattr(pool, "index_k_format", "fp8") == "mxfp4":
+            self._store_index_k_cache_mxfp4(
+                pool, layer_id, key, out_cache_loc, dcp_size, dcp_rank
+            )
+            return
         if (
             _is_cuda
             and (not _is_fp8_fnuz)
@@ -2887,6 +2895,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             index_k=k_fp8,
             index_k_scale=k_scale,
         )
+
+    @staticmethod
+    def _store_index_k_cache_mxfp4(
+        pool, layer_id: int, key, out_cache_loc, dcp_size: int, dcp_rank: int
+    ) -> None:
+        """MXFP4 index keys (SGLANG_K31_IDX_MXFP4=1): DeepGEMM per_token_cast_to_fp4
+        semantics (UE8M0 scale per 32 elements, E2M1 ties to even) into 68 B rows.
+        Fails closed where no MXFP4 store exists."""
+        if not _is_cuda:
+            raise NotImplementedError("MXFP4 index keys need the CUDA store")
+        if getattr(pool, "index_kpool", 1) != 1:
+            raise NotImplementedError("MXFP4 index keys with index kpool > 1")
+        from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import idxk4_store
+
+        page = pool.index_page_size
+        row_bytes = pool.index_k_value_bytes + pool.index_k_scale_bytes
+        if not out_cache_loc.is_contiguous():
+            out_cache_loc = out_cache_loc.contiguous()
+        if dcp_size > 1:
+            # K3.1 shards index-K by token: the store keeps this rank's rows
+            buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+            idxk4_store(
+                key,
+                buf.view(-1, page * row_bytes),
+                out_cache_loc,
+                page,
+                dcp_size,
+                dcp_rank,
+            )
+            return
+        for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
+            idxk4_store(
+                key if rows is None else key.index_select(0, rows),
+                buf.view(-1, page * row_bytes),
+                loc,
+                page,
+            )
 
     def forward_native(self, *args, **kwargs):
         # The indexer has no pure-torch reference path; it only runs on

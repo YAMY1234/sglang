@@ -112,6 +112,10 @@ class IndexKeyCache:
         seq_len_sum: int,
         max_seq_len: int,
     ):
+        if getattr(self.pool, "index_k_format", "fp8") != "fp8":
+            raise NotImplementedError(
+                "FP8 index-K gather on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         buf = self.get_buffer(layer_id)
         return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
@@ -129,6 +133,10 @@ class IndexKeyCache:
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
+        if getattr(self.pool, "index_k_format", "fp8") != "fp8":
+            raise NotImplementedError(
+                "FP8 index-K store on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         buf = self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
         dsa_index_k_cache.SetKAndS.execute(
             pool=self.pool,

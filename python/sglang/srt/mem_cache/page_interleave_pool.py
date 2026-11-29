@@ -920,6 +920,10 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
+        if getattr(self.pool, "index_k_format", "fp8") != "fp8":
+            raise NotImplementedError(
+                "FP8 index-K store on MXFP4 rows (SGLANG_K31_IDX_MXFP4)"
+            )
         for buf, slots, rows in self.write_targets(layer_id, loc):
             dsa_index_k_cache.SetKAndS.execute(
                 pool=self.pool,
