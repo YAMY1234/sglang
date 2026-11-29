@@ -1458,6 +1458,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if getattr(get_token_to_kv_pool(), "index_k_format", "fp8") == "mxfp4":
+            # MXFP4 index keys take an MXFP4 query (one key format on P and D)
+            if not self.skip_rope:
+                raise NotImplementedError("MXFP4 index keys with the RoPE indexer query")
+            from sglang.kernels.ops.quantization.dsa_indexer_q_mxfp4 import (
+                quantize_query,
+            )
+
+            return quantize_query(q.contiguous(), weights_raw, self.softmax_scale)
         if self.skip_rope:
             return indexer_q_quant_head_gate(
                 q.contiguous(), weights_raw, self.softmax_scale, self.scale_fmt
