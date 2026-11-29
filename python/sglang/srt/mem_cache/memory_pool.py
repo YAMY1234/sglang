@@ -5582,12 +5582,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             index_head_dim, self.quant_block_size, self.index_k_format
         )
         if self.index_k_format != "fp8":
-            # Rows are sized for MXFP4 here; the store, gather and logits paths
-            # still read the FP8 layout, so refuse until they are ported.
-            raise NotImplementedError(
-                "SGLANG_K31_IDX_MXFP4=1: index-K rows are sized, but the store / "
-                "logits paths are not ported yet"
-            )
+            self._check_index_k_format(device, index_kpool, index_kpool_compress)
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
         self.tail_extra_slots = tail_extra_slots
@@ -5837,6 +5832,32 @@ class DSATokenToKVPool(MLATokenToKVPool):
     ):
         return self.index_key_cache.get_k_and_scale(
             layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def _check_index_k_format(
+        self, device, index_kpool: int, index_kpool_compress: bool
+    ) -> None:
+        """SGLANG_K31_IDX_MXFP4=1: fail closed at pool build where a store, gather
+        or logits path has no MXFP4 form (decline matrix in dsa_index_k_format)."""
+        from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            mxfp4_platform_facts,
+            require_mxfp4,
+        )
+
+        try:
+            from sglang.srt.runtime_context import get_disagg
+
+            pd_decode = get_disagg().disaggregation_mode == "decode"
+        except Exception:
+            pd_decode = False  # unknown role: assume it runs prefill (fail closed)
+        require_mxfp4(
+            "pool",
+            index_head_dim=self.index_head_dim,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+            dcp_sharded_prefill=dsa_shards_index_k() and not pd_decode,
+            **mxfp4_platform_facts(device),
         )
 
     def get_index_k_mxfp4(

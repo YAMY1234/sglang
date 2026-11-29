@@ -715,6 +715,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
             get_exec().kernel.dsa_paged_mqa_logits_backend
         )
+        self._check_index_k_format()
 
         # gfx950 fused decode indexer. All three conditions below must hold; the
         # runtime half is dsa/utils.gfx950_fused_indexer_runtime_ok.
@@ -1549,6 +1550,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
         return self._fused_q_quant(
             query, self._weights_proj_bf16_in_fp32_out(x), positions
+        )
+
+    def _check_index_k_format(self) -> None:
+        """SGLANG_K31_IDX_MXFP4=1: fail closed at model build where this layer's
+        query / logits paths have no MXFP4 form (the pool checks the platform)."""
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            MXFP4,
+            index_k_format,
+            require_mxfp4,
+        )
+
+        if index_k_format() != MXFP4:
+            return
+        require_mxfp4(
+            "indexer",
+            skip_rope=self.skip_rope,
+            bf16_head_gate=self.bf16_head_gate,
+            n_heads=self.n_heads,
+            index_head_dim=self.head_dim,
+            aiter_paged=self.paged_mqa_logits_backend.is_aiter(),
+            cutedsl_paged=self.paged_mqa_logits_backend.is_cutedsl(),
+            oneblock_paged=bool(envs.SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK.get()),
         )
 
     def _mxfp4_ragged_k(self, layer_id, metadata, block_tables, q, seq_len_sum):
