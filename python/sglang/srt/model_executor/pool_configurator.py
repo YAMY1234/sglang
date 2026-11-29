@@ -589,9 +589,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         num_layers: int,
         allocate_all_layers: bool = False,
     ) -> int:
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            index_k_format,
+            index_k_token_bytes,
+        )
+
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
         indexer_size_per_token = ceil_div(
-            index_head_dim + index_head_dim // DSATokenToKVPool.quant_block_size * 4,
+            sum(
+                index_k_token_bytes(
+                    index_head_dim, DSATokenToKVPool.quant_block_size, index_k_format()
+                )
+            ),
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
         element_size = torch._utils._element_size(
@@ -713,10 +722,20 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
             if is_deepseek_dsa(model_config.hf_config):
+                from sglang.srt.mem_cache.dsa_index_k_format import (
+                    index_k_format,
+                    index_k_token_bytes,
+                )
+
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 index_elements = ceil_div(
-                    index_head_dim
-                    + index_head_dim // DSATokenToKVPool.quant_block_size * 4,
+                    sum(
+                        index_k_token_bytes(
+                            index_head_dim,
+                            DSATokenToKVPool.quant_block_size,
+                            index_k_format(),
+                        )
+                    ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
                 self._full_per_token += index_elements * torch._utils._element_size(

@@ -1554,8 +1554,8 @@ def setup_state_kv_args(
         # then their scales. A PD DCP relayout moves the two parts separately.
         if pool.index_kpool != 1:
             return
-        value_bytes = pool.index_head_dim
-        scale_bytes = pool.index_head_dim // pool.quant_block_size * 4
+        value_bytes = pool.index_k_value_bytes
+        scale_bytes = pool.index_k_scale_bytes
         kv_args.dsa_index_k_token_bytes = (value_bytes, scale_bytes)
 
     def append_dsa_tail(pool) -> None:

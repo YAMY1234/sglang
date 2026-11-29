@@ -5546,6 +5546,22 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
+        from sglang.srt.mem_cache.dsa_index_k_format import (
+            index_k_format,
+            index_k_token_bytes,
+        )
+
+        self.index_k_format = index_k_format()
+        self.index_k_value_bytes, self.index_k_scale_bytes = index_k_token_bytes(
+            index_head_dim, self.quant_block_size, self.index_k_format
+        )
+        if self.index_k_format != "fp8":
+            # Rows are sized for MXFP4 here; the store, gather and logits paths
+            # still read the FP8 layout, so refuse until they are ported.
+            raise NotImplementedError(
+                "SGLANG_K31_IDX_MXFP4=1: index-K rows are sized, but the store / "
+                "logits paths are not ported yet"
+            )
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
         self.tail_extra_slots = tail_extra_slots
