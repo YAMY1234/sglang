@@ -451,6 +451,35 @@ def _mxfp4_mqa_logits(q, kv, weights, ks, ke) -> torch.Tensor:
     return logits if logits.shape[1] == n else logits[:, :n]
 
 
+def _mxfp4_paged_mqa_logits(
+    q,
+    kv_cache: torch.Tensor,
+    w: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_len: int,
+    clean_logits: bool = False,
+) -> torch.Tensor:
+    """Paged index logits for MXFP4 index keys (the call form validated on sm_107a): DeepGEMM's FP4
+    paged scorer on the MXFP4 query (Fp4Query [B, next_n, 32, 128]) and the idxk4
+    paged view [pages, 64, 1, 68]; FP32 weights [B * next_n, 32] and logits;
+    context_lens [B, next_n]."""
+    import deep_gemm
+
+    return deep_gemm.fp8_fp4_paged_mqa_logits(
+        (q.q4, q.sf),
+        kv_cache,
+        w,
+        context_lens,
+        block_table,
+        schedule_metadata,
+        max_len,
+        clean_logits,
+        logits_dtype=torch.float32,
+    )
+
+
 def _make_eager_idle_topk_result(
     x: torch.Tensor, index_topk: int, return_indices: bool
 ) -> Optional[torch.Tensor]:
@@ -1546,6 +1575,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             layer_id, metadata.get_indexer_seq_len(), block_tables, seq_len_sum
         )
 
+    def _mxfp4_paged_check(self, q, use_cute_dsl: bool) -> None:
+        from sglang.kernels.ops.quantization.dsa_indexer_q_mxfp4 import Fp4Query
+
+        if not isinstance(q, Fp4Query):
+            raise RuntimeError(
+                "SGLANG_K31_IDX_MXFP4=1: the paged indexer got an FP8 query for "
+                "MXFP4 index keys (fail closed)"
+            )
+        if q.shape[1] != 32:
+            raise NotImplementedError(f"MXFP4 index query with {q.shape[1]} heads (32)")
+        if _is_hip or _is_xpu or self.paged_mqa_logits_backend.is_aiter():
+            raise NotImplementedError("MXFP4 index keys: no aiter / XPU paged FP4 scorer")
+        if use_cute_dsl:
+            raise NotImplementedError("MXFP4 index keys: no CuTe DSL paged FP4 scorer")
+        if envs.SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK.get():
+            raise NotImplementedError(
+                "MXFP4 index keys: no 1-block paged FP4 scorer "
+                "(SGLANG_K31_DSA_PAGED_MQA_ONEBLOCK)"
+            )
+
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1671,6 +1720,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         max_seq_len = block_tables.shape[1] * page_size
         kv_cache_fp8 = self._get_index_k_read_buffer(get_token_to_kv_pool(), layer_id)
+        idx_mxfp4 = _idx_k_mxfp4()
 
         blocksize = page_size
         if (
@@ -1731,6 +1781,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and ctx_2d.shape == (B, next_n)
         )
 
+        if idx_mxfp4:
+            self._mxfp4_paged_check(q_fp8, use_cute_dsl)
         if use_dg_native:
             seqlens_32_2d = ctx_2d
         elif ctx_2d is not None:
@@ -1753,13 +1805,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     seqlens_32_2d, blocksize, self.sm_count
                 )
 
-        assert len(kv_cache_fp8.shape) == 2
         block_kv = page_size
-        num_heads_kv = 1
-        head_dim_with_sf = 132
-        kv_cache_fp8 = kv_cache_fp8.view(
-            kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim_with_sf
-        )
+        if idx_mxfp4:
+            from sglang.kernels.ops.kvcache.dsa_index_k_mxfp4 import (
+                IDXK4_ROW_BYTES,
+                idxk4_paged_view,
+            )
+
+            kv_cache_fp8 = idxk4_paged_view(
+                kv_cache_fp8.view(-1, page_size * IDXK4_ROW_BYTES), page_size
+            )
+        else:
+            assert len(kv_cache_fp8.shape) == 2
+            num_heads_kv = 1
+            head_dim_with_sf = 132
+            kv_cache_fp8 = kv_cache_fp8.view(
+                kv_cache_fp8.shape[0], block_kv, num_heads_kv, head_dim_with_sf
+            )
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
 
@@ -1787,7 +1849,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 and batch_size <= 1024
                 and torch.cuda.get_device_capability(q.device)[0] == 10
             ):
-                return resolve_fp8_paged_mqa_logits_fn()(
+                return (
+                    _mxfp4_paged_mqa_logits
+                    if idx_mxfp4
+                    else resolve_fp8_paged_mqa_logits_fn()
+                )(
                     q,
                     kv_cache,
                     w,
@@ -1805,7 +1871,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     chunk_context_lens, blocksize, self.sm_count
                 )
                 logits_chunks.append(
-                    resolve_fp8_paged_mqa_logits_fn()(
+                    (
+                    _mxfp4_paged_mqa_logits
+                    if idx_mxfp4
+                    else resolve_fp8_paged_mqa_logits_fn()
+                )(
                         q[start:end],
                         kv_cache,
                         w[start * chunk_next_n : end * chunk_next_n],
