@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
-from sglang.srt.mem_cache import hicache_fp4_host
+from sglang.srt.mem_cache import hicache_fp4_host, hicache_kvz_host
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.pool_host.host_pool_decl import HostPoolDecl
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
+    MHATokenToKVPoolHost,
     get_mha_host_pool_cls,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
@@ -144,7 +145,7 @@ def _resolve_deepseek_v4_layer_mappings(
     )
 
 
-def _mha_host_inputs(pool, drafts=(), fp4_host=False):
+def _mha_host_inputs(pool, drafts=(), fp4_host=False, kvz_host=False):
     info = pool.get_device_pool_infos()[0].buffer_info
     if fp4_host:
         # SGLANG_HICACHE_FP4_HOST_KV: the host keeps an NVFP4 copy of the FP8 device rows.
@@ -168,8 +169,18 @@ def _mha_host_inputs(pool, drafts=(), fp4_host=False):
                 ),
             ),
         )
+    host_pool_cls = get_mha_host_pool_cls(info)
+    if kvz_host:
+        # SGLANG_HICACHE_KVZ_HOST: the host stores the device rows zstd-compressed.
+        from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
+
+        if host_pool_cls is not MHATokenToKVPoolHost:
+            raise NotImplementedError(
+                f"{hicache_kvz_host.ENV}: no compressed {host_pool_cls.__name__}"
+            )
+        host_pool_cls = MHATokenToKVPoolZstdHost
     return (
-        get_mha_host_pool_cls(info),
+        host_pool_cls,
         info,
         dict(
             device_capacity_tokens=(
@@ -197,6 +208,7 @@ def build_kv_host_pool(
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
     fp4_host: bool = False,
+    kvz_host: bool = False,
 ):
     if use_mla is None:
         use_mla = is_mla_pool(kv_pool)
@@ -206,7 +218,7 @@ def build_kv_host_pool(
         mha_kwargs = {}
     else:
         kv_host_pool_cls, host_input, mha_kwargs = _mha_host_inputs(
-            kv_pool, mtp_draft_device_pools, fp4_host=fp4_host
+            kv_pool, mtp_draft_device_pools, fp4_host=fp4_host, kvz_host=kvz_host
         )
     if use_mla and override_kv_cache_dim is None:
         # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. The
@@ -1387,6 +1399,29 @@ def build_hybrid_mamba_stack(
             draft_pools=root.packed_draft_device_pools,
             mamba_pinned=pinned_mamba_gb is not None,
         )
+    kvz_host = hicache_kvz_host.engaged(
+        use_mla=use_mla,
+        layout=get_memory().hicache_mem_layout,
+        io_backend=get_memory().hicache_io_backend,
+        storage_backend=storage_backend,
+    )
+    if kvz_host and kv_share is not None:
+        index_pools = (qsa_pool, *qsa_draft_pools) if qsa_pool is not None else ()
+        kv_infos = [
+            p.get_device_pool_infos()[0].buffer_info
+            for p in (kv_pool, *root.packed_draft_device_pools)
+        ]
+        kv_host_size = hicache_kvz_host.size_host_tier(
+            kv_share_gb=kv_share,
+            kv_bytes_per_token=hicache_fp4_host.host_bytes_per_token(
+                kv_infos[0], kv_infos[1:], fp4=False
+            ),
+            index_bytes_per_token=sum(
+                b.nbytes for p in index_pools for b in p.qsa_compressed_k_buffer_pool
+            )
+            / kv_pool.size,
+            page_size=params.page_size,
+        )
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
         page_size=params.page_size,
@@ -1394,6 +1429,7 @@ def build_hybrid_mamba_stack(
         host_size=kv_host_size,
         mtp_draft_device_pools=root.packed_draft_device_pools,
         fp4_host=fp4_host,
+        kvz_host=kvz_host,
     )
     mamba_host_pool = build_mamba_host_pool(
         mamba_pool,
@@ -1442,6 +1478,11 @@ def build_hybrid_mamba_stack(
         )
     if fp4_host and kv_share is not None:
         hicache_fp4_host.check_host_tier(
+            pools=[(entry.name.value, entry.host_pool) for entry in entries],
+            hicache_size_gb=get_memory().hicache_size,
+        )
+    if kvz_host and kv_share is not None:
+        hicache_kvz_host.check_host_tier(
             pools=[(entry.name.value, entry.host_pool) for entry in entries],
             hicache_size_gb=get_memory().hicache_size,
         )

@@ -110,6 +110,7 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
 )
+from sglang.srt.mem_cache import hicache_kvz_host
 from sglang.srt.mem_cache import write_back_order as _write_back_order
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
@@ -2190,10 +2191,16 @@ class UnifiedRadixCache(BasePrefixCache):
             or anchor_entry.host_evict_fn is None
         ):
             host_avail = self.cache_controller.mem_pool_host.available_size()
-            if host_avail < kv_tokens:
+            while host_avail < kv_tokens:
                 needed = kv_tokens - host_avail
                 if self.evict_host(needed) < needed:
                     return None
+                if not hicache_kvz_host.ENABLED or (
+                    self.cache_controller.kvz_host is None
+                ):
+                    break
+                # An evicted compressed page frees only its compressed bytes.
+                host_avail = self.cache_controller.mem_pool_host.available_size()
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         # Preserve the ordinary controller API when no shard owner is present.
