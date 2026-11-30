@@ -1285,6 +1285,240 @@ __global__ __launch_bounds__(kSelectThreads) void fstk_select_kernel(const Selec
 }
 
 // ---------------------------------------------------------------------------
+// select2 (word K31PF_FSTK_SEL2=1; K3.1 prefill-k, PFKG254.2): the main select at 128 threads a row
+// ---------------------------------------------------------------------------
+// The same selection as fstk_select_kernel: keys (ordered score, ~column) are unique and larger is better, the top-k
+// is every key >= the k-th largest, found by 8-bit radix steps that start at the highest bit where the row's keys
+// differ, the last bin taken whole (equal scores at the k-th place resolve to the smaller columns). What changes:
+//   - 128 threads, warp w owns sub-list w, 32 KiB of keys in static shared memory: 6 rows per SM (stock: 3);
+//   - every thread reads the row's 4 counts itself (no serial thread-0 loop and no barrier before the gather);
+//   - the gather issues kSel2Batch independent loads per lane before it stores any;
+//   - two histogram buffers, the next one cleared a round ahead, and the picked bin's count published with the bin:
+//     2 barriers a radix round (stock: 4);
+//   - output positions from per-warp counts (one barrier, no shared atomics): the row's output order is fixed
+//     (sub-list 0..3, then list order), and the page-table loads of a batch are in flight together.
+// Layout 5 only (4 sub-lists), one CTA per row, no row list. A row with more than kSel2Keys candidates reads its keys
+// from global memory in every pass, as the stock kernel does past its shared memory.
+constexpr uint32_t kSel2Threads = 128;
+constexpr uint32_t kSel2Subs = 4;
+constexpr uint32_t kSel2Keys = 4096;
+constexpr uint32_t kSel2Batch = 8;
+
+struct Select2Params {
+  const uint64_t* cand_key;     // [rows, 4, cand_sub_cap]
+  const int32_t* cand_count;    // [rows, 4]
+  const int32_t* lengths;       // per-row window length
+  const int32_t* row_to_batch;  // per-row page-table row
+  const int32_t* page_table;
+  int32_t* out;           // [rows, topk]
+  int32_t* fallback;      // [rows] row ids with fewer than topk candidates (nullptr: count them unrepaired)
+  int32_t* num_fallback;  // [1]
+  unsigned long long* stats;  // optional [kNumStats]
+  int64_t page_table_stride;
+  uint32_t topk;
+  uint32_t cand_sub_cap;
+  uint32_t page_bits;
+  uint32_t mutant;  // unit plant only (1: drops the boundary bin, must fail the unit); serving passes 0
+};
+
+// radix_pick_bin, also publishing the picked bin's count (so no thread reads the histogram after the pick).
+template <uint32_t kBins>
+CUTLASS_DEVICE void radix_pick_bin2(
+    const uint32_t* hist, uint32_t remaining, uint32_t* s_bin, uint32_t* s_above, uint32_t* s_cnt) {
+  constexpr uint32_t kPer = kBins / 32;
+  const uint32_t lane = threadIdx.x;
+  if (lane >= 32) return;
+  uint32_t lsum = 0;
+#pragma unroll 8
+  for (uint32_t b = 0; b < kPer; ++b) lsum += hist[kBins - 1 - (lane * kPer + b)];
+  uint32_t incl = lsum;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= static_cast<uint32_t>(o)) incl += v;
+  }
+  uint32_t above = incl - lsum;
+  if (above < remaining and above + lsum >= remaining) {
+#pragma unroll 1
+    for (uint32_t b = 0; b < kPer; ++b) {
+      const uint32_t c = hist[kBins - 1 - (lane * kPer + b)];
+      if (above + c >= remaining) {
+        *s_bin = kBins - 1 - (lane * kPer + b);
+        *s_above = above;
+        *s_cnt = c;
+        break;
+      }
+      above += c;
+    }
+  }
+}
+
+__global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Select2Params p) {
+  __shared__ __align__(16) uint64_t keys[kSel2Keys];
+  __shared__ uint32_t hist[2][256];
+  __shared__ uint32_t s_bin, s_above, s_cnt;
+  __shared__ uint64_t s_or[kSel2Subs], s_and[kSel2Subs];
+  __shared__ uint32_t s_take[kSel2Subs];
+
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx % 32, warp = tx / 32;
+  const uint32_t row = blockIdx.x;
+  const uint32_t page_mask = (1u << p.page_bits) - 1u;
+  const uint32_t len = static_cast<uint32_t>(max(p.lengths[row], 0));
+  const int32_t* table = p.page_table + static_cast<int64_t>(p.row_to_batch[row]) * p.page_table_stride;
+  int32_t* out = p.out + static_cast<uint64_t>(row) * p.topk;
+
+  if (len <= p.topk) {
+    for (uint32_t t = tx; t < p.topk; t += kSel2Threads)
+      out[t] = t < len ? ((table[t >> p.page_bits] << p.page_bits) | static_cast<int32_t>(t & page_mask)) : -1;
+    return;
+  }
+  // Every thread reads the 4 counts (same addresses, one broadcast each); all threads agree on bad / n.
+  uint32_t off[kSel2Subs + 1];
+  bool bad = false;
+  off[0] = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    const uint32_t c = static_cast<uint32_t>(p.cand_count[row * kSel2Subs + w]);
+    bad |= c > p.cand_sub_cap;
+    off[w + 1] = off[w] + c;
+  }
+  const uint32_t n = off[kSel2Subs];
+  if (bad or n < p.topk) {
+    if (tx == 0) {
+      if (p.fallback != nullptr)
+        p.fallback[atomicAdd(p.num_fallback, 1)] = static_cast<int32_t>(row);
+      else if (p.stats != nullptr)
+        atomicAdd(p.stats + kStatUnrepaired, 1ull);
+    }
+    return;
+  }
+  const bool in_smem = n <= kSel2Keys;
+  uint32_t my_c = 0, my_off = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    if (w == warp) {
+      my_c = off[w + 1] - off[w];
+      my_off = off[w];
+    }
+  }
+  const uint64_t* my_src =
+      p.cand_key + (static_cast<uint64_t>(row) * kSel2Subs + warp) * static_cast<uint64_t>(p.cand_sub_cap);
+  uint64_t* const skeys = keys;  // the lambdas below use this pointer, not the __shared__ array
+  const auto key_at = [&](uint32_t j) -> uint64_t { return in_smem ? skeys[my_off + j] : my_src[j]; };
+
+  // Gather: kSel2Batch loads in flight per lane, then the shared-memory stores and the OR / AND of the keys.
+  uint64_t k_or = 0, k_and = ~0ull;
+#pragma unroll 1
+  for (uint32_t base = 0; base < my_c; base += 32 * kSel2Batch) {
+    uint64_t v[kSel2Batch];
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      v[b] = j < my_c ? my_src[j] : 0ull;
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      if (j < my_c) {
+        if (in_smem) skeys[my_off + j] = v[b];
+        k_or |= v[b];
+        k_and &= v[b];
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    k_or |= __shfl_xor_sync(0xffffffffu, k_or, o);
+    k_and &= __shfl_xor_sync(0xffffffffu, k_and, o);
+  }
+  if (lane == 0) {
+    s_or[warp] = k_or;
+    s_and[warp] = k_and;
+  }
+  hist[0][tx] = 0;
+  hist[0][tx + kSel2Threads] = 0;
+  __syncthreads();  // keys, s_or / s_and and hist[0] visible to the CTA
+  k_or = 0;
+  k_and = ~0ull;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    k_or |= s_or[w];
+    k_and &= s_and[w];
+  }
+  const uint64_t diff = k_or & ~k_and;
+  const int top = 63 - __clzll(diff);  // -1 only when n == topk == 1 (then every key is taken)
+
+  uint64_t prefix = 0, prefix_mask = 0;
+  uint32_t remaining = p.topk;
+  uint32_t buf = 0;
+  const uint32_t my_rounds = (my_c + 31) / 32;  // warp-uniform
+#pragma unroll 1
+  for (int hi = top; hi >= 0; hi -= 8) {
+    const int shift = max(hi - 7, 0);
+    const uint64_t dmask = (1ull << (hi - shift + 1)) - 1;
+    uint32_t* h = hist[buf];
+    // The other buffer's last reader (warp 0's pick of the previous round) finished before the previous round's
+    // second barrier; it is next read after this round's two barriers.
+    hist[buf ^ 1][tx] = 0;
+    hist[buf ^ 1][tx + kSel2Threads] = 0;
+#pragma unroll 4
+    for (uint32_t r = 0; r < my_rounds; ++r) {
+      const uint32_t j = r * 32 + lane;
+      const uint64_t k = j < my_c ? key_at(j) : 0ull;
+      warp_hist_add(h, j < my_c and (k & prefix_mask) == prefix, static_cast<uint32_t>((k >> shift) & dmask));
+    }
+    __syncthreads();  // histogram complete
+    if (warp == 0) radix_pick_bin2<256>(h, remaining, &s_bin, &s_above, &s_cnt);
+    __syncthreads();  // pick published; s_* are rewritten only after the next round's first barrier
+    remaining -= s_above;
+    prefix |= static_cast<uint64_t>(s_bin) << shift;
+    prefix_mask |= dmask << shift;
+    const bool whole_bin = remaining == s_cnt;
+    buf ^= 1;
+    if (whole_bin) break;  // uniform: every thread read the same s_* values
+  }
+  // The keys >= prefix under the bits fixed so far are exactly the top-k (the last bin is taken whole).
+  const auto takes = [&](uint64_t k) {
+    const uint64_t m = k & prefix_mask;
+    return p.mutant == 1 ? m > prefix : m >= prefix;
+  };
+  uint32_t cnt = 0;
+#pragma unroll 4
+  for (uint32_t r = 0; r < my_rounds; ++r) {
+    const uint32_t j = r * 32 + lane;
+    const bool take = j < my_c and takes(key_at(j));
+    cnt += __popc(__ballot_sync(0xffffffffu, take));
+  }
+  if (lane == 0) s_take[warp] = cnt;
+  __syncthreads();
+  uint32_t pos = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) pos += w < warp ? s_take[w] : 0u;
+#pragma unroll 1
+  for (uint32_t base = 0; base < my_c; base += 32 * kSel2Batch) {
+    uint32_t idx[kSel2Batch], wpos[kSel2Batch];
+    bool tk[kSel2Batch];
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      const uint64_t k = j < my_c ? key_at(j) : 0ull;
+      tk[b] = j < my_c and takes(k);
+      const uint32_t m = __ballot_sync(0xffffffffu, tk[b]);
+      wpos[b] = pos + __popc(m & ((1u << lane) - 1u));
+      pos += __popc(m);
+      idx[b] = ~static_cast<uint32_t>(k);
+    }
+    int32_t pg[kSel2Batch];
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) pg[b] = tk[b] ? table[idx[b] >> p.page_bits] : 0;
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b)
+      if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = (pg[b] << p.page_bits) | static_cast<int32_t>(idx[b] & page_mask);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Device-side repair of rows whose threshold was above their k-th score
 // ---------------------------------------------------------------------------
 
@@ -1656,6 +1890,45 @@ struct FusedIndexerTopK {
       runtime::set_max_dynamic_smem(fstk_select_kernel, static_cast<size_t>(kSelectRepairKeys) * sizeof(uint64_t));
     });
     LaunchKernel(grid, kSelectThreads, device, smem)(fstk_select_kernel, p);
+  }
+
+  // K31PF_FSTK_SEL2: the main select (one CTA per row of out, layout 5's 4 sub-lists); same fallback contract as
+  // select. mutant is a unit plant only (serving passes 0).
+  static void select2(
+      tvm::ffi::TensorView cand_key,
+      tvm::ffi::TensorView cand_count,
+      tvm::ffi::TensorView lengths,
+      tvm::ffi::TensorView row_to_batch,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out,
+      tvm::ffi::TensorView fallback,
+      tvm::ffi::TensorView num_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t page_size,
+      int64_t mutant) {
+    using namespace sglang::host;
+    Select2Params p{};
+    p.cand_key = static_cast<const uint64_t*>(cand_key.data_ptr());
+    p.cand_count = static_cast<const int32_t*>(cand_count.data_ptr());
+    p.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+    p.row_to_batch = static_cast<const int32_t*>(row_to_batch.data_ptr());
+    p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
+    p.out = static_cast<int32_t*>(out.data_ptr());
+    p.fallback = opt_ptr<int32_t>(fallback);
+    p.num_fallback = opt_ptr<int32_t>(num_fallback);
+    p.stats = opt_ptr<unsigned long long>(stats);
+    p.page_table_stride = page_table.stride(0);
+    p.topk = static_cast<uint32_t>(out.size(1));
+    p.cand_sub_cap = static_cast<uint32_t>(cand_key.size(2));
+    p.mutant = static_cast<uint32_t>(mutant);
+    RuntimeCheck(cand_key.size(1) == kSel2Subs and cand_count.size(1) == kSel2Subs, "fstk: select2 needs 4 sub-lists");
+    RuntimeCheck(cand_count.stride(0) == kSel2Subs and out.stride(0) == out.size(1), "fstk: select2 needs contiguous rows");
+    RuntimeCheck((p.fallback == nullptr) == (p.num_fallback == nullptr), "fstk: fallback needs num_fallback");
+    RuntimeCheck(page_size > 0 and (page_size & (page_size - 1)) == 0, "fstk: page_size must be a power of two");
+    p.page_bits = static_cast<uint32_t>(__builtin_ctzll(static_cast<unsigned long long>(page_size)));
+    const int64_t rows = out.size(0);
+    if (rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(rows), kSel2Threads, out.device())(fstk_select2_kernel, p);
   }
 
   static void repair_prep(

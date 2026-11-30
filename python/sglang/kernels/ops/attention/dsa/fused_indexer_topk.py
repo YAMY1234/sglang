@@ -35,6 +35,34 @@ SELECT_KEYS, SELECT_REPAIR_KEYS = 8192, 16384  # select kernel shared-memory cap
 STAT_CALLS, STAT_REPAIR_ROWS, STAT_MAX_REPAIR, STAT_COMPACTIONS, STAT_UNREPAIRED, STAT_REPAIR_CALLS = range(6)
 NUM_STATS = 8
 
+# K3.1 prefill-k words (PFKG254.2), read once at import; unset = his path unchanged.
+#   K31PF_FSTK_SEL2=1: the main select runs fstk_select2_kernel (same exact set; 128 threads a row, fixed output order).
+#   K31PF_FSTK_TAU=<stride>/<rank>: the threshold sample stride and rank when the caller passes none (stock 16/192);
+#     stride >= 16 so the caller's workspace (sized at stride 16) always fits. Repair keeps every row exact.
+_K31PF_SEL2_ENV, _K31PF_TAU_ENV = "K31PF_FSTK_SEL2", "K31PF_FSTK_TAU"
+
+
+def _k31pf_words():
+    sel2 = os.environ.get(_K31PF_SEL2_ENV, "")
+    if sel2 not in ("", "0", "1"):
+        raise ValueError(f"{_K31PF_SEL2_ENV}={sel2!r}: use 0 or 1")
+    tau = os.environ.get(_K31PF_TAU_ENV, "")
+    stride_rank = None
+    if tau:
+        try:
+            stride_rank = tuple(int(x) for x in tau.split("/"))
+        except ValueError:
+            stride_rank = None
+        if stride_rank is None or len(stride_rank) != 2 or stride_rank[0] < 16 or stride_rank[1] < 1:
+            raise ValueError(f"{_K31PF_TAU_ENV}={tau!r}: use <stride>/<rank> with stride >= 16, rank >= 1")
+    return sel2 == "1", stride_rank
+
+
+K31PF_SEL2, K31PF_TAU = _k31pf_words()
+if K31PF_SEL2 or K31PF_TAU is not None:
+    logger.info("FSTK words: %s=%d %s=%s", _K31PF_SEL2_ENV, int(K31PF_SEL2), _K31PF_TAU_ENV,
+                "%d/%d" % K31PF_TAU if K31PF_TAU is not None else "16/192 (stock)")
+
 
 def _deep_gemm_include() -> tuple[str, bool]:
     """DeepGEMM's header root, and whether the MQA logits kernel sits under legacy/."""
@@ -59,6 +87,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
         cuda_wrappers=[
             ("score", "fstk::FusedIndexerTopK::score"),
             ("select", "fstk::FusedIndexerTopK::select"),
+            ("select2", "fstk::FusedIndexerTopK::select2"),
             ("repair_prep", "fstk::FusedIndexerTopK::repair_prep"),
         ],
         # DeepGEMM's own JIT flags; no fast-math, the bitwise contract depends on it.
@@ -224,8 +253,8 @@ def fused_indexer_topk(
     page_size: int,
     topk: int,
     *,
-    sample_stride: int = 16,
-    rank: int = 192,
+    sample_stride: Optional[int] = None,
+    rank: Optional[int] = None,
     cand_cap: int = 16384,
     keep_all: Optional[int] = None,
     lpt: bool = False,
@@ -234,13 +263,19 @@ def fused_indexer_topk(
     stats: Optional[torch.Tensor] = None,
     cuh_path: Optional[str] = None,
     serving: bool = False,
+    select2: Optional[bool] = None,
 ) -> FusedTopKResult:
     """Exact top-k of every packed row, written to ``out``; no host sync.
 
     ``workspace`` (uint8, at least ``rows * scratch_bytes_per_row + workspace_fixed_bytes``)
     holds every scratch buffer, so a call allocates nothing large. ``stats``: optional
     [NUM_STATS] int64 device counters. ``lpt``: visit q-blocks longest span first (else in
-    order; the kernel deals them out snake-wise either way)."""
+    order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
+    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: the K31PF_FSTK_SEL2 word."""
+    tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
+    sample_stride = tau_sr[0] if sample_stride is None else sample_stride
+    rank = tau_sr[1] if rank is None else rank
+    select2 = K31PF_SEL2 if select2 is None else select2
     dev = q_fp8.device
     ws = _Carver(workspace)
     rows = q_fp8.shape[0]
@@ -287,8 +322,12 @@ def fused_indexer_topk(
     if dst is None:
         dst = torch.empty(rows, topk, device=dev, dtype=torch.int32)
     repair_rows = ws.take((rows,), torch.int32, dev)
-    jit.select(cand_key, cand_count, lengths, row_to_batch, page_table, dst,
-               repair_rows, num_repair, i32, i32, st, page_size, sms, SELECT_KEYS)
+    if select2:
+        jit.select2(cand_key, cand_count, lengths, row_to_batch, page_table, dst, repair_rows, num_repair, st,
+                    page_size, 0)
+    else:
+        jit.select(cand_key, cand_count, lengths, row_to_batch, page_table, dst,
+                   repair_rows, num_repair, i32, i32, st, page_size, sms, SELECT_KEYS)
 
     # Device-side repair of the listed rows (overflowed, or tau too high): rescored by the
     # compacting filter and selected again; three launches that do nothing when the list is empty.
