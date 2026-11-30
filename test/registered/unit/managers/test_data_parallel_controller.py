@@ -31,6 +31,7 @@ from sglang.srt.managers.data_parallel_controller import (
     LoadBalanceMethod,
     WorkerPortHandshake,
 )
+from sglang.srt.managers.dp_session_affinity import DPSessionAffinity
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.runtime_context import get_context
 
@@ -380,6 +381,59 @@ class TestDispatchingWithTrace(CustomTestCase):
                     ctl.dispatching_with_trace.call_args_list,
                     [call(req, refresh_load_budget=False) for req in reqs],
                 )
+
+
+class TestDPSessionAffinity(CustomTestCase):
+    def test_tree_sticks_and_subagents_follow_their_root(self):
+        aff = DPSessionAffinity(num_ranks=4)
+        active = [0, 1, 2, 3]
+        self.assertEqual(aff.choose("a", None, active), 0)
+        self.assertEqual(aff.choose("b", None, active), 1)
+        self.assertEqual(aff.choose("a", None, active), 0)
+        self.assertEqual(aff.choose("a-sub", "a", active), 0)
+        self.assertEqual(aff.choose("a-sub-sub", "a-sub", active), 0)
+        self.assertEqual(aff.tree_counts(), [1, 1, 0, 0])
+
+    def test_new_trees_go_to_the_rank_with_fewest_trees(self):
+        aff = DPSessionAffinity(num_ranks=4)
+        for i in range(8):
+            aff.choose(f"s{i}", None, [0, 1, 2, 3])
+        self.assertEqual(aff.tree_counts(), [2, 2, 2, 2])
+
+    def test_tree_on_an_inactive_rank_moves(self):
+        aff = DPSessionAffinity(num_ranks=2)
+        self.assertEqual(aff.choose("a", None, [0, 1]), 0)
+        self.assertEqual(aff.choose("a", None, [1]), 1)
+        self.assertEqual(aff.tree_counts(), [0, 1])
+
+    def test_request_without_session_is_left_to_the_balancer(self):
+        aff = DPSessionAffinity(num_ranks=2)
+        self.assertIsNone(aff.choose(None, None, [0, 1]))
+        self.assertIsNone(aff.choose("a", None, []))
+
+    def test_oldest_tree_is_forgotten_past_capacity(self):
+        aff = DPSessionAffinity(num_ranks=2, capacity=2)
+        aff.choose("a", None, [0, 1])
+        aff.choose("b", None, [0, 1])
+        aff.choose("c", None, [0, 1])  # forgets "a"
+        self.assertEqual(sum(aff.tree_counts()), 2)
+
+    @patch(
+        "sglang.srt.managers.data_parallel_controller.TokenizedGenerateReqInput",
+        SimpleNamespace,
+    )
+    def test_dispatch_sets_routed_rank_unless_one_is_named(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.refresh_load_budget_on_dispatch = False
+        ctl._session_affinity = DPSessionAffinity(num_ranks=4)
+        ctl.dispatching = MagicMock()
+        reqs = [_req(), _req(), _req(), _req(routed_dp_rank=3)]
+        for r, sid in zip(reqs, ["a", "b", "a", "a"]):
+            r.session_id, r.parent_session_id = sid, None
+        for r in reqs:
+            ctl.dispatching_with_trace(r)
+        self.assertEqual([r.routed_dp_rank for r in reqs], [0, 1, 0, 3])
+        self.assertEqual(ctl.dispatching.call_count, 4)
 
 
 class TestHealthCheckScheduler(CustomTestCase):

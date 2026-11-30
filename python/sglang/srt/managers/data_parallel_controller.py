@@ -50,6 +50,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
+from sglang.srt.managers.dp_session_affinity import (
+    DPSessionAffinity,
+    session_affinity_enabled,
+)
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
@@ -158,6 +162,8 @@ class DPBudget:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    _session_affinity: DPSessionAffinity | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -222,6 +228,8 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        if session_affinity_enabled():
+            self._session_affinity = DPSessionAffinity(get_parallel().num_dp_ranks)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -378,6 +386,14 @@ class DataParallelController:
         if is_health_check:
             self.dispatch_health_check(req)
         else:
+            if (
+                self._session_affinity is not None
+                and isinstance(req, TokenizedGenerateReqInput)
+                and req.routed_dp_rank is None
+            ):
+                req.routed_dp_rank = self._session_affinity.choose(
+                    req.session_id, req.parent_session_id, self._active_workers
+                )
             self.dispatching(req)
         req.time_stats = time_stats
         req.time_stats.set_dp_dispatch_finish_time()
