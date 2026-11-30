@@ -1227,6 +1227,10 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
+        if cand_extend_input_len > _rem_tokens >= self.page_size:
+            # A cut made by the remaining KV must land on a page like any other
+            # cut: the sparse-attention write plan needs whole key groups.
+            _rem_tokens = _rem_tokens // self.page_size * self.page_size
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
