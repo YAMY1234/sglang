@@ -272,7 +272,10 @@ class HybridCacheController(BaseHiCacheController):
 
         self.storage_host_pool = mem_pool_host.anchor_entry.host_pool
         self.kvz_host = hicache_kvz_host.kvz_host_pool(mem_pool_host)
-        if self.kvz_host is not None and tp_group.size() > 1:
+        if (
+            self.kvz_host is not None
+            and torch.distributed.get_world_size(group=tp_group) > 1
+        ):
             # A load the ring refuses is skipped on this rank only.
             raise NotImplementedError(f"{hicache_kvz_host.ENV}: needs TP size 1")
         if startup_storage_backend is not None:
