@@ -66,8 +66,10 @@ def main():
         return records
 
     files = sorted(args.captures.glob(f'*-rank{args.rank}.pt'))
-    expected={(0,564),(44,564),(90,564),(44,504),(44,672)}
-    assert len(files)==5, (args.rank,files)
+    # Native R94 early/middle/late inputs plus R84. The R112 shape is
+    # covered below by extending captured R94 rows, not a native R112 input.
+    expected={(0,564),(44,564),(90,564),(44,504)}
+    assert len(files)==4, (args.rank,files)
     result=dict(rank=args.rank,buckets=buckets,cases=[],passed=False,
                 criterion='baseline and patched operations on identical captured BF16 inputs: bitwise for every output')
     seen=set()
