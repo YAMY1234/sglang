@@ -1,30 +1,42 @@
-"""Unit tests for the nixl_dram HiCache L3 backend's pool registration -- no service, no model loading."""
+"""CPU tests for the nixl_dram HiCache backend -- no service, no model loading."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import ctypes
-import mmap
+import importlib.util
+import itertools
 import os
 import threading
+import time
 import unittest
+from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig, PoolName
-from sglang.srt.mem_cache.storage.nixl_dram.nixl_dram_store import HiCacheNixlDram
+from sglang.srt.environ import EnvBool, envs
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.storage.nixl_dram.nixl_dram_client import (
+    ERR_XFER,
     NixlDramClient,
+    NixlDramConfig,
     NixlDramError,
     NixlTransport,
 )
+from sglang.srt.mem_cache.storage.nixl_dram.nixl_dram_store import HiCacheNixlDram
 from sglang.test.test_utils import CustomTestCase
 
 
-def _store(**extra):
+def _store(*, client=None, **extra):
     config = HiCacheStorageConfig(
         tp_rank=0,
         tp_size=1,
@@ -43,8 +55,9 @@ def _store(**extra):
             **extra,
         },
     )
-    client = mock.Mock()
-    client.register_buffer.return_value = 0
+    if client is None:
+        client = mock.Mock()
+        client.register_buffer.return_value = 0
     return HiCacheNixlDram(config, client=client)
 
 
@@ -278,6 +291,359 @@ class TestNixlDramStaging(CustomTestCase):
         self.assertEqual(client.register_buffer(ph, 4096), 0)
         self.assertEqual(client.transport.local, before)
         self.assertEqual(len(client._host_views), 1)
+
+
+class _RewritePool:
+    page_size = 1
+
+    def __init__(self, parts=1):
+        self.kv_buffer = torch.full((3, parts, 16), 9, dtype=torch.uint8)
+        self.conv_buffer = [None] * (parts - 1)
+
+    def get_page_buffer_meta(self, indices):
+        rows = [part for i in indices.tolist() for part in self.kv_buffer[i]]
+        return [row.data_ptr() for row in rows], [row.numel() for row in rows]
+
+
+class _IndexRpc:
+    """Only replace RPC transport; alloc/exists/commit run the real L3 index."""
+
+    def __init__(self, index):
+        self.index = index
+        self.calls = []
+
+    def call_many(self, requests):
+        replies = {}
+        for service, (request, _) in requests.items():
+            self.calls.append(request)
+            op, keys = request["op"], request["keys"]
+            if op == "exists":
+                reply = {"present": self.index.exists(keys)}
+            elif op == "alloc":
+                reply = {
+                    "addrs": self.index.alloc(
+                        keys,
+                        request["sizes"],
+                        request["token"],
+                        request["lease_s"],
+                        ledger_context=request.get("ledger_context"),
+                    )
+                }
+            elif op == "commit":
+                reply = {
+                    "done": self.index.commit(
+                        request["token"],
+                        keys,
+                        request["ok"],
+                        ledger_context=request.get("ledger_context"),
+                    )
+                }
+            else:
+                raise AssertionError(f"Unexpected RPC: {op}")
+            replies[service] = (reply, None)
+        return replies, {}
+
+
+class _OriginalNixlStore(HiCacheNixlDram):
+    # The served methods before this switch, sharing the very same fake client
+    # and host pools as the new backend. Do not emulate the old pre-filter.
+    batch_set_v1 = MooncakeStore.batch_set_v1
+    batch_set_v2 = MooncakeStore.batch_set_v2
+    _batch_exist = MooncakeStore._batch_exist
+
+
+class TestNixlDramRewriteRefresh(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parents[4] / "scripts/aria-l3/nixl_dram_l3.py"
+        spec = importlib.util.spec_from_file_location("rewrite_l3_helper", path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        cls.SlabIndex = helper.SlabIndex
+
+    def _backend(self, enabled):
+        clock = mock.Mock(return_value=10.0)
+        client = _staged_client(0, pool_bytes=8192)
+        client.cfg = NixlDramConfig(lease_s=60, xfer_timeout_s=1)
+        client.page_units = {}
+        client.name, client.services = "cpu-test", [None]
+        client._seq = itertools.count()
+        client._first = {"put": True}
+        client._timing, client._timing_logged = {}, time.monotonic()
+        client.counters = defaultdict(int)
+        index = self.SlabIndex(0, 8192, 4096, align=16, clock=clock)
+        client.rpc = _IndexRpc(index)
+        with envs.SGLANG_HICACHE_L3_REFRESH_ON_REWRITE.override(enabled):
+            store = _store(client=client)
+        return store, index, clock
+
+    def _seed(self, store, index, keys, sizes, token="seed"):
+        addrs = index.alloc(keys, sizes, token, lease_s=60)
+        self.assertTrue(all(addr >= 0 for addr in addrs))
+        for addr, size in zip(addrs, sizes):
+            ctypes.memset(store.store.transport.base + addr, 7, size)
+        self.assertEqual(
+            index.commit(token, keys, [True] * len(keys)), [True] * len(keys)
+        )
+
+    @staticmethod
+    def _object_bytes(store, index, key):
+        entry = index.entries[key]
+        addr = index.addr(entry)
+        return bytes(store.store.transport.pool[addr : addr + entry.size])
+
+    def _pools(self, store):
+        # Packed KV, scalar indexer, and separate KDA temporal + conv objects.
+        pools = {
+            PoolName.KV: _RewritePool(parts=2),
+            PoolName.INDEXER: _RewritePool(),
+            PoolName.MAMBA: _RewritePool(parts=3),
+        }
+        store.mem_pool_host = pools[PoolName.KV]
+        store.registered_pools = pools
+        for pool in pools.values():
+            buf = pool.kv_buffer
+            store.store.register_buffer(buf.data_ptr(), buf.numel())
+        return pools
+
+    def test_default_off_and_boot_log_on_nonzero_ranks(self):
+        flag = envs.SGLANG_HICACHE_L3_REFRESH_ON_REWRITE
+        self.assertIsInstance(flag, EnvBool)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(flag.name, None)
+            self.assertIs(flag.get(), False)
+        for enabled in (False, True):
+            config = _store().storage_config
+            config.tp_rank, config.tp_size = 2, 4
+            with (
+                self.subTest(enabled=enabled),
+                flag.override(enabled),
+                self.assertLogs(
+                    "sglang.srt.mem_cache.storage.nixl_dram.nixl_dram_store",
+                    level="INFO",
+                ) as logs,
+            ):
+                HiCacheNixlDram(config, client=mock.Mock())
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("tp_rank 2 pp_rank 3/8", logs.output[0])
+            self.assertIn(f"{flag.name}={'on' if enabled else 'off'}", logs.output[0])
+
+    def test_off_has_identical_store_calls_and_results_to_original(self):
+        for version in (1, 2):
+            for keys in (["stored"], ["stored", "missing", "failed"]):
+                with (
+                    self.subTest(version=version, keys=keys),
+                    envs.SGLANG_HICACHE_L3_REFRESH_ON_REWRITE.override(False),
+                ):
+                    store = _store()
+                    self._pools(store)
+                    client = store.store
+                    client.batch_is_exist.side_effect = lambda ks: [
+                        int("stored" in k) for k in ks
+                    ]
+                    client.batch_put_from.side_effect = lambda ks, *args: [
+                        ERR_XFER if "failed" in k else 0 for k in ks
+                    ]
+                    original = _OriginalNixlStore.__new__(_OriginalNixlStore)
+                    original.__dict__.update(store.__dict__)
+                    indices = torch.arange(len(keys))
+                    transfers = [
+                        PoolTransfer(name=name, keys=keys, host_indices=indices)
+                        for name in store.registered_pools
+                    ]
+                    observed = []
+                    for backend in (original, store):
+                        client.reset_mock()
+                        result = (
+                            backend.batch_set_v1(keys, indices)
+                            if version == 1
+                            else backend.batch_set_v2(transfers)
+                        )
+                        observed.append((result, list(client.mock_calls)))
+                    self.assertEqual(observed[0], observed[1])
+                    expected = ["failed" != key for key in keys]
+                    self.assertEqual(
+                        result,
+                        expected
+                        if version == 1
+                        else dict.fromkeys(store.registered_pools, expected),
+                    )
+                    self.assertEqual(client.batch_is_exist.call_count, 1)
+
+    def test_stored_rewrite_refreshes_real_lru_without_transfer(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                store, index, clock = self._backend(True)
+                self._pools(store)
+                key = "org-model_stored_3_k"
+                self._seed(store, index, [key], [32])
+                clock.return_value = 20.0
+                self._seed(store, index, ["newer"], [32], token="newer")
+                entry = index.entries[key]
+                self.assertEqual(list(index.classes[32].lru), [key, "newer"])
+                before = bytes(store.store.transport.pool)
+                clock.return_value = 100.0
+                with mock.patch.object(
+                    store, "_batch_postprocess", wraps=store._batch_postprocess
+                ) as postprocess:
+                    if version == 1:
+                        result = store.batch_set_v1(["stored"], torch.tensor([0]))
+                    else:
+                        result = store.batch_set_v2(
+                            [
+                                PoolTransfer(
+                                    name=PoolName.KV,
+                                    keys=["stored"],
+                                    host_indices=torch.tensor([0]),
+                                )
+                            ]
+                        )[PoolName.KV]
+                self.assertEqual(result, [True])
+                self.assertEqual(postprocess.call_args.args[0], [0])
+                self.assertIs(index.entries[key], entry)
+                self.assertEqual(entry.last, 100.0)
+                self.assertEqual(list(index.classes[32].lru), ["newer", key])
+                self.assertEqual(store.store.transport.posts, [])
+                self.assertEqual(bytes(store.store.transport.pool), before)
+                self.assertEqual([r["op"] for r in store.store.rpc.calls], ["alloc"])
+                self.assertEqual(index.stats["exists_hits"], 1)
+                self.assertEqual(index.stats["puts"], 2)  # seeded objects only
+                self.assertEqual(store.store.counters["put_bytes"], 0)
+                self.assertEqual(store.store.counters["put_skipped"], 1)
+
+    def test_mixed_pools_preserve_missing_writes_commits_and_per_key_results(self):
+        for fail_write in (False, True):
+            with self.subTest(fail_write=fail_write):
+                observed = []
+                # Reuse the same host pointers so the exact transfer descriptors
+                # and commit requests can be compared with the off path.
+                pools = None
+                for enabled in (False, True):
+                    store, index, clock = self._backend(enabled)
+                    if pools is None:
+                        pools = self._pools(store)
+                    else:
+                        store.mem_pool_host = pools[PoolName.KV]
+                        store.registered_pools = pools
+                        for pool in pools.values():
+                            buf = pool.kv_buffer
+                            store.store.register_buffer(buf.data_ptr(), buf.numel())
+                    transfers = [
+                        PoolTransfer(
+                            name=name,
+                            keys=["stored", "missing"],
+                            host_indices=torch.tensor([0, 1]),
+                        )
+                        for name in pools
+                    ]
+                    keys, sizes = [], []
+                    for transfer in transfers:
+                        components, _ = store._get_hybrid_page_component_keys(
+                            transfer.keys, transfer
+                        )
+                        keys.extend(store._tag_keys(components))
+                        sizes.extend(
+                            [32 if transfer.name == PoolName.KV else 16]
+                            * len(components)
+                        )
+                    # Also pre-store just the temporal object of the second KDA
+                    # page: its two missing conv objects must still be written.
+                    stored = [
+                        k for k in keys if "stored" in k or k.endswith("_temporal")
+                    ]
+                    missing = [k for k in keys if k not in stored]
+                    self._seed(
+                        store, index, stored, [sizes[keys.index(k)] for k in stored]
+                    )
+                    stored_bytes = {
+                        k: self._object_bytes(store, index, k) for k in stored
+                    }
+                    clock.return_value = 100.0
+                    if fail_write:
+                        store.store.transport.wait = lambda posted, deadline: "ERR"
+                    with mock.patch.object(
+                        store, "_batch_postprocess", wraps=store._batch_postprocess
+                    ) as postprocess:
+                        result = store.batch_set_v2(transfers)
+                    raw_results = [call.args[0] for call in postprocess.call_args_list]
+                    calls = store.store.rpc.calls
+                    self.assertEqual(
+                        [r["op"] for r in calls],
+                        ["alloc", "commit"]
+                        if enabled
+                        else ["exists", "alloc", "commit"],
+                    )
+                    alloc = next(r for r in calls if r["op"] == "alloc")
+                    self.assertEqual(alloc["keys"], keys if enabled else missing)
+                    commit = next(r for r in calls if r["op"] == "commit")
+                    self.assertEqual(commit["keys"], missing)
+                    self.assertEqual(commit["ok"], [not fail_write] * len(missing))
+                    for k in stored:
+                        entry = index.entries[k]
+                        self.assertEqual(entry.last, 100.0 if enabled else 10.0)
+                        self.assertEqual(
+                            self._object_bytes(store, index, k), stored_bytes[k]
+                        )
+                    for k in missing:
+                        self.assertEqual(k in index.entries, not fail_write)
+                        if not fail_write:
+                            entry = index.entries[k]
+                            self.assertTrue(entry.committed)
+                            self.assertEqual(
+                                self._object_bytes(store, index, k),
+                                bytes([9]) * entry.size,
+                            )
+                    expected = dict.fromkeys(pools, [True, not fail_write])
+                    self.assertEqual(result, expected)
+                    self.assertEqual(
+                        index.stats["exists_hits"], len(stored) if enabled else 0
+                    )
+                    observed.append(
+                        (result, raw_results, store.store.transport.posts, commit)
+                    )
+                self.assertEqual(observed[0], observed[1])
+
+    def test_queries_are_real_during_and_after_a_failed_put(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                store, index, clock = self._backend(True)
+                self._pools(store)
+                key = "org-model_stored_3_k"
+                self._seed(store, index, [key], [32])
+                clock.return_value = 100.0
+                queried = []
+
+                def failed_put(*args, **kwargs):
+                    reader = threading.Thread(
+                        target=lambda: queried.append(
+                            store._batch_exist([key, "absent"])
+                        )
+                    )
+                    reader.start()
+                    reader.join()
+                    raise RuntimeError("injected put failure")
+
+                with (
+                    mock.patch.object(
+                        store, "_put_batch_zero_copy_impl", side_effect=failed_put
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "injected put failure"),
+                ):
+                    if version == 1:
+                        store.batch_set_v1(["stored"], torch.tensor([0]))
+                    else:
+                        store.batch_set_v2(
+                            [
+                                PoolTransfer(
+                                    name=PoolName.KV,
+                                    keys=["stored"],
+                                    host_indices=torch.tensor([0]),
+                                )
+                            ]
+                        )
+                self.assertEqual(queried, [[1, 0]])
+                self.assertEqual(store._batch_exist([key, "absent"]), [1, 0])
+                self.assertEqual(index.entries[key].last, 10.0)
 
 
 if __name__ == "__main__":

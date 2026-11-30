@@ -13,8 +13,11 @@ from typing import Any, List, Optional, Sequence
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    HiCacheStorageExtraInfo,
+    PoolTransfer,
     SidecarPoolSpec,
     disabled_l3_layout,
 )
@@ -45,6 +48,8 @@ class HiCacheNixlDram(MooncakeStore):
         self.config = NixlDramConfig.load(extra_config)
         self.store = client if client is not None else NixlDramClient(self.config)
         self._write_ledger = threading.local()
+        self._refresh_on_rewrite = envs.SGLANG_HICACHE_L3_REFRESH_ON_REWRITE.get()
+        self._rewrite_context = threading.local()
 
         self._replicate_config_cls = None
         self._supports_group_ids = False
@@ -109,13 +114,54 @@ class HiCacheNixlDram(MooncakeStore):
         self.prefetch_pgs, self.backup_pgs = [], []
         self.prefetch_bandwidth, self.backup_bandwidth = [], []
         logger.info(
-            "HiCache NIXL DRAM L3 backend: tp_rank %d pp_rank %d/%d, key prefix %s, MLA %s",
+            "HiCache NIXL DRAM L3 backend: tp_rank %d pp_rank %d/%d, key prefix %s, MLA %s, "
+            "SGLANG_HICACHE_L3_REFRESH_ON_REWRITE=%s",
             self.local_rank,
             self.pp_rank,
             self.pp_size,
             self.config_prefix,
             self.is_mla_backend,
+            "on" if self._refresh_on_rewrite else "off",
         )
+
+    @contextmanager
+    def _refresh_rewrites(self):
+        # Existence queries may run concurrently with write-behind. Only this
+        # thread's put pre-filter is bypassed, never a reader's hit query.
+        previous = getattr(self._rewrite_context, "active", False)
+        self._rewrite_context.active = True
+        try:
+            yield
+        finally:
+            self._rewrite_context.active = previous
+
+    def _batch_exist(self, key_strs: List[str]) -> List[int]:
+        if self._refresh_on_rewrite and getattr(self._rewrite_context, "active", False):
+            # Send every object to alloc. EXISTS touches its LRU/last timestamp
+            # and the client returns success without a transfer or commit.
+            return [0] * len(key_strs)
+        return super()._batch_exist(key_strs)
+
+    def batch_set_v1(
+        self,
+        keys: List[str],
+        host_indices: torch.Tensor,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        if not self._refresh_on_rewrite:
+            return super().batch_set_v1(keys, host_indices, extra_info)
+        with self._refresh_rewrites():
+            return super().batch_set_v1(keys, host_indices, extra_info)
+
+    def batch_set_v2(
+        self,
+        transfers: List[PoolTransfer],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> dict:
+        if not self._refresh_on_rewrite:
+            return super().batch_set_v2(transfers, extra_info)
+        with self._refresh_rewrites():
+            return super().batch_set_v2(transfers, extra_info)
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._set_page_units(mem_pool_host)
