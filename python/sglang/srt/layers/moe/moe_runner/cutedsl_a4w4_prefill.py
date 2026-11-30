@@ -8,6 +8,7 @@ GEMM alphas. Tokens and the FC1 output are quantized to NVFP4 with global scale 
 from __future__ import annotations
 
 import logging
+import os
 
 import msgspec
 import torch
@@ -109,7 +110,7 @@ def prepare_weights(
     sf13, g13 = _nvfp4_scales(w13, s13)
     sf2, g2 = _nvfp4_scales(w2, s2)
     rows = _up_gate_interleave_rows(inter, w13.device)
-    return CuteDslA4W4Weights(
+    weights = CuteDslA4W4Weights(
         w13=w13.view(torch.uint8).index_select(1, rows),
         w13_sf=_mma_sf(sf13.index_select(1, rows), e, two_i, hidden),
         w1_alpha=torch.exp2(g13.to(torch.float32)),
@@ -123,6 +124,7 @@ def prepare_weights(
         beta=float(beta),
         lbeta=float(lbeta),
     )
+    return _dl_localize(weights) if _DL is not None else weights
 
 
 class _TacticTable(msgspec.Struct, frozen=True, kw_only=True):
@@ -258,6 +260,8 @@ def run(
     p = _extract_tactic_params(tactic)
     tile, e = p["tile_size"], weights.num_experts
     ws = _get_workspace(weights, top_k)
+    if _DL is not None and _dl_split_ok(weights, num_tokens):
+        return _dl_run(weights, x, topk_ids, topk_weights, output, p, ws)
     num_tiles = get_max_num_tiles(num_tokens, top_k, e, tile)
     permuted = get_max_num_permuted_tokens(num_tokens, top_k, e, tile)
     x_fp4, x_sf = _quantize_tokens(weights, x)
@@ -370,3 +374,849 @@ def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) ->
         _table.max_tokens,
         workspace_bytes / 1e9,
     )
+    if _DL is not None:
+        _dl_engage(weights, top_k)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# K31PF_A4W4_DIELOC: die-local expert weights for this path on a GPU with two locality domains (VR200).
+# Word: unset, "" or "0" -> off: nothing below runs and the file behaves as before. "1" -> on for calls of >= 8192 tokens;
+# an integer N >= 2 -> on for calls of >= N tokens.
+# On:
+# - prepare_weights homes experts [0, E/2) of w13 / w13_sf / w2 / w2_sf on locality domain 0 and [E/2, E) on domain 1. Each
+#   tensor is one virtual range stitched from two localized cuMemCreate allocations, so the full tensors, the parameters the
+#   caller keeps and every other path (autotune, untuned sizes) are unchanged.
+# - Memory: one layer at a time. Before a layer's allocations the caching allocator's free blocks go back to the driver
+#   (cuMemCreate cannot use them); when that frees memory, the next cuMemCreate waits _DL_SCRUB_WAIT_S, because freed
+#   memory is not reusable by a localized allocation right away and one created at once left device memory held outside
+#   torch for the life of the process. The copy checks read the bytes in 32 MiB chunks, so the word adds no transient
+#   beyond the layer's own localized copy; the caller then drops the layer's ordinary copy.
+# - ensure_tuned (once a process) creates one green context per domain (cuDevSmResourceSplit, LD flag + BACKFILL, half the SMs
+#   each), checks the two partitions on their SM ids, adds a second sort / FC1 workspace and compiles the per-partition kernels.
+# - run() splits a tuned call into two half-expert calls (FlashInfer's EP offset): token quantize, output memset and both halves'
+#   moe_sort on the current stream (the routing kernel is a whole-GPU cooperative launch), then each half's GEMM1 + GEMM2 on its
+#   own die's green stream with the persistent grid sized for the partition, adding atomically into the one output; events fork
+#   and join the streams. Calls below the row threshold, untuned sizes, CUDA graph capture and declined setups take the code
+#   above on the same weights.
+# - Decline: the first failure frees what that layer's attempt allocated, returns that layer's ordinary weights and turns
+#   the split off for the process (the second workspace is released). Layers localized before it keep their localized
+#   copy (their ordinary copy is already gone) and take the code above on it.
+# Needs nvcc (CUDA_HOME or PATH) at the first call: a small driver-API shim is compiled once into $K31PF_A4W4_DIELOC_CACHE
+# (default <tmp>/k31pf_dieloc).
+# Log lines: 'K31PF_A4W4_DIELOC weights' per layer (free GiB before and after, release waits so far), 'K31PF_A4W4_DIELOC on'
+# once, 'K31PF_A4W4_DIELOC call' and 'K31PF_A4W4_DIELOC fallback' on counts 1-3 and then powers of 2,
+# 'K31PF_A4W4_DIELOC DECLINED' once with the reason, the free GiB before and after the failed attempt and torch's reserved /
+# allocated GiB, and on a declined rank 'K31PF_A4W4_DIELOC declined-rank memory' once at its first tuned setup (before the
+# KV pool is sized).
+# Sync: no new device-side synchronization; fork / join is stream and event ordering only (record + wait), and each half's
+# sort / FC1 workspace is rewritten on the current stream only after that stream has waited on the half's previous join.
+# ---------------------------------------------------------------------------------------------------------------------
+_DL_ENV = "K31PF_A4W4_DIELOC"
+_DL_DEFAULT_MIN_ROWS = 8192
+_DL_FIELDS = ("w13", "w13_sf", "w2", "w2_sf")
+_DL_HALF_FIELDS = ("w13", "w13_sf", "w1_alpha", "w2", "w2_sf", "w2_alpha")
+_DL_CHUNK = 1 << 25  # bytes a chunk for the copy checks (its int64 cast is 256 MiB)
+_DL_SCRUB_WAIT_S = 0.5  # seconds to wait after a cache release that freed memory, before the next localized cuMemCreate
+
+
+def _dl_parse():
+    value = os.environ.get(_DL_ENV, "").strip()
+    if value in ("", "0"):
+        return None
+    rows = int(value)
+    if rows < 1:
+        raise ValueError(f"{_DL_ENV}={value!r}: expected 0, 1 or a minimum token count")
+    return {"min_rows": _DL_DEFAULT_MIN_ROWS if rows == 1 else rows}
+
+
+_DL = _dl_parse()
+_DL_STATE = {
+    "lib": None,
+    "dev": None,
+    "declined": None,
+    "ready": False,
+    "die": False,
+    "calls": 0,
+    "fallbacks": {},
+    "layers": 0,
+    "loc_bytes": 0,
+    "misplaced": 0,
+    "waits": 0,
+    "halves": {},
+    "rank": None,
+}
+
+_DL_SHIM_SRC = r"""
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cstring>
+
+static CUdevice g_dev;
+static int g_ord = 0;
+static CUgreenCtx g_g[2];
+static CUcontext g_gc[2];
+static CUstream g_s[2];
+
+__global__ void k_smid(unsigned* bm) {
+    unsigned s;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(s));
+    if (threadIdx.x == 0 && s < 2048) atomicOr(&bm[s / 32], 1u << (s % 32));
+}
+
+static void prop_ld(CUmemAllocationProp* p, int ld) {
+    memset(p, 0, sizeof(*p));
+    p->type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p->location.type = CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN;
+    p->location.localized.deviceId = (unsigned char)g_ord;
+    p->location.localized.localityDomainId = (unsigned char)ld;
+}
+
+static void stitch_undo(CUdeviceptr va, size_t total, size_t cut, CUmemGenericAllocationHandle h0,
+                        CUmemGenericAllocationHandle h1, int m0, int m1) {
+    if (m1) cuMemUnmap(va + cut, total - cut);
+    if (m0) cuMemUnmap(va, cut);
+    if (h1) cuMemRelease(h1);
+    if (h0) cuMemRelease(h0);
+    if (va) cuMemAddressFree(va, total);
+}
+
+extern "C" {
+
+int dl_init(int ordinal) {
+    CUresult r = cuInit(0);
+    if (r != CUDA_SUCCESS) return 10000 + (int)r;
+    g_ord = ordinal;
+    return (int)cuDeviceGet(&g_dev, ordinal);
+}
+
+// One green context per locality domain: LD flag + BACKFILL to smcount SMs each; a non-blocking stream in each.
+int dl_split(unsigned smcount, unsigned cos, unsigned* n_out, unsigned* dev_sm) {
+    CUdevResource in;
+    CUresult r = cuDeviceGetDevResource(g_dev, &in, CU_DEV_RESOURCE_TYPE_SM);
+    if (r != CUDA_SUCCESS) return 1000 + (int)r;
+    *dev_sm = in.sm.smCount;
+    CU_DEV_SM_RESOURCE_GROUP_PARAMS gp[2];
+    memset(gp, 0, sizeof(gp));
+    for (int d = 0; d < 2; d++) {
+        gp[d].smCount = smcount;
+        gp[d].coscheduledSmCount = cos;
+        gp[d].flags = CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID | CU_DEV_SM_RESOURCE_GROUP_BACKFILL;
+        gp[d].localityDomainId = d;
+    }
+    CUdevResource res[2], rem;
+    memset(res, 0, sizeof(res));
+    memset(&rem, 0, sizeof(rem));
+    r = cuDevSmResourceSplit(res, 2, &in, &rem, 0, gp);
+    if (r != CUDA_SUCCESS) return 2000 + (int)r;
+    for (int d = 0; d < 2; d++) {
+        CUdevResourceDesc desc;
+        r = cuDevResourceGenerateDesc(&desc, &res[d], 1);
+        if (r != CUDA_SUCCESS) return 3000 + (int)r;
+        r = cuGreenCtxCreate(&g_g[d], desc, g_dev, CU_GREEN_CTX_DEFAULT_STREAM);
+        if (r != CUDA_SUCCESS) return 4000 + (int)r;
+        r = cuGreenCtxStreamCreate(&g_s[d], g_g[d], CU_STREAM_NON_BLOCKING, 0);
+        if (r != CUDA_SUCCESS) return 5000 + (int)r;
+        r = cuCtxFromGreenCtx(&g_gc[d], g_g[d]);
+        if (r != CUDA_SUCCESS) return 6000 + (int)r;
+        n_out[d] = res[d].sm.smCount;
+    }
+    return 0;
+}
+
+unsigned long long dl_stream(int d) { return (unsigned long long)g_s[d]; }
+
+// d = -1: event in the current context; d = 0 / 1: event created inside green context d.
+int dl_event(int d, unsigned long long* ev) {
+    CUresult r;
+    if (d >= 0) {
+        r = cuCtxPushCurrent(g_gc[d]);
+        if (r != CUDA_SUCCESS) return 7000 + (int)r;
+    }
+    CUevent e = nullptr;
+    r = cuEventCreate(&e, CU_EVENT_DISABLE_TIMING);
+    if (d >= 0) {
+        CUcontext c;
+        cuCtxPopCurrent(&c);
+    }
+    *ev = (unsigned long long)e;
+    return (int)r;
+}
+
+int dl_record(unsigned long long ev, unsigned long long s) { return (int)cuEventRecord((CUevent)ev, (CUstream)s); }
+
+int dl_wait(unsigned long long s, unsigned long long ev) { return (int)cuStreamWaitEvent((CUstream)s, (CUevent)ev, 0); }
+
+// One virtual range of round_up(bytes) whose first `cut` bytes (cut_hint rounded to the granularity) live on LD 0 and the
+// rest on LD 1. ords: LD ordinal of the first byte, the last byte before the cut, the cut, and the last byte.
+int dl_stitch(unsigned long long bytes, unsigned long long cut_hint, unsigned long long* va_out,
+              unsigned long long* total_out, unsigned long long* cut_out, int* ords) {
+    CUmemAllocationProp p0, p1;
+    prop_ld(&p0, 0);
+    prop_ld(&p1, 1);
+    size_t g0 = 0, g1 = 0;
+    CUresult r = cuMemGetAllocationGranularity(&g0, &p0, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+    if (r != CUDA_SUCCESS || g0 == 0) return 8000 + (int)r;
+    r = cuMemGetAllocationGranularity(&g1, &p1, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+    if (r != CUDA_SUCCESS || g1 == 0) return 8050 + (int)r;
+    size_t gr = g0 > g1 ? g0 : g1;
+    size_t total = (size_t)((bytes + gr - 1) / gr * gr);
+    if (total < 2 * gr) total = 2 * gr;
+    size_t cut = (size_t)((cut_hint + gr / 2) / gr * gr);
+    if (cut < gr) cut = gr;
+    if (cut > total - gr) cut = total - gr;
+    CUdeviceptr va = 0;
+    r = cuMemAddressReserve(&va, total, 0, 0, 0);
+    if (r != CUDA_SUCCESS) return 8100 + (int)r;
+    CUmemGenericAllocationHandle h0 = 0, h1 = 0;
+    r = cuMemCreate(&h0, cut, &p0, 0);
+    if (r != CUDA_SUCCESS) { stitch_undo(va, total, cut, 0, 0, 0, 0); return 8200 + (int)r; }
+    r = cuMemCreate(&h1, total - cut, &p1, 0);
+    if (r != CUDA_SUCCESS) { stitch_undo(va, total, cut, h0, 0, 0, 0); return 8300 + (int)r; }
+    r = cuMemMap(va, cut, 0, h0, 0);
+    if (r != CUDA_SUCCESS) { stitch_undo(va, total, cut, h0, h1, 0, 0); return 8400 + (int)r; }
+    r = cuMemMap(va + cut, total - cut, 0, h1, 0);
+    if (r != CUDA_SUCCESS) { stitch_undo(va, total, cut, h0, h1, 1, 0); return 8500 + (int)r; }
+    CUmemAccessDesc ad;
+    memset(&ad, 0, sizeof(ad));
+    ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    ad.location.id = g_ord;
+    ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    r = cuMemSetAccess(va, total, &ad, 1);
+    if (r != CUDA_SUCCESS) { stitch_undo(va, total, cut, h0, h1, 1, 1); return 8600 + (int)r; }
+    // The mappings keep the memory alive; releasing the handles makes an unmap free it.
+    cuMemRelease(h0);
+    cuMemRelease(h1);
+    CUdeviceptr at[4] = {va, va + cut - 1, va + cut, va + total - 1};
+    for (int i = 0; i < 4; i++) {
+        int o = -99;
+        cuPointerGetAttribute(&o, CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL, at[i]);
+        ords[i] = o;
+    }
+    *va_out = (unsigned long long)va;
+    *total_out = (unsigned long long)total;
+    *cut_out = (unsigned long long)cut;
+    return 0;
+}
+
+int dl_unstitch(unsigned long long va, unsigned long long total, unsigned long long cut) {
+    CUresult r0 = cuMemUnmap((CUdeviceptr)va, (size_t)cut);
+    CUresult r1 = cuMemUnmap((CUdeviceptr)va + cut, (size_t)(total - cut));
+    CUresult r2 = cuMemAddressFree((CUdeviceptr)va, (size_t)total);
+    return (int)(r0 ? r0 : (r1 ? r1 : r2));
+}
+
+// bm: 64 x u32 zeroed by the caller (2048 SM bits). Launches on green stream d with green context d current, then syncs it.
+int dl_smids(int d, unsigned long long bm) {
+    CUresult r = cuCtxPushCurrent(g_gc[d]);
+    if (r != CUDA_SUCCESS) return 9000 + (int)r;
+    k_smid<<<8192, 32, 0, (cudaStream_t)g_s[d]>>>((unsigned*)bm);
+    int e = (int)cudaGetLastError();
+    CUresult rs = cuStreamSynchronize(g_s[d]);
+    CUcontext c;
+    cuCtxPopCurrent(&c);
+    if (e != 0) return 9100 + e;
+    return rs == CUDA_SUCCESS ? 0 : 9200 + (int)rs;
+}
+
+}  // extern "C"
+"""
+
+
+class _DlCai:
+    """A raw device range as a uint8 array for torch.as_tensor (no copy; the range is never freed)."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "strides": None,
+            "version": 2,
+        }
+
+
+def _dl_rank() -> int:
+    if _DL_STATE["rank"] is None:
+        rank = -1
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                rank = torch.distributed.get_rank()
+        except Exception:  # noqa: BLE001
+            rank = -1
+        _DL_STATE["rank"] = rank
+    return _DL_STATE["rank"]
+
+
+def _dl_mem_gb() -> tuple:
+    try:
+        return (torch.cuda.memory_reserved() / 2**30, torch.cuda.memory_allocated() / 2**30)
+    except Exception:  # noqa: BLE001
+        return (-1.0, -1.0)
+
+
+def _dl_decline(reason: str, free_gb=(-1.0, -1.0)) -> None:
+    st = _DL_STATE
+    if st["declined"] is None:
+        st["declined"] = reason
+        st["ready"] = False
+        st.pop("ws1", None)
+        logger.warning(
+            "K31PF_A4W4_DIELOC DECLINED rank=%d reason=%s free_gb_before=%.2f free_gb_after=%.2f layers_localized=%d "
+            "torch_reserved_gb=%.2f torch_allocated_gb=%.2f (calls take the served path)",
+            _dl_rank(),
+            reason[:400],
+            free_gb[0],
+            free_gb[1],
+            st["layers"],
+            *_dl_mem_gb(),
+        )
+
+
+def _dl_ck(rc: int, what: str) -> None:
+    if rc != 0:
+        raise RuntimeError(f"K31PF_A4W4_DIELOC {what}: CUDA driver rc {rc}")
+
+
+def _dl_free_gb() -> float:
+    try:
+        return torch.cuda.mem_get_info()[0] / 2**30
+    except Exception:  # noqa: BLE001
+        return -1.0
+
+
+def _dl_release_cache() -> None:
+    """Hand the caching allocator's free blocks back to the driver: cuMemCreate cannot use memory torch keeps cached. When
+    that frees memory, wait before the next localized cuMemCreate: one created right after a large free left device memory
+    held outside torch for the life of the process, and a 0.5 s wait avoided it."""
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_reserved()
+    torch.cuda.empty_cache()
+    if _DL_SCRUB_WAIT_S > 0 and torch.cuda.memory_reserved() < held:
+        import time
+
+        time.sleep(_DL_SCRUB_WAIT_S)
+        _DL_STATE["waits"] += 1
+
+
+def _dl_bsum(u8: torch.Tensor) -> int:
+    """Byte sum of a flat uint8 tensor in chunks. A whole-tensor sum(dtype=int64) first casts the whole tensor to int64
+    (8 bytes a byte)."""
+    acc = torch.zeros((), dtype=torch.int64, device=u8.device)
+    for i in range(0, u8.numel(), _DL_CHUNK):
+        acc += u8[i : i + _DL_CHUNK].sum(dtype=torch.int64)
+    return int(acc)
+
+
+def _dl_bequal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Bytewise equality of two flat uint8 tensors in chunks (torch.equal makes a full-size bool tensor)."""
+    if a.numel() != b.numel():
+        return False
+    bad = torch.zeros((), dtype=torch.bool, device=a.device)
+    for i in range(0, a.numel(), _DL_CHUNK):
+        bad |= torch.ne(a[i : i + _DL_CHUNK], b[i : i + _DL_CHUNK]).any()
+    return not bool(bad)
+
+
+def _dl_lib():
+    """Build (once per shim source and arch, shared by the processes of a node) and load the driver-API shim."""
+    st = _DL_STATE
+    if st["lib"] is not None:
+        return st["lib"]
+    import ctypes
+    import hashlib
+    import shutil
+    import subprocess
+    import tempfile
+
+    dev = torch.cuda.current_device()
+    cc = torch.cuda.get_device_capability(dev)
+    key = hashlib.md5(f"{_DL_SHIM_SRC}|{cc[0]}{cc[1]}".encode()).hexdigest()[:16]
+    cache = os.environ.get("K31PF_A4W4_DIELOC_CACHE") or os.path.join(
+        tempfile.gettempdir(), "k31pf_dieloc"
+    )
+    os.makedirs(cache, exist_ok=True)
+    so = os.path.join(cache, f"dl_shim_{key}.so")
+    if not os.path.exists(so):
+        home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+        nvcc = next(
+            (
+                c
+                for c in (os.path.join(home, "bin", "nvcc"), shutil.which("nvcc") or "")
+                if c and os.path.exists(c)
+            ),
+            None,
+        )
+        if nvcc is None:
+            raise RuntimeError(f"no nvcc (CUDA_HOME={home}, PATH)")
+        stubs = [
+            d
+            for d in (
+                os.path.join(home, "lib64", "stubs"),
+                os.path.join(home, "targets", "sbsa-linux", "lib", "stubs"),
+                "/usr/local/cuda/lib64/stubs",
+            )
+            if os.path.isdir(d)
+        ]
+        src = os.path.join(cache, f"dl_shim_{key}.{os.getpid()}.cu")
+        tmp = os.path.join(cache, f"dl_shim_{key}.{os.getpid()}.tmp.so")
+        with open(src, "w") as f:
+            f.write(_DL_SHIM_SRC)
+        errors = []
+        for gen in (
+            f"arch=compute_{cc[0]}{cc[1]}a,code=sm_{cc[0]}{cc[1]}a",
+            "arch=compute_100,code=compute_100",
+        ):
+            cmd = [nvcc, "-O2", "-std=c++17", "-shared", "-Xcompiler", "-fPIC", "-gencode", gen, "-o", tmp, src]
+            cmd += sum((["-L", d] for d in stubs), []) + ["-lcuda"]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                os.replace(tmp, so)
+                break
+            errors.append(r.stderr[-300:])
+        else:
+            raise RuntimeError(f"shim build failed: {errors}")
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+    lib = ctypes.CDLL(so)
+    u64, cuint, cint = ctypes.c_ulonglong, ctypes.c_uint, ctypes.c_int
+    lib.dl_init.argtypes = [cint]
+    lib.dl_split.argtypes = [cuint, cuint, ctypes.POINTER(cuint), ctypes.POINTER(cuint)]
+    lib.dl_stream.argtypes = [cint]
+    lib.dl_stream.restype = u64
+    lib.dl_event.argtypes = [cint, ctypes.POINTER(u64)]
+    lib.dl_record.argtypes = [u64, u64]
+    lib.dl_wait.argtypes = [u64, u64]
+    lib.dl_stitch.argtypes = [u64, u64, ctypes.POINTER(u64), ctypes.POINTER(u64), ctypes.POINTER(u64), ctypes.POINTER(cint)]
+    lib.dl_unstitch.argtypes = [u64, u64, u64]
+    lib.dl_smids.argtypes = [cint, u64]
+    _dl_ck(lib.dl_init(dev), "cuInit / cuDeviceGet")
+    st["lib"], st["dev"] = lib, dev
+    return lib
+
+
+def _dl_stitch_copy(t: torch.Tensor, num_experts: int, tag: str):
+    """Copy a dense expert-major tensor into a stitched range: experts [0, E/2) on LD 0, [E/2, E) on LD 1."""
+    import ctypes
+
+    lib = _dl_lib()
+    if t.device.index != _DL_STATE["dev"]:
+        raise RuntimeError(f"{tag}: tensor on cuda:{t.device.index}, shim on cuda:{_DL_STATE['dev']}")
+    es = t.element_size()
+    nb = t.untyped_storage().nbytes()
+    if t.storage_offset() != 0 or t.numel() * es != nb or num_experts % 2 or nb % num_experts:
+        raise RuntimeError(f"{tag}: not a dense expert-major tensor ({tuple(t.shape)}, {nb} B)")
+    half_bytes = nb // num_experts * (num_experts // 2)
+    va, total, cut = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    ords = (ctypes.c_int * 4)()
+    args = (nb, half_bytes, ctypes.byref(va), ctypes.byref(total), ctypes.byref(cut), ords)
+    rc = lib.dl_stitch(*args)
+    if rc in (8202, 8302):  # cuMemCreate out of memory on either half: free the cache and try once more
+        _dl_release_cache()
+        rc = lib.dl_stitch(*args)
+    _dl_ck(rc, f"dl_stitch {tag}")
+    rec = {"tag": tag, "va": va.value, "total": total.value, "cut": cut.value, "nb": nb, "ords": list(ords)}
+    try:
+        base = torch.as_tensor(_DlCai(va.value, nb), device=t.device)
+        if base.data_ptr() != va.value:
+            raise RuntimeError(f"{tag}: as_tensor did not alias the stitched range")
+        flat = torch.as_strided(t, (nb // es,), (1,), 0).view(torch.uint8)
+        base.copy_(flat)
+        rec["sum"] = _dl_bsum(flat)
+        rec["copy_ok"] = _dl_bequal(base, flat) and _dl_bsum(base) == rec["sum"]
+    except Exception:
+        lib.dl_unstitch(va.value, total.value, cut.value)
+        raise
+    rec["base"] = base
+    rec["misplaced"] = abs(cut.value - half_bytes)
+    return torch.as_strided(base.view(t.dtype), t.size(), t.stride(), 0), rec
+
+
+def _dl_localize(weights: CuteDslA4W4Weights) -> CuteDslA4W4Weights:
+    st = _DL_STATE
+    if st["declined"] is not None:
+        return weights
+    _dl_release_cache()
+    free0 = _dl_free_gb()
+    recs, new = [], {}
+    try:
+        for f in _DL_FIELDS:
+            new[f], rec = _dl_stitch_copy(getattr(weights, f), weights.num_experts, f)
+            recs.append(rec)
+        bad = [r["tag"] for r in recs if not r["copy_ok"] or r["ords"] != [0, 0, 1, 1]]
+        if bad:
+            raise RuntimeError(f"placement or copy check failed: {[(r['tag'], r['ords'], r['copy_ok']) for r in recs]}")
+    except Exception as e:  # noqa: BLE001
+        for r in recs:
+            st["lib"].dl_unstitch(r["va"], r["total"], r["cut"])
+        recs = new = None  # views of the freed ranges
+        _dl_release_cache()
+        _dl_decline(f"localize: {type(e).__name__}: {e}", (free0, _dl_free_gb()))
+        return weights
+    out = msgspec.structs.replace(weights, **new)
+    st["halves"][out.w13.data_ptr()] = {"recs": recs, "views": None}
+    st["layers"] += 1
+    st["loc_bytes"] += sum(r["nb"] for r in recs)
+    st["misplaced"] += sum(r["misplaced"] for r in recs)
+    frees = torch.cuda.memory_stats().get("num_device_free", -1)
+    logger.info(
+        "K31PF_A4W4_DIELOC weights rank=%d layer_index=%d experts=%d gb=%.3f lds=%s misplaced_bytes=%d copy_ok=1 "
+        "torch_device_frees=%d free_gb_before=%.2f free_gb_after=%.2f scrub_waits=%d",
+        _dl_rank(),
+        st["layers"],
+        weights.num_experts,
+        sum(r["nb"] for r in recs) / 1e9,
+        [r["ords"] for r in recs],
+        sum(r["misplaced"] for r in recs),
+        frees,
+        free0,
+        _dl_free_gb(),
+        st["waits"],
+    )
+    return out
+
+
+def _dl_narrow(t: torch.Tensor, num_experts: int, start: int, length: int) -> torch.Tensor:
+    """Experts [start, start + length) of t: its expert dim is the dim of size E with the largest stride."""
+    dims = [d for d in range(t.dim()) if t.size(d) == num_experts]
+    if not dims:
+        raise RuntimeError(f"no expert dim of size {num_experts} in {tuple(t.shape)}")
+    dim = max(dims, key=lambda d: t.stride(d))
+    return t.narrow(dim, start, length)
+
+
+def _dl_halves(weights: CuteDslA4W4Weights):
+    """Per-half views of a localized struct; on first use, the guard that the stitched bytes still sum as copied
+    (a pending scrub of freed memory can zero a newly created localized allocation)."""
+    ent = _DL_STATE["halves"].get(weights.w13.data_ptr())
+    if ent is None:
+        return None
+    if ent["views"] is None:
+        bad = [r["tag"] for r in ent["recs"] if _dl_bsum(r["base"]) != r["sum"]]
+        if bad:
+            raise RuntimeError(
+                f"K31PF_A4W4_DIELOC: localized weight bytes changed after load ({bad}); refusing to serve them"
+            )
+        e, h = weights.num_experts, weights.num_experts // 2
+        ent["views"] = [
+            {f: _dl_narrow(getattr(weights, f), e, i * h, h) for f in _DL_HALF_FIELDS} for i in (0, 1)
+        ]
+    return ent["views"]
+
+
+def _dl_check_all() -> list:
+    """Tags of localized tensors whose byte sum changed since the copy (empty list = all unchanged)."""
+    bad = []
+    for ent in _DL_STATE["halves"].values():
+        bad += [r["tag"] for r in ent["recs"] if _dl_bsum(r["base"]) != r["sum"]]
+    return bad
+
+
+def _dl_note(kind: str, count: int, fmt: str, *args) -> None:
+    if count <= 3 or (count & (count - 1)) == 0:
+        logger.info("K31PF_A4W4_DIELOC %s rank=%d " + fmt, kind, _dl_rank(), *args)
+
+
+def _dl_split_ok(weights: CuteDslA4W4Weights, num_tokens: int) -> bool:
+    st = _DL_STATE
+    if st["declined"] is not None:
+        reason = "declined"
+    elif not st["ready"]:
+        reason = "not_ready"
+    elif num_tokens < _DL["min_rows"]:
+        reason = "rows"
+    elif torch.cuda.is_current_stream_capturing():
+        reason = "capture"
+    elif weights.w13.data_ptr() not in st["halves"]:
+        reason = "not_localized"
+    else:
+        return True
+    n = st["fallbacks"][reason] = st["fallbacks"].get(reason, 0) + 1
+    _dl_note("fallback", n, "reason=%s rows=%d count=%d", reason, num_tokens, n)
+    return False
+
+
+def _dl_workspace(weights: CuteDslA4W4Weights, top_k: int) -> _Workspace:
+    """A second workspace for half 1, sized as _get_workspace sizes this process's (half 0 uses that one)."""
+    from flashinfer.fused_moe.cute_dsl.moe_utils import (
+        get_max_num_permuted_tokens,
+        get_max_num_tiles,
+    )
+
+    assert _table is not None
+    e, t = weights.num_experts, _table.max_tokens
+    tiles = {s for s, _, _ in _table.tactics.values()}
+    num_tiles = max(get_max_num_tiles(t, top_k, e, s) for s in tiles)
+    permuted = max(get_max_num_permuted_tokens(t, top_k, e, s) for s in tiles)
+    new = lambda n, dtype=torch.int32: torch.empty(n, dtype=dtype, device=weights.w13.device)
+    return _Workspace(
+        tile_expert=new(num_tiles),
+        tile_limit=new(num_tiles),
+        expanded_to_permuted=new(t * top_k),
+        permuted_to_expanded=new(permuted),
+        total_padded=new(1),
+        non_exiting_tiles=new(1),
+        fc1=new(permuted * weights.inter // 2, torch.uint8),
+        fc1_sf=new(permuted * _fc1_sf_cols(weights.inter), torch.uint8),
+    )
+
+
+def _dl_engage(weights: CuteDslA4W4Weights, top_k: int) -> None:
+    """Once a process, after the tactic table exists: green contexts, placement check, grid hook, workspace, warm-up."""
+    import ctypes
+
+    st = _DL_STATE
+    if st["declined"] is not None and not st.get("declined_noted"):
+        st["declined_noted"] = True
+        logger.warning(
+            "K31PF_A4W4_DIELOC declined-rank memory rank=%d free_gb=%.2f torch_reserved_gb=%.2f torch_allocated_gb=%.2f "
+            "layers_localized=%d (before the KV pool is sized; the server's KV cache line for this rank gives its size)",
+            _dl_rank(),
+            _dl_free_gb(),
+            *_dl_mem_gb(),
+            st["layers"],
+        )
+    if st["declined"] is not None or st["ready"]:
+        return
+    hooked = None
+    try:
+        if not _table or not _table.tactics:
+            raise RuntimeError("no tuned tactics")
+        if weights.w13.data_ptr() not in st["halves"]:
+            raise RuntimeError("the tuned layer's weights are not localized")
+        lib = _dl_lib()
+        dev = torch.device("cuda", st["dev"])
+        nsm = torch.cuda.get_device_properties(dev).multi_processor_count
+        n, dev_sm = (ctypes.c_uint * 2)(), ctypes.c_uint()
+        _dl_ck(lib.dl_split(nsm // 2, 2, n, ctypes.byref(dev_sm)), "green context split")
+        parts = [int(n[0]), int(n[1])]
+        bm = torch.zeros(64, dtype=torch.int32, device=dev)
+        seen = []
+        for d in (0, 1):
+            bm.zero_()
+            torch.cuda.synchronize(dev)
+            _dl_ck(lib.dl_smids(d, bm.data_ptr()), f"SM id probe {d}")
+            words = [w & 0xFFFFFFFF for w in bm.cpu().tolist()]
+            seen.append({i * 32 + b for i in range(64) for b in range(32) if (words[i] >> b) & 1})
+        if [len(s) for s in seen] != parts or seen[0] & seen[1] or min(parts) <= 0:
+            raise RuntimeError(f"green partitions {parts}: SMs seen {[len(s) for s in seen]}, overlap {len(seen[0] & seen[1])}")
+        ev = [ctypes.c_ulonglong() for _ in range(3)]
+        _dl_ck(lib.dl_event(-1, ctypes.byref(ev[0])), "fork event")
+        for d in (0, 1):
+            _dl_ck(lib.dl_event(d, ctypes.byref(ev[1 + d])), f"join event {d}")
+        streams = [int(lib.dl_stream(d)) for d in (0, 1)]
+
+        import inspect
+
+        import flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion as g1
+        import flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_grouped_gemm_finalize_fusion as g2
+        from flashinfer.fused_moe.cute_dsl.fused_moe import _moe_core_impl
+        from flashinfer.fused_moe.cute_dsl.moe_utils import normalize_cute_dsl_moe_activation_type
+        from flashinfer.tllm_enums import ActivationType
+
+        # FlashInfer's persistent grid is get_max_active_clusters(cluster size), fixed when a kernel compiles and not in its
+        # cache key: while a half runs, the hook scales it to the partition and the kernel caches are swapped for a
+        # separate per-partition set.
+        orig = g1.get_max_active_clusters
+        part = min(parts)
+
+        def _mac(cluster_size):
+            v = orig(cluster_size)
+            return max(1, (v * part) // nsm) if st["die"] else v
+
+        hooked = (g1, g2, orig, g2.get_max_active_clusters)
+        g1.get_max_active_clusters = _mac
+        g2.get_max_active_clusters = _mac
+        act, gated = normalize_cute_dsl_moe_activation_type(ActivationType.Swiglu.value)
+        sig = inspect.signature(_moe_core_impl).parameters
+        st.update(
+            g1=g1,
+            g2=g2,
+            gemm1=g1.blockscaled_contiguous_gather_grouped_gemm_act_fusion,
+            gemm2=g2.blockscaled_contiguous_grouped_gemm_finalize_fusion,
+            caches={"full": (g1._gather_kernel_cache, g2._finalize_kernel_cache), "die": ({}, {})},
+            act=act.value,
+            gated=gated,
+            swiglu={k: sig[k].default for k in ("swiglu_alpha", "swiglu_beta", "swiglu_limit")},
+            fork=ev[0].value,
+            join=[ev[1].value, ev[2].value],
+            streams=streams,
+            tstreams=[torch.cuda.ExternalStream(s, device=dev) for s in streams],
+            ws1=_dl_workspace(weights, top_k),
+            parts=parts,
+        )
+        st["ready"] = True
+        # Compile the per-partition kernels now (one split call per distinct tactic of the buckets it serves).
+        from flashinfer.fused_moe.cute_dsl.tuner import _extract_tactic_params
+
+        by_tactic = {}
+        for bucket, tactic in _table.tactics.items():
+            if bucket >= _DL["min_rows"]:
+                by_tactic[str(tactic)] = (max(bucket, by_tactic.get(str(tactic), (0, None))[0]), tactic)
+        gen = torch.Generator(device=dev).manual_seed(0)
+        for rows, tactic in by_tactic.values():
+            rows = min(rows, _table.max_tokens)
+            x = torch.randn(rows, weights.hidden, device=dev, dtype=torch.bfloat16, generator=gen)
+            ids = torch.rand(rows, weights.num_experts, device=dev, generator=gen).topk(top_k, dim=1).indices
+            w = torch.full((rows, top_k), 1.0 / top_k, device=dev, dtype=torch.float32)
+            out = torch.empty(rows, weights.hidden, device=dev, dtype=torch.bfloat16)
+            _dl_run(weights, x, ids, w, out, _extract_tactic_params(tactic), _get_workspace(weights, top_k), warm=True)
+        torch.cuda.synchronize(dev)
+    except Exception as e:  # noqa: BLE001
+        st["ready"] = False
+        st["die"] = False
+        if hooked is not None:
+            hooked[0].get_max_active_clusters = hooked[2]
+            hooked[1].get_max_active_clusters = hooked[3]
+            if "caches" in st:
+                hooked[0]._gather_kernel_cache, hooked[1]._finalize_kernel_cache = st["caches"]["full"]
+        _dl_decline(f"engage: {type(e).__name__}: {e}")
+        return
+    ws1_bytes = sum(getattr(st["ws1"], f).nbytes for f in _Workspace.__struct_fields__)
+    logger.info(
+        "K31PF_A4W4_DIELOC on rank=%d sm_parts=%s dev_sm=%d min_rows=%d layers_localized=%d loc_gb=%.2f misplaced_bytes=%d "
+        "ws1_gb=%.3f warm_tactics=%d grid_per_part=%d/%d",
+        _dl_rank(),
+        st["parts"],
+        int(dev_sm.value),
+        _DL["min_rows"],
+        st["layers"],
+        st["loc_bytes"] / 1e9,
+        st["misplaced"],
+        ws1_bytes / 1e9,
+        len(by_tactic),
+        part,
+        nsm,
+    )
+
+
+def _dl_run(
+    weights: CuteDslA4W4Weights,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    output: torch.Tensor,
+    p: dict,
+    ws0: _Workspace,
+    *,
+    warm: bool = False,
+) -> torch.Tensor:
+    """The tuned call as two half-expert calls, each on its own die (see the block comment)."""
+    from flashinfer.fused_moe.cute_dsl.moe_utils import (
+        get_max_num_permuted_tokens,
+        get_max_num_tiles,
+        moe_output_memset_inplace,
+        moe_sort,
+    )
+
+    st = _DL_STATE
+    lib = st["lib"]
+    halves = _dl_halves(weights)
+    num_tokens, top_k = topk_ids.shape
+    tile, e = p["tile_size"], weights.num_experts
+    half = e // 2
+    num_tiles = get_max_num_tiles(num_tokens, top_k, e, tile)
+    permuted = get_max_num_permuted_tokens(num_tokens, top_k, e, tile)
+    cols = _fc1_sf_cols(weights.inter)
+    workspaces = (ws0, st["ws1"])
+    x_fp4, x_sf = _quantize_tokens(weights, x)
+    ids = topk_ids.to(torch.int32)
+    moe_output_memset_inplace(output)
+    sorted_ = [
+        moe_sort(
+            token_selected_experts=ids,
+            token_final_scales=topk_weights,
+            num_experts=e,
+            top_k=top_k,
+            local_expert_offset=h * half,
+            num_local_experts=half,
+            tile_tokens_dim=tile,
+            enable_pdl=True,
+            out_tile_idx_to_expert_idx=ws.tile_expert[:num_tiles],
+            out_tile_idx_to_mn_limit=ws.tile_limit[:num_tiles],
+            out_expanded_idx_to_permuted_idx=ws.expanded_to_permuted[: num_tokens * top_k].view(num_tokens, top_k),
+            out_permuted_idx_to_expanded_idx=ws.permuted_to_expanded[:permuted],
+            out_total_num_padded_tokens=ws.total_padded,
+            out_num_non_exiting_tiles=ws.non_exiting_tiles,
+        )
+        for h, ws in enumerate(workspaces)
+    ]
+    main = torch.cuda.current_stream().cuda_stream
+    _dl_ck(lib.dl_record(st["fork"], main), "record fork")
+    g1, g2 = st["g1"], st["g2"]
+    g1._gather_kernel_cache, g2._finalize_kernel_cache = st["caches"]["die"]
+    st["die"] = True
+    try:
+        for h, ws in enumerate(workspaces):
+            te, tl, _e2p, p2e, _tp, nx = sorted_[h]
+            w = halves[h]
+            _dl_ck(lib.dl_wait(st["streams"][h], st["fork"]), "wait fork")
+            with torch.cuda.stream(st["tstreams"][h]):
+                inter, inter_sf = st["gemm1"](
+                    a=x_fp4,
+                    b=w["w13"],
+                    a_scale=x_sf,
+                    b_scale=w["w13_sf"],
+                    alpha=w["w1_alpha"],
+                    tile_idx_to_expert_idx=te,
+                    tile_idx_to_mn_limit=tl,
+                    token_id_mapping=p2e,
+                    num_non_exiting_tiles=nx,
+                    out=ws.fc1[: permuted * weights.inter // 2].view(permuted, weights.inter // 2),
+                    out_scale=ws.fc1_sf[: permuted * cols].view(32, 4, permuted // 128, 4, cols // 4, 1),
+                    global_scale=weights.unit_scale,
+                    a_per_token_scale=None,
+                    c_dtype="float4_e2m1fn",
+                    a_dtype="float4_e2m1fn",
+                    b_dtype="float4_e2m1fn",
+                    sf_dtype="float8_e4m3fn",
+                    sf_vec_size=_SF_VEC,
+                    quantize_output=True,
+                    topk=top_k,
+                    mma_tiler_mn=p["gemm1_mma_tiler_mn"],
+                    cluster_shape_mn=p["gemm1_cluster_shape_mn"],
+                    mma_tiler=p["gemm1_mma_tiler"],
+                    mma_inst_shape=p["gemm1_mma_inst_shape"],
+                    enable_pdl=True,
+                    activation_type=st["act"],
+                    **st["swiglu"],
+                    situ_beta=weights.beta,
+                    situ_linear_beta=weights.lbeta,
+                    gated=st["gated"],
+                )
+                st["gemm2"](
+                    a=inter,
+                    b=w["w2"],
+                    a_scale=inter_sf,
+                    b_scale=w["w2_sf"],
+                    alpha=w["w2_alpha"],
+                    tile_idx_to_expert_idx=te,
+                    num_non_exiting_tiles=nx,
+                    tile_idx_to_mn_limit=tl,
+                    permuted_idx_to_expanded_idx=p2e,
+                    token_final_scales=topk_weights,
+                    out=output,
+                    a_per_token_scale=None,
+                    a_dtype="float4_e2m1fn",
+                    b_dtype="float4_e2m1fn",
+                    sf_dtype="float8_e4m3fn",
+                    sf_vec_size=_SF_VEC,
+                    out_dtype="bfloat16",
+                    mma_tiler_mn=p["gemm2_mma_tiler_mn"],
+                    mma_tiler=p["gemm2_mma_tiler"],
+                    mma_inst_shape=p["gemm2_mma_inst_shape"],
+                    cluster_shape_mn=p["gemm2_cluster_shape_mn"],
+                    enable_pdl=True,
+                    use_fused_finalize=True,
+                )
+            _dl_ck(lib.dl_record(st["join"][h], st["streams"][h]), "record join")
+        for h in (0, 1):
+            _dl_ck(lib.dl_wait(main, st["join"][h]), "wait join")
+    finally:
+        st["die"] = False
+        g1._gather_kernel_cache, g2._finalize_kernel_cache = st["caches"]["full"]
+    if not warm:
+        st["calls"] += 1
+        _dl_note("call", st["calls"], "rows=%d top_k=%d tile=%d calls=%d", num_tokens, top_k, tile, st["calls"])
+    return output
