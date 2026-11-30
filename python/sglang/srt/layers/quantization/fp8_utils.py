@@ -696,6 +696,105 @@ if get_platform().is_blackwell and is_flashinfer_available():
         )
 
 
+# K31PO_MX107 (default off): on sm_107 the CuTe DSL MXFP8 dense GEMM runs at
+# about 0.34-0.42 of the FP8 peak at its clock at 16,384 rows; cuBLASLt MX
+# (torch._scaled_mm with e8m0 1x32 scales) and FlashInfer's cuDNN MXFP8 GEMM
+# run the same operand bytes (quantized input, served weight, swizzled scales)
+# faster. Values: 'cublas' or 'cudnn', optionally ':<min_rows>' (calls with
+# fewer rows keep the CuTe DSL GEMM; default 0). Only calls with backend
+# 'cute-dsl' and pin_tactic off are routed. Unset or '0' = unchanged code.
+_K31PO_MX107_KINDS = ("cublas", "cudnn")
+# Routed calls per kind in this process (eager and capture calls; graph replays do not count).
+K31PO_MX107_CALLS = {}
+_K31PO_MX107_NOTED = set()
+
+
+def k31po_mx107_parse(value: Optional[str] = None) -> Optional[Tuple[str, int]]:
+    """(kind, min_rows) of K31PO_MX107, or None when unset; a bad value raises."""
+    if value is None:
+        import os
+
+        value = os.environ.get("K31PO_MX107", "")
+    value = value.strip()
+    if value in ("", "0"):
+        return None
+    kind, sep, rows = value.partition(":")
+    if kind not in _K31PO_MX107_KINDS:
+        raise ValueError(f"K31PO_MX107: unknown kind {kind!r} in {value!r}")
+    if sep and not rows.isdigit():
+        raise ValueError(f"K31PO_MX107: bad min_rows {rows!r} in {value!r}")
+    return kind, (int(rows) if sep else 0)
+
+
+_K31PO_MX107 = k31po_mx107_parse()
+_K31PO_MX107_ON = _K31PO_MX107 is not None
+if _K31PO_MX107_ON and not (get_platform().is_blackwell and is_flashinfer_available()):
+    raise ValueError("K31PO_MX107 needs a Blackwell-family GPU with FlashInfer; unset it")
+
+
+def _k31po_mx107_note(kind: str, n: int, k: int, m: int) -> None:
+    if not _K31PO_MX107_NOTED:
+        if get_device_sm() != 107:
+            raise ValueError(
+                f"K31PO_MX107 is measured on sm_107 only (this GPU: sm_{get_device_sm()}); unset it"
+            )
+        logger.info(f"K31PO_MX107 ENGAGED kind={kind} min_rows={_K31PO_MX107[1]}")
+    K31PO_MX107_CALLS[kind] = K31PO_MX107_CALLS.get(kind, 0) + 1
+    if (kind, n, k) not in _K31PO_MX107_NOTED:
+        _K31PO_MX107_NOTED.add((kind, n, k))
+        logger.info(f"K31PO_MX107 run kind={kind} N={n} K={k} rows={m}")
+
+
+if _K31PO_MX107_ON:
+
+    @register_custom_op(
+        op_name="k31po_mx107_mm",
+        mutates_args=[],
+        fake_impl=lambda q_input, weight_t, x_scale_u8, weight_scale_t, out_dtype: (
+            q_input.new_empty((q_input.shape[0], weight_t.shape[1]), dtype=out_dtype)
+        ),
+    )
+    def k31po_mx107_mm(
+        q_input: torch.Tensor,
+        weight_t: torch.Tensor,
+        x_scale_u8: torch.Tensor,
+        weight_scale_t: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        kind, min_rows = _K31PO_MX107
+        m = q_input.shape[0]
+        if m < min_rows:
+            return _flashinfer_mm_mxfp8_impl(
+                q_input,
+                weight_t,
+                x_scale_u8,
+                weight_scale_t,
+                out_dtype=out_dtype,
+                use_8x4_sf_layout=False,
+                backend="cute-dsl",
+            )
+        _k31po_mx107_note(kind, weight_t.shape[1], weight_t.shape[0], m)
+        if kind == "cublas":
+            e8m0 = torch.float8_e8m0fnu
+            w_scale = weight_scale_t.t() if weight_scale_t.ndim == 2 else weight_scale_t
+            return torch._scaled_mm(
+                q_input,
+                weight_t,
+                scale_a=x_scale_u8.view(e8m0),
+                scale_b=w_scale.view(e8m0),
+                out_dtype=out_dtype,
+            )
+        return _flashinfer_mm_mxfp8_impl(
+            q_input,
+            weight_t,
+            x_scale_u8,
+            weight_scale_t,
+            out_dtype=out_dtype,
+            use_8x4_sf_layout=False,
+            backend="cudnn",
+        )
+
+
 if get_platform().is_sm90 and is_flashinfer_available():
     # FlashInfer SM90 DeepGEMM with automatic swapAB optimization for small M
     from flashinfer.gemm import fp8_blockscale_gemm_sm90
@@ -1941,7 +2040,11 @@ def flashinfer_mxfp8_blockscaled_linear(
     else:
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
 
-    if pin_tactic:
+    if _K31PO_MX107_ON and backend == "cute-dsl" and not pin_tactic:
+        output = k31po_mx107_mm(
+            q_input, weight.t(), x_scale_u8, weight_scale_t, output_dtype
+        )
+    elif pin_tactic:
         from flashinfer.autotuner import autotune
 
         with autotune(False, skip_ops={"mxfp8_gemm"}):
