@@ -199,6 +199,15 @@ def _install_gdn_prefill_tmem_dealloc_fix() -> None:
         install()
     except Exception as e:
         logger.warning(f"GDN prefill TMEM dealloc fix (FlashInfer #8854) not applied: {e}")
+        return
+    # SGLANG_GDN_PREFILL_SM107: FlashInfer PR #6507's Rubin build of the non-CP prefill kernel (bitwise).
+    if os.environ.get("SGLANG_GDN_PREFILL_SM107", "0") == "1" and torch.cuda.get_device_capability() == (10, 7):
+        try:
+            from sglang.kernels.ops.mamba.gdn_prefill_sm107 import install as install_sm107
+
+            install_sm107()
+        except Exception as e:
+            logger.warning(f"SGLANG_GDN_PREFILL_SM107 not applied: {e}")
 
 
 def _get_flashinfer_gdn_kernels():
