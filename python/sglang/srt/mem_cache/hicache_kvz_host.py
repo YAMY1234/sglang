@@ -1,0 +1,176 @@
+"""Losslessly compressed HiCache host KV (default off).
+
+Switch: ``SGLANG_HICACHE_KVZ_HOST=zstd`` (read once per process). It engages for an MHA device
+pool whose HiCache uses ``io_backend=kernel``, the ``page_first`` host layout and the staged
+write-back, with no L3 storage, and excludes ``SGLANG_HICACHE_FP4_HOST_KV``. The host KV pool
+(``pool_host/mha_kvz.py``) keeps the slot ids, page size and allocator semantics the tree and the
+controller see, but stores each page as two zstd frames (K, V) in an anonymous-memory arena of
+fixed segments, behind a pinned ring of whole pages that the stock copy kernels address:
+
+- write-back lands in ring pages and returns as before; a compression thread then moves the
+  pages into the arena and leaves the ring copy clean for reuse;
+- a load-back is prepared at admission (``prepare_load``: the pages not in the ring are
+  decompressed into it on a decompression thread) and ``start_loading`` waits for them
+  (``wait_load_ready``) and loads from the ring; ``SGLANG_HICACHE_KVZ_PREFETCH=1`` (default)
+  also starts the decompression when a waiting request's match finds host pages.
+
+Sizing: the KV + index share of ``--hicache-size`` holds the ring, the page metadata, the arena
+and the index host pool. Logical KV slots are sized for the arena at
+``SGLANG_HICACHE_KVZ_RATIO_CAP`` (default 1.20, the measured 1.2155 less segment waste); a page
+reserves its raw size in segments until it is compressed, so pages that compress worse only
+lower ``available_size()`` (host eviction frees more), never fail a write.
+
+Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096), ``SGLANG_HICACHE_KVZ_THREADS`` (16, per
+direction), ``SGLANG_HICACHE_KVZ_LEVEL`` (1), ``SGLANG_HICACHE_KVZ_SEGMENT_KB`` (16),
+``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0).
+The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
+4, 8, ... load-backs.
+"""
+
+import logging
+import os
+from typing import Sequence
+
+logger = logging.getLogger(__name__)
+
+ENV = "SGLANG_HICACHE_KVZ_HOST"
+MODE = os.environ.get(ENV, "")
+if MODE not in ("", "zstd"):
+    raise ValueError(f"{ENV}={MODE!r}: expected 'zstd' or unset")
+ENABLED = MODE == "zstd"
+if ENABLED and os.environ.get("SGLANG_HICACHE_FP4_HOST_KV", "0") == "1":
+    raise ValueError(f"{ENV} and SGLANG_HICACHE_FP4_HOST_KV are exclusive")
+
+
+def _env(name: str, default, cast=int):
+    value = cast(os.environ.get(name, "") or default)
+    if value <= 0:
+        raise ValueError(f"{name}={value}: expected a positive value")
+    return value
+
+
+RATIO_CAP = _env("SGLANG_HICACHE_KVZ_RATIO_CAP", 1.20, float)
+if RATIO_CAP < 1.0:
+    raise ValueError(f"SGLANG_HICACHE_KVZ_RATIO_CAP={RATIO_CAP}: expected >= 1")
+RING_PAGES = _env("SGLANG_HICACHE_KVZ_RING_PAGES", 4096)
+THREADS = _env("SGLANG_HICACHE_KVZ_THREADS", 16)
+LEVEL = _env("SGLANG_HICACHE_KVZ_LEVEL", 1)
+SEGMENT_BYTES = _env("SGLANG_HICACHE_KVZ_SEGMENT_KB", 16) * 1024
+PREFETCH = os.environ.get("SGLANG_HICACHE_KVZ_PREFETCH", "1") == "1"
+VERIFY = os.environ.get("SGLANG_HICACHE_KVZ_VERIFY", "0") == "1"
+
+# Metadata bytes per page besides its segment table: state, codec, two frame sizes, CRC, ring
+# slot, generation.
+PAGE_META_BYTES = 20
+
+_logged: set = set()
+
+
+def log_once(key: str, fmt: str, *args) -> None:
+    if key in _logged:
+        return
+    _logged.add(key)
+    logger.info("HICACHE_KVZ %s: " + fmt, key, *args)
+
+
+def segments_per_page(page_bytes: int) -> int:
+    return -(-page_bytes // SEGMENT_BYTES)
+
+
+def engaged(*, use_mla: bool, layout: str, io_backend: str, storage_backend) -> bool:
+    if not ENABLED:
+        return False
+    if use_mla or layout != "page_first" or io_backend != "kernel" or storage_backend:
+        raise ValueError(
+            f"{ENV}: needs an MHA KV pool, --hicache-mem-layout page_first, "
+            f"--hicache-io-backend kernel and no L3 storage; got mla={use_mla}, "
+            f"layout={layout!r}, io_backend={io_backend!r}, storage={storage_backend!r}"
+        )
+    return True
+
+
+def size_host_tier(
+    *,
+    kv_share_gb: float,
+    kv_bytes_per_token: int,
+    index_bytes_per_token: float,
+    page_size: int,
+) -> float:
+    """The GB the compressed pool sizes its logical KV slots from (slots x raw bytes per token):
+    the KV + index share holds the ring, the metadata, the arena at RATIO_CAP and the index pool.
+    """
+    page_bytes = page_size * kv_bytes_per_token
+    ring = RING_PAGES * page_bytes
+    per_token = (
+        kv_bytes_per_token / RATIO_CAP
+        + index_bytes_per_token
+        + (segments_per_page(page_bytes) * 4 + PAGE_META_BYTES) / page_size
+    )
+    tokens = (kv_share_gb * 1e9 - ring) / per_token
+    if tokens <= 0:
+        raise ValueError(
+            f"{ENV}: the KV + index share {kv_share_gb:.2f} GB does not hold the "
+            f"{ring / 1e9:.2f} GB ring; lower SGLANG_HICACHE_KVZ_RING_PAGES"
+        )
+    log_once(
+        "sizing",
+        "KV + index share %.2f GB = ring %d pages %.2f GB + %.2fM logical KV tokens at %.4g B/token "
+        "(arena %d B/token raw / ratio cap %.3g, index %.0f B/token, metadata); uncompressed this "
+        "share would hold %.2fM",
+        kv_share_gb,
+        RING_PAGES,
+        ring / 1e9,
+        tokens / 1e6,
+        per_token,
+        kv_bytes_per_token,
+        RATIO_CAP,
+        index_bytes_per_token,
+        kv_share_gb * 1e9 / (kv_bytes_per_token + index_bytes_per_token) / 1e6,
+    )
+    return tokens * kv_bytes_per_token / 1e9
+
+
+def kvz_host_pool(host_pool_group):
+    """The compressed KV host pool anchoring a hybrid controller's host pool group, else None."""
+    if not ENABLED:
+        return None
+    from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
+
+    pool = host_pool_group.anchor_entry.host_pool
+    return pool if isinstance(pool, MHATokenToKVPoolZstdHost) else None
+
+
+def check_host_tier(*, pools: Sequence[tuple], hicache_size_gb: float) -> int:
+    """Log the physical host tier once, every (name, host pool) counted once, and refuse a
+    tier over hicache-size. Returns its bytes."""
+    from sglang.srt.mem_cache.hicache_fp4_host import host_pool_bytes
+    from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
+
+    parts = []
+    total = 0
+    seen = set()
+    for name, pool in pools:
+        if id(pool) in seen:
+            continue
+        seen.add(id(pool))
+        if isinstance(pool, MHATokenToKVPoolZstdHost):
+            nbytes = pool.physical_bytes()
+            detail = f" ({pool.host_bytes_detail()})"
+        else:
+            nbytes = host_pool_bytes(pool)
+            detail = ""
+        total += nbytes
+        parts.append(f"{name} {nbytes / 1e9:.3f} GB{detail}")
+    log_once(
+        "tier",
+        "physical host tier %.3f GB = %s; hicache-size %.2f GB",
+        total / 1e9,
+        " + ".join(parts),
+        hicache_size_gb,
+    )
+    if total > hicache_size_gb * 1e9:
+        raise ValueError(
+            f"HICACHE_KVZ: the host tier is {total / 1e9:.3f} GB, over hicache-size "
+            f"{hicache_size_gb} GB; lower SGLANG_HICACHE_KVZ_RATIO_CAP or the ring"
+        )
+    return total

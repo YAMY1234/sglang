@@ -1,0 +1,312 @@
+"""Unit tests for the zstd-compressed MHA host pool: pages must come back byte-exact
+through the pinned ring and the segment arena under any interleaving of alloc,
+write-back, free and load, with compression lagging behind the writes."""
+
+import random
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+import torch
+
+from sglang.srt.mem_cache import hicache_kvz_host as kvz
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host import mha_kvz
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+PAGE_SIZE = 4
+LAYER_NUM = 3
+HEAD_NUM = 2
+HEAD_DIM = 8
+DEVICE_PAGES = 96
+RING_PAGES = 2 * mha_kvz.WRITE_RESERVE_PAGES
+
+
+class _Event:
+    """Stands in for the write-back / load CUDA event; ``delay=None`` waits for ``set``."""
+
+    def __init__(self, delay=None):
+        self._done = threading.Event()
+        if delay is not None:
+            threading.Timer(delay, self._done.set).start()
+
+    def set(self):
+        self._done.set()
+
+    def query(self):
+        return self._done.is_set()
+
+    def synchronize(self):
+        assert self._done.wait(timeout=60), "event never completed"
+
+
+def _rows(device_pool, idx):
+    k = torch.stack([device_pool.k_buffer[l][idx] for l in range(LAYER_NUM)], 1)
+    v = torch.stack([device_pool.v_buffer[l][idx] for l in range(LAYER_NUM)], 1)
+    return torch.stack([k, v])
+
+
+def _cpu_backup(self, device_pool, host_indices, device_indices, io_backend):
+    """CPU stand-in for the staged D2H write-back, into ring token ids."""
+    self.kv_buffer[:, host_indices] = _rows(device_pool, device_indices)
+
+
+def _tokens(pages):
+    pages = torch.as_tensor(pages, dtype=torch.int64)
+    return (pages[:, None] * PAGE_SIZE + torch.arange(PAGE_SIZE)).reshape(-1)
+
+
+class TestZstdHostPool(CustomTestCase):
+    def setUp(self):
+        self.device_pool = MHATokenToKVPool(
+            size=DEVICE_PAGES * PAGE_SIZE,
+            page_size=PAGE_SIZE,
+            dtype=torch.bfloat16,
+            head_num=HEAD_NUM,
+            head_dim=HEAD_DIM,
+            layer_num=LAYER_NUM,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.rng = random.Random(0)
+        self.gen = torch.Generator().manual_seed(0)
+        self.events = []
+        self.event_delay = 0.002
+        patches = [
+            mock.patch.multiple(
+                kvz, RING_PAGES=RING_PAGES, SEGMENT_BYTES=64, THREADS=4, VERIFY=False
+            ),
+            mock.patch.object(
+                MHATokenToKVPoolHost, "backup_from_device_all_layer", _cpu_backup
+            ),
+            mock.patch.object(
+                MHATokenToKVPoolZstdHost, "_record_event", lambda _: self._event()
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _event(self):
+        if self.event_delay is None:
+            self.events.append(_Event())
+            return self.events[-1]
+        return _Event(self.rng.uniform(0, self.event_delay))
+
+    def _pool(self, ratio=16.0):
+        return MHATokenToKVPoolZstdHost(
+            buffer_info=self.device_pool.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=ratio,
+            host_size=0,
+            page_size=PAGE_SIZE,
+            layout="page_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=self.device_pool.size,
+            start_layer=self.device_pool.start_layer,
+            end_layer=self.device_pool.end_layer,
+        )
+
+    def _fill_device(self, n_pages, kind=None):
+        """Device rows 0..n_pages*P get pages of zeros, two-bit noise or random bytes."""
+        for page in range(n_pages):
+            rows = slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+            pick = kind or self.rng.choice(("zeros", "low", "random"))
+            for buf in (*self.device_pool.k_buffer, *self.device_pool.v_buffer):
+                raw = buf[rows].view(torch.uint8)
+                high = {"zeros": 1, "low": 4, "random": 256}[pick]
+                raw.copy_(
+                    torch.randint(
+                        0, high, raw.shape, dtype=torch.uint8, generator=self.gen
+                    )
+                )
+
+    def _write(self, pool, n_pages, ref, kind=None):
+        host = pool.alloc(n_pages * PAGE_SIZE)
+        self.assertIsNotNone(host)
+        self._fill_device(n_pages, kind)
+        dev = torch.arange(n_pages * PAGE_SIZE)
+        pool.backup_from_device_all_layer(self.device_pool, host, dev, "direct")
+        rows = _rows(self.device_pool, dev)
+        for i, page in enumerate(pool._pages(host).tolist()):
+            ref[page] = rows[:, i * PAGE_SIZE : (i + 1) * PAGE_SIZE].clone()
+        return pool._pages(host).tolist()
+
+    def _load(self, pool, pages):
+        """prepare_load + wait_load_ready; the ring tokens and the (unset) load event."""
+        host = _tokens(pages)
+        if not pool.prepare_load(host):
+            return None
+        ring = pool.wait_load_ready(host)
+        event = _Event()
+        pool.loaded(event)
+        return ring, event
+
+    def _assert_loaded(self, pool, pages, ring, ref):
+        expected = torch.cat([ref[p] for p in pages], 1)
+        self.assertTrue(
+            torch.equal(
+                pool.kv_buffer[:, ring].view(torch.uint8), expected.view(torch.uint8)
+            )
+        )
+
+    def _drain(self, pool):
+        with pool.lock:
+            while np.isin(pool.ring_state, (mha_kvz.DIRTY, mha_kvz.FILLING)).any():
+                pool._raise_error()
+                pool._cv.wait(timeout=0.01)
+
+    def _assert_segments_conserved(self, pool):
+        with pool.lock:
+            held = pool.page_segs[pool.page_state != mha_kvz.FREE]
+            segs = np.concatenate([pool.seg_stack[: pool.seg_top], held[held >= 0]])
+            np.testing.assert_array_equal(np.sort(segs), np.arange(pool.n_seg))
+            self.assertTrue((pool.page_segs[pool.page_state == mha_kvz.FREE] < 0).all())
+
+    def test_random_interleaving_is_byte_exact(self):
+        pool = self._pool()
+        ref, inflight = {}, []
+        for _ in range(1500):
+            op = self.rng.random()
+            pinned = {p for pages, _, _ in inflight for p in pages}
+            if op < 0.3:
+                n = self.rng.randint(1, 80)
+                if pool.available_size() >= n * PAGE_SIZE:
+                    self._write(pool, n, ref)
+            elif op < 0.6:
+                free = [p for p in ref if p not in pinned]
+                pages = self.rng.sample(free, min(len(free), self.rng.randint(1, 60)))
+                if pages:
+                    pool.free(_tokens(pages))
+                    for p in pages:
+                        del ref[p]
+            elif op < 0.85 and len(inflight) < 3 and ref:
+                pages = self.rng.sample(
+                    sorted(ref), min(len(ref), self.rng.randint(1, 64))
+                )
+                loaded = self._load(pool, pages)
+                if loaded is not None:
+                    inflight.append((pages, *loaded))
+            elif inflight:
+                pages, ring, event = inflight.pop(self.rng.randrange(len(inflight)))
+                self._assert_loaded(pool, pages, ring, ref)
+                event.set()
+        for pages, ring, event in inflight:
+            self._assert_loaded(pool, pages, ring, ref)
+            event.set()
+        self._drain(pool)
+        self._assert_segments_conserved(pool)
+        live = sorted(ref)
+        for i in range(0, len(live), 64):
+            pages = live[i : i + 64]
+            ring, event = self._load(pool, pages)
+            self._assert_loaded(pool, pages, ring, ref)
+            event.set()
+        self._drain(pool)
+        self.assertGreater(pool.stats["decompress_pages"], 0)
+        self.assertGreater(pool.stats["load_ring_hits"], 0)
+        self.assertGreater(pool.stats["ring_evicted_copies"], 0)
+        self.assertGreater(pool.stats["raw_pages"], 0)
+        self.assertLess(pool.stats["raw_pages"], pool.stats["compress_pages"])
+
+    def test_free_of_an_in_ring_page(self):
+        self.event_delay = None
+        pool = self._pool()
+        ref = {}
+        pages = self._write(pool, 10, ref, kind="low")
+        self.assertTrue((pool.page_state[pages] == mha_kvz.IN_RING).all())
+        seg_top = pool.seg_top
+        pool.free(_tokens(pages[:5]))
+        self.assertEqual(pool.seg_top, seg_top)
+        self.assertTrue((pool.page_state[pages[:5]] == mha_kvz.FREE).all())
+        self.assertTrue(pool.prepare_load(_tokens(pages[5:])))
+        for event in self.events:
+            event.set()
+        ring = pool.wait_load_ready(_tokens(pages[5:]))
+        pool.loaded(_Event(0))
+        self._assert_loaded(pool, pages[5:], ring, ref)
+        self._drain(pool)
+        self.assertTrue((pool.page_state[pages[5:]] == mha_kvz.COMPRESSED).all())
+        self._assert_segments_conserved(pool)
+        for p in pages[:5]:
+            del ref[p]
+        self.event_delay = 0.0
+        again = self._write(pool, 40, ref)
+        self._drain(pool)
+        ring, event = self._load(pool, again)
+        self._assert_loaded(pool, again, ring, ref)
+
+    def test_back_pressure_does_not_deadlock(self):
+        self.event_delay = 0.005
+        pool = self._pool()
+        ref = {}
+        held = []
+        for n in (
+            DEVICE_PAGES,
+            DEVICE_PAGES,
+            RING_PAGES - mha_kvz.WRITE_RESERVE_PAGES - 2 * DEVICE_PAGES,
+        ):
+            held += self._write(pool, n, ref, kind="zeros")
+        self._drain(pool)
+        ring, held_event = self._load(pool, held)
+        self.assertEqual(pool.pinned_slots(), len(held))
+        writer = threading.Thread(
+            target=lambda: [
+                self._write(pool, DEVICE_PAGES, ref, kind="low") for _ in range(10)
+            ]
+        )
+        self.event_delay = None
+        writer.start()
+        deadline = time.monotonic() + 60
+        while not pool.stats["write_slot_waits"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(pool.stats["write_slot_waits"], 0)
+        while writer.is_alive() and time.monotonic() < deadline:
+            for event in list(self.events):
+                event.set()
+            writer.join(timeout=0.01)
+        self.assertFalse(writer.is_alive(), "write-back deadlocked on the ring")
+        for event in self.events:
+            event.set()
+        self._assert_loaded(pool, held, ring, ref)
+        self._drain(pool)
+        other = [p for p in ref if p not in set(held)][:1]
+        self.assertIsNone(self._load(pool, other))
+        self.assertEqual(pool.stats["load_refused"], 1)
+        self.assertEqual(pool.pinned_slots(), len(held))
+        held_event.set()
+        ring, event = self._load(pool, other)
+        self._assert_loaded(pool, other, ring, ref)
+        self.assertEqual(pool.pinned_slots(), 1)
+        self.assertTrue(pool.prepare_load(_tokens(held[:8])))
+        pool.cancel_load()
+        self.assertEqual(pool.pinned_slots(), 1)
+        self._assert_segments_conserved(pool)
+
+    def test_verify_flags_a_corrupted_page(self):
+        with mock.patch.object(kvz, "VERIFY", True):
+            pool = self._pool()
+        ref = {}
+        pages = self._write(pool, 4, ref, kind="low")
+        self._drain(pool)
+        with pool.lock:
+            pool.page_ring[pages] = -1
+            pool.arena[pool.page_segs[pages[2], 0] * pool.seg_bytes + 7] ^= 0xFF
+        self.assertTrue(pool.prepare_load(_tokens(pages)))
+        # A flipped byte either breaks the zstd frame or decodes to wrong bytes.
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"failed on (1 pages, CRC mismatch on 0|0 pages, CRC mismatch on 1)",
+        ):
+            pool.wait_load_ready(_tokens(pages))
+
+
+if __name__ == "__main__":
+    unittest.main()
