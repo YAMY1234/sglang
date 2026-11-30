@@ -335,7 +335,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and getattr(config, "hidden_size", None) == 2560
             and getattr(config, "hc_count", None) == 4
             and (
-                get_parallel().tp_size == 1
+                get_parallel().attn_tp_size == 1
                 or (get_parallel().tp_size == 4
                     and os.environ.get("SGLANG_Q38C_MK_MTP", "0") == "1")
             )
@@ -1836,7 +1836,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and layer.tp_q_head_num == 24 and kc.shape[1] == 2
         )
         pool_tp1 = (
-            get_parallel().tp_size == 1
+            get_parallel().attn_tp_size == 1
             and rows <= _QSA_POOL_DECODE_MAX_ROWS
             and _qsa_pool_decode_enabled()
         )
@@ -1960,7 +1960,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     return output.reshape(rows, -1), True
                 return output.reshape(rows, -1)
         if (
-            get_parallel().tp_size == 1
+            get_parallel().attn_tp_size == 1
             and is_sm100_supported()
             and rows <= _QSA_POOL_DECODE_MAX_ROWS
             and _qsa_pool_decode_enabled()
@@ -2015,7 +2015,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             _QSA_FP8_POOL_VERIFY
             and mode.is_target_verify()
-            and get_parallel().tp_size == 1
+            and get_parallel().attn_tp_size == 1
             and is_sm100_supported()
             and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
             and _qsa_pool_decode_enabled()
@@ -2274,7 +2274,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.is_cuda
             and k is not None
             and v is not None
-            and get_parallel().tp_size == 1
+            and get_parallel().attn_tp_size == 1
             and is_sm100_supported()
             and isinstance(indices, torch.Tensor)
             and profile is not None

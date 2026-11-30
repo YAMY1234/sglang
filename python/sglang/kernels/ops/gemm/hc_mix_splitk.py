@@ -83,7 +83,7 @@ def _get_tactic(m: int, n: int, k: int):
             validate_tactic,
         )
 
-        if _TUNED_TACTICS and get_parallel().tp_size == 1:
+        if _TUNED_TACTICS and get_parallel().attn_tp_size == 1:
             tactic = _tuned_tactic(m, n, k, SplitKTactic, validate_tactic)
             if tactic is not None:
                 _tactic_cache[key] = tactic

@@ -911,7 +911,7 @@ class QSAIndexer(MultiPlatformOp):
             and not is_batch_invariant_mode_enabled()
         )
         if not (
-            get_parallel().tp_size == 1
+            get_parallel().attn_tp_size == 1
             and is_sm100_supported()
             and rows_per_group > 1
             and q.shape[0] % rows_per_group == 0
@@ -957,7 +957,7 @@ class QSAIndexer(MultiPlatformOp):
             )
 
             if (
-                get_parallel().tp_size == 1
+                get_parallel().attn_tp_size == 1
                 and is_sm100_supported()
                 and logits.shape[0] <= _QSA_SPLIT_TOPK_MAX_ROWS
                 and _qsa_env_flag("SGLANG_QSA_SPLIT_TOPK")
@@ -1215,7 +1215,7 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
             rows_per_group = 1
-            if is_target_verify and get_parallel().tp_size == 1:
+            if is_target_verify and get_parallel().attn_tp_size == 1:
                 width = int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
                 if width > 1 and num_valid_tokens % width == 0:
                     rows_per_group = width
@@ -1223,7 +1223,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 _QSA_GROUPED4_DRAFT_EXTEND
                 and is_draft_extend
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and forward_batch.req_pool_indices.numel() > 0
                 and num_valid_tokens == 4 * forward_batch.req_pool_indices.numel()
             ):
@@ -1236,7 +1236,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 (_Q38C_SCORE_Q4 or _Q38C_MK_QSA)
                 and (is_target_verify or is_draft_extend)
-                and (is_draft_extend or get_parallel().tp_size != 1
+                and (is_draft_extend or get_parallel().attn_tp_size != 1
                      or not _qsa_env_flag("SGLANG_QSA_GROUPED_SCORE"))
                 and indexer_metadata.is_cuda_graph
                 and q.is_cuda

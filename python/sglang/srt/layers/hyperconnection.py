@@ -311,19 +311,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if get_parallel().attn_tp_size == 1 else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -333,7 +333,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -506,19 +506,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if get_parallel().attn_tp_size == 1 else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -528,7 +528,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and get_parallel().attn_tp_size == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
