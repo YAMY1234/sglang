@@ -6,6 +6,7 @@ import functools
 import importlib.util
 import itertools
 import logging
+import sys
 import weakref
 from itertools import accumulate
 from pathlib import Path
@@ -26,10 +27,13 @@ logger = logging.getLogger(__name__)
 # SGLANG_K31_KDA_PREFILL_FI_SM107 runs FlashInfer v0.7.4's CuTe DSL KDA kernel module:
 # 0.7.2's decomp-chain kernel can deadlock (flashinfer#8684) and pass non-finite V
 # padding (#8599). On this path only that module differs, and it is imported lazily.
+# The vendored copy carries K31 SILFIX: in kernel_chain_dv2, warp 12 also waits
+# state_input_ready_l (the CG0 left half of the packed state) before its state
+# projection MMA, which reads both halves. v0.7.4 itself lacks that wait.
 _BT16 = "flashinfer.kda_kernels.kda_chunked_bt16"
 _BT16_V074 = (
     Path(__file__).with_name("flashinfer_kda_v074") / "kda_chunked_bt16.py",
-    "65837616b001b3fdd5856bc936526930f4ae100e",
+    "53d537cea6113d95750c88c920dc29f2c1e09cfe",  # v0.7.4 (65837616) + K31 SILFIX
 )
 _BT16_BLOBS = {
     "38903d429cbcfa05c3363a760f3c32902532e7cf": "0.7.2",
@@ -61,9 +65,11 @@ def _use_flashinfer_kda_bt16_v074() -> str:
             "SGLANG_K31_KDA_PREFILL_FI_SM107 needs FlashInfer 0.7.2 or v0.7.4 "
             f"{_BT16} and kda_prefill_cute; the image has other versions"
         )
-    if image == "0.7.2":
+    if image == "0.7.2" or (image == "v0.7.4" and _BT16 not in sys.modules):
         load_vendored({_BT16: _BT16_V074})
-        logger.info(f"FlashInfer KDA prefill kernel: v0.7.4 from {_BT16_V074[0]}")
+        logger.info(f"FlashInfer KDA prefill kernel: v0.7.4 +K31_SILFIX from {_BT16_V074[0]}")
+    else:
+        logger.warning(f"K31_SILFIX ABSENT: {_BT16} was imported from the image before the vendored copy could load")
     return image
 
 

@@ -8945,6 +8945,7 @@ def kernel_chain_dv2(
     elif warp_idx == ROLES.super_mma:
         tmem_raw_addr = tmem_ptr_i32.load()
         si_phase12 = cutlass.Int32(0)
+        si_l12 = cutlass.Int32(0)
         for chunk in cutlass.range(num_chunks, unroll=1):
             raw_stage = chunk % K2_RAW_STAGE_COUNT
             qstate_stage = chunk % K2_QSTATE_STAGE_COUNT
@@ -8964,6 +8965,8 @@ def kernel_chain_dv2(
                 (chunk // K2_RAW_STAGE_COUNT) % 2,
             )
             si_phase12 = state_input_ready_wait(state_input_ready_mbar, si_phase12)
+            # the projection MMA below reads both halves of the packed state: wait for the CG0 left half too
+            si_l12 = state_input_ready_wait(state_input_ready_l_mbar, si_l12)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             output_ready_wait(
                 output_ready_mbar.subview(qstate_stage),
