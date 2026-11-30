@@ -1,0 +1,4316 @@
+{
+  "engine_code_commit": "72bd824dddef4412fdf84c175a8bdcbf94ac1f43",
+  "base_commit": "35498358d299286478e9f5704fcbb2f182fc6a60",
+  "flag": "SGLANG_K31_KDA_SHARE_INPUT_QUANT",
+  "default_enabled": false,
+  "layout": {
+    "nodes": 4,
+    "gpus": 16,
+    "dp": 4,
+    "dcp": 4,
+    "ep": 16,
+    "target_kv": "fp8_e4m3",
+    "draft_tokens": 6,
+    "simulated_accept_length": 3.43
+  },
+  "primary_R": 94,
+  "rows": [
+    {
+      "label": "R84",
+      "R": 84,
+      "A_boots": [
+        "A1",
+        "A2",
+        "A3"
+      ],
+      "B_boots": [
+        "B1",
+        "B2",
+        "B3"
+      ],
+      "A_ms": [
+        32.80938797237148,
+        33.641048972538286,
+        32.75193978882071
+      ],
+      "B_ms": [
+        32.44684905309586,
+        32.457511005977445,
+        32.95558430545062
+      ],
+      "A_mean_ms": 33.06745891124349,
+      "A_sd_ms": 0.4975733536479274,
+      "B_mean_ms": 32.61998145484131,
+      "B_sd_ms": 0.29068948091156427,
+      "saving_ms": 0.44747745640218284,
+      "pooled_sd_ms": 0.4074798256190606,
+      "step_time_reduction_pct": 1.3532260147453694,
+      "reciprocal_step_rate_gain_pct": 1.3717894261272567,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "primary": false
+    },
+    {
+      "label": "R94",
+      "R": 94,
+      "A_boots": [
+        "A1",
+        "A2",
+        "A3"
+      ],
+      "B_boots": [
+        "B1",
+        "B2",
+        "B3"
+      ],
+      "A_ms": [
+        34.26710136853159,
+        34.592364146516964,
+        34.28687412932575
+      ],
+      "B_ms": [
+        33.616472941492056,
+        34.03679232489888,
+        33.76342268403407
+      ],
+      "A_mean_ms": 34.38211321479144,
+      "A_sd_ms": 0.18235084654573228,
+      "B_mean_ms": 33.80556265014167,
+      "B_sd_ms": 0.2133047786022061,
+      "saving_ms": 0.5765505646497715,
+      "pooled_sd_ms": 0.19843230559876252,
+      "step_time_reduction_pct": 1.676891007390829,
+      "reciprocal_step_rate_gain_pct": 1.7054902195137833,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "primary": true
+    },
+    {
+      "label": "high-R bucket112, four112_cohorts_0.5s",
+      "R": 112,
+      "A_boots": [
+        "A2",
+        "A3"
+      ],
+      "B_boots": [
+        "B2",
+        "B3"
+      ],
+      "A_ms": [
+        38.2653365907157,
+        38.591946338392376
+      ],
+      "B_ms": [
+        39.35254104981297,
+        37.68042540161919
+      ],
+      "A_mean_ms": 38.42864146455403,
+      "A_sd_ms": 0.23094796738380582,
+      "B_mean_ms": 38.51648322571608,
+      "B_sd_ms": 1.182364313765962,
+      "saving_ms": -0.08784176116204634,
+      "pooled_sd_ms": 0.8518574804819072,
+      "step_time_reduction_pct": -0.22858409200614124,
+      "reciprocal_step_rate_gain_pct": -0.22806277677863696,
+      "graph_bucket": 112,
+      "client_pacing": "four112_cohorts_0.5s",
+      "payload_requests": 448,
+      "matched_three": false,
+      "primary": false
+    }
+  ],
+  "cells": [
+    {
+      "boot": "A1",
+      "name": "C1R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 32.80938797237148,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124185.33578581647,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 232
+          },
+          "n": 232,
+          "context_mean": 124168.8275862069,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124185.3227059064,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124185.3227059064,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1148,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1745.2359320557491,
+        "GPU_util_mean": 99.5479094076655,
+        "free_MiB_min": 6013.0
+      }
+    },
+    {
+      "boot": "A1",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 34.26710136853159,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 235
+          },
+          "n": 235,
+          "context_mean": 124210.24970574921,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 235
+          },
+          "n": 235,
+          "context_mean": 124210.24970574921,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 235
+          },
+          "n": 235,
+          "context_mean": 124211.2579447714,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 235
+          },
+          "n": 235,
+          "context_mean": 124210.22652784066,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1228,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1806.1726872964168,
+        "GPU_util_mean": 98.71091205211727,
+        "free_MiB_min": 5971.0
+      }
+    },
+    {
+      "boot": "A1",
+      "name": "C3R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 38.16944348116269,
+      "graph_bucket": 112,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124196.89240121581,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124200.52036474163,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124200.5981762918,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124200.22857142857,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1396,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2292.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1826.5615186246418,
+        "GPU_util_mean": 96.97707736389685,
+        "free_MiB_min": 5985.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C1R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 38.09293812151042,
+      "graph_bucket": 116,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 113,
+          "running_min": 113,
+          "running_max": 113,
+          "running_histogram": {
+            "113": 236
+          },
+          "n": 236,
+          "context_mean": 124230.79646017699,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 236
+          },
+          "n": 236,
+          "context_mean": 124230.75060532687,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 236
+          },
+          "n": 236,
+          "context_mean": 124230.70217917676,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 111,
+          "running_min": 111,
+          "running_max": 111,
+          "running_histogram": {
+            "111": 236
+          },
+          "n": 236,
+          "context_mean": 124230.75278668499,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1388,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1826.0220028818444,
+        "GPU_util_mean": 97.3350144092219,
+        "free_MiB_min": 5995.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 33.616472941492056,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124195.21803964357,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124195.1831242044,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124195.1831242044,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124195.1831242044,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1194,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2316.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1820.9670435510889,
+        "GPU_util_mean": 98.7035175879397,
+        "free_MiB_min": 6013.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C3R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 32.44684905309586,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124157.44052772624,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124159.34034219748,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124159.36672850959,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124159.41950113379,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        }
+      },
+      "clocks": {
+        "samples": 1136,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1750.1149295774649,
+        "GPU_util_mean": 99.11971830985915,
+        "free_MiB_min": 6015.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C4R112",
+      "nominal_R": 112,
+      "selected": false,
+      "complete_four_dp": true,
+      "step_ms": 37.90431669864939,
+      "graph_bucket": 116,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 113,
+          "running_min": 113,
+          "running_max": 113,
+          "running_histogram": {
+            "113": 235
+          },
+          "n": 235,
+          "context_mean": 124191.86141969498,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124191.86382978724,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 235
+          },
+          "n": 235,
+          "context_mean": 124191.82492401215,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 111,
+          "running_min": 111,
+          "running_max": 111,
+          "running_histogram": {
+            "111": 235
+          },
+          "n": 235,
+          "context_mean": 124191.86628330458,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1516,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1713.245277044855,
+        "GPU_util_mean": 88.07717678100263,
+        "free_MiB_min": 5997.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C5R112",
+      "nominal_R": 112,
+      "selected": false,
+      "complete_four_dp": true,
+      "step_ms": 37.85576044596533,
+      "graph_bucket": 116,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 113,
+          "running_min": 113,
+          "running_max": 113,
+          "running_histogram": {
+            "113": 233
+          },
+          "n": 233,
+          "context_mean": 124194.19620950283,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 233
+          },
+          "n": 233,
+          "context_mean": 124194.1974248927,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 233
+          },
+          "n": 233,
+          "context_mean": 124201.75107296137,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 111,
+          "running_min": 111,
+          "running_max": 111,
+          "running_histogram": {
+            "111": 233
+          },
+          "n": 233,
+          "context_mean": 124194.12937400921,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1376,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1822.9140261627906,
+        "GPU_util_mean": 96.51308139534883,
+        "free_MiB_min": 5989.0
+      }
+    },
+    {
+      "boot": "B1",
+      "name": "C6R112",
+      "nominal_R": 112,
+      "selected": false,
+      "complete_four_dp": true,
+      "step_ms": 37.88419185005039,
+      "graph_bucket": 116,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 113,
+          "running_min": 113,
+          "running_max": 113,
+          "running_histogram": {
+            "113": 234
+          },
+          "n": 234,
+          "context_mean": 124193.01414416458,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 234
+          },
+          "n": 234,
+          "context_mean": 124192.9768009768,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 234
+          },
+          "n": 234,
+          "context_mean": 124192.9768009768,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 111,
+          "running_min": 111,
+          "running_max": 111,
+          "running_histogram": {
+            "111": 234
+          },
+          "n": 234,
+          "context_mean": 124192.97820897821,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1372,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1828.729941690962,
+        "GPU_util_mean": 97.35204081632654,
+        "free_MiB_min": 5891.0
+      }
+    },
+    {
+      "boot": "B2",
+      "name": "C1R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 32.457511005977445,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124161.30612244898,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124166.64935064936,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124161.30612244898,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124161.24015666873,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        }
+      },
+      "clocks": {
+        "samples": 1136,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1745.0272095070422,
+        "GPU_util_mean": 98.64788732394366,
+        "free_MiB_min": 5931.0
+      }
+    },
+    {
+      "boot": "B2",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 34.03679232489888,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124177.75472559583,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124177.75472559583,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124177.719660305,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124177.75472559583,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1216,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2316.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1797.8479440789474,
+        "GPU_util_mean": 98.25904605263158,
+        "free_MiB_min": 5879.0
+      }
+    },
+    {
+      "boot": "B2",
+      "name": "C3R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 39.35254104981297,
+      "graph_bucket": 112,
+      "client_pacing": "four112_cohorts_0.5s",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 221
+          },
+          "n": 221,
+          "context_mean": 124198.67097608274,
+          "context_min": 120384.0,
+          "context_max": 128000.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 221
+          },
+          "n": 221,
+          "context_mean": 124198.67097608274,
+          "context_min": 120384.0,
+          "context_max": 128000.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 221
+          },
+          "n": 221,
+          "context_mean": 124198.67097608274,
+          "context_min": 120384.0,
+          "context_max": 128000.0
+        },
+        "3": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 221
+          },
+          "n": 221,
+          "context_mean": 124198.67097608274,
+          "context_min": 120384.0,
+          "context_max": 128000.0
+        }
+      },
+      "clocks": {
+        "samples": 1664,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1642.872872596154,
+        "GPU_util_mean": 84.31189903846153,
+        "free_MiB_min": 5957.0
+      }
+    },
+    {
+      "boot": "A2",
+      "name": "C1R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 38.2653365907157,
+      "graph_bucket": 112,
+      "client_pacing": "four112_cohorts_0.5s",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124208.86627527724,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124211.72602739726,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124208.84540117417,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "3": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124208.86627527724,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        }
+      },
+      "clocks": {
+        "samples": 1512,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2292.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1745.476746031746,
+        "GPU_util_mean": 90.97817460317461,
+        "free_MiB_min": 5951.0
+      }
+    },
+    {
+      "boot": "A2",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 34.592364146516964,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124208.27641389343,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124210.4295326423,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124208.22985997454,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 234
+          },
+          "n": 234,
+          "context_mean": 124208.27641389343,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1228,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1803.0780537459284,
+        "GPU_util_mean": 98.64332247557003,
+        "free_MiB_min": 5917.0
+      }
+    },
+    {
+      "boot": "A2",
+      "name": "C3R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 33.641048972538286,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124179.84222358471,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124177.71019824239,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124179.84222358471,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 233
+          },
+          "n": 233,
+          "context_mean": 124179.86838340486,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1176,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2364.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1730.2047959183674,
+        "GPU_util_mean": 99.18877551020408,
+        "free_MiB_min": 5927.0
+      }
+    },
+    {
+      "boot": "A3",
+      "name": "C1R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 32.75193978882071,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124193.64254792826,
+          "context_min": 120320.0,
+          "context_max": 128018.28571428571
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124193.48423005566,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124193.48423005566,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124193.48423005566,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        }
+      },
+      "clocks": {
+        "samples": 1136,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2352.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1762.0372887323945,
+        "GPU_util_mean": 99.98151408450704,
+        "free_MiB_min": 5949.0
+      }
+    },
+    {
+      "boot": "A3",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 34.28687412932575,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124171.08063190576,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124168.06501689344,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124168.01826317231,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124168.01826317231,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1208,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1812.3047268211922,
+        "GPU_util_mean": 98.91556291390728,
+        "free_MiB_min": 5943.0
+      }
+    },
+    {
+      "boot": "A3",
+      "name": "C3R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 38.591946338392376,
+      "graph_bucket": 112,
+      "client_pacing": "four112_cohorts_0.5s",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124185.19504240052,
+          "context_min": 120448.0,
+          "context_max": 127936.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124154.17612524462,
+          "context_min": 120448.0,
+          "context_max": 127936.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124159.38421395955,
+          "context_min": 120448.0,
+          "context_max": 127936.0
+        },
+        "3": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124154.17612524462,
+          "context_min": 120448.0,
+          "context_max": 127936.0
+        }
+      },
+      "clocks": {
+        "samples": 1516,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2292.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1750.69,
+        "GPU_util_mean": 91.17348284960423,
+        "free_MiB_min": 5973.0
+      }
+    },
+    {
+      "boot": "B3",
+      "name": "C1R112",
+      "nominal_R": 112,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 37.68042540161919,
+      "graph_bucket": 112,
+      "client_pacing": "four112_cohorts_0.5s",
+      "payload_requests": 448,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124198.53359425963,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "1": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124198.38747553815,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "2": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124198.15786040443,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        },
+        "3": {
+          "running_mean": 112,
+          "running_min": 112,
+          "running_max": 112,
+          "running_histogram": {
+            "112": 219
+          },
+          "n": 219,
+          "context_mean": 124198.12654924984,
+          "context_min": 120512.0,
+          "context_max": 127936.0
+        }
+      },
+      "clocks": {
+        "samples": 1312,
+        "SM_MHz_median": 2328.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2352.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1872.276013719512,
+        "GPU_util_mean": 99.86966463414635,
+        "free_MiB_min": 5977.0
+      }
+    },
+    {
+      "boot": "B3",
+      "name": "C2R94",
+      "nominal_R": 94,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 33.76342268403407,
+      "graph_bucket": 94,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 376,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124178.72486530911,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "1": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124180.87553648069,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "2": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124180.87553648069,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        },
+        "3": {
+          "running_mean": 94,
+          "running_min": 94,
+          "running_max": 94,
+          "running_histogram": {
+            "94": 233
+          },
+          "n": 233,
+          "context_mean": 124180.87553648069,
+          "context_min": 120320.0,
+          "context_max": 128256.0
+        }
+      },
+      "clocks": {
+        "samples": 1196,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2316.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1819.9534782608696,
+        "GPU_util_mean": 98.67391304347827,
+        "free_MiB_min": 5941.0
+      }
+    },
+    {
+      "boot": "B3",
+      "name": "C3R84",
+      "nominal_R": 84,
+      "selected": true,
+      "complete_four_dp": true,
+      "step_ms": 32.95558430545062,
+      "graph_bucket": 84,
+      "client_pacing": "original_unpaced",
+      "payload_requests": 336,
+      "running_constant_per_dp": true,
+      "running_per_dp": {
+        "0": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124137.9410430839,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "1": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124138.94372294372,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "2": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124138.94372294372,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        },
+        "3": {
+          "running_mean": 84,
+          "running_min": 84,
+          "running_max": 84,
+          "running_histogram": {
+            "84": 231
+          },
+          "n": 231,
+          "context_mean": 124133.5345289631,
+          "context_min": 120320.0,
+          "context_max": 128000.0
+        }
+      },
+      "clocks": {
+        "samples": 1148,
+        "SM_MHz_median": 2340.0,
+        "SM_MHz_min": 2304.0,
+        "SM_MHz_max": 2376.0,
+        "mem_MHz": [
+          4752.0
+        ],
+        "power_W_mean": 1748.3345034843205,
+        "GPU_util_mean": 98.8588850174216,
+        "free_MiB_min": 5861.0
+      }
+    }
+  ],
+  "high_groups": [
+    {
+      "payload": 448,
+      "pacing": "original_unpaced",
+      "bucket": 112,
+      "matched_three": false,
+      "A": [
+        "A1"
+      ],
+      "B": []
+    },
+    {
+      "payload": 448,
+      "pacing": "original_unpaced",
+      "bucket": 116,
+      "matched_three": false,
+      "A": [],
+      "B": [
+        "B1"
+      ]
+    },
+    {
+      "payload": 448,
+      "pacing": "four112_cohorts_0.5s",
+      "bucket": 112,
+      "matched_three": false,
+      "A": [
+        "A2",
+        "A3"
+      ],
+      "B": [
+        "B2",
+        "B3"
+      ]
+    }
+  ],
+  "high_three_matched_per_arm": false,
+  "graph_memory": {
+    "A1": {
+      "free_GiB_min": 6.02984619140625,
+      "reserved_GiB_max": 185.5625,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    },
+    "B1": {
+      "free_GiB_min": 6.03570556640625,
+      "reserved_GiB_max": 185.5625,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    },
+    "B2": {
+      "free_GiB_min": 5.95953369140625,
+      "reserved_GiB_max": 185.67578125,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    },
+    "A2": {
+      "free_GiB_min": 5.95367431640625,
+      "reserved_GiB_max": 185.67578125,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    },
+    "A3": {
+      "free_GiB_min": 5.97320556640625,
+      "reserved_GiB_max": 185.6640625,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    },
+    "B3": {
+      "free_GiB_min": 5.97906494140625,
+      "reserved_GiB_max": 185.67578125,
+      "records": 32,
+      "target_and_draft_all16_ranks": true,
+      "buckets": [
+        8,
+        16,
+        24,
+        32,
+        36,
+        40,
+        44,
+        48,
+        52,
+        56,
+        60,
+        64,
+        68,
+        72,
+        76,
+        80,
+        84,
+        88,
+        92,
+        94,
+        96,
+        100,
+        104,
+        108,
+        112,
+        116
+      ]
+    }
+  },
+  "captured_correctness": {
+    "passed": true,
+    "ranks": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "native_cases_per_rank": 4,
+    "total_cases": 480,
+    "buckets": [
+      8,
+      16,
+      24,
+      32,
+      36,
+      40,
+      44,
+      48,
+      52,
+      56,
+      60,
+      64,
+      68,
+      72,
+      76,
+      80,
+      84,
+      88,
+      92,
+      94,
+      96,
+      100,
+      104,
+      108,
+      112,
+      116
+    ],
+    "rows_covered": [
+      6,
+      48,
+      96,
+      144,
+      192,
+      216,
+      240,
+      264,
+      288,
+      312,
+      336,
+      360,
+      384,
+      408,
+      432,
+      456,
+      480,
+      504,
+      528,
+      552,
+      564,
+      576,
+      600,
+      624,
+      648,
+      672,
+      696
+    ],
+    "paired": {
+      "tensor_comparisons": 5760,
+      "all_bitwise": true,
+      "max_abs": 0.0,
+      "relative_l2_max": 0.0,
+      "relative_max_max": 0.0
+    },
+    "serial": {
+      "tensor_comparisons": 11520,
+      "all_bitwise": true,
+      "max_abs": 0.0,
+      "relative_l2_max": 0.0,
+      "relative_max_max": 0.0
+    },
+    "saved_server_vs_offline_baseline": {
+      "tensor_comparisons": 256,
+      "all_bitwise": true,
+      "max_abs": 0.0,
+      "relative_l2_max": 0.0,
+      "relative_max_max": 0.0
+    },
+    "notes": [
+      "Native R94 captures at layers0/44/90 and R84 layer44, all16 ranks.",
+      "Other bucket shapes and6 rows extend native R94 layer44 rows; no native R112 capture.",
+      "3 inputs per case (original plus two actual changes); graph outputs poisoned before every replay.",
+      "Captured-input hook failure happened after all timed A1 cells; original failure is retained."
+    ],
+    "memory_by_rows": {
+      "6": {
+        "baseline_allocated_delta_bytes": [
+          185856
+        ],
+        "patched_allocated_delta_bytes": [
+          185856
+        ]
+      },
+      "48": {
+        "baseline_allocated_delta_bytes": [
+          1486848
+        ],
+        "patched_allocated_delta_bytes": [
+          1486848
+        ]
+      },
+      "96": {
+        "baseline_allocated_delta_bytes": [
+          2973696
+        ],
+        "patched_allocated_delta_bytes": [
+          2973696
+        ]
+      },
+      "144": {
+        "baseline_allocated_delta_bytes": [
+          4460544
+        ],
+        "patched_allocated_delta_bytes": [
+          4460544
+        ]
+      },
+      "192": {
+        "baseline_allocated_delta_bytes": [
+          5947392
+        ],
+        "patched_allocated_delta_bytes": [
+          5275648
+        ]
+      },
+      "216": {
+        "baseline_allocated_delta_bytes": [
+          6690816
+        ],
+        "patched_allocated_delta_bytes": [
+          5658624
+        ]
+      },
+      "240": {
+        "baseline_allocated_delta_bytes": [
+          7434240
+        ],
+        "patched_allocated_delta_bytes": [
+          6402048
+        ]
+      },
+      "264": {
+        "baseline_allocated_delta_bytes": [
+          8177664
+        ],
+        "patched_allocated_delta_bytes": [
+          7489536
+        ]
+      },
+      "288": {
+        "baseline_allocated_delta_bytes": [
+          8921088
+        ],
+        "patched_allocated_delta_bytes": [
+          8888320
+        ]
+      },
+      "312": {
+        "baseline_allocated_delta_bytes": [
+          9664512
+        ],
+        "patched_allocated_delta_bytes": [
+          9320448
+        ]
+      },
+      "336": {
+        "baseline_allocated_delta_bytes": [
+          10407936
+        ],
+        "patched_allocated_delta_bytes": [
+          10407936
+        ]
+      },
+      "360": {
+        "baseline_allocated_delta_bytes": [
+          11151360
+        ],
+        "patched_allocated_delta_bytes": [
+          11151360
+        ]
+      },
+      "384": {
+        "baseline_allocated_delta_bytes": [
+          11894784
+        ],
+        "patched_allocated_delta_bytes": [
+          11894784
+        ]
+      },
+      "408": {
+        "baseline_allocated_delta_bytes": [
+          12638208
+        ],
+        "patched_allocated_delta_bytes": [
+          12638208
+        ]
+      },
+      "432": {
+        "baseline_allocated_delta_bytes": [
+          13381632
+        ],
+        "patched_allocated_delta_bytes": [
+          13381632
+        ]
+      },
+      "456": {
+        "baseline_allocated_delta_bytes": [
+          14125056
+        ],
+        "patched_allocated_delta_bytes": [
+          14125056
+        ]
+      },
+      "480": {
+        "baseline_allocated_delta_bytes": [
+          14868480
+        ],
+        "patched_allocated_delta_bytes": [
+          14868480
+        ]
+      },
+      "504": {
+        "baseline_allocated_delta_bytes": [
+          15611904
+        ],
+        "patched_allocated_delta_bytes": [
+          15611904
+        ]
+      },
+      "528": {
+        "baseline_allocated_delta_bytes": [
+          16355328
+        ],
+        "patched_allocated_delta_bytes": [
+          15339520
+        ]
+      },
+      "552": {
+        "baseline_allocated_delta_bytes": [
+          17098752
+        ],
+        "patched_allocated_delta_bytes": [
+          17098752
+        ]
+      },
+      "564": {
+        "baseline_allocated_delta_bytes": [
+          17470464
+        ],
+        "patched_allocated_delta_bytes": [
+          16712704
+        ]
+      },
+      "576": {
+        "baseline_allocated_delta_bytes": [
+          17842176
+        ],
+        "patched_allocated_delta_bytes": [
+          17842176
+        ]
+      },
+      "600": {
+        "baseline_allocated_delta_bytes": [
+          18585600
+        ],
+        "patched_allocated_delta_bytes": [
+          18085888
+        ]
+      },
+      "624": {
+        "baseline_allocated_delta_bytes": [
+          19329024
+        ],
+        "patched_allocated_delta_bytes": [
+          19001344
+        ]
+      },
+      "648": {
+        "baseline_allocated_delta_bytes": [
+          20473856
+        ],
+        "patched_allocated_delta_bytes": [
+          19482624
+        ]
+      },
+      "672": {
+        "baseline_allocated_delta_bytes": [
+          21078016
+        ],
+        "patched_allocated_delta_bytes": [
+          21078016
+        ]
+      },
+      "696": {
+        "baseline_allocated_delta_bytes": [
+          21559296
+        ],
+        "patched_allocated_delta_bytes": [
+          20887552
+        ]
+      }
+    },
+    "coverage_note": "Native captures: R94 layers0/44/90 and R84 layer44, all16 ranks. All26 bucket shapes plus6 rows extend the captured R94 layer44 rows. Native R112 was not captured after a baseline eager-drain reshape failure; the failure is retained in local experiment evidence."
+  },
+  "greedy": {
+    "A": {
+      "status": "mismatch",
+      "complete": true,
+      "failed_checks": 4,
+      "diagnostic_mismatches": 14,
+      "prompts_sha256": "01ba39034742b0d9baf01293fd65993eb854d7deb7ad56fdf84cbff516042ec9",
+      "sampling_params": {
+        "temperature": 0,
+        "max_new_tokens": 64,
+        "ignore_eos": true,
+        "sampling_seed": 20261129
+      },
+      "cases": 32,
+      "errors": [],
+      "failed_comparisons": [
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p0",
+          "right": "batch.1.p0",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 17,
+            "left": 4626,
+            "right": 276
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p2",
+          "right": "batch.1.p2",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 24,
+            "left": 11,
+            "right": 1155
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p4",
+          "right": "batch.1.p4",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 1,
+            "left": 26921,
+            "right": 13481
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p7",
+          "right": "batch.1.p7",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 10,
+            "left": 23565,
+            "right": 3939
+          }
+        }
+      ],
+      "output_checks": [
+        {
+          "kind": "repeatability",
+          "mode": "individual",
+          "passed": true,
+          "count": 8
+        },
+        {
+          "kind": "repeatability",
+          "mode": "batch",
+          "passed": false,
+          "count": 4
+        },
+        {
+          "kind": "repeatability",
+          "mode": "batch",
+          "passed": true,
+          "count": 4
+        }
+      ],
+      "output_tokens": 2048,
+      "gated_output_comparisons": 16,
+      "output_ids_sha256": "1601b4527d745934c92485d8d137d7ddd6d0bcedb8fb04a1e9a92c21360a8ea4"
+    },
+    "B": {
+      "status": "mismatch",
+      "complete": true,
+      "failed_checks": 7,
+      "diagnostic_mismatches": 14,
+      "prompts_sha256": "01ba39034742b0d9baf01293fd65993eb854d7deb7ad56fdf84cbff516042ec9",
+      "sampling_params": {
+        "temperature": 0,
+        "max_new_tokens": 64,
+        "ignore_eos": true,
+        "sampling_seed": 20261129
+      },
+      "cases": 32,
+      "errors": [],
+      "failed_comparisons": [
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p1",
+          "right": "batch.1.p1",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 0,
+            "left": 8598,
+            "right": 3378
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p2",
+          "right": "batch.1.p2",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 24,
+            "left": 11,
+            "right": 1155
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p4",
+          "right": "batch.1.p4",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 37,
+            "left": 69622,
+            "right": 16934
+          }
+        },
+        {
+          "kind": "repeatability",
+          "left": "batch.0.p7",
+          "right": "batch.1.p7",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 10,
+            "left": 23565,
+            "right": 3939
+          }
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "left": "batch.0.p0",
+          "right": "batch.0.p0",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 17,
+            "left": 4626,
+            "right": 276
+          }
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "left": "batch.0.p1",
+          "right": "batch.0.p1",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 0,
+            "left": 3378,
+            "right": 8598
+          }
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "left": "batch.0.p4",
+          "right": "batch.0.p4",
+          "field": "output_ids",
+          "passed": false,
+          "gate": true,
+          "difference": {
+            "position": 1,
+            "left": 26921,
+            "right": 13481
+          }
+        }
+      ],
+      "output_checks": [
+        {
+          "kind": "repeatability",
+          "mode": "individual",
+          "passed": true,
+          "count": 8
+        },
+        {
+          "kind": "repeatability",
+          "mode": "batch",
+          "passed": true,
+          "count": 4
+        },
+        {
+          "kind": "repeatability",
+          "mode": "batch",
+          "passed": false,
+          "count": 4
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "mode": "individual",
+          "passed": true,
+          "count": 16
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "mode": "batch",
+          "passed": false,
+          "count": 3
+        },
+        {
+          "kind": "baseline_vs_patch",
+          "mode": "batch",
+          "passed": true,
+          "count": 13
+        }
+      ],
+      "output_tokens": 2048,
+      "gated_output_comparisons": 48,
+      "output_ids_sha256": "96e4f5c5b8bda99801df1d5cead8e2082a6e79d5ccd9348a99bb24c8bfd49735"
+    }
+  },
+  "greedy_gate_passed": false,
+  "trace_proof": {
+    "passed": true,
+    "checks": [
+      {
+        "rank": 0,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 1,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 2,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 3,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 4,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 5,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 6,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 7,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 8,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 9,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 10,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 11,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 12,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 13,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 14,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      },
+      {
+        "rank": 15,
+        "removed_quant_per_target_graph": 138,
+        "wide_identical": true,
+        "accepted_wide_launch": true,
+        "skinny_launch_identical": true
+      }
+    ],
+    "graph_count_per_rank_arm": 50,
+    "target_kda_layers": 69,
+    "wide_launch": [
+      {
+        "name": "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm107Sm107BlockScaledPersistentDenseGemmKernel_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK128221256128256164_0",
+        "gridX": 4,
+        "gridY": 1,
+        "gridZ": 36,
+        "blockX": 192,
+        "blockY": 1,
+        "blockZ": 1,
+        "clusterX": 4,
+        "clusterY": 1,
+        "clusterZ": 1,
+        "staticSharedMemory": 0,
+        "dynamicSharedMemory": 332800,
+        "registersPerThread": 50,
+        "localMemoryPerThread": 0,
+        "launchType": 0,
+        "clusterSchedulingPolicy": 1,
+        "maxActiveClusters": 46,
+        "calls": 3450
+      }
+    ],
+    "quant_counts_by_rank": {
+      "A3": [
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ],
+        [
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460,
+          460
+        ]
+      ],
+      "B3": [
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ],
+        [
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322,
+          322
+        ]
+      ]
+    }
+  },
+  "measurement_notes": [
+    "Sample SD across independent boots; DP ranks and log intervals are not independent replicates.",
+    "First valid warmed cell per requested R and boot selected without consulting timing; every retry retained.",
+    "Start+15 through end-5 seconds, previous interval inside window, no timing outlier rejection.",
+    "R84/R94 exact stable requested counts. High-R retains actual DP histograms and uses actual R in the throughput-to-step conversion.",
+    "High-R comparisons grouped by the same payload, client pacing and globally gathered graph bucket.",
+    "Graph bucket inferred from maximum observed per-DP count; constant distributions verified separately."
+  ],
+  "limits": [
+    "Decode-only fixed synthetic input load with real index replay and forced acceptance; no counted throughput claim.",
+    "Greedy uses real prefill and real acceptance in an aggregate validation role, unchanged precision/topology; no task-accuracy evaluation.",
+    "Primary mean and sample SD are across three independent boots per arm, with all warmed timing pauses retained.",
+    "Same input quantization and GEMM operations; no SP collective, large QKVG, verify recurrence, weight precision or layout change."
+  ]
+}
