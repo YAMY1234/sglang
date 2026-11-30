@@ -24,12 +24,15 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     PleFilePrefetcher,
     PleFileRssTrimmer,
     _mapping_rss_bytes,
+    _shared_pinned_table,
     allocate_ple_host_table,
     default_ple_table_dir,
     device_uses_host_page_tables,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
+    memory_cgroup_scope,
     ple_table_file_name,
+    shared_ple_table_path,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -293,6 +296,107 @@ class TestPleFileRssTrimmer(CustomTestCase):
                 trimmer.close()
                 trimmer._thread.join(timeout=5)
             self.assertFalse(trimmer._thread.is_alive())
+
+
+class TestSharedPinnedTableScope(CustomTestCase):
+    def test_slurm_task_leaf_is_dropped_v2(self):
+        text = "0::/system.slice/slurmstepd.scope/job_7/step_0/user/task_3\n"
+        self.assertEqual(
+            memory_cgroup_scope(text), "/system.slice/slurmstepd.scope/job_7/step_0"
+        )
+
+    def test_v1_memory_controller_wins(self):
+        text = (
+            "12:cpuset:/slurm/uid_1/job_7/step_0\n"
+            "4:memory:/slurm/uid_1/job_7/step_0/task_1\n"
+            "0::/user.slice\n"
+        )
+        self.assertEqual(memory_cgroup_scope(text), "/slurm/uid_1/job_7/step_0")
+
+    def test_path_is_per_job_step_and_shard(self):
+        env = {"SLURM_JOB_ID": "7", "SLURM_STEP_ID": "0"}
+        a = shared_ple_table_path((8, 8), torch.uint8, "rows0-8", name="q", env=env)
+        b = shared_ple_table_path((8, 8), torch.uint8, "rows8-16", name="q", env=env)
+        c = shared_ple_table_path(
+            (8, 8), torch.uint8, "rows0-8", name="q", env={**env, "SLURM_STEP_ID": "1"}
+        )
+        self.assertIn("-7.0-", a)
+        self.assertEqual(len({a, b, c}), 3)
+
+
+@unittest.skipUnless(
+    os.path.exists("/proc/self/smaps"), "MAP_SHARED tmpfs semantics are Linux-only"
+)
+class TestSharedPinnedTable(CustomTestCase):
+    """Two ranks of one step map one file: a write through one is read through the
+    other, the last expected peer unlinks it, and other cgroups get no table."""
+
+    SHAPE = (64, 160)
+    ENV = {"SLURM_JOB_ID": "7", "SLURM_STEP_ID": "0"}
+
+    def _attach(self, d, **kw):
+        kw.setdefault("scope", "/job_7/step_0")
+        kw.setdefault("peers", 0)
+        kw.setdefault("allow_cross_cgroup", False)
+        kw.setdefault("register", None)  # no CUDA in the CPU suite
+        return _shared_pinned_table(
+            self.SHAPE,
+            torch.float8_e4m3fn,
+            "rows0-64",
+            name="t",
+            shm_dir=d,
+            env=self.ENV,
+            **kw,
+        )
+
+    def test_ranks_share_one_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = self._attach(d), self._attach(d)
+            self.assertNotEqual(a.data_ptr(), b.data_ptr())
+            row = torch.arange(160, dtype=torch.float32).to(torch.float8_e4m3fn)
+            a[5].copy_(row)  # rank 0's weight loader
+            self.assertTrue(torch.equal(b[5].view(torch.uint8), row.view(torch.uint8)))
+            files = [f for f in os.listdir(d) if not f.endswith(".lock")]
+            self.assertEqual(len(files), 1)
+            self.assertEqual(os.path.getsize(os.path.join(d, files[0])), 64 * 160)
+
+    def test_last_peer_unlinks_and_mappings_survive(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self._attach(d, peers=2)
+            self.assertEqual(len(os.listdir(d)), 2)  # table + lock
+            b = self._attach(d, peers=2)
+            self.assertEqual(os.listdir(d), [])
+            a[0].fill_(1.0)
+            self.assertEqual(float(b[0, 3].float()), 1.0)
+
+    def test_other_cgroup_keeps_a_private_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNotNone(self._attach(d))
+            self.assertIsNone(self._attach(d, scope="/job_8/step_0"))
+            self.assertIsNotNone(
+                self._attach(d, scope="/job_8/step_0", allow_cross_cgroup=True)
+            )
+
+    def test_size_change_after_attach_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNotNone(self._attach(d))
+            path = shared_ple_table_path(
+                self.SHAPE,
+                torch.float8_e4m3fn,
+                "rows0-64",
+                name="t",
+                shm_dir=d,
+                env=self.ENV,
+            )
+            os.truncate(path, 10)
+            self.assertIsNone(self._attach(d))
+
+    def test_register_failure_falls_back(self):
+        def fail(addr, nbytes):
+            raise OSError("no pinning here")
+
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(self._attach(d, register=fail))
 
 
 @unittest.skipUnless(

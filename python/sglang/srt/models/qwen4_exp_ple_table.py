@@ -66,6 +66,16 @@ _PINNED_HUGEPAGE = os.environ.get("SGLANG_PLE_PINNED_HUGEPAGE", "0").strip().low
 )
 # A PMD huge page with 64 KiB base pages; mapping starts are aligned to it.
 _HUGEPAGE_ALIGN = 512 << 20
+# SGLANG_PLE_SHARED_NAME (default off): processes of one Slurm step (e.g. the ranks of a
+# --dp-size N server) map one tmpfs copy of the pinned table instead of one each. tmpfs
+# pages are charged to the memcg that faults them first, so sharers must share a cgroup.
+_SHARED_NAME = os.environ.get("SGLANG_PLE_SHARED_NAME", "").strip()
+_SHARED_DIR = os.environ.get("SGLANG_PLE_SHARED_DIR", "/dev/shm")
+# Ranks expected to attach; the last one unlinks the file (0: leave it to the job's cleanup).
+_SHARED_PEERS = int(os.environ.get("SGLANG_PLE_SHARED_PEERS", "0") or 0)
+_SHARED_ALLOW_CROSS_CGROUP = os.environ.get(
+    "SGLANG_PLE_SHARED_ALLOW_CROSS_CGROUP", "0"
+).strip().lower() in ("1", "true", "yes", "on")
 _MADV_DONTNEED = 4
 _PAGE_SHIFT = 12
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
@@ -254,6 +264,10 @@ def allocate_ple_host_table(
             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
         )
     if backend == "pinned":
+        if _SHARED_NAME:
+            table = _shared_pinned_table(shape, dtype, tag)
+            if table is not None:
+                return table
         if _PINNED_HUGEPAGE:
             table = _pinned_hugepage_table(shape, dtype)
             if table is not None:
@@ -481,6 +495,249 @@ def _pinned_hugepage_table(
     return table
 
 
+_PROT_NONE, _PROT_READ, _PROT_WRITE = 0, 1, 2
+_MAP_SHARED, _MAP_PRIVATE, _MAP_FIXED = 0x01, 0x02, 0x10
+_MAP_ANONYMOUS, _MAP_NORESERVE = 0x20, 0x4000
+
+
+def memory_cgroup_scope(proc_cgroup: Optional[str] = None) -> str:
+    """This process's memory cgroup at Slurm-step level ('' when unknown).
+
+    Slurm puts each task of a step in its own leaf (v2 ``.../step_N/user/task_M``,
+    v1 ``.../step_N/task_M``) under the step's memory limit, so the leaf is dropped."""
+    if proc_cgroup is None:
+        try:
+            with open("/proc/self/cgroup") as f:
+                proc_cgroup = f.read()
+        except OSError:
+            return ""
+    path = ""
+    for line in proc_cgroup.splitlines():
+        parts = line.strip().split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy, controllers, cgroup_path = parts
+        if "memory" in controllers.split(","):
+            path = cgroup_path
+            break
+        if hierarchy == "0" and controllers == "":
+            path = cgroup_path
+    return re.sub(r"(/user)?/task_\d+$", "", path.strip())
+
+
+def shared_ple_table_path(
+    shape: Sequence[int],
+    dtype: torch.dtype,
+    tag: Optional[str] = None,
+    *,
+    name: Optional[str] = None,
+    shm_dir: Optional[str] = None,
+    env: Optional[dict] = None,
+) -> str:
+    """One file per Slurm job step, so steps (and jobs sharing a node) never share."""
+    env = os.environ if env is None else env
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name or _SHARED_NAME) or "ple"
+    step = f"{env.get('SLURM_JOB_ID', 'nojob')}.{env.get('SLURM_STEP_ID', 'nostep')}"
+    return os.path.join(
+        shm_dir or _SHARED_DIR,
+        f"sglang-ple-{safe}-{step}-{ple_table_file_name(shape, dtype, tag)}",
+    )
+
+
+def _attach_shared_file(
+    path: str, nbytes: int, scope: str, *, peers: int, allow_cross_cgroup: bool
+) -> Optional[tuple[int, int]]:
+    """Open (creating and sizing on first attach) the shared table file under its lock.
+
+    Returns ``(fd, attach_count)``, or None when this process must keep a private table:
+    another cgroup owns the file, its size disagrees after someone attached, or tmpfs
+    lacks room (a fault past it would SIGBUS). The attach that reaches ``peers``
+    unlinks the file; every mapping stays valid."""
+    import fcntl
+    import json
+
+    lock_path = path + ".lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        raw = os.pread(lock_fd, 1 << 16, 0)
+        ledger = json.loads(raw) if raw.strip() else {}
+        owner = ledger.get("scope")
+        attached = int(ledger.get("attached", 0))
+        if owner is not None and owner != scope and not allow_cross_cgroup:
+            logger.warning(
+                "SGLANG_PLE_SHARED_NAME: %s belongs to cgroup %r, this process is in %r; "
+                "keeping a private PLE table (tmpfs pages are charged to their first user)",
+                path,
+                owner,
+                scope,
+            )
+            return None
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        size = os.fstat(fd).st_size
+        if size != nbytes:
+            vfs = os.statvfs(os.path.dirname(path) or ".")
+            if attached > 0 or vfs.f_bavail * vfs.f_frsize < nbytes:
+                logger.warning(
+                    "SGLANG_PLE_SHARED_NAME: %s is %d B (want %d, %d attached, %.1f GiB "
+                    "free on its filesystem); keeping a private PLE table",
+                    path,
+                    size,
+                    nbytes,
+                    attached,
+                    vfs.f_bavail * vfs.f_frsize / 2**30,
+                )
+                os.close(fd)
+                return None
+            os.ftruncate(fd, nbytes)
+        attached += 1
+        ledger = {
+            "scope": scope if owner is None else owner,
+            "attached": attached,
+            "nbytes": nbytes,
+            "pids": list(ledger.get("pids", ())) + [os.getpid()],
+        }
+        os.ftruncate(lock_fd, 0)
+        os.pwrite(lock_fd, json.dumps(ledger).encode(), 0)
+        if 0 < peers <= attached:
+            for p in (path, lock_path):
+                try:
+                    os.unlink(p)
+                except FileNotFoundError:
+                    pass
+        return fd, attached
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _map_shared_aligned(fd: int, nbytes: int, align: int) -> int:
+    """MAP_SHARED ``fd`` at an ``align``-aligned address so tmpfs can map PMD huge pages."""
+    libc = _libc()
+    if libc is None:
+        raise OSError("libc unavailable")
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_long,
+    ]
+    failed = ctypes.c_void_p(-1).value
+    reserve = libc.mmap(
+        None,
+        nbytes + align,
+        _PROT_NONE,
+        _MAP_PRIVATE | _MAP_ANONYMOUS | _MAP_NORESERVE,
+        -1,
+        0,
+    )
+    if reserve in (None, failed):
+        raise OSError(f"mmap reserve failed (errno {ctypes.get_errno()})")
+    aligned = (reserve + align - 1) // align * align
+    addr = libc.mmap(
+        aligned, nbytes, _PROT_READ | _PROT_WRITE, _MAP_SHARED | _MAP_FIXED, fd, 0
+    )
+    if addr in (None, failed):
+        raise OSError(f"mmap of the shared table failed (errno {ctypes.get_errno()})")
+    return int(addr)
+
+
+def _hpage_pmd_size() -> int:
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") as f:
+            return int(f.read().strip()) or _HUGEPAGE_ALIGN
+    except (OSError, ValueError):
+        return _HUGEPAGE_ALIGN
+
+
+def _cuda_host_register(addr: int, nbytes: int) -> None:
+    rc = int(torch.cuda.cudart().cudaHostRegister(addr, nbytes, 0))
+    if rc != 0:
+        _clear_cuda_last_error()
+        raise OSError(f"cudaHostRegister returned {rc}")
+
+
+def _shared_pinned_table(
+    shape: Sequence[int],
+    dtype: torch.dtype,
+    tag: Optional[str] = None,
+    *,
+    name: Optional[str] = None,
+    shm_dir: Optional[str] = None,
+    peers: Optional[int] = None,
+    allow_cross_cgroup: Optional[bool] = None,
+    scope: Optional[str] = None,
+    register=_cuda_host_register,
+    env: Optional[dict] = None,
+) -> Optional[torch.Tensor]:
+    """A page-locked host table backed by one tmpfs file shared by the step's ranks.
+
+    Every rank's weight loader writes the same bytes into it, so a rank that is
+    already serving reads unchanged values while a slower one is still loading.
+    None (with a warning) means keep a private table."""
+    numel = 1
+    for d in shape:
+        numel *= int(d)
+    nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+    path = shared_ple_table_path(shape, dtype, tag, name=name, shm_dir=shm_dir, env=env)
+    scope = memory_cgroup_scope() if scope is None else scope
+    base = None
+    try:
+        attached = _attach_shared_file(
+            path,
+            nbytes,
+            scope,
+            peers=_SHARED_PEERS if peers is None else peers,
+            allow_cross_cgroup=(
+                _SHARED_ALLOW_CROSS_CGROUP
+                if allow_cross_cgroup is None
+                else allow_cross_cgroup
+            ),
+        )
+        if attached is None:
+            return None
+        fd, count = attached
+        try:
+            base = _map_shared_aligned(fd, nbytes, _hpage_pmd_size())
+        finally:
+            os.close(fd)
+        huge_advised = _madvise(base, nbytes, _MADV_HUGEPAGE)
+        raw = (ctypes.c_char * nbytes).from_address(base)
+        storage = torch.frombuffer(raw, dtype=torch.uint8, count=nbytes)
+        if register is not None:
+            register(base, nbytes)
+    except Exception as exc:  # noqa: BLE001 - fall back to a private table
+        if base is not None and _libc() is not None:
+            _libc().munmap(ctypes.c_void_p(base), ctypes.c_size_t(nbytes))
+        logger.warning(
+            "SGLANG_PLE_SHARED_NAME: keeping a private PLE table (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    table = storage.view(dtype).view(*[int(d) for d in shape])
+    # The mapping is never unmapped or unregistered (one per process).
+    table._sglang_ple_mapping = (raw,)
+    table._sglang_ple_shared_path = path
+    pmd = _mapping_smaps_bytes(base, nbytes, "ShmemPmdMapped")
+    logger.info(
+        "SGLANG_PLE_SHARED_NAME: PLE table shared through %s (%.1f GiB, %s; attach %d of "
+        "%s; cgroup %s; MADV_HUGEPAGE %s; ShmemPmdMapped %s GiB)",
+        path,
+        nbytes / 2**30,
+        dtype,
+        count,
+        _SHARED_PEERS if peers is None else peers,
+        scope or "?",
+        "ok" if huge_advised else "failed",
+        "?" if pmd is None else f"{pmd / 2**30:.1f}",
+    )
+    return table
+
+
 def _clear_cuda_last_error() -> None:
     """A failed cudaHostRegister leaves the runtime's last error set, and torch's next launch
     check would raise it; clear it in every libcudart this process loaded."""
@@ -538,6 +795,29 @@ def _madvise(addr: int, length: int, advice: int) -> bool:
         )
         return False
     return True
+
+
+def _mapping_smaps_bytes(
+    addr: int, nbytes: int, field: str, smaps_path: str = "/proc/self/smaps"
+) -> Optional[int]:
+    """Sum of one smaps ``field`` (kB) over the VMAs overlapping the range, in bytes."""
+    lo, hi = int(addr), int(addr) + int(nbytes)
+    prefix = field + ":"
+    total = 0
+    overlapping = False
+    try:
+        with open(smaps_path, "r") as f:
+            for line in f:
+                header = _SMAPS_HEADER.match(line)
+                if header is not None:
+                    start = int(header.group(1), 16)
+                    end = int(header.group(2), 16)
+                    overlapping = start < hi and end > lo
+                elif overlapping and line.startswith(prefix):
+                    total += int(line[len(prefix) :].split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return total
 
 
 def _mapping_rss_bytes(
