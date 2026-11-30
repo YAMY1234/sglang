@@ -34,11 +34,19 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+# Past one row per SM: "half" (default) or "onepass" (SGLANG_QSA_K6_VERIFY_TOPK_WIDE=onepass), the prefill
+# select's one-pass top-k with the same winners; on real verify logits (K6, VR200) onepass took 21.6 / 24.3 / 24.1 us
+# against half's 23.6 / 25.5 / 26.3 us at 244 / 320 / 384 rows.
+_WIDE = os.environ.get("SGLANG_QSA_K6_VERIFY_TOPK_WIDE", "").strip().lower() or "half"
+if _WIDE not in ("half", "onepass"):
+    raise ValueError(f"SGLANG_QSA_K6_VERIFY_TOPK_WIDE must be half or onepass, got {_WIDE!r}")
+
+
 def _impl_for(rows: int, device: torch.device) -> str:
     # VR200 (212 SMs), [rows, 65536] logits, 8K-65K keys per row: 1024 threads are faster up to
     # 192 rows (15.9 vs 19.1-19.8 us), 512 threads from 228 rows (21.5-22.3 vs 25.1-25.4 us).
     index = device.index if device.index is not None else torch.cuda.current_device()
-    return "sampled" if rows <= _num_sms(index) else "half"
+    return "sampled" if rows <= _num_sms(index) else _WIDE
 
 
 def _log_once(rows: int, impl: str) -> None:

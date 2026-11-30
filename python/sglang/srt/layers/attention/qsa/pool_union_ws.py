@@ -66,6 +66,22 @@ SPLITS = _env_num("SGLANG_QSA_FP8_POOL_VERIFY_WS_SPLITS", None, int)
 # PDL into this kernel (gdc_wait after its setup); off by default until measured in the engine.
 PDL = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS_PDL")
 RESCALE_LOG2 = 8.0
+# Split count by batch, "min_requests:splits,..." (K6, measured on VR200 with real verify top-k): the row with the
+# largest min_requests <= requests applies; no row (or unset) keeps SPLITS / choose_ws_splits.
+_SPLITS_BY_REQ = sorted(
+    (int(a), int(b))
+    for a, b in (kv.split(":") for kv in os.environ.get("SGLANG_QSA_K6_WS_SPLITS_BY_REQ", "").split(",") if kv)
+)
+
+
+def _splits_for(requests):
+    pick = SPLITS
+    for lo, sp in _SPLITS_BY_REQ:
+        if requests >= lo:
+            pick = sp
+    return pick
+
+
 _LOGGED_ROWS: set = set()
 
 try:
@@ -122,7 +138,7 @@ def _log_engaged(rows: int, width: int, kv_heads: int, device, served: bool) -> 
             rows,
             width,
             requests,
-            SPLITS or choose_ws_splits(requests, kv_heads, _num_sms(device)),
+            _splits_for(requests) or choose_ws_splits(requests, kv_heads, _num_sms(device)),
             int(PDL),
         )
     else:
@@ -592,5 +608,5 @@ def qsa_pool_union_decode_ws(
     )
     return union_ws_attend(
         q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
-        splits=SPLITS, pdl=pdl and PDL,
+        splits=_splits_for(requests), pdl=pdl and PDL,
     )
