@@ -17,12 +17,14 @@
   writes it), CLEAN. A CLEAN unpinned page is reusable, stale copies and then the least recently
   used first. ``prepare_load`` pins a load's ring pages and fills the missing ones; the pins go
   once the load's completion event has passed. Loads pin at most ``ring - WRITE_RESERVE_PAGES``
-  pages, so a write-back always finds ring pages that free without the scheduler.
+  pages, so a write-back always finds ring pages that free without the scheduler. ``prefetch``
+  (at a waiting request's match) fills ring pages without pinning them, behind the loads.
 """
 
 from __future__ import annotations
 
 import collections
+import itertools
 import logging
 import mmap
 import queue
@@ -51,6 +53,8 @@ WRITE_CHUNK_PAGES = 64
 WRITE_RESERVE_PAGES = 4 * WRITE_CHUNK_PAGES
 # Jobs a codec thread takes in one batch call.
 JOB_BATCH = 64
+# Decompression job priorities: an admitted load before a match-stage prefetch.
+LOAD, PREFETCH = 0, 1
 
 
 class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
@@ -98,7 +102,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self._ring_v = slots + np.uint64(self.v_buffer.data_ptr())
         self._cv = threading.Condition(self.lock)
         self._compress_q: queue.Queue = queue.Queue()
-        self._decompress_q: queue.Queue = queue.Queue()
+        self._decompress_q: queue.PriorityQueue = queue.PriorityQueue()
+        self._job_seq = itertools.count()
         for name, fn in (
             ("compress", self._compress_loop),
             ("decompress", self._decompress_loop),
@@ -207,6 +212,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._load_pins: collections.deque = collections.deque()
             self._prepared: list = []
             self._loading = np.zeros(0, np.int32)
+            self._prefetching = 0
             self._error: Optional[str] = None
             self.stats = collections.Counter()
             self._ratios = np.zeros(1 << 16, np.float32)
@@ -474,24 +480,52 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         with self.lock:
             np.subtract.at(self.ring_pin, self._prepared.pop(), 1)
 
-    def _fill(self, pages: np.ndarray, slots: np.ndarray) -> None:
+    def prefetch(self, host_indices: torch.Tensor) -> bool:
+        """At a waiting request's match: start decompressing its host pages that are not in
+        the ring into reusable ring pages, unpinned, at most ``PREFETCH_PAGES`` in flight and
+        never into the write reserve. False when the budget clipped it."""
+        pages = np.unique(host_indices.numpy() // self.page_size)
+        with self.lock:
+            need = pages[
+                (self.page_state[pages] == COMPRESSED) & ~self._page_in_ring(pages)
+            ]
+            if not len(need):
+                return True
+            reusable = np.count_nonzero(
+                (self.ring_state == EMPTY)
+                | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
+            )
+            n = min(
+                len(need),
+                kvz.PREFETCH_PAGES - self._prefetching,
+                reusable - WRITE_RESERVE_PAGES,
+            )
+            self.stats["prefetch_calls"] += 1
+            if n < len(need):
+                self.stats["prefetch_clipped"] += 1
+            if n > 0:
+                self._fill(need[:n], self._take_slots(n), PREFETCH)
+                self._prefetching += n
+                self.stats["prefetch_pages"] += n
+            return n == len(need)
+
+    def _fill(self, pages: np.ndarray, slots: np.ndarray, prio: int = LOAD) -> None:
         self.page_ring[pages] = slots
         self.ring_page[slots] = pages
         self.ring_gen[slots] = self.page_gen[pages]
         self.ring_state[slots] = FILLING
         self._touch(slots)
-        self._decompress_q.put(
-            (
-                pages,
-                self.ring_gen[slots].copy(),
-                slots,
-                self.page_segs[pages].copy(),
-                self.page_ksize[pages].copy(),
-                self.page_vsize[pages].copy(),
-                self.page_codec[pages].copy(),
-                self.page_crc[pages].copy(),
-            )
+        job = (
+            pages,
+            self.ring_gen[slots].copy(),
+            slots,
+            self.page_segs[pages].copy(),
+            self.page_ksize[pages].copy(),
+            self.page_vsize[pages].copy(),
+            self.page_codec[pages].copy(),
+            self.page_crc[pages].copy(),
         )
+        self._decompress_q.put((prio, next(self._job_seq), job))
 
     def wait_load_ready(self, host_indices: torch.Tensor) -> torch.Tensor:
         """In ``start_loading``: wait until every page of the queued loads is in the ring; the
@@ -513,9 +547,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             ring = self._ring_tokens(host_indices)
             self._loading = np.concatenate([self._loading, *self._prepared])
             self._prepared = []
-        for (
-            event
-        ) in events.values():  # a dirty page's D2H: acked before its node was evicted
+        # A dirty page's D2H was acked before its node was evicted: no wait in practice.
+        for event in events.values():
             event.synchronize()
         wait_us = int((time.perf_counter() - t0) * 1e6)
         with self.lock:
@@ -537,7 +570,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
 
     def _decompress_loop(self) -> None:
         while True:
-            jobs = self._jobs(self._decompress_q)
+            items = self._jobs(self._decompress_q)
+            jobs = [job for _, _, job in items]
+            prefetched = sum(len(job[0]) for prio, _, job in items if prio == PREFETCH)
             pages, gens, slots, segs, ks, vs, codec, crc = (
                 np.concatenate([j[i] for j in jobs]) for i in range(8)
             )
@@ -556,9 +591,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             )
             dt = time.perf_counter() - t0
             with self.lock:
-                fresh = (
-                    self.page_gen[pages] == gens
-                )  # else a prefetch of a page freed meanwhile
+                # Else a page freed while its (prefetch) fill was queued.
+                fresh = self.page_gen[pages] == gens
+                self._prefetching -= prefetched
                 if np.count_nonzero(bad[fresh]):
                     self._error = (
                         f"decompression failed on {int(np.count_nonzero(bad[fresh] == 1))} pages, "
@@ -579,7 +614,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "wait_load_ready %d calls %.1f ms total %.2f ms max; load slot waits %d %.1f ms; writes %d "
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw; decompressed "
-            "%d pages at %.2f GB/s; ring copies evicted %d; free segments %d of %d; ring pinned %d of %d",
+            "%d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); ring copies evicted %d; "
+            "free segments %d of %d; ring pinned %d of %d",
             st["load_ops"],
             st["load_pages"],
             st["load_ring_hits"],
@@ -602,6 +638,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["raw_pages"],
             st["decompress_pages"],
             st["decompress_pages"] * page_gb / max(st["decompress_us"], 1),
+            st["prefetch_calls"],
+            st["prefetch_pages"],
+            st["prefetch_clipped"],
             st["ring_evicted_copies"],
             self.seg_top,
             self.n_seg,

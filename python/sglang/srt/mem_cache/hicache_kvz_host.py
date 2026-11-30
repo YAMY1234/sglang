@@ -22,7 +22,9 @@ lower ``available_size()`` (host eviction frees more), never fail a write.
 
 Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096), ``SGLANG_HICACHE_KVZ_THREADS`` (16, per
 direction), ``SGLANG_HICACHE_KVZ_LEVEL`` (1), ``SGLANG_HICACHE_KVZ_SEGMENT_KB`` (16),
-``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0).
+``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0),
+``SGLANG_HICACHE_KVZ_PREFETCH_PAGES`` (1024 prefetched pages in flight at most),
+``SGLANG_HICACHE_KVZ_LIBZSTD`` (a libzstd file to link instead of the system one).
 The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
 4, 8, ... load-backs.
 """
@@ -57,6 +59,7 @@ THREADS = _env("SGLANG_HICACHE_KVZ_THREADS", 16)
 LEVEL = _env("SGLANG_HICACHE_KVZ_LEVEL", 1)
 SEGMENT_BYTES = _env("SGLANG_HICACHE_KVZ_SEGMENT_KB", 16) * 1024
 PREFETCH = os.environ.get("SGLANG_HICACHE_KVZ_PREFETCH", "1") == "1"
+PREFETCH_PAGES = _env("SGLANG_HICACHE_KVZ_PREFETCH_PAGES", 1024)
 VERIFY = os.environ.get("SGLANG_HICACHE_KVZ_VERIFY", "0") == "1"
 
 # Metadata bytes per page besides its segment table: state, codec, two frame sizes, CRC, ring
@@ -140,14 +143,17 @@ def kvz_host_pool(host_pool_group):
     return pool if isinstance(pool, MHATokenToKVPoolZstdHost) else None
 
 
-def check_host_tier(*, pools: Sequence[tuple], hicache_size_gb: float) -> int:
+def check_host_tier(
+    *, pools: Sequence[tuple], hicache_size_gb: float, kv_share_gb: float
+) -> int:
     """Log the physical host tier once, every (name, host pool) counted once, and refuse a
-    tier over hicache-size. Returns its bytes."""
+    KV side (every pool but mamba, whose share is sized as stock) over its share of
+    hicache-size. Returns the tier's bytes."""
     from sglang.srt.mem_cache.hicache_fp4_host import host_pool_bytes
     from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
 
     parts = []
-    total = 0
+    total = kv_side = 0
     seen = set()
     for name, pool in pools:
         if id(pool) in seen:
@@ -160,17 +166,21 @@ def check_host_tier(*, pools: Sequence[tuple], hicache_size_gb: float) -> int:
             nbytes = host_pool_bytes(pool)
             detail = ""
         total += nbytes
+        kv_side += nbytes if name != "mamba" else 0
         parts.append(f"{name} {nbytes / 1e9:.3f} GB{detail}")
     log_once(
         "tier",
-        "physical host tier %.3f GB = %s; hicache-size %.2f GB",
+        "physical host tier %.3f GB = %s; kv side %.3f GB of its %.2f GB share; "
+        "hicache-size %.2f GB",
         total / 1e9,
         " + ".join(parts),
+        kv_side / 1e9,
+        kv_share_gb,
         hicache_size_gb,
     )
-    if total > hicache_size_gb * 1e9:
+    if kv_side > kv_share_gb * 1e9:
         raise ValueError(
-            f"HICACHE_KVZ: the host tier is {total / 1e9:.3f} GB, over hicache-size "
-            f"{hicache_size_gb} GB; lower SGLANG_HICACHE_KVZ_RATIO_CAP or the ring"
+            f"HICACHE_KVZ: the host KV side is {kv_side / 1e9:.3f} GB, over its "
+            f"{kv_share_gb:.2f} GB share; lower SGLANG_HICACHE_KVZ_RATIO_CAP or the ring"
         )
     return total

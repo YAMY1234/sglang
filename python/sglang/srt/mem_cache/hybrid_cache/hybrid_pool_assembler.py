@@ -1485,6 +1485,7 @@ def build_hybrid_mamba_stack(
         hicache_kvz_host.check_host_tier(
             pools=[(entry.name.value, entry.host_pool) for entry in entries],
             hicache_size_gb=get_memory().hicache_size,
+            kv_share_gb=kv_share,
         )
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(

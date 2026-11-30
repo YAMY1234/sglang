@@ -290,6 +290,32 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(pool.pinned_slots(), 1)
         self._assert_segments_conserved(pool)
 
+    def test_prefetch_fills_unpinned_ring_pages(self):
+        pool = self._pool()
+        ref = {}
+        pages = []
+        for _ in range(8):
+            pages += self._write(pool, DEVICE_PAGES, ref)
+        self._drain(pool)
+        cold = [p for p in pages if not pool._page_in_ring(np.array([p]))[0]]
+        self.assertGreater(len(cold), 100)
+        with mock.patch.object(kvz, "PREFETCH_PAGES", 16):
+            self.assertFalse(pool.prefetch(_tokens(cold[:40])))
+            self.assertEqual(pool.stats["prefetch_pages"], 16)
+            self._drain(pool)
+            self.assertTrue(pool.prefetch(_tokens(cold[:16])))
+        self.assertEqual(pool.pinned_slots(), 0)
+        self.assertTrue(pool.prefetch(_tokens(cold[:64])))
+        pool.free(_tokens(cold[60:64]))
+        for p in cold[60:64]:
+            del ref[p]
+        self._drain(pool)
+        self._assert_segments_conserved(pool)
+        hits = pool.stats["load_ring_hits"]
+        ring, event = self._load(pool, cold[:60])
+        self.assertEqual(pool.stats["load_ring_hits"] - hits, 60)
+        self._assert_loaded(pool, cold[:60], ring, ref)
+
     def test_verify_flags_a_corrupted_page(self):
         with mock.patch.object(kvz, "VERIFY", True):
             pool = self._pool()
