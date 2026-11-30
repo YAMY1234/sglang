@@ -55,6 +55,9 @@ WRITE_RESERVE_PAGES = 4 * WRITE_CHUNK_PAGES
 JOB_BATCH = 64
 # Decompression job priorities: an admitted load before a match-stage prefetch.
 LOAD, PREFETCH = 0, 1
+# Pages per decompression job and about per batch call: a load queued behind a running
+# prefetch batch waits for at most this many pages (~6 ms on 16 threads).
+FILL_CHUNK_PAGES = 128
 
 
 class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
@@ -516,17 +519,19 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.ring_gen[slots] = self.page_gen[pages]
         self.ring_state[slots] = FILLING
         self._touch(slots)
-        job = (
-            pages,
-            self.ring_gen[slots].copy(),
-            slots,
-            self.page_segs[pages].copy(),
-            self.page_ksize[pages].copy(),
-            self.page_vsize[pages].copy(),
-            self.page_codec[pages].copy(),
-            self.page_crc[pages].copy(),
-        )
-        self._decompress_q.put((prio, next(self._job_seq), job))
+        for i in range(0, len(pages), FILL_CHUNK_PAGES):
+            p, s = pages[i : i + FILL_CHUNK_PAGES], slots[i : i + FILL_CHUNK_PAGES]
+            job = (
+                p,
+                self.ring_gen[s].copy(),
+                s,
+                self.page_segs[p].copy(),
+                self.page_ksize[p].copy(),
+                self.page_vsize[p].copy(),
+                self.page_codec[p].copy(),
+                self.page_crc[p].copy(),
+            )
+            self._decompress_q.put((prio, next(self._job_seq), job))
 
     def wait_load_ready(self, host_indices: torch.Tensor) -> torch.Tensor:
         """In ``start_loading``: wait until every page of the queued loads is in the ring; the
@@ -569,9 +574,20 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             if ops & (ops - 1) == 0:
                 self._log_stats()
 
+    def _decompress_jobs(self) -> list:
+        items = [self._decompress_q.get()]
+        n = len(items[0][2][0])
+        while n < FILL_CHUNK_PAGES:
+            try:
+                items.append(self._decompress_q.get_nowait())
+            except queue.Empty:
+                break
+            n += len(items[-1][2][0])
+        return items
+
     def _decompress_loop(self) -> None:
         while True:
-            items = self._jobs(self._decompress_q)
+            items = self._decompress_jobs()
             jobs = [job for _, _, job in items]
             prefetched = sum(len(job[0]) for prio, _, job in items if prio == PREFETCH)
             pages, gens, slots, segs, ks, vs, codec, crc = (

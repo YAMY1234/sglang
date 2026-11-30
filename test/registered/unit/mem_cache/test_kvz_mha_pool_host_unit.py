@@ -83,6 +83,7 @@ class TestZstdHostPool(CustomTestCase):
             mock.patch.multiple(
                 kvz, RING_PAGES=RING_PAGES, SEGMENT_BYTES=64, THREADS=4, VERIFY=False
             ),
+            mock.patch.object(mha_kvz, "FILL_CHUNK_PAGES", 8),
             mock.patch.object(
                 MHATokenToKVPoolHost, "backup_from_device_all_layer", _cpu_backup
             ),
