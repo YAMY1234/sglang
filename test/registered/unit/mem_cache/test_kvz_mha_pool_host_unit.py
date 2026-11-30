@@ -316,6 +316,37 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(pool.stats["load_ring_hits"] - hits, 60)
         self._assert_loaded(pool, cold[:60], ring, ref)
 
+    def test_sized_pool_fits_its_share(self):
+        token_bytes = 2 * LAYER_NUM * HEAD_NUM * HEAD_DIM * 2
+        index_bytes = 13
+        meta_bytes = kvz.segments_per_page(PAGE_SIZE * token_bytes) * 4
+        meta_bytes += kvz.PAGE_META_BYTES
+        for share_gb in (0.002, 0.0123, 0.05):
+            host_gb = kvz.size_host_tier(
+                kv_share_gb=share_gb,
+                kv_bytes_per_token=token_bytes,
+                index_bytes_per_token=index_bytes,
+                page_size=PAGE_SIZE,
+            )
+            pool = MHATokenToKVPoolZstdHost(
+                buffer_info=self.device_pool.get_device_pool_infos()[0].buffer_info,
+                host_to_device_ratio=1.0,
+                host_size=host_gb,
+                page_size=PAGE_SIZE,
+                layout="page_first",
+                pin_memory=False,
+                device="cpu",
+                device_capacity_tokens=self.device_pool.size,
+                start_layer=self.device_pool.start_layer,
+                end_layer=self.device_pool.end_layer,
+            )
+            side = pool.physical_bytes() + pool.page_num * PAGE_SIZE * index_bytes
+            self.assertLessEqual(side, share_gb * 1e9)
+            page_cost = (
+                PAGE_SIZE * (token_bytes / kvz.RATIO_CAP + index_bytes) + meta_bytes
+            )
+            self.assertGreater(side, share_gb * 1e9 - 4 * page_cost)
+
     def test_verify_flags_a_corrupted_page(self):
         with mock.patch.object(kvz, "VERIFY", True):
             pool = self._pool()

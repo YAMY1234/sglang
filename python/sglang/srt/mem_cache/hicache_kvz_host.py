@@ -109,7 +109,8 @@ def size_host_tier(
         + index_bytes_per_token
         + (segments_per_page(page_bytes) * 4 + PAGE_META_BYTES) / page_size
     )
-    tokens = (kv_share_gb * 1e9 - ring) / per_token
+    # The host pool rounds its slots up to whole pages plus one page (HostKVCache.__init__).
+    tokens = (kv_share_gb * 1e9 - ring) / per_token - 2 * page_size
     if tokens <= 0:
         raise ValueError(
             f"{ENV}: the KV + index share {kv_share_gb:.2f} GB does not hold the "

@@ -486,11 +486,12 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         never into the write reserve. False when the budget clipped it."""
         pages = np.unique(host_indices.numpy() // self.page_size)
         with self.lock:
-            need = pages[
-                (self.page_state[pages] == COMPRESSED) & ~self._page_in_ring(pages)
-            ]
+            in_ring = self._page_in_ring(pages)
+            need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
             if not len(need):
                 return True
+            # the hit's own ring pages become the most recent, so the fill evicts others first
+            self._touch(self.page_ring[pages[in_ring]])
             reusable = np.count_nonzero(
                 (self.ring_state == EMPTY)
                 | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
