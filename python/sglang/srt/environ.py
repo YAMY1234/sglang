@@ -2751,6 +2751,9 @@ class Envs:
     # With SGLANG_K31_BASISB_MXFP8, cast only KDA's fused q/k/v/g; b, f_a and o stay BF16
     # (decode role: separate MXFP8 b and f_a outlast q/k/v/g on the attention side stream).
     SGLANG_K31_BASISB_KDA_QKVG_ONLY = EnvBool(False)
+    # Share the identical BF16 -> MXFP8 input quantization across q/k/v/g,
+    # b and f_a in the graphed full-basis-B side-stream path.
+    SGLANG_K31_KDA_SHARE_INPUT_QUANT = EnvBool(False)
     SGLANG_K31_SM107_GEMM_TACTICS = EnvBool(False)
     # Optional path of a JSON table that replaces the built-in SM107 table.
     SGLANG_K31_SM107_GEMM_TABLE = EnvStr(None)

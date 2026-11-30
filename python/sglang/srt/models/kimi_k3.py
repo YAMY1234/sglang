@@ -2335,6 +2335,7 @@ class KimiK3DeltaAttention(nn.Module):
         # SGLANG_K31_BASISB_KDA_QKVG_ONLY only q/k/v/g, and [f_a | b] merges as in BF16.
         self._basisb = self.use_full_rank_gate and k31_basisb_enabled()
         self._basisb_bfao = self._basisb and not k31_basisb_kda_qkvg_only()
+        self._share_kda_input_quant = envs.SGLANG_K31_KDA_SHARE_INPUT_QUANT.get()
         qkvg_quant_config = (
             k31_basisb_linear_config(quant_config) if self._basisb else quant_config
         )
@@ -2903,12 +2904,37 @@ class KimiK3DeltaAttention(nn.Module):
                 and get_is_capture_mode()
                 and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
             ):
+                proj_input = hidden_states
+                if self._share_kda_input_quant and hidden_states.dtype == torch.bfloat16:
+                    from sglang.srt.layers.quantization.fp8_utils import (
+                        flashinfer_mxfp8_quantize,
+                    )
+                    from sglang.srt.layers.quantization.mxfp8_input import (
+                        Mxfp8SwizzledInput,
+                        accepts_mxfp8_swizzled_input,
+                    )
+                    from sglang.srt.runtime_context import get_forward
+
+                    # Generic Megatron SP gathers Tensor inputs inside each
+                    # column linear; K3's SP boundary gathers them beforehand.
+                    if not get_forward().sp_active and all(
+                        accepts_mxfp8_swizzled_input(proj)
+                        for proj in (self.fused_qkvg_proj, self.b_proj, self.f_a_proj)
+                    ):
+                        # Quantize before the fork so both streams consume the
+                        # same completed data and 128x4 UE8M0 scales. The three
+                        # GEMMs, their weights and their tactics stay separate.
+                        proj_input = Mxfp8SwizzledInput(
+                            *flashinfer_mxfp8_quantize(
+                                hidden_states, is_sf_swizzled_layout=True, alignment=32
+                            )
+                        )
                 alt = self._bfa_alt_stream
                 cur = torch.cuda.current_stream()
                 alt.wait_stream(cur)
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                fused_states, _ = self.fused_qkvg_proj(proj_input)
                 with torch.cuda.stream(alt):
-                    beta, forget_gate = self._unfused_b_f(hidden_states, defer_f_b)
+                    beta, forget_gate = self._unfused_b_f(proj_input, defer_f_b)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 cur.wait_stream(alt)
             else:
