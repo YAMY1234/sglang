@@ -144,6 +144,12 @@ from sglang.srt.models.kimi_k3_basisb import (
     k31_basisb_enabled,
     k31_basisb_kda_qkvg_only,
     k31_basisb_linear_config,
+    k31po_bbx_has,
+    k31po_bbx_mla_guard,
+    k31po_bbx_mx_config,
+    k31po_bbx_note,
+    k31po_bbx_w_apply,
+    k31po_bbx_w_tag,
 )
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
@@ -182,6 +188,17 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import TGVMRanges
 
 logger = logging.getLogger(__name__)
+
+# K31PO_BBX (default off; kimi_k3_basisb.k31po_bbx_parts): MXFP8 for chosen BF16
+# dense linears; the ':w' forms keep them BF16 with the MXFP8 values.
+_K31PO_BBX_MLA = k31po_bbx_has("qkva,qb,o")
+_K31PO_BBX_G = k31po_bbx_has("g")
+_K31PO_BBX_LAT = k31po_bbx_has("lat")
+_K31PO_BBX_L1 = k31po_bbx_has("l1")
+_K31PO_BBX_W = k31po_bbx_has("qkva:w,qb:w,g:w,o:w,lat:w")
+_K31PO_BBX_MLA_W = k31po_bbx_has("qkva:w,qb:w,o:w")
+_K31PO_BBX_G_W = k31po_bbx_has("g:w")
+_K31PO_BBX_LAT_W = k31po_bbx_has("lat:w")
 
 # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
 # key FusedMoE.make_expert_params_mapping entries match on.
@@ -1110,6 +1127,12 @@ class KimiK3MoE(nn.Module):
                 )
                 else None
             )
+            if _K31PO_BBX_LAT:
+                if latent_quant_config is not None:
+                    raise ValueError(
+                        "K31PO_BBX lat: the latent projections already load quantized"
+                    )
+                latent_quant_config = k31po_bbx_mx_config("lat")
             self.routed_expert_down_proj = ReplicatedLinear(
                 hidden_size,
                 self.moe_hidden_size,
@@ -1160,6 +1183,19 @@ class KimiK3MoE(nn.Module):
             and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
             and self.routed_expert_up_proj.weight.is_contiguous()
         )
+        if _K31PO_BBX_LAT:
+            # BF16 here, MXFP8 after loading; the gemm_ag tail reads it raw.
+            self._gemm_ag_up_eligible = False
+        if _K31PO_BBX_LAT_W and self.use_latent_moe:
+            # Stay BF16 (merged front, gemm_ag tail); MXFP8 values at post-load.
+            k31po_bbx_w_tag(
+                self.routed_expert_down_proj,
+                "lat:w",
+                f"{prefix}.routed_expert_down_proj",
+            )
+            k31po_bbx_w_tag(
+                self.routed_expert_up_proj, "lat:w", f"{prefix}.routed_expert_up_proj"
+            )
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -1174,6 +1210,14 @@ class KimiK3MoE(nn.Module):
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
         if not self.use_latent_moe:
+            return
+        if _K31PO_BBX_LAT:
+            # The latent down-proj casts to MXFP8 after this runs; a merged
+            # BF16 front would keep feeding BF16, so router and down-proj run apart.
+            k31po_bbx_note(
+                "front",
+                "K31PO_BBX lat: merged MoE front off (router BF16, latent down-proj MXFP8)",
+            )
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -3045,6 +3089,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             alt_stream=alt_stream,
         )
+        if _K31PO_BBX_MLA:
+            self._k31po_bbx_rebuild_mla(config, prefix, split_gguf_kv_b)
+        if _K31PO_BBX_MLA_W:
+            self._k31po_bbx_tag_mla_w(prefix, split_gguf_kv_b)
         # forward_absorb_core reads a strided prefill MLA output in its bmm.
         self.attn_mqa.mla_strided_out_ok = True
         if split_gguf_kv_b:
@@ -3131,10 +3179,14 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 config.hidden_size,
                 projection_size,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=(
+                    k31po_bbx_mx_config("g") if _K31PO_BBX_G else quant_config
+                ),
                 parallel_group="attn_tp",
                 prefix=f"{prefix}.g_proj",
             )
+            if _K31PO_BBX_G_W:
+                k31po_bbx_w_tag(self.g_proj, "g:w", f"{prefix}.g_proj")
             # Output gate multiplies the TP-local attention output right
             # before o_proj; o_proj is invoked deep inside
             # DeepseekV2AttentionMLA forward cores, so wrap its forward at
@@ -3175,6 +3227,59 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             _route_sp_o_proj_output(
                 self.o_proj, _overlaps_sp_o_proj_rs(config, sp_moe)
             )
+
+    def _k31po_bbx_rebuild_mla(
+        self, config, prefix: str, split_gguf_kv_b: bool
+    ) -> None:
+        """K31PO_BBX qkva / qb / o: rebuild these projections with the basis-B
+        MXFP8 config before any weight loads; kv_b and the indexer keep theirs."""
+        k31po_bbx_mla_guard(get_parallel())
+        if split_gguf_kv_b or self.q_lora_rank is None:
+            raise ValueError("K31PO_BBX qkva / qb / o needs the fused q_a + kv_a MLA")
+        if k31po_bbx_has("qkva"):
+            self.fused_qkv_a_proj_with_mqa = ReplicatedLinear(
+                config.hidden_size,
+                self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim,
+                bias=False,
+                quant_config=k31po_bbx_mx_config("qkva"),
+                prefix=f"{prefix}.fused_qkv_a_proj_with_mqa",
+            )
+        if k31po_bbx_has("qb"):
+            if envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.get():
+                raise ValueError(
+                    "K31PO_BBX qb conflicts with SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN"
+                )
+            self.q_b_proj = ColumnParallelLinear(
+                self.q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=k31po_bbx_mx_config("qb"),
+                prefix=f"{prefix}.q_b_proj",
+                parallel_group="attn_tp",
+            )
+        if k31po_bbx_has("o"):
+            self.o_proj = RowParallelLinear(
+                self.num_heads * self.v_head_dim,
+                config.hidden_size,
+                bias=False,
+                quant_config=k31po_bbx_mx_config("o"),
+                reduce_results=False,
+                prefix=f"{prefix}.o_proj",
+                parallel_group="attn_tp",
+            )
+
+    def _k31po_bbx_tag_mla_w(self, prefix: str, split_gguf_kv_b: bool) -> None:
+        """K31PO_BBX qkva:w / qb:w / o:w: these stay BF16 and take the
+        dequantized MXFP8 values at post-load (k31po_bbx_w_apply)."""
+        if split_gguf_kv_b or self.q_lora_rank is None:
+            raise ValueError("K31PO_BBX qkva:w / qb:w / o:w needs the fused q_a + kv_a MLA")
+        for part, name in (
+            ("qkva:w", "fused_qkv_a_proj_with_mqa"),
+            ("qb:w", "q_b_proj"),
+            ("o:w", "o_proj"),
+        ):
+            if k31po_bbx_has(part):
+                k31po_bbx_w_tag(getattr(self, name), part, f"{prefix}.{name}")
 
     @staticmethod
     def _split_kv_b_weight_loader(param, loaded_weight) -> None:
@@ -3446,7 +3551,9 @@ class KimiK3DecoderLayer(nn.Module):
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
-                quant_config=quant_config,
+                quant_config=(
+                    k31po_bbx_mx_config("l1") if _K31PO_BBX_L1 else quant_config
+                ),
                 prefix=f"{prefix}.mlp",
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
@@ -4335,6 +4442,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def post_load_weights(self):
+        if _K31PO_BBX_W:
+            # First: the merges, views and copies below must see the ':w' values.
+            k31po_bbx_w_apply(self)
         # Also invoked by loader post-load hooks (DummyModelLoader,
         # ShardedStateLoader, remote-instance flows -- none of which call
         # load_weights), so e.g. dummy-weight benchmarks get the fused buffers.
