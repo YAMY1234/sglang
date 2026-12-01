@@ -368,8 +368,11 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
     x_fp4, x_sf = ncp._routed_input(dispatch_output, quant_info.w13_input_scale_quant)
     ids, expert_weights = q38_prefill_routing.route(router_logits)
     scales_f32 = expert_weights.float()
+    from sglang.srt.layers.moe.moe_runner import k39_die_local
+
+    interleave = k39_die_local.ENABLED and k39_die_local.PF_INTERLEAVE and k39_die_local.is_placed(weights.w13)
     tile_to_expert, tile_to_limit, _, permuted_to_expanded, _, num_tiles = moe_sort(
-        token_selected_experts=ids,
+        token_selected_experts=k39_die_local.interleave_ids(ids) if interleave else ids,
         token_final_scales=scales_f32,
         num_experts=ncp.NUM_EXPERTS,
         top_k=top_k,
@@ -378,6 +381,8 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         tile_tokens_dim=ncp._TILE,
         enable_pdl=pdl,
     )
+    if interleave:
+        k39_die_local.deinterleave_(tile_to_expert)
     inter, inter_sf = fc1(
         a=x_fp4,
         a_scale=x_sf,

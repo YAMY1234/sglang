@@ -2469,8 +2469,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 is_gated=layer.moe_runner_config.is_gated,
             ),
         )
-        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm
+        from sglang.srt.layers.moe.moe_runner import k39_die_local, nvfp4_cute_prefill_trtllm
 
+        if k39_die_local.ENABLED and layer.trtllm_padded_hidden_size is None:
+            k39_die_local.place_moe_layer(layer)
         if nvfp4_cute_prefill_trtllm.ENABLED:
             nvfp4_cute_prefill_trtllm.attach(
                 layer,
