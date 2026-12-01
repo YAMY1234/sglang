@@ -1405,6 +1405,9 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     # nvfp4_cute_prefill.CutePrefillWeights when the layer's experts are in the CuTe-DSL layout
     # (SGLANG_QWEN_MOE_PREFILL_CUTE_RUBIN); the trtllm-gen fields then hold no trtllm-gen weights.
     cute_prefill: Optional[NamedTuple] = None
+    # nvfp4_cute_prefill_trtllm.TrtllmLayoutPrefillWeights: CuTe-DSL prefill on these trtllm-gen weights
+    # (SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM)
+    cute_prefill_trtllm: Optional[NamedTuple] = None
 
 
 def quantize_hidden_states_fp4(
@@ -1500,6 +1503,17 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         return StandardCombineInput(
             hidden_states=run_routed_experts(dispatch_output, quant_info)
         )
+    if quant_info.cute_prefill_trtllm is not None:
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm
+
+        if nvfp4_cute_prefill_trtllm.wants(
+            quant_info.cute_prefill_trtllm, dispatch_output
+        ):
+            return StandardCombineInput(
+                hidden_states=nvfp4_cute_prefill_trtllm.run_routed_experts(
+                    dispatch_output, quant_info, quant_info.cute_prefill_trtllm
+                )
+            )
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
