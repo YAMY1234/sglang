@@ -25,6 +25,7 @@ DEC_CTAS = int(os.environ.get("SGLANG_HICACHE_COMPRESS_DEC_CTAS", "64"))
 # Bench only: for the first N loads, sync and check one page per layer against the numpy reference decoder.
 VERIFY_LOADS = int(os.environ.get("SGLANG_HICACHE_COMPRESS_VERIFY_LOAD", "0"))
 _verify = {"kv_loads": 0, "kv_blocks": 0, "idx_pages": 0, "bad": 0}
+_loads = {"n": 0, "pages": 0}  # load-backs seen (target layer 0), logged at powers of two
 KV_ROW_BYTES = 512
 IDX_ROW_BYTES = 2048
 
@@ -75,6 +76,11 @@ def load_kv_layer(pool, host_indices, device_indices, layer_id, *, is_draft: boo
         pool.page_size,
         DEC_CTAS,
     )
+    if layer_id == 0 and not is_draft:
+        _loads["n"] += 1
+        _loads["pages"] += host_indices.numel() // pool.page_size
+        if _loads["n"] & (_loads["n"] - 1) == 0:
+            logger.info("HICACHE_COMPRESS load-back: %d loads, %d pages", _loads["n"], _loads["pages"])
     if VERIFY_LOADS and _verify["kv_loads"] < VERIFY_LOADS:
         _verify_kv(pool, host_indices, device_indices, layer_id)
 
