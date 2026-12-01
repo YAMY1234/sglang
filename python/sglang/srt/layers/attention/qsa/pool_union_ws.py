@@ -346,6 +346,8 @@ if _GLUON:
         NT: gl.constexpr,
         RESCALE: gl.constexpr,
         USE_PDL: gl.constexpr,
+        LW: gl.constexpr,
+        CR: gl.constexpr,
     ):
         BN: gl.constexpr = 128  # tokens per tile: the MMA's M
         NS: gl.constexpr = 2  # FP8 K+V ring stages (64 KB each)
@@ -432,9 +434,9 @@ if _GLUON:
                 (_ws_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready,
                            v_empty, s_ready, p_ready, p_free, n_tiles, NBV)),
             ],
-            [4, 4, 1],
-            # registers per thread; the 4 softmax warps take what is left of 16 warps x 128
-            [112, 56, 56],
+            [4, LW, 1],
+            # registers per thread (convert, load, mma); the softmax warps (num_warps) take what is left
+            [CR, 56, 56],
         )
 
 
@@ -468,6 +470,8 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
     m_buf = torch.empty(nparts * qp, dtype=torch.float32, device=dev)
     l_buf = torch.empty(nparts * qp, dtype=torch.float32, device=dev)
     acc_buf = torch.empty(nparts * qp * dim, dtype=torch.float32, device=dev)
+    # SGLANG_QSA_UNION_W8_UVEC: softmax on 8 warps, loader on 2, convert with 96 registers; same output
+    w8 = union.W8_UVEC
     LAST_KERNEL["union_ws"] = _qsa_pool_union_ws[(requests, kv_heads, splits)](
         q3,
         _pool_desc(k_cache),
@@ -490,7 +494,9 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
         nt,
         RESCALE_LOG2,
         bool(pdl),
-        num_warps=4,
+        2 if w8 else 4,
+        96 if w8 else 112,
+        num_warps=8 if w8 else 4,
         maxnreg=128,
         **({"launch_pdl": True} if pdl else {}),
     )
@@ -586,6 +592,7 @@ def qsa_pool_union_decode_ws(
         nt,
         tb,
         pdl,
+        UVEC=union.uvec_for(ratio),
         # kernel U's warps: union.UNION_WARPS where that knob exists (the H452 rider), else kernel U's 8
         num_warps=union.__dict__.get("UNION_WARPS", 8),
         **pdl_kw,
