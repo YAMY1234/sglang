@@ -57,6 +57,8 @@ class _State:
     learn_n = 0
     stats: Dict[str, Any] = {"twins": 0, "ckpt_calls": 0, "ckpt_served": 0, "restored_attrs": 0}
     xlane: Dict[str, int] = {}
+    # called as fn(leaving_lane) on the leaving lane's current stream, before every lane switch (enter and exit)
+    switch_hooks: List[Any] = []
 
 
 S = _State
@@ -201,6 +203,8 @@ def _install_torch():
     _sce = T.StreamContext.__enter__
     _scx = T.StreamContext.__exit__
     _rs = torch.Tensor.record_stream
+    global _RS
+    _RS = _rs
     _set = T.set_stream
     S.raw_record = torch._C._CudaEventBase.record
     S.raw_wait = torch._C._CudaEventBase.wait
@@ -368,12 +372,14 @@ def lane(name: str, base_stream=None, capture: bool = False):
         torch.cuda.synchronize()
     base = base_stream if base_stream is not None else torch.cuda.current_stream()
     cm = torch.cuda.stream(base)
+    _switching(prev)
     _tl.lane = name
     _set_cublas(name)
     cm.__enter__()  # base -> its lane twin (sc_enter)
     try:
         yield
     finally:
+        _switching(name)
         # back to the previous lane BEFORE the stream context restores the previous stream, so that stream is not
         # remapped into this lane (a nested lane-A pass inside a lane-B launch must hand lane B its own stream back)
         _tl.lane = prev
@@ -381,6 +387,72 @@ def lane(name: str, base_stream=None, capture: bool = False):
             cm.__exit__(None, None, None)
         finally:
             _set_cublas(prev)
+
+
+def _switching(leaving: Optional[str]) -> None:
+    for fn in S.switch_hooks:
+        fn(leaving)
+
+
+# Objects never walked for tensors (shared pools, trees, configs: their tensors are not the batch's)
+_WALK_NOT = ("Pool", "Allocator", "Cache", "Tree", "Node", "Controller", "Config", "Storage", "Manager", "Runner",
+             "Worker", "Scheduler", "Model", "Backend", "Tokenizer", "Grammar", "Stream", "Event")
+
+
+def cuda_tensors(obj, depth: int = 4, out=None, seen=None):
+    """Device tensors reachable from obj (a batch / spec info / request) through sglang objects, lists and dicts,
+    skipping shared structures (pools, trees, configs, runners)."""
+    import torch
+
+    out = [] if out is None else out
+    seen = set() if seen is None else seen
+    if depth < 0 or id(obj) in seen:
+        return out
+    seen.add(id(obj))
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            out.append(obj)
+        return out
+    if isinstance(obj, (list, tuple)):
+        if 0 < len(obj) <= 4096 and not isinstance(obj[0], (int, float, str, bool, bytes)):
+            for x in obj:
+                cuda_tensors(x, depth - 1, out, seen)
+        return out
+    if isinstance(obj, dict):
+        if len(obj) <= 4096:
+            for x in obj.values():
+                cuda_tensors(x, depth - 1, out, seen)
+        return out
+    d = getattr(obj, "__dict__", None)
+    if d is None or not (getattr(type(obj), "__module__", "") or "").startswith("sglang"):
+        return out
+    if any(x in type(obj).__name__ for x in _WALK_NOT):
+        return out
+    for v in d.values():
+        cuda_tensors(v, depth - 1, out, seen)
+    return out
+
+
+def record_on(tensors, streams) -> int:
+    """record_stream every tensor's block on every stream (a lane reading another lane's tensors: the caching
+    allocator must not hand the block back to the allocating lane before these streams pass the free)."""
+    seen = set()
+    n = 0
+    for t in tensors:
+        try:
+            k = t.untyped_storage().data_ptr()
+        except Exception:
+            continue
+        if k == 0 or k in seen:
+            continue
+        seen.add(k)
+        for st in streams:
+            _RS(t, st)
+            n += 1
+    return n
+
+
+_RS = None  # torch's own Tensor.record_stream (the lane-remapping wrapper is installed over it)
 
 
 # ----------------------------------------------------------------------------- graph capture / replay hooks

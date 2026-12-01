@@ -81,8 +81,16 @@ def _setup(self):
     # Like the stock overlap loop with consecutive prefills: the next prefill batch is planned and launched while the
     # previous one runs, so lane B has no host gap between batches.
     self._tl_pf_depth = int(os.environ.get("SGLANG_S9_PF_DEPTH", "2"))
-    self._tl_dec_freed = False
     self._tl_last_A_ev = None
+    # S9d: lane A released rows / pages / slots since lane B last planned: (A's latest forward event, the pending
+    # post-verify commit marker) at the first release after each A launch; B waits on them before it binds anything
+    self._tl_freed = None
+    self._tl_freed_at = -1
+    self._tl_a_launches = 0
+    self._tl_gate_blk_at = -1
+    self._tl_n = {"xrec_handoff": 0, "xrec_retract": 0, "a_free_marks": 0, "b_free_waits": 0,
+                  "gate_blocked": 0, "reap_deferred": 0}
+    _assert_supported(self)
     self._tl_instr = L.LaneInstr(os.environ.get("SGLANG_S9_LANE_INSTR_OUT") or os.environ.get("H2_INSTR_OUT"))
     self._tl_host = {"dec": 0.0, "dec_nested": 0.0, "pf_plan": 0.0, "pf_launch": 0.0, "pf_proc": 0.0, "idle": 0.0,
                      "n_nested": 0, "n_dec": 0, "n_pf": 0}
@@ -142,7 +150,18 @@ def _setup(self):
     # work; a lane's schedule stream is never behind a whole forward when it allocates or frees.
     for obj in {id(o): o for o in (self.token_to_kv_pool_allocator,
                                    getattr(self.token_to_kv_pool_allocator, "state_slots", None)) if o is not None}.values():
-        _order_allocator(obj)
+        _order_allocator(obj, lambda: _note_a_free(self))
+    # S9d: row frees on lane A count as releases (finish, retract, abort all reach free_rows)
+    rt = self.req_to_token_pool
+    for tbl in {id(o): o for o in (rt, getattr(rt, "requests", None)) if o is not None and hasattr(o, "free_rows")}.values():
+        orig_fr = tbl.free_rows
+
+        def free_rows(rows, _f=orig_fr):
+            _note_a_free(self)
+            return _f(rows)
+
+        tbl.free_rows = free_rows
+    _patch_reap()
 
     # Cross-lane couplings of the late-joined post-verify commit: lane B binds rows / slots that only lane B freed
     # unless lane A freed some since the last prefill (then the prefill plan waits on lane A first, see _pf_plan).
@@ -181,24 +200,83 @@ def _setup(self):
 
 _ALLOC_OPS = ("alloc", "alloc_extend", "alloc_decode", "free", "free_segment", "free_page_ids", "free_group_end",
               "merge_and_sort_free", "clear")
+_FREE_OPS = ("free", "free_segment", "free_page_ids", "free_group_end", "merge_and_sort_free")
 
 
-def _order_allocator(obj) -> None:
+def _assert_supported(self):
+    """S9c T5-9: single-slot structures the two lanes would break must be off."""
+    bad = [k for k in ("SGLANG_Q35MF_SPEC_RELAY_BYPASS", "SGLANG_PERFLL_HOST_WAIT_EVENTS", "SGLANG_PERFLL_HOST_OUT_POOL",
+                       "SGLANG_ENABLE_OVERLAP_PLAN_STREAM") if os.environ.get(k, "0").lower() not in ("", "0", "false")]
+    assert not bad, f"S9b two-lane: unsupported with {bad}"
+    assert not getattr(self, "enable_unified_memory", False), "S9b two-lane: unified memory pool unsupported"
+    assert self._tl_pf_depth == 1, "S9b two-lane: SGLANG_S9_PF_DEPTH > 1 needs the S9c 2.3 fixes"
+
+
+def _note_a_free(self):
+    """Lane A released something (rows, pages, state slots): its in-flight round may still read / write it and a
+    pending post-verify commit may still write its state. Lane B waits on these before it next binds (_pf_plan)."""
+    if L.current_lane() != "A" or self._tl_freed_at == self._tl_a_launches:
+        return
+    self._tl_freed_at = self._tl_a_launches
+    self._tl_freed = (self._tl_last_A_ev, post_verify_late_join._pending_marker())
+    self._tl_n["a_free_marks"] += 1
+
+
+def _patch_reap():
+    """S9c T5-1 (2): free a parked Mamba tracking slot only once its D2H completed (query), never synchronize the host
+    on it: the copy may be queued behind lane A's in-flight round, and 'two steps later' counts lane-B steps only."""
+    try:
+        from sglang.srt.mem_cache.unified_cache.components import mamba as M
+    except Exception:
+        return
+    C = getattr(M, "MambaComponent", None)
+    if C is None or getattr(C, "_s9d_reap", False) or not hasattr(C, "reap_parked_slots"):
+        return
+    orig = C.reap_parked_slots
+
+    def reap(self_, *, force: bool = False):
+        if force or not self_._parked:
+            return orig(self_, force=force)
+        self_._step += 1
+        keep = []
+        storage, sub_pool = self_._state()
+        for step, slot, done in self_._parked:
+            if step <= self_._step - 2 and done.query():
+                storage.free_state_slots(sub_pool, slot)
+            else:
+                keep.append((step, slot, done))
+        self_._parked = keep
+
+    C.reap_parked_slots = reap
+    C._s9d_reap = True
+
+
+def _order_allocator(obj, on_free=None) -> None:
     last = {"ev": None, "lane": None}
 
-    def wrap(f):
+    def wrap(f, name):
         def w(*a, **k):
             ln = L.current_lane()
             if ln is not None and last["ev"] is not None and last["lane"] not in (None, ln):
                 L.raw_wait_event(last["ev"], torch.cuda.current_stream())
             if ln is not None:
                 # the free-list tensors the other lane built must not return to their stream's cache while this
-                # lane's stream still reads them (caching-allocator reuse)
+                # lane's stream still reads them (caching-allocator reuse); same for the ids handed in (S9d: a tree
+                # value the other lane made, freed here and dropped right after)
                 cur = torch.cuda.current_stream()
                 for nm in ("free_pages", "release_pages", "staged_pages", "free_slots"):
                     t = obj.__dict__.get(nm)
                     if isinstance(t, torch.Tensor) and t.is_cuda:
                         t.record_stream(cur)
+                    elif isinstance(t, (list, tuple)):
+                        for x in t:
+                            if isinstance(x, torch.Tensor) and x.is_cuda:
+                                x.record_stream(cur)
+                for x in a:
+                    if isinstance(x, torch.Tensor) and x.is_cuda:
+                        x.record_stream(cur)
+                if on_free is not None and name in _FREE_OPS:
+                    on_free()
             try:
                 return f(*a, **k)
             finally:
@@ -212,7 +290,7 @@ def _order_allocator(obj) -> None:
     for n in _ALLOC_OPS:
         f = getattr(obj, n, None)
         if callable(f):
-            setattr(obj, n, wrap(f))
+            setattr(obj, n, wrap(f, n))
 
 
 def _dec_has_work(self) -> bool:
@@ -238,9 +316,14 @@ def _merge_handoff(self):
         return
     cur = torch.cuda.current_stream()
     now = time.perf_counter()
+    a_streams = [cur, L.twin(self.forward_stream)]
     for batch, evs, t_enq in self._tl_handoff:
         for ev in evs:
             L.raw_wait_event(ev, cur)
+        # S9d: lane B allocated these tensors; lane A reads them (merge cat now, later rounds if adopted). Mark the
+        # blocks used by lane A's streams, or the host free right after the merge hands them back to lane B's cache
+        # while lane A's reads are still queued (behind its WAR barrier) and B's next allocation overwrites them.
+        self._tl_n["xrec_handoff"] += L.record_on(L.cuda_tensors(batch), a_streams)
         rb = self.running_batch
         if rb.is_empty():
             self.running_batch = batch
@@ -259,8 +342,13 @@ def _dec_launch(self) -> bool:
         rb.batch_is_full = False
     batch = None
     if not rb.is_empty() and not rb.is_prefill_only:
+        before = {id(r) for r in rb.reqs}
         b = self.update_running_batch(rb)
         batch = b if b is not None and not b.is_empty() else None
+        back = [r for r in self.waiting_queue if id(r) in before]
+        if back:  # retracted: lane B reads (and drops) what lane A left on them
+            bst = [L.twin(self.schedule_stream, "B"), L.twin(self.forward_stream, "B")]
+            self._tl_n["xrec_retract"] += L.record_on(L.cuda_tensors(back), bst)
     if batch is None:
         return False
     batch = self.ngram_embedding_manager.prepare_for_forward(batch, chunked_req=None)
@@ -272,6 +360,7 @@ def _dec_launch(self) -> bool:
     ev = torch.cuda.Event()
     L.raw_record(ev, fwd)
     self._tl_last_A_ev = ev
+    self._tl_a_launches += 1
     self._tl_instr.end(tok, fwd, "A", batch, nested=int(self._tl_in_nested))
     self.result_queue.append((batch.copy(), result))
     self.launch_batch_sample_if_needed(result, batch)
@@ -285,8 +374,6 @@ def _dec_launch(self) -> bool:
 def _dec_process(self):
     b, r = self.result_queue.popleft()
     self.process_batch_result(b, r)
-    if any(req.finished() for req in b.reqs):
-        self._tl_dec_freed = True
 
 
 def _decode_service(self) -> bool:
@@ -327,6 +414,8 @@ def _nested_decode(self) -> bool:
     if dr is not None:
         runners.append(dr)
     ev_saved = [(r_, getattr(r_, "shared_read_done_event", None)) for r_ in runners]
+    ldc = getattr(self.tp_worker, "hicache_layer_transfer_counter", None)
+    ci = getattr(ldc, "consumer_index", None)
     for r_, _ in ev_saved:
         r_.shared_read_done_event = None
     self._tl_in_nested = True
@@ -336,6 +425,8 @@ def _nested_decode(self) -> bool:
         self._tl_in_nested = False
         for r_, e_ in ev_saved:
             r_.shared_read_done_event = e_
+        if ldc is not None and ldc.consumer_index != ci:
+            ldc.consumer_index = ci  # S9c #5: a nested lane-A forward must not move lane B's layer-load consumer
         L.restore_transient(saved)
         self._tl_host["dec_nested"] += time.perf_counter() - t0
         self._tl_host["n_nested"] += 1
@@ -350,19 +441,27 @@ def _pf_plan(self):
     if not self.waiting_queue and self.chunked_req is None:
         return None
     gate = getattr(self, "_s10_gate", None)
-    if (gate is not None and gate.gate and self.chunked_req is None and not self.running_batch.is_empty()
+    if (gate is not None and gate.gate and (not self.running_batch.is_empty() or self._tl_handoff)
             and gate.usage_fn() >= gate.threshold):
-        # S10 memory-gated admission: no new request while device KV usage is at the gate (continuations still run)
+        # S10 memory-gated admission, as on the whole GPU (MemGatedPrefillAdmission.should_defer): no prefill while
+        # device KV usage is at the gate, continuations of a chunked request included (S9b let those run: usage
+        # reached 0.99 vs <= 0.94 whole-GPU)
+        if self._tl_gate_blk_at != self._tl_a_launches:  # count once per decode round, like the whole-GPU loop
+            self._tl_gate_blk_at = self._tl_a_launches
+            gate._win["blocked"] += 1
+            gate.totals["blocked"] += 1
+            self._tl_n["gate_blocked"] += 1
         return None
-    if self._tl_dec_freed:
-        # rows / slots / pages lane A freed may still be read by its in-flight rounds or written by a pending commit
+    f = self._tl_freed
+    if f is not None:
+        # rows / slots / pages lane A released may still be read by the round in flight then or written by the
+        # commit pending then (free-time events, S9d: retract / abort included, not only finished requests)
         cur = torch.cuda.current_stream()
-        if self._tl_last_A_ev is not None:
-            L.raw_wait_event(self._tl_last_A_ev, cur)
-        ev = post_verify_late_join._pending_event()
-        if ev is not None:
-            L.raw_wait_event(ev, cur)
-        self._tl_dec_freed = False
+        for ev in f:
+            if ev is not None and not ev.query():
+                L.raw_wait_event(ev, cur)
+                self._tl_n["b_free_waits"] += 1
+        self._tl_freed = None
     plan = self.get_new_batch_prefill(self.running_batch)
     self.running_batch = plan.running_batch
     batch = plan.batch_to_run
@@ -442,7 +541,8 @@ def _stats(self):
         return
     self._tl_last_stats = now
     rec = {"host": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self._tl_host.items()},
-           "lanes": dict(L.S.stats), "t": round(now, 3), "n_learned": len(L.S.learned), "xlane": dict(L.S.xlane)}
+           "lanes": dict(L.S.stats), "t": round(now, 3), "n_learned": len(L.S.learned), "xlane": dict(L.S.xlane),
+           "s9d": dict(self._tl_n)}
     self._tl_instr.note(rec)
 
 
