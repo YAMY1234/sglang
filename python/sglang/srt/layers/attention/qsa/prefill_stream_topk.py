@@ -59,6 +59,7 @@ is cleared only after both selector warps have loaded the retained candidates.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 from typing import NamedTuple
 
@@ -100,6 +101,8 @@ _K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
 _K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
 _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 _K19_FALLBACK_CTAS = 32
+_K19_LOGGED = [False]
+logger = logging.getLogger(__name__)
 
 
 @dsl_user_op
@@ -4340,6 +4343,13 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     """select_blocks' result via K19: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
     cfg = tuple(cfg or _K19_CFG)
+    if not _K19_LOGGED[0]:
+        _K19_LOGGED[0] = True
+        logger.info(
+            "QSA prefill K19 floor select: on (cfg=%s fused=%d fuse_select=%d pdl=%d), first call rows=%d "
+            "capacity=%d (SGLANG_QSA_K19_FLOOR_SELECT)",
+            cfg, _K19_FUSED, _K19_FUSE_SELECT, _K19_PDL, query.shape[0], capacity,
+        )
     query_group, epi_wgs, k_stages = cfg[:3]
     pair = bool(cfg[3]) if len(cfg) > 3 else None
     rows = query.shape[0]
