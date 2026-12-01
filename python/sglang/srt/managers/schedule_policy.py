@@ -347,6 +347,7 @@ class SchedulePolicy:
             # A new in-batch caching candidate changes who is deprioritized: redo all.
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 return None
+        self._matched, self._prematch_seen = "prematch", seen
         return deprioritized
 
     def _k5_check_order(
@@ -455,6 +456,10 @@ class SchedulePolicy:
         current)."""
         if self._matched == "spf":
             return self._spf_matched.get(req.rid) == self._spf_match_round
+        if self._matched == "prematch":
+            # matched before the previous batch's results were processed, which can evict
+            # the node; only the requests that arrived since were matched this round
+            return req.rid not in self._prematch_seen
         return self._matched == "all"
 
     def _compute_prefix_matches(

@@ -240,5 +240,70 @@ class TestShortestPrefillFirst(CustomTestCase):
         )
 
 
+class TestPrematchThenKvzAhead(CustomTestCase):
+    """k5's prematch matches before the previous batch's results are processed, which can
+    evict the matched node; kvz's look-ahead prefetch must not hand that node to the tree core."""
+
+    def test_node_evicted_after_prematch_is_not_prefetched(self):
+        from collections import Counter
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache import hicache_kvz_host
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        ids, live = iter(range(1, 100)), set()
+
+        def match(req, tree_cache, token_ids=None):
+            req.best_match_node = next(ids)
+            live.add(req.best_match_node)
+            req.prefix_len = req.num_matched_prefix_tokens = req.host_hit_length = 4096
+
+        def build_load_back_spec(node):
+            # the Rust arena raises NodeAccessError for a freed id (ids are never reused)
+            if node not in live:
+                raise KeyError(node)
+            return SimpleNamespace(host_indices=node), {}
+
+        prefetched = []
+        kvz_host = SimpleNamespace(
+            stats=Counter(),
+            sched_enter=lambda: 0,
+            sched_exit=lambda *a, **k: None,
+            pages_of=lambda host_indices: host_indices,
+            prefetch=prefetched.append,
+        )
+        cache = SimpleNamespace(
+            cache_controller=SimpleNamespace(kvz_host=kvz_host),
+            tree_core=SimpleNamespace(build_load_back_spec=build_load_back_spec),
+            _kvz_ahead={},
+            _kvz_deferred={},
+        )
+        make_req = TestShortestPrefillFirst.make_req
+        old = make_req(self, "old", 64)
+        with (
+            patch("sglang.srt.managers.schedule_policy.match_kv_cache", match),
+            patch.object(hicache_kvz_host, "AHEAD", 8),
+        ):
+            queue = [old]
+            policy.prematch(queue)
+            # host eviction while the previous batch's results are processed
+            live.discard(old.best_match_node)
+            new = make_req(self, "new", 64)
+            queue.append(new)
+            policy.calc_priority(queue)
+            UnifiedRadixCache.kvz_prefetch_ahead(
+                cache, queue, policy.matched_this_round
+            )
+        self.assertEqual(prefetched, [new.best_match_node])
+        self.assertEqual(kvz_host.stats["ahead_unmatched"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

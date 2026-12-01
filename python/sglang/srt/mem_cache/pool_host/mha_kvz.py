@@ -898,7 +898,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "wait_load_ready %d calls %.1f ms total %.2f ms max; load slot waits %d %.1f ms; writes %d "
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw, %d rANS; "
-            "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
+            "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); ahead %d reqs, "
+            "%d not matched this round; admission deferred %d reqs "
             "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; ring "
             "copies evicted %d; free segments %d of %d; ring pinned %d of %d; write jobs %d, "
             "compress batches %d; codec threads' Python CPU outside the C calls and D2H waits "
@@ -932,6 +933,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["prefetch_calls"],
             st["prefetch_pages"],
             st["prefetch_clipped"],
+            st["ahead_reqs"],
+            st["ahead_unmatched"],
             st["defer_reqs"],
             st["defer_rounds"],
             st["defer_ready"],

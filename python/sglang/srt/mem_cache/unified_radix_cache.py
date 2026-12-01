@@ -786,7 +786,10 @@ class UnifiedRadixCache(BasePrefixCache):
         t = kvz_host.sched_enter()
         n = 0
         for req in waiting_queue[: 4 * hicache_kvz_host.AHEAD]:
-            if req.host_hit_length <= 0 or not matched(req):
+            if req.host_hit_length <= 0:
+                continue
+            if not matched(req):
+                kvz_host.stats["ahead_unmatched"] += 1
                 continue
             n += 1
             if n > hicache_kvz_host.AHEAD:
