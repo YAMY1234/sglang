@@ -333,7 +333,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         )
 
     def _pages(self, indices: torch.Tensor) -> np.ndarray:
-        return (indices[:: self.page_size] // self.page_size).numpy()
+        return indices.numpy()[:: self.page_size] // self.page_size
 
     def _push_segs(self, segs: np.ndarray) -> None:
         segs = segs[segs >= 0]
