@@ -1152,8 +1152,9 @@ class ExecOffload(msgspec.Struct):
         Optional[str],
         Arg(
             help="Name of the node's shared PLE table when --ple-offload-backend "
-            "is 'shared'. Defaults to sglang-ple-<SLURM_JOB_ID>-<model path>. The "
-            "launcher removes <dir>/<name>* once every server is up.",
+            "is 'shared'. Defaults to sglang-ple-<SLURM_JOB_ID>-<model path>. "
+            "Remove <dir>/<name>*.lock and *.json once every server has exited: "
+            "a server started after the lock file is gone creates a second table.",
         ),
     ] = None
     engram_config: A[
