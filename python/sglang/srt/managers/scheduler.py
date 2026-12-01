@@ -307,7 +307,7 @@ from sglang.srt.managers.utils import (
     is_health_check_generate_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache import hicache_kvz_host, kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
@@ -3637,6 +3637,16 @@ class Scheduler(
             )
         self._prefetch_kvcache(req, storage_hit_end)
 
+    def _release_unadmitted_match(self, req: Req) -> None:
+        """A matched request left in the waiting queue this round:
+        init_next_round_input() may stage deferred Mamba COW/clear metadata."""
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        if req.kv.holds_mamba and not getattr(req, "session", None):
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
+
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""
         previous_match_len = req.storage_prefetch_last_match_len
@@ -4494,6 +4504,13 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            if (
+                hicache_kvz_host.ENABLED
+                and hicache_kvz_host.DEFER
+                and not self.tree_cache.kvz_load_ready(req)
+            ):
+                self._release_unadmitted_match(req)
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -4515,14 +4532,7 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    # init_next_round_input() may stage deferred Mamba COW/clear
-                    # metadata before add_one_req() rejects the request.
-                    req.kv.mamba_cow_src_index = None
-                    req.kv.mamba_needs_clear = False
-                    if req.kv.holds_mamba and not getattr(req, "session", None):
-                        kv_storage_of(
-                            self.req_to_token_pool, self.token_to_kv_pool_allocator
-                        ).release_state_slot(req)
+                    self._release_unadmitted_match(req)
                 break
 
         if mamba_allocator is not None:

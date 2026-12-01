@@ -53,8 +53,9 @@ WRITE_CHUNK_PAGES = 64
 WRITE_RESERVE_PAGES = 4 * WRITE_CHUNK_PAGES
 # Jobs a codec thread takes in one batch call.
 JOB_BATCH = 64
-# Decompression job priorities: an admitted load before a match-stage prefetch.
-LOAD, PREFETCH = 0, 1
+# Decompression job priorities: an admitted load, then a request held back at admission
+# until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER), then a match-stage prefetch.
+LOAD, DEFERRED, PREFETCH = 0, 1, 2
 # Pages per decompression job and about per batch call: a load queued behind a running
 # prefetch batch waits for at most this many pages (~6 ms on 16 threads).
 FILL_CHUNK_PAGES = 128
@@ -218,6 +219,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._prefetching = 0
             self._error: Optional[str] = None
             self.stats = collections.Counter()
+            self._stats_logged = time.monotonic()
             self._ratios = np.zeros(1 << 16, np.float32)
             self._n_ratios = 0
 
@@ -483,7 +485,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         with self.lock:
             np.subtract.at(self.ring_pin, self._prepared.pop(), 1)
 
-    def prefetch(self, host_indices: torch.Tensor) -> bool:
+    def prefetch(self, host_indices: torch.Tensor, prio: int = PREFETCH) -> bool:
         """At a waiting request's match: start decompressing its host pages that are not in
         the ring into reusable ring pages, unpinned, at most ``PREFETCH_PAGES`` in flight and
         never into the write reserve. False when the budget clipped it."""
@@ -508,10 +510,26 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             if n < len(need):
                 self.stats["prefetch_clipped"] += 1
             if n > 0:
-                self._fill(need[:n], self._take_slots(n), PREFETCH)
+                self._fill(need[:n], self._take_slots(n), prio)
                 self._prefetching += n
                 self.stats["prefetch_pages"] += n
             return n == len(need)
+
+    def load_ready(self, host_indices: torch.Tensor) -> bool:
+        """At admission (SGLANG_HICACHE_KVZ_DEFER): True when the hit loads without waiting for
+        a decompression; else its missing pages are queued ahead of prefetches, and False.
+        """
+        pages = np.unique(host_indices.numpy() // self.page_size)
+        with self.lock:
+            in_ring = self._page_in_ring(pages)
+            slots = self.page_ring[pages[in_ring]]
+            if not (
+                ((self.page_state[pages] == COMPRESSED) & ~in_ring).any()
+                or (self.ring_state[slots] == FILLING).any()
+            ):
+                return True
+            self.prefetch(host_indices, DEFERRED)
+            return False
 
     def _fill(self, pages: np.ndarray, slots: np.ndarray, prio: int = LOAD) -> None:
         self.page_ring[pages] = slots
@@ -571,7 +589,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._load_pins.append((finish_event, self._loading))
             self._loading = np.zeros(0, np.int32)
             ops = self.stats["ready_waits"]
-            if ops & (ops - 1) == 0:
+            now = time.monotonic()
+            if ops & (ops - 1) == 0 or now - self._stats_logged > 60:
+                self._stats_logged = now
                 self._log_stats()
 
     def _decompress_jobs(self) -> list:
@@ -589,7 +609,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         while True:
             items = self._decompress_jobs()
             jobs = [job for _, _, job in items]
-            prefetched = sum(len(job[0]) for prio, _, job in items if prio == PREFETCH)
+            prefetched = sum(len(job[0]) for prio, _, job in items if prio != LOAD)
             pages, gens, slots, segs, ks, vs, codec, crc = (
                 np.concatenate([j[i] for j in jobs]) for i in range(8)
             )
@@ -631,8 +651,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "wait_load_ready %d calls %.1f ms total %.2f ms max; load slot waits %d %.1f ms; writes %d "
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw; decompressed "
-            "%d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); ring copies evicted %d; "
-            "free segments %d of %d; ring pinned %d of %d",
+            "%d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
+            "%d rounds, %d ready %d timed out, %.1f ms total; ring copies evicted %d; free segments "
+            "%d of %d; ring pinned %d of %d",
             st["load_ops"],
             st["load_pages"],
             st["load_ring_hits"],
@@ -658,6 +679,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["prefetch_calls"],
             st["prefetch_pages"],
             st["prefetch_clipped"],
+            st["defer_reqs"],
+            st["defer_rounds"],
+            st["defer_ready"],
+            st["defer_timeouts"],
+            st["defer_wait_us"] / 1e3,
             st["ring_evicted_copies"],
             self.seg_top,
             self.n_seg,

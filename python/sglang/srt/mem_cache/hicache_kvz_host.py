@@ -24,9 +24,12 @@ Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096), ``SGLANG_HICACHE_KVZ_T
 direction), ``SGLANG_HICACHE_KVZ_LEVEL`` (1), ``SGLANG_HICACHE_KVZ_SEGMENT_KB`` (16),
 ``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0),
 ``SGLANG_HICACHE_KVZ_PREFETCH_PAGES`` (1024 prefetched pages in flight at most),
-``SGLANG_HICACHE_KVZ_LIBZSTD`` (a libzstd file to link instead of the system one).
+``SGLANG_HICACHE_KVZ_LIBZSTD`` (a libzstd file to link instead of the system one),
+``SGLANG_HICACHE_KVZ_DEFER`` (1: a request whose host hit is still decompressing stays in the
+waiting queue, so the scheduler never waits in ``start_loading``; 0: it waits there) and
+``SGLANG_HICACHE_KVZ_DEFER_MS`` (500: after this the request is admitted and waits as with 0).
 The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
-4, 8, ... load-backs.
+4, 8, ... load-backs and at the first load-back after 60 s without a line.
 """
 
 import logging
@@ -61,6 +64,8 @@ SEGMENT_BYTES = _env("SGLANG_HICACHE_KVZ_SEGMENT_KB", 16) * 1024
 PREFETCH = os.environ.get("SGLANG_HICACHE_KVZ_PREFETCH", "1") == "1"
 PREFETCH_PAGES = _env("SGLANG_HICACHE_KVZ_PREFETCH_PAGES", 1024)
 VERIFY = os.environ.get("SGLANG_HICACHE_KVZ_VERIFY", "0") == "1"
+DEFER = os.environ.get("SGLANG_HICACHE_KVZ_DEFER", "1") == "1"
+DEFER_MS = _env("SGLANG_HICACHE_KVZ_DEFER_MS", 500)
 
 # Metadata bytes per page besides its segment table: state, codec, two frame sizes, CRC, ring
 # slot, generation.

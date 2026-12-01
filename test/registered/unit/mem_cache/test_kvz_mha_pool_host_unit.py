@@ -2,6 +2,7 @@
 through the pinned ring and the segment arena under any interleaving of alloc,
 write-back, free and load, with compression lagging behind the writes."""
 
+import collections
 import random
 import threading
 import time
@@ -16,6 +17,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import mha_kvz
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -316,6 +318,64 @@ class TestZstdHostPool(CustomTestCase):
         ring, event = self._load(pool, cold[:60])
         self.assertEqual(pool.stats["load_ring_hits"] - hits, 60)
         self._assert_loaded(pool, cold[:60], ring, ref)
+
+    def test_load_ready_defers_until_the_hit_is_in_the_ring(self):
+        pool = self._pool()
+        ref = {}
+        pages = []
+        for _ in range(8):
+            pages += self._write(pool, DEVICE_PAGES, ref)
+        self._drain(pool)
+        cold = [p for p in pages if not pool._page_in_ring(np.array([p]))[0]][:32]
+        gate = threading.Event()
+        decompress = pool._codec_d.decompress
+
+        def held(*args):
+            gate.wait()
+            return decompress(*args)
+
+        with mock.patch.object(pool._codec_d, "decompress", held):
+            self.assertFalse(pool.load_ready(_tokens(cold)))
+            self.assertEqual(pool.stats["prefetch_pages"], 32)
+            self.assertTrue((pool.page_state[cold] == mha_kvz.IN_RING).all())
+            self.assertFalse(pool.load_ready(_tokens(cold)))
+            self.assertEqual(pool.stats["prefetch_pages"], 32)
+            gate.set()
+            self._drain(pool)
+        self.assertTrue(pool.load_ready(_tokens(cold)))
+        self.assertEqual(pool.pinned_slots(), 0)
+        hits = pool.stats["load_ring_hits"]
+        ring, event = self._load(pool, cold)
+        self.assertEqual(pool.stats["load_ring_hits"] - hits, 32)
+        self._assert_loaded(pool, cold, ring, ref)
+        event.set()
+
+    def test_deferred_admission_counts_ready_and_timeout(self):
+        tree = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        tree._kvz_deferred = {}
+        host = mock.Mock(lock=threading.Lock(), stats=collections.Counter())
+        tree.cache_controller = mock.Mock(kvz_host=host)
+        tree.tree_core = mock.Mock()
+        tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        req = mock.Mock(rid="r", host_hit_length=64)
+        host.load_ready.return_value = False
+        with mock.patch.object(kvz, "DEFER_MS", 10_000):
+            self.assertFalse(tree.kvz_load_ready(req))
+            self.assertFalse(tree.kvz_load_ready(req))
+            host.load_ready.return_value = True
+            self.assertTrue(tree.kvz_load_ready(req))
+        self.assertEqual((host.stats["defer_reqs"], host.stats["defer_rounds"]), (1, 2))
+        self.assertEqual(host.stats["defer_ready"], 1)
+        self.assertEqual(tree._kvz_deferred, {})
+        host.load_ready.return_value = False
+        with mock.patch.object(kvz, "DEFER_MS", 0):
+            self.assertTrue(tree.kvz_load_ready(req))
+        self.assertEqual(host.stats["defer_reqs"], 2)
+        self.assertEqual(host.stats["defer_timeouts"], 1)
+        self.assertEqual(tree._kvz_deferred, {})
+        req.host_hit_length = 0
+        self.assertTrue(tree.kvz_load_ready(req))
+        self.assertEqual(host.load_ready.call_count, 4)
 
     def test_sized_pool_fits_its_share(self):
         token_bytes = 2 * LAYER_NUM * HEAD_NUM * HEAD_DIM * 2
