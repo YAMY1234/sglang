@@ -96,13 +96,14 @@ class TestRequestCounters(unittest.TestCase):
         first = _req("a", "child", "root", node=5, protected=800)
         counters.on_match(first, _match(0, 0))
         counters.on_release(first)
+        self.assertEqual(counts["adm_sub_plain_miss"], 1000)
         # Returning with only 100 tokens of K/V left under a present state.
         back = _req("b", "child", "root", node=None)
         counters.on_match(back, _match(usable=100, kv=100))
         counters.on_release(back)
         self.assertEqual(counts["adm_sub_kv_missing_state_present"], 700)
         self.assertEqual(counts["adm_sub_kv_missing_state_present_reqs"], 1)
-        self.assertEqual(counts["adm_sub_plain_miss"], 1000 - 100 - 700)
+        self.assertEqual(counts["adm_sub_plain_miss"], 1000 + 1000 - 100 - 700)
         # The same loss with the state gone is a plain miss of cached tokens.
         tree.states[5] = False
         again = _req("c", "child", "root")
