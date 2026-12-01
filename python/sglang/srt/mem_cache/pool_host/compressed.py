@@ -60,9 +60,12 @@ class Codec:
 class TailBook:
     """Spill tails of the compressed host pools, reserved per host page (see the module docstring).
 
-    ``of_page[kind][page]``: the tail page ``page`` holds (-1: none). A write-back registers (event, pages, tails);
-    once the event completes, each page that still owns that tail gives it back unless its header says SPILL, and a
-    page freed (or re-reserved) meanwhile gives the old one back. ``reserve`` is all or nothing over the kinds."""
+    Per kind (KV, indexer): ``of_page[page]`` = the tail an allocated page owns (-1: none), ``owner[tail]`` its page,
+    ``ref[tail]`` = in-flight write-backs that may spill into it, ``inflight[page]`` = in-flight write-backs of the page.
+    A tail is free exactly when it has no owner and no in-flight reference; it is pushed back on the transition to that
+    state (``release_pages``, or a write-back completing). A page drops its tail when its last in-flight write-back
+    completes and its header says the page fit; a spilled page keeps it until ``release_pages``. ``reserve`` is all or
+    nothing over the kinds."""
 
     def __init__(self, page_num: int):
         self.page_num = page_num
@@ -76,6 +79,8 @@ class TailBook:
             "top": n_tail,
             "n": n_tail,
             "of_page": np.full(self.page_num, -1, dtype=np.int32),
+            "owner": np.full(n_tail, -1, dtype=np.int64),
+            "ref": np.zeros(n_tail, dtype=np.int32),
             "inflight": np.zeros(self.page_num, dtype=np.int32),
             "spilled": spilled_fn,
         }
@@ -88,11 +93,19 @@ class TailBook:
     def free_tails(self, kind: str) -> int:
         return self.kinds[kind]["top"]
 
-    def _give(self, k: dict, tails: np.ndarray) -> None:
-        tails = tails[tails >= 0]
+    @staticmethod
+    def _push(k: dict, tails: np.ndarray) -> None:
         if tails.size:
             k["free"][k["top"] : k["top"] + tails.size] = tails
             k["top"] += tails.size
+
+    @staticmethod
+    def _take(k: dict, pages: np.ndarray) -> None:
+        n = pages.size
+        k["top"] -= n
+        tails = k["free"][k["top"] : k["top"] + n]
+        k["of_page"][pages] = tails
+        k["owner"][tails] = pages
 
     def reserve(self, pages: np.ndarray) -> bool:
         n = pages.size
@@ -102,41 +115,35 @@ class TailBook:
                 self.stats["refused"] += 1
                 return False
         for k in self.kinds.values():
-            old = k["of_page"][pages]
-            if (old >= 0).any():
-                # A page reallocated before its old tail came back: an in-flight write-back still owns it.
-                pass
-            k["top"] -= n
-            k["of_page"][pages] = k["free"][k["top"] : k["top"] + n]
+            self._take(k, pages)
         self.stats["reserved_pages"] += n
         return True
 
     def release_pages(self, pages: np.ndarray) -> None:
         for k in self.kinds.values():
             tails = k["of_page"][pages]
+            tails = tails[tails >= 0]
             k["of_page"][pages] = -1
-            idle = k["inflight"][pages] == 0
-            # In flight: the write-back may still spill into the tail; it comes back when that write-back completes.
-            self._give(k, tails[idle])
+            k["owner"][tails] = -1
+            # In flight: the write-back may still spill into it; it returns when that write-back completes.
+            self._push(k, tails[k["ref"][tails] == 0])
 
     def tails_for(self, kind: str, pages: np.ndarray) -> np.ndarray:
         k = self.kinds[kind]
-        tails = k["of_page"][pages]
-        missing = tails < 0
-        if missing.any():
+        missing = pages[k["of_page"][pages] < 0]
+        if missing.size:
             # A page written back without an alloc of this pool (none known); reserve now or fail loudly.
-            need = int(missing.sum())
-            if k["top"] < need:
+            if k["top"] < missing.size:
                 self.poll()
-            if k["top"] < need:
-                raise RuntimeError(f"HICACHE_COMPRESS: no {kind} spill tails for {need} unreserved pages")
-            k["top"] -= need
-            k["of_page"][pages[missing]] = k["free"][k["top"] : k["top"] + need]
-            tails = k["of_page"][pages]
-        return tails.copy()
+            if k["top"] < missing.size:
+                raise RuntimeError(f"HICACHE_COMPRESS: no {kind} spill tails for {missing.size} unreserved pages")
+            self._take(k, missing)
+        return k["of_page"][pages].copy()
 
     def on_backup(self, kind: str, pages: np.ndarray, tails: np.ndarray, event) -> None:
-        np.add.at(self.kinds[kind]["inflight"], pages, 1)
+        k = self.kinds[kind]
+        np.add.at(k["inflight"], pages, 1)
+        np.add.at(k["ref"], tails, 1)
         self.pending.append((event, kind, pages, tails))
 
     def poll(self) -> None:
@@ -144,14 +151,16 @@ class TailBook:
             _, kind, pages, tails = self.pending.popleft()
             k = self.kinds[kind]
             np.subtract.at(k["inflight"], pages, 1)
-            owned = k["of_page"][pages] == tails
-            spilled = k["spilled"](pages)
-            keep = owned & spilled
-            give = ~keep
-            # Owned and fit: the page lets its tail go. Not owned: freed or re-reserved meanwhile, the old tail returns.
-            k["of_page"][pages[owned & ~spilled]] = -1
-            self._give(k, tails[give])
-            self.stats[f"{kind}_spilled_pages"] += int(keep.sum())
+            np.subtract.at(k["ref"], tails, 1)
+            # The page's last write-back is done: its header is final. A page that fit lets its tail go.
+            settled = pages[(k["inflight"][pages] == 0) & (k["of_page"][pages] >= 0)]
+            spilled = k["spilled"](settled) if settled.size else np.zeros(0, dtype=bool)
+            dropped = k["of_page"][settled[~spilled]]
+            k["of_page"][settled[~spilled]] = -1
+            k["owner"][dropped] = -1
+            cand = np.unique(np.concatenate([tails, dropped]))
+            self._push(k, cand[(k["owner"][cand] == -1) & (k["ref"][cand] == 0)])
+            self.stats[f"{kind}_spilled_pages"] += int(spilled.sum())
             self.stats[f"{kind}_pages"] += int(pages.size)
 
 
@@ -306,6 +315,7 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         self._k_ptrs = self.device_k_data_ptrs.view(torch.int64) if self.device_k_data_ptrs.dtype == torch.uint64 else self.device_k_data_ptrs
         self._v_ptrs = self.device_v_data_ptrs.view(torch.int64) if self.device_v_data_ptrs.dtype == torch.uint64 else self.device_v_data_ptrs
         self.enc_stats = torch.zeros(4, dtype=torch.int32, device=dev)
+        self._enc_ctas = hc.enc_ctas(dev)
         self._warm_up()
 
     def _warm_up(self) -> None:
@@ -314,11 +324,11 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
 
         empty = torch.zeros(0, dtype=torch.int64, device=self._transfer_device)
         E.encode_kv(k_ptrs=self.device_k_data_ptrs, v_ptrs=self.device_v_data_ptrs, dev_tok=empty, host_page=empty,
-                    tail_id=empty.to(torch.int32), enc=self.codec.enc, grp=self.codec.grp, stats=self.enc_stats,
+                    tail_id=empty.to(torch.int32), enc=self.codec.enc, grp=self.codec.grp.view(-1), stats=self.enc_stats,
                     slots=self.slots, slot_bytes=self.geom.slot, tails=self.tails, tail_stride=self.geom.tail_stride,
-                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=hc.ENC_CTAS)
+                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=self._enc_ctas)
         log_once("kv_pool", "encoder built; slot %d B, tail %d B x %d, quota %d CTAs, verify %d",
-                 self.geom.slot, self.geom.tail_stride, self.n_tail, hc.ENC_CTAS, hc.VERIFY)
+                 self.geom.slot, self.geom.tail_stride, self.n_tail, self._enc_ctas, hc.VERIFY)
 
     @property
     def k_buffer(self):
@@ -385,12 +395,12 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         dev = self._transfer_device
         pages = self._pages_of(host_indices)
         tails = self.book.tails_for("kv", pages)
-        dev_tok = device_indices[:: self.page_size].to(dev, torch.int64, non_blocking=True)
+        dev_tok = device_indices[:: self.page_size].to(dev, torch.int64, non_blocking=True).contiguous()
         E.encode_kv(k_ptrs=self.device_k_data_ptrs, v_ptrs=self.device_v_data_ptrs, dev_tok=dev_tok,
                     host_page=_upload(pages, torch.int64, dev), tail_id=_upload(tails, torch.int32, dev),
-                    enc=self.codec.enc, grp=self.codec.grp, stats=self.enc_stats, slots=self.slots,
+                    enc=self.codec.enc, grp=self.codec.grp.view(-1), stats=self.enc_stats, slots=self.slots,
                     slot_bytes=self.geom.slot, tails=self.tails, tail_stride=self.geom.tail_stride,
-                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=hc.ENC_CTAS)
+                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=self._enc_ctas)
         event = torch.cuda.Event()
         event.record()
         self.book.on_backup("kv", pages, tails, event)
@@ -533,6 +543,7 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         self.kv_buffer = [self._slots_flat, self._tails_flat]
         self.codec = Codec(self.tables.idx_lens, self.tables.idx_grp, self.tables.table_tag, self.gpu_device)
         self.enc_stats = torch.zeros(4, dtype=torch.int32, device=self.gpu_device)
+        self._enc_ctas = hc.enc_ctas(self.gpu_device)
         self.book = anchor_host.book
         self.book.add_kind("idx", self.n_tail, self.spilled_pages)
         self.size_per_token = self.get_size_per_token()
@@ -573,10 +584,10 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
             tails = self.book.tails_for("idx", pages)
             dev_page = device_indices.reshape(-1, self.slot_page_size)[:, 0].to(dev, torch.int64, non_blocking=True) // self.slot_page_size
             E.encode_idx(layer_ptrs=self.device_ptrs, dev_page=dev_page, host_page=_upload(pages, torch.int64, dev),
-                         tail_id=_upload(tails, torch.int32, dev), enc=self.codec.enc, grp=self.codec.grp,
+                         tail_id=_upload(tails, torch.int32, dev), enc=self.codec.enc, grp=self.codec.grp.view(-1),
                          stats=self.enc_stats, slots=self.slots, slot_bytes=self.geom.slot, tails=self.tails,
                          tail_stride=self.geom.tail_stride, item_bytes=self.item_bytes, table_tag=self.codec.table_tag,
-                         block_quota=hc.ENC_CTAS)
+                         block_quota=self._enc_ctas)
             event = torch.cuda.Event()
             event.record()
             self.book.on_backup("idx", pages, tails, event)

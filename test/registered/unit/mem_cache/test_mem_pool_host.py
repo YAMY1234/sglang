@@ -1094,8 +1094,11 @@ class TestCompressedHostTier(CustomTestCase):
                     pages = rng.choice(free_pages, size=min(free_pages.size, int(rng.integers(1, 5))), replace=False)
                     if book.reserve(pages):
                         allocated.update(pages.tolist())
-            elif op == 1 and allocated:  # write back some allocated pages (some spill)
-                pages = np.array(rng.choice(sorted(allocated), size=min(len(allocated), 3), replace=False), dtype=np.int64)
+            elif op == 1 and allocated:  # write back allocated pages still holding a tail (some spill)
+                holding = [p for p in sorted(allocated) if book.kinds["kv"]["of_page"][p] >= 0]
+                if not holding:
+                    continue
+                pages = np.array(rng.choice(holding, size=min(len(holding), 3), replace=False), dtype=np.int64)
                 ev = self._Event()
                 for kind in ("kv", "idx"):
                     book.on_backup(kind, pages, book.tails_for(kind, pages), ev)
@@ -1139,6 +1142,24 @@ class TestCompressedHostTier(CustomTestCase):
         ev.done = True
         self.assertTrue(book.reserve(np.array([2, 3], dtype=np.int64)))
 
+    def test_two_write_backs_in_flight_return_the_tail_once(self):
+        np = self.np
+        book, spilled = self._book(4, 2)
+        pages = np.array([1], dtype=np.int64)
+        book.reserve(pages)
+        ev1, ev2 = self._Event(), self._Event()
+        for ev in (ev1, ev2):
+            for kind in ("kv", "idx"):
+                book.on_backup(kind, pages, book.tails_for(kind, pages), ev)
+        ev1.done = True
+        book.poll()
+        self.assertEqual(book.free_tails("kv"), 1)  # the second write-back may still spill into it
+        ev2.done = True
+        book.poll()
+        self.assertEqual((book.free_tails("kv"), book.free_tails("idx")), (2, 2))
+        book.release_pages(pages)
+        self.assertEqual((book.free_tails("kv"), book.free_tails("idx")), (2, 2))
+
     def test_spilled_page_keeps_its_tail_until_free(self):
         np = self.np
         book, spilled = self._book(8, 2)
@@ -1160,7 +1181,7 @@ class TestCompressedHostTier(CustomTestCase):
 
         pool = CompressedMHATokenToKVPoolHost.__new__(CompressedMHATokenToKVPoolHost)
         pool.lock = threading.RLock()
-        pool.page_size, pool.size, pool.dcp_size = 4, 4 * 8, 1
+        pool.page_size, pool.size, pool.dcp_size, pool.device = 4, 4 * 8, 1, "cpu"
         pool.book, _ = self._book(8, 3)
         base.HostKVCache.clear(pool)
         self.assertIsNotNone(pool.alloc(8))  # 2 pages, 2 tails

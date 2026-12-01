@@ -64,13 +64,22 @@ IDX_ENABLED = "idx" in POOLS
 SLOT_KV = float(os.environ.get(SLOT_KV_ENV, "") or 0.795)
 SLOT_IDX = float(os.environ.get(SLOT_IDX_ENV, "") or 0.823)
 TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 4096)
-ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 64)
+ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next prefill waits on the write)
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
 for _name, _v in ((SLOT_KV_ENV, SLOT_KV), (SLOT_IDX_ENV, SLOT_IDX)):
     if not 0.1 < _v <= 1.0:
         raise ValueError(f"{_name}={_v}: expected a slot fraction in (0.1, 1]")
-if TAIL_PAGES <= 0 or ENC_CTAS <= 0:
-    raise ValueError(f"{TAIL_PAGES_ENV} and {ENC_CTAS_ENV} must be positive")
+if TAIL_PAGES <= 0 or ENC_CTAS < 0:
+    raise ValueError(f"{TAIL_PAGES_ENV} must be positive and {ENC_CTAS_ENV} non-negative")
+
+
+def enc_ctas(device) -> int:
+    """Encoder CTA quota: SGLANG_HICACHE_COMPRESS_ENC_CTAS, or every SM of the device (0, the default)."""
+    if ENC_CTAS:
+        return ENC_CTAS
+    import torch
+
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 # ---------------------------------------------------------------- format (INTERFACE.md v1)
 FORMAT_VERSION = 1
