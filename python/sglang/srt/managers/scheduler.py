@@ -4310,6 +4310,21 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _kvz_gate_wait_until(self) -> float:
+        """SGLANG_HICACHE_KVZ_GATE_WAIT_MS: under the overlap scheduler the last launched
+        batch is still on the GPU while this pass admits; when it is a long extend, the gate
+        may wait this long for a host hit's decompression instead of deferring it a round."""
+        batch = self.last_batch
+        if (
+            not hicache_kvz_host.GATE_WAIT_MS
+            or not self.enable_overlap
+            or batch is None
+            or not batch.forward_mode.is_extend()
+            or (batch.extend_num_tokens or 0) < hicache_kvz_host.GATE_WAIT_TOKENS
+        ):
+            return 0.0
+        return time.monotonic() + hicache_kvz_host.GATE_WAIT_MS / 1e3
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4445,6 +4460,8 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         kvz_deferred = 0
+        if hicache_kvz_host.ENABLED and hicache_kvz_host.DEFER:
+            self.tree_cache.kvz_wait_until = self._kvz_gate_wait_until()
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first

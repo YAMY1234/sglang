@@ -42,7 +42,11 @@ waiting queue, so the scheduler never waits in ``start_loading``; 0: it waits th
 no more, which bounds the gate's work per round; their unpinned ring pages compete with each
 other, so a larger value wants a larger ring), ``SGLANG_HICACHE_KVZ_AHEAD`` (8: at each admission
 pass the first this many waiting requests with a host hit start decompressing, once per hit, so
-that they are in the ring when their turn comes; 0 = only at the gate) and
+that they are in the ring when their turn comes; 0 = only at the gate),
+``SGLANG_HICACHE_KVZ_GATE_WAIT_MS`` (30: while the GPU still runs a launched extend batch of at
+least ``SGLANG_HICACHE_KVZ_GATE_WAIT_TOKENS`` (4096) tokens, the gate waits up to this long per
+round for the decompressions it queued instead of deferring the request a whole round; only
+with the overlap scheduler, where that wait hides behind the batch; 0 = never) and
 ``SGLANG_HICACHE_KVZ_CPUS`` (a CPU list such as ``0-79,176-255`` for the codec threads; default:
 the process's, which ``SGLANG_PERFLL_HOST_PIN_MAIN`` keeps off the scheduler thread's pair).
 The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
@@ -88,6 +92,8 @@ DEFER = os.environ.get("SGLANG_HICACHE_KVZ_DEFER", "1") == "1"
 DEFER_MS = _env("SGLANG_HICACHE_KVZ_DEFER_MS", 500)
 DEFER_PER_ROUND = _env("SGLANG_HICACHE_KVZ_DEFER_PER_ROUND", 2)
 AHEAD = int(os.environ.get("SGLANG_HICACHE_KVZ_AHEAD", "") or 8)
+GATE_WAIT_MS = int(os.environ.get("SGLANG_HICACHE_KVZ_GATE_WAIT_MS", "") or 30)
+GATE_WAIT_TOKENS = _env("SGLANG_HICACHE_KVZ_GATE_WAIT_TOKENS", 4096)
 
 
 def _cpu_list(spec: str) -> frozenset:

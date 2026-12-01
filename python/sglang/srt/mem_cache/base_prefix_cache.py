@@ -417,6 +417,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
+    # SGLANG_HICACHE_KVZ_GATE_WAIT_MS: the scheduler sets, per admission pass, the
+    # time.monotonic() until which kvz_load_ready may wait for a decompression.
+    kvz_wait_until: float = 0.0
     # Tokens back from the committed length a fused draft reads in the swa
     # sub-pool (CacheInitParams.draft_swa_window); 0 when it reads none.
     draft_swa_window: int = 0

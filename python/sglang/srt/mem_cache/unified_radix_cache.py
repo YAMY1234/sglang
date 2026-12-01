@@ -729,6 +729,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if held is not None and held[1] == node:
             if (
                 held[3] == kvz_host.fills_done
+                and self.kvz_wait_until <= now
                 and (now - t0) * 1e3 < hicache_kvz_host.DEFER_MS
             ):
                 st["defer_rounds"] += 1
@@ -752,6 +753,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 st["gate_stale"] += 1
                 pages = fresh
                 ready = kvz_host.load_ready(pages)
+        if not ready and self.kvz_wait_until > now:
+            ready = kvz_host.wait_filled(pages, self.kvz_wait_until)
         if not ready:
             if t0 is None:
                 t0 = now

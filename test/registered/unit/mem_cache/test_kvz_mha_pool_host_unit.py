@@ -481,6 +481,83 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(host.load_ready.call_count, 3)
         self.assertEqual(host.record_defer.call_count, 2)
 
+    def test_gate_wait_is_bounded_and_ends_when_the_fill_lands(self):
+        pool = self._pool()
+        ref, pages = {}, []
+        for _ in range(8):
+            pages += self._write(pool, DEVICE_PAGES, ref)
+        self._drain(pool)
+        cold = np.array([p for p in pages if not pool._page_in_ring(np.array([p]))[0]][:16])
+        gate = threading.Event()
+        decompress = pool._codec_d.decompress
+
+        def held(*args):
+            gate.wait()
+            return decompress(*args)
+
+        with mock.patch.object(pool._codec_d, "decompress", held):
+            self.assertFalse(pool.load_ready(cold))
+            t0 = time.monotonic()
+            self.assertFalse(pool.wait_filled(cold, t0 + 0.02))
+            self.assertGreaterEqual(time.monotonic() - t0, 0.02)
+            threading.Timer(0.01, gate.set).start()
+            self.assertTrue(pool.wait_filled(cold, time.monotonic() + 10))
+        self.assertEqual((pool.stats["gate_waits"], pool.stats["gate_wait_ready"]), (2, 1))
+        self.assertEqual(pool.sched_calls["hidden_wait"], 2)
+        self.assertGreaterEqual(pool.sched_ns["hidden_wait"], 20e6)
+        own = pool.sched_top_ns - pool.sched_stock_ns - pool.sched_ns["hidden_wait"]
+        line = pool._sched_line()
+        self.assertAlmostEqual(
+            float(line.split(" ms of it kvz")[0].split(", ")[-1]), own / 1e6, delta=0.1
+        )
+        self._drain(pool)
+
+    def test_gate_waits_only_while_the_pass_allows_it(self):
+        host = mock.Mock(lock=threading.Lock(), stats=collections.Counter(), fills_done=0)
+        tree = self._tree(host)
+        tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        host.pages_of.return_value = np.arange(4)
+        req = mock.Mock(rid="r", host_hit_length=64, best_match_node=5)
+        host.load_ready.return_value = False
+        host.wait_filled.return_value = False
+        with mock.patch.object(kvz, "DEFER_MS", 10_000):
+            self.assertFalse(tree.kvz_load_ready(req))
+            host.wait_filled.assert_not_called()
+            # held, and no fill landed: the pages are checked again only because it may wait
+            tree.kvz_wait_until = time.monotonic() + 10
+            host.wait_filled.return_value = True
+            self.assertTrue(tree.kvz_load_ready(req))
+            self.assertEqual(host.load_ready.call_count, 2)
+            host.wait_filled.assert_called_once()
+            self.assertEqual(host.stats["defer_ready"], 1)
+            # a hit that the wait makes ready is never deferred
+            self.assertTrue(tree.kvz_load_ready(mock.Mock(rid="s", host_hit_length=64, best_match_node=6)))
+        self.assertEqual(host.stats["defer_reqs"], 1)
+        self.assertEqual(tree._kvz_deferred, {})
+
+    def test_the_gate_may_wait_only_behind_a_long_extend_on_the_gpu(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        def until(overlap=True, extend=True, tokens=16384):
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_extend=lambda: extend),
+                extend_num_tokens=tokens,
+            )
+            sched = SimpleNamespace(enable_overlap=overlap, last_batch=batch)
+            return Scheduler._kvz_gate_wait_until(sched)
+
+        t0 = time.monotonic()
+        self.assertGreater(until(), t0 + 0.02)
+        self.assertLess(until(), time.monotonic() + kvz.GATE_WAIT_MS / 1e3 + 1e-3)
+        self.assertEqual(until(overlap=False), 0.0)
+        self.assertEqual(until(extend=False), 0.0)
+        self.assertEqual(until(tokens=kvz.GATE_WAIT_TOKENS - 1), 0.0)
+        self.assertEqual(until(tokens=None), 0.0)
+        with mock.patch.object(kvz, "GATE_WAIT_MS", 0):
+            self.assertEqual(until(), 0.0)
+        sched = SimpleNamespace(enable_overlap=True, last_batch=None)
+        self.assertEqual(Scheduler._kvz_gate_wait_until(sched), 0.0)
+
     def test_prefetch_ahead_once_per_hit(self):
         host = mock.Mock(stats=collections.Counter(), fills_done=0)
         tree = self._tree(host)

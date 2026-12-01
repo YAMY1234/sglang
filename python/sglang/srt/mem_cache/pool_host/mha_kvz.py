@@ -705,15 +705,43 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         Vectorized over the pages, so the scheduler thread pays microseconds per call.
         """
         with self._sched_lock():
-            in_ring = self._page_in_ring(pages)
-            need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
-            held = self.page_ring[pages[in_ring]]
-            if not len(need) and not (self.ring_state[held] == FILLING).any():
+            ready, need, held = self._hit_ready(pages)
+            if ready:
                 # admitted next: until prepare_load pins them, write-backs evict others first
                 self._touch(held)
                 return True
             self._prefetch(need, held)
             return False
+
+    def _hit_ready(self, pages: np.ndarray):
+        """(whether a load of ``pages`` needs no decompression, their compressed pages not in
+        the ring, the ring slots of the others)."""
+        in_ring = self._page_in_ring(pages)
+        need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
+        held = self.page_ring[pages[in_ring]]
+        return not len(need) and not (self.ring_state[held] == FILLING).any(), need, held
+
+    def wait_filled(self, pages: np.ndarray, until: float) -> bool:
+        """After a False ``load_ready``, while the GPU runs a long batch
+        (SGLANG_HICACHE_KVZ_GATE_WAIT_MS): wait until ``time.monotonic()`` reaches ``until``
+        for the decompressions it queued; True when the hit is then ready. Timed as
+        hidden_wait, which is not counted as kvz's own time."""
+        t0 = self.sched_enter()
+        with self._sched_lock():
+            while True:
+                self._raise_error()
+                ready, need, held = self._hit_ready(pages)
+                if ready:
+                    self._touch(held)
+                    break
+                # pages the prefetch could not queue do not arrive by waiting
+                if len(need) or time.monotonic() >= until:
+                    break
+                self._cv.wait(timeout=0.001)
+            self.stats["gate_waits"] += 1
+            self.stats["gate_wait_ready"] += ready
+        self.sched_exit("hidden_wait", t0)
+        return ready
 
     def _prefetch(self, need: np.ndarray, held: np.ndarray) -> bool:
         # the hit's own ring pages become the most recent, so fills and writes evict others first
@@ -872,13 +900,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
     def _sched_line(self) -> str:
         wall = time.monotonic() - self._t_first_write if self._t_first_write else 0.0
         top = self.sched_top_ns / 1e6
-        own = top - self.sched_stock_ns / 1e6
+        own = top - (self.sched_stock_ns + self.sched_ns["hidden_wait"]) / 1e6
         parts = ", ".join(
             f"{k} {self.sched_calls[k]} {v / 1e6:.1f}"
             for k, v in sorted(self.sched_ns.items(), key=lambda kv: -kv[1])
         )
         return (
-            f"{top:.1f} ms in pool calls, {own:.1f} ms of it kvz (the rest stock_*), "
+            f"{top:.1f} ms in pool calls, {own:.1f} ms of it kvz "
+            f"(the rest stock_* and hidden_wait), "
             f"{100 * own / 1e3 / max(wall, 1e-9):.3f}% of {wall:.0f} s since the first "
             f"write (calls ms: {parts})"
         )
@@ -899,7 +928,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw, %d rANS; "
             "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
-            "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; ring "
+            "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; gate waits "
+            "%d, %d ready; ring "
             "copies evicted %d; free segments %d of %d; ring pinned %d of %d; write jobs %d, "
             "compress batches %d; codec threads' Python CPU outside the C calls and D2H waits "
             "(GIL held) %.1f ms compress %.1f ms decompress; sched: %s",
@@ -938,6 +968,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["defer_timeouts"],
             st["defer_wait_us"] / 1e3,
             *dq,
+            st["gate_waits"],
+            st["gate_wait_ready"],
             st["ring_evicted_copies"],
             self.seg_top,
             self.n_seg,
