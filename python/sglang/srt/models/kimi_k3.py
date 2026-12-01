@@ -3368,6 +3368,59 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
     )
 
 
+_CAPTURE_GATHER_CHECKS = [0]
+
+
+def _check_capture_gather(
+    shard: torch.Tensor, gathered: torch.Tensor, width: int
+) -> None:
+    """SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK: compare with the per-capture NCCL
+    gathers on the first eager calls (warmup); never inside a graph capture.
+    Every rank of the attention-TP group reaches it the same number of times."""
+    if (
+        not envs.SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK.get()
+        or torch.cuda.is_current_stream_capturing()
+        or _CAPTURE_GATHER_CHECKS[0] >= 8
+    ):
+        return
+    _CAPTURE_GATHER_CHECKS[0] += 1
+    group = get_parallel().attn_tp_group
+    reference = torch.cat(
+        [
+            group.all_gather(shard[:, c : c + width].contiguous(), dim=0)
+            for c in range(0, shard.shape[-1], width)
+        ],
+        dim=-1,
+    )
+    logger.info(
+        "K31 DFLASH capture gather check: rows=%d width=%d equal=%s",
+        gathered.shape[0],
+        gathered.shape[-1],
+        torch.equal(reference, gathered),
+    )
+
+
+def _gather_packed_captures(
+    shard: torch.Tensor, forward_batch: ForwardBatch, width: int
+) -> torch.Tensor:
+    """Mode 2: one all-gather of every capture's shard rows ([rows/tp, K*H]);
+    row block r holds rank r's rows of all K captures, the same bytes the
+    per-capture gathers pack."""
+    group = get_parallel().attn_tp_group
+    shape = (shard.shape[0] * group.world_size, shard.shape[-1])
+    out = forward_batch.aux_hidden_states_buffer
+    if out is None:
+        out = shard.new_empty(shape)
+    elif tuple(out.shape) != shape or out.dtype != shard.dtype:
+        raise ValueError(
+            f"aux hidden output buffer is {tuple(out.shape)} {out.dtype}, "
+            f"gathered captures need {shape} {shard.dtype}"
+        )
+    group.all_gather_into_tensor(out, shard)
+    _check_capture_gather(shard, out, width)
+    return out
+
+
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
     """Whether consecutive SP-MoE layers keep the stream and the
     attention-residual bank on each rank's attention-TP shard of the rows
@@ -3878,8 +3931,16 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
 
         packs_aux = self.packs_aux_hidden_states
+        # Captures on the sharded bank: gather mode (0 = per-capture NCCL).
+        gather_mode = (
+            envs.SGLANG_K31_DFLASH_CAPTURE_GATHER.get()
+            if packs_aux and self.carries_bank_slices
+            else 0
+        )
         aux_hidden_states: AuxHiddenStateAccumulator = (
-            AuxHiddenStatePacker.for_batch(
+            AuxHiddenStatePacker(len(self.dspark_layers_to_capture))
+            if gather_mode == 2
+            else AuxHiddenStatePacker.for_batch(
                 forward_batch, len(self.dspark_layers_to_capture)
             )
             if packs_aux
@@ -3922,7 +3983,9 @@ class KimiK3LinearModel(nn.Module):
                 and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
             ):
                 aux_hidden_states.append(
-                    self._dspark_capture_stream(i, hidden_states, forward_batch)
+                    self._dspark_capture_stream(
+                        i, hidden_states, forward_batch, gather_mode=gather_mode
+                    )
                 )
         k3_sp_rs_overlap.check_consumed()
 
@@ -3957,7 +4020,12 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.close()
 
         if packs_aux:
-            return hidden_states, aux_hidden_states.finalize()
+            packed = aux_hidden_states.finalize()
+            if gather_mode == 2:
+                packed = _gather_packed_captures(
+                    packed, forward_batch, self.config.hidden_size
+                )
+            return hidden_states, packed
         if self.dspark_layers_to_capture is not None:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -3987,6 +4055,7 @@ class KimiK3LinearModel(nn.Module):
         layer_idx: int,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        gather_mode: int = 0,
     ) -> torch.Tensor:
         """Stream value after `layer_idx` on the bank path: the pre-norm
         mixture its next consumer would compute (next layer's attention side;
@@ -4014,9 +4083,16 @@ class KimiK3LinearModel(nn.Module):
         )
         # Only the mixture is needed by the draft. Keep the bank sharded and
         # return owned storage so a later layer's gather cannot overwrite it.
-        if rows is not None:
-            return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
-        return mixed
+        if rows is None or gather_mode == 2:
+            return mixed
+        if gather_mode == 1:
+            # K3's SP all-gather may return its reused symmetric buffer: only a
+            # packer, which copies the value before the next layer, takes it.
+            gathered = k3_sp_collective.all_gather(mixed)
+            if gathered is not None:
+                _check_capture_gather(mixed, gathered, mixed.shape[-1])
+                return gathered
+        return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
 
 
 class KimiK3LinearForCausalLM(nn.Module):
