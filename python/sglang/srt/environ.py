@@ -365,6 +365,11 @@ class Envs:
     # auto: whoever takes the node's lock first creates the table. creator / attacher:
     # fixed, for servers started at the same moment with different host budgets.
     SGLANG_QWEN4_PLE_SHARED_ROLE = EnvStr("auto")
+    # --hicache-size and SGLANG_HICACHE_MAMBA_SIZE_GB of a server that attached (it is not
+    # charged for the table), so every server of a deployment carries the same args.
+    # Unset: the same sizes in either role.
+    SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_SIZE = EnvInt(None)
+    SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_MAMBA_SIZE_GB = EnvFloat(None)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)

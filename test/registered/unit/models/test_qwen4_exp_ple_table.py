@@ -13,13 +13,15 @@ bytes through the descriptor it is handed; a shape, size or checksum mismatch
 is refused; two servers starting at once end with one table; an attacher
 reports a creator that exits before publishing, and a server started after the
 creator exited creates a new table; without a huge-page tmpfs the creator
-falls back to a memfd and says so.
+falls back to a memfd and says so. From the same args, a creator keeps
+--hicache-size and the Mamba share and an attacher takes the attached ones.
 
 GPU part (skipped unless the device reads pageable host memory through the host
 page tables, i.e. unified-memory parts such as GB10): the production Triton
 gather kernel reading from the file-backed table matches a torch gather.
 """
 
+import contextlib
 import ctypes
 import multiprocessing
 import os
@@ -45,7 +47,11 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     ple_table_checksum,
     ple_table_file_name,
     ple_table_sample_digest,
+    size_host_cache_for_role,
 )
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import create_context, get_memory, use_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -323,6 +329,26 @@ def _open_shared(path, shape=_SHAPE, dtype=_DTYPE, wait_s=20.0, role="auto"):
     )
 
 
+_ATTACHED_SIZES = {
+    "SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_SIZE": "328",
+    "SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_MAMBA_SIZE_GB": "72",
+}
+
+
+@contextlib.contextmanager
+def _server(env):
+    """One server's args (--hicache-size 278, Mamba share 61) and ``env``."""
+    context = create_context(
+        ServerArgs(model_path="dummy", hicache_size=278), role="test"
+    )
+    with (
+        use_context(context),
+        mock.patch.dict(os.environ, env),
+        envs.SGLANG_HICACHE_MAMBA_SIZE_GB.override(61),
+    ):
+        yield
+
+
 def _early_attacher(path, results, done):
     shared = _open_shared(path, role="attacher")
     shared.finish_load()
@@ -522,13 +548,45 @@ class TestPleSharedTable(CustomTestCase):
             attacher.finish_load()
         self.assertTrue(creator.creator)
 
+    def _sizes(self, shared, env):
+        with _server(env):
+            size_host_cache_for_role(shared)
+            return get_memory().hicache_size, envs.SGLANG_HICACHE_MAMBA_SIZE_GB.get()
+
+    def test_the_same_args_size_a_creator_and_an_attacher(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        attacher = _open_shared(self.path)
+        self.assertEqual(self._sizes(creator, _ATTACHED_SIZES), (278, 61.0))
+        with self.assertLogs("sglang.srt.models.qwen4_exp_ple_table", "INFO") as logs:
+            self.assertEqual(self._sizes(attacher, _ATTACHED_SIZES), (328, 72.0))
+        self.assertIn(
+            "sized as attacher (role auto): --hicache-size 328, "
+            "SGLANG_HICACHE_MAMBA_SIZE_GB 72.0",
+            logs.output[-1],
+        )
+
+    def test_unset_attached_sizes_change_nothing(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        attacher = _open_shared(self.path)
+        self.assertEqual(self._sizes(creator, {}), (278, 61.0))
+        self.assertEqual(self._sizes(attacher, {}), (278, 61.0))
+
     def test_allocator_names_the_table_and_attaches_it(self):
-        with mock.patch(
-            "sglang.srt.models.qwen4_exp_ple_table._cuda_host_register", _no_register
+        with (
+            _server(_ATTACHED_SIZES),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp_ple_table._cuda_host_register",
+                _no_register,
+            ),
         ):
             table = allocate_ple_host_table(
                 _SHAPE, _DTYPE, "shared", self._dir.name, tag=_TAG, shared_name="job7"
             )
+            self.assertEqual(get_memory().hicache_size, 278)
         shared = table._sglang_ple_shared
         self.assertIs(shared.table, table)
         self.assertTrue(shared.creator)

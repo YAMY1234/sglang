@@ -707,6 +707,30 @@ def default_ple_shared_name(model_path: str) -> str:
     return f"sglang-ple-{os.environ.get('SLURM_JOB_ID', 'nojob')}-{safe or 'model'}"
 
 
+def size_host_cache_for_role(shared: PleSharedTable) -> None:
+    """Give an attacher the SGLANG_QWEN4_PLE_SHARED_ATTACHED_* host-cache sizes that are set.
+
+    The table is created while the model is built, before the host pools are sized.
+    """
+    from sglang.srt.runtime_context import get_context, get_memory
+
+    if not shared.creator:
+        size = envs.SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_SIZE.get()
+        mamba_gb = envs.SGLANG_QWEN4_PLE_SHARED_ATTACHED_HICACHE_MAMBA_SIZE_GB.get()
+        if size is not None:
+            get_context().override("ple-shared attacher", hicache_size=size)
+        if mamba_gb is not None:
+            envs.SGLANG_HICACHE_MAMBA_SIZE_GB.set(mamba_gb)
+    logger.info(
+        "PLE table: host cache sized as %s (role %s): --hicache-size %s, "
+        "SGLANG_HICACHE_MAMBA_SIZE_GB %s",
+        "creator" if shared.creator else "attacher",
+        shared.role,
+        get_memory().hicache_size,
+        envs.SGLANG_HICACHE_MAMBA_SIZE_GB.get(),
+    )
+
+
 def allocate_ple_host_table(
     shape: Sequence[int],
     dtype: torch.dtype,
@@ -745,6 +769,7 @@ def allocate_ple_host_table(
             os.path.join(table_dir or PLE_SHARED_DIR, name), shape, dtype, tag
         )
         shared.table._sglang_ple_shared = shared
+        size_host_cache_for_role(shared)
         return shared.table
 
     numel = 1
