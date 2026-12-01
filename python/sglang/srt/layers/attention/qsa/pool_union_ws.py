@@ -263,10 +263,10 @@ if _GLUON:
             fa = ma[:, None] & (cols[None, :] < D)
             fb = mb[:, None] & (cols[None, :] < D)
             mbarrier.wait(f8_empty.index(s), ((i // NS) & 1) ^ 1)
-            _ac.async_copy_global_to_shared(k8.index(s).slice(0, HB), KP + oa, mask=fa)
-            _ac.async_copy_global_to_shared(k8.index(s).slice(HB, HB), KP + ob, mask=fb)
-            _ac.async_copy_global_to_shared(v8.index(s).slice(0, HB), VP + oa, mask=fa)
-            _ac.async_copy_global_to_shared(v8.index(s).slice(HB, HB), VP + ob, mask=fb)
+            _ac.async_load(k8.index(s).slice(0, HB), KP + oa, mask=fa)
+            _ac.async_load(k8.index(s).slice(HB, HB), KP + ob, mask=fb)
+            _ac.async_load(v8.index(s).slice(0, HB), VP + oa, mask=fa)
+            _ac.async_load(v8.index(s).slice(HB, HB), VP + ob, mask=fb)
             _ac.mbarrier_arrive(f8_ready.index(s), increment_count=False)
 
     @gluon.jit
