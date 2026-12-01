@@ -83,6 +83,22 @@ def _splits_for(requests):
     return pick
 
 
+# K6c: kernel 2 as _qsa_pool_union_ws2 (softmax on the W x GQ valid q columns only, P^T in WS2_NP buffers);
+# same partials bit for bit. Off by default.
+WS2 = _env_flag("SGLANG_QSA_K6C_WS2")
+WS2_NP = _env_num("SGLANG_QSA_K6C_WS2_NP", 2, int)
+WS2_NBV = _env_num("SGLANG_QSA_K6C_WS2_NBV", 2, int)
+# K6c: kernel 2 as _qsa_pool_union_ws3 (K converted a tile ahead of V, K / V FP8 rings, Q loaded in the softmax
+# partition); same partials bit for bit. Off by default; wins over WS2 when both are set.
+WS3 = _env_flag("SGLANG_QSA_K6C_WS3")
+WS3_NS = _env_num("SGLANG_QSA_K6C_WS3_NS", 2, int)
+WS3_NBV = _env_num("SGLANG_QSA_K6C_WS3_NBV", 2, int)
+# K6c: kernel 2 as _qsa_pool_union_ws4 (one balanced wave: request r gets max(1, ceil(tiles_r / T)) CTAs per kv
+# head, T the smallest cap that fits one CTA per SM; merge over each item's slots). Applies while kv_heads x requests
+# <= SMs (the split grid serves larger batches). Off by default; wins over WS3 / WS2 when set.
+WS4 = _env_flag("SGLANG_QSA_K6C_WS4")
+WS4_PIPE = _env_num("SGLANG_QSA_K6C_WS4_PIPE", 1, int)  # 1: ws's load / convert, 3: ws3's
+
 _LOGGED_ROWS: set = set()
 
 try:
@@ -454,6 +470,608 @@ if _GLUON:
             # registers per thread; the 4 softmax warps take what is left of 16 warps x 128
             [112, 56, 56],
         )
+
+    # ---- K6c: ws2 = the union-ws kernel with the softmax on the W x GQ valid q columns only ----
+    # S^T, P^T, Q, O^T and L are split into a QA = 32-column part A and a QB-column part B (QB = W x GQ - 32: 16 at
+    # W 4 x GQ 12), so the softmax partition (the pipeline's slowest stage) loads, masks, exponentiates and stores
+    # 48 columns instead of 64. P^T has NP buffers, so a tile's P store does not wait for the previous tile's PV.
+    # Per-column math is _qsa_pool_union_ws's, so the partials (and the merged output) are bit-identical.
+
+    @gluon.jit
+    def _w2_pv(vb, pa_s, pb_s, ones_smem, oa_t, ob_t, la_t, lb_t, v_ready, v_empty, p_ready, p_free, j,
+               NBV: gl.constexpr, NP: gl.constexpr):
+        bv = j % NBV
+        pb = j % NP
+        mbarrier.wait(v_ready.index(bv), (j // NBV) & 1)
+        mbarrier.wait(p_ready.index(pb), (j // NP) & 1)
+        vt = vb.index(bv).permute((1, 0))
+        tcgen05_mma(vt, pa_s.index(pb), oa_t, use_acc=j > 0)
+        tcgen05_mma(vt, pb_s.index(pb), ob_t, use_acc=j > 0)
+        tcgen05_mma(ones_smem, pa_s.index(pb), la_t, use_acc=j > 0)
+        tcgen05_mma(ones_smem, pb_s.index(pb), lb_t, use_acc=j > 0, mbarriers=[p_free.index(pb), v_empty.index(bv)])
+
+    @gluon.jit
+    def _w2_mma(k_tmem, qa_s, qb_s, vb, pa_s, pb_s, ones_smem, sa_t, sb_t, oa_t, ob_t, la_t, lb_t, k_ready, k_empty,
+                v_ready, v_empty, s_ready, p_ready, p_free, n_tiles, NBV: gl.constexpr, NP: gl.constexpr):
+        # as _ws_mma: QK of tile i before PV of tile i - 1; S buffer i % 2 last held tile i - 2, whose P this warp
+        # waited for before PV of tile i - 2
+        for i in range(n_tiles):
+            b = i % 2
+            mbarrier.wait(k_ready.index(0), i & 1)
+            tcgen05_mma(k_tmem, qa_s.permute((1, 0)), sa_t.index(b), use_acc=False)
+            tcgen05_mma(k_tmem, qb_s.permute((1, 0)), sb_t.index(b), use_acc=False,
+                        mbarriers=[s_ready.index(b), k_empty.index(0)])
+            if i > 0:
+                _w2_pv(vb, pa_s, pb_s, ones_smem, oa_t, ob_t, la_t, lb_t, v_ready, v_empty, p_ready, p_free, i - 1,
+                       NBV, NP)
+        if n_tiles > 0:
+            _w2_pv(vb, pa_s, pb_s, ones_smem, oa_t, ob_t, la_t, lb_t, v_ready, v_empty, p_ready, p_free, n_tiles - 1,
+                   NBV, NP)
+
+    @gluon.jit
+    def _w2_scale_o(o_t, a_smem, alpha, C0: gl.constexpr, QC: gl.constexpr, OC: gl.constexpr,
+                    o_layout: gl.constexpr):
+        a_smem.slice(C0, QC).store(alpha)
+        for c in gl.static_range(QC // OC):
+            o_ref = o_t.slice(c * OC, OC)
+            a_c = a_smem.slice(C0 + c * OC, OC).load(gl.SliceLayout(0, o_layout))
+            o_ref.store(o_ref.load(o_layout) * a_c[None, :])
+
+    @gluon.jit
+    def _w2_epi(o_t, a_smem, m_i, l_i, g, NINV, M_OUT, L_OUT, ACC_OUT, r, split, part, n_tiles,
+                W: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, D: gl.constexpr, C0: gl.constexpr,
+                QC: gl.constexpr, OC: gl.constexpr, o_layout: gl.constexpr):
+        # _ws_softmax's epilogue on columns C0 .. C0 + QC
+        jq = g // GQ
+        qv = jq < W
+        ninv = gl.load(NINV + r * W + jq, mask=qv & (split == 0), other=0).to(gl.float32)
+        has = ninv > 0
+        m_fin = gl.where(has, gl.maximum(m_i, 0.0), m_i)
+        m_safe = gl.where(m_fin == float("-inf"), 0.0, m_fin)
+        alpha = gl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + gl.where(has, ninv * gl.exp2(0.0 - m_safe), 0.0)
+        m_i = m_fin
+        gl.store(M_OUT + part * QP + g, m_i, mask=qv)
+        gl.store(L_OUT + part * QP + g, l_i, mask=qv)
+        a_smem.slice(C0, QC).store(gl.where(qv & (m_i > float("-inf")), alpha, -1.0))
+        acc_base = ACC_OUT + part.to(gl.int64) * (QP * D)
+        do = gl.arange(0, D, gl.SliceLayout(1, o_layout))
+        for c in gl.static_range(QC // OC):
+            a_c = a_smem.slice(C0 + c * OC, OC).load(gl.SliceLayout(0, o_layout))
+            go = C0 + c * OC + gl.arange(0, OC, gl.SliceLayout(0, o_layout))
+            if n_tiles > 0:
+                o = o_t.slice(c * OC, OC).load(o_layout) * a_c[None, :]
+            else:
+                o = gl.zeros([D, OC], gl.float32, o_layout)
+            gl.store(acc_base + go[None, :] * D + do[:, None], o, mask=(a_c >= 0.0)[None, :])
+
+    @gluon.jit
+    def _w2_softmax(sa_t, sb_t, oa_t, ob_t, la_t, lb_t, pa_s, pb_s, a_smem, s_ready, p_ready, p_free, TM, NINV,
+                    M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, split, start, end, n_tiles, SPLITS,
+                    H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr,
+                    NT: gl.constexpr, BN: gl.constexpr, OC: gl.constexpr, LM: gl.constexpr, RESCALE: gl.constexpr,
+                    QA: gl.constexpr, QB: gl.constexpr, NP: gl.constexpr):
+        nw: gl.constexpr = gl.num_warps()
+        ta: gl.constexpr = TensorMemoryLayout((BN, QA), col_stride=1)
+        tb: gl.constexpr = TensorMemoryLayout((BN, QB), col_stride=1)
+        sa_l: gl.constexpr = _tmem_reg_layout(gl.float32, [BN, QA], ta, [BN, QA], nw)
+        sb_l: gl.constexpr = _tmem_reg_layout(gl.float32, [BN, QB], tb, [BN, QB], nw)
+        oa_l: gl.constexpr = _tmem_reg_layout(gl.float32, [D, OC], ta, [D, QA], nw)
+        ob_l: gl.constexpr = _tmem_reg_layout(gl.float32, [D, OC], tb, [D, QB], nw)
+        la_l: gl.constexpr = _tmem_reg_layout(gl.float32, [LM, QA], TensorMemoryLayout((LM, QA), col_stride=1),
+                                              [LM, QA], nw)
+        lb_l: gl.constexpr = _tmem_reg_layout(gl.float32, [LM, QB], TensorMemoryLayout((LM, QB), col_stride=1),
+                                              [LM, QB], nw)
+        tok_a: gl.constexpr = gl.SliceLayout(1, sa_l)
+        tok_b: gl.constexpr = gl.SliceLayout(1, sb_l)
+        qa_l: gl.constexpr = gl.SliceLayout(0, sa_l)
+        qb_l: gl.constexpr = gl.SliceLayout(0, sb_l)
+        ga = gl.arange(0, QA, qa_l)
+        gb = QA + gl.arange(0, QB, qb_l)
+        ja = ga // GQ
+        jb = gb // GQ
+        ma = gl.full([QA], float("-inf"), gl.float32, qa_l)
+        mb = gl.full([QB], float("-inf"), gl.float32, qb_l)
+        base = r.to(gl.int64) * NT
+        lane = gl.arange(0, BN, tok_a)
+        t = start + lane
+        tm_next = gl.load(TM + base + t, mask=t < end, other=0)
+        for i in range(n_tiles):
+            b = i % 2
+            tm = tm_next
+            t = start + (i + 1) * BN + lane
+            tm_next = gl.load(TM + base + t, mask=t < end, other=0)
+            mbarrier.wait(s_ready.index(b), (i // 2) & 1)
+            sa = sa_t.index(b).load(sa_l)
+            sb = sb_t.index(b).load(sb_l)
+            tmb = gl.convert_layout(tm, tok_b)
+            sa = gl.where(((tm[:, None] >> ja[None, :]) & 1) != 0, sa * qk_scale, float("-inf"))
+            sb = gl.where(((tmb[:, None] >> jb[None, :]) & 1) != 0, sb * qk_scale, float("-inf"))
+            # stale running max as _ws_softmax: only a score above m + RESCALE takes the cross-lane max
+            ova = gl.max((sa > (ma + RESCALE)[None, :]).to(gl.int32), 1)
+            ovb = gl.max((sb > (mb + RESCALE)[None, :]).to(gl.int32), 1)
+            if gl.max(ova + gl.convert_layout(ovb, tok_a), 0) > 0:
+                mna = gl.maximum(ma, gl.max(sa, 0))
+                mnb = gl.maximum(mb, gl.max(sb, 0))
+                gra = (mna > ma + RESCALE) & (ma > float("-inf"))
+                grb = (mnb > mb + RESCALE) & (mb > float("-inf"))
+                if gl.max(gra.to(gl.int32), 0) + gl.max(grb.to(gl.int32), 0) > 0:
+                    jp = i - 1
+                    mbarrier.wait(p_free.index(jp % NP), (jp // NP) & 1)  # PV of tile i - 1 landed in O and L
+                    al_a = gl.where(gra, gl.exp2(ma - mna), 1.0)
+                    al_b = gl.where(grb, gl.exp2(mb - mnb), 1.0)
+                    _w2_scale_o(oa_t, a_smem, al_a, 0, QA, OC, oa_l)
+                    _w2_scale_o(ob_t, a_smem, al_b, QA, QB, OC, ob_l)
+                    la_t.store(la_t.load(la_l) * gl.convert_layout(al_a, gl.SliceLayout(0, la_l))[None, :])
+                    lb_t.store(lb_t.load(lb_l) * gl.convert_layout(al_b, gl.SliceLayout(0, lb_l))[None, :])
+                ma = gl.where(gra | (ma == float("-inf")), mna, ma)
+                mb = gl.where(grb | (mb == float("-inf")), mnb, mb)
+            msa = gl.where(ma == float("-inf"), 0.0, ma)
+            msb = gl.where(mb == float("-inf"), 0.0, mb)
+            pa = gl.exp2(sa - msa[None, :])
+            pb = gl.exp2(sb - msb[None, :])
+            pbf = i % NP
+            # P buffer i % NP is free once PV of tile i - NP completed
+            mbarrier.wait(p_free.index(pbf), ((i // NP) & 1) ^ 1)
+            pa_s.index(pbf).store(pa.to(gl.bfloat16))
+            pb_s.index(pbf).store(pb.to(gl.bfloat16))
+            fence_async_shared()
+            mbarrier.arrive(p_ready.index(pbf))
+
+        if n_tiles > 0:
+            jl = n_tiles - 1
+            mbarrier.wait(p_free.index(jl % NP), (jl // NP) & 1)  # the last PV (and row sums) landed in TMEM
+            l_a = gl.convert_layout(gl.max(la_t.load(la_l), 0), qa_l)
+            l_b = gl.convert_layout(gl.max(lb_t.load(lb_l), 0), qb_l)
+        else:
+            l_a = gl.zeros([QA], gl.float32, qa_l)
+            l_b = gl.zeros([QB], gl.float32, qb_l)
+        part = (r * H + head) * SPLITS + split
+        _w2_epi(oa_t, a_smem, ma, l_a, ga, NINV, M_OUT, L_OUT, ACC_OUT, r, split, part, n_tiles, W, GQ, QP, D, 0, QA,
+                OC, oa_l)
+        _w2_epi(ob_t, a_smem, mb, l_b, gb, NINV, M_OUT, L_OUT, ACC_OUT, r, split, part, n_tiles, W, GQ, QP, D, QA, QB,
+                OC, ob_l)
+
+    @gluon.jit
+    def _w2_load_q(Q, Q_STRIDE, qs, r, head, C0: gl.constexpr, QC: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr,
+                   W: gl.constexpr):
+        q_ld: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [gl.num_warps(), 1], [1, 0])
+        g = C0 + gl.arange(0, QC, gl.SliceLayout(1, q_ld))
+        dq = gl.arange(0, D, gl.SliceLayout(0, q_ld))
+        jq = g // GQ
+        x = gl.load(
+            Q + (r * W + jq).to(gl.int64)[:, None] * Q_STRIDE + (head * GQ + g % GQ)[:, None] * D + dq[None, :],
+            mask=(jq < W)[:, None],
+            other=0.0,
+        )
+        qs.store(x)
+
+    @gluon.jit
+    def _qsa_pool_union_ws2(
+        Q, k_desc, v_desc, TS, TM, NTOK, NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, Q_STRIDE, SPLITS,
+        H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr, NT: gl.constexpr,
+        RESCALE: gl.constexpr, USE_PDL: gl.constexpr, QA: gl.constexpr, QB: gl.constexpr, NP: gl.constexpr,
+        NBV: gl.constexpr,
+    ):
+        BN: gl.constexpr = 128
+        NS: gl.constexpr = 2
+        LM: gl.constexpr = 64
+        KC: gl.constexpr = 128
+        OC: gl.constexpr = 16
+
+        k8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        v8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        vb = gl.allocate_shared_memory(gl.bfloat16, [NBV, BN, D], gl.NVMMASharedLayout.get_default_for([BN, D], gl.bfloat16))
+        pa_s = gl.allocate_shared_memory(gl.bfloat16, [NP, BN, QA], gl.NVMMASharedLayout.get_default_for([BN, QA], gl.bfloat16))
+        pb_s = gl.allocate_shared_memory(gl.bfloat16, [NP, BN, QB], gl.NVMMASharedLayout.get_default_for([BN, QB], gl.bfloat16))
+        qa_s = gl.allocate_shared_memory(gl.bfloat16, [QA, D], gl.NVMMASharedLayout.get_default_for([QA, D], gl.bfloat16))
+        qb_s = gl.allocate_shared_memory(gl.bfloat16, [QB, D], gl.NVMMASharedLayout.get_default_for([QB, D], gl.bfloat16))
+        a_smem = gl.allocate_shared_memory(gl.float32, [QP], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+        ones_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [LM, BN],
+            gl.NVMMASharedLayout.get_default_for([LM, BN], gl.bfloat16),
+            gl.full([LM, BN], 1.0, gl.bfloat16, gl.BlockedLayout([1, 8], [2, 16], [gl.num_warps(), 1], [1, 0])),
+        )
+        f8_ready = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        f8_empty = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        v_ready = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        v_empty = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        k_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        k_empty = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        p_ready = gl.allocate_shared_memory(gl.int64, [NP, 1], mbarrier.MBarrierLayout())
+        p_free = gl.allocate_shared_memory(gl.int64, [NP, 1], mbarrier.MBarrierLayout())
+        s_ready = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
+        for i in gl.static_range(NS):
+            mbarrier.init(f8_ready.index(i), count=1)
+            mbarrier.init(f8_empty.index(i), count=1)
+        for i in gl.static_range(NBV):
+            mbarrier.init(v_ready.index(i), count=1)
+            mbarrier.init(v_empty.index(i), count=1)
+        for i in gl.static_range(NP):
+            mbarrier.init(p_ready.index(i), count=1)
+            mbarrier.init(p_free.index(i), count=1)
+        mbarrier.init(k_ready.index(0), count=1)
+        mbarrier.init(k_empty.index(0), count=1)
+        for i in gl.static_range(2):
+            mbarrier.init(s_ready.index(i), count=1)
+        # TMEM columns: K 128, S^T 2 x (32 + 16), O^T 2 x (32 + 16), L 32 + 16
+        k_tmem = allocate_tensor_memory(gl.bfloat16, [BN, D], TensorMemoryLayout((BN, KC), col_stride=1))
+        sa_t = allocate_tensor_memory(gl.float32, [2, BN, QA], TensorMemoryLayout((BN, QA), col_stride=1))
+        sb_t = allocate_tensor_memory(gl.float32, [2, BN, QB], TensorMemoryLayout((BN, QB), col_stride=1))
+        oa_t = allocate_tensor_memory(gl.float32, [D, QA], TensorMemoryLayout((BN, QA), col_stride=1))
+        ob_t = allocate_tensor_memory(gl.float32, [D, QB], TensorMemoryLayout((BN, QB), col_stride=1))
+        la_t = allocate_tensor_memory(gl.float32, [LM, QA], TensorMemoryLayout((LM, QA), col_stride=1))
+        lb_t = allocate_tensor_memory(gl.float32, [LM, QB], TensorMemoryLayout((LM, QB), col_stride=1))
+
+        if USE_PDL:
+            triton.language.extra.cuda.gdc_wait()
+        r = gl.program_id(0)
+        head = gl.program_id(1)
+        split = gl.program_id(2)
+        ntok = gl.load(NTOK + r)
+        chunk = gl.cdiv(gl.cdiv(ntok, SPLITS), BN) * BN
+        start = split * chunk
+        end = gl.minimum(start + chunk, ntok)
+        n_tiles = gl.where(end > start, (end - start + BN - 1) // BN, 0)
+
+        _w2_load_q(Q, Q_STRIDE, qa_s, r, head, 0, QA, D, GQ, W)
+        _w2_load_q(Q, Q_STRIDE, qb_s, r, head, QA, QB, D, GQ, W)
+        fence_async_shared()
+
+        gl.warp_specialize(
+            [
+                (_w2_softmax, (sa_t, sb_t, oa_t, ob_t, la_t, lb_t, pa_s, pb_s, a_smem, s_ready, p_ready, p_free, TM,
+                               NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, split, start, end, n_tiles, SPLITS, H, D,
+                               GQ, QP, W, NT, BN, OC, LM, RESCALE, QA, QB, NP)),
+                (_ws_convert, (k8, v8, k_tmem, vb, f8_ready, f8_empty, k_ready, k_empty, v_ready, v_empty, n_tiles,
+                               BN, D, NS, NBV, KC)),
+                (_ws_load, (k_desc, v_desc, TS, TM, k8, v8, f8_ready, f8_empty, r, head, start, end, n_tiles, NT,
+                            D, BN, NS)),
+                (_w2_mma, (k_tmem, qa_s, qb_s, vb, pa_s, pb_s, ones_smem, sa_t, sb_t, oa_t, ob_t, la_t, lb_t, k_ready,
+                           k_empty, v_ready, v_empty, s_ready, p_ready, p_free, n_tiles, NBV, NP)),
+            ],
+            [4, 4, 1],
+            [112, 56, 56],
+        )
+
+    # ---- K6c: ws3 = the union-ws kernel with the converter's K one tile ahead of its V ----
+    # ncu (B 61, split 3): the softmax partition waits on S most of the time; the converter, the stage that gates
+    # it, converted K of tile i + 1 only after V of tile i, and V of tile i waits for PV of tile i - 2, so every
+    # QK sat behind the previous tiles' softmax + PV; the shared K + V FP8 stage also held K's refill back until V
+    # was converted, and the Q load ran before the partitions started. ws3 gives K and V their own FP8 rings
+    # (K's refill starts once K is converted), converts K of tile i + 1 before V of tile i, and loads Q in the
+    # softmax partition (the MMA waits for it on q_ready) while the first gathers are in flight. Same math as
+    # _qsa_pool_union_ws, so the partials are bit-identical.
+
+    @gluon.jit
+    def _w3_load(k_desc, v_desc, TS, TM, k8, v8, kf_ready, kf_empty, vf_ready, vf_empty, r, head, start, end,
+                 n_tiles, NT: gl.constexpr, D: gl.constexpr, BN: gl.constexpr, NS: gl.constexpr):
+        flat: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+        rows_layout: gl.constexpr = gl.SliceLayout(0, gl.BlockedLayout([1, 4], [32, 1], [1, gl.num_warps()], [1, 0]))
+        HB: gl.constexpr = BN // 2
+        oob = k_desc.shape[0]
+        base = r.to(gl.int64) * NT
+        col = head * D
+        ar = gl.arange(0, HB, flat)
+        ka = _ws_rows(TS, TM, base, start + ar, end, oob)
+        kb = _ws_rows(TS, TM, base, start + ar + HB, end, oob)
+        if n_tiles > 0:
+            mbarrier.expect(kf_ready.index(0), BN * k_desc.block_type.nbytes)
+            tma.async_gather(k_desc, gl.convert_layout(ka, rows_layout), col, kf_ready.index(0), k8.index(0).slice(0, HB))
+            tma.async_gather(k_desc, gl.convert_layout(kb, rows_layout), col, kf_ready.index(0), k8.index(0).slice(HB, HB))
+        for i in range(n_tiles):
+            va = ka
+            vb_ = kb
+            t = start + (i + 1) * BN + ar
+            ka = _ws_rows(TS, TM, base, t, end, oob)
+            kb = _ws_rows(TS, TM, base, t + HB, end, oob)
+            if i + 1 < n_tiles:
+                s1 = (i + 1) % NS
+                mbarrier.wait(kf_empty.index(s1), (((i + 1) // NS) & 1) ^ 1)
+                bar = kf_ready.index(s1)
+                mbarrier.expect(bar, BN * k_desc.block_type.nbytes)
+                tma.async_gather(k_desc, gl.convert_layout(ka, rows_layout), col, bar, k8.index(s1).slice(0, HB))
+                tma.async_gather(k_desc, gl.convert_layout(kb, rows_layout), col, bar, k8.index(s1).slice(HB, HB))
+            s = i % NS
+            mbarrier.wait(vf_empty.index(s), ((i // NS) & 1) ^ 1)
+            bar = vf_ready.index(s)
+            mbarrier.expect(bar, BN * v_desc.block_type.nbytes)
+            tma.async_gather(v_desc, gl.convert_layout(va, rows_layout), col, bar, v8.index(s).slice(0, HB))
+            tma.async_gather(v_desc, gl.convert_layout(vb_, rows_layout), col, bar, v8.index(s).slice(HB, HB))
+
+    @gluon.jit
+    def _w3_cvt_k(k8, k_tmem, kf_ready, kf_empty, k_ready, k_empty, i, BN: gl.constexpr, D: gl.constexpr,
+                  NS: gl.constexpr, KC: gl.constexpr):
+        k_tl: gl.constexpr = TensorMemoryLayout((BN, KC), col_stride=1)
+        row_reg: gl.constexpr = _tmem_reg_layout(gl.bfloat16, [BN, KC], k_tl, [BN, D], gl.num_warps())
+        s = i % NS
+        mbarrier.wait(kf_ready.index(s), (i // NS) & 1)
+        # one K buffer: tile i's K overwrites tile i - 1's once its QK completed
+        mbarrier.wait(k_empty.index(0), (i & 1) ^ 1)
+        for c in gl.static_range(D // KC):
+            x = k8.index(s).slice(c * KC, KC, dim=1).load(row_reg)
+            k_tmem.slice(c * KC, KC).store(x.to(gl.bfloat16))
+        fence_async_shared()
+        mbarrier.arrive(kf_empty.index(s))
+        mbarrier.arrive(k_ready.index(0))
+
+    @gluon.jit
+    def _w3_convert(k8, v8, k_tmem, vb, kf_ready, kf_empty, vf_ready, vf_empty, k_ready, k_empty, v_ready, v_empty,
+                    n_tiles, BN: gl.constexpr, D: gl.constexpr, NS: gl.constexpr, NBV: gl.constexpr,
+                    KC: gl.constexpr):
+        k_tl: gl.constexpr = TensorMemoryLayout((BN, KC), col_stride=1)
+        row_reg: gl.constexpr = _tmem_reg_layout(gl.bfloat16, [BN, KC], k_tl, [BN, D], gl.num_warps())
+        if n_tiles > 0:
+            _w3_cvt_k(k8, k_tmem, kf_ready, kf_empty, k_ready, k_empty, 0, BN, D, NS, KC)
+        for i in range(n_tiles):
+            # K of tile i + 1 first: QK of tile i + 1 needs only QK of tile i, not this tile's softmax and PV
+            if i + 1 < n_tiles:
+                _w3_cvt_k(k8, k_tmem, kf_ready, kf_empty, k_ready, k_empty, i + 1, BN, D, NS, KC)
+            s = i % NS
+            bv = i % NBV
+            mbarrier.wait(vf_ready.index(s), (i // NS) & 1)
+            mbarrier.wait(v_empty.index(bv), ((i // NBV) & 1) ^ 1)
+            for c in gl.static_range(D // KC):
+                y = v8.index(s).slice(c * KC, KC, dim=1).load(row_reg)
+                vb.index(bv).slice(c * KC, KC, dim=1).store(y.to(gl.bfloat16))
+            fence_async_shared()
+            mbarrier.arrive(vf_empty.index(s))
+            mbarrier.arrive(v_ready.index(bv))
+
+    @gluon.jit
+    def _w3_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
+                s_ready, p_ready, p_free, q_ready, n_tiles, NBV: gl.constexpr):
+        mbarrier.wait(q_ready.index(0), 0)
+        _ws_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
+                s_ready, p_ready, p_free, n_tiles, NBV)
+
+    @gluon.jit
+    def _w3_softmax(Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM,
+                    NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, split, start, end, n_tiles, SPLITS,
+                    H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr,
+                    NT: gl.constexpr, BN: gl.constexpr, OC: gl.constexpr, LM: gl.constexpr, RESCALE: gl.constexpr):
+        # Q (the request's W rows x GQ heads of this kv head, padded to QP rows) while the first gathers fly
+        QC: gl.constexpr = 16
+        for c in gl.static_range(QP // QC):
+            _w2_load_q(Q, Q_STRIDE, q_smem.slice(c * QC, QC), r, head, c * QC, QC, D, GQ, W)
+        fence_async_shared()
+        mbarrier.arrive(q_ready.index(0))
+        _ws_softmax(s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT,
+                    qk_scale, r, head, split, start, end, n_tiles, SPLITS, H, D, GQ, QP, W, NT, BN, OC, LM, RESCALE)
+
+    @gluon.jit
+    def _qsa_pool_union_ws3(
+        Q, k_desc, v_desc, TS, TM, NTOK, NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, Q_STRIDE, SPLITS,
+        H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr, NT: gl.constexpr,
+        RESCALE: gl.constexpr, USE_PDL: gl.constexpr, NS: gl.constexpr, NBV: gl.constexpr,
+    ):
+        BN: gl.constexpr = 128
+        LM: gl.constexpr = 64
+        KC: gl.constexpr = 128
+        OC: gl.constexpr = 16
+
+        k8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        v8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        vb = gl.allocate_shared_memory(gl.bfloat16, [NBV, BN, D], gl.NVMMASharedLayout.get_default_for([BN, D], gl.bfloat16))
+        p_smem = gl.allocate_shared_memory(gl.bfloat16, [BN, QP], gl.NVMMASharedLayout.get_default_for([BN, QP], gl.bfloat16))
+        q_smem = gl.allocate_shared_memory(gl.bfloat16, [QP, D], gl.NVMMASharedLayout.get_default_for([QP, D], gl.bfloat16))
+        a_smem = gl.allocate_shared_memory(gl.float32, [QP], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+        ones_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [LM, BN],
+            gl.NVMMASharedLayout.get_default_for([LM, BN], gl.bfloat16),
+            gl.full([LM, BN], 1.0, gl.bfloat16, gl.BlockedLayout([1, 8], [2, 16], [gl.num_warps(), 1], [1, 0])),
+        )
+        kf_ready = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        kf_empty = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        vf_ready = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        vf_empty = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        v_ready = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        v_empty = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        k_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        k_empty = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        p_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        p_free = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        q_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        s_ready = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
+        for i in gl.static_range(NS):
+            mbarrier.init(kf_ready.index(i), count=1)
+            mbarrier.init(kf_empty.index(i), count=1)
+            mbarrier.init(vf_ready.index(i), count=1)
+            mbarrier.init(vf_empty.index(i), count=1)
+        for i in gl.static_range(NBV):
+            mbarrier.init(v_ready.index(i), count=1)
+            mbarrier.init(v_empty.index(i), count=1)
+        mbarrier.init(k_ready.index(0), count=1)
+        mbarrier.init(k_empty.index(0), count=1)
+        mbarrier.init(p_ready.index(0), count=1)
+        mbarrier.init(p_free.index(0), count=1)
+        mbarrier.init(q_ready.index(0), count=1)
+        for i in gl.static_range(2):
+            mbarrier.init(s_ready.index(i), count=1)
+        k_tmem = allocate_tensor_memory(gl.bfloat16, [BN, D], TensorMemoryLayout((BN, KC), col_stride=1))
+        s_tmem = allocate_tensor_memory(gl.float32, [2, BN, QP], TensorMemoryLayout((BN, QP), col_stride=1))
+        o_tmem = allocate_tensor_memory(gl.float32, [D, QP], TensorMemoryLayout((BN, QP), col_stride=1))
+        l_tmem = allocate_tensor_memory(gl.float32, [LM, QP], TensorMemoryLayout((LM, QP), col_stride=1))
+
+        if USE_PDL:
+            triton.language.extra.cuda.gdc_wait()
+        r = gl.program_id(0)
+        head = gl.program_id(1)
+        split = gl.program_id(2)
+        ntok = gl.load(NTOK + r)
+        chunk = gl.cdiv(gl.cdiv(ntok, SPLITS), BN) * BN
+        start = split * chunk
+        end = gl.minimum(start + chunk, ntok)
+        n_tiles = gl.where(end > start, (end - start + BN - 1) // BN, 0)
+
+        gl.warp_specialize(
+            [
+                (_w3_softmax, (Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready,
+                               p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, split, start, end, n_tiles,
+                               SPLITS, H, D, GQ, QP, W, NT, BN, OC, LM, RESCALE)),
+                (_w3_convert, (k8, v8, k_tmem, vb, kf_ready, kf_empty, vf_ready, vf_empty, k_ready, k_empty, v_ready,
+                               v_empty, n_tiles, BN, D, NS, NBV, KC)),
+                (_w3_load, (k_desc, v_desc, TS, TM, k8, v8, kf_ready, kf_empty, vf_ready, vf_empty, r, head, start, end,
+                            n_tiles, NT, D, BN, NS)),
+                (_w3_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready,
+                           v_empty, s_ready, p_ready, p_free, q_ready, n_tiles, NBV)),
+            ],
+            [4, 4, 1],
+            [112, 56, 56],
+        )
+
+    # ---- K6c: ws4 = ws3's pipeline on a balanced one-wave grid ----
+    # The split grid pays a per-CTA fill and drain (pool-row lookup, first gather, first tile's cross-lane max,
+    # epilogue: ~11 us per CTA at B 61 against ~1.4 us per 128-token tile, fitted on splits 1-4) once per wave,
+    # and split 3 at 61 requests runs 1.7 waves. ws4 launches one CTA per SM (or one per (request, kv head) when
+    # there are more of those) and gives request r max(1, ceil(tiles_r / T)) CTAs per kv head, T the smallest
+    # tile cap that fits the grid, so every CTA runs at most T tiles of one (request, kv head) in one wave. Each
+    # CTA writes its partial at slot = CTA; the merge reads each (request, kv head)'s slots SEG0 .. SEG0 + SEGN.
+
+    @gluon.jit
+    def _w4_assign(NTOK, R, G, pid, H: gl.constexpr, BN: gl.constexpr, RP: gl.constexpr):
+        lay: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0])
+        rr = gl.arange(0, RP, lay)
+        real = rr < R
+        e = gl.load(NTOK + rr, mask=real, other=0)
+        nt = gl.cdiv(e, BN)
+        cap = gl.maximum(gl.cdiv(H * gl.sum(nt, 0), G), 1)
+        cnt = H * gl.sum(gl.where(real, gl.maximum(gl.cdiv(nt, cap), 1), 0), 0)
+        while cnt > G:
+            cap = cap + 1
+            cnt = H * gl.sum(gl.where(real, gl.maximum(gl.cdiv(nt, cap), 1), 0), 0)
+        s = gl.where(real, gl.maximum(gl.cdiv(nt, cap), 1), 0)
+        cs = gl.cumsum(s, 0)
+        r0 = gl.sum((H * cs <= pid).to(gl.int32), 0)
+        live = r0 < R
+        r0 = gl.minimum(r0, R - 1)
+        sel = rr == r0
+        sr = gl.maximum(gl.sum(gl.where(sel, s, 0), 0), 1)
+        base = H * gl.sum(gl.where(sel, cs - s, 0), 0)
+        ntr = gl.sum(gl.where(sel, nt, 0), 0)
+        er = gl.sum(gl.where(sel, e, 0), 0)
+        off = pid - base
+        head = gl.minimum(off // sr, H - 1)
+        k = off % sr
+        chunk = gl.cdiv(ntr, sr) * BN
+        start = k * chunk
+        end = gl.minimum(start + chunk, er)
+        n_tiles = gl.where(live & (end > start), (end - start + BN - 1) // BN, 0)
+        return r0, head, k, sr, base, start, end, n_tiles, live
+
+    @gluon.jit
+    def _w4_softmax(Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM,
+                    NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, phead, split, start, end, n_tiles,
+                    H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr,
+                    NT: gl.constexpr, BN: gl.constexpr, OC: gl.constexpr, LM: gl.constexpr, RESCALE: gl.constexpr):
+        QC: gl.constexpr = 16
+        for c in gl.static_range(QP // QC):
+            _w2_load_q(Q, Q_STRIDE, q_smem.slice(c * QC, QC), r, head, c * QC, QC, D, GQ, W)
+        fence_async_shared()
+        mbarrier.arrive(q_ready.index(0))
+        # SPLITS 1 and kv head phead = slot - r * H - split: _ws_softmax writes its partial at slot
+        _ws_softmax(s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT,
+                    qk_scale, r, phead, split, start, end, n_tiles, 1, H, D, GQ, QP, W, NT, BN, OC, LM, RESCALE)
+
+    @gluon.jit
+    def _qsa_pool_union_ws4(
+        Q, k_desc, v_desc, TS, TM, NTOK, NINV, M_OUT, L_OUT, ACC_OUT, SEG0, SEGN, qk_scale, Q_STRIDE, R, G,
+        H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr, NT: gl.constexpr,
+        RESCALE: gl.constexpr, USE_PDL: gl.constexpr, NS: gl.constexpr, NBV: gl.constexpr, RP: gl.constexpr,
+        PIPE: gl.constexpr = 3,
+    ):
+        BN: gl.constexpr = 128
+        LM: gl.constexpr = 64
+        KC: gl.constexpr = 128
+        OC: gl.constexpr = 16
+
+        k8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        v8 = gl.allocate_shared_memory(gl.float8e4nv, [NS, BN, D], k_desc.layout)
+        vb = gl.allocate_shared_memory(gl.bfloat16, [NBV, BN, D], gl.NVMMASharedLayout.get_default_for([BN, D], gl.bfloat16))
+        p_smem = gl.allocate_shared_memory(gl.bfloat16, [BN, QP], gl.NVMMASharedLayout.get_default_for([BN, QP], gl.bfloat16))
+        q_smem = gl.allocate_shared_memory(gl.bfloat16, [QP, D], gl.NVMMASharedLayout.get_default_for([QP, D], gl.bfloat16))
+        a_smem = gl.allocate_shared_memory(gl.float32, [QP], gl.SwizzledSharedLayout(1, 1, 1, [0]))
+        ones_smem = gl.allocate_shared_memory(
+            gl.bfloat16,
+            [LM, BN],
+            gl.NVMMASharedLayout.get_default_for([LM, BN], gl.bfloat16),
+            gl.full([LM, BN], 1.0, gl.bfloat16, gl.BlockedLayout([1, 8], [2, 16], [gl.num_warps(), 1], [1, 0])),
+        )
+        kf_ready = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        kf_empty = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        vf_ready = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        vf_empty = gl.allocate_shared_memory(gl.int64, [NS, 1], mbarrier.MBarrierLayout())
+        v_ready = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        v_empty = gl.allocate_shared_memory(gl.int64, [NBV, 1], mbarrier.MBarrierLayout())
+        k_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        k_empty = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        p_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        p_free = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        q_ready = gl.allocate_shared_memory(gl.int64, [1, 1], mbarrier.MBarrierLayout())
+        s_ready = gl.allocate_shared_memory(gl.int64, [2, 1], mbarrier.MBarrierLayout())
+        for i in gl.static_range(NS):
+            mbarrier.init(kf_ready.index(i), count=1)
+            mbarrier.init(kf_empty.index(i), count=1)
+            mbarrier.init(vf_ready.index(i), count=1)
+            mbarrier.init(vf_empty.index(i), count=1)
+        for i in gl.static_range(NBV):
+            mbarrier.init(v_ready.index(i), count=1)
+            mbarrier.init(v_empty.index(i), count=1)
+        mbarrier.init(k_ready.index(0), count=1)
+        mbarrier.init(k_empty.index(0), count=1)
+        mbarrier.init(p_ready.index(0), count=1)
+        mbarrier.init(p_free.index(0), count=1)
+        mbarrier.init(q_ready.index(0), count=1)
+        for i in gl.static_range(2):
+            mbarrier.init(s_ready.index(i), count=1)
+        k_tmem = allocate_tensor_memory(gl.bfloat16, [BN, D], TensorMemoryLayout((BN, KC), col_stride=1))
+        s_tmem = allocate_tensor_memory(gl.float32, [2, BN, QP], TensorMemoryLayout((BN, QP), col_stride=1))
+        o_tmem = allocate_tensor_memory(gl.float32, [D, QP], TensorMemoryLayout((BN, QP), col_stride=1))
+        l_tmem = allocate_tensor_memory(gl.float32, [LM, QP], TensorMemoryLayout((LM, QP), col_stride=1))
+
+        if USE_PDL:
+            triton.language.extra.cuda.gdc_wait()
+        pid = gl.program_id(0)
+        r, head, split, sr, base, start, end, n_tiles, live = _w4_assign(NTOK, R, G, pid, H, BN, RP)
+        if live & (split == 0):
+            gl.store(SEG0 + r * H + head, base + head * sr)
+            gl.store(SEGN + r * H + head, sr)
+
+        if PIPE == 1:  # _qsa_pool_union_ws's load and convert (one K + V FP8 ring, K and V in tile order)
+            gl.warp_specialize(
+                [
+                    (_w4_softmax, (Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready,
+                                   p_ready, p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head,
+                                   pid - r * H - split, split, start, end, n_tiles, H, D, GQ, QP, W, NT, BN, OC, LM,
+                                   RESCALE)),
+                    (_ws_convert, (k8, v8, k_tmem, vb, kf_ready, kf_empty, k_ready, k_empty, v_ready, v_empty, n_tiles,
+                                   BN, D, NS, NBV, KC)),
+                    (_ws_load, (k_desc, v_desc, TS, TM, k8, v8, kf_ready, kf_empty, r, head, start, end, n_tiles, NT,
+                                D, BN, NS)),
+                    (_w3_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty,
+                               v_ready, v_empty, s_ready, p_ready, p_free, q_ready, n_tiles, NBV)),
+                ],
+                [4, 4, 1],
+                [112, 56, 56],
+            )
+        else:
+            gl.warp_specialize(
+                [
+                    (_w4_softmax, (Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready,
+                                   p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT, qk_scale, r, head, pid - r * H - split, split,
+                                   start, end, n_tiles, H, D, GQ, QP, W, NT, BN, OC, LM, RESCALE)),
+                    (_w3_convert, (k8, v8, k_tmem, vb, kf_ready, kf_empty, vf_ready, vf_empty, k_ready, k_empty, v_ready,
+                                   v_empty, n_tiles, BN, D, NS, NBV, KC)),
+                    (_w3_load, (k_desc, v_desc, TS, TM, k8, v8, kf_ready, kf_empty, vf_ready, vf_empty, r, head, start, end,
+                                n_tiles, NT, D, BN, NS)),
+                    (_w3_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready,
+                               v_empty, s_ready, p_ready, p_free, q_ready, n_tiles, NBV)),
+                ],
+                [4, 4, 1],
+                [112, 56, 56],
+            )
 
     @gluon.jit
     def _ps_convert(k8, v8, k_tmem, vb, f8_ready, f8_empty, k_ready, k_empty, v_ready, v_empty, n_tiles, DBG, pid,
@@ -924,6 +1542,47 @@ def _qsa_pool_union_merge_ps(M_IN, L_IN, ACC_IN, NTOK, SEG0, SEGL, O, O_STRIDE, 
 
 
 @triton.jit
+def _qsa_pool_union_merge_w4(M_IN, L_IN, ACC_IN, SEG0, SEGN, O, O_STRIDE, H: tl.constexpr, D: tl.constexpr,
+                             GQ: tl.constexpr, QP: tl.constexpr, W: tl.constexpr, SB: tl.constexpr,
+                             USE_PDL: tl.constexpr):
+    """kernel 3 (merge) for ws4: each (request, kv head)'s partials at slots SEG0 .. SEG0 + SEGN, in order."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0)
+    qh_all = H * GQ
+    row = pid // qh_all
+    qh = pid % qh_all
+    head = qh // GQ
+    g = (row % W) * GQ + qh % GQ
+    item = row // W * H + head
+    lo = tl.load(SEG0 + item)
+    nseg = tl.load(SEGN + item)
+    s_all = tl.arange(0, SB)
+    d = tl.arange(0, D)
+    mx = tl.full([SB], float("-inf"), tl.float32)
+    for s0 in range(0, nseg, SB):
+        s = s0 + s_all
+        m = tl.load(M_IN + (lo + s) * QP + g, mask=s < nseg, other=float("-inf"))
+        mx = tl.maximum(mx, m)
+    M = tl.max(mx, 0)
+    M = tl.where(M == float("-inf"), 0.0, M)
+    L = tl.zeros([SB], tl.float32)
+    acc = tl.zeros([D], tl.float32)
+    for s0 in range(0, nseg, SB):
+        s = s0 + s_all
+        m = tl.load(M_IN + (lo + s) * QP + g, mask=s < nseg, other=float("-inf"))
+        l = tl.load(L_IN + (lo + s) * QP + g, mask=s < nseg, other=0.0)
+        w = tl.math.exp2(m - M)
+        L += w * l
+        live = (s < nseg) & (m > float("-inf"))
+        a = tl.load(ACC_IN + ((lo + s).to(tl.int64) * QP + g)[:, None] * D + d[None, :], mask=live[:, None], other=0.0)
+        acc += tl.sum(a * w[:, None], 0)
+    Ls = tl.sum(L, 0)
+    out = tl.where(Ls > 0, acc / Ls, 0.0)
+    tl.store(O + row.to(tl.int64) * O_STRIDE + qh * D + d, out.to(O.dtype.element_ty))
+
+
+@triton.jit
 def _qsa_union_tokens_bm(
     IDX, IDX_STRIDE, LENGTH, QPOS, LOC, MAP, MAP_STRIDE, REQ, TS, TM, NTOK, NINV, NIB, PFX, NWMAX,
     IB: tl.constexpr, W: tl.constexpr, RATIO: tl.constexpr, NB: tl.constexpr, NT: tl.constexpr, TB: tl.constexpr,
@@ -1224,9 +1883,43 @@ def _pool_desc(cache):
     return desc
 
 
+def union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
+                     pdl=False):
+    """ws4 (balanced one-wave grid) and its merge over kernel U's lists; writes out [rows, QH * D]."""
+    rows = q3.shape[0]
+    kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
+    qh = q3.shape[1]
+    gq = qh // kv_heads
+    qp = 64
+    dev = q3.device
+    grid = max(_num_sms(dev), kv_heads * requests)
+    m_buf = torch.empty(grid * qp, dtype=torch.float32, device=dev)
+    l_buf = torch.empty(grid * qp, dtype=torch.float32, device=dev)
+    acc_buf = torch.empty(grid * qp * dim, dtype=torch.float32, device=dev)
+    seg = torch.empty(2 * requests * kv_heads, dtype=torch.int32, device=dev)
+    seg0, segn = seg[: requests * kv_heads], seg[requests * kv_heads:]
+    LAST_KERNEL["union_ws4"] = _qsa_pool_union_ws4[(grid,)](
+        q3, _pool_desc(k_cache), _pool_desc(v_cache), tok_slots, tok_masks, ntok, ninv, m_buf, l_buf, acc_buf, seg0,
+        segn, float(scale) * LOG2E, q3.stride(0), requests, grid, kv_heads, dim, gq, qp, width, nt, RESCALE_LOG2,
+        bool(pdl), WS3_NS, WS3_NBV, max(128, triton.next_power_of_2(requests)), WS4_PIPE,
+        num_warps=4,
+        maxnreg=128,
+        **({"launch_pdl": True} if pdl else {}),
+    )
+    _qsa_pool_union_merge_w4[(rows * qh,)](
+        m_buf, l_buf, acc_buf, seg0, segn, out, out.stride(0), kv_heads, dim, gq, qp, width, 4, True,
+        num_warps=2, launch_pdl=True,
+    )
+    return out
+
+
 def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
-                    splits=None, pdl=False):
+                    splits=None, pdl=False, ws2=None, ws3=None, ws4=None):
     """The warp-specialized kernel 2 and kernel 3 (merge) over kernel U's lists; writes out [rows, QH * D]."""
+    # ws4 only where one wave holds every (request, kv head): past that it is the split-1 grid with extra setup
+    if (WS4 if ws4 is None else ws4) and k_cache.shape[1] * requests <= _num_sms(q3.device):
+        return union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale,
+                                nt, pdl=pdl)
     rows = q3.shape[0]
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
     qh = q3.shape[1]
@@ -1239,32 +1932,52 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
     m_buf = torch.empty(nparts * qp, dtype=torch.float32, device=dev)
     l_buf = torch.empty(nparts * qp, dtype=torch.float32, device=dev)
     acc_buf = torch.empty(nparts * qp * dim, dtype=torch.float32, device=dev)
-    LAST_KERNEL["union_ws"] = _qsa_pool_union_ws[(requests, kv_heads, splits)](
-        q3,
-        _pool_desc(k_cache),
-        _pool_desc(v_cache),
-        tok_slots,
-        tok_masks,
-        ntok,
-        ninv,
-        m_buf,
-        l_buf,
-        acc_buf,
-        float(scale) * LOG2E,
-        q3.stride(0),
-        splits,
-        kv_heads,
-        dim,
-        gq,
-        qp,
-        width,
-        nt,
-        RESCALE_LOG2,
-        bool(pdl),
-        num_warps=4,
-        maxnreg=128,
-        **({"launch_pdl": True} if pdl else {}),
-    )
+    qb = width * gq - 32
+    if WS3 if ws3 is None else ws3:
+        LAST_KERNEL["union_ws3"] = _qsa_pool_union_ws3[(requests, kv_heads, splits)](
+            q3, _pool_desc(k_cache), _pool_desc(v_cache), tok_slots, tok_masks, ntok, ninv, m_buf, l_buf, acc_buf,
+            float(scale) * LOG2E, q3.stride(0), splits, kv_heads, dim, gq, qp, width, nt, RESCALE_LOG2, bool(pdl),
+            WS3_NS, WS3_NBV,
+            num_warps=4,
+            maxnreg=128,
+            **({"launch_pdl": True} if pdl else {}),
+        )
+    elif (WS2 if ws2 is None else ws2) and qb in (16, 32):
+        LAST_KERNEL["union_ws2"] = _qsa_pool_union_ws2[(requests, kv_heads, splits)](
+            q3, _pool_desc(k_cache), _pool_desc(v_cache), tok_slots, tok_masks, ntok, ninv, m_buf, l_buf, acc_buf,
+            float(scale) * LOG2E, q3.stride(0), splits, kv_heads, dim, gq, qp, width, nt, RESCALE_LOG2, bool(pdl),
+            32, qb, WS2_NP, WS2_NBV,
+            num_warps=4,
+            maxnreg=128,
+            **({"launch_pdl": True} if pdl else {}),
+        )
+    else:
+        LAST_KERNEL["union_ws"] = _qsa_pool_union_ws[(requests, kv_heads, splits)](
+            q3,
+            _pool_desc(k_cache),
+            _pool_desc(v_cache),
+            tok_slots,
+            tok_masks,
+            ntok,
+            ninv,
+            m_buf,
+            l_buf,
+            acc_buf,
+            float(scale) * LOG2E,
+            q3.stride(0),
+            splits,
+            kv_heads,
+            dim,
+            gq,
+            qp,
+            width,
+            nt,
+            RESCALE_LOG2,
+            bool(pdl),
+            num_warps=4,
+            maxnreg=128,
+            **({"launch_pdl": True} if pdl else {}),
+        )
     sb = min(16, triton.next_power_of_2(splits))
     union._qsa_pool_union_merge[(rows * qh,)](
         m_buf, l_buf, acc_buf, out, out.stride(0), kv_heads, dim, gq, qp, width, splits, sb, True,
