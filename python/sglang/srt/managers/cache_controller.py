@@ -119,24 +119,31 @@ def _note_load_back_host_time(seconds: float, num_tokens: int) -> None:
 # of on the whole stream, so it overlaps forwards launched after it. Before the first insert, or
 # for a controller no radix cache marks, the stock fence.
 _HICACHE_WRITE_BACK_RELEASE_FENCE = _env_flag("SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE")
-# [copies whose release event had completed at submit, still pending, whole-stream fence, releases]
-_release_fence_stats = [0, 0, 0, 0]
-_RELEASE_FENCE_REPORT_EVERY = 1024
+# A post-verify commit (late join) writes only running requests' Mamba state; a copy of these
+# token-indexed pools reads none of it.
+_RELEASE_FENCE_TOKEN_POOLS = (PoolName.KV, PoolName.INDEXER)
+# [copies whose release event had completed at submit, still pending, whole-stream fence, releases,
+#  copies that skipped the post-verify late-join wait]
+_release_fence_stats = [0, 0, 0, 0, 0]
+_RELEASE_FENCE_REPORT_EVERY = 64
 
 
-def _note_release_fence(kind: int) -> None:
+def _note_release_fence(kind: int, pool_transfers=None) -> None:
     stats = _release_fence_stats
     stats[kind] += 1
     copies = stats[0] + stats[1] + stats[2]
     if kind < 3 and (copies == 1 or copies % _RELEASE_FENCE_REPORT_EVERY == 0):
         logger.info(
             "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: %d write-back copies: %d behind a completed "
-            "release event, %d behind a pending one, %d behind the forward stream; %d releases",
+            "release event, %d behind a pending one, %d behind the forward stream, %d without the "
+            "post-verify wait; %d releases%s",
             copies,
             stats[0],
             stats[1],
             stats[2],
+            stats[4],
             stats[3],
+            "" if not pool_transfers else f" (pools {[t.name for t in pool_transfers]})",
         )
 
 
@@ -1179,17 +1186,24 @@ class HiCacheController:
             release_event = self._release_event
             if release_event is not None:
                 self.l2_transfer_engine.device_to_host_stream.wait_event(release_event)
-                _note_release_fence(0 if release_event.query() else 1)
+                _note_release_fence(0 if release_event.query() else 1, pool_transfers)
             else:
                 self.l2_transfer_engine.device_to_host_stream.wait_stream(
                     self.write_fence_stream
                 )
                 if self.release_fence:
                     _note_release_fence(2)
+        else:
+            release_event = None
         # A backup may read state a late-joined post-verify commit still writes.
-        post_verify_late_join.wait(
-            "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
-        )
+        if release_event is not None and all(
+            t.name in _RELEASE_FENCE_TOKEN_POOLS for t in pool_transfers or ()
+        ):
+            _note_release_fence(4)
+        else:
+            post_verify_late_join.wait(
+                "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
+            )
 
         completion = self.l2_transfer_engine.submit_device_to_host(
             self._l2_transfers(host_indices, device_indices, pool_transfers)
