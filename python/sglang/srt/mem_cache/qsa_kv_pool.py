@@ -9,6 +9,7 @@ Qwen3Next-DSA) adds only the flat per-token index-K cache.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import List, Optional
 
@@ -16,6 +17,7 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+from sglang.srt.runtime_context import max_speculative_num_draft_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,21 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
         f"Unsupported --qsa-indexer-dtype {name!r}; expected one of "
         f"{QSA_INDEXER_DTYPE_CHOICES}"
     )
+
+
+def qsa_pending_ring_size(compress_ratio: int) -> int:
+    """Pending-ring rows per request: ``n`` draft rows plus the pending group's up to
+    ``ratio - 1`` older members, in whole groups; up to ``ratio`` draft tokens keep one
+    group. SGLANG_QSA_RING_GROUPS overrides the group count."""
+    groups = int(os.environ.get("SGLANG_QSA_RING_GROUPS", "0"))
+    if groups <= 0:
+        draft_tokens = max_speculative_num_draft_tokens() or 1
+        groups = (
+            1
+            if draft_tokens <= compress_ratio
+            else -(-(draft_tokens + compress_ratio - 1) // compress_ratio)
+        )
+    return groups * compress_ratio
 
 
 class QSATokenToKVPool(HybridLinearKVPool):
@@ -162,15 +179,22 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # only the pending group's members must survive a forward,
+        # addressed as ``req_pool_idx * ring_size + position % ring_size``.
+        # Request slot 0 is never allocated, so rows [0, ring_size) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        self.qsa_ring_size = qsa_pending_ring_size(self.qsa_compress_ratio)
+        if self.qsa_ring_size != self.qsa_compress_ratio:
+            logger.info(
+                "QSA pending ring: %d rows per request (%d groups)",
+                self.qsa_ring_size,
+                self.qsa_ring_size // self.qsa_compress_ratio,
+            )
+        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
@@ -283,7 +307,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_ring_size,
         )
 
     def get_qsa_pending_state_layer_ids(self):

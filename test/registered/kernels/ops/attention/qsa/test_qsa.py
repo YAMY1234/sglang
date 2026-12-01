@@ -18,6 +18,8 @@ from sglang.srt.layers.attention.qsa.kernel import (
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
+    build_group_ring_slots,
+    build_pending_ring_slots,
     build_qsa_row_ranges,
 )
 from sglang.srt.layers.attention.qsa.mqa import (
@@ -486,19 +488,80 @@ def test_qsa_target_verify_rejects_branching_speculation():
         assert "topk=1" in str(exc)
     else:
         raise AssertionError("QSA target verification must reject tree branches")
-    # The pending-group ring keys state by position % ratio: a verify window
-    # wider than the ratio would collide within one forward.
-    try:
+    # The pending ring keys state by position % ring_size: a verify window needs
+    # ring_size >= draft tokens + ratio - 1 rows, or it overwrites pending members.
+    for ring_size, widest in ((4, 4), (8, 5), (12, 9)):
+        backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=ring_size)
         backend._require_chain_speculation(
-            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
+            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=widest)
         )
-    except NotImplementedError as exc:
-        assert "compress ratio" in str(exc)
-    else:
-        raise AssertionError("QSA must reject draft windows wider than the ratio")
-    backend._require_chain_speculation(
-        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=4)
-    )
+        try:
+            backend._require_chain_speculation(
+                ForwardMode.TARGET_VERIFY,
+                SimpleNamespace(topk=1, draft_token_num=widest + 1),
+            )
+        except NotImplementedError as exc:
+            assert "compress ratio" in str(exc)
+        else:
+            raise AssertionError("QSA must reject draft windows wider than the ring")
+
+
+def test_qsa_pending_ring_size_covers_draft_window(monkeypatch):
+    from sglang.srt.mem_cache import qsa_kv_pool
+
+    monkeypatch.delenv("SGLANG_QSA_RING_GROUPS", raising=False)
+    expected = {1: 4, 2: 4, 4: 4, 5: 8, 6: 12, 8: 12, 9: 12, 10: 16}
+    for draft_tokens, rows in expected.items():
+        monkeypatch.setattr(
+            qsa_kv_pool, "max_speculative_num_draft_tokens", lambda: draft_tokens
+        )
+        assert qsa_kv_pool.qsa_pending_ring_size(4) == rows, draft_tokens
+    monkeypatch.setenv("SGLANG_QSA_RING_GROUPS", "2")
+    assert qsa_kv_pool.qsa_pending_ring_size(4) == 8
+
+
+@pytest.mark.parametrize("draft_tokens", [5, 6, 8])
+def test_qsa_multi_group_ring_keeps_pending_members_under_speculation(draft_tokens):
+    """Chain speculation with real ring slots: every verify writes its whole window,
+    compresses its in-window group ends and keeps a random accepted prefix. Every
+    committed group must read its own members, and the pending tail must survive."""
+    ratio = COMPRESS_RATIO
+    ring_size = -(-(draft_tokens + ratio - 1) // ratio) * ratio
+    generator = torch.Generator().manual_seed(draft_tokens)
+    num_requests = 3
+    req_pool = torch.arange(1, num_requests + 1, dtype=torch.int32)
+    ring = torch.full(((num_requests + 1) * ring_size,), -1, dtype=torch.int64)
+    committed = torch.tensor([61, 66, 71])
+    for _ in range(200):
+        rows = torch.arange(num_requests).repeat_interleave(draft_tokens)
+        positions = committed[rows] + torch.arange(draft_tokens).repeat(num_requests)
+        slots = build_pending_ring_slots(
+            token_to_batch_idx=torch.arange(rows.numel(), dtype=torch.int32),
+            req_pool_indices=req_pool[rows],
+            sequence_lengths=(positions + 1).to(torch.int32),
+            logical_positions=positions,
+            compress_ratio=ratio,
+            ring_size=ring_size,
+            is_extend=False,
+        )
+        ring[slots] = positions
+        ends = (positions + 1) % ratio == 0
+        accepted = torch.randint(1, draft_tokens + 1, (num_requests,), generator=generator)
+        kept = positions < committed[rows] + accepted[rows]
+        group_slots = build_group_ring_slots(
+            req_pool_indices=req_pool[rows],
+            group_end_positions=positions[ends & kept],
+            sequence_ids=torch.arange(rows.numel())[ends & kept],
+            compress_ratio=ratio,
+            ring_size=ring_size,
+        )
+        members = positions[ends & kept][:, None] - torch.arange(ratio - 1, -1, -1)
+        assert torch.equal(ring[group_slots], members)
+        committed = committed + accepted
+        for request in range(num_requests):
+            tail = torch.arange(committed[request] // ratio * ratio, committed[request])
+            tail_slots = (request + 1) * ring_size + tail % ring_size
+            assert torch.equal(ring[tail_slots], tail)
 
 
 def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
@@ -866,6 +929,7 @@ class _FakeQSAPool:
     qsa_index_head_dim = 128
     qsa_compressed_page_size = 64
     qsa_compress_ratio = COMPRESS_RATIO
+    qsa_ring_size = COMPRESS_RATIO
     qsa_token_topk = TOKEN_TOPK
     qsa_block_topk = BLOCK_TOPK
 
@@ -995,7 +1059,7 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=4)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
@@ -1346,8 +1410,9 @@ def test_qsa_mtp_step_out_cache_loc_matches_draft_forward_layout():
     assert torch.equal(backend._step_out_cache_loc(fb, 0), flat)
 
 
+@pytest.mark.parametrize("ring_size", [4, 8, 12])
 @pytest.mark.parametrize("max_pages", [32, 129, 2048, 8193])
-def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
+def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages, ring_size):
     """For decode rows and target-verify fan-out (boundary and non-boundary),
     replay kernels and the host refresh must build identical graph buffers."""
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
@@ -1357,6 +1422,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = ring_size
         # compressed slots per full-KV page (page 64 tokens / ratio 4)
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
@@ -1470,6 +1536,8 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
     run_case(mode=0, bs=4, num_rows=4, seq_lens_list=[255, 256, 257, 512], extend_len=0)
     # Target verify: 2 requests x 3 draft rows, one request crossing a boundary.
     run_case(mode=1, bs=2, num_rows=6, seq_lens_list=[254, 300], extend_len=3)
+    # Target verify: 2 requests x 5 draft rows crossing a boundary at different offsets.
+    run_case(mode=1, bs=2, num_rows=10, seq_lens_list=[253, 302], extend_len=5)
     # Draft extend: ragged per-request rows plus a dummy-tail row.
     run_case(
         mode=2,
@@ -1525,6 +1593,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = ratio
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
 
@@ -1674,7 +1743,9 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
     )
 
     pages, ratio, full_page = 129, 4, 64
-    pool = SimpleNamespace(qsa_compress_ratio=ratio, qsa_compressed_page_size=16)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=ratio, qsa_ring_size=2 * ratio, qsa_compressed_page_size=16
+    )
     table = torch.arange(
         (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
     ).reshape(bs + 2, -1)
