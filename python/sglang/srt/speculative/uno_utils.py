@@ -180,6 +180,7 @@ def _build_sparse_target_support_tensors(
 # vocabulary as S sub-rows (top-k of each), then the top-k of the S*k candidates. The global top-k is inside
 # the union, so the sorted values are bitwise the one-stage call's; ids differ only among exactly tied logits
 # (the one-stage call is deterministic=False there too). S times the CTAs of the one-CTA-per-row kernel.
+# Measured slower than the one-stage call at S 2..32 (VR200, 256-512 rows; k22/README.md sec 3): keep off.
 _K22_SPLIT_TOPK = int(os.environ.get("SGLANG_K22_SPLIT_TOPK", "0") or 0)
 
 
