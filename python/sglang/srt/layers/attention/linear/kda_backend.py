@@ -457,6 +457,25 @@ class KDAKernelDispatcher:
         )
 
 
+# K31HT_KDA_FVR (default off; read once at import; decode with SGLANG_OPT_KDA_PENDING_FOLD=0): the MTP verify in
+# _run_dspark_cutedsl_mtp runs kda_fvr.fvr_try (kda_fvr.py / kda_fvr_t6.cu next to this file: a read-only tensor-core verify at
+# num_spec 5 with the same outputs as fused_kda_decode_mtp_dspark: o, the replay rings and the conv windows); every call it declines
+# (pending fold, another shape or layout, another device, a first call under CUDA graph capture) runs fused_kda_decode_mtp_dspark.
+import os as _k31ht_fvr_os
+
+_K31HT_KDA_FVR = _k31ht_fvr_os.environ.get("K31HT_KDA_FVR", "0").strip() == "1"
+
+
+def _k31ht_fvr_wrap(his):
+    from sglang.srt.layers.attention.linear.kda_fvr import fvr_try
+
+    def fused_kda_decode_mtp_dspark(**kw):
+        o = fvr_try(**kw)
+        return his(**kw) if o is None else o
+
+    return fused_kda_decode_mtp_dspark
+
+
 def ragged_verify_dense_scatter_indices(
     *,
     query_start_loc: torch.Tensor,
@@ -1996,6 +2015,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             onorm_gate = None
 
         a = a.reshape(1, seq_len, h, layer.head_k_dim)
+        if _K31HT_KDA_FVR and not pending_kwargs:
+            fused_kda_decode_mtp_dspark = _k31ht_fvr_wrap(fused_kda_decode_mtp_dspark)
         out = fused_kda_decode_mtp_dspark(
             x_q=x_q,
             x_k=x_k,

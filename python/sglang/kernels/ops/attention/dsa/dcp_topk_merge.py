@@ -174,6 +174,14 @@ def _jit_dcp_topk_merge_pushed_wide_module(num_ranks: int, topk: int, warps_per_
             # bench only: the merges with a per-CTA globaltimer trace
             ("dcp_topk_merge_pushed_wide_traced", f"DcpTopKMergePushedWideKernel<{args}>::run_traced"),
             ("dcp_topk_merge_pushed_owner_traced", f"DcpTopKMergePushedWideKernel<{args}>::run_owner_traced"),
+            # owner merge v2 (SGLANG_DCP4_PUSH_OWNER_MERGE_V2), its bench trace and its unit-test mutants
+            ("dcp_topk_merge_pushed_owner2", f"DcpTopKMergePushedWideKernel<{args}>::run_owner2"),
+            ("dcp_topk_merge_pushed_owner2_traced", f"DcpTopKMergePushedWideKernel<{args}>::run_owner2_traced"),
+            ("dcp_topk_merge_pushed_owner2_mutant", f"DcpTopKMergePushedWideKernel<{args}>::run_owner2_mutant"),
+            # owner merge v4 (SGLANG_DCP4_PUSH_OWNER_MERGE_V4 on top of V2), its bench trace and its unit-test mutants
+            ("dcp_topk_merge_pushed_owner4", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4"),
+            ("dcp_topk_merge_pushed_owner4_traced", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4_traced"),
+            ("dcp_topk_merge_pushed_owner4_mutant", f"DcpTopKMergePushedWideKernel<{args}>::run_owner4_mutant"),
         ],
     )
 
@@ -197,6 +205,8 @@ def dcp_topk_merge_pushed(
     stats: Optional[torch.Tensor] = None,
     warps_per_rank: int = 0,
     owner_mc: Optional[int] = None,
+    owner_v2: bool = False,
+    owner_v4: bool = False,
 ) -> None:
     """``dcp_topk_merge`` for candidates the local top-k already pushed
     (``topk_transform_candidates_dcp_push`` with the same ``buffer``,
@@ -212,7 +222,9 @@ def dcp_topk_merge_pushed(
     only): the merge with that many warps per rank instead of one, same outputs.
     ``owner_mc`` (with ``warps_per_rank`` > 0): the push went only to each row's owner
     (``topk_transform_candidates_dcp_push`` ``owner_peers``); the buffer's multicast address,
-    for the owners' t*. Same outputs.
+    for the owners' t*. Same outputs. ``owner_v2`` (with ``owner_mc``): owner merge v2 (page-table slots
+    gathered off the t* path, tight t* poll), same outputs. ``owner_v4`` (with ``owner_v2``): owner merge v4
+    (the owner block's gather shared by all of its threads after the t* publish), same outputs.
     """
     num_ranks = peer_ptrs.shape[0]
     topk = out_slots.shape[1]
@@ -222,7 +234,10 @@ def dcp_topk_merge_pushed(
         module = _jit_dcp_topk_merge_pushed_wide_module(num_ranks, topk, warps_per_rank)
         run = module.dcp_topk_merge_pushed_wide
         if owner_mc is not None:
-            owner = module.dcp_topk_merge_pushed_owner
+            if owner_v2:
+                owner = module.dcp_topk_merge_pushed_owner4 if owner_v4 else module.dcp_topk_merge_pushed_owner2
+            else:
+                owner = module.dcp_topk_merge_pushed_owner
             run = lambda *args: owner(*args, owner_mc)  # noqa: E731
     else:
         if owner_mc is not None:

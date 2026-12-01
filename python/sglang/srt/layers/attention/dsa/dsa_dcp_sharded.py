@@ -30,6 +30,7 @@ decode rows instead merge in one kernel (``DcpTopKMerge``).
 from collections import OrderedDict
 from functools import partial
 from itertools import accumulate
+import os
 from typing import Callable, Optional
 
 import torch
@@ -277,6 +278,15 @@ class DcpTopKMerge:
                 f"DSA DCP4 push merge: owner mode, each row's candidates only to rank row % {world} "
                 f"(up to {self.owner_slots + self.owner_slots // (world - 1)} rows; SGLANG_DCP4_PUSH_OWNER_MERGE)"
             )
+        # owner merge v2 (default off): page-table slots gathered off the t* path and a tight t* poll; same outputs
+        self.owner_v2 = self.owner_merge and os.environ.get("SGLANG_DCP4_PUSH_OWNER_MERGE_V2", "0") == "1"
+        if self.owner_v2:
+            print_info_once("DSA DCP4 push merge: owner merge v2 on (SGLANG_DCP4_PUSH_OWNER_MERGE_V2=1)")
+        # owner merge v4 (default off, on top of v2): the owner block's page-table gather shared by all of its threads after
+        # the t* publish; same outputs
+        self.owner_v4 = self.owner_v2 and os.environ.get("SGLANG_DCP4_PUSH_OWNER_MERGE_V4", "0") == "1"
+        if self.owner_v4:
+            print_info_once("DSA DCP4 push merge: owner merge v4 on (SGLANG_DCP4_PUSH_OWNER_MERGE_V4=1)")
         if world not in worlds or topk != 2048:
             print_info_once(
                 "DSA DCP top-k merge off: it needs 8 or 16 ranks and top-k 2048"
@@ -471,6 +481,8 @@ class DcpTopKMerge:
             stats=self.stats,
             warps_per_rank=self.merge_warps,
             owner_mc=self.multicast_ptr if owner else None,
+            owner_v2=self.owner_v2,
+            owner_v4=self.owner_v4,
         )
         return local, lengths
 
