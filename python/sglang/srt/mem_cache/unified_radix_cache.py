@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.cache_residency import (
     CacheResidency,
+    EvictCounters,
     SubagentEvictFirstTracker,
 )
 from sglang.srt.mem_cache.common import RetractionBackup, _req_radix_key
@@ -230,6 +231,7 @@ class UnifiedRadixCache(BasePrefixCache):
     _keep_backed_mamba_states = False
     _batched_write_back_eviction = False
     _subagents: Optional[SubagentEvictFirstTracker] = None
+    _counters: Optional[EvictCounters] = None
     # Durations of write-back copies acknowledged on submit, observed once they land.
     _wb_pending_timings: Optional[_write_back_order.PendingTimings] = None
 
@@ -663,11 +665,15 @@ class UnifiedRadixCache(BasePrefixCache):
     def _init_cache_residency(self) -> None:
         """Read the opt-in residency switches; see cache_residency.py."""
         self._residency = CacheResidency(
-            tree_core=self.tree_core, is_write_back=self.is_write_back
+            tree_core=self.tree_core,
+            is_write_back=self.is_write_back,
+            state_component=self.slot_id(TREE_STATE),
+            page_size=self.page_size,
         )
         self._keep_backed_mamba_states = self._residency.keep_backed_mamba_states
         self._batched_write_back_eviction = self._residency.batched_write_back_eviction
         self._subagents = self._residency.subagents
+        self._counters = self._residency.counters
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
@@ -694,7 +700,10 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
-        return self._match_tree(params)
+        result = self._match_tree(params)
+        if self._counters is not None and params.req is not None:
+            self._counters.on_match(params.req, result)
+        return result
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:
@@ -1601,6 +1610,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
         if self._subagents is not None:
             self._subagents.on_release(req)
+        if self._counters is not None:
+            self._counters.on_release(req)
         if checkpointed:
             return
         for comp in self._components_tuple:
@@ -1959,6 +1970,8 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        if self._counters is not None:
+            self._counters.on_host_eviction(component_type, result.tracker)
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
