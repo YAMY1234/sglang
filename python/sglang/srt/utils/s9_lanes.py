@@ -630,6 +630,72 @@ def _patch_input_pool():
     as_b(E.EagerRunner)
 
 
+class LaneKeyedDict(dict):
+    """A module-level scratch / workspace cache keyed additionally by the current lane: one buffer per lane, so the
+    two lanes' concurrent kernels never share a scratch. Graphs captured on a lane keep that lane's buffer."""
+
+    def _k(self, k):
+        return (current_lane(), k)
+
+    def __contains__(self, k):
+        return dict.__contains__(self, self._k(k))
+
+    def __getitem__(self, k):
+        return dict.__getitem__(self, self._k(k))
+
+    def __setitem__(self, k, v):
+        dict.__setitem__(self, self._k(k), v)
+
+    def __delitem__(self, k):
+        dict.__delitem__(self, self._k(k))
+
+    def get(self, k, default=None):
+        return dict.get(self, self._k(k), default)
+
+    def setdefault(self, k, default=None):
+        return dict.setdefault(self, self._k(k), default)
+
+    def pop(self, k, *default):
+        return dict.pop(self, self._k(k), *default)
+
+
+# (module, attribute) of process-wide scratch caches both lanes' kernels use (S9d audit, audit_shared_scratch.md)
+_LANE_CACHES = (
+    ("sglang.srt.layers.bf16_gemm_pins", "_runners"),       # cuBLASLt pinned GEMMs: runner closes over its workspace
+    ("sglang.srt.layers.bf16_gemm_pins", "_workspaces"),    # split-K workspace per (device, n, k)
+    ("sglang.kernels.ops.gemm.hc_mix_splitk", "_scratch_cache"),
+    ("sglang.kernels.ops.gemm.hc_mix_splitk", "_wide_scratch_cache"),
+    ("sglang.kernels.ops.elementwise.hc_combine", "_partials_cache"),
+)
+
+
+def _patch_lane_caches():
+    import importlib
+
+    done = []
+    for mod, attr in _LANE_CACHES:
+        try:
+            m = importlib.import_module(mod)
+        except Exception as e:  # noqa: BLE001
+            _log(f"lane cache {mod}.{attr} not patched {e!r}")
+            continue
+        cur = getattr(m, attr, None)
+        if isinstance(cur, dict) and not isinstance(cur, LaneKeyedDict):
+            assert not cur, f"{mod}.{attr} already filled before the lanes were installed"
+            setattr(m, attr, LaneKeyedDict())
+            done.append(f"{mod.rsplit('.', 1)[-1]}.{attr}")
+    # The prefill graphs' eager logits tail wrote into the process-wide GraphSharedOutput buffer that the decode
+    # graphs also write and read: the prefill lane allocates its logits per call instead.
+    try:
+        from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as P
+
+        P.PrefillCudaGraphRunner._next_token_logits_buffer = lambda self, rows: None
+        done.append("prefill logits -> per call")
+    except Exception as e:  # noqa: BLE001
+        _log(f"prefill logits buffer not patched {e!r}")
+    _log(f"per-lane scratch: {done}")
+
+
 def input_pool_report() -> str:
     k = getattr(S, "pool_keys", None)
     if not k:
@@ -646,6 +712,7 @@ def install() -> None:
     _install_torch()
     _patch_graph_runners()
     _patch_input_pool()
+    _patch_lane_caches()
     if report_sm() is not None:
         _patch_qsa()
     else:
