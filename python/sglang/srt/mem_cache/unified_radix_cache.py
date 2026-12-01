@@ -1405,12 +1405,13 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> DecLockRefResult:
         if self.disable:
             return DecLockRefResult()
-        self._note_release()
         return self.tree_core.dec_lock_ref(node_id, params, skip_swa)
 
     def _note_release(self) -> None:
-        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE (cache_controller.py): rows that become
-        evictable here were last written by the forwards already enqueued."""
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE (cache_controller.py): an insert hands rows
+        to the tree; only forwards already enqueued can still write them (a finished request's
+        last token, an in-flight chunk). Later forwards only read tree rows, and a lock / unlock
+        adds no writer, so the event at the latest insert covers every write-back victim."""
         cc = self.cache_controller
         if cc is not None and cc.release_fence and self.buffer_pipeline is None:
             cc.note_release()
@@ -1433,7 +1434,6 @@ class UnifiedRadixCache(BasePrefixCache):
         """Release the SWA part of ``lock`` early, once."""
         if self.disable or lock is None or lock.swa_released:
             return
-        self._note_release()
         result = self.tree_core.dec_swa_lock_only(lock.node, lock.receipt)
         self._apply_eviction_result(result)
         lock.swa_released = True

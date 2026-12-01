@@ -113,11 +113,11 @@ def _note_load_back_host_time(seconds: float, num_tokens: int) -> None:
         stats[0], stats[1], stats[2] = 0, 0.0, 0.0
 
 
-# Default off: SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE. A write-back copy reads rows that became
-# evictable at a release (radix insert / unlock); only forwards already enqueued on the forward
-# stream at that release can still write them. The copy waits on an event recorded there at the
-# latest release (note_release) instead of on the whole stream, so it overlaps forwards launched
-# after it. Before the first release, or for a controller no radix cache marks, the stock fence.
+# Default off: SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE. A write-back copy reads rows the radix tree
+# got at an insert; only forwards already enqueued on the forward stream at that insert can still
+# write them. The copy waits on an event recorded there at the latest insert (note_release) instead
+# of on the whole stream, so it overlaps forwards launched after it. Before the first insert, or
+# for a controller no radix cache marks, the stock fence.
 _HICACHE_WRITE_BACK_RELEASE_FENCE = _env_flag("SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE")
 # [copies whose release event had completed at submit, still pending, whole-stream fence, releases]
 _release_fence_stats = [0, 0, 0, 0]
@@ -1154,8 +1154,8 @@ class HiCacheController:
         return host_indices
 
     def note_release(self) -> None:
-        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: rows that become evictable now were last
-        written by forwards already enqueued on the forward stream; mark that point."""
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: rows the radix tree gets now are written
+        only by forwards already enqueued on the forward stream; mark that point."""
         if self.write_fence_stream is None:
             return
         event = torch.cuda.Event()
