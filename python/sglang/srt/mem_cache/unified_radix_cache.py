@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.cache_residency import (
     CacheResidency,
     SubagentEvictFirstTracker,
 )
-from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.common import RetractionBackup, _req_radix_key
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -110,6 +110,7 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
 )
+from sglang.srt.mem_cache import hicache_kvz_host
 from sglang.srt.mem_cache import write_back_order as _write_back_order
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
@@ -481,6 +482,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
+        # SGLANG_HICACHE_KVZ_DEFER: rid -> (when its admission was first held back, the
+        # anchor of its hit, the hit's host pages, the pool's fills_done at the last check).
+        self._kvz_deferred: dict[str, tuple] = {}
+        # SGLANG_HICACHE_KVZ_AHEAD: rid -> (anchor, host pages) of a hit already prefetched.
+        self._kvz_ahead: dict[str, tuple] = {}
+        self._kvz_swept = time.monotonic()
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -697,6 +704,123 @@ class UnifiedRadixCache(BasePrefixCache):
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
         return self._finalize_match_result(params, result)
+
+    def kvz_load_ready(self, req: Req) -> bool:
+        """SGLANG_HICACHE_KVZ_DEFER, before admission: False keeps req in the waiting
+        queue while its host hit decompresses in the background, for up to DEFER_MS;
+        then it is admitted and start_loading waits for the rest. The hit's pages are
+        looked up once per anchor; a held request is checked again only after a
+        decompression batch has landed (one comparison otherwise)."""
+        kvz_host = self.cache_controller.kvz_host
+        if kvz_host is None or req.host_hit_length <= 0:
+            return True
+        t = kvz_host.sched_enter()
+        ready = self._kvz_load_ready(kvz_host, req)
+        kvz_host.sched_exit("gate", t)
+        return ready
+
+    def _kvz_load_ready(self, kvz_host, req: Req) -> bool:
+        now = time.monotonic()
+        node = req.best_match_node
+        held = self._kvz_deferred.get(req.rid)
+        t0 = held[0] if held is not None else None
+        st = kvz_host.stats
+        memo = True
+        if held is not None and held[1] == node:
+            if (
+                held[3] == kvz_host.fills_done
+                and (now - t0) * 1e3 < hicache_kvz_host.DEFER_MS
+            ):
+                st["defer_rounds"] += 1
+                return False
+            pages = held[2]
+        else:
+            ahead = self._kvz_ahead.get(req.rid)
+            if ahead is not None and ahead[0] == node:
+                pages = ahead[1]
+            else:
+                kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+                pages = kvz_host.pages_of(kv_xfer.host_indices)
+                memo = False
+        fills = kvz_host.fills_done
+        ready = kvz_host.load_ready(pages)
+        if ready and memo:
+            # the anchor is the same, but its path's host span can have grown since
+            kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+            fresh = kvz_host.pages_of(kv_xfer.host_indices)
+            if len(fresh) != len(pages) or (fresh != pages).any():
+                st["gate_stale"] += 1
+                pages = fresh
+                ready = kvz_host.load_ready(pages)
+        if not ready:
+            if t0 is None:
+                t0 = now
+                st["defer_reqs"] += 1
+            if (now - t0) * 1e3 < hicache_kvz_host.DEFER_MS:
+                self._kvz_deferred[req.rid] = (t0, node, pages, fills)
+                st["defer_rounds"] += 1
+                return False
+        self._kvz_ahead.pop(req.rid, None)
+        if t0 is not None:
+            self._kvz_deferred.pop(req.rid, None)
+            st["defer_ready" if ready else "defer_timeouts"] += 1
+            st["defer_wait_us"] += int((now - t0) * 1e6)
+            kvz_host.record_defer((now - t0) * 1e3)
+        if now - self._kvz_swept > 10:
+            # requests aborted while deferred or prefetched
+            self._kvz_swept = now
+            for rid in [r for r, h in self._kvz_deferred.items() if now - h[0] > 60]:
+                del self._kvz_deferred[rid]
+            if len(self._kvz_ahead) > 4096:
+                self._kvz_ahead.clear()
+        return True
+
+    def kvz_prefetch_ahead(self, waiting_queue: list[Req], matched) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD, at an admission pass after the queue is sorted: start
+        decompressing the host hits of the first AHEAD waiting requests whose prefix
+        ``matched(req)`` this pass, once per hit, so that the gate finds them in the ring.
+        Bounded per pass by AHEAD lookups and the pool's prefetch budget."""
+        kvz_host = self.cache_controller.kvz_host
+        if kvz_host is None or not hicache_kvz_host.AHEAD:
+            return
+        t = kvz_host.sched_enter()
+        n = 0
+        for req in waiting_queue[: 4 * hicache_kvz_host.AHEAD]:
+            if req.host_hit_length <= 0 or not matched(req):
+                continue
+            n += 1
+            if n > hicache_kvz_host.AHEAD:
+                break
+            node = req.best_match_node
+            ahead = self._kvz_ahead.get(req.rid)
+            if (ahead is not None and ahead[0] == node) or req.rid in self._kvz_deferred:
+                continue
+            kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+            pages = kvz_host.pages_of(kv_xfer.host_indices)
+            self._kvz_ahead[req.rid] = (node, pages)
+            kvz_host.stats["ahead_reqs"] += 1
+            kvz_host.prefetch(pages)
+        kvz_host.sched_exit("ahead", t)
+
+    def kvz_prefetch_arrival(self, req: Req) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD, as req enters the waiting queue: start decompressing its
+        host hit. SPF sorts a host hit to the head of the queue in the pass that first matches
+        it, so the admission pass would find it still compressed. The match is not adopted
+        (req's prefix fields stay unset), so the policy orders the queue as without kvz."""
+        kvz_host = self.cache_controller.kvz_host
+        if kvz_host is None or not hicache_kvz_host.AHEAD:
+            return
+        t = kvz_host.sched_enter()
+        key = _req_radix_key(self, req, req.origin_input_ids + req.output_ids)
+        result = self._match_tree(MatchPrefixParams(key=key))
+        if result.host_hit_length > 0:
+            node = result.best_match_node
+            kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+            pages = kvz_host.pages_of(kv_xfer.host_indices)
+            self._kvz_ahead[req.rid] = (node, pages)
+            kvz_host.stats["arrival_reqs"] += 1
+            kvz_host.prefetch(pages)
+        kvz_host.sched_exit("arrival", t)
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult
@@ -2190,10 +2314,21 @@ class UnifiedRadixCache(BasePrefixCache):
             or anchor_entry.host_evict_fn is None
         ):
             host_avail = self.cache_controller.mem_pool_host.available_size()
-            if host_avail < kv_tokens:
+            kvz_host = self.cache_controller.kvz_host if hicache_kvz_host.ENABLED else None
+            t = kvz_host.sched_enter() if kvz_host is not None else None
+            while host_avail < kv_tokens:
                 needed = kv_tokens - host_avail
                 if self.evict_host(needed) < needed:
+                    if kvz_host is not None:
+                        kvz_host.sched_exit("evict", t, total=False)
                     return None
+                if kvz_host is None:
+                    break
+                # An evicted compressed page frees only its compressed bytes.
+                kvz_host.stats["evict_rounds"] += 1
+                host_avail = self.cache_controller.mem_pool_host.available_size()
+            if kvz_host is not None:
+                kvz_host.sched_exit("evict", t, total=False)
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         # Preserve the ordinary controller API when no shard owner is present.

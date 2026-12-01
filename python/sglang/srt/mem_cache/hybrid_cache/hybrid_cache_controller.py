@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
     count_pool_hits,
 )
+from sglang.srt.mem_cache import hicache_kvz_host
 from sglang.srt.mem_cache import write_back_order as _write_back_order
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
@@ -270,6 +271,13 @@ class HybridCacheController(BaseHiCacheController):
             self.layer_done_counter = LayerDoneCounter(self.transfer_layer_id_max)
 
         self.storage_host_pool = mem_pool_host.anchor_entry.host_pool
+        self.kvz_host = hicache_kvz_host.kvz_host_pool(mem_pool_host)
+        if (
+            self.kvz_host is not None
+            and torch.distributed.get_world_size(group=tp_group) > 1
+        ):
+            # A load the ring refuses is skipped on this rank only.
+            raise NotImplementedError(f"{hicache_kvz_host.ENV}: needs TP size 1")
         if startup_storage_backend is not None:
             self.attach_storage_backend(
                 storage_backend=startup_storage_backend,
@@ -1063,6 +1071,9 @@ class HybridCacheController(BaseHiCacheController):
         destination rows)."""
         need_load_kv = host_indices.numel() > 0
         caller_owned = device_indices is not None
+        kvz_host = self.kvz_host if hicache_kvz_host.ENABLED and need_load_kv else None
+        if kvz_host is not None and not kvz_host.prepare_load(host_indices):
+            return None
 
         full_allocator = getattr(
             self.mem_pool_device_allocator,
@@ -1084,6 +1095,8 @@ class HybridCacheController(BaseHiCacheController):
             else:
                 device_indices = full_allocator.alloc(len(host_indices))
             if device_indices is None:
+                if kvz_host is not None:
+                    kvz_host.cancel_load()
                 return None
 
         pool_transfers = self._resolve_device_transfers(
@@ -1096,6 +1109,8 @@ class HybridCacheController(BaseHiCacheController):
         if pool_transfers is None and extra_pools:
             if need_load_kv and not caller_owned:
                 full_allocator.free(device_indices)
+            if kvz_host is not None:
+                kvz_host.cancel_load()
             return None
 
         self.load_queue.append(

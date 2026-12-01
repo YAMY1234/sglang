@@ -670,6 +670,19 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def kvz_load_ready(self, req: Req) -> bool:
+        """SGLANG_HICACHE_KVZ_DEFER: whether req's host hit loads without waiting for a
+        decompression; caches without the compressed host pool never wait."""
+        return True
+
+    def kvz_prefetch_ahead(self, waiting_queue: Sequence[Req], matched) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD: start decompressing the host hits of the head of the
+        sorted waiting queue; nothing to do without the compressed host pool."""
+
+    def kvz_prefetch_arrival(self, req: Req) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD: start decompressing a newly queued request's host hit;
+        nothing to do without the compressed host pool."""
+
     def ready_to_load_host_cache(self) -> Any:
         """
         Notify the cache controller to start the KV cache loading

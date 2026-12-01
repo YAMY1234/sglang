@@ -307,7 +307,7 @@ from sglang.srt.managers.utils import (
     is_health_check_generate_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache import hicache_kvz_host, kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
@@ -3637,6 +3637,16 @@ class Scheduler(
             )
         self._prefetch_kvcache(req, storage_hit_end)
 
+    def _release_unadmitted_match(self, req: Req) -> None:
+        """A matched request left in the waiting queue this round:
+        init_next_round_input() may stage deferred Mamba COW/clear metadata."""
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        if req.kv.holds_mamba and not getattr(req, "session", None):
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
+
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""
         previous_match_len = req.storage_prefetch_last_match_len
@@ -3704,6 +3714,8 @@ class Scheduler(
                 self._release_aborted_request(req)
                 return
             self._prefetch_kvcache(req)
+            if hicache_kvz_host.ENABLED and hicache_kvz_host.DEFER:
+                self.tree_cache.kvz_prefetch_arrival(req)
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
@@ -4359,6 +4371,11 @@ class Scheduler(
             ),
         )
 
+        if hicache_kvz_host.ENABLED and hicache_kvz_host.DEFER:
+            self.tree_cache.kvz_prefetch_ahead(
+                self.waiting_queue, self.policy.matched_this_round
+            )
+
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -4427,6 +4444,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        kvz_deferred = 0
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4494,6 +4512,17 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            if (
+                hicache_kvz_host.ENABLED
+                and hicache_kvz_host.DEFER
+                and not self.tree_cache.kvz_load_ready(req)
+            ):
+                self._release_unadmitted_match(req)
+                kvz_deferred += 1
+                # bounds the gate's work per round by a constant, not by the queue
+                if kvz_deferred >= hicache_kvz_host.DEFER_PER_ROUND:
+                    break
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
@@ -4515,14 +4544,7 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    # init_next_round_input() may stage deferred Mamba COW/clear
-                    # metadata before add_one_req() rejects the request.
-                    req.kv.mamba_cow_src_index = None
-                    req.kv.mamba_needs_clear = False
-                    if req.kv.holds_mamba and not getattr(req, "session", None):
-                        kv_storage_of(
-                            self.req_to_token_pool, self.token_to_kv_pool_allocator
-                        ).release_state_slot(req)
+                    self._release_unadmitted_match(req)
                 break
 
         if mamba_allocator is not None:

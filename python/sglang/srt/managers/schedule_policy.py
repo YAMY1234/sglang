@@ -204,6 +204,7 @@ class SchedulePolicy:
         self._spf_match_round = 0
         # rid -> round of its last prefix match in calc_priority
         self._spf_matched: Dict[str, int] = {}
+        self._matched = "none"
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -216,6 +217,21 @@ class SchedulePolicy:
         bootstrap_queue: List[Req] = [],
     ) -> None:
         policy = self._determine_active_policy(waiting_queue)
+        # Which requests' req.best_match_node this pass re-matches (matched_this_round).
+        if isinstance(policy, CacheAwarePolicy):
+            self._matched = (
+                "spf"
+                if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                and self._spf_match_every > 1
+                else "all"
+            )
+        elif (
+            self.tree_cache.supports_fast_match_prefix()
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            self._matched = "all"
+        else:
+            self._matched = "none"
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -355,6 +371,13 @@ class SchedulePolicy:
                 return CacheAgnosticPolicy(policy)
             except ValueError:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
+
+    def matched_this_round(self, req: Req) -> bool:
+        """Whether the last calc_priority re-matched req's prefix (its best_match_node is
+        current)."""
+        if self._matched == "spf":
+            return self._spf_matched.get(req.rid) == self._spf_match_round
+        return self._matched == "all"
 
     def _compute_prefix_matches(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.mem_cache import hicache_kvz_host
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -470,6 +471,8 @@ class HiCacheController:
             mem_pool_device = inner
         self.mem_pool_device = mem_pool_device
         self.mem_pool_host = mem_pool_host
+        # SGLANG_HICACHE_KVZ_HOST's compressed KV host pool, set by the hybrid controller.
+        self.kvz_host = None
         self.storage_host_pool = mem_pool_host
         self.write_policy = write_policy
         self.page_size = page_size
@@ -1291,6 +1294,10 @@ class HiCacheController:
         )
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
+        kvz_host = self.kvz_host if hicache_kvz_host.ENABLED else None
+        if kvz_host is not None:
+            # The KV copies read the compressed pool's pinned ring pages, not its slots.
+            op.host_indices = kvz_host.wait_load_ready(op.host_indices)
         # The switch off keeps the stock call (and test doubles that only stub it).
         host_indices, device_indices, pool_transfers = (
             self._move_load_op_indices
@@ -1328,6 +1335,8 @@ class HiCacheController:
             ),
             transfer_layer_id_max=self.transfer_layer_id_max,
         )
+        if kvz_host is not None:
+            kvz_host.loaded(completion.finish_event)
 
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(
             (id(self), "load"), completion.finish_event

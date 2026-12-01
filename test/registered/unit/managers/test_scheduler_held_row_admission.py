@@ -10,6 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.mem_cache import hicache_kvz_host
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.managers.scheduler import Scheduler
@@ -134,6 +135,82 @@ class TestHeldRowAdmission(CustomTestCase):
                 can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
+
+
+class TestKvzDeferredAdmission(CustomTestCase):
+    """SGLANG_HICACHE_KVZ_DEFER: a request whose host hit is still decompressing stays in
+    the waiting queue and the requests behind it are admitted."""
+
+    _scheduler = TestHeldRowAdmission._scheduler
+
+    def _admit(self, defer):
+        held, ready = _Req(holds_row=False), _Req(holds_row=False)
+        for req in (held, ready):
+            req.kv.holds_mamba = False
+            req.kv.mamba_cow_src_index = 7
+            req.kv.mamba_needs_clear = True
+        s = self._scheduler(DisaggregationMode.NULL, [], None, [held, ready])
+        s.tree_cache.kvz_load_ready = Mock(side_effect=lambda req: req is not held)
+        s.tree_cache.kvz_prefetch_ahead = Mock()
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.multiple(hicache_kvz_host, ENABLED=True, DEFER=defer),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+        return built.exception.args[0], s, held, ready
+
+    def test_a_request_still_decompressing_stays_queued(self):
+        can_run_list, s, held, ready = self._admit(defer=True)
+        self.assertEqual(can_run_list, [ready])
+        self.assertEqual(s.waiting_queue, [held])
+        self.assertIsNone(held.kv.mamba_cow_src_index)
+        self.assertFalse(held.kv.mamba_needs_clear)
+        self.assertTrue(ready.kv.mamba_needs_clear)
+
+    def test_the_gate_asks_at_most_defer_per_round_requests(self):
+        # w12a: with ~300 queued requests the scheduler's kvz work per round must not grow
+        # with the queue.
+        waiting = [_Req(holds_row=False) for _ in range(300)]
+        for req in waiting:
+            req.kv.holds_mamba = False
+        s = self._scheduler(DisaggregationMode.NULL, [], None, list(waiting))
+        s.tree_cache.kvz_load_ready = Mock(return_value=False)
+        s.tree_cache.kvz_prefetch_ahead = Mock()
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.multiple(hicache_kvz_host, ENABLED=True, DEFER=True),
+            patch.object(ScheduleBatch, "init_new") as init_new,
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None,
+                running_batch=ScheduleBatch(reqs=[]),
+            )
+        init_new.assert_not_called()
+        self.assertEqual(
+            s.tree_cache.kvz_load_ready.call_count, hicache_kvz_host.DEFER_PER_ROUND
+        )
+        # once per pass, over the sorted queue
+        s.tree_cache.kvz_prefetch_ahead.assert_called_once_with(
+            s.waiting_queue, s.policy.matched_this_round
+        )
+        self.assertEqual(s.waiting_queue, waiting)
+
+    def test_defer_off_admits_without_asking(self):
+        can_run_list, s, held, ready = self._admit(defer=False)
+        self.assertEqual(can_run_list, [held, ready])
+        s.tree_cache.kvz_load_ready.assert_not_called()
+        s.tree_cache.kvz_prefetch_ahead.assert_not_called()
 
 
 if __name__ == "__main__":
