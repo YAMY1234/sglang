@@ -172,7 +172,7 @@ class TailBook:
 class RuntimeTables:
     """``SGLANG_HICACHE_COMPRESS_TABLES=runtime``: the pools start on ``hc.bootstrap_tables()`` (every page stored raw,
     i.e. spilled), the write-backs accumulate per-channel byte histograms of the device rows they back up (GPU), and
-    once ``hc.RUNTIME_PAGES`` KV pages were seen the tables are built (CPU, once) and installed in every pool; pages
+    once ``hc.RUNTIME_PAGES`` (2048) KV pages were seen the tables are built (CPU, once) and installed in every pool; pages
     written before keep decoding as raw. No table file and no state carried across servers."""
 
     MAX_PAGES_PER_OP = 256  # bounds the histogram temporaries (~64 MB per layer buffer)

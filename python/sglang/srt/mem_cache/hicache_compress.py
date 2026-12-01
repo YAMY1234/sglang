@@ -69,7 +69,7 @@ TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 16384)  # 4096 refused la
 ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next prefill waits on the write)
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
 RUNTIME = os.environ.get(TABLES_ENV, "") == RUNTIME_TABLES
-RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 512)
+RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 2048)  # 512: indexer table 0.9 pt worse (C4b ev4)
 for _name, _v in ((SLOT_KV_ENV, SLOT_KV), (SLOT_IDX_ENV, SLOT_IDX)):
     if not 0.1 < _v <= 1.0:
         raise ValueError(f"{_name}={_v}: expected a slot fraction in (0.1, 1]")
