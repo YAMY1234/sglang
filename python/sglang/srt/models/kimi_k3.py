@@ -3407,9 +3407,11 @@ def _layer_gathers_mxfp8(layer, config, layer_idx, sp_collective: bool) -> bool:
             attn.use_full_rank_gate,
             attn._basisb_bfao,
             [
-                accepts_mxfp8_swizzled_input(linear)
-                for linear in (attn.fused_qkvg_proj, attn.b_proj, attn.f_a_proj)
-            ],
+                accepts_mxfp8_swizzled_input(getattr(attn, name, None))
+                for name in ("fused_qkvg_proj", "b_proj", "f_a_proj")
+            ]
+            if attn.use_full_rank_gate
+            else "no full-rank gate",
         )
     return takes
 
@@ -3461,10 +3463,13 @@ def _check_capture_gather(
         dim=-1,
     )
     logger.info(
-        "K31 DFLASH capture gather check: rows=%d width=%d equal=%s",
+        "K31 DFLASH capture gather check: rows=%d width=%d value_equal=%s "
+        "bytes_equal=%s abs_sum=%.6g",
         gathered.shape[0],
         gathered.shape[-1],
         torch.equal(reference, gathered),
+        torch.equal(reference.view(torch.int16), gathered.view(torch.int16)),
+        float(reference.float().abs().sum()),
     )
 
 
@@ -4162,7 +4167,16 @@ class KimiK3LinearModel(nn.Module):
         )
         # Only the mixture is needed by the draft. Keep the bank sharded and
         # return owned storage so a later layer's gather cannot overwrite it.
-        if rows is None or gather_mode == 2:
+        if gather_mode == 2:
+            if rows is not None:
+                return mixed
+            # Full rows are the same on every rank: keep this rank's block so the
+            # single packed gather rebuilds them.
+            group = get_parallel().attn_tp_group
+            shard = mixed.shape[0] // group.world_size
+            assert shard * group.world_size == mixed.shape[0], mixed.shape
+            return mixed[group.rank_in_group * shard : (group.rank_in_group + 1) * shard]
+        if rows is None:
             return mixed
         if gather_mode == 1:
             # K3's SP all-gather may return its reused symmetric buffer: only a

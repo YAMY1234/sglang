@@ -2708,7 +2708,8 @@ class Envs:
     SGLANG_K3_SP_ATTN_RES = EnvBool(False)
     # DFLASH captures on the sharded bank (SGLANG_K3_SP_ATTN_RES): how each capture's mixture is gathered.
     # 0: one NCCL all-gather per capture; 1: K3's SP all-gather per capture (NCCL when it declines);
-    # 2: one NCCL all-gather of all packed captures. Same bytes in every mode.
+    # 2: one NCCL all-gather of all packed captures. Same values in every mode (the SP push
+    # all-gather writes -0.0 for +0.0; modes 0 and 2 are byte-identical).
     SGLANG_K31_DFLASH_CAPTURE_GATHER = EnvInt(0)
     # Eager forwards only: also run mode 0 and log whether the result is equal.
     SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK = EnvBool(False)
