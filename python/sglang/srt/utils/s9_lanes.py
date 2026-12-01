@@ -421,6 +421,51 @@ def _patch_qsa():
             m._num_sms = _num_sms
 
 
+def _patch_max_active_clusters():
+    """CuTe DSL persistent kernels size their grid by the device's max active clusters (occupancy API, whole GPU).
+    On a lane that is a grid wider than the lane: the excess clusters run as a second, mostly idle wave. Scale it by
+    the current stream's lane SMs (K23 lane_sm); compile happens under the lane's stream."""
+    try:
+        from sglang.srt.utils.lane_sm import device_sm_count, lane_sm_count, lane_sm_enabled
+    except Exception:
+        return
+    if not lane_sm_enabled():
+        return
+
+    def cap(n):
+        try:
+            lsm, dsm = lane_sm_count(), device_sm_count()
+            if 0 < lsm < dsm:
+                return max(1, int(n) * lsm // dsm)
+        except Exception:
+            pass
+        return n
+
+    try:
+        import cutlass.utils as cu
+
+        HI = cu.HardwareInfo
+        o = HI.get_max_active_clusters
+
+        def gmac(self, *a, **k):
+            return cap(o(self, *a, **k))
+
+        HI.get_max_active_clusters = gmac
+    except Exception as e:  # noqa: BLE001
+        _log(f"cutlass HardwareInfo not patched {e!r}")
+    try:
+        import flashinfer.cute_dsl.utils as fu
+
+        o2 = fu.get_max_active_clusters
+
+        def g2(*a, **k):
+            return cap(o2(*a, **k))
+
+        fu.get_max_active_clusters = g2
+    except Exception as e:  # noqa: BLE001
+        _log(f"flashinfer get_max_active_clusters not patched {e!r}")
+
+
 def install() -> None:
     """Patch torch / graph runners once per scheduler process (before the model runner is created)."""
     if not ENABLED or S.installed:
@@ -429,7 +474,9 @@ def install() -> None:
     _install_torch()
     _patch_graph_runners()
     if report_sm() is not None:
-        _patch_qsa()  # prototype treatment; with K23's lane_sm (SGLANG_S9_SM_REPORT=none) the kernels ask per lane
+        _patch_qsa()
+    else:
+        _patch_max_active_clusters()  # prototype treatment; with K23's lane_sm (SGLANG_S9_SM_REPORT=none) the kernels ask per lane
     _log(f"installed in pid {os.getpid()}: lanes {_SMS}, SM report {report_sm()}, "
          f"CUDA_DEVICE_MAX_CONNECTIONS={os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')}")
 
