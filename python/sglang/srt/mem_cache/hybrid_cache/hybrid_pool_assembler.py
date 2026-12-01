@@ -382,9 +382,12 @@ def _compressed_host_capacity(
         idx_geom=idx_geom,
         page_size=page_size,
     )
-    stock_tokens = int(
-        kv_share_gb * 1e9 / (sum(kv_pool.get_kv_size_bytes()) / kv_pool.size + idx_layers * item_bytes / page_size)
+    # Stock host bytes per token: K + V of every packed layer (draft included) plus the indexer page rows.
+    stock_bpt = (
+        hicache_compress.KV_BLOCKS * hicache_compress.KV_ROW
+        + idx_layers * item_bytes / page_size
     )
+    stock_tokens = int(kv_share_gb * 1e9 / stock_bpt)
     logger.info(
         "HICACHE_COMPRESS sizing: KV + index share %.2f GB -> %d host pages (%.2fM tokens; stock %.2fM, x%.3f): "
         "KV slot %d B, indexer %s B, %d spill tails",
