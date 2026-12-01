@@ -132,6 +132,7 @@ class TestZstdHostPool(CustomTestCase):
     def _tree(self, pool):
         tree = UnifiedRadixCache.__new__(UnifiedRadixCache)
         tree._kvz_deferred = {}
+        tree._kvz_ahead = {}
         tree._kvz_swept = time.monotonic()
         tree.cache_controller = SimpleNamespace(kvz_host=pool)
         tree.tree_core = mock.Mock()
@@ -416,14 +417,17 @@ class TestZstdHostPool(CustomTestCase):
         event.set()
 
     def test_deferred_admission_counts_ready_and_timeout(self):
-        host = mock.Mock(lock=threading.Lock(), stats=collections.Counter())
+        host = mock.Mock(lock=threading.Lock(), stats=collections.Counter(), fills_done=0)
         tree = self._tree(host)
         tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
         req = mock.Mock(rid="r", host_hit_length=64, best_match_node=5)
         host.load_ready.return_value = False
         with mock.patch.object(kvz, "DEFER_MS", 10_000):
             self.assertFalse(tree.kvz_load_ready(req))
+            # no decompression batch landed since: held without looking at the pages
             self.assertFalse(tree.kvz_load_ready(req))
+            self.assertEqual(host.load_ready.call_count, 1)
+            host.fills_done = 1
             host.load_ready.return_value = True
             self.assertTrue(tree.kvz_load_ready(req))
         # the hit's pages are looked up once while the request waits
@@ -439,7 +443,50 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(tree._kvz_deferred, {})
         req.host_hit_length = 0
         self.assertTrue(tree.kvz_load_ready(req))
-        self.assertEqual(host.load_ready.call_count, 4)
+        self.assertEqual(host.load_ready.call_count, 3)
+        self.assertEqual(host.record_defer.call_count, 2)
+
+    def test_prefetch_ahead_once_per_hit(self):
+        host = mock.Mock(stats=collections.Counter(), fills_done=0)
+        tree = self._tree(host)
+        tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        reqs = [
+            mock.Mock(rid=str(i), host_hit_length=64 * (i % 4 != 1), best_match_node=i)
+            for i in range(8)
+        ]
+        stale = {"2"}
+        matched = lambda r: r.rid not in stale
+        with mock.patch.object(kvz, "AHEAD", 3):
+            tree.kvz_prefetch_ahead(reqs, matched)
+            # request 1 has no host hit and 2 was not matched this pass
+            self.assertEqual(sorted(tree._kvz_ahead), ["0", "3", "4"])
+            self.assertEqual(host.prefetch.call_count, 3)
+            tree.kvz_prefetch_ahead(reqs, matched)
+            self.assertEqual(host.prefetch.call_count, 3)
+            reqs[3].best_match_node = 30
+            stale.clear()
+            tree.kvz_prefetch_ahead(reqs, matched)
+            self.assertEqual(sorted(tree._kvz_ahead), ["0", "2", "3", "4"])
+            self.assertEqual(host.prefetch.call_count, 5)
+            with mock.patch.object(kvz, "AHEAD", 0):
+                tree.kvz_prefetch_ahead(reqs[5:], matched)
+            self.assertEqual(host.prefetch.call_count, 5)
+        # the gate takes a prefetched hit's pages as they are
+        host.load_ready.return_value = True
+        calls = tree.tree_core.build_load_back_spec.call_count
+        self.assertTrue(tree.kvz_load_ready(reqs[0]))
+        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, calls)
+        self.assertNotIn("0", tree._kvz_ahead)
+
+    def test_a_write_back_is_one_job_while_the_ring_has_room(self):
+        pool = self._pool()
+        self._write(pool, DEVICE_PAGES, {})
+        self.assertEqual(pool.stats["write_jobs"], 1)
+        self.assertEqual(pool.sched_calls["write"], 1)
+        self.assertGreater(pool.sched_top_ns, 0)
+        self._drain(pool)
+        self.assertEqual(pool.ring_evt.max(), 0)
+        self.assertEqual(pool._events, {})
 
     def test_the_longest_load_fits_the_ring(self):
         # w12a: a host hit longer than ring - reserve pages was refused at every admission,

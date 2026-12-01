@@ -26,9 +26,11 @@
 from __future__ import annotations
 
 import collections
+import functools
 import itertools
 import logging
 import mmap
+import os
 import queue
 import threading
 import time
@@ -57,11 +59,14 @@ device_module = get_device_module()
 FREE, RESERVED, IN_RING, COMPRESSED = 0, 1, 2, 3
 EMPTY, DIRTY, FILLING, CLEAN = 0, 1, 2, 3
 
-# Pages per write-back chunk: one staging round of the staged kernel.
+# Pages per write-back chunk under back-pressure: one staging round of the staged kernel.
 WRITE_CHUNK_PAGES = 64
 WRITE_RESERVE_PAGES = 4 * WRITE_CHUNK_PAGES
-# Jobs a codec thread takes in one batch call.
-JOB_BATCH = 64
+# Pages per write-back job while the ring has room: one lock round, one copy and one event each.
+WRITE_JOB_PAGES = 512
+# Pages the compression thread takes in one batch call (whole jobs); its ring pages turn CLEAN
+# together, so a larger batch holds them longer (~60 ms at 16 threads).
+COMPRESS_BATCH_PAGES = 1024
 # Decompression job priorities: an admitted load, then a request held back at admission
 # until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER).
 LOAD, DEFERRED = 0, 1
@@ -71,6 +76,22 @@ FILL_CHUNK_PAGES = 128
 # rANS: pages per decompression thread in a batch call (the decoder reuses each context's table
 # across a thread's pages: 16 pages run ~1.5x as fast as 4), ~22 ms per call.
 RANS_FILL_GROUP = 16
+
+
+def _sched(name: str):
+    """A scheduler-thread entry point: its calls and wall time count in the ``sched`` stats."""
+
+    def wrap(fn):
+        @functools.wraps(fn)
+        def timed(self, *args, **kwargs):
+            t0 = self.sched_enter()
+            out = fn(self, *args, **kwargs)
+            self.sched_exit(name, t0)
+            return out
+
+        return timed
+
+    return wrap
 
 
 class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
@@ -157,6 +178,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
     def _allocate_host_buffer(self) -> None:
         if self.dcp_size != 1:
             raise NotImplementedError(f"{kvz.ENV}: needs dcp_size 1")
+        self.sched_ns = collections.Counter()
+        self.sched_calls = collections.Counter()
+        self.sched_top_ns = 0
+        self._sched_depth = 0
+        self._t_first_write = None
         self.frame_bytes = self.page_size * self.get_size_per_token() // 2
         self.max_seg = -(-2 * self.frame_bytes // self.seg_bytes)
         self.n_seg = int(self.page_num * self.max_seg / self.ratio_cap)
@@ -237,7 +263,13 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.ring_gen = np.zeros(r, np.int32)
             self.ring_pin = np.zeros(r, np.int32)
             self.ring_used = np.zeros(r, np.int64)
-            self.ring_event = [None] * r
+            # id of the D2H event of a DIRTY ring page's write, in _events; 0 when none
+            self.ring_evt = np.zeros(r, np.int64)
+            self._events: dict = {}
+            self._event_seq = 0
+            self.fills_done = 0
+            self._defer_ms = np.zeros(1 << 12, np.float32)
+            self._n_defer = 0
             self._tick = 0
             self._load_pins: collections.deque = collections.deque()
             self._prepared: list = []
@@ -249,6 +281,22 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._ratios = np.zeros(1 << 16, np.float32)
             self._n_ratios = 0
 
+    # ------------------------------------------------------------ scheduler-thread time
+    def sched_enter(self) -> int:
+        self._sched_depth += 1
+        return time.perf_counter_ns()
+
+    def sched_exit(self, name: str, t0: int, total: bool = True) -> None:
+        """Close a ``sched_enter``: name's calls and time; only an outermost entry counts in the
+        total (``total=False`` for one shown apart, such as the stock eviction it wraps)."""
+        ns = time.perf_counter_ns() - t0
+        self._sched_depth -= 1
+        self.sched_ns[name] += ns
+        self.sched_calls[name] += 1
+        if total and not self._sched_depth:
+            self.sched_top_ns += ns
+
+    @_sched("avail")
     def available_size(self):
         return min(
             super().available_size(), self.seg_top // self.max_seg * self.page_size
@@ -262,6 +310,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.seg_stack[self.seg_top : self.seg_top + len(segs)] = segs
         self.seg_top += len(segs)
 
+    @_sched("alloc")
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
         with self.lock:
             indices = super().alloc(need_size)
@@ -276,6 +325,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.page_state[pages] = RESERVED
             return indices
 
+    @_sched("free")
     def free(self, indices: torch.Tensor) -> int:
         with self.lock:
             n = super().free(indices)
@@ -364,12 +414,10 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             raise RuntimeError(f"HICACHE_KVZ: {self._error}")
 
     def _ring_tokens(self, host_indices: torch.Tensor) -> torch.Tensor:
-        idx = host_indices.numpy()
-        ring = (
-            self.page_ring[idx // self.page_size].astype(np.int64) * self.page_size
-            + idx % self.page_size
-        )
-        return torch.from_numpy(ring)
+        """The ring token ids of a span of whole host pages, page by page."""
+        P = self.page_size
+        starts = self.page_ring[self._pages(host_indices)].astype(np.int64) * P
+        return torch.from_numpy((starts[:, None] + np.arange(P)).reshape(-1))
 
     def _record_event(self):
         event = device_module.Event()
@@ -377,59 +425,81 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         return event
 
     # ------------------------------------------------------------ write-back
+    @_sched("write")
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
         pages = self._pages(host_indices)
         P = self.page_size
-        for c0 in range(0, len(pages), WRITE_CHUNK_PAGES):
-            chunk = pages[c0 : c0 + WRITE_CHUNK_PAGES]
-            tok = slice(c0 * P, (c0 + len(chunk)) * P)
+        if self._t_first_write is None:
+            self._t_first_write = time.monotonic()
+        with self.lock:
+            if (self.page_state[pages] != RESERVED).any():
+                raise RuntimeError(
+                    "HICACHE_KVZ: write-back into a page that is not freshly allocated"
+                )
+        c0 = 0
+        while c0 < len(pages):
+            rest = len(pages) - c0
             with self.lock:
-                if (self.page_state[chunk] != RESERVED).any():
-                    raise RuntimeError(
-                        "HICACHE_KVZ: write-back into a page that is not freshly allocated"
-                    )
-                slots = self._acquire(len(chunk), "write")
+                self._reap_loads()
+                cand = self._reusable()
+                n = min(rest, WRITE_JOB_PAGES, len(cand))
+                slots = (
+                    self._take_slots(n, cand)
+                    if n
+                    else self._acquire(min(rest, WRITE_CHUNK_PAGES), "write")
+                )
+                chunk = pages[c0 : c0 + len(slots)]
+                tok = slice(c0 * P, (c0 + len(chunk)) * P)
                 self.page_ring[chunk] = slots
                 self.ring_page[slots] = chunk
                 self.ring_gen[slots] = self.page_gen[chunk]
                 self.ring_state[slots] = DIRTY
                 self._touch(slots)
                 self.page_state[chunk] = IN_RING
+                self._event_seq += 1
+                eid = self._event_seq
                 job = (
                     chunk,
                     self.ring_gen[slots].copy(),
                     slots,
                     self.page_segs[chunk].copy(),
+                    np.full(len(chunk), eid, np.int64),
                 )
                 ring_tokens = self._ring_tokens(host_indices[tok])
                 self.stats["write_pages"] += len(chunk)
+                self.stats["write_jobs"] += 1
             super().backup_from_device_all_layer(
                 device_pool, ring_tokens, device_indices[tok], io_backend
             )
             event = self._record_event()
             with self.lock:
-                for s in slots:
-                    self.ring_event[s] = event
+                self._events[eid] = event
+                self.ring_evt[slots] = eid
             self._compress_q.put((*job, event))
+            c0 += len(chunk)
 
-    def _jobs(self, q: queue.Queue) -> list:
-        jobs = [q.get()]
-        while len(jobs) < JOB_BATCH:
+    def _compress_jobs(self) -> list:
+        jobs = [self._compress_q.get()]
+        n = len(jobs[0][0])
+        while n < COMPRESS_BATCH_PAGES:
             try:
-                jobs.append(q.get_nowait())
+                jobs.append(self._compress_q.get_nowait())
             except queue.Empty:
                 break
+            n += len(jobs[-1][0])
         return jobs
 
     def _compress_loop(self) -> None:
+        if kvz.CPUS:
+            os.sched_setaffinity(0, kvz.CPUS)
         while True:
-            jobs = self._jobs(self._compress_q)
+            jobs = self._compress_jobs()
             for job in jobs:
                 job[-1].synchronize()
-            pages, gens, slots, segs = (
-                np.concatenate([j[i] for j in jobs]) for i in range(4)
+            pages, gens, slots, segs, eids = (
+                np.concatenate([j[i] for j in jobs]) for i in range(5)
             )
             n = len(pages)
             ks, vs = np.zeros(n, np.int32), np.zeros(n, np.int32)
@@ -453,36 +523,39 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             if rans and rans.fc is None:
                 # the ring pages stay DIRTY, so unchanged, until this batch is marked CLEAN
                 self._train(rans, slots)
+            used = -(-(ks + vs) // self.seg_bytes)
+            tail = np.arange(self.max_seg)[None, :] >= used[:, None]
+            kept = np.where(tail, -1, segs)
             with self.lock:
                 if bad.any():
                     self._error = (
                         f"compression failed on {int(np.count_nonzero(bad))} pages"
                     )
-                for s in slots:
-                    self.ring_event[s] = None
+                self.ring_evt[slots] = 0
+                for eid in np.unique(eids):
+                    del self._events[eid]
                 self.ring_state[slots] = CLEAN
                 fresh = self.page_gen[pages] == gens  # else freed while in the ring
-                used = -(-(ks + vs) // self.seg_bytes)
-                tail = np.arange(self.max_seg)[None, :] >= used[:, None]
                 self._push_segs(np.where(tail | ~fresh[:, None], segs, -1).reshape(-1))
                 p = pages[fresh]
-                self.page_segs[p] = np.where(tail, -1, segs)[fresh]
+                self.page_segs[p] = kept[fresh]
                 self.page_ksize[p], self.page_vsize[p] = ks[fresh], vs[fresh]
                 self.page_codec[p], self.page_crc[p] = codec[fresh], crc[fresh]
                 self.page_state[p] = COMPRESSED
-                st = self.stats
-                st["compress_us"] += int(dt * 1e6)
-                st["compress_pages"] += n
-                st["raw_bytes"] += 2 * self.frame_bytes * len(p)
-                st["stored_bytes"] += int((ks[fresh] + vs[fresh]).sum())
-                st["segment_bytes"] += int(used[fresh].sum()) * self.seg_bytes
-                st["raw_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RAW))
-                st["rans_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RANS))
-                r = 2 * self.frame_bytes / (ks[fresh] + vs[fresh])
-                at = (self._n_ratios + np.arange(len(r))) % len(self._ratios)
-                self._ratios[at] = r
-                self._n_ratios += len(r)
                 self._cv.notify_all()
+            st = self.stats
+            st["compress_us"] += int(dt * 1e6)
+            st["compress_pages"] += n
+            st["compress_batches"] += 1
+            st["raw_bytes"] += 2 * self.frame_bytes * len(p)
+            st["stored_bytes"] += int((ks[fresh] + vs[fresh]).sum())
+            st["segment_bytes"] += int(used[fresh].sum()) * self.seg_bytes
+            st["raw_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RAW))
+            st["rans_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RANS))
+            r = 2 * self.frame_bytes / (ks[fresh] + vs[fresh])
+            at = (self._n_ratios + np.arange(len(r))) % len(self._ratios)
+            self._ratios[at] = r
+            self._n_ratios += len(r)
 
     def _train(self, rans: RansTables, slots: np.ndarray) -> None:
         t0 = time.perf_counter()
@@ -497,11 +570,12 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             )
 
     # ------------------------------------------------------------ load-back
+    @_sched("prepare")
     def prepare_load(self, host_indices: torch.Tensor) -> bool:
         """At admission: pin the load's pages in the ring and start decompressing the missing
         ones. False (nothing pinned) when the ring cannot hold the load beside the write reserve.
         """
-        pages = np.unique(host_indices.numpy() // self.page_size)
+        pages = self._pages(host_indices)
         with self.lock:
             self._raise_error()
             self._reap_loads()
@@ -536,15 +610,18 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._prepared.append(slots)
             return True
 
+    @_sched("cancel")
     def cancel_load(self) -> None:
         """Undo the last ``prepare_load``: its load was not queued."""
         with self.lock:
             np.subtract.at(self.ring_pin, self._prepared.pop(), 1)
 
+    @_sched("pages_of")
     def pages_of(self, host_indices: torch.Tensor) -> np.ndarray:
         """The logical pages of a page-aligned span of host slots."""
         return self._pages(host_indices)
 
+    @_sched("prefetch")
     def prefetch(self, pages: np.ndarray) -> bool:
         """Start decompressing those of ``pages`` that are not in the ring into reusable ring
         pages, unpinned, at most ``PREFETCH_PAGES`` in flight and never into the write
@@ -554,6 +631,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
             return self._prefetch(need, self.page_ring[pages[in_ring]])
 
+    @_sched("load_ready")
     def load_ready(self, pages: np.ndarray) -> bool:
         """At admission (SGLANG_HICACHE_KVZ_DEFER): True when a load of ``pages`` needs no
         decompression; else the missing pages are queued behind admitted loads, and False.
@@ -606,10 +684,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         )
         self._decompress_q.put((prio, next(self._job_seq), cols))
 
+    @_sched("wait_ready")
     def wait_load_ready(self, host_indices: torch.Tensor) -> torch.Tensor:
         """In ``start_loading``: wait until every page of the queued loads is in the ring; the
         ring token ids that stand in for ``host_indices`` in the copy."""
-        pages = np.unique(host_indices.numpy() // self.page_size)
+        pages = self._pages(host_indices)
         t0 = time.perf_counter()
         with self.lock:
             while True:
@@ -620,14 +699,13 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 if not (self.ring_state[slots] == FILLING).any():
                     break
                 self._cv.wait(timeout=0.001)
-            events = {
-                id(e): e for e in (self.ring_event[s] for s in slots) if e is not None
-            }
+            eids = np.unique(self.ring_evt[slots])
+            events = [self._events[e] for e in eids[eids > 0]]
             ring = self._ring_tokens(host_indices)
             self._loading = np.concatenate([self._loading, *self._prepared])
             self._prepared = []
         # A dirty page's D2H was acked before its node was evicted: no wait in practice.
-        for event in events.values():
+        for event in events:
             event.synchronize()
         wait_us = int((time.perf_counter() - t0) * 1e6)
         with self.lock:
@@ -638,6 +716,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.stats["ready_waits"] += 1
         return ring
 
+    @_sched("loaded")
     def loaded(self, finish_event) -> None:
         """After the load's copies are queued: its ring pins go once ``finish_event`` passes."""
         with self.lock:
@@ -672,6 +751,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         return items
 
     def _decompress_loop(self) -> None:
+        if kvz.CPUS:
+            os.sched_setaffinity(0, kvz.CPUS)
         while True:
             items = self._decompress_jobs()
             jobs = [job for _, _, job in items]
@@ -704,14 +785,36 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                         f"CRC mismatch on {int(np.count_nonzero(bad[fresh] == 2))}"
                     )
                 self.ring_state[slots] = CLEAN
+                self.fills_done += 1
                 self.stats["decompress_us"] += int(dt * 1e6)
                 self.stats["decompress_pages"] += len(pages)
                 self._cv.notify_all()
+
+    def record_defer(self, wait_ms: float) -> None:
+        """The admission gate's hold of one request, for the logged distribution."""
+        self._defer_ms[self._n_defer % len(self._defer_ms)] = wait_ms
+        self._n_defer += 1
+
+    def _sched_line(self) -> str:
+        wall = time.monotonic() - self._t_first_write if self._t_first_write else 0.0
+        top = self.sched_top_ns / 1e6
+        parts = ", ".join(
+            f"{k} {self.sched_calls[k]} {v / 1e6:.1f}"
+            for k, v in sorted(self.sched_ns.items(), key=lambda kv: -kv[1])
+        )
+        return (
+            f"{top:.1f} ms in pool calls, {100 * top / 1e3 / max(wall, 1e-9):.3f}% of "
+            f"{wall:.0f} s since the first write (calls ms: {parts})"
+        )
 
     def _log_stats(self) -> None:
         st = self.stats
         n = min(self._n_ratios, len(self._ratios))
         r = self._ratios[:n] if n else np.ones(1, np.float32)
+        d = min(self._n_defer, len(self._defer_ms))
+        dq = (
+            np.percentile(self._defer_ms[:d], (50, 90, 100)) if d else np.zeros(3)
+        )
         page_gb = 2 * self.frame_bytes / 1e3
         logger.info(
             "HICACHE_KVZ stats: loads %d ops %d pages (%d already in the ring, %d ops refused); "
@@ -719,8 +822,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw, %d rANS; "
             "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
-            "%d rounds, %d ready %d timed out, %.1f ms total; ring copies evicted %d; free segments "
-            "%d of %d; ring pinned %d of %d",
+            "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; ring "
+            "copies evicted %d; free segments %d of %d; ring pinned %d of %d; write jobs %d, "
+            "compress batches %d; sched: %s",
             st["load_ops"],
             st["load_pages"],
             st["load_ring_hits"],
@@ -752,11 +856,15 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["defer_ready"],
             st["defer_timeouts"],
             st["defer_wait_us"] / 1e3,
+            *dq,
             st["ring_evicted_copies"],
             self.seg_top,
             self.n_seg,
             self.pinned_slots(),
             self.ring_pages,
+            st["write_jobs"],
+            st["compress_batches"],
+            self._sched_line(),
         )
 
     # ------------------------------------------------------------ L3 pages

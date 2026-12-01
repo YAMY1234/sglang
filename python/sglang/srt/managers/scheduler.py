@@ -4369,6 +4369,11 @@ class Scheduler(
             ),
         )
 
+        if hicache_kvz_host.ENABLED and hicache_kvz_host.DEFER:
+            self.tree_cache.kvz_prefetch_ahead(
+                self.waiting_queue, self.policy.matched_this_round
+            )
+
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests

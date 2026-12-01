@@ -151,6 +151,7 @@ class TestKvzDeferredAdmission(CustomTestCase):
             req.kv.mamba_needs_clear = True
         s = self._scheduler(DisaggregationMode.NULL, [], None, [held, ready])
         s.tree_cache.kvz_load_ready = Mock(side_effect=lambda req: req is not held)
+        s.tree_cache.kvz_prefetch_ahead = Mock()
 
         def capture(can_run_list, *args, **kwargs):
             raise _BatchBuilt(list(can_run_list))
@@ -184,6 +185,7 @@ class TestKvzDeferredAdmission(CustomTestCase):
             req.kv.holds_mamba = False
         s = self._scheduler(DisaggregationMode.NULL, [], None, list(waiting))
         s.tree_cache.kvz_load_ready = Mock(return_value=False)
+        s.tree_cache.kvz_prefetch_ahead = Mock()
         with (
             get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
             patch.multiple(hicache_kvz_host, ENABLED=True, DEFER=True),
@@ -198,12 +200,17 @@ class TestKvzDeferredAdmission(CustomTestCase):
         self.assertEqual(
             s.tree_cache.kvz_load_ready.call_count, hicache_kvz_host.DEFER_PER_ROUND
         )
+        # once per pass, over the sorted queue
+        s.tree_cache.kvz_prefetch_ahead.assert_called_once_with(
+            s.waiting_queue, s.policy.matched_this_round
+        )
         self.assertEqual(s.waiting_queue, waiting)
 
     def test_defer_off_admits_without_asking(self):
         can_run_list, s, held, ready = self._admit(defer=False)
         self.assertEqual(can_run_list, [held, ready])
         s.tree_cache.kvz_load_ready.assert_not_called()
+        s.tree_cache.kvz_prefetch_ahead.assert_not_called()
 
 
 if __name__ == "__main__":

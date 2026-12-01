@@ -675,6 +675,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         decompression; caches without the compressed host pool never wait."""
         return True
 
+    def kvz_prefetch_ahead(self, waiting_queue: Sequence[Req], matched) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD: start decompressing the host hits of the head of the
+        sorted waiting queue; nothing to do without the compressed host pool."""
+
     def ready_to_load_host_cache(self) -> Any:
         """
         Notify the cache controller to start the KV cache loading

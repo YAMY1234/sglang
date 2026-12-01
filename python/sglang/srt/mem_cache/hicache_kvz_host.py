@@ -38,11 +38,16 @@ below the longest hit, a deferred request gets its pages over several rounds),
 ``SGLANG_HICACHE_KVZ_DEFER`` (1: a request whose host hit is still decompressing stays in the
 waiting queue, so the scheduler never waits in ``start_loading``; 0: it waits there) and
 ``SGLANG_HICACHE_KVZ_DEFER_MS`` (500: after this the request is admitted and waits as with 0)
-and ``SGLANG_HICACHE_KVZ_DEFER_PER_ROUND`` (2: after this many deferred requests the round admits
+``SGLANG_HICACHE_KVZ_DEFER_PER_ROUND`` (2: after this many deferred requests the round admits
 no more, which bounds the gate's work per round; their unpinned ring pages compete with each
-other, so a larger value wants a larger ring).
+other, so a larger value wants a larger ring), ``SGLANG_HICACHE_KVZ_AHEAD`` (8: at each admission
+pass the first this many waiting requests with a host hit start decompressing, once per hit, so
+that they are in the ring when their turn comes; 0 = only at the gate) and
+``SGLANG_HICACHE_KVZ_CPUS`` (a CPU list such as ``0-79,176-255`` for the codec threads; default:
+the process's, which ``SGLANG_PERFLL_HOST_PIN_MAIN`` keeps off the scheduler thread's pair).
 The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
-4, 8, ... load-backs and at the first load-back after 60 s without a line.
+4, 8, ... load-backs and at the first load-back after 60 s without a line, with the scheduler
+thread's time in each pool entry point (``sched`` key) against the wall time since the first write.
 """
 
 import logging
@@ -82,6 +87,18 @@ VERIFY = os.environ.get("SGLANG_HICACHE_KVZ_VERIFY", "0") == "1"
 DEFER = os.environ.get("SGLANG_HICACHE_KVZ_DEFER", "1") == "1"
 DEFER_MS = _env("SGLANG_HICACHE_KVZ_DEFER_MS", 500)
 DEFER_PER_ROUND = _env("SGLANG_HICACHE_KVZ_DEFER_PER_ROUND", 2)
+AHEAD = int(os.environ.get("SGLANG_HICACHE_KVZ_AHEAD", "") or 8)
+
+
+def _cpu_list(spec: str) -> frozenset:
+    cpus = set()
+    for part in filter(None, spec.split(",")):
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return frozenset(cpus)
+
+
+CPUS = _cpu_list(os.environ.get("SGLANG_HICACHE_KVZ_CPUS", ""))
 
 # Metadata bytes per page besides its segment table: state, codec, two frame sizes, CRC, ring
 # slot, generation.
