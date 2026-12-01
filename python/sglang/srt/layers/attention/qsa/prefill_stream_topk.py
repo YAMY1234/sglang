@@ -29,7 +29,7 @@
 #      rule); upstream leaves their order unspecified.
 #   3. Keys are read from the packed per-request compressed-key buffer at each
 #      request's first slot (request_indices carries that slot) instead of 64-slot pages.
-#   4. Only the overlap (capacity > 4096) algorithm with ragged query groups is kept.
+#   4. Only the overlap (capacity > 4096) algorithm is kept; the dispatch uses ragged groups.
 
 """Exact prefill top-512 block selection streamed over compressed keys (opt-in).
 
