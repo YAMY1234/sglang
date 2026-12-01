@@ -92,9 +92,10 @@ _HALF_MAX_KEYS = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_HALF_MAX_KEYS", 57344)
 _SCORER_CTAS_PER_SM = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_SCORER_CTAS_PER_SM", 1)
 # prefill_stream_topk.py (TokenSpeed's CuTe stream top-k, smallest-index ties): the
 # same selected set without the logits workspace, on calls wider than 4096 keys with
-# at least _STREAM_MIN_ROWS rows. Default off.
+# at least _STREAM_MIN_ROWS rows (on VR200 it lost at 2,048 rows and won from 4,096,
+# one CTA per 8 rows). Default off.
 _STREAM_TOPK = os.environ.get("SGLANG_QSA_PREFILL_STREAM_TOPK", "0").strip() == "1"
-_STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 256)
+_STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 4096)
 _STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's dense/small paths)
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
