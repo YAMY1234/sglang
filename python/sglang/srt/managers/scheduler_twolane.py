@@ -136,6 +136,14 @@ def _setup(self):
 
         alloc.set_latest_forward_done_event = set_latest
 
+    # The token / state allocators keep their free lists as device tensors (alloc slices them, free concatenates on
+    # the current stream): one lane's op must not read a list the other lane's stream has not produced yet. Every
+    # allocator call waits (on device) for the other lane's last allocator call. The calls are cheap schedule-stream
+    # work; a lane's schedule stream is never behind a whole forward when it allocates or frees.
+    for obj in {id(o): o for o in (self.token_to_kv_pool_allocator,
+                                   getattr(self.token_to_kv_pool_allocator, "state_slots", None)) if o is not None}.values():
+        _order_allocator(obj)
+
     # Cross-lane couplings of the late-joined post-verify commit: lane B binds rows / slots that only lane B freed
     # unless lane A freed some since the last prefill (then the prefill plan waits on lane A first, see _pf_plan).
     orig_wait = post_verify_late_join.wait
@@ -169,6 +177,34 @@ def _setup(self):
 
     EaglePostVerifyGraphs.join = pv_join
     logger.info("S9b two-lane scheduler loop: lanes %s", L.S.sm or L._SMS)
+
+
+_ALLOC_OPS = ("alloc", "alloc_extend", "alloc_decode", "free", "free_segment", "free_page_ids", "free_group_end",
+              "merge_and_sort_free", "clear")
+
+
+def _order_allocator(obj) -> None:
+    last = {"ev": None, "lane": None}
+
+    def wrap(f):
+        def w(*a, **k):
+            ln = L.current_lane()
+            if ln is not None and last["ev"] is not None and last["lane"] not in (None, ln):
+                L.raw_wait_event(last["ev"], torch.cuda.current_stream())
+            try:
+                return f(*a, **k)
+            finally:
+                if ln is not None:
+                    ev = torch.cuda.Event()
+                    L.raw_record(ev, torch.cuda.current_stream())
+                    last["ev"], last["lane"] = ev, ln
+
+        return w
+
+    for n in _ALLOC_OPS:
+        f = getattr(obj, n, None)
+        if callable(f):
+            setattr(obj, n, wrap(f))
 
 
 def _dec_has_work(self) -> bool:
