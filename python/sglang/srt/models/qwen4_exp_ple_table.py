@@ -76,6 +76,14 @@ _SHARED_PEERS = int(os.environ.get("SGLANG_PLE_SHARED_PEERS", "0") or 0)
 _SHARED_ALLOW_CROSS_CGROUP = os.environ.get(
     "SGLANG_PLE_SHARED_ALLOW_CROSS_CGROUP", "0"
 ).strip().lower() in ("1", "true", "yes", "on")
+# One copy per NUMA node (the node this process is bound to) instead of one per step:
+# a GPU gathering from the other socket's memory is 2x slower (64 KiB shmem pages).
+_SHARED_PER_NUMA = os.environ.get("SGLANG_PLE_SHARED_PER_NUMA", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 _MADV_DONTNEED = 4
 _PAGE_SHIFT = 12
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
@@ -525,6 +533,31 @@ def memory_cgroup_scope(proc_cgroup: Optional[str] = None) -> str:
     return re.sub(r"(/user)?/task_\d+$", "", path.strip())
 
 
+def bound_numa_node(
+    cpus: Optional[set] = None, node_root: str = "/sys/devices/system/node"
+) -> Optional[int]:
+    """The NUMA node whose CPUs contain all of this process's allowed CPUs (None when
+    the affinity spans nodes, e.g. before the scheduler's NUMA binding)."""
+    cpus = set(os.sched_getaffinity(0)) if cpus is None else set(cpus)
+    try:
+        names = [n for n in os.listdir(node_root) if re.fullmatch(r"node\d+", n)]
+    except OSError:
+        return None
+    for n in sorted(names, key=lambda x: int(x[4:])):
+        try:
+            with open(os.path.join(node_root, n, "cpulist")) as f:
+                text = f.read().strip()
+        except OSError:
+            continue
+        node_cpus = set()
+        for part in filter(None, text.split(",")):
+            a, _, b = part.partition("-")
+            node_cpus.update(range(int(a), int(b or a) + 1))
+        if cpus and cpus <= node_cpus:
+            return int(n[4:])
+    return None
+
+
 def shared_ple_table_path(
     shape: Sequence[int],
     dtype: torch.dtype,
@@ -533,14 +566,17 @@ def shared_ple_table_path(
     name: Optional[str] = None,
     shm_dir: Optional[str] = None,
     env: Optional[dict] = None,
+    numa_node: Optional[int] = None,
 ) -> str:
-    """One file per Slurm job step, so steps (and jobs sharing a node) never share."""
+    """One file per Slurm job step (and per NUMA node when ``numa_node`` is given), so
+    steps (and jobs sharing a node) never share."""
     env = os.environ if env is None else env
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name or _SHARED_NAME) or "ple"
     step = f"{env.get('SLURM_JOB_ID', 'nojob')}.{env.get('SLURM_STEP_ID', 'nostep')}"
+    numa = "" if numa_node is None else f"-numa{int(numa_node)}"
     return os.path.join(
         shm_dir or _SHARED_DIR,
-        f"sglang-ple-{safe}-{step}-{ple_table_file_name(shape, dtype, tag)}",
+        f"sglang-ple-{safe}-{step}{numa}-{ple_table_file_name(shape, dtype, tag)}",
     )
 
 
@@ -590,6 +626,21 @@ def _attach_shared_file(
                 os.close(fd)
                 return None
             os.ftruncate(fd, nbytes)
+            # Allocate every page now, under the lock and from this (NUMA-bound) process,
+            # so the table lands on one known node instead of wherever each concurrently
+            # loading rank first touches it.
+            try:
+                os.posix_fallocate(fd, 0, nbytes)
+            except OSError as exc:
+                logger.warning(
+                    "SGLANG_PLE_SHARED_NAME: posix_fallocate(%s) failed (%s); keeping a "
+                    "private PLE table",
+                    path,
+                    exc,
+                )
+                os.ftruncate(fd, 0)
+                os.close(fd)
+                return None
         attached += 1
         ledger = {
             "scope": scope if owner is None else owner,
@@ -672,8 +723,11 @@ def _shared_pinned_table(
     scope: Optional[str] = None,
     register=_cuda_host_register,
     env: Optional[dict] = None,
+    per_numa: Optional[bool] = None,
+    numa_node: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
-    """A page-locked host table backed by one tmpfs file shared by the step's ranks.
+    """A page-locked host table backed by one tmpfs file shared by the step's ranks
+    (or by the ranks bound to one NUMA node, with SGLANG_PLE_SHARED_PER_NUMA).
 
     Every rank's weight loader writes the same bytes into it, so a rank that is
     already serving reads unchanged values while a slower one is still loading.
@@ -682,7 +736,18 @@ def _shared_pinned_table(
     for d in shape:
         numel *= int(d)
     nbytes = numel * torch.empty(0, dtype=dtype).element_size()
-    path = shared_ple_table_path(shape, dtype, tag, name=name, shm_dir=shm_dir, env=env)
+    if _SHARED_PER_NUMA if per_numa is None else per_numa:
+        numa_node = bound_numa_node() if numa_node is None else numa_node
+        if numa_node is None:
+            logger.warning(
+                "SGLANG_PLE_SHARED_PER_NUMA: this process is not bound to one NUMA node; "
+                "sharing one copy across the step"
+            )
+    else:
+        numa_node = None
+    path = shared_ple_table_path(
+        shape, dtype, tag, name=name, shm_dir=shm_dir, env=env, numa_node=numa_node
+    )
     scope = memory_cgroup_scope() if scope is None else scope
     base = None
     try:

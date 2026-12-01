@@ -26,6 +26,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     _mapping_rss_bytes,
     _shared_pinned_table,
     allocate_ple_host_table,
+    bound_numa_node,
     default_ple_table_dir,
     device_uses_host_page_tables,
     make_ple_file_prefetcher,
@@ -323,6 +324,25 @@ class TestSharedPinnedTableScope(CustomTestCase):
         self.assertIn("-7.0-", a)
         self.assertEqual(len({a, b, c}), 3)
 
+    def test_path_is_per_numa_node_when_given(self):
+        env = {"SLURM_JOB_ID": "7", "SLURM_STEP_ID": "0"}
+        kw = dict(name="q", env=env)
+        a = shared_ple_table_path((8, 8), torch.uint8, "rows0-8", numa_node=0, **kw)
+        b = shared_ple_table_path((8, 8), torch.uint8, "rows0-8", numa_node=1, **kw)
+        c = shared_ple_table_path((8, 8), torch.uint8, "rows0-8", **kw)
+        self.assertIn("-7.0-numa1-", b)
+        self.assertEqual(len({a, b, c}), 3)
+
+    def test_bound_numa_node(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n, cpus in (("node0", "0-3,8-9"), ("node1", "4-7"), ("node2", "")):
+                os.makedirs(os.path.join(d, n))
+                with open(os.path.join(d, n, "cpulist"), "w") as f:
+                    f.write(cpus + "\n")
+            self.assertEqual(bound_numa_node({0, 9}, node_root=d), 0)
+            self.assertEqual(bound_numa_node({5}, node_root=d), 1)
+            self.assertIsNone(bound_numa_node({3, 4}, node_root=d))
+
 
 @unittest.skipUnless(
     os.path.exists("/proc/self/smaps"), "MAP_SHARED tmpfs semantics are Linux-only"
@@ -359,6 +379,20 @@ class TestSharedPinnedTable(CustomTestCase):
             files = [f for f in os.listdir(d) if not f.endswith(".lock")]
             self.assertEqual(len(files), 1)
             self.assertEqual(os.path.getsize(os.path.join(d, files[0])), 64 * 160)
+            # The creator allocated every block up front (placement on its own node).
+            self.assertGreaterEqual(os.stat(os.path.join(d, files[0])).st_blocks * 512, 64 * 160)
+
+    def test_per_numa_ranks_get_one_copy_per_node(self):
+        with tempfile.TemporaryDirectory() as d:
+            a0, a1 = (self._attach(d, per_numa=True, numa_node=0) for _ in range(2))
+            b0 = self._attach(d, per_numa=True, numa_node=1)
+            row = torch.arange(160, dtype=torch.float32).to(torch.float8_e4m3fn)
+            a0[3].copy_(row)
+            self.assertTrue(torch.equal(a1[3].view(torch.uint8), row.view(torch.uint8)))
+            self.assertFalse(torch.equal(b0[3].view(torch.uint8), row.view(torch.uint8)))
+            files = sorted(f for f in os.listdir(d) if not f.endswith(".lock"))
+            self.assertEqual(len(files), 2)
+            self.assertTrue(any("-numa0-" in f for f in files) and any("-numa1-" in f for f in files))
 
     def test_last_peer_unlinks_and_mappings_survive(self):
         with tempfile.TemporaryDirectory() as d:
