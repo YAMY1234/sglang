@@ -1197,8 +1197,10 @@ def warmup(device: Optional[torch.device] = None) -> None:
     _jit_module()
     _workspace(device if device is not None else torch.device("cuda", torch.cuda.current_device()))
     if _C16_MAX_ROWS > 0:
-        for _rgv in _C16_RG_VARIANTS:
-            _c16_jit_module(_rgv)
+        for _cs, _rgvs in _C16_VARIANTS.items():
+            if _cs == 16 or _C16_LANES:
+                for _rgv in _rgvs:
+                    _c16_jit_module(_rgv, _cs)
         _dw = device if device is not None else torch.device("cuda", torch.cuda.current_device())
         _c16_workspace(_dw)
         _c16_clusters(_dw.index if _dw.index is not None else torch.cuda.current_device())
@@ -1291,16 +1293,19 @@ def hc_boundary_ks(
     return out, normed, next_partials, mixed
 
 
-# ------------------------------------------------------------------------------------------------- K27 cluster boundary
-# SGLANG_HC_BOUNDARY_C16_MIN_ROWS .. SGLANG_HC_BOUNDARY_C16_MAX_ROWS (0 = off): one HC boundary per 16-CTA cluster
-# (hc_boundary_c16: K split 16 ways inside the cluster, exchanges through L2, cluster-scope mbarriers only, no grid-wide
-# wait, so clusters need not be co-resident). combined is hc_combine_extend's bits; mixed / next totals differ from the
-# 40-slice kernel only in the fp32 summation order (Q2). Off on a K23 lane unless SGLANG_HC_BOUNDARY_C16_LANES=1.
+# ------------------------------------------------------------------------------------------------- K27b cluster boundary
+# SGLANG_HC_BOUNDARY_C16_MIN_ROWS .. SGLANG_HC_BOUNDARY_C16_MAX_ROWS (0 = off): one HC boundary per 16-CTA cluster on
+# the whole GPU, per 8-CTA cluster on a K23 lane (SGLANG_HC_BOUNDARY_C16_LANES=1): K split inside the cluster,
+# exchanges through L2, cluster-scope mbarriers only (clusters need not be co-resident). combined is
+# hc_combine_extend's bits; mixed / next totals differ from the 40-slice kernel only in the fp32 summation order (Q2).
+# K27b: weights stream in commit groups of ~3 boxes with a tight MMA issuer (95-100 GB/s/SM vs K27's 30-40).
 _C16_MIN_ROWS = int(os.environ.get("SGLANG_HC_BOUNDARY_C16_MIN_ROWS", "0"))
 _C16_MAX_ROWS = min(int(os.environ.get("SGLANG_HC_BOUNDARY_C16_MAX_ROWS", "0")), 1024)
 _C16_LANES = os.environ.get("SGLANG_HC_BOUNDARY_C16_LANES", "0") == "1"
 _C16_CS = 16
-_C16_RG_VARIANTS = (32, 48, 64)  # compiled rows-per-cluster maxima (the MMA N)
+_C16_G = 3
+_C16_VARIANTS = {16: (32, 48, 64), 8: (16, 32)}  # cluster size -> compiled rows-per-cluster maxima (the MMA N)
+_C16_RG_VARIANTS = _C16_VARIANTS[16]
 _C16_NOUT = LOWRANK + HC
 _c16_logged = False
 
@@ -1335,12 +1340,18 @@ namespace sglang {
 #ifndef HCC_CS
 #define HCC_CS 16
 #endif
+#ifndef HCC_G
+#define HCC_G 4
+#endif
+#ifndef HCC_FENCE
+#define HCC_FENCE 0
+#endif
 #define HCC_CAT2(a, b) a##b
 #define HCC_CAT(a, b) HCC_CAT2(a, b)
 // One namespace / struct name per compiled variant: the variants' modules share a process and their template
 // symbols would otherwise interpose (one variant's kernel, statics and attributes standing in for another's).
-#define HCC_NS HCC_CAT(HCC_CAT(hcc_c, HCC_CS), HCC_CAT(_rg, HCC_RG))
-#define HCC_STRUCT HCC_CAT(HCC_CAT(HcBoundaryCluster, HCC_CS), HCC_CAT(Rg, HCC_RG))
+#define HCC_NS HCC_CAT(HCC_CAT(HCC_CAT(hcc_c, HCC_CS), HCC_CAT(_rg, HCC_RG)), HCC_CAT(HCC_CAT(_g, HCC_G), HCC_CAT(_f, HCC_FENCE)))
+#define HCC_STRUCT HCC_CAT(HCC_CAT(HCC_CAT(HcBoundaryCluster, HCC_CS), HCC_CAT(Rg, HCC_RG)), HCC_CAT(HCC_CAT(G, HCC_G), HCC_CAT(F, HCC_FENCE)))
 namespace HCC_NS {
 
 // K27 cluster boundary: one decode-verify HC site (write-back + next read's mix) with all cross-CTA traffic inside
@@ -1370,20 +1381,55 @@ constexpr int kNQ = 16;                // next gate box rows (4 real, 12 zero-fi
 constexpr int kNOut = kL + kHC;        // 324 partial features kept per (source, token)
 constexpr int kUnits1 = kMT1 * kKB1;   // 30 down (tile, K box) units
 constexpr int kUnits = kUnits1 + kMT2 * kKB2;  // + 25 up units
-constexpr int kSlotBytes = 128 * 128;
-constexpr int kXBox = kRG * 128;       // one 64-column box of a 32-row operand
-constexpr int kFixed = kKB1 * kXBox + kKB2 * kXBox + kRG * kNC * 2;
-constexpr int kSlots = (221184 - kFixed) / kSlotBytes < 9 ? (221184 - kFixed) / kSlotBytes : 9;  // 16 KB weight ring slots
-static_assert(kSlots >= 4, "weight ring");
-constexpr int kOffX = kSlots * kSlotBytes;     // phase-1 x (10 boxes); later the R' staging of the epilogue
-constexpr int kOffT = kOffX + kKB1 * kXBox;    // t (5 boxes)
-constexpr int kOffM = kOffT + kKB2 * kXBox;    // mixed staging [kRG][kNC] bf16
-constexpr int kPool = kOffM + kRG * kNC * 2;
+constexpr int kSlotBytes = 128 * 128;  // one 16 KB weight box per ring slot
+constexpr int kXBox = kRG * 128;       // one 64-column box of a kRG-row operand
+constexpr int kXBytes = kKB1 * kXBox;  // phase-1 x (down B operand); later the R' staging of the epilogue
+constexpr int kTBytes = kKB2 * kXBox;  // t (up B operand)
+constexpr int kScratch = 16 * 256;     // per worker warp: 16 tokens x 8 mixed columns (bf16) for 16-byte stores
+constexpr int kPoolCap = 221184;
+// Down ring: every slot outside x (t is loaded only after cl2, when every down MMA is done). Up ring: the slots below
+// t. Weight boxes are released in commit groups (one tcgen05.commit per group, not per box): H3d measured ~246 ns of
+// MMA-pipe cost per commit + ~102 ns per 16 KB box.
+constexpr int kS1Raw = (kPoolCap - kXBytes - kScratch) / kSlotBytes;
+constexpr int kS1 = kS1Raw < 12 ? kS1Raw : 12;
+constexpr int kTSlots = (kTBytes + kSlotBytes - 1) / kSlotBytes;
+constexpr int kS2 = kS1 - kTSlots;
+constexpr int kGrp = HCC_G;            // target boxes per commit group (each group has kGrp or kGrp + 1)
+constexpr int kOffT = kS2 * kSlotBytes;
+constexpr int kOffX = kS1 * kSlotBytes;
+constexpr int kOffS = kOffX + kXBytes;
+constexpr int kPool = kOffS + kScratch;
+constexpr int kNU1 = kUnits1;
+constexpr int kNU2 = kUnits - kUnits1;
+__host__ __device__ constexpr int seg_groups(int n) { return n / kGrp > 0 ? n / kGrp : 1; }
+// Segment of n boxes in k groups: the first k - n % k groups hold n / k boxes, the rest one more (no short tail).
+__host__ __device__ constexpr int seg_group(int i, int n) {
+  return i < (seg_groups(n) - n % seg_groups(n)) * (n / seg_groups(n))
+             ? i / (n / seg_groups(n))
+             : (seg_groups(n) - n % seg_groups(n)) +
+                   (i - (seg_groups(n) - n % seg_groups(n)) * (n / seg_groups(n))) / (n / seg_groups(n) + 1);
+}
+constexpr int kNG1 = seg_groups(kNU1);
+constexpr int kNG = kNG1 + seg_groups(kNU2);
+// Down and up are separate segments: a group spanning both would hold the down drain behind t (deadlock).
+__host__ __device__ constexpr int group_of(int v) { return v < kNU1 ? seg_group(v, kNU1) : kNG1 + seg_group(v - kNU1, kNU2); }
+__host__ __device__ constexpr int seg_end(int j, int n) {  // one past the last box of group j of a segment
+  return j < seg_groups(n) - n % seg_groups(n)
+             ? (j + 1) * (n / seg_groups(n))
+             : (seg_groups(n) - n % seg_groups(n)) * (n / seg_groups(n)) +
+                   (j + 1 - (seg_groups(n) - n % seg_groups(n))) * (n / seg_groups(n) + 1);
+}
+__host__ __device__ constexpr int group_end(int g) { return g < kNG1 ? seg_end(g, kNU1) : kNU1 + seg_end(g - kNG1, kNU2); }
+__host__ __device__ constexpr int group_begin(int g) { return g == 0 ? 0 : group_end(g - 1); }
+constexpr int kMaxG1 = kNU1 / kNG1 + (kNU1 % kNG1 ? 1 : 0);
+constexpr int kMaxG2 = kNU2 / seg_groups(kNU2) + (kNU2 % seg_groups(kNU2) ? 1 : 0);
+static_assert(kMaxG1 < kS1 && kMaxG2 < kS2, "a commit group must fit the ring with room to refill");
+static_assert(kS1 <= 32 && kNG <= 64, "ring bookkeeping");
+static_assert(kOffT % 1024 == 0 && kOffX % 1024 == 0 && kOffS % 1024 == 0 && kOffT + kTBytes <= kOffX, "regions");
 constexpr int kRpCols = 160;                   // R' staging box columns (TMA box dims <= 256)
 constexpr int kRpHalves = kNC / kRpCols;       // boxes per branch
 constexpr int kRpBytes = kRG * kRpCols * 2;    // one box of the R' staging
-static_assert(kHC * kRpHalves * kRpBytes <= kKB1 * kXBox, "the R' staging fits the x region");
-static_assert(kOffX % 1024 == 0 && kOffT % 1024 == 0 && kOffM % 1024 == 0, "aligned regions");
+static_assert(kHC * kRpHalves * kRpBytes <= kXBytes, "the R' staging fits the x region");
 constexpr int kTmemCols = (kMT1 + kMT2) * kRG <= 256 ? 256 : 512;  // down D: 3 x kRG columns at 0; up D after
 static_assert((kMT1 + kMT2) * kRG <= 512, "TMEM");
 constexpr int kPass = (kRG + 31) / 32;  // 32-row passes of phase 1 / 32-token passes of phase 2
@@ -1420,11 +1466,9 @@ struct alignas(1024) Smem {
   alignas(1024) uint8_t pool[kPool];
   float wn2[kHC][kNC];
   float rs[kRG][kHC];
-  uint64_t full[kSlots];
-  uint64_t empty[kSlots];
+  uint64_t gf[kNG];     // per commit group, single use: its boxes landed (one arrive_expect_tx per box)
+  uint64_t gb[kNG];     // per commit group, single use (parity 0): slot release and tile done
   uint64_t x_full;
-  uint64_t d1[kMT1];
-  uint64_t d2[kMT2];
   uint64_t t_full;
   uint64_t rp_full;
   uint64_t cl1;
@@ -1658,13 +1702,11 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
     tc_alloc(smem_u32(&sm.taddr), kTmemCols);
     tc_relinquish();
   } else if (warp == 1 && lane == 0) {
-    for (int i = 0; i < kSlots; ++i) {
-      device::ptx::mbar_init(&sm.full[i], 1);
-      device::ptx::mbar_init(&sm.empty[i], 1);
+    for (int i = 0; i < kNG; ++i) {
+      device::ptx::mbar_init(&sm.gf[i], group_end(i) - group_begin(i));
+      device::ptx::mbar_init(&sm.gb[i], 1);
     }
     device::ptx::mbar_init(&sm.x_full, 1);
-    for (int i = 0; i < kMT1; ++i) device::ptx::mbar_init(&sm.d1[i], 1);
-    for (int i = 0; i < kMT2; ++i) device::ptx::mbar_init(&sm.d2[i], 1);
     device::ptx::mbar_init(&sm.t_full, 1);
     device::ptx::mbar_init(&sm.rp_full, 1);
     device::ptx::mbar_init(&sm.cl1, kCS);
@@ -1682,32 +1724,46 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
   const uint32_t taddr = sm.taddr;
 
   if (warp == kWarpProd) {
-    // ---- weight ring producer: 30 down units (tile-major), then 25 up units; no dependence on the producer grid.
+    // ---- weight ring producer: kUnits1 down boxes (tile-major) in kS1 slots, then the up boxes in the kS2 slots below
+    // t; a slot is refilled once the commit group of its previous box is done. No dependence on the producer grid.
     if (lane == 0) {
       prefetch_tensormap(&wd_map);
       prefetch_tensormap(&wu_map);
       if constexpr (kNextGate) prefetch_tensormap(&inj_map);
+      int waited = -1;  // last commit group waited for (release groups only grow along the stream)
       for (int u = 0; u < kUnits; ++u) {
-        const int slot = u % kSlots;
-        if (u >= kSlots) device::ptx::mbar_wait_parity(&sm.empty[slot], ((u / kSlots) - 1) & 1);
+        int slot, rel = -1;
+        if (u < kUnits1) {
+          slot = u % kS1;
+          if (u >= kS1) rel = group_of(u - kS1);
+        } else {
+          const int w = u - kUnits1;
+          slot = w % kS2;
+          rel = w < kS2 ? kNG1 - 1 : group_of(u - kS2);
+        }
+        if (rel > waited) {
+          device::ptx::mbar_wait_parity(&sm.gb[rel], 0);
+          waited = rel;
+        }
+        uint64_t* const bar = &sm.gf[group_of(u)];
         uint8_t* dst = pool + slot * kSlotBytes;
         if (u < kUnits1) {
           const int tt = (u / kKB1 + cl) % kMT1, kb = u % kKB1;  // tile order rotated per cluster (K order kept)
           const int kx = k0 + kb * kBK;
           if (tt < 2) {
-            device::ptx::mbar_arrive_expect_tx(&sm.full[slot], kSlotBytes);
-            tma_2d(smem_u32(dst), &wd_map, kx, tt * 128, &sm.full[slot]);
-            tma_2d(smem_u32(dst + 64 * 128), &wd_map, kx, tt * 128 + 64, &sm.full[slot]);
+            device::ptx::mbar_arrive_expect_tx(bar, kSlotBytes);
+            tma_2d(smem_u32(dst), &wd_map, kx, tt * 128, bar);
+            tma_2d(smem_u32(dst + 64 * 128), &wd_map, kx, tt * 128 + 64, bar);
           } else {
-            device::ptx::mbar_arrive_expect_tx(&sm.full[slot], (64 + (kNextGate ? kNQ : 0)) * 128);
-            tma_2d(smem_u32(dst), &wd_map, kx, 256, &sm.full[slot]);
-            if constexpr (kNextGate) tma_2d(smem_u32(dst + 64 * 128), &inj_map, kx, 0, &sm.full[slot]);
+            device::ptx::mbar_arrive_expect_tx(bar, (64 + (kNextGate ? kNQ : 0)) * 128);
+            tma_2d(smem_u32(dst), &wd_map, kx, 256, bar);
+            if constexpr (kNextGate) tma_2d(smem_u32(dst + 64 * 128), &inj_map, kx, 0, bar);
           }
         } else {
           const int v = u - kUnits1;
           const int tt = (v / kKB2 + cl) % kMT2, kb = v % kKB2;
-          device::ptx::mbar_arrive_expect_tx(&sm.full[slot], kSlotBytes);
-          tma_2d(smem_u32(dst), &wu_map, kb * kBK, rank * kNR + tt * 128, &sm.full[slot]);
+          device::ptx::mbar_arrive_expect_tx(bar, kSlotBytes);
+          tma_2d(smem_u32(dst), &wu_map, kb * kBK, rank * kNR + tt * 128, bar);
         }
       }
       trace(p, 12);
@@ -1715,30 +1771,53 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
     __syncwarp();
   } else if (warp == kWarpMma) {
     // ---- MMA issuer: D[w_row, token] += W[w_row, k] x[token, k] (swap-AB), K boxes in ascending order per tile.
+    // One commit per group, to the group's own barrier (slot release for the producer, tile done for drain / epilogue).
     if (lane == 0) {
       constexpr uint32_t idesc = idesc_bf16(128, kRG);
       device::ptx::mbar_wait_parity(&sm.x_full, 0);
       tc_fence_after();
       trace(p, 10);
-      for (int u = 0; u < kUnits; ++u) {
-        const int slot = u % kSlots;
-        const bool down = u < kUnits1;
-        const int v = down ? u : u - kUnits1;
-        const int nkb = down ? kKB1 : kKB2;
-        const int tt = (v / nkb + cl) % (down ? kMT1 : kMT2), kb = v % nkb;
-        if (u == kUnits1) {
+      // One wait per group (its boxes landed), its MMAs, one commit. The MMA queue is shallow: scalar work between
+      // tcgen05.mma issues shows up as tensor-pipe idle time, so the per-box loop only bumps counters and descriptors
+      // (H3d: 16 KB units 47 GB/s/SM vs 64 KB units 98; K27b iso_unit / ring_group / ring_tight).
+      constexpr uint64_t kSlotD = kSlotBytes >> 4;
+      constexpr uint64_t kXBoxD = kXBox >> 4;
+      const uint64_t dw0 = smem_desc(smem_u32(pool));
+      int u = 0;
+#pragma unroll 1
+      for (int phase = 0; phase < 2; ++phase) {
+        const bool down = phase == 0;
+        if (!down) {
           device::ptx::mbar_wait_parity(&sm.t_full, 0);
+          tc_fence_after();
           trace(p, 11);
         }
-        device::ptx::mbar_wait_parity(&sm.full[slot], (u / kSlots) & 1);
-        tc_fence_after();
-        const uint64_t dw = smem_desc(smem_u32(pool + slot * kSlotBytes));
-        const uint64_t db = smem_desc(smem_u32(pool + (down ? kOffX : kOffT) + kb * kXBox));
-        const uint32_t d = taddr + (down ? 0 : kMT1 * kRG) + tt * kRG;
-#pragma unroll
-        for (int k = 0; k < kBK / 16; ++k) tc_mma(d, dw + 2 * k, db + 2 * k, idesc, (kb | k) != 0);
-        tc_commit(&sm.empty[slot]);
-        if (kb == nkb - 1) tc_commit(down ? &sm.d1[tt] : &sm.d2[tt]);
+        const int nslot = down ? kS1 : kS2, nkb = down ? kKB1 : kKB2, nmt = down ? kMT1 : kMT2;
+        const uint64_t db0 = smem_desc(smem_u32(pool + (down ? kOffX : kOffT)));
+        const uint32_t d0 = taddr + (down ? 0 : kMT1 * kRG);
+        int slot = 0, kb = 0, tt = cl % nmt;
+#pragma unroll 1
+        for (int g = down ? 0 : kNG1; g < (down ? kNG1 : kNG); ++g) {
+          device::ptx::mbar_wait_parity(&sm.gf[g], 0);
+          if constexpr (HCC_FENCE) tc_fence_after();
+          const int u1 = group_end(g);
+#pragma unroll 1
+          for (; u < u1; ++u) {
+            const uint64_t dw = dw0 + static_cast<uint64_t>(slot) * kSlotD;
+            const uint64_t db = db0 + static_cast<uint64_t>(kb) * kXBoxD;
+            const uint32_t d = d0 + tt * kRG;
+            tc_mma(d, dw, db, idesc, kb != 0);
+            tc_mma(d, dw + 2, db + 2, idesc, 1u);
+            tc_mma(d, dw + 4, db + 4, idesc, 1u);
+            tc_mma(d, dw + 6, db + 6, idesc, 1u);
+            if (++slot == nslot) slot = 0;
+            if (++kb == nkb) {
+              kb = 0;
+              if (++tt == nmt) tt = 0;
+            }
+          }
+          tc_commit(&sm.gb[g]);
+        }
       }
     }
     __syncwarp();
@@ -1828,7 +1907,8 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
     if (warp < 4 * kMT1) {
       const int tt = warp >> 2, band = warp & 3;
       const int f = tt * 128 + band * 32 + lane;
-      device::ptx::mbar_wait_parity(&sm.d1[tt], 0);
+      const int pos = (tt - cl % kMT1 + kMT1) % kMT1;  // tile tt's place in this cluster's rotated order
+      device::ptx::mbar_wait_parity(&sm.gb[group_of(pos * kKB1 + kKB1 - 1)], 0);
       tc_fence_after();
       const bool live = tt < 2 || band < 2 || (kNextGate && band == 2);  // warp-uniform
       if (live) {
@@ -1853,7 +1933,7 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
     if (tid == 0) trace(p, 4);
     if (tid == 32) {
       // R' of this CTA's up columns, all 4 branches, into the x region (free once every down MMA is done).
-      device::ptx::mbar_wait_parity(&sm.d1[kMT1 - 1], 0);
+      device::ptx::mbar_wait_parity(&sm.gb[kNG1 - 1], 0);
       fence_proxy_async_global();
       device::ptx::mbar_arrive_expect_tx(&sm.rp_full, kHC * kRpHalves * kRpBytes);
       for (int g = 0; g < kHC; ++g) {
@@ -1932,10 +2012,11 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
     device::ptx::mbar_wait_parity(&sm.rp_full, 0);
     const bool use_tanh = (p.flags & kFlagTanh) != 0;
     const bf16_t* rps = reinterpret_cast<const bf16_t*>(pool + kOffX);
-    bf16_t* mix_s = reinterpret_cast<bf16_t*>(pool + kOffM);
+    bf16_t* mix_w = reinterpret_cast<bf16_t*>(pool + kOffS + warp * 256);  // [16 tokens][8 columns]
     for (int task = warp; task < kMT2 * 4; task += 16) {
       const int tt = task >> 2, band = task & 3;  // band == warp % 4
-      device::ptx::mbar_wait_parity(&sm.d2[tt], 0);
+      const int pos = (tt - cl % kMT2 + kMT2) % kMT2;
+      device::ptx::mbar_wait_parity(&sm.gb[group_of(kUnits1 + pos * kKB2 + kKB2 - 1)], 0);
       tc_fence_after();
       if (tid == 0 && tt == 0) trace(p, 7);
       const int g = lane & 3;
@@ -1964,25 +2045,20 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
           float total = __fadd_rn(__fmul_rn(sg, x), __fmul_rn(s1, x1));
           total = __fmaf_rn(s2, x2, total);
           total = __fmaf_rn(s3, x3, total);
-          mix_s[n * kNC + col] = __float2bfloat16_rn(__fmul_rn(total, 0.25f));
+          mix_w[i * 8 + (lane >> 2)] = __float2bfloat16_rn(__fmul_rn(total, 0.25f));
         }
       }
+      __syncwarp();
+      if (lane < 16 && c0 + lane < RG && row0 + c0 + lane < R) {
+        *reinterpret_cast<uint4*>(static_cast<bf16_t*>(p.mixed) + static_cast<int64_t>(row0 + c0 + lane) * kH +
+                                  rank * kNC + tt * 32 + band * 8) = *reinterpret_cast<const uint4*>(mix_w + lane * 8);
+      }
+      __syncwarp();
       }
       tc_fence_before();
     }
     bar_work();
     if (tid == 0) trace(p, 8);
-    {
-      constexpr int kVecRow = kNC * 2 / 16;  // 20 16-byte chunks per token row
-      for (int i = tid; i < kRG * kVecRow; i += kNWork) {
-        const int n = i / kVecRow, c = i % kVecRow;
-        const int m = row0 + n;
-        if (n < RG && m < R) {
-          *reinterpret_cast<uint4*>(static_cast<bf16_t*>(p.mixed) + static_cast<int64_t>(m) * kH + rank * kNC + 8 * c) =
-              *reinterpret_cast<const uint4*>(mix_s + n * kNC + 8 * c);
-        }
-      }
-    }
   }
 
   __syncthreads();
@@ -2147,15 +2223,16 @@ struct HCC_STRUCT {
 '''
 
 
-def _c16_source_path(rgv: int) -> str:
+def _c16_source_path(rgv: int, cs: int) -> str:
     import hashlib
 
     from sglang.kernels.jit.utils.compile.cache import cache_root
 
-    data = (f"#define HCC_RG {rgv}\n#define HCC_CS 16\n" + HCC_CUDA_SOURCE).encode()
+    data = (f"#define HCC_RG {rgv}\n#define HCC_CS {cs}\n#define HCC_G {_C16_G}\n#define HCC_FENCE 0\n"
+            + HCC_CUDA_SOURCE).encode()
     digest = hashlib.sha256(data).hexdigest()[:16]
     directory = cache_root() / "inline-src"
-    path = directory / f"hc_boundary_c16_rg{rgv}-{digest}.cuh"
+    path = directory / f"hc_boundary_c{cs}_rg{rgv}_g{_C16_G}-{digest}.cuh"
     if not path.is_file() or path.read_bytes() != data:
         directory.mkdir(parents=True, exist_ok=True)
         staged = directory / f".{path.name}.{os.getpid()}.tmp"
@@ -2165,14 +2242,15 @@ def _c16_source_path(rgv: int) -> str:
 
 
 @cache_once
-def _c16_jit_module(rgv: int):
+def _c16_jit_module(rgv: int, cs: int = 16):
     pdl = is_arch_support_pdl()
-    wrappers = [(f"run_{'g' if g else 'x'}", f"HcBoundaryCluster16Rg{rgv}<{_b(pdl)}, {_b(g)}>::run") for g in (True, False)]
-    wrappers.append(("max_clusters", f"HcBoundaryCluster16Rg{rgv}<{_b(pdl)}, true>::max_clusters"))
+    st = f"HcBoundaryCluster{cs}Rg{rgv}G{_C16_G}F0"
+    wrappers = [(f"run_{'g' if g else 'x'}", f"{st}<{_b(pdl)}, {_b(g)}>::run") for g in (True, False)]
+    wrappers.append(("max_clusters", f"{st}<{_b(pdl)}, true>::max_clusters"))
     return load_jit(
-        f"hc_boundary_c16_rg{rgv}",
+        f"hc_boundary_c{cs}_rg{rgv}_g{_C16_G}",
         str(pdl),
-        cuda_files=[_c16_source_path(rgv)],
+        cuda_files=[_c16_source_path(rgv, cs)],
         cuda_wrappers=wrappers,
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
     )
@@ -2182,10 +2260,12 @@ _c16_workspaces: dict = {}
 
 
 def _c16_workspace(device: torch.device):
-    key = device.index if device.index is not None else torch.cuda.current_device()
+    # per stream: two K23 lanes may run boundaries at once
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    key = (index, torch.cuda.current_stream(index).cuda_stream)
     ws = _c16_workspaces.get(key)
     if ws is None:
-        dev = torch.device("cuda", key)
+        dev = torch.device("cuda", index)
         tok = _C16_MAX_ROWS + _C16_RG_VARIANTS[-1]  # clusters x rg <= rows + rg
         ws = (
             torch.zeros(tok * _C16_CS * _C16_NOUT, dtype=torch.float32, device=dev),
@@ -2196,10 +2276,24 @@ def _c16_workspace(device: torch.device):
     return ws
 
 
-@cache_once
+_c16_clusters_cache: dict = {}
+
+
+def _c16_cs() -> int:
+    return 8 if _c16_on_lane() else 16
+
+
 def _c16_clusters(device_index: int) -> int:
-    probe = torch.empty(1, device=f"cuda:{device_index}")
-    return int(_c16_jit_module(_C16_RG_VARIANTS[0]).max_clusters(probe, torch.cuda.current_stream(device_index).cuda_stream))
+    """Clusters resident at once on the current stream (its green context, if any), for this stream's cluster size."""
+    stream = torch.cuda.current_stream(device_index).cuda_stream
+    cs = _c16_cs()
+    key = (device_index, stream, cs)
+    n = _c16_clusters_cache.get(key)
+    if n is None:
+        probe = torch.empty(1, device=f"cuda:{device_index}")
+        n = int(_c16_jit_module(_C16_VARIANTS[cs][0], cs).max_clusters(probe, stream))
+        _c16_clusters_cache[key] = n
+    return n
 
 
 def _c16_on_lane() -> bool:
@@ -2222,7 +2316,7 @@ def _c16_rows(rows: int, device_index: int) -> bool:
 def _c16_rg(rows: int, device_index: int) -> int:
     per = -(-rows // max(1, _c16_clusters(device_index)))
     per = -(-per // 8) * 8
-    return max(8, min(_C16_RG_VARIANTS[-1], per))
+    return max(8, min(_C16_VARIANTS[_c16_cs()][-1], per))
 
 
 def _hc_boundary_c16(block_output, residual, *, partials, norm_weight, eps, next_inject_weight, w_down,
@@ -2241,12 +2335,14 @@ def _hc_boundary_c16(block_output, residual, *, partials, norm_weight, eps, next
     if not _c16_logged:
         _c16_logged = True
         logger.info(
-            "HC boundary C16 on (K27): rows %d..%d, one 16-CTA cluster per <= 32 rows (cluster-scope syncs); "
-            "first rows=%d rg=%d clusters resident=%d next_gate=%s normed=%s",
-            max(_C16_MIN_ROWS, 1), _C16_MAX_ROWS, rows, rg, _c16_clusters(dev_index), next_gate, write_normed,
+            "HC boundary cluster kernel on (K27b): rows %d..%d, %d-CTA clusters (cluster-scope syncs, grouped weight "
+            "ring G%d); first rows=%d rg=%d clusters resident=%d next_gate=%s normed=%s",
+            max(_C16_MIN_ROWS, 1), _C16_MAX_ROWS, _c16_cs(), _C16_G, rows, rg, _c16_clusters(dev_index), next_gate,
+            write_normed,
         )
-    rgv = next(v for v in _C16_RG_VARIANTS if rg <= v)
-    getattr(_c16_jit_module(rgv), f"run_{'g' if next_gate else 'x'}")(
+    cs = _c16_cs()
+    rgv = next(v for v in _C16_VARIANTS[cs] if rg <= v)
+    getattr(_c16_jit_module(rgv, cs), f"run_{'g' if next_gate else 'x'}")(
         block_output, residual, partials, norm_weight,
         next_inject_weight if next_gate else w_down, w_down, w_up_permuted,
         out, normed if write_normed else out, int(write_normed), next_partials if next_gate else partials, mixed,
