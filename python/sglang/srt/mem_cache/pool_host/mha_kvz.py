@@ -68,6 +68,9 @@ WRITE_JOB_PAGES = 512
 # Pages the compression thread takes in one batch call (whole jobs); its ring pages turn CLEAN
 # together, so a larger batch holds them longer (~60 ms at 16 threads).
 COMPRESS_BATCH_PAGES = 1024
+# Ring pages ranked least recently used first at a time; takes then cost O(pages taken), and a
+# page is ranked again (or newly) at the next ranking only.
+VICTIM_PAGES = 2048
 # Decompression job priorities: an admitted load, then a request held back at admission
 # until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER).
 LOAD, DEFERRED = 0, 1
@@ -265,6 +268,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.ring_gen = np.zeros(r, np.int32)
             self.ring_pin = np.zeros(r, np.int32)
             self.ring_used = np.zeros(r, np.int64)
+            # _take_slots' ranking: reusable ring pages, least recently used first, and their
+            # ring_used when ranked (a page touched since is passed over)
+            self._victims = np.zeros(0, np.int32)
+            self._victims_used = np.zeros(0, np.int64)
+            self._victims_at = 0
             # id of the D2H event of a DIRTY ring page's write, in _events; 0 when none
             self.ring_evt = np.zeros(r, np.int64)
             self._events: dict = {}
@@ -382,23 +390,49 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.ring_used[slots] = self._tick
         self._tick += 1
 
-    def _reusable(self) -> np.ndarray:
-        return np.flatnonzero(
-            (self.ring_state == EMPTY)
-            | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
-        )
+    def _reusable_mask(self, slots=slice(None)) -> np.ndarray:
+        st = self.ring_state[slots]
+        return (st == EMPTY) | ((st == CLEAN) & (self.ring_pin[slots] == 0))
 
-    def _take_slots(
-        self, n: int, cand: Optional[np.ndarray] = None
-    ) -> Optional[np.ndarray]:
-        cand = self._reusable() if cand is None else cand
-        if len(cand) < n:
+    def _n_reusable(self) -> int:
+        return int(np.count_nonzero(self._reusable_mask()))
+
+    def _rank_victims(self, need: int, exclude: np.ndarray) -> None:
+        cand = np.flatnonzero(self._reusable_mask())
+        if len(exclude):
+            cand = cand[~np.isin(cand, exclude)]
+        key = np.where(
+            (self.ring_state[cand] == CLEAN) & self._slot_valid(cand),
+            self.ring_used[cand],
+            -1,
+        )
+        k = min(len(cand), max(VICTIM_PAGES, need))
+        pick = np.argpartition(key, k - 1)[:k] if k < len(cand) else np.arange(len(cand))
+        pick = pick[np.argsort(key[pick], kind="stable")]
+        self._victims = cand[pick]
+        self._victims_used = self.ring_used[self._victims]
+        self._victims_at = 0
+
+    def _take_slots(self, n: int) -> Optional[np.ndarray]:
+        """n reusable ring pages, empty or stale ones first, then the least recently used (as of
+        the last ranking); None when the ring has fewer. The caller must move them out of EMPTY
+        before the next take."""
+        if self._n_reusable() < n:
             return None
-        valid = (self.ring_state[cand] == CLEAN) & self._slot_valid(cand)
-        take = cand
-        if n < len(cand):
-            pick = np.argpartition(np.where(valid, self.ring_used[cand], -1), n - 1)[:n]
-            take, valid = cand[pick], valid[pick]
+        parts, need = [self._victims[:0]], n
+        while need:
+            at = self._victims_at
+            q = self._victims[at:]
+            ok = self._reusable_mask(q) & (self.ring_used[q] == self._victims_used[at:])
+            idx = np.flatnonzero(ok)[:need]
+            parts.append(q[idx])
+            need -= len(idx)
+            if need:
+                self._rank_victims(need, np.concatenate(parts))
+            else:
+                self._victims_at = at + int(idx[-1]) + 1
+        take = np.concatenate(parts)
+        valid = (self.ring_state[take] == CLEAN) & self._slot_valid(take)
         lost = take[valid]
         self.page_ring[self.ring_page[lost]] = -1
         self.ring_page[take] = -1
@@ -465,10 +499,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             rest = len(pages) - c0
             with self._sched_lock():
                 self._reap_loads()
-                cand = self._reusable()
-                n = min(rest, WRITE_JOB_PAGES, len(cand))
+                n = min(rest, WRITE_JOB_PAGES, self._n_reusable())
                 slots = (
-                    self._take_slots(n, cand)
+                    self._take_slots(n)
                     if n
                     else self._acquire(min(rest, WRITE_CHUNK_PAGES), "write")
                 )
@@ -687,17 +720,16 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self._touch(held)
         if not len(need):
             return True
-        cand = self._reusable()
         n = min(
             len(need),
             kvz.PREFETCH_PAGES - self._prefetching,
-            len(cand) - WRITE_RESERVE_PAGES,
+            self._n_reusable() - WRITE_RESERVE_PAGES,
         )
         self.stats["prefetch_calls"] += 1
         if n < len(need):
             self.stats["prefetch_clipped"] += 1
         if n > 0:
-            self._fill(need[:n], self._take_slots(n, cand), DEFERRED)
+            self._fill(need[:n], self._take_slots(n), DEFERRED)
             self._prefetching += n
             self.stats["prefetch_pages"] += n
         return n == len(need)

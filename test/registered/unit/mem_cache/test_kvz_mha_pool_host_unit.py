@@ -358,6 +358,23 @@ class TestZstdHostPool(CustomTestCase):
                 self._write(pool, DEVICE_PAGES, {})
                 self.assertTrue(pool._page_in_ring(oldest).all())
 
+    def test_takes_are_the_least_recently_used_across_rankings(self):
+        pool = self._pool()
+        for _ in range(8):
+            self._write(pool, DEVICE_PAGES, {})
+        self._drain(pool)
+        ok = np.flatnonzero(pool._reusable_mask())
+        valid = (pool.ring_state[ok] == mha_kvz.CLEAN) & pool._slot_valid(ok)
+        rank = dict(zip(ok.tolist(), np.where(valid, pool.ring_used[ok], -1).tolist()))
+        with mock.patch.object(mha_kvz, "VICTIM_PAGES", 8), pool.lock:
+            pool._victims_at = len(pool._victims)
+            # 5 from one ranking, then 3 more from it and 3 from the next
+            got = pool._take_slots(5).tolist()
+            pool.ring_state[got] = mha_kvz.FILLING
+            got += pool._take_slots(6).tolist()
+        self.assertEqual(len(set(got)), 11)
+        self.assertLessEqual(max(rank[s] for s in got), sorted(rank.values())[10])
+
     def test_load_ready_defers_until_the_hit_is_in_the_ring(self):
         pool = self._pool()
         ref = {}
