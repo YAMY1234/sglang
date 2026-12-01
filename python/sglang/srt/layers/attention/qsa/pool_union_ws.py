@@ -98,6 +98,9 @@ WS3_NBV = _env_num("SGLANG_QSA_K6C_WS3_NBV", 2, int)
 # <= SMs (the split grid serves larger batches). Off by default; wins over WS3 / WS2 when set.
 WS4 = _env_flag("SGLANG_QSA_K6C_WS4")
 WS4_PIPE = _env_num("SGLANG_QSA_K6C_WS4_PIPE", 1, int)  # 1: ws's load / convert, 3: ws3's
+# K21: past one wave (kv_heads x requests > SMs, B > 106 on VR200) ws4 on a grid of WS4_WAVES x SMs balanced
+# segments instead of the split grid (0: off, the K6c behaviour). Merge order only, like ws4 itself.
+WS4_WAVES = _env_num("SGLANG_QSA_K21_WS4_WAVES", 0, int)
 
 _LOGGED_ROWS: set = set()
 
@@ -1884,7 +1887,7 @@ def _pool_desc(cache):
 
 
 def union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
-                     pdl=False):
+                     pdl=False, grid=None):
     """ws4 (balanced one-wave grid) and its merge over kernel U's lists; writes out [rows, QH * D]."""
     rows = q3.shape[0]
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
@@ -1892,7 +1895,7 @@ def union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out
     gq = qh // kv_heads
     qp = 64
     dev = q3.device
-    grid = max(_num_sms(dev), kv_heads * requests)
+    grid = max(_num_sms(dev) if grid is None else grid, kv_heads * requests)
     m_buf = torch.empty(grid * qp, dtype=torch.float32, device=dev)
     l_buf = torch.empty(grid * qp, dtype=torch.float32, device=dev)
     acc_buf = torch.empty(grid * qp * dim, dtype=torch.float32, device=dev)
@@ -1920,6 +1923,11 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
     if (WS4 if ws4 is None else ws4) and k_cache.shape[1] * requests <= _num_sms(q3.device):
         return union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale,
                                 nt, pdl=pdl)
+    if (WS4 if ws4 is None else ws4) and WS4_WAVES > 0:
+        sms = _num_sms(q3.device)
+        waves = max(WS4_WAVES, -(-k_cache.shape[1] * requests // sms))
+        return union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale,
+                                nt, pdl=pdl, grid=waves * sms)
     rows = q3.shape[0]
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
     qh = q3.shape[1]
