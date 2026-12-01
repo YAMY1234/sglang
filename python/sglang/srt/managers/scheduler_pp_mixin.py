@@ -1280,11 +1280,11 @@ class SchedulerPPMixin:
         )
         return next_pp_outputs, next_batch_result, d2h_event
 
-    @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List):
         """Send this iteration's request list on; plugins hook this name."""
         return self._pp_send_pyobj_to_next_stage(recv_reqs, async_send=True)
 
+    @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
