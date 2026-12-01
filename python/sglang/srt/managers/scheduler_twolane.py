@@ -93,6 +93,7 @@ def _setup(self):
     # interval's min bs (the whole-GPU pdi rhythm: same B, rounds per prefill batch = max(N, P_B / D_A))
     self._tl_pf_rounds = int(os.environ.get("SGLANG_S9_PF_ROUNDS", "0"))
     self._tl_pf_launch_at = -(1 << 30)
+    self._tl_pf_idle_t = None  # host time lane B's queue went empty (no batch in flight)
     self._tl_n = {"xrec_handoff": 0, "xrec_retract": 0, "a_free_marks": 0, "b_free_waits": 0,
                   "gate_blocked": 0, "reap_deferred": 0}
     _assert_supported(self)
@@ -530,21 +531,33 @@ def _pf_process(self, batch, cp, result):
 def _prefill_service(self) -> bool:
     did = False
     q = self._tl_pf_q
+    t_proc = None
     while q and _done((q[0][1], q[0][2])):
         t0 = time.perf_counter()
         with _LaneScope(self, "B"):
             _pf_process(self, *q.popleft())
-        self._tl_host["pf_proc"] += time.perf_counter() - t0
+        t_proc = time.perf_counter() - t0
+        self._tl_host["pf_proc"] += t_proc
         did = True
     if len(q) >= self._tl_pf_depth:
         return did
     t0 = time.perf_counter()
     with _LaneScope(self, "B"):
         batch = _pf_plan(self)
-        self._tl_host["pf_plan"] += time.perf_counter() - t0
+        t_plan = time.perf_counter() - t0
+        self._tl_host["pf_plan"] += t_plan
         if batch is not None:
+            # S9d: host time from noticing the previous batch done to this launch (lane B's GPU idles meanwhile)
+            self._tl_instr.note({"pfh": [round(1e3 * (t_proc or 0.0), 2), round(1e3 * t_plan, 2),
+                                         round(1e3 * (time.perf_counter() - self._tl_pf_idle_t), 2)
+                                         if self._tl_pf_idle_t else None], "t": round(time.time(), 4)})
             _pf_launch(self, batch)
             did = True
+    if not q:
+        if self._tl_pf_idle_t is None:
+            self._tl_pf_idle_t = time.perf_counter()
+    else:
+        self._tl_pf_idle_t = None
     return did
 
 
