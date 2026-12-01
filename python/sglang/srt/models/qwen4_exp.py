@@ -835,6 +835,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                shared_name=getattr(config, "ple_offload_shared_name", None),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1087,6 +1088,30 @@ def _gather_ple_embedding_from_pinned_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _time_ple_gather(
+    emb: "Qwen4ExpPinnedHostEmbedding", rows: int = 16384 * 16
+) -> float:
+    """Median ms of a prefill-sized gather of random rows: about 0.29 on huge pages
+    near the table on VR200, 1.19 from the far socket, 3-6 on 64 KiB pages."""
+    ids = torch.randint(
+        emb.shard_indices.org_vocab_start_index,
+        emb.shard_indices.org_vocab_end_index,
+        (rows,),
+        device=torch.cuda.current_device(),
+    )
+    out = emb.gather(ids)
+    times = []
+    for _ in range(5):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        emb.gather(ids, out=out)
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[2]
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
@@ -1121,6 +1146,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        shared_name: Optional[str] = None,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1153,7 +1179,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 f"rows{self.shard_indices.org_vocab_start_index}"
                 f"-{self.shard_indices.org_vocab_end_index}"
             ),
+            shared_name=shared_name,
         )
+        # Shared backend only: an attaching server skips the copy and checks the
+        # creator's table once loading ends.
+        self._shared_table = getattr(host_table, "_sglang_ple_shared", None)
         # Only the file backend has anything to prefetch (rows live on storage).
         self._file_prefetcher = make_ple_file_prefetcher(host_table)
         # ... and only it needs its resident set bounded: a fault maps a whole
@@ -3102,7 +3132,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shard_start = shard_idx * shard_size
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
-            copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+            shared = getattr(emb, "_shared_table", None)
+            if shared is None or shared.creator:
+                copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
 
@@ -3302,6 +3334,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
+        for ple_mod in ple_modules.values():
+            shared = getattr(ple_mod.ngram_embedding, "_shared_table", None)
+            if shared is not None:
+                shared.finish_load()
+                logger.info(
+                    "PLE table: a 16K-token gather (262144 random rows) takes %.3f ms",
+                    _time_ple_gather(ple_mod.ngram_embedding),
+                )
 
         if skipped_visual_count > 0:
             logger.info(

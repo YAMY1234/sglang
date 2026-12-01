@@ -1130,8 +1130,12 @@ class ExecOffload(msgspec.Struct):
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
             "weights. Requires a device that reports "
-            "cudaDevAttrPageableMemoryAccessUsesHostPageTables.",
-            choices=["pinned", "file"],
+            "cudaDevAttrPageableMemoryAccessUsesHostPageTables. 'shared' keeps "
+            "one pinned table per node in a file under --ple-offload-dir "
+            "(default /dev/shm) for every server started with the same "
+            "--ple-offload-shared-name: the first one creates and fills it and "
+            "is charged for it, the others attach.",
+            choices=["pinned", "file", "shared"],
         ),
     ] = "pinned"
     ple_offload_dir: A[
@@ -1142,6 +1146,14 @@ class ExecOffload(msgspec.Struct):
             "$SGLANG_CACHE_DIR/ple/<model path>, one directory per checkpoint. "
             "The file is sparse and reused across restarts; put it on fast "
             "local storage (NVMe).",
+        ),
+    ] = None
+    ple_offload_shared_name: A[
+        Optional[str],
+        Arg(
+            help="Name of the node's shared PLE table when --ple-offload-backend "
+            "is 'shared'. Defaults to sglang-ple-<SLURM_JOB_ID>-<model path>. The "
+            "launcher removes <dir>/<name>* once every server is up.",
         ),
     ] = None
     engram_config: A[
