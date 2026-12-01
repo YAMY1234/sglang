@@ -573,10 +573,18 @@ def event_loop_twolane(self):
             continue
         t0 = time.perf_counter()
         busy = False
+        q = self._tl_pf_q
+        # S9d: a finished prefill batch is processed and the next one planned / launched first: lane B's GPU is idle
+        # until then (one batch in flight), lane A has up to two rounds queued
+        pf_first = bool(q) and _done((q[0][1], q[0][2]))
+        if pf_first:
+            busy |= _prefill_service(self)
+            t0 = time.perf_counter()
         if _dec_ready(self):
             busy |= _decode_service(self)
             self._tl_host["dec"] += time.perf_counter() - t0
-        busy |= _prefill_service(self)
+        if not pf_first:
+            busy |= _prefill_service(self)
         instr.harvest()
         _stats(self)
         idle = (not self._tl_pf_q and not _dec_has_work(self)
