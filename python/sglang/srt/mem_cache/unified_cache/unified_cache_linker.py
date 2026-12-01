@@ -278,6 +278,8 @@ class UnifiedCacheLinkerWrapper:
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
+        # The rids of the batch finish_loads last waited for, landed or not.
+        self.last_load_rids: frozenset[str] = frozenset()
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
@@ -584,6 +586,7 @@ class UnifiedCacheLinkerWrapper:
         peer only receives the broadcast and never sees the source's error.
         """
         rids, self.inflight_load_rids = self.inflight_load_rids, []
+        self.last_load_rids = frozenset(rids)
         if not rids:
             return []
         index, self.inflight_load_index = self.inflight_load_index, -1

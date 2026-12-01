@@ -71,7 +71,7 @@ from sglang.srt.disaggregation.utils import (
     prepare_abort,
     setup_state_kv_args,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.speculative.dflash_draft_ring import get_draft_kv_ring
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -600,6 +600,9 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_WHEN_READY (set by event_loop_pp_disagg_prefill).
     _pp_early_send_when_ready: bool = False
+    # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
+    # (set by event_loop_pp_disagg_prefill).
+    _pp_early_send_hold_loaded: bool = False
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1567,7 +1570,11 @@ class SchedulerDisaggregationPrefillMixin:
             != "prefill_complete"
             and self.kv_checksum_computer is None
             and not self.enable_staging
-            and not self.enable_unified_cache_external_linker
+            and (
+                not self.enable_unified_cache_external_linker
+                or envs.SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER.get()
+                != PPEarlySendLinkerLevel.OFF
+            )
             and not self.spec_algorithm.is_eagle()
             and not _is_npu
         )
@@ -1608,10 +1615,17 @@ class SchedulerDisaggregationPrefillMixin:
         that event completed, from _pp_pd_flush_early_sends), and leaves the aux
         (first-token metadata) to the last stage. The last stage, which sampled the
         first token, sends after the token's D2H lands (_pp_pd_flush_early_sends)."""
+        # The rids the external linker loaded for this micro-batch are the same on every
+        # stage; whether a load landed is not, so an early-sent set that skips them is.
+        loaded = (
+            self.tree_cache.linker.last_load_rids
+            if self._pp_early_send_hold_loaded
+            else ()
+        )
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
-            if self._pp_pd_early_send_eligible(req)
+            if req.rid not in loaded and self._pp_pd_early_send_eligible(req)
         ]
         if not reqs:
             return

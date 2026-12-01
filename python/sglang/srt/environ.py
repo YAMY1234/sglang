@@ -250,6 +250,21 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+class PPEarlySendLinkerLevel(IntEnum):
+    """PP PD early send of a last KV chunk when an external cache linker loads prefixes.
+
+    OFF: no early send with an external linker
+    UNLOADED: only requests the linker loaded nothing for in that micro-batch;
+        the early-sent set is then the same on every stage
+    LANDED: also requests whose load landed on this stage; a stage whose load
+        failed keeps the request for its result, which aborts it there
+    """
+
+    OFF = 0
+    UNLOADED = 1
+    LANDED = 2
+
+
 def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     """A non-bool child's default: ``best`` under the K3.1 GB switch."""
     return lambda: (
@@ -977,6 +992,9 @@ class Envs:
     # worker only once its forward completed, as the last stage does, instead of at launch with the forward's
     # event; a transfer worker blocked on that event holds up every ready chunk queued behind it.
     SGLANG_PP_PD_EARLY_SEND_WHEN_READY = EnvBool(False)
+    # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: also with an external cache linker, for the requests
+    # PPEarlySendLinkerLevel names. A load's verdict is one stage's own; the set of loads is not.
+    SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER = EnvInt(PPEarlySendLinkerLevel.OFF)
 
     # ===================================================================
     # Distributed and model-parallel runtime

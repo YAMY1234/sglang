@@ -1182,6 +1182,10 @@ def test_finish_loads_releases_private_index_references(landed, caplog):
     assert wrapper.finish_loads() == ([] if landed else ["rid"])
     assert wrapper.private_load_indices == {}
     assert ("External linker load failed" in caplog.text) is (not landed)
+    # The batch's load set does not depend on this rank's verdict.
+    assert wrapper.last_load_rids == {"rid"}
+    assert wrapper.finish_loads() == []
+    assert wrapper.last_load_rids == frozenset()
 
 
 @pytest.mark.parametrize("operation", ["reset", "close"])

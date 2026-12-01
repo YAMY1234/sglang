@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
-from sglang.srt.environ import envs
+from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -308,6 +308,11 @@ class SchedulerPPMixin:
             self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
             self._pp_early_send_when_ready = envs.SGLANG_PP_PD_EARLY_SEND_WHEN_READY.get()
+            self._pp_early_send_hold_loaded = (
+                self.enable_unified_cache_external_linker
+                and envs.SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER.get()
+                < PPEarlySendLinkerLevel.LANDED
+            )
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward of it completes; the last stage sends the first-token "

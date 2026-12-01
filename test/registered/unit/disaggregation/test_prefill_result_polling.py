@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSende
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import DisaggregationMode, pp_sync_polls
-from sglang.srt.environ import envs
+from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
@@ -1699,6 +1699,65 @@ class TestPPPrefillEarlySend(CustomTestCase):
             with envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.override(True):
                 stage.spec_algorithm = SpeculativeAlgorithm.DFLASH
                 self.assertFalse(stage._pp_pd_early_send_enabled())
+
+    def test_gate_with_an_external_linker_needs_its_own_switch(self):
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage.kv_checksum_computer = None
+        stage.enable_staging = False
+        stage.enable_unified_cache_external_linker = True
+        stage.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        switch = envs.SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER
+        with published_topology(pp_size=2):
+            with envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.override(True):
+                self.assertFalse(stage._pp_pd_early_send_enabled())
+                for level in (
+                    PPEarlySendLinkerLevel.UNLOADED,
+                    PPEarlySendLinkerLevel.LANDED,
+                ):
+                    with switch.override(level.value):
+                        self.assertTrue(stage._pp_pd_early_send_enabled())
+            # Its own switch does not turn early send on.
+            with switch.override(PPEarlySendLinkerLevel.LANDED.value):
+                self.assertFalse(stage._pp_pd_early_send_enabled())
+
+    def test_one_stage_failed_load_and_the_early_sent_set(self):
+        """SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER. UNLOADED: a stage whose load failed
+        keeps the same early-sent set as the stages where it landed. LANDED: it differs
+        from them only in the request it aborts at its result."""
+        for hold_loaded in (True, False):
+            early_sent = []
+            for load_failed in (False, True):
+                plain = _early_req("plain", 1)
+                loaded = _early_req("loaded", 2)
+                if load_failed:
+                    loaded.discard_output_reason = FINISH_ABORT("load failed")
+                linker = SimpleNamespace(last_load_rids=frozenset({"loaded"}))
+                stage = _PPEarlySendScheduler(is_last_rank=False)
+                stage._pp_early_send_hold_loaded = hold_loaded
+                stage.tree_cache = SimpleNamespace(linker=linker)
+                batch = SimpleNamespace(reqs=[plain, loaded], forward_iter=5)
+                stage._pp_pd_early_send_last_chunks(batch, None, _ForwardEvent())
+                self.assertEqual(
+                    {s[0] for s in stage.sent}, stage.disagg_prefill_early_sent_rids
+                )
+                early_sent.append(set(stage.disagg_prefill_early_sent_rids))
+
+                # A later micro-batch that loads nothing for it (a last chunk after the
+                # one that loaded) sends early, unless this stage's load of it failed.
+                linker.last_load_rids = frozenset()
+                stage.sent.clear()
+                batch = SimpleNamespace(reqs=[loaded], forward_iter=6)
+                stage._pp_pd_early_send_last_chunks(batch, None, _ForwardEvent())
+                self.assertEqual(
+                    [s[0] for s in stage.sent], [] if load_failed else ["loaded"]
+                )
+            landed, failed = early_sent
+            if hold_loaded:
+                self.assertEqual(landed, {"plain"})
+                self.assertEqual(failed, {"plain"})
+            else:
+                self.assertEqual(landed, {"plain", "loaded"})
+                self.assertEqual(failed, {"plain"})
 
 
 class TestDeferredEarlySettle(CustomTestCase):
