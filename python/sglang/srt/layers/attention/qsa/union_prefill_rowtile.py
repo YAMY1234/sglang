@@ -48,6 +48,7 @@ softmax offset. P is rounded to bf16 for the PV MMA and summed in fp32 unrounded
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -82,6 +83,16 @@ KV_SLOTS = 5
 SCHED_SLOTS = 8
 #: The next item's Q is fetched once this many tiles of the current item remain to load.
 Q_LEAD = 3
+#: K32 (SGLANG_QSA_ROWTILE_P_SMEM=1, default off): P goes through a 2-stage smem buffer and PV reads
+#: it from there, so the S buffers free up as soon as the softmax has read them and the MMA warp
+#: issues QK two tiles ahead of PV (was one, behind PV(j - 1)'s P). Bitwise to the TMEM-P path.
+P_SMEM = os.environ.get("SGLANG_QSA_ROWTILE_P_SMEM", "0").strip().lower() in ("1", "true", "yes", "on")
+#: K32 (SGLANG_QSA_ROWTILE_MASK_SKIP=1, default off): a warp skips the exp2 of a 4-key group (one 4-token
+#: selection block) that none of its rows selected. Bitwise (those P are 0 either way).
+MASK_SKIP = os.environ.get("SGLANG_QSA_ROWTILE_MASK_SKIP", "0").strip().lower() in ("1", "true", "yes", "on")
+#: K32 (SGLANG_QSA_ROWTILE_PF2=1, default off): the softmax's mask words and the loaders' union slot
+#: indices are fetched two tiles ahead (were one; their L2 latency sat on the per-tile critical path).
+PF2 = os.environ.get("SGLANG_QSA_ROWTILE_PF2", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dsl_user_op
@@ -106,6 +117,10 @@ class _RowtileAttentionKernel:
         kv_slots: int = KV_SLOTS,
         rescale_threshold: float = 8.0,
         use_pdl: bool = True,
+        p_smem: bool = False,
+        mask_skip: bool = False,
+        pf2: bool = False,
+        ldmap: bool = False,
     ):
         assert head_dim == 256, (
             "the TMEM plan (O 256 + 2 x S 64 + Q 128 columns) is laid out for D = 256"
@@ -125,9 +140,13 @@ class _RowtileAttentionKernel:
         self.q_lead = Q_LEAD
         self.tau = rescale_threshold
         self.use_pdl = use_pdl
+        self.p_smem = p_smem
+        self.mask_skip = mask_skip
+        self.pf2 = pf2
+        self.ldmap = ldmap
         self.mma_warp = 4
         self.load_warp0 = 5
-        self.threads = 32 * 9
+        self.threads = 32 * (10 if self.ldmap else 9)
         self.tmem_o = 0
         self.tmem_s0 = 256
         self.tmem_q = 384  # Q as the QK MMA's A operand: 256 bf16 a row, two a column
@@ -183,7 +202,7 @@ class _RowtileAttentionKernel:
                 Float32,
                 tcgen05.CtaGroup.ONE,
                 (self.bm, self.d),
-                tcgen05.OperandSource.TMEM,
+                tcgen05.OperandSource.SMEM if self.p_smem else tcgen05.OperandSource.TMEM,
             )
 
         # Overwrite / accumulate twins of each MMA: the ACCUMULATE field is set once at kernel
@@ -196,7 +215,9 @@ class _RowtileAttentionKernel:
         v_layout = sm100_utils.make_smem_layout_b(
             pv_mma, (self.bm, self.d, self.bn), BF16, self.kv_slots
         )
-        p_layout = sm100_utils.make_smem_layout_a(pv_mma, (self.bm, self.d, self.bn), BF16, 1)
+        p_layout = sm100_utils.make_smem_layout_a(
+            pv_mma, (self.bm, self.d, self.bn), BF16, 2 if self.p_smem else 1
+        )
 
         @cute.struct
         class SharedStorage:
@@ -219,7 +240,30 @@ class _RowtileAttentionKernel:
                 cute.struct.MemRange[BF16, self.group_size * self.rows_per_tile * self.d], 1024
             ]
 
-        self.shared_storage = SharedStorage
+        @cute.struct
+        class SharedStorageP:
+            q_full: cute.struct.MemRange[Int64, 1]
+            kv_full: cute.struct.MemRange[Int64, self.kv_slots]
+            kv_empty: cute.struct.MemRange[Int64, self.kv_slots]
+            s_full: cute.struct.MemRange[Int64, 2]
+            p_full: cute.struct.MemRange[Int64, 2]
+            o_full: cute.struct.MemRange[Int64, 1]
+            o_final: cute.struct.MemRange[Int64, 1]
+            qs_full: cute.struct.MemRange[Int64, 1]
+            qs_empty: cute.struct.MemRange[Int64, 1]
+            sch_full: cute.struct.MemRange[Int64, self.sched_slots]
+            sch_empty: cute.struct.MemRange[Int64, self.sched_slots]
+            sch_val: cute.struct.MemRange[Int32, self.sched_slots]
+            tmem_holding: Int32
+            s_empty: cute.struct.MemRange[Int64, 2]
+            p_empty: cute.struct.MemRange[Int64, 2]
+            sKV: cute.struct.Align[cute.struct.MemRange[BF16, cute.cosize(k_layout)], 1024]
+            sQ: cute.struct.Align[
+                cute.struct.MemRange[BF16, self.group_size * self.rows_per_tile * self.d], 1024
+            ]
+            sP: cute.struct.Align[cute.struct.MemRange[BF16, cute.cosize(p_layout)], 1024]
+
+        self.shared_storage = SharedStorageP if self.p_smem else SharedStorage
 
         # The epilogue's TMA store: out viewed as (D, heads, rows), one box = 64 dims of the
         # group's G heads x R rows, staged in the Q buffer as 128-byte SW128 rows (MMA row m =
@@ -323,6 +367,11 @@ class _RowtileAttentionKernel:
 
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
+        s_empty = storage.s_full.data_ptr()  # unused unless p_smem
+        p_empty = storage.p_full.data_ptr()
+        if cutlass.const_expr(self.p_smem):
+            s_empty = storage.s_empty.data_ptr()
+            p_empty = storage.p_empty.data_ptr()
         q_full = storage.q_full.data_ptr()
         kv_full = storage.kv_full.data_ptr()
         kv_empty = storage.kv_empty.data_ptr()
@@ -348,6 +397,10 @@ class _RowtileAttentionKernel:
             cute.arch.mbarrier_init(qs_full, 128)
             # One arrival a hand-back: softmax thread 0, after the softmax warps are done with it.
             cute.arch.mbarrier_init(qs_empty, 1)
+            if cutlass.const_expr(self.p_smem):
+                for i in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(s_empty + i, 128)
+                    cute.arch.mbarrier_init(p_empty + i, 1)
             for i in cutlass.range_constexpr(self.sched_slots):
                 cute.arch.mbarrier_init(sch_full + i, 1)
                 # One elected lane of each of the 9 warps releases an item.
@@ -366,6 +419,9 @@ class _RowtileAttentionKernel:
         pv_thr = pv_mma.get_slice(0)
         sK = storage.sKV.get_tensor(k_layout.outer, swizzle=k_layout.inner)
         sV = cute.make_tensor(cute.recast_ptr(sK.iterator, v_layout.inner), v_layout.outer)
+        sP = sK  # unused unless p_smem
+        if cutlass.const_expr(self.p_smem):
+            sP = storage.sP.get_tensor(p_layout.outer, swizzle=p_layout.inner)
         sQ = storage.sQ.data_ptr()
         sO = storage.sQ.get_tensor(
             cute.make_layout(
@@ -375,9 +431,17 @@ class _RowtileAttentionKernel:
             swizzle=cute.make_swizzle(3, 4, 3),
         )
 
-        if warp_idx >= self.load_warp0:
+        lt0 = tidx - 32 * self.load_warp0
+        is_loader = warp_idx >= self.load_warp0
+        if cutlass.const_expr(self.ldmap):
+            is_loader = (warp_idx >= self.load_warp0) and (warp_idx != 8)
+            if warp_idx == 9:
+                lt0 = tidx - 32 * 6
+        if warp_idx == 8 and cutlass.const_expr(self.ldmap):
+            pass
+        elif is_loader:
             self.load_role(
-                tidx - 32 * self.load_warp0,
+                lt0,
                 sK,
                 sQ,
                 q,
@@ -431,6 +495,9 @@ class _RowtileAttentionKernel:
                 sch_full,
                 sch_empty,
                 sch_val,
+                s_empty,
+                p_empty,
+                sP,
             )
             tmem_users.arrive_and_wait()
             cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
@@ -463,6 +530,9 @@ class _RowtileAttentionKernel:
                 sO,
                 tma_atom_o,
                 tma_tensor_o,
+                s_empty,
+                p_empty,
+                sP,
             )
             tmem_users.arrive_and_wait()
 
@@ -603,11 +673,16 @@ class _RowtileAttentionKernel:
                     slots + Int64(group) * slots_stride_group, cute.make_layout((1 << 30,))
                 )
                 slot_next = cute.make_rmem_tensor((4,), Int32)
+                slot_n2 = cute.make_rmem_tensor((4,), Int32)
                 k_cur = cute.make_rmem_tensor((4,), Int64)
                 v_cur = cute.make_rmem_tensor((4,), Int64)
                 v_prev = cute.make_rmem_tensor((4,), Int64)
+                v_prev2 = cute.make_rmem_tensor((4,), Int64)
                 for t in cutlass.range_constexpr(4):
                     slot_next[t] = mSlots[cutlass.min(first_token + 4 * t, listed - 1)]
+                if cutlass.const_expr(self.pf2):
+                    for t in cutlass.range_constexpr(4):
+                        slot_n2[t] = mSlots[cutlass.min(self.bn + first_token + 4 * t, listed - 1)]
                 for j in cutlass.range(0, tiles, 1, unroll=1):
                     for t in cutlass.range_constexpr(4):
                         slot = slot_next[t]
@@ -623,22 +698,41 @@ class _RowtileAttentionKernel:
                             + kv_head * v_stride_head
                             + tok * v_stride_token
                         )
-                    if j + 1 < tiles:
+                    if cutlass.const_expr(self.pf2):
                         for t in cutlass.range_constexpr(4):
-                            slot_next[t] = mSlots[
-                                cutlass.min((j + 1) * self.bn + first_token + 4 * t, listed - 1)
-                            ]
+                            slot_next[t] = slot_n2[t]
+                        if j + 2 < tiles:
+                            for t in cutlass.range_constexpr(4):
+                                slot_n2[t] = mSlots[
+                                    cutlass.min((j + 2) * self.bn + first_token + 4 * t, listed - 1)
+                                ]
+                    else:
+                        if j + 1 < tiles:
+                            for t in cutlass.range_constexpr(4):
+                                slot_next[t] = mSlots[
+                                    cutlass.min((j + 1) * self.bn + first_token + 4 * t, listed - 1)
+                                ]
                     # K(j)
                     cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
                     self.issue_tile(atom, k, k_cur, sKV_c, ring, chunk, first_token)
                     cute.arch.cp_async_mbarrier_arrive_noinc(kv_full + ring)
                     ring, ring_phase = self.advance(ring, ring_phase)
-                    if j > 0:
-                        # V(j - 1)
-                        cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
-                        self.issue_tile(atom, v, v_prev, sKV_c, ring, chunk, first_token)
-                        cute.arch.cp_async_mbarrier_arrive_noinc(kv_full + ring)
-                        ring, ring_phase = self.advance(ring, ring_phase)
+                    if cutlass.const_expr(self.p_smem):
+                        if j > 1:
+                            # V(j - 2)
+                            cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
+                            self.issue_tile(atom, v, v_prev2, sKV_c, ring, chunk, first_token)
+                            cute.arch.cp_async_mbarrier_arrive_noinc(kv_full + ring)
+                            ring, ring_phase = self.advance(ring, ring_phase)
+                        for t in cutlass.range_constexpr(4):
+                            v_prev2[t] = v_prev[t]
+                    else:
+                        if j > 0:
+                            # V(j - 1)
+                            cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
+                            self.issue_tile(atom, v, v_prev, sKV_c, ring, chunk, first_token)
+                            cute.arch.cp_async_mbarrier_arrive_noinc(kv_full + ring)
+                            ring, ring_phase = self.advance(ring, ring_phase)
                     for t in cutlass.range_constexpr(4):
                         v_prev[t] = v_cur[t]
                     if j == q_at and ntiles > 0:
@@ -648,6 +742,13 @@ class _RowtileAttentionKernel:
                         self.issue_q(lt, nrow0, nnrows, nhead, rows, q, q_stride_row, sQ)
                         cute.arch.cp_async_mbarrier_arrive_noinc(qs_full)
                         q_ready = Int32(1)
+                if cutlass.const_expr(self.p_smem):
+                    if tiles > 1:
+                        # V(tiles - 2)
+                        cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
+                        self.issue_tile(atom, v, v_prev2, sKV_c, ring, chunk, first_token)
+                        cute.arch.cp_async_mbarrier_arrive_noinc(kv_full + ring)
+                        ring, ring_phase = self.advance(ring, ring_phase)
                 # V(tiles - 1)
                 cute.arch.mbarrier_wait(kv_empty + ring, ring_phase)
                 self.issue_tile(atom, v, v_prev, sKV_c, ring, chunk, first_token)
@@ -765,6 +866,9 @@ class _RowtileAttentionKernel:
         sch_full,
         sch_empty,
         sch_val,
+        s_empty,
+        p_empty,
+        sP,
     ):
         """Per item: QK(0), then QK(j) / PV(j - 1) pairs, then the last PV. S/P buffer b sits at
         TMEM columns tmem_s0 + 64 b, b = the CTA's tile count mod 2; QK(t) overwrites S[t % 2] only
@@ -780,8 +884,11 @@ class _RowtileAttentionKernel:
         tStS = qk_thr.make_fragment_C(qk_thr.partition_shape_C((self.bm, self.bn)))
         tOtO_f = pv_thr.make_fragment_C(pv_thr.partition_shape_C((self.bm, self.d)))
         tOtO = cute.make_tensor(tmem_ptr + self.tmem_o, tOtO_f.layout)
-        tP = cute.make_tensor(tmem_ptr + self.tmem_s0, p_layout.outer)
-        tOrP = pv_thr.make_fragment_A(tP)[None, None, None, 0]
+        if cutlass.const_expr(self.p_smem):
+            tOrP = pv_thr.make_fragment_A(sP)
+        else:
+            tP = cute.make_tensor(tmem_ptr + self.tmem_s0, p_layout.outer)
+            tOrP = pv_thr.make_fragment_A(tP)[None, None, None, 0]
         n = Int32(0)
         g = Int32(0)
         nq = Int32(0)
@@ -790,71 +897,134 @@ class _RowtileAttentionKernel:
         item = self.read_item(n, sch_full, sch_val)
         while item >= 0:
             group, kv_head, tiles, listed, _, _ = self.item_info(item, plan, num_kv_heads)
-            if tiles > 0:
-                cute.arch.mbarrier_wait(q_full, nq % 2)
-                tcgen05_fence_after()
-                # QK(0)
-                buf0 = g % 2
-                cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
-                self.gemm_qk(
-                    qk_mma,
-                    qk_mma_acc,
-                    tSrQ,
-                    tSrK[None, None, None, ring],
-                    cute.make_tensor(tmem_ptr + (self.tmem_s0 + buf0 * self.bn), tStS.layout),
-                )
-                with cute.arch.elect_one():
-                    tcgen05.commit(s_full + buf0)
-                    tcgen05.commit(kv_empty + ring)
-                ring, ring_phase = self.advance(ring, ring_phase)
-                for j in cutlass.range(1, tiles + 1, 1, unroll=1):
-                    t = g + j
-                    if j < tiles:
-                        # QK(j) into S[t % 2]
-                        buf = t % 2
-                        cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
-                        self.gemm_qk(
-                            qk_mma,
-                            qk_mma_acc,
-                            tSrQ,
-                            tSrK[None, None, None, ring],
-                            cute.make_tensor(
-                                tmem_ptr + (self.tmem_s0 + buf * self.bn), tStS.layout
-                            ),
-                        )
-                        with cute.arch.elect_one():
-                            tcgen05.commit(s_full + buf)
-                            tcgen05.commit(kv_empty + ring)
-                        ring, ring_phase = self.advance(ring, ring_phase)
-                    # PV(j - 1)
-                    prev = t - 1
-                    pbuf = prev % 2
-                    cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
-                    cute.arch.mbarrier_wait(p_full + pbuf, (prev // 2) % 2)
+            if cutlass.const_expr(self.p_smem):
+                if tiles > 0:
+                    cute.arch.mbarrier_wait(q_full, nq % 2)
                     tcgen05_fence_after()
-                    tOrP_b = cute.make_tensor(
-                        cute.recast_ptr(
-                            tmem_ptr + (self.tmem_s0 + pbuf * self.bn), dtype=tOrP.element_type
-                        ),
-                        tOrP.layout,
-                    )
-                    if j == 1:
-                        self.gemm_pv(pv_mma, pv_mma_acc, tOrP_b, tOrV[None, None, None, ring], tOtO)
-                    else:
-                        self.gemm_pv(
-                            pv_mma_acc, pv_mma_acc, tOrP_b, tOrV[None, None, None, ring], tOtO
-                        )
+                    # QK(0), QK(1)
+                    for jj in cutlass.range_constexpr(2):
+                        if jj < tiles:
+                            ring, ring_phase = self.issue_qk(
+                                g + jj, qk_mma, qk_mma_acc, tSrQ, tSrK, tStS, tmem_ptr, ring,
+                                ring_phase, kv_full, kv_empty, s_full, s_empty,
+                            )
+                    for j in cutlass.range(0, tiles, 1, unroll=1):
+                        t = g + j
+                        if j + 2 < tiles:
+                            ring, ring_phase = self.issue_qk(
+                                t + 2, qk_mma, qk_mma_acc, tSrQ, tSrK, tStS, tmem_ptr, ring,
+                                ring_phase, kv_full, kv_empty, s_full, s_empty,
+                            )
+                        # PV(j): P from smem stage t % 2
+                        pbuf = t % 2
+                        cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
+                        cute.arch.mbarrier_wait(p_full + pbuf, (t // 2) % 2)
+                        tcgen05_fence_after()
+                        if j == 0:
+                            self.gemm_pv(
+                                pv_mma, pv_mma_acc, tOrP[None, None, None, pbuf],
+                                tOrV[None, None, None, ring], tOtO,
+                            )
+                        else:
+                            self.gemm_pv(
+                                pv_mma_acc, pv_mma_acc, tOrP[None, None, None, pbuf],
+                                tOrV[None, None, None, ring], tOtO,
+                            )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(kv_empty + ring)
+                            tcgen05.commit(p_empty + pbuf)
+                            tcgen05.commit(o_full)
+                        ring, ring_phase = self.advance(ring, ring_phase)
                     with cute.arch.elect_one():
+                        tcgen05.commit(o_final)
+                    g = g + tiles
+                    nq = nq + 1
+            else:
+                if tiles > 0:
+                    cute.arch.mbarrier_wait(q_full, nq % 2)
+                    tcgen05_fence_after()
+                    # QK(0)
+                    buf0 = g % 2
+                    cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
+                    self.gemm_qk(
+                        qk_mma,
+                        qk_mma_acc,
+                        tSrQ,
+                        tSrK[None, None, None, ring],
+                        cute.make_tensor(tmem_ptr + (self.tmem_s0 + buf0 * self.bn), tStS.layout),
+                    )
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_full + buf0)
                         tcgen05.commit(kv_empty + ring)
-                        tcgen05.commit(o_full)
                     ring, ring_phase = self.advance(ring, ring_phase)
-                with cute.arch.elect_one():
-                    tcgen05.commit(o_final)
-                g = g + tiles
-                nq = nq + 1
+                    for j in cutlass.range(1, tiles + 1, 1, unroll=1):
+                        t = g + j
+                        if j < tiles:
+                            # QK(j) into S[t % 2]
+                            buf = t % 2
+                            cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
+                            self.gemm_qk(
+                                qk_mma,
+                                qk_mma_acc,
+                                tSrQ,
+                                tSrK[None, None, None, ring],
+                                cute.make_tensor(
+                                    tmem_ptr + (self.tmem_s0 + buf * self.bn), tStS.layout
+                                ),
+                            )
+                            with cute.arch.elect_one():
+                                tcgen05.commit(s_full + buf)
+                                tcgen05.commit(kv_empty + ring)
+                            ring, ring_phase = self.advance(ring, ring_phase)
+                        # PV(j - 1)
+                        prev = t - 1
+                        pbuf = prev % 2
+                        cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
+                        cute.arch.mbarrier_wait(p_full + pbuf, (prev // 2) % 2)
+                        tcgen05_fence_after()
+                        tOrP_b = cute.make_tensor(
+                            cute.recast_ptr(
+                                tmem_ptr + (self.tmem_s0 + pbuf * self.bn), dtype=tOrP.element_type
+                            ),
+                            tOrP.layout,
+                        )
+                        if j == 1:
+                            self.gemm_pv(pv_mma, pv_mma_acc, tOrP_b, tOrV[None, None, None, ring], tOtO)
+                        else:
+                            self.gemm_pv(
+                                pv_mma_acc, pv_mma_acc, tOrP_b, tOrV[None, None, None, ring], tOtO
+                            )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(kv_empty + ring)
+                            tcgen05.commit(o_full)
+                        ring, ring_phase = self.advance(ring, ring_phase)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(o_final)
+                    g = g + tiles
+                    nq = nq + 1
             self.release_item(n, sch_empty)
             n = n + 1
             item = self.read_item(n, sch_full, sch_val)
+
+    @cute.jit
+    def issue_qk(self, t, qk_mma, qk_mma_acc, tSrQ, tSrK, tStS, tmem_ptr, ring, ring_phase, kv_full,
+                 kv_empty, s_full, s_empty):
+        """P_SMEM: QK(t) into S[t % 2] once K(t) is in and the softmax has read S(t - 2)."""
+        buf = t % 2
+        cute.arch.mbarrier_wait(kv_full + ring, ring_phase)
+        cute.arch.mbarrier_wait(s_empty + buf, ((t // 2) % 2) ^ 1)
+        tcgen05_fence_after()
+        self.gemm_qk(
+            qk_mma,
+            qk_mma_acc,
+            tSrQ,
+            tSrK[None, None, None, ring],
+            cute.make_tensor(tmem_ptr + (self.tmem_s0 + buf * self.bn), tStS.layout),
+        )
+        with cute.arch.elect_one():
+            tcgen05.commit(s_full + buf)
+            tcgen05.commit(kv_empty + ring)
+        return self.advance(ring, ring_phase)
 
     @cute.jit
     def advance(self, ring: Int32, ring_phase: Int32):
@@ -942,6 +1112,9 @@ class _RowtileAttentionKernel:
         sO,
         tma_atom_o,
         tma_tensor_o,
+        s_empty,
+        p_empty,
+        sP,
     ):
         G = self.group_size
         R = self.rows_per_tile
@@ -1025,6 +1198,13 @@ class _RowtileAttentionKernel:
         )
 
         m = st
+        sP_c = None
+        if cutlass.const_expr(self.p_smem):
+            # Element view of the swizzled P stages: (8 elements, 16-byte chunk, MMA row, stage).
+            sP_c = cute.make_tensor(
+                sP.iterator,
+                cute.make_layout((8, self.bn // 8, self.bm, 2), stride=(1, 8, self.bn, self.bm * self.bn)),
+            )
         local_row = m // G
         head = m % G
         tau = Float32(self.tau)
@@ -1065,17 +1245,31 @@ class _RowtileAttentionKernel:
                 row_sum = Float32(0.0)
                 lo_next = Int32(0)
                 hi_next = Int32(0)
+                lo_n2 = Int32(0)
+                hi_n2 = Int32(0)
                 if live:
                     lo_next = mBits[0]
                     hi_next = mBits[1]
+                    if cutlass.const_expr(self.pf2):
+                        if tiles > 1:
+                            lo_n2 = mBits[2]
+                            hi_n2 = mBits[3]
                 for j in cutlass.range(0, tiles, 1, unroll=1):
                     t = g + j
                     lo = lo_next
                     hi = hi_next
-                    if live and j + 1 < tiles:
-                        word = ((j + 1) // 2) * (R * 4) + ((j + 1) % 2) * 2
-                        lo_next = mBits[word]
-                        hi_next = mBits[word + 1]
+                    if cutlass.const_expr(self.pf2):
+                        lo_next = lo_n2
+                        hi_next = hi_n2
+                        if live and j + 2 < tiles:
+                            word = ((j + 2) // 2) * (R * 4) + ((j + 2) % 2) * 2
+                            lo_n2 = mBits[word]
+                            hi_n2 = mBits[word + 1]
+                    else:
+                        if live and j + 1 < tiles:
+                            word = ((j + 1) // 2) * (R * 4) + ((j + 1) % 2) * 2
+                            lo_next = mBits[word]
+                            hi_next = mBits[word + 1]
                     buf = t % 2
                     cute.arch.mbarrier_wait(s_full + buf, (t // 2) % 2)
                     tcgen05_fence_after()
@@ -1088,6 +1282,10 @@ class _RowtileAttentionKernel:
                             load_s, tLtS_b[None, c, 0, 0], (rS[None, c, 0, 0], rMax[None, c])
                         )
                     cute.arch.fence_view_async_tmem_load()
+                    if cutlass.const_expr(self.p_smem):
+                        # S(t) is in registers: its TMEM buffer may take QK(t + 2).
+                        tcgen05_fence_before()
+                        cute.arch.mbarrier_arrive(s_empty + buf)
                     tile_max = rMax[0]
                     for c in cutlass.range_constexpr(1, n_ld):
                         tile_max = cute.arch.fmax(tile_max, rMax[c])
@@ -1102,6 +1300,10 @@ class _RowtileAttentionKernel:
                     need = factor != Float32(1.0)
                     if cute.arch.vote_any_sync(need):
                         # O holds PV(0..j-1): wait for PV(j-1), then rescale this warp's rows.
+                        if cutlass.const_expr(self.p_smem):
+                            # QK runs two tiles ahead, so PV(t - 2) may still be running: wait for it
+                            # first (p_empty), or o_full's parity could alias PV(t - 1) with PV(t - 3).
+                            cute.arch.mbarrier_wait(p_empty + buf, ((t // 2) % 2) ^ 1)
                         cute.arch.mbarrier_wait(o_full, (t - 1) % 2)
                         tcgen05_fence_after()
                         for c in cutlass.range_constexpr(n_chunks):
@@ -1129,26 +1331,55 @@ class _RowtileAttentionKernel:
                     acc1 = (Float32(0.0), Float32(0.0))
                     for i in cutlass.range_constexpr(0, self.bn, 4):
                         word = lo if i < 32 else hi
-                        e = cute.make_rmem_tensor((4,), Float32)
-                        e[0], e[1] = cute.arch.fma_packed_f32x2(
-                            (rS[i], rS[i + 1]), (scale_log2, scale_log2), (neg, neg)
-                        )
-                        e[2], e[3] = cute.arch.fma_packed_f32x2(
-                            (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
-                        )
-                        for u in cutlass.range_constexpr(4):
-                            x = cute.math.exp2(e[u], fastmath=True)
-                            rS[i + u] = x if (word & (1 << ((i + u) % 32))) != 0 else Float32(0.0)
-                        acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
-                        acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
+                        if cutlass.const_expr(self.mask_skip):
+                            if cute.arch.vote_any_sync(((word >> (i % 32)) & 0xF) != 0):
+                                e = cute.make_rmem_tensor((4,), Float32)
+                                e[0], e[1] = cute.arch.fma_packed_f32x2(
+                                    (rS[i], rS[i + 1]), (scale_log2, scale_log2), (neg, neg)
+                                )
+                                e[2], e[3] = cute.arch.fma_packed_f32x2(
+                                    (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
+                                )
+                                for u in cutlass.range_constexpr(4):
+                                    x = cute.math.exp2(e[u], fastmath=True)
+                                    rS[i + u] = x if (word & (1 << ((i + u) % 32))) != 0 else Float32(0.0)
+                                acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
+                                acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
+                            else:
+                                for u in cutlass.range_constexpr(4):
+                                    rS[i + u] = Float32(0.0)
+                        else:
+                            e = cute.make_rmem_tensor((4,), Float32)
+                            e[0], e[1] = cute.arch.fma_packed_f32x2(
+                                (rS[i], rS[i + 1]), (scale_log2, scale_log2), (neg, neg)
+                            )
+                            e[2], e[3] = cute.arch.fma_packed_f32x2(
+                                (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
+                            )
+                            for u in cutlass.range_constexpr(4):
+                                x = cute.math.exp2(e[u], fastmath=True)
+                                rS[i + u] = x if (word & (1 << ((i + u) % 32))) != 0 else Float32(0.0)
+                            acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
+                            acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
                     row_sum = row_sum * factor + ((acc0[0] + acc0[1]) + (acc1[0] + acc1[1]))
                     rP16.store(rS.load().to(BF16))
-                    cute.copy(
-                        store_p, rP, cute.make_tensor(tPtP0.iterator + buf * self.bn, tPtP0.layout)
-                    )
-                    cute.arch.fence_view_async_tmem_store()
-                    tcgen05_fence_before()
-                    cute.arch.mbarrier_arrive(p_full + buf)
+                    if cutlass.const_expr(self.p_smem):
+                        # P(t) into smem stage t % 2 (row m, SW128 K-major) once PV(t - 2) has read it.
+                        cute.arch.mbarrier_wait(p_empty + buf, ((t // 2) % 2) ^ 1)
+                        for c in cutlass.range_constexpr(self.bn // 8):
+                            cute.autovec_copy(
+                                cute.make_tensor(rP16.iterator + c * 8, cute.make_layout((8,))),
+                                sP_c[(None, c, m, buf)],
+                            )
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.mbarrier_arrive(p_full + buf)
+                    else:
+                        cute.copy(
+                            store_p, rP, cute.make_tensor(tPtP0.iterator + buf * self.bn, tPtP0.layout)
+                        )
+                        cute.arch.fence_view_async_tmem_store()
+                        tcgen05_fence_before()
+                        cute.arch.mbarrier_arrive(p_full + buf)
                     if j == 0 and store_pending != 0:
                         # The previous item's TMA store has read the Q buffer: hand it back.
                         if st == 0:
@@ -1287,16 +1518,21 @@ class _RowtileAttentionKernel:
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled(group_size: int, rows_per_tile: int, rescale_threshold: float):
+def _compiled(group_size: int, rows_per_tile: int, rescale_threshold: float, p_smem: bool = False,
+              mask_skip: bool = False, kv_slots: int = KV_SLOTS, pf2: bool = False, ldmap: bool = False):
     """One token a page: the build's slots are packed K/V rows."""
     kernel = _RowtileAttentionKernel(
         group_size,
         rows_per_tile,
         HEAD_DIM,
         tokens_per_block=1,
-        kv_slots=KV_SLOTS,
+        kv_slots=kv_slots,
         rescale_threshold=rescale_threshold,
         use_pdl=False,
+        p_smem=p_smem,
+        mask_skip=mask_skip,
+        pf2=pf2,
+        ldmap=ldmap,
     )
     gmem = cute.AddressSpace.gmem
 
@@ -1365,7 +1601,8 @@ def applies(q: torch.Tensor, packed_k: torch.Tensor, packed_v: torch.Tensor, out
     )
 
 
-def attend(q, packed_k, packed_v, tok, mask, meta, nt, scale, *, groups, rows, rescale, out=None):
+def attend(q, packed_k, packed_v, tok, mask, meta, nt, scale, *, groups, rows, rescale, out=None, p_smem=None,
+           mask_skip=None, kv_slots=None, pf2=None, ldmap=False):
     """union_prefill.attend's contract on the row-tile pass: build_unions' (tok, mask, meta, nt)
     for groups of ``rows`` query rows; writes out [q rows, q_heads, 256] BF16."""
     if out is None:
@@ -1374,7 +1611,9 @@ def attend(q, packed_k, packed_v, tok, mask, meta, nt, scale, *, groups, rows, r
         return out
     kv_heads = packed_k.shape[1]
     group_size = q.shape[1] // kv_heads
-    fn = _compiled(group_size, rows, float(rescale))
+    fn = _compiled(group_size, rows, float(rescale), P_SMEM if p_smem is None else bool(p_smem),
+                   MASK_SKIP if mask_skip is None else bool(mask_skip), KV_SLOTS if kv_slots is None else int(kv_slots),
+                   PF2 if pf2 is None else bool(pf2), bool(ldmap))
     gmem = cute.AddressSpace.gmem
     device = q.device.index if q.device.index is not None else 0
     ctas = max(1, min(groups * kv_heads, _sm_count(device)))
