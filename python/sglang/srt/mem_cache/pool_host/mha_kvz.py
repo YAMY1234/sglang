@@ -496,34 +496,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         """The logical pages of a page-aligned span of host slots."""
         return self._pages(host_indices)
 
-    def prefetch(self, pages: np.ndarray, prio: int = DEFERRED) -> bool:
+    def prefetch(self, pages: np.ndarray) -> bool:
         """Start decompressing those of ``pages`` that are not in the ring into reusable ring
         pages, unpinned, at most ``PREFETCH_PAGES`` in flight and never into the write
         reserve. False when the budget clipped it."""
         with self.lock:
             in_ring = self._page_in_ring(pages)
             need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
-            if not len(need):
-                return True
-            # the hit's own ring pages become the most recent, so the fill evicts others first
-            self._touch(self.page_ring[pages[in_ring]])
-            reusable = np.count_nonzero(
-                (self.ring_state == EMPTY)
-                | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
-            )
-            n = min(
-                len(need),
-                kvz.PREFETCH_PAGES - self._prefetching,
-                reusable - WRITE_RESERVE_PAGES,
-            )
-            self.stats["prefetch_calls"] += 1
-            if n < len(need):
-                self.stats["prefetch_clipped"] += 1
-            if n > 0:
-                self._fill(need[:n], self._take_slots(n), prio)
-                self._prefetching += n
-                self.stats["prefetch_pages"] += n
-            return n == len(need)
+            return self._prefetch(need, self.page_ring[pages[in_ring]])
 
     def load_ready(self, pages: np.ndarray) -> bool:
         """At admission (SGLANG_HICACHE_KVZ_DEFER): True when a load of ``pages`` needs no
@@ -532,14 +512,35 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         """
         with self.lock:
             in_ring = self._page_in_ring(pages)
-            slots = self.page_ring[pages[in_ring]]
-            if not (
-                ((self.page_state[pages] == COMPRESSED) & ~in_ring).any()
-                or (self.ring_state[slots] == FILLING).any()
-            ):
+            need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
+            held = self.page_ring[pages[in_ring]]
+            if not len(need) and not (self.ring_state[held] == FILLING).any():
                 return True
-            self.prefetch(pages)
+            self._prefetch(need, held)
             return False
+
+    def _prefetch(self, need: np.ndarray, held: np.ndarray) -> bool:
+        if not len(need):
+            return True
+        # the hit's own ring pages become the most recent, so the fill evicts others first
+        self._touch(held)
+        reusable = np.count_nonzero(
+            (self.ring_state == EMPTY)
+            | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
+        )
+        n = min(
+            len(need),
+            kvz.PREFETCH_PAGES - self._prefetching,
+            reusable - WRITE_RESERVE_PAGES,
+        )
+        self.stats["prefetch_calls"] += 1
+        if n < len(need):
+            self.stats["prefetch_clipped"] += 1
+        if n > 0:
+            self._fill(need[:n], self._take_slots(n), DEFERRED)
+            self._prefetching += n
+            self.stats["prefetch_pages"] += n
+        return n == len(need)
 
     def _fill(self, pages: np.ndarray, slots: np.ndarray, prio: int = LOAD) -> None:
         self.page_ring[pages] = slots

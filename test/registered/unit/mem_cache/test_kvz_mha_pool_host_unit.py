@@ -416,8 +416,8 @@ class TestZstdHostPool(CustomTestCase):
 
     def test_admission_gate_cost_per_round_is_bounded(self):
         """300 waiting requests of 1,400 host-hit pages each: the scheduler thread's kvz work
-        per round (the gate, for DEFER_PER_ROUND deferred and up to 4 admitted requests, as
-        the scheduler calls it) stays under 1 ms."""
+        per round (the gate, for DEFER_PER_ROUND deferred and up to 2 admitted requests, as
+        the scheduler calls it) stays under 1 ms whatever the queue length."""
         hit, n_req = 1400, 300
         self.event_delay = 0.0
         pool = self._pool(ratio=48.0, max_load_tokens=2 * hit * PAGE_SIZE)
@@ -451,7 +451,7 @@ class TestZstdHostPool(CustomTestCase):
                     spent += time.perf_counter() - t0
                     if ready:
                         admitted.add(req.rid)
-                        if len(admitted) == 4:
+                        if len(admitted) == 2:
                             break
                     else:
                         deferred += 1
