@@ -81,6 +81,10 @@ def _setup(self):
     # Like the stock overlap loop with consecutive prefills: the next prefill batch is planned and launched while the
     # previous one runs, so lane B has no host gap between batches.
     self._tl_pf_depth = int(os.environ.get("SGLANG_S9_PF_DEPTH", "2"))
+    # S9d (S9c 2.3 (a)+(b)): lane B without the WAR barrier on its schedule stream (its forwards are ordered on its
+    # own forward stream; a plan of batch N+1 writes no tensor forward N reads) and the handoff's forward event taken
+    # at launch: then two prefill batches can be in flight without lane A waiting on a whole prefill
+    self._tl_b_nowar = os.environ.get("SGLANG_S9D_B_NOWAR", "0") == "1"
     self._tl_last_A_ev = None
     # S9d: lane A released rows / pages / slots since lane B last planned: (A's latest forward event, the pending
     # post-verify commit marker) at the first release after each A launch; B waits on them before it binds anything
@@ -216,7 +220,7 @@ def _assert_supported(self):
                        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM") if os.environ.get(k, "0").lower() not in ("", "0", "false")]
     assert not bad, f"S9b two-lane: unsupported with {bad}"
     assert not getattr(self, "enable_unified_memory", False), "S9b two-lane: unified memory pool unsupported"
-    assert self._tl_pf_depth == 1, "S9b two-lane: SGLANG_S9_PF_DEPTH > 1 needs the S9c 2.3 fixes"
+    assert self._tl_pf_depth == 1 or self._tl_b_nowar, "S9b two-lane: SGLANG_S9_PF_DEPTH > 1 needs SGLANG_S9D_B_NOWAR=1"
 
 
 def _note_a_free(self):
@@ -493,10 +497,20 @@ def _pf_launch(self, batch):
     n0 = self._tl_host["dec_nested"]
     self._tl_pf_launch_at = self._tl_a_launches
     result = self.run_batch(batch)
-    self._apply_war_barrier()
+    if self._tl_b_nowar:
+        r_ = self.model_worker.last_shared_read_runner
+        if r_ is not None:
+            r_.shared_read_done_event = None  # never left for lane A's next barrier
+    else:
+        self._apply_war_barrier()
     self._tl_instr.end(tok, fwd, "B", batch)
-    self._tl_pf_q.append((batch, batch.copy(), result))
+    cp = batch.copy()
     self.launch_batch_sample_if_needed(result, batch)
+    fev = None
+    if self._tl_b_nowar:  # handoff: this batch's forward + sampling, not a later batch's queued behind it
+        fev = torch.cuda.Event()
+        L.raw_record(fev, fwd)
+    self._tl_pf_q.append((batch, cp, result, fev))
     self.last_batch = batch
     if getattr(self, "_s10_gate", None) is not None:
         self._arm_prefill_decode_interval(batch)  # S10 window stats
@@ -504,7 +518,7 @@ def _pf_launch(self, batch):
     self._tl_host["n_pf"] += 1
 
 
-def _pf_process(self, batch, cp, result):
+def _pf_process(self, batch, cp, result, fev=None):
     self.process_batch_result(cp, result)
     early = [r for r in batch.reqs if r.finished() and len(r.output_ids) < r.sampling_params.max_new_tokens
              and not isinstance(r.finished_reason, type(None)) and "ABORT" not in type(r.finished_reason).__name__
@@ -520,8 +534,8 @@ def _pf_process(self, batch, cp, result):
     if batch.batch_size() < n0:
         self.running_batch.batch_is_full = False
     if not batch.is_empty():
-        evs = []
-        for st in (L.twin(self.forward_stream), torch.cuda.current_stream()):
+        evs = [] if fev is None else [fev]
+        for st in ((L.twin(self.forward_stream),) if fev is None else ()) + (torch.cuda.current_stream(),):
             ev = torch.cuda.Event()
             L.raw_record(ev, st)
             evs.append(ev)
