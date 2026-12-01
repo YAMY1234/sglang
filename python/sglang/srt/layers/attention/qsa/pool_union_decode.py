@@ -74,6 +74,15 @@ LAUNCH = dict(
 # Warps of kernel U (each request's token union); its output does not depend on them. 16 is
 # 1-3 us per layer faster than 8 at 44-64 requests on VR200 (H452 microbench); 8 is the default.
 UNION_WARPS = _env_num("SGLANG_QSA_FP8_POOL_VERIFY_UNION_WARPS", 8, int)
+# Kernel U writes each block's RATIO tokens as one vector and kernel 2 (pool_union_ws) runs its softmax on
+# 8 warps; both outputs are bitwise the default's (k2-qsa-union microbench on VR200: -14.6 us per layer at 58
+# requests). Off by default.
+W8_UVEC = _env_flag("SGLANG_QSA_UNION_W8_UVEC")
+
+
+def uvec_for(ratio: int) -> bool:
+    """Kernel U's UVEC for this ratio: SGLANG_QSA_UNION_W8_UVEC and a power-of-two ratio (tl.arange)."""
+    return W8_UVEC and ratio > 0 and ratio & (ratio - 1) == 0
 _LOGGED_ROWS: set = set()
 
 
@@ -130,6 +139,7 @@ def _qsa_union_tokens(
     NT: tl.constexpr,
     TB: tl.constexpr,
     USE_PDL: tl.constexpr,
+    UVEC: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -173,14 +183,26 @@ def _qsa_union_tokens(
     map_base = MAP + req * MAP_STRIDE
     ts_base = TS + r.to(tl.int64) * NT
     tm_base = TM + r.to(tl.int64) * NT
-    for t in tl.static_range(RATIO):
-        pos = kb * RATIO + t
-        below = tl.zeros([NB], tl.int32)
+    if UVEC:
+        # the same writes as [NB, RATIO] tiles: one RATIO-wide load and store per block
+        tt = tl.arange(0, RATIO)
+        pos2 = kb[:, None] * RATIO + tt[None, :]
+        below2 = tl.zeros([NB, RATIO], tl.int32)
         for jj in tl.static_range(W):
-            below = below | tl.where(pos < tl.load(LENGTH + r * W + jj), 1 << jj, 0)
-        tok_slot = tl.load(map_base + pos, mask=head, other=0)
-        tl.store(ts_base + slot * RATIO + t, tok_slot, mask=head)
-        tl.store(tm_base + slot * RATIO + t, mask & below, mask=head)
+            below2 = below2 | tl.where(pos2 < tl.load(LENGTH + r * W + jj), 1 << jj, 0)
+        tok2 = tl.load(map_base + pos2, mask=head[:, None], other=0)
+        dst2 = slot[:, None] * RATIO + tt[None, :]
+        tl.store(ts_base + dst2, tok2, mask=head[:, None])
+        tl.store(tm_base + dst2, mask[:, None] & below2, mask=head[:, None])
+    else:
+        for t in tl.static_range(RATIO):
+            pos = kb * RATIO + t
+            below = tl.zeros([NB], tl.int32)
+            for jj in tl.static_range(W):
+                below = below | tl.where(pos < tl.load(LENGTH + r * W + jj), 1 << jj, 0)
+            tok_slot = tl.load(map_base + pos, mask=head, other=0)
+            tl.store(ts_base + slot * RATIO + t, tok_slot, mask=head)
+            tl.store(tm_base + slot * RATIO + t, mask & below, mask=head)
 
     # uncompressed tails: row j attends tail_start_j .. min(qpos_j + 1, len_j) - 1 (at most
     # RATIO - 1 tokens); a chain's rows keep them within TB positions of the first tail start
@@ -481,6 +503,7 @@ def qsa_pool_union_decode(
         nt,
         tb,
         pdl,
+        UVEC=uvec_for(ratio),
         num_warps=UNION_WARPS,
         **pdl_kw,
     )
