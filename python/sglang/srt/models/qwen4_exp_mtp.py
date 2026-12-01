@@ -219,6 +219,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             forward_batch._k14_pruned = False
+            forward_batch._k14_attn_selected = False
             with get_global_expert_distribution_recorder().disable_this_region():
                 model_output = self.model(
                     input_ids,

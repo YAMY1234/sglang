@@ -2581,6 +2581,13 @@ class Qwen4ExpAttentionDecoderLayer(
         gate_applied = False
         if isinstance(attn_output, tuple):
             attn_output, gate_applied = attn_output
+        if (
+            gate is not None
+            and getattr(forward_batch, "_k14_attn_selected", False)
+            and attn_output.shape[0] != gate.shape[0]
+        ):
+            # K14: the backend attended only the select_index rows (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN).
+            gate = gate.index_select(0, forward_batch.spec_info.select_index.to(torch.int64))
         if gate is not None and not gate_applied:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
@@ -2623,13 +2630,15 @@ class Qwen4ExpAttentionDecoderLayer(
         select = getattr(spec_info, "select_index", None)
         stream = forward_batch.residual_stream
         state = self._hc_state
-        rows = hidden_states.shape[0]
+        rows = stream.residual.shape[0] if stream is not None and stream.residual is not None else -1
+        selected = getattr(forward_batch, "_k14_attn_selected", False)
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
             or select is None
             or getattr(forward_batch, "_q38_full_tail", False)
             or not isinstance(hidden_states, torch.Tensor)
             or select.numel() >= rows
+            or hidden_states.shape[0] != (select.numel() if selected else rows)
             or stream is None
             or stream.pending is not None
             or stream.transport is not None
@@ -2637,22 +2646,19 @@ class Qwen4ExpAttentionDecoderLayer(
             or stream.residual.shape[0] != rows
             or state.normed is None
             or state.normed.shape[0] != rows
-            or (state.gate_partials is not None and state.gate_partials.shape[0] != rows)
+            # Gate partials exist only at <= 128 rows (macro / side-stream gate); keep those batches stock.
+            or state.gate_partials is not None
             or self._hc_norms is None
             or self._hc_norms.attn_input is not None
         ):
+            if selected:
+                raise RuntimeError("K14: select_index-row attention without the matching stream gather")
             return hidden_states
         select = select.to(torch.int64)
-        if state.gate_partials is not None:
-            gate_stream = self.attn_hyper_connection._gate_stream
-            if gate_stream is not None:
-                torch.cuda.current_stream().wait_stream(gate_stream)
-                state.gate_partials.record_stream(torch.cuda.current_stream())
-            state.gate_partials = state.gate_partials.index_select(0, select)
         stream.residual = stream.residual.index_select(0, select)
         state.normed = state.normed.index_select(0, select)
         forward_batch._k14_pruned = True
-        return hidden_states.index_select(0, select)
+        return hidden_states if selected else hidden_states.index_select(0, select)
 
 
 ALL_DECODER_LAYER_TYPES = {

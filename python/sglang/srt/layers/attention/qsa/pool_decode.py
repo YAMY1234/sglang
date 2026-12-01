@@ -600,8 +600,12 @@ def _k14_write_kv_count(
     K, V, NK, NV, LOC, NK_STRIDE, NV_STRIDE, IDX, LREQ, CAPTURED_LEN, LQPOS, LENGTH, COUNTS,
     MAP, REQ, SLOTS, MAP_STRIDE,
     H: tl.constexpr, D: tl.constexpr, T: tl.constexpr, TAIL: tl.constexpr, BT: tl.constexpr,
-    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr,
+    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr, COMPACT: tl.constexpr = False,
 ):
+    # COMPACT (draft-extend selected rows): IDX is the rows' own [rows, T] token positions; the slot
+    # table holds exactly the valid tokens (the union path's attended set) and COUNTS their number.
+    # Otherwise (draft decode lookup): fused_kv_prepare(LOOKUP) + trtllm semantics, and the new K/V
+    # of each row is written at LOC here.
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
@@ -609,21 +613,32 @@ def _k14_write_kv_count(
     head = tl.program_id(1)
     d = tl.arange(0, D)
     slot = tl.load(LOC + row).to(tl.int64)
-    k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d)
-    v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d)
-    tl.store(K + slot * H * D + head * D + d, k, mask=slot != 0)
-    tl.store(V + slot * H * D + head * D + d, v, mask=slot != 0)
+    if not COMPACT:
+        k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d)
+        v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d)
+        tl.store(K + slot * H * D + head * D + d, k, mask=slot != 0)
+        tl.store(V + slot * H * D + head * D + d, v, mask=slot != 0)
     if head == 0:
         c = tl.arange(0, BT)
-        pos = _k14_lookup_pos(IDX, LREQ, CAPTURED_LEN, LQPOS, row, c, T, TAIL)
+        if COMPACT:
+            pos = tl.load(IDX + row.to(tl.int64) * T + c, mask=c < T, other=-1)
+        else:
+            pos = _k14_lookup_pos(IDX, LREQ, CAPTURED_LEN, LQPOS, row, c, T, TAIL)
         length = tl.load(LENGTH + row)
         ok = (pos >= 0) & (pos < length)
-        tl.store(COUNTS + row, tl.sum(ok.to(tl.int32)))
-        if SLOT_TABLE:
-            req = tl.load(REQ + row).to(tl.int64)
+        req = tl.load(REQ + row).to(tl.int64)
+        if COMPACT:
             valid = ok & (slot != 0)
             s = tl.load(MAP + req * MAP_STRIDE + pos, mask=valid, other=0)
-            tl.store(SLOTS + row.to(tl.int64) * T + c, tl.where(valid, s, -1), mask=c < T)
+            dst = tl.cumsum(valid.to(tl.int32), 0) - 1
+            tl.store(SLOTS + row.to(tl.int64) * T + dst, s, mask=valid)
+            tl.store(COUNTS + row, tl.sum(valid.to(tl.int32)))
+        else:
+            tl.store(COUNTS + row, tl.sum(ok.to(tl.int32)))
+            if SLOT_TABLE:
+                valid = ok & (slot != 0)
+                s = tl.load(MAP + req * MAP_STRIDE + pos, mask=valid, other=0)
+                tl.store(SLOTS + row.to(tl.int64) * T + c, tl.where(valid, s, -1), mask=c < T)
 
 
 @triton.jit
@@ -750,6 +765,49 @@ def k14_mtp_lookup_pool_decode(
         lookup.indices, lookup.requests, lookup.captured_len, lookup.positions, sequence_lens, counts, slots,
         m_buf, l_buf, acc_buf, float(scale) * LOG2E, q3.stride(0), req_to_token.stride(0),
         kv_heads, dim, gq, gp, T, tail, splits, chunk, bn, pdl, slot_table,
+        num_warps=num_warps, num_stages=num_stages, **pdl_kw,
+    )
+    sb = min(16, triton.next_power_of_2(splits))
+    _qsa_pool_merge[(rows * qh,)](
+        m_buf, l_buf, acc_buf, out, out.stride(0), kv_heads, dim, gq, gp, splits, sb, pdl,
+        num_warps=2, **pdl_kw,
+    )
+    return out
+
+
+def k14_selected_rows_attend(
+    q, k_cache, v_cache, loc, req_to_token, row_requests, token_indices, sequence_lens, scale,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=3, pdl=True,
+):
+    """Sparse attention of [rows] draft-extend rows (each request's selected row) over exactly their valid
+    selected tokens [rows, T] (the union path's attended set), read from the FP8 pool; the rows' new K/V
+    must already be in the pool. q [rows, QH, 256] bf16. Returns [rows, QH*256]."""
+    rows, T = token_indices.shape
+    kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
+    q3 = q.reshape(rows, -1, dim)
+    if q3.stride(2) != 1 or q3.stride(1) != dim:
+        q3 = q3.contiguous()
+    token_indices = token_indices.to(torch.int32).contiguous()
+    qh = q3.shape[1]
+    gq = qh // kv_heads
+    gp = max(16, triton.next_power_of_2(gq))
+    if out is None:
+        out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
+    splits, chunk, bn = choose_config(rows, kv_heads, T, _num_sms(q.device), waves, bn)
+    nparts = rows * kv_heads * splits
+    m_buf, l_buf, acc_buf, counts, slots = _k14_buffers(q.device, nparts, gp, dim, rows, T)
+    pdl_kw = {"launch_pdl": True} if pdl else {}
+    _k14_write_kv_count[(rows, 1)](
+        k_cache, v_cache, k_cache, v_cache, loc, 0, 0,
+        token_indices, row_requests, sequence_lens, loc, sequence_lens, counts,
+        req_to_token, row_requests, slots, req_to_token.stride(0),
+        kv_heads, dim, T, 0, triton.next_power_of_2(T), pdl, True, True, num_warps=8, **pdl_kw,
+    )
+    _k14_pool_lookup_splitk[(rows, kv_heads, splits)](
+        q3, k_cache, v_cache, loc, req_to_token, row_requests,
+        token_indices, row_requests, sequence_lens, loc, sequence_lens, counts, slots,
+        m_buf, l_buf, acc_buf, float(scale) * LOG2E, q3.stride(0), req_to_token.stride(0),
+        kv_heads, dim, gq, gp, T, 0, splits, chunk, bn, pdl, True,
         num_warps=num_warps, num_stages=num_stages, **pdl_kw,
     )
     sb = min(16, triton.next_power_of_2(splits))

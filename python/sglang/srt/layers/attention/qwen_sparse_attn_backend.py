@@ -84,6 +84,12 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # K14 (default off, read once): MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# K14 (default off, read once; needs SGLANG_K14_DRAFT_EXTEND_PRUNE=1 in the model): the MTP draft extend
+# attends only each request's select_index row (qsa/pool_decode.k14_selected_rows_attend).
+_K14_EXTEND_SELECT = (
+    os.environ.get("SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN", "0") == "1"
+    and os.environ.get("SGLANG_K14_DRAFT_EXTEND_PRUNE", "0") == "1"
+)
 # MTP draft-extend: the seed capture as one kernel at any batch (the image's is one request).
 _QSA_MTP_CAPTURE_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_CAPTURE_BATCHED", "0") == "1"
 # Verify pool decode: the attention output gate rides the split-K merge (bit-identical).
@@ -2281,6 +2287,50 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._pad_extend_output(output, num_output_rows)
 
+    def _k14_extend_selected(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows):
+        """K14 (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN, with SGLANG_K14_DRAFT_EXTEND_PRUNE): write every row's new
+        K/V, then attend only each request's select_index row (the one the lm_head and the next draft step
+        read) over its valid selected tokens, read from the FP8 pool. Returns [B, QH*256] and marks the
+        batch (forward_batch._k14_attn_selected) so the layer gathers the gate and the streams to those rows;
+        None keeps the union path."""
+        select = getattr(forward_batch.spec_info, "select_index", None)
+        if (
+            select is None
+            or getattr(forward_batch, "_q38_full_tail", False)
+            or select.numel() >= rows
+            # the model gathers the streams only above 128 rows (no HC gate partials there)
+            or rows <= 128
+            or not qsa_pool_decode.k14_admits(select.numel(), kc, q, 1)
+        ):
+            return None
+        kv_heads = kc.shape[1]
+        pdl_kw = {"launch_pdl": True}
+        nk = k.reshape(rows, kv_heads * 256)
+        nv = v.reshape(rows, kv_heads * 256)
+        if k.dtype == kc.dtype:
+            qsa_pool_decode._qsa_write_new_kv[(rows, kv_heads)](
+                kc, vc, nk, nv, loc, nk.stride(0), nv.stride(0), kv_heads, 256, True, num_warps=1, **pdl_kw
+            )
+        else:
+            qsa_pool_decode.write_new_kv_e4m3(kc, vc, nk, nv, loc, rows, kv_heads, 256, True, pdl_kw)
+        select = select.to(torch.int64)
+        if rows not in _DRAFT_EXTEND_UNION_LOGGED:
+            _DRAFT_EXTEND_UNION_LOGGED.add(rows)
+            logger.info("K14 draft-extend selected-row attention engaged rows=%d selected=%d", rows, select.numel())
+        output = qsa_pool_decode.k14_selected_rows_attend(
+            q.reshape(rows, layer.tp_q_head_num, layer.head_dim).index_select(0, select),
+            kc,
+            vc,
+            loc.index_select(0, select),
+            self.req_to_token_pool.req_to_token,
+            metadata.row_req_pool_indices.index_select(0, select),
+            indices.index_select(0, select),
+            metadata.sequence_lengths.index_select(0, select),
+            layer.scaling,
+        )
+        forward_batch._k14_attn_selected = True
+        return output
+
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):
         """SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION: a CUDA-graph spec-v2 draft extend (four rows per request in
         position order) stores its new K/V and attends on the verify's FP8 pool-union path
@@ -2348,6 +2398,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if k.stride(1) != 256 or v.stride(1) != 256 or k.stride(2) != 1 or v.stride(2) != 1:
             return None
+        if _K14_EXTEND_SELECT:
+            selected = self._k14_extend_selected(q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows)
+            if selected is not None:
+                return selected
         if rows not in _DRAFT_EXTEND_UNION_LOGGED:  # once per row count, at graph capture
             _DRAFT_EXTEND_UNION_LOGGED.add(rows)
             logger.info(
