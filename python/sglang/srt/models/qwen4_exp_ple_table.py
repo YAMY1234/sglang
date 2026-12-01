@@ -291,6 +291,9 @@ class PleSharedTable:
 
     No file holds the table: its memory goes with the last server that maps it. A server that
     starts after the creator exited becomes the creator of a new table.
+
+    ``SGLANG_QWEN4_PLE_SHARED_ROLE`` fixes the role instead: an attacher never takes the lock
+    and waits for a creator to appear; a creator refuses to start next to a live one.
     """
 
     def __init__(
@@ -301,6 +304,7 @@ class PleSharedTable:
         tag: Optional[str] = None,
         register: Optional[Callable[[int, int], None]] = None,
         wait_s: Optional[float] = None,
+        role: Optional[str] = None,
     ) -> None:
         numel = 1
         for d in shape:
@@ -319,12 +323,23 @@ class PleSharedTable:
         )
         # Abstract socket names live in the network namespace, which a job's Slurm steps share.
         self._address = "\0sglang-ple-" + hashlib.sha256(path.encode()).hexdigest()[:32]
+        self.role = envs.SGLANG_QWEN4_PLE_SHARED_ROLE.get() if role is None else role
+        if self.role not in ("auto", "creator", "attacher"):
+            raise ValueError(
+                f"SGLANG_QWEN4_PLE_SHARED_ROLE={self.role!r}: expected auto, creator or attacher"
+            )
         self._lock_fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.creator = True
-        except BlockingIOError:
-            self.creator = False
+        self.creator = False
+        if self.role != "attacher":
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.creator = True
+            except BlockingIOError:
+                if self.role == "creator":
+                    raise RuntimeError(
+                        f"PLE table: a live server already created {path}; "
+                        "SGLANG_QWEN4_PLE_SHARED_ROLE=creator allows one creator per node"
+                    ) from None
         t0 = time.monotonic()
         if self.creator:
             if os.path.exists(path + ".json"):
@@ -365,9 +380,10 @@ class PleSharedTable:
         self.table = self.bytes.view(dtype).view(*[int(d) for d in shape])
         if self.creator:
             logger.info(
-                "PLE table: shared %s as creator (%s, NUMA node %s, shmem folios %s, "
+                "PLE table: shared %s as creator (role %s; %s, NUMA node %s, shmem folios %s, "
                 "%.1f GiB %s, ready in %.1f s)",
                 path,
+                self.role,
                 self.backing,
                 self.node,
                 self.folios,
@@ -377,8 +393,9 @@ class PleSharedTable:
             )
         else:
             logger.info(
-                "PLE table: shared %s as attacher (inode %s, %.1f GiB %s, mapped in %.1f s)",
+                "PLE table: shared %s as attacher (role %s; inode %s, %.1f GiB %s, mapped in %.1f s)",
                 path,
+                self.role,
                 self.inode,
                 self.nbytes / 2**30,
                 dtype,
@@ -406,7 +423,17 @@ class PleSharedTable:
                 try:
                     conn.connect(self._address)
                 except ConnectionRefusedError:
-                    self._wait_for_creator(deadline, "allocated")
+                    if self.role != "attacher":
+                        self._wait_for_creator(deadline, "allocated")
+                        continue
+                    # A free lock only means the creator has not started yet.
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"PLE table: no creator handed out {self.path} within "
+                            f"{self._wait_s:.0f} s (SGLANG_QWEN4_PLE_SHARED_ROLE=attacher, "
+                            "SGLANG_QWEN4_PLE_SHARED_WAIT_S)"
+                        ) from None
+                    time.sleep(0.2)
                     continue
                 return socket.recv_fds(conn, 16, 1)[1][0]
 

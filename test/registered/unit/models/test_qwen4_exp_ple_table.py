@@ -23,6 +23,7 @@ gather kernel reading from the file-backed table matches a torch gather.
 import multiprocessing
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -315,10 +316,17 @@ def _no_register(ptr, nbytes):
     pass
 
 
-def _open_shared(path, shape=_SHAPE, dtype=_DTYPE, wait_s=20.0):
+def _open_shared(path, shape=_SHAPE, dtype=_DTYPE, wait_s=20.0, role="auto"):
     return PleSharedTable(
-        path, shape, dtype, _TAG, register=_no_register, wait_s=wait_s
+        path, shape, dtype, _TAG, register=_no_register, wait_s=wait_s, role=role
     )
+
+
+def _early_attacher(path, results, done):
+    shared = _open_shared(path, role="attacher")
+    shared.finish_load()
+    results.put((shared.creator, tuple(shared.inode), ple_table_checksum(shared.bytes)))
+    done.wait(20)
 
 
 def _fill(table):
@@ -458,6 +466,37 @@ class TestPleSharedTable(CustomTestCase):
         attacher = _open_shared(self.path)
         attacher.finish_load()
         self.assertEqual(attacher.inode, again.inode)
+
+    def test_attacher_role_waits_for_a_creator_that_starts_later(self):
+        results, done = self.ctx.Queue(), self.ctx.Event()
+        proc = self.ctx.Process(target=_early_attacher, args=(self.path, results, done))
+        proc.start()
+        time.sleep(1.0)
+        creator = _open_shared(self.path, role="creator")
+        self.assertTrue(creator.creator)
+        _fill(creator.table)
+        creator.finish_load()
+        attached, inode, checksum = results.get(timeout=60)
+        done.set()
+        proc.join(timeout=60)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertFalse(attached)
+        self.assertEqual(list(inode), creator.inode)
+        self.assertEqual(checksum, ple_table_checksum(creator.bytes))
+
+    def test_attacher_role_without_a_creator_times_out_and_never_creates(self):
+        with self.assertRaisesRegex(TimeoutError, "no creator"):
+            _open_shared(self.path, wait_s=0.5, role="attacher")
+        self.assertTrue(_open_shared(self.path, role="creator").creator)
+
+    def test_creator_role_next_to_a_live_creator_is_refused(self):
+        first = _open_shared(self.path, role="creator")
+        _fill(first.table)
+        first.finish_load()
+        with self.assertRaisesRegex(RuntimeError, "one creator per node"):
+            _open_shared(self.path, role="creator")
+        with self.assertRaisesRegex(ValueError, "expected auto"):
+            _open_shared(self.path, role="leader")
 
     def test_attacher_times_out_while_the_creator_lives(self):
         creator = _open_shared(self.path)
