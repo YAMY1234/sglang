@@ -132,6 +132,55 @@ _QSA_TOPK_BRIDGE_LOGGED = [False]
 # SGLANG_PLE_PREFILL_FUSED_GATE: the prefill PLE gate after its reduction (scale, signed sqrt,
 # sigmoid, broadcast multiply by value) as one kernel (kernels/ops/elementwise/qwen4_gate.py).
 _PLE_PREFILL_FUSED_GATE = get_bool_env_var("SGLANG_PLE_PREFILL_FUSED_GATE", "False")
+# K46 (SGLANG_K46_PLE_TAIL): the breakable prefill PLE tail -- `gated_value + conv_output`, torch.where(valid),
+# _pad_token_rows and the caller's torch.add(hidden, ., out=) -- as one pass with every BF16 rounding kept (bitwise).
+_K46_PLE_TAIL = get_bool_env_var("SGLANG_K46_PLE_TAIL", "False")
+_K46_PLE_TAIL_LOGGED = [False]
+
+
+@triton.jit
+def _k46_ple_tail_kernel(h_ptr, gv_ptr, conv_ptr, valid_ptr, out_ptr, live_rows,
+                         N: tl.constexpr, BLOCK: tl.constexpr, HAS_VALID: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = cols < N
+    h = tl.load(h_ptr + row * N + cols, mask=m, other=0.0).to(tl.float32)
+    live = row < live_rows
+    if HAS_VALID:
+        live = live & (tl.load(valid_ptr + row, mask=row < live_rows, other=0) != 0)
+    lm = m & live
+    g = tl.load(gv_ptr + row * N + cols, mask=lm, other=0.0).to(tl.float32)
+    c = tl.load(conv_ptr + row * N + cols, mask=lm, other=0.0).to(tl.float32)
+    s = (g + c).to(tl.bfloat16).to(tl.float32)
+    s = tl.where(lm, s, 0.0)
+    tl.store(out_ptr + row * N + cols, (h + s).to(tl.bfloat16), mask=m)
+
+
+def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> bool:
+    """out = full_hidden + pad(where(valid, gated_value + conv_output, 0)); False (nothing launched) off-contract."""
+    total = full_hidden.shape[0]
+    live = gated_value.shape[0]
+    if not (
+        full_hidden.dim() == 2 and out.shape == full_hidden.shape
+        and gated_value.dim() == 2 and conv_output.shape == gated_value.shape
+        and gated_value.shape[1] == full_hidden.shape[1] and live <= total
+        and batch.physical_tokens == total
+        and all(t.dtype == torch.bfloat16 and t.is_cuda and t.is_contiguous()
+                for t in (full_hidden, gated_value, conv_output, out))
+        and (valid is None or (valid.dtype == torch.bool and valid.shape == (live,) and valid.is_contiguous()))
+    ):
+        return False
+    if total:
+        n = full_hidden.shape[1]
+        _k46_ple_tail_kernel[(total, triton.cdiv(n, 4096))](
+            full_hidden, gated_value, conv_output,
+            valid.view(torch.uint8) if valid is not None else full_hidden, out, live,
+            N=n, BLOCK=4096, HAS_VALID=valid is not None, num_warps=8,
+        )
+    if not _K46_PLE_TAIL_LOGGED[0]:
+        _K46_PLE_TAIL_LOGGED[0] = True
+        logger.info("K46 PLE tail fused: first call live=%d total=%d valid=%s", live, total, valid is not None)
+    return True
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.
 _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
     "SGLANG_ENABLE_Q38_PLE_VERIFY_PREPARE_BATCHED", "False"
@@ -295,6 +344,16 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
         output.copy_(hidden_states)
         return
     # PLE pads its output to the token bucket after applying the live layout.
+    if _K46_PLE_TAIL:
+        embedding = ple(
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            batch=batch.batch,
+            k46_residual_out=output,
+        )
+        if embedding is not None:
+            torch.add(hidden_states, embedding, out=output)
+        return
     torch.add(
         hidden_states,
         ple(
@@ -1632,7 +1691,9 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
-    ) -> torch.Tensor:
+        k46_residual_out: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        full_hidden = hidden_states
         hidden_states = hidden_states[: batch.processed_tokens]
         if self._prefetch_state is not None:
             embeddings = self._consume_prefetched_embeddings(forward_batch)
@@ -1728,6 +1789,15 @@ class Qwen4ExpPLELayer(nn.Module):
             forward_batch,
             batch,
         )
+        if k46_residual_out is not None and _k46_ple_tail(
+            full_hidden,
+            gated_value,
+            conv_output,
+            None if batch.use_decode_fast_path else batch.valid_tokens,
+            k46_residual_out,
+            batch,
+        ):
+            return None
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
             output = torch.where(

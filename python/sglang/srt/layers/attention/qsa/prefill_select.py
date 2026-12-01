@@ -101,6 +101,11 @@ _STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's den
 # SGLANG_QSA_K10_FP8_FAST=1 (default off): an fp8 index (--qsa-indexer-dtype fp8_e4m3, q and
 # keys both e4m3) takes this path too, scoring with e4m3 GEMMs as the stock fp8 kernels do.
 _FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
+# K46: _expand_into on _k46_expand_kernel (several rows per program, one block-row load); integer only,
+# bitwise to the stock expand. Default off.
+_K46_EXPAND = os.environ.get("SGLANG_K46_EXPAND", "0").strip() == "1"
+_K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
+_K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
 _TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
@@ -639,6 +644,20 @@ def _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, o
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
     assert output.shape == (rows, final_topk) and output.stride(1) == 1
+    if _K46_EXPAND and _k46_expand_supported(block_topk, compress_ratio, token_topk) and block_indices.stride(1) == 1:
+        if rows:
+            _k46_expand_kernel[(triton.cdiv(rows, _K46_EXPAND_ROWS),)](
+                block_indices,
+                query_positions.to(device=block_indices.device).contiguous(),
+                sequence_lengths.to(device=block_indices.device).contiguous(),
+                output, rows, block_indices.stride(0), output.stride(0),
+                BLOCK_TOPK=block_topk, COMPRESS_RATIO=compress_ratio, TOKEN_TOPK=token_topk,
+                FINAL_TOPK=final_topk, ROWS_PER_PROG=_K46_EXPAND_ROWS,
+                TAIL_BLOCK=triton.next_power_of_2(compress_ratio - 1),
+                num_warps=_K46_EXPAND_WARPS,
+                launch_pdl=qsa_kernel._PDL_SMALL, PDL_SMALL=qsa_kernel._PDL_SMALL,
+            )
+        return
     qsa_kernel._expand_qsa_block_indices_kernel[(rows,)](
         block_indices,
         query_positions.to(device=block_indices.device).contiguous(),
@@ -655,3 +674,56 @@ def _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, o
         launch_pdl=qsa_kernel._PDL_SMALL,
         PDL_SMALL=qsa_kernel._PDL_SMALL,
     )
+
+
+# ---- K46 expand (bench source: k46/bench/k46_kern.py) ----
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
+
+
+@triton.jit
+def _k46_expand_kernel(
+    block_indices, query_positions, sequence_lengths, output, rows,
+    block_stride, output_stride,
+    BLOCK_TOPK: tl.constexpr, COMPRESS_RATIO: tl.constexpr, TOKEN_TOPK: tl.constexpr, FINAL_TOPK: tl.constexpr,
+    ROWS_PER_PROG: tl.constexpr, TAIL_BLOCK: tl.constexpr, PDL_SMALL: tl.constexpr = False,
+):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+    bcols = tl.arange(0, BLOCK_TOPK)
+    offs = tl.arange(0, COMPRESS_RATIO)
+    cols2d = bcols[:, None] * COMPRESS_RATIO + offs[None, :]
+    tcols = TOKEN_TOPK + tl.arange(0, TAIL_BLOCK)
+    for i in tl.static_range(ROWS_PER_PROG):
+        row = tl.program_id(0) * ROWS_PER_PROG + i
+        if row < rows:
+            sequence_length = tl.load(sequence_lengths + row)
+            blocks = tl.load(block_indices + row * block_stride + bcols)
+            valid_block_count = tl.sum((blocks >= 0).to(tl.int32), axis=0)
+            valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
+            blocks2d = blocks[:, None] + offs[None, :] * 0
+            expanded = blocks2d * COMPRESS_RATIO + offs[None, :]
+            expanded_valid = (cols2d < TOKEN_TOPK) & (blocks2d >= 0) & (expanded >= 0) & (expanded < sequence_length)
+            query_position = tl.load(query_positions + row)
+            visible_tokens = query_position + 1
+            tail_start = (visible_tokens // COMPRESS_RATIO) * COMPRESS_RATIO
+            tail_count = visible_tokens - tail_start
+            tail_offset = cols2d - valid_token_count
+            tail = tail_start + tail_offset
+            tail_valid = ((tail_offset >= 0) & (tail_offset < COMPRESS_RATIO - 1) & (tail_offset < tail_count)
+                          & (tail < sequence_length))
+            result = tl.where(expanded_valid & (cols2d < valid_token_count), expanded, tl.where(tail_valid, tail, -1))
+            tl.store(output + row * output_stride + cols2d, result)
+            # columns TOKEN_TOPK .. FINAL_TOPK-1: no expanded block reaches them (stock loads -1 there)
+            tail_offset2 = tcols - valid_token_count
+            tail2 = tail_start + tail_offset2
+            tail_valid2 = ((tail_offset2 >= 0) & (tail_offset2 < COMPRESS_RATIO - 1) & (tail_offset2 < tail_count)
+                           & (tail2 < sequence_length))
+            tl.store(output + row * output_stride + tcols, tl.where(tail_valid2, tail2, -1), mask=tcols < FINAL_TOPK)
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _k46_expand_supported(block_topk, compress_ratio, token_topk):
+    return (block_topk & (block_topk - 1)) == 0 and (compress_ratio & (compress_ratio - 1)) == 0 \
+        and token_topk == block_topk * compress_ratio and compress_ratio >= 2
