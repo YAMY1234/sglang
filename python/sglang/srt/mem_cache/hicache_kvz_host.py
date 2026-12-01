@@ -27,9 +27,9 @@ reserves its raw size in segments until it is compressed, so pages that compress
 lower ``available_size()`` (host eviction frees more), never fail a write.
 
 Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096, raised to fit the longest load),
-``SGLANG_HICACHE_KVZ_THREADS`` (16, per
-direction), ``SGLANG_HICACHE_KVZ_DECODE_THREADS`` (decompression threads; THREADS for zstd, 32
-for rans, whose decoder runs at about half zstd's speed per thread),
+``SGLANG_HICACHE_KVZ_THREADS`` (per direction;
+16 for zstd, 32 for rans, whose coder runs at about half zstd's speed per thread),
+``SGLANG_HICACHE_KVZ_DECODE_THREADS`` (decompression threads, default THREADS),
 ``SGLANG_HICACHE_KVZ_LEVEL`` (1), ``SGLANG_HICACHE_KVZ_SEGMENT_KB`` (16),
 ``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0),
 ``SGLANG_HICACHE_KVZ_PREFETCH_PAGES`` (4096 pages in flight at most for deferred requests;
@@ -72,8 +72,8 @@ RATIO_CAP = _env("SGLANG_HICACHE_KVZ_RATIO_CAP", 1.30 if RANS else 1.20, float)
 if RATIO_CAP < 1.0:
     raise ValueError(f"SGLANG_HICACHE_KVZ_RATIO_CAP={RATIO_CAP}: expected >= 1")
 RING_PAGES = _env("SGLANG_HICACHE_KVZ_RING_PAGES", 4096)
-THREADS = _env("SGLANG_HICACHE_KVZ_THREADS", 16)
-DECODE_THREADS = _env("SGLANG_HICACHE_KVZ_DECODE_THREADS", 32 if RANS else THREADS)
+THREADS = _env("SGLANG_HICACHE_KVZ_THREADS", 32 if RANS else 16)
+DECODE_THREADS = _env("SGLANG_HICACHE_KVZ_DECODE_THREADS", THREADS)
 RANS_TRAIN_PAGES = _env("SGLANG_HICACHE_KVZ_RANS_TRAIN_PAGES", 2048)
 LEVEL = _env("SGLANG_HICACHE_KVZ_LEVEL", 1)
 SEGMENT_BYTES = _env("SGLANG_HICACHE_KVZ_SEGMENT_KB", 16) * 1024
