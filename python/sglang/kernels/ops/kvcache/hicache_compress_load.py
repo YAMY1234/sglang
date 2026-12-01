@@ -7,9 +7,11 @@ forward. `SGLANG_HICACHE_COMPRESS_DEC_CTAS` caps its CTAs (one 1024-thread CTA p
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
@@ -17,7 +19,12 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+logger = logging.getLogger(__name__)
+
 DEC_CTAS = int(os.environ.get("SGLANG_HICACHE_COMPRESS_DEC_CTAS", "64"))
+# Bench only: for the first N loads, sync and check one page per layer against the numpy reference decoder.
+VERIFY_LOADS = int(os.environ.get("SGLANG_HICACHE_COMPRESS_VERIFY_LOAD", "0"))
+_verify = {"kv_loads": 0, "kv_blocks": 0, "idx_pages": 0, "bad": 0}
 KV_ROW_BYTES = 512
 IDX_ROW_BYTES = 2048
 
@@ -63,6 +70,42 @@ def load_kv_layer(pool, host_indices, device_indices, layer_id, *, is_draft: boo
         pool.page_size,
         DEC_CTAS,
     )
+    if VERIFY_LOADS and _verify["kv_loads"] < VERIFY_LOADS:
+        _verify_kv(pool, host_indices, device_indices, layer_id)
+
+
+def _verify_page(host_indices, device_indices, page_size):
+    i = host_indices.numel() // page_size // 2
+    hp = int(host_indices[i * page_size]) // page_size
+    dp = int(device_indices[i * page_size]) // page_size
+    return hp, dp
+
+
+def _verify_kv(pool, host_indices, device_indices, layer_id):
+    from sglang.srt.mem_cache import hicache_compress as hc
+
+    torch.cuda.current_stream().synchronize()
+    hp, dp = _verify_page(host_indices, device_indices, pool.page_size)
+    slot = pool.slots[hp].numpy()
+    if hc.unpack_header(slot[: hc.HDR_BYTES])["spill"]:
+        want = hc.ref_decode_kv_page(slot, pool.tails.numpy(), pool.tables, pool.geom)[2 * layer_id : 2 * layer_id + 2]
+    else:
+        _, lut = hc.build_codes(pool.tables.kv_lens)
+        off = hc.unpack_header(slot[: hc.HDR_BYTES])["off"]
+        want = [
+            hc.ref_decode_block(slot[off[b] * hc.ALIGN : off[b + 1] * hc.ALIGN].view("<u4"), pool.tables.kv_grp[b], lut,
+                                1, hc.KV_PAGE, hc.KV_ROW)
+            for b in (2 * layer_id, 2 * layer_id + 1)
+        ]
+    rows = slice(dp * pool.page_size, (dp + 1) * pool.page_size)
+    for w, buf in zip(want, (pool.device_k_buffers[layer_id], pool.device_v_buffers[layer_id])):
+        got = buf[rows].view(torch.uint8).cpu().numpy()
+        _verify["bad"] += int(not np.array_equal(got.reshape(-1), np.asarray(w).reshape(-1)))
+        _verify["kv_blocks"] += 1
+    if layer_id == 0:
+        _verify["kv_loads"] += 1
+        if _verify["kv_loads"] % 5 == 0 or _verify["kv_loads"] == VERIFY_LOADS:
+            logger.info("HICACHE_COMPRESS verify-load: %s", _verify)
 
 
 def load_idx_layer(pool, host_indices, device_indices, layer_id, *, is_draft: bool) -> None:
@@ -93,3 +136,12 @@ def load_idx_layer(pool, host_indices, device_indices, layer_id, *, is_draft: bo
         pool.page_size,
         DEC_CTAS,
     )
+    if VERIFY_LOADS and _verify["idx_pages"] < VERIFY_LOADS:
+        from sglang.srt.mem_cache import hicache_compress as hc
+
+        torch.cuda.current_stream().synchronize()
+        hp, dp = _verify_page(host_indices, device_indices, pool.page_size)
+        want = hc.ref_decode_idx_page(pool.slots[hp].numpy(), pool.tails.numpy(), pool.tables, pool.geom)
+        got = np.stack([b[dp].cpu().numpy() for b in pool.device_buffers])
+        _verify["bad"] += int(not np.array_equal(got, want))
+        _verify["idx_pages"] += 1
