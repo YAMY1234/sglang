@@ -282,9 +282,53 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     return [gemm2_out, weights, routed.metadata.expanded_idx_to_permuted_idx]
 
 
-# K39: rows of the two expert-half bodies' GEMM2 output per (rows, tile_n), from the bodies' own workspace.
-_K39_HALF_ROWS: dict = {}
+# K39: one graph-stable body workspace per half and tactic, prepared once at the largest row count (512) and shared by
+# every call and layer (the MoE layers run one after another on one stream). Both halves' GEMM2 fields are swapped for
+# two slices of one buffer, half 1 at row S0. Per-call workspaces would cost every breakable prefill graph segment
+# (one per layer) its own copy.
+_K39_WS: dict = {}
 _K39_GEMM2_FIELD = 4  # FP4 DA body workspace: [padded rows, hidden] BF16 GEMM2 output (FlashInfer 0.7.2 ABI)
+
+
+def _k39_workspaces(halves, tactic, tile_n, device, hidden):
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+
+    from sglang.kernels.ops.moe import q38_fused_routing as op
+
+    key = (tuple(tactic), tile_n, device.index)
+    hit = _K39_WS.get(key)
+    if hit is not None:
+        return hit
+    m = op.MAX_ROWS
+    w = torch.empty((m, op.TOP_K), dtype=torch.bfloat16, device=device)
+    inputs = MoeRunnerInputs(
+        output=torch.empty((m, hidden), dtype=torch.bfloat16, device=device),
+        routing_logits=torch.empty((m, op.NUM_EXPERTS), dtype=torch.bfloat16, device=device),
+        topk_ids=torch.empty((m, op.TOP_K), dtype=torch.int32, device=device),
+        expert_weights=w,
+        hidden_states=torch.empty((m, hidden // 2), dtype=torch.uint8, device=device),
+        hidden_states_scale=torch.empty((m, hidden // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    md = op.split_metadata_pair(m, tile_n, device, w)
+    ws = [
+        list(
+            runner.forward(
+                inputs.to_list(), tactic=tactic, do_preparation=True, da_routing_metadata=list(md[h].tensors()), **rkw
+            )
+        )
+        for h, (runner, rkw) in enumerate(halves)
+    ]
+    rows0 = ws[0][_K39_GEMM2_FIELD].shape[0]
+    gemm2 = torch.empty(
+        (rows0 + ws[1][_K39_GEMM2_FIELD].shape[0], hidden), dtype=torch.bfloat16, device=device
+    )
+    ws[0][_K39_GEMM2_FIELD] = gemm2[:rows0]
+    ws[1][_K39_GEMM2_FIELD] = gemm2[rows0:]
+    _K39_WS[key] = (ws, gemm2, rows0)
+    _log_once(f"K39 die-local MoE workspace: tactic={tactic} rows={m} gemm2 rows {rows0} + {gemm2.shape[0] - rows0}")
+    return _K39_WS[key]
 
 
 def _run_die_local(hidden_states, router_logits, quant_info, moe_kwargs, inputs, tactic, tile_n, ids, weights):
@@ -309,31 +353,8 @@ def _run_die_local(hidden_states, router_logits, quant_info, moe_kwargs, inputs,
         runner, _, runner_kwargs = _stock_runner(kw, inputs)
         halves.append((runner, runner_kwargs))
     md = op.split_metadata_pair(num_tokens, tile_n, hidden_states.device, weights)
-    # One GEMM2 buffer for both halves; each body's own GEMM2 field is swapped for its slice (rows known after the
-    # first call at this shape, so later calls free each body's field before the next is allocated).
-    key = (num_tokens, tile_n)
-    rows = _K39_HALF_ROWS.get(key)
     hidden = moe_kwargs["hidden_states"].shape[-1] * 2
-    gemm2 = None
-    if rows is not None:
-        gemm2 = torch.empty((rows[0] + rows[1], hidden), dtype=torch.bfloat16, device=hidden_states.device)
-    workspaces = []
-    for h, (runner, runner_kwargs) in enumerate(halves):
-        ws = list(
-            runner.forward(
-                flat_inputs, tactic=tactic, do_preparation=True, da_routing_metadata=list(md[h].tensors()), **runner_kwargs
-            )
-        )
-        if gemm2 is not None:
-            assert tuple(ws[_K39_GEMM2_FIELD].shape) == (rows[h], hidden)
-            ws[_K39_GEMM2_FIELD] = gemm2[: rows[0]] if h == 0 else gemm2[rows[0]:]
-        workspaces.append(ws)
-    if gemm2 is None:
-        rows = tuple(ws[_K39_GEMM2_FIELD].shape[0] for ws in workspaces)
-        _K39_HALF_ROWS[key] = rows
-        gemm2 = torch.empty((rows[0] + rows[1], hidden), dtype=torch.bfloat16, device=hidden_states.device)
-        workspaces[0][_K39_GEMM2_FIELD] = gemm2[: rows[0]]
-        workspaces[1][_K39_GEMM2_FIELD] = gemm2[rows[0]:]
+    workspaces, gemm2, rows0 = _k39_workspaces(halves, tactic, tile_n, hidden_states.device, hidden)
     op.fused_routing_split(
         router_logits,
         hidden_states,
@@ -343,7 +364,7 @@ def _run_die_local(hidden_states, router_logits, quant_info, moe_kwargs, inputs,
         ids=ids,
         weights=weights,
         tile_tokens=tile_n,
-        h1_row_offset=rows[0],
+        h1_row_offset=rows0,
         md0=md[0],
         md1=md[1],
     )
@@ -364,7 +385,7 @@ def _run_die_local(hidden_states, router_logits, quant_info, moe_kwargs, inputs,
             join.record(stream)
         cur.wait_event(join)
     _log_once(
-        f"K39 die-local MoE engaged: rows={num_tokens} tile_n={tile_n} tactic={tactic} half_rows={rows} "
+        f"K39 die-local MoE engaged: rows={num_tokens} tile_n={tile_n} tactic={tactic} "
         f"({k39_die_local.placed_summary()})"
     )
     return [gemm2, weights, md[0].expanded_idx_to_permuted_idx]
