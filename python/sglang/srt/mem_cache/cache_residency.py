@@ -7,6 +7,7 @@ built with ``cache_residency_features`` (see rust_tree_core/__init__.py).
 
 from __future__ import annotations
 
+import heapq
 import logging
 import os
 import time
@@ -41,6 +42,24 @@ _S6_SUBAGENT_FIRST_PROMPT_MAX = int(
 _S12_SUBAGENT_IDLE_MARK_S = float(
     os.environ.get("SGLANG_S12_SUBAGENT_IDLE_MARK_S", "0")
 )
+# SOLIS S13 (session liveness): with 1, every child session (any first-prompt length) is marked
+# host evict-first once it has idled past its own threshold, and S6/S12 rules are off. After its
+# first request: FIRST_SMALL_S if the first prompt < SMALL tokens (one-shot side chains), else
+# FIRST_S. Later: clamp(KMAX * its longest idle gap so far, TMIN_S, TCAP_S). Gaps are arrival
+# (wait-queue entry) minus the previous release with nothing in flight. Session tree, arrival /
+# release times and prompt lengths only. Single-rank workers (time-based).
+_S13_LIVENESS = os.environ.get("SGLANG_S13_LIVENESS", "0") == "1"
+_S13_KMAX = float(os.environ.get("SGLANG_S13_LIV_KMAX", "2"))
+_S13_TMIN_S = float(os.environ.get("SGLANG_S13_LIV_TMIN_S", "30"))
+_S13_TCAP_S = float(os.environ.get("SGLANG_S13_LIV_TCAP_S", "120"))
+_S13_FIRST_S = float(os.environ.get("SGLANG_S13_LIV_FIRST_S", "30"))
+_S13_FIRST_SMALL_S = float(os.environ.get("SGLANG_S13_LIV_FIRST_SMALL_S", "5"))
+_S13_SMALL = int(os.environ.get("SGLANG_S13_LIV_SMALL", "16384"))
+# Children whose first prompt is >= LONG tokens (mostly flat forks) cap at TCAP_LONG_S (0 = TCAP_S);
+# with FIRST_MAX > 0 only children whose first prompt < FIRST_MAX get the rule (others: parent rule).
+_S13_LONG = int(os.environ.get("SGLANG_S13_LIV_LONG", "32768"))
+_S13_TCAP_LONG_S = float(os.environ.get("SGLANG_S13_LIV_TCAP_LONG_S", "0"))
+_S13_FIRST_MAX = int(os.environ.get("SGLANG_S13_LIV_FIRST_MAX", "0"))
 
 
 class CacheResidency:
@@ -156,17 +175,25 @@ class SubagentEvictFirstTracker:
         self._nodes: OrderedDict[str, list[int]] = OrderedDict()
         self._s6_first_len: OrderedDict[str, int] = OrderedDict()
         self._idle_due: OrderedDict[str, float] = OrderedDict()  # session -> due
-        self._clock = time.monotonic
+        # S13: session -> [requests, first prompt len, last release, longest idle gap, generation]
+        self._liv: OrderedDict[str, list] = OrderedDict()
+        self._liv_due: list = []  # heap of (due, session, generation)
+        # perf_counter: the same clock as req.time_stats.wait_queue_entry_time
+        self._clock = time.perf_counter
 
     def on_admit(self, req: Req) -> None:
         if self._idle_due:
             self._mark_idle_children()
+        if self._liv_due:
+            self._mark_liveness_due()
         session = req.session_id
         if session is None or req.rid in self._admitted:
             return
         _put_bounded(self._admitted, req.rid, session)
-        self._inflight[session] += 1
         parent = req.parent_session_id
+        if _S13_LIVENESS and parent is not None and parent != session:
+            self._liv_on_arrival(req, session)
+        self._inflight[session] += 1
         if parent is not None and parent != session:
             self._note_once(
                 "parent_session_id",
@@ -200,6 +227,9 @@ class SubagentEvictFirstTracker:
             _put_bounded(self._nodes, session, nodes)
         nodes.append(req.last_node)
         del nodes[:-_MAX_NODES_PER_SESSION]
+        if _S13_LIVENESS:
+            self._liv_on_release(session)
+            return
         first_len = self._s6_first_len.get(session)
         if first_len is not None and first_len < _S6_SUBAGENT_FIRST_PROMPT_MAX:
             if _S12_SUBAGENT_IDLE_MARK_S > 0:
@@ -235,6 +265,62 @@ class SubagentEvictFirstTracker:
             "evict-first (%d nodes marked, idle >= %.0f s)",
             marked,
             _S12_SUBAGENT_IDLE_MARK_S,
+        )
+
+    def _liv_on_arrival(self, req: Req, session: str) -> None:
+        info = self._liv.get(session)
+        if info is None:
+            _put_bounded(self._liv, session, [1, len(req.origin_input_ids), None, 0.0, 0])
+            return
+        info[0] += 1
+        info[4] += 1  # a new request cancels the pending mark
+        if info[2] is not None and session not in self._inflight:
+            arrival = req.time_stats.wait_queue_entry_time or self._clock()
+            info[3] = max(info[3], arrival - info[2])
+
+    def _liv_on_release(self, session: str) -> None:
+        info = self._liv.get(session)
+        if info is None or session in self._inflight:
+            return
+        if 0 < _S13_FIRST_MAX <= info[1]:
+            return
+        now = self._clock()
+        info[2] = now
+        info[4] += 1
+        if info[0] == 1 and info[1] < _S13_SMALL:
+            wait, kind = _S13_FIRST_SMALL_S, "s13_liv_first_small"
+        elif info[0] == 1 or info[3] <= 0.0:
+            wait, kind = _S13_FIRST_S, "s13_liv_first"
+        else:
+            cap = _S13_TCAP_S
+            if _S13_TCAP_LONG_S > 0 and info[1] >= _S13_LONG:
+                cap = _S13_TCAP_LONG_S
+            wait = min(cap, max(_S13_TMIN_S, _S13_KMAX * info[3]))
+            kind = "s13_liv_adaptive"
+        heapq.heappush(self._liv_due, (now + wait, session, info[4], kind))
+
+    def _mark_liveness_due(self) -> None:
+        # Applied in on_admit only, like the S12 marks: a turn that already arrived is matched
+        # (and so unmarked) in the same scheduling round, before any admission evicts.
+        now = self._clock()
+        node_ids: list[int] = []
+        while self._liv_due and self._liv_due[0][0] <= now:
+            _, session, gen, kind = heapq.heappop(self._liv_due)
+            info = self._liv.get(session)
+            if info is None or info[4] != gen or session in self._inflight:
+                continue
+            node_ids.extend(self._nodes.pop(session, ()))
+            self._counts["s13_liv_children"] += 1
+            self._counts[kind] += 1
+        if not node_ids:
+            return
+        marked = self._mark(node_ids)
+        self._counts["s13_liv_nodes_marked"] += marked
+        self._note_once(
+            "s13_liv_mark",
+            "SGLANG_S13_LIVENESS: first idle child sessions ranked host evict-first "
+            "(%d nodes marked)",
+            marked,
         )
 
     def _demote_finished_children(self, parent: str) -> None:

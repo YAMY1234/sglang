@@ -223,6 +223,7 @@ class TestSubagentEvictFirstTracker(unittest.TestCase):
             parent_session_id=parent,
             origin_input_ids=[0] * isl,
             last_node=None,
+            time_stats=SimpleNamespace(wait_queue_entry_time=t_admit),
         )
         self.now = t_admit
         tracker.on_admit(req)
@@ -301,6 +302,105 @@ class TestSubagentEvictFirstTracker(unittest.TestCase):
         self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
         self._poll(tracker, 100.0)
         self.assertEqual(self.marked, [])
+
+    def _liveness(self):
+        p = patch.object(cache_residency, "_S13_LIVENESS", True)
+        p.start()
+        self.addCleanup(p.stop)
+        return self._tracker(0, 0.0)
+
+    def test_liveness_one_shot_short_first_prompt(self):
+        tracker = self._liveness()
+        self._turn(tracker, "side", "main", 1000, 7, 0.0, 10.0)
+        self._poll(tracker, 14.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 15.0)
+        self.assertEqual(self.marked, [[7]])
+        self.assertEqual(self.counts["s13_liv_children"], 1)
+        self.assertEqual(self.counts["s13_liv_first_small"], 1)
+
+    def test_liveness_long_first_prompt_child(self):
+        tracker = self._liveness()
+        self._turn(tracker, "flat", "main", 40000, 9, 0.0, 10.0)
+        self._poll(tracker, 39.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 40.0)
+        self.assertEqual(self.marked, [[9]])
+        self.assertEqual(self.counts["s13_liv_first"], 1)
+
+    def test_liveness_threshold_follows_own_gaps(self):
+        tracker = self._liveness()
+        self._turn(tracker, "sub", "main", 20000, 7, 0.0, 10.0)
+        self._turn(tracker, "sub", "main", 20500, 8, 25.0, 30.0)  # gap 15 -> wait 30
+        self._poll(tracker, 50.0)
+        self.assertEqual(self.marked, [])
+        self._turn(tracker, "sub", "main", 21000, 9, 55.0, 60.0)  # gap 25 -> wait 50
+        self._poll(tracker, 109.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 110.0)
+        self.assertEqual(self.marked, [[7, 8, 9]])
+        self.assertEqual(self.counts["s13_liv_adaptive"], 1)
+
+    def test_liveness_wait_is_capped(self):
+        tracker = self._liveness()
+        self._turn(tracker, "flat", "main", 40000, 7, 0.0, 10.0)  # first: wait 30
+        self._turn(tracker, "flat", "main", 41000, 8, 39.0, 40.0)  # gap 29 -> wait 58
+        self._turn(tracker, "flat", "main", 42000, 9, 95.0, 100.0)  # gap 55 -> wait 110
+        self._turn(tracker, "flat", "main", 43000, 10, 205.0, 210.0)  # gap 105 -> wait 120 (cap)
+        self._poll(tracker, 329.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 330.0)
+        self.assertEqual(self.marked, [[7, 8, 9, 10]])
+
+    def test_liveness_in_flight_turn_keeps_path(self):
+        tracker = self._liveness()
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)  # wait 5
+        req = self._turn(tracker, "sub", "main", 1200, None, 12.0, None)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [])
+        self.now = 101.0
+        req.last_node = 8
+        tracker.on_release(req)  # gap 2 -> wait 30 (floor)
+        self._poll(tracker, 130.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 131.0)
+        self.assertEqual(self.marked, [[7, 8]])
+
+    def test_liveness_long_first_prompt_cap(self):
+        tracker = self._liveness()
+        p = patch.object(cache_residency, "_S13_TCAP_LONG_S", 60.0)
+        p.start()
+        self.addCleanup(p.stop)
+        self._turn(tracker, "flat", "main", 40000, 7, 0.0, 10.0)
+        self._turn(tracker, "flat", "main", 41000, 8, 39.0, 40.0)  # gap 29 -> wait min(60, 58)
+        self._turn(tracker, "flat", "main", 42000, 9, 95.0, 100.0)  # gap 55 -> wait 60 (long cap)
+        self._poll(tracker, 159.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 160.0)
+        self.assertEqual(self.marked, [[7, 8, 9]])
+
+    def test_liveness_first_prompt_filter(self):
+        tracker = self._liveness()
+        p = patch.object(cache_residency, "_S13_FIRST_MAX", 32768)
+        p.start()
+        self.addCleanup(p.stop)
+        self._turn(tracker, "flat", "main", 40000, 9, 0.0, 10.0)
+        self._turn(tracker, "side", "main", 1000, 7, 0.0, 10.0)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [[7]])
+        # The long-first-prompt child keeps the parent rule.
+        self._turn(tracker, "main", None, 60000, None, 101.0, None)
+        self.assertEqual(self.marked, [[7], [9]])
+
+    def test_liveness_replaces_s12_rule(self):
+        tracker = self._tracker(32768, 30.0)
+        p = patch.object(cache_residency, "_S13_LIVENESS", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self._turn(tracker, "side", "main", 1000, 7, 0.0, 10.0)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [[7]])
+        self.assertEqual(self.counts["s12_idle_children"], 0)
 
 
 if __name__ == "__main__":
