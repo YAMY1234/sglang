@@ -181,6 +181,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.sched_ns = collections.Counter()
         self.sched_calls = collections.Counter()
         self.sched_top_ns = 0
+        self.sched_stock_ns = 0
         self._sched_depth = 0
         self._t_first_write = None
         self.frame_bytes = self.page_size * self.get_size_per_token() // 2
@@ -296,6 +297,16 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         if total and not self._sched_depth:
             self.sched_top_ns += ns
 
+    def _stock(self, name: str, fn, *args):
+        """The stock host-pool code a timed entry wraps: shown apart, not counted as kvz time."""
+        t0 = time.perf_counter_ns()
+        out = fn(*args)
+        ns = time.perf_counter_ns() - t0
+        self.sched_ns[name] += ns
+        self.sched_calls[name] += 1
+        self.sched_stock_ns += ns
+        return out
+
     @_sched("avail")
     def available_size(self):
         return min(
@@ -313,7 +324,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
     @_sched("alloc")
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
         with self.lock:
-            indices = super().alloc(need_size)
+            indices = self._stock("stock_alloc", super().alloc, need_size)
             if indices is None:
                 return None
             pages = self._pages(indices)
@@ -328,7 +339,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
     @_sched("free")
     def free(self, indices: torch.Tensor) -> int:
         with self.lock:
-            n = super().free(indices)
+            n = self._stock("stock_free", super().free, indices)
             pages = self._pages(indices.cpu())
             self.page_gen[pages] += 1
             # A compression job owns an IN_RING page's segments until it lands.
@@ -470,8 +481,13 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 ring_tokens = self._ring_tokens(host_indices[tok])
                 self.stats["write_pages"] += len(chunk)
                 self.stats["write_jobs"] += 1
-            super().backup_from_device_all_layer(
-                device_pool, ring_tokens, device_indices[tok], io_backend
+            self._stock(
+                "stock_write",
+                super().backup_from_device_all_layer,
+                device_pool,
+                ring_tokens,
+                device_indices[tok],
+                io_backend,
             )
             event = self._record_event()
             with self.lock:
@@ -496,6 +512,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             os.sched_setaffinity(0, kvz.CPUS)
         while True:
             jobs = self._compress_jobs()
+            cpu0 = time.thread_time_ns()
             for job in jobs:
                 job[-1].synchronize()
             pages, gens, slots, segs, eids = (
@@ -506,6 +523,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             codec, crc = np.zeros(n, np.int8), np.zeros(n, np.uint32)
             rans = self._rans
             t0 = time.perf_counter()
+            c0 = time.thread_time_ns()
             bad = self._codec_c.compress(
                 self._ring_k[slots],
                 self._ring_v[slots],
@@ -520,6 +538,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 rans if rans and rans.fc is not None else None,
             )
             dt = time.perf_counter() - t0
+            c_ns = time.thread_time_ns() - c0
             if rans and rans.fc is None:
                 # the ring pages stay DIRTY, so unchanged, until this batch is marked CLEAN
                 self._train(rans, slots)
@@ -556,6 +575,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             at = (self._n_ratios + np.arange(len(r))) % len(self._ratios)
             self._ratios[at] = r
             self._n_ratios += len(r)
+            st["compress_py_us"] += (time.thread_time_ns() - cpu0 - c_ns) // 1000
 
     def _train(self, rans: RansTables, slots: np.ndarray) -> None:
         t0 = time.perf_counter()
@@ -755,12 +775,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             os.sched_setaffinity(0, kvz.CPUS)
         while True:
             items = self._decompress_jobs()
+            cpu0 = time.thread_time_ns()
             jobs = [job for _, _, job in items]
             prefetched = sum(len(job[0]) for prio, _, job in items if prio != LOAD)
             pages, gens, slots, segs, ks, vs, codec, crc = (
                 np.concatenate([j[i] for j in jobs]) for i in range(8)
             )
             t0 = time.perf_counter()
+            c0 = time.thread_time_ns()
             bad = self._codec_d.decompress(
                 self._ring_k[slots],
                 self._ring_v[slots],
@@ -775,6 +797,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 self._rans if self._rans and self._rans.dt is not None else None,
             )
             dt = time.perf_counter() - t0
+            c_ns = time.thread_time_ns() - c0
             with self.lock:
                 # Else a page freed while its (prefetch) fill was queued.
                 fresh = self.page_gen[pages] == gens
@@ -789,6 +812,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 self.stats["decompress_us"] += int(dt * 1e6)
                 self.stats["decompress_pages"] += len(pages)
                 self._cv.notify_all()
+            self.stats["decompress_py_us"] += (
+                time.thread_time_ns() - cpu0 - c_ns
+            ) // 1000
 
     def record_defer(self, wait_ms: float) -> None:
         """The admission gate's hold of one request, for the logged distribution."""
@@ -798,13 +824,15 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
     def _sched_line(self) -> str:
         wall = time.monotonic() - self._t_first_write if self._t_first_write else 0.0
         top = self.sched_top_ns / 1e6
+        own = top - self.sched_stock_ns / 1e6
         parts = ", ".join(
             f"{k} {self.sched_calls[k]} {v / 1e6:.1f}"
             for k, v in sorted(self.sched_ns.items(), key=lambda kv: -kv[1])
         )
         return (
-            f"{top:.1f} ms in pool calls, {100 * top / 1e3 / max(wall, 1e-9):.3f}% of "
-            f"{wall:.0f} s since the first write (calls ms: {parts})"
+            f"{top:.1f} ms in pool calls, {own:.1f} ms of it kvz (the rest stock_*), "
+            f"{100 * own / 1e3 / max(wall, 1e-9):.3f}% of {wall:.0f} s since the first "
+            f"write (calls ms: {parts})"
         )
 
     def _log_stats(self) -> None:
@@ -824,7 +852,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
             "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; ring "
             "copies evicted %d; free segments %d of %d; ring pinned %d of %d; write jobs %d, "
-            "compress batches %d; sched: %s",
+            "compress batches %d; codec threads' Python CPU outside the C calls (GIL held) "
+            "%.1f ms compress %.1f ms decompress; sched: %s",
             st["load_ops"],
             st["load_pages"],
             st["load_ring_hits"],
@@ -864,6 +893,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.ring_pages,
             st["write_jobs"],
             st["compress_batches"],
+            st["compress_py_us"] / 1e3,
+            st["decompress_py_us"] / 1e3,
             self._sched_line(),
         )
 
