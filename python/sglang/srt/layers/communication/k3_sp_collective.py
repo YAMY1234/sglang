@@ -128,11 +128,14 @@ def _init_state() -> Optional[_State]:
     sp_collective.register_comm(comm.obj)
     attn_res_collective.register_comm(comm.obj)
     if envs.SGLANG_OPT_K3_SP_TP4_WIDE_PUSH.get() and group.world_size == 4:
+        # End of the 192-block range (default 768 = served); bitwise (grid-independent reduction order)
+        import os
+        _wide_end = int(os.environ.get("SGLANG_OPT_K3_SP_TP4_WIDE_PUSH_END", "768"))
         for kind in ("reduce_scatter", "all_gather"):
             sp_collective.override_push_tuning(
-                kind, 4, _HIDDEN_SIZE, 448, 768, sp_collective.Tuning(192, 512)
+                kind, 4, _HIDDEN_SIZE, 448, _wide_end, sp_collective.Tuning(192, 512)
             )
-        logger.info("K3 SP collective: TP4 push at 448-767 tokens uses 192 blocks")
+        logger.info("K3 SP collective: TP4 push at 448-%d tokens uses 192 blocks", _wide_end - 1)
     _STATE = _State(group, comm)
     logger.info(
         "K3 SP collective enabled (TP%d, fused RS residual + AG)",
