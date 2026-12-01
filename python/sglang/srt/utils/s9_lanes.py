@@ -863,10 +863,13 @@ def restore_transient(saved) -> None:
     S.stats["restored_attrs"] += n
 
 
+_NO_NESTED = os.environ.get("SGLANG_S9D_NO_NESTED", "0") == "1"  # debug / safe mode: no lane-A work inside a B launch
+
+
 def checkpoint() -> None:
     S.stats["ckpt_calls"] += 1
     fn = S.ckpt_fn
-    if fn is None:
+    if fn is None or _NO_NESTED:
         return
     ok = S.ckpt_ok
     S.ckpt_ok = False  # no nesting inside the nested decode work

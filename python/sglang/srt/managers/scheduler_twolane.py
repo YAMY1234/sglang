@@ -211,6 +211,7 @@ def _setup(self):
 
 _ALLOC_OPS = ("alloc", "alloc_extend", "alloc_decode", "free", "free_segment", "free_page_ids", "free_group_end",
               "merge_and_sort_free", "clear")
+_SYNC_CKPT = os.environ.get("SGLANG_S9D_SYNC_CKPT", "0") == "1"
 _FREE_OPS = ("free", "free_segment", "free_page_ids", "free_group_end", "merge_and_sort_free")
 
 
@@ -417,6 +418,8 @@ def _nested_decode(self) -> bool:
     """Checkpoint inside a lane-B prefill launch: serve lane A if it is ready, keeping lane B's host state."""
     if not _dec_ready(self):
         return False
+    if _SYNC_CKPT:  # debug: lane B's GPU idle while the nested lane-A work runs
+        torch.cuda.current_stream().synchronize()
     t0 = time.perf_counter()
     saved = L.save_transient()
     runners = [self.tp_worker.model_runner]
