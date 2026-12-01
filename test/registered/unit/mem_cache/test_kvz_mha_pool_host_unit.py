@@ -364,6 +364,47 @@ class TestZstdHostPool(CustomTestCase):
         self._assert_loaded(pool, cold, ring, ref)
         event.set()
 
+    def test_a_load_goes_before_the_rest_of_a_deferred_fill(self):
+        pool = self._pool()
+        ref, pages = {}, []
+        for _ in range(8):
+            pages += self._write(pool, DEVICE_PAGES, ref)
+        self._drain(pool)
+        cold = [p for p in pages if not pool._page_in_ring(np.array([p]))[0]]
+        deferred, loaded = cold[:24], cold[24:28]
+        entered, gate, batches = threading.Event(), threading.Event(), []
+        decompress, jobs = pool._codec_d.decompress, pool._decompress_jobs
+
+        def held(*args):
+            entered.set()
+            gate.wait()
+            return decompress(*args)
+
+        def recorded():
+            items = jobs()
+            batches.append([int(p) for _, _, job in items for p in job[0]])
+            return items
+
+        with (
+            mock.patch.object(mha_kvz, "FILL_CHUNK_PAGES", 8),
+            mock.patch.object(pool._codec_d, "decompress", held),
+            mock.patch.object(pool, "_decompress_jobs", recorded),
+        ):
+            self.assertFalse(pool.load_ready(np.array(deferred)))
+            # the worker decompresses the first 8 deferred pages; 16 wait in the queue
+            entered.wait()
+            host = _tokens(loaded)
+            self.assertTrue(pool.prepare_load(host))
+            gate.set()
+            ring = pool.wait_load_ready(host)
+            event = _Event()
+            pool.loaded(event)
+            self._drain(pool)
+        self.assertEqual(batches[0][:4], loaded)
+        self.assertEqual(sorted(p for b in batches for p in b), sorted(deferred[8:] + loaded))
+        self._assert_loaded(pool, loaded, ring, ref)
+        event.set()
+
     def test_deferred_admission_counts_ready_and_timeout(self):
         host = mock.Mock(lock=threading.Lock(), stats=collections.Counter())
         tree = self._tree(host)
@@ -471,8 +512,8 @@ class TestZstdHostPool(CustomTestCase):
             f"{pool.stats['defer_reqs']} ready {pool.stats['defer_ready']} timed out "
             f"{pool.stats['defer_timeouts']}"
         )
-        # wall time adds waits for the GIL held by the decompression threads between their
-        # codec calls, which depend on the node's load, not on the queue
+        # wall time also counts the thread being descheduled or waiting for the GIL, which
+        # follows the node's load, not the gate's work
         self.assertLess(np.percentile(cpu_ms, 99), 1.0)
 
     def test_sized_pool_fits_its_share(self):

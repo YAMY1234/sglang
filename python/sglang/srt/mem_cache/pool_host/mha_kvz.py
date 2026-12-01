@@ -57,8 +57,8 @@ JOB_BATCH = 64
 # Decompression job priorities: an admitted load, then a request held back at admission
 # until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER).
 LOAD, DEFERRED = 0, 1
-# Pages per decompression job and about per batch call: a load queued behind a running
-# deferred batch waits for at most this many pages (~6 ms on 16 threads).
+# Pages per decompression batch call: a load queued behind a running deferred batch waits
+# for at most this many pages (~6 ms on 16 threads).
 FILL_CHUNK_PAGES = 128
 
 
@@ -286,17 +286,24 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.ring_used[slots] = self._tick
         self._tick += 1
 
-    def _take_slots(self, n: int) -> Optional[np.ndarray]:
-        cand = np.flatnonzero(
+    def _reusable(self) -> np.ndarray:
+        return np.flatnonzero(
             (self.ring_state == EMPTY)
             | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
         )
+
+    def _take_slots(
+        self, n: int, cand: Optional[np.ndarray] = None
+    ) -> Optional[np.ndarray]:
+        cand = self._reusable() if cand is None else cand
         if len(cand) < n:
             return None
         valid = (self.ring_state[cand] == CLEAN) & self._slot_valid(cand)
-        key = np.where(valid, self.ring_used[cand], -1)
-        take = cand[np.argpartition(key, n - 1)[:n]] if n < len(cand) else cand
-        lost = take[self._slot_valid(take) & (self.ring_state[take] == CLEAN)]
+        take = cand
+        if n < len(cand):
+            pick = np.argpartition(np.where(valid, self.ring_used[cand], -1), n - 1)[:n]
+            take, valid = cand[pick], valid[pick]
+        lost = take[valid]
         self.page_ring[self.ring_page[lost]] = -1
         self.ring_page[take] = -1
         self.ring_state[take] = EMPTY
@@ -524,20 +531,17 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             return True
         # the hit's own ring pages become the most recent, so the fill evicts others first
         self._touch(held)
-        reusable = np.count_nonzero(
-            (self.ring_state == EMPTY)
-            | ((self.ring_state == CLEAN) & (self.ring_pin == 0))
-        )
+        cand = self._reusable()
         n = min(
             len(need),
             kvz.PREFETCH_PAGES - self._prefetching,
-            reusable - WRITE_RESERVE_PAGES,
+            len(cand) - WRITE_RESERVE_PAGES,
         )
         self.stats["prefetch_calls"] += 1
         if n < len(need):
             self.stats["prefetch_clipped"] += 1
         if n > 0:
-            self._fill(need[:n], self._take_slots(n), DEFERRED)
+            self._fill(need[:n], self._take_slots(n, cand), DEFERRED)
             self._prefetching += n
             self.stats["prefetch_pages"] += n
         return n == len(need)
@@ -558,9 +562,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.page_codec[pages],
             self.page_crc[pages],
         )
-        for i in range(0, len(pages), FILL_CHUNK_PAGES):
-            job = tuple(c[i : i + FILL_CHUNK_PAGES] for c in cols)
-            self._decompress_q.put((prio, next(self._job_seq), job))
+        self._decompress_q.put((prio, next(self._job_seq), cols))
 
     def wait_load_ready(self, host_indices: torch.Tensor) -> torch.Tensor:
         """In ``start_loading``: wait until every page of the queued loads is in the ring; the
@@ -606,14 +608,21 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 self._log_stats()
 
     def _decompress_jobs(self) -> list:
-        items = [self._decompress_q.get()]
-        n = len(items[0][2][0])
+        """Up to FILL_CHUNK_PAGES pages, in priority order; the rest of a fill goes back
+        under its own (priority, sequence), so a load queued meanwhile still goes first."""
+        items, n = [], 0
         while n < FILL_CHUNK_PAGES:
             try:
-                items.append(self._decompress_q.get_nowait())
+                item = self._decompress_q.get_nowait() if items else self._decompress_q.get()
             except queue.Empty:
                 break
-            n += len(items[-1][2][0])
+            prio, seq, job = item
+            room = FILL_CHUNK_PAGES - n
+            if len(job[0]) > room:
+                self._decompress_q.put((prio, seq, tuple(c[room:] for c in job)))
+                job = tuple(c[:room] for c in job)
+            items.append((prio, seq, job))
+            n += len(job[0])
         return items
 
     def _decompress_loop(self) -> None:
