@@ -729,11 +729,11 @@ def k14_admits(rows, k_cache, q, width) -> bool:
 
 def k14_mtp_lookup_pool_decode(
     q, k_cache, v_cache, k_new, v_new, loc, req_to_token, row_requests, lookup, sequence_lens, scale,
-    out=None, waves=4.0, bn=64, num_warps=4, num_stages=3, pdl=True, slot_table=True,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True, slot_table=True,
 ):
     """q [rows, QH*256] or [rows, QH, 256] bf16; k/v_cache [slots, H, 256] e4m3; k/v_new [rows, H, 256]
     (already e4m3); lookup: DeferredMtpSparseIndices. Returns [rows, QH*256] bf16.
-    Defaults (waves 4, BN 64, slot table) are the fastest measured at 48/64/80 rows (k14/README §4)."""
+    Defaults (waves 4, BN 64, 4 stages, slot table) are the fastest measured at 48/64/80 rows (k14/README §4)."""
     rows = loc.numel()
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
     q3 = q.reshape(rows, -1, dim)
@@ -777,7 +777,7 @@ def k14_mtp_lookup_pool_decode(
 
 def k14_selected_rows_attend(
     q, k_cache, v_cache, loc, req_to_token, row_requests, token_indices, sequence_lens, scale,
-    out=None, waves=4.0, bn=64, num_warps=4, num_stages=3, pdl=True,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True,
 ):
     """Sparse attention of [rows] draft-extend rows (each request's selected row) over exactly their valid
     selected tokens [rows, T] (the union path's attended set), read from the FP8 pool; the rows' new K/V
