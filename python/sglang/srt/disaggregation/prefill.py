@@ -1349,7 +1349,7 @@ class SchedulerDisaggregationPrefillMixin:
         sender = req.disagg_kv_sender
         kv_mgr = getattr(sender, "kv_mgr", None)
         staging = getattr(kv_mgr, "_staging_outstanding", None)
-        room = req.bootstrap_room
+        room = sender.bootstrap_room
 
         def settled(status: KVPoll) -> bool:
             return status in (KVPoll.Success, KVPoll.Failed) and (
