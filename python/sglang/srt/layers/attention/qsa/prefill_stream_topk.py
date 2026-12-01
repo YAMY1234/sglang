@@ -101,6 +101,18 @@ _K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
 _K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
 _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 _K19_FALLBACK_CTAS = 32
+# K38: SGLANG_QSA_K38_FB=1 launches the N2 skip-empty fallback with one CTA per SM (at most one per eight-row
+# window) instead of 32; SGLANG_QSA_K38_FB_CTAS=<n> overrides the count. The selection is unchanged.
+_K38_FB = os.environ.get("SGLANG_QSA_K38_FB", "0").strip() == "1"
+_K38_FB_CTAS = int(os.environ.get("SGLANG_QSA_K38_FB_CTAS", "0"))
+# SGLANG_QSA_K38_FB_COMPACT=1 (with K38_FB): the flagged rows are packed into consecutive rows (order kept, so each
+# request's rows stay contiguous) before the fallback, which reads q and writes selected through the row map.
+_K38_COMPACT = _K38_FB and os.environ.get("SGLANG_QSA_K38_FB_COMPACT", "0").strip() == "1"
+# K38 bench only: per-call fallback statistics (jsonl in this directory) and sampled select-input dumps.
+_K38_STATS = os.environ.get("SGLANG_QSA_K38_STATS", "")
+_K38_DUMP = os.environ.get("SGLANG_QSA_K38_DUMP", "")
+_K38_DUMP_MAX = int(os.environ.get("SGLANG_QSA_K38_DUMP_MAX", "48"))
+_K38_DUMP_EVERY = int(os.environ.get("SGLANG_QSA_K38_DUMP_EVERY", "14"))
 _K19_LOGGED = [False]
 logger = logging.getLogger(__name__)
 
@@ -298,8 +310,13 @@ class StreamPrefillTopK:
         debug_scores: bool = False,
         fp8: bool = False,
         skip_empty: bool = False,
+        fallback_ctas: int = _K19_FALLBACK_CTAS,
+        compact: bool = False,
     ):
         self.debug_scores = debug_scores
+        self.fallback_ctas = fallback_ctas
+        # K38: compacted fallback rows; row_map[i] is compacted row i's original row (q read, selected written)
+        self.compact = compact and skip_empty
         # K19 fallback: only rows with complete > 0 are selected and written; a small
         # persistent grid walks the eight-row windows and skips windows without such rows.
         self.skip_empty = skip_empty
@@ -476,6 +493,7 @@ class StreamPrefillTopK:
         complete_blocks: cute.Tensor,
         selected: cute.Tensor,
         debug_out: cute.Tensor,
+        row_map: cute.Tensor,
         capacity: cutlass.Int32,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
@@ -546,13 +564,14 @@ class StreamPrefillTopK:
             complete_blocks,
             selected,
             debug_out,
+            row_map,
             capacity,
             q_stride_row,
             q_stride_head,
             queries_per_request,
         ).launch(
             grid=(
-                cutlass.min(self._group_count(query.shape[0], queries_per_request), _K19_FALLBACK_CTAS)
+                cutlass.min(self._group_count(query.shape[0], queries_per_request), self.fallback_ctas)
                 if cutlass.const_expr(self.skip_empty)
                 else self._group_count(query.shape[0], queries_per_request),
                 1,
@@ -2150,6 +2169,7 @@ class StreamPrefillTopK:
         complete_blocks: cute.Tensor,
         selected: cute.Tensor,
         debug_out: cute.Tensor,
+        row_map: cute.Tensor,
         capacity: cutlass.Int32,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
@@ -2217,6 +2237,7 @@ class StreamPrefillTopK:
                                 complete_blocks,
                                 selected,
                                 debug_out,
+                                row_map,
                                 capacity,
                                 q_stride_row,
                                 q_stride_head,
@@ -2253,6 +2274,7 @@ class StreamPrefillTopK:
                     complete_blocks,
                     selected,
                     debug_out,
+                    row_map,
                     capacity,
                     q_stride_row,
                     q_stride_head,
@@ -2282,6 +2304,7 @@ class StreamPrefillTopK:
                         complete_blocks,
                         selected,
                         debug_out,
+                        row_map,
                         capacity,
                         q_stride_row,
                         q_stride_head,
@@ -2313,6 +2336,7 @@ class StreamPrefillTopK:
                     complete_blocks,
                     selected,
                     debug_out,
+                    row_map,
                     capacity,
                     q_stride_row,
                     q_stride_head,
@@ -2346,6 +2370,7 @@ class StreamPrefillTopK:
         complete_blocks: cute.Tensor,
         selected: cute.Tensor,
         debug_out: cute.Tensor,
+        row_map: cute.Tensor,
         capacity: cutlass.Int32,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
@@ -2471,10 +2496,13 @@ class StreamPrefillTopK:
                 col = (vector - q_head * self.vectors_per_head) * (16 // self.elem_bytes)
                 q_row = q_head // _HEADS
                 head = q_head - q_row * _HEADS
+                source_row = row_base + q_row
+                if cutlass.const_expr(self.compact):
+                    source_row = row_map[cutlass.min(source_row, query.shape[0] - 1)]
                 # Runtime strides scale in int64; the in-row column stays int32.
                 source = (
                     query.iterator
-                    + cutlass.Int64(row_base + q_row) * q_stride_row
+                    + cutlass.Int64(source_row) * q_stride_row
                     + cutlass.Int64(head) * q_stride_head
                     + col
                 )
@@ -2912,7 +2940,10 @@ class StreamPrefillTopK:
                 )
                 row = row_base + row_in_group
                 complete = row_completes[row_in_group]
-                selected_row = selected[row, None]
+                out_row = row
+                if cutlass.const_expr(self.compact):
+                    out_row = row_map[cutlass.min(row, selected.shape[0] - 1)]
+                selected_row = selected[out_row, None]
                 running_values = cute.make_rmem_tensor(
                     (
                         cute.ceil_div(
@@ -3042,15 +3073,16 @@ def _operands(query: torch.Tensor, keys: torch.Tensor):
 
 
 def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
-                  pipeline_config, enable_pdl: bool, debug: bool, skip_empty: bool = False):
+                  pipeline_config, enable_pdl: bool, debug: bool, skip_empty: bool = False,
+                  fallback_ctas: int = _K19_FALLBACK_CTAS, compact: bool = False):
     fp8 = query.dtype is torch.uint8
-    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty)
+    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty, fallback_ctas, compact)
     compiled = _COMPILED.get(key)
     if compiled is None:
         k_stages, stream_tile = pipeline_config
         op = StreamPrefillTopK(
             enable_pdl, "ragged", _QUERY_GROUP, k_stages, stream_tile, debug_scores=debug,
-            fp8=fp8, skip_empty=skip_empty,
+            fp8=fp8, skip_empty=skip_empty, fallback_ctas=fallback_ctas, compact=compact,
         )
         compiled = cute.compile(
             op,
@@ -3060,6 +3092,7 @@ def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
             _meta(complete, 0),
             _meta(selected, 1),
             _meta(debug_out, 1),
+            _meta(request_starts, 0),
             _MAX_CAPACITY,
             int(query.stride(0)),
             int(query.stride(1)),
@@ -3104,6 +3137,8 @@ def select_blocks(
     debug_out: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     skip_empty: bool = False,
+    fallback_ctas: int = _K19_FALLBACK_CTAS,
+    row_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Top-512 block ids per row, [rows, 512] int32 (-1 padded; any order).
 
@@ -3146,6 +3181,8 @@ def select_blocks(
         enable_pdl,
         debug,
         skip_empty,
+        fallback_ctas,
+        row_map is not None,
     )
     compiled(
         query,
@@ -3154,6 +3191,7 @@ def select_blocks(
         complete,
         selected,
         debug_out,
+        row_map if row_map is not None else request_starts,
         int(capacity),
         int(query.stride(0)),
         int(query.stride(1)),
@@ -4341,7 +4379,7 @@ def k19_sample_stride(capacity: int) -> int:
 
 
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
-                      sample_cfg=None, fuse_select=None):
+                      sample_cfg=None, fuse_select=None, compact=None):
     """select_blocks' result via K19: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
     cfg = tuple(cfg or _K19_CFG)
@@ -4366,6 +4404,10 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     s0, s1 = int(q.stride(0)), int(q.stride(1))
     args = (q, k, request_starts, complete, floors, counts, cand, selected, fallback)
     fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
+    stats = (_K38_STATS or _K38_DUMP) and not torch.cuda.is_current_stream_capturing()
+    if stats:
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        events[0].record()
     if _K19_FUSED and sample_cfg is None:
         # one kernel: sample + floor, then append (and, with fuse_select, the exact select) per query group
         k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, pair=pair, fuse_select=fuse_select)(
@@ -4378,8 +4420,18 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     if not fuse_select:
         k19_select_compiled(cand, counts, complete, floors, selected, fallback)(
             cand, counts, complete, floors, selected, fallback)
-    select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True,
-                  enable_pdl=_K19_PDL)
+    if stats:
+        events[1].record()
+    if compact if compact is not None else _K38_COMPACT:
+        fb_starts, fb_complete, row_map = k38_compact_rows(request_starts, fallback)
+        select_blocks(query, keys, fb_starts, fb_complete, capacity, out=selected, skip_empty=True,
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), row_map=row_map)
+    else:
+        select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True,
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device))
+    if stats:
+        events[2].record()
+        _k38_record(query, keys, request_starts, complete, capacity, stride, counts, fallback, selected, events)
     if buffers is not None:
         buffers.update(floors=floors, counts=counts, cand=cand, fallback=fallback)
     return selected
@@ -4407,4 +4459,129 @@ def k19_warmup(device: torch.device) -> None:
         k19_select_compiled(cand, counts, i32, i32, selected, i32)
     for capacity in (8192, 32768):
         _get_compiled(q, k, i32, i32, selected, _dummy_debug(device.index or 0),
-                      _overlap_pipeline(capacity), _K19_PDL, False, True)
+                      _overlap_pipeline(capacity), _K19_PDL, False, True, k38_fallback_ctas(device), _K38_COMPACT)
+    if _K38_COMPACT:
+        k38_compact_rows(i32, i32)
+
+
+def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor):
+    """Flagged rows (fallback > 0) packed to the front in row order, without a host sync: (starts, complete, row_map)
+    of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program."""
+    rows = fallback.shape[0]
+    # Row pitch padded to 32 so each output starts 128-B aligned: the select kernel is compiled with 16-B aligned
+    # int32 operands (TVM-FFI rejects out[1] / out[2] at offsets 4 * rows / 8 * rows when rows % 4 != 0).
+    pitch = -(-rows // 32) * 32
+    out = torch.empty((3, pitch), dtype=torch.int32, device=fallback.device)
+    _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
+    return out[0, :rows], out[1, :rows], out[2, :rows]
+
+
+@functools.lru_cache(maxsize=None)
+def _k38_pack():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def pack(fallback_ptr, starts_ptr, out_starts_ptr, out_complete_ptr, row_map_ptr, rows, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        carry = 0
+        for base in range(0, rows, BLOCK):
+            idx = base + offs
+            live = idx < rows
+            fb = tl.load(fallback_ptr + idx, mask=live, other=0)
+            flag = (fb > 0).to(tl.int32)
+            pos = carry + tl.cumsum(flag, 0) - flag
+            keep = live & (flag > 0)
+            tl.store(row_map_ptr + pos, idx, mask=keep)
+            tl.store(out_complete_ptr + pos, fb, mask=keep)
+            tl.store(out_starts_ptr + pos, tl.load(starts_ptr + idx, mask=keep, other=0), mask=keep)
+            carry += tl.sum(flag, 0)
+        first = tl.load(starts_ptr)
+        for base in range(0, rows, BLOCK):
+            idx = base + offs
+            tail = (idx < rows) & (idx >= carry)
+            tl.store(row_map_ptr + idx, tl.zeros_like(idx), mask=tail)
+            tl.store(out_complete_ptr + idx, tl.zeros_like(idx), mask=tail)
+            tl.store(out_starts_ptr + idx, tl.zeros_like(idx) + first, mask=tail)
+
+    return pack
+
+
+def k38_fallback_ctas(device: torch.device) -> int:
+    if _K38_FB_CTAS > 0:
+        return _K38_FB_CTAS
+    if _K38_FB:
+        return _sm_count(device.index if device.index is not None else torch.cuda.current_device())
+    return _K19_FALLBACK_CTAS
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+# ---- K38 bench instrumentation (SGLANG_QSA_K38_STATS / SGLANG_QSA_K38_DUMP; off in production) ----
+_K38_STATE = {"n": 0, "pending": [], "file": None, "dumps": 0}
+# complete-block bins for the per-bin fallback histogram: <= 2K, (2K, 8K], (8K, 24,576] (98K tokens), (24,576, 49,152], > 49,152
+_K38_BINS = (2048, 8192, 24576, 49152)
+_K38_FIELDS = ("rows", "big_rows", "fb_rows", "fb_over", "fb_lt", "fb_gt", "fb_crowd", "fb_win8", "fb_win16",
+               "fb_complete_sum", "cand_sum_big") + tuple(f"bin{i}_rows" for i in range(5)) + tuple(
+               f"bin{i}_fb" for i in range(5))
+
+
+def _k38_stats_tensor(complete, counts, fallback):
+    rows = complete.shape[0]
+    big = complete > _TOPK
+    fb = fallback > 0
+    n = counts.sum(1)
+    over = (counts > (_K19_CAND // _K19_SEGS)).any(1) & fb
+    lt = fb & ~over & (n < _TOPK)
+    gt = fb & ~over & ~lt & (n > _K19_SEL_MAX)
+    crowd = fb & ~over & ~lt & ~gt
+    fbi = fb.to(torch.int32)
+    w8 = torch.nn.functional.pad(fbi, (0, (-rows) % 8)).view(-1, 8).amax(1).sum()
+    w16 = torch.nn.functional.pad(fbi, (0, (-rows) % 16)).view(-1, 16).amax(1).sum()
+    bins = torch.bucketize(complete, torch.tensor(_K38_BINS, dtype=complete.dtype, device=complete.device))
+    onehot = torch.nn.functional.one_hot(bins.long(), 5) * big.unsqueeze(1)
+    vals = [torch.tensor(rows, device=complete.device), big.sum(), fb.sum(), over.sum(), lt.sum(), gt.sum(), crowd.sum(),
+            w8, w16, (complete.long() * fb).sum(), (n.long() * big).sum()]
+    vals = torch.stack([v.long() for v in vals])
+    return torch.cat([vals, onehot.sum(0).long(), (onehot * fb.unsqueeze(1)).sum(0).long()])
+
+
+def _k38_record(query, keys, request_starts, complete, capacity, stride, counts, fallback, selected, events):
+    import json
+    import time
+
+    st = _K38_STATE
+    n = st["n"]
+    st["n"] += 1
+    vals = _k38_stats_tensor(complete, counts, fallback)
+    host = torch.empty(vals.shape, dtype=vals.dtype, pin_memory=True)
+    host.copy_(vals, non_blocking=True)
+    done = torch.cuda.Event()
+    done.record()
+    rec = {"n": n, "t": time.time(), "capacity": int(capacity), "stride": k19_sample_stride(capacity),
+           "fb_ctas": k38_fallback_ctas(query.device)}
+    st["pending"].append((rec, host, events, done))
+    if _K38_DUMP and st["dumps"] < _K38_DUMP_MAX and n % _K38_DUMP_EVERY == 0 and query.shape[0] >= 4096:
+        st["dumps"] += 1
+        os.makedirs(_K38_DUMP, exist_ok=True)
+        torch.save({"q": query.view(torch.uint8).cpu(), "keys": keys.view(torch.uint8).cpu(),
+                    "starts": request_starts.cpu(), "complete": complete.cpu(), "capacity": int(capacity),
+                    "fallback": fallback.cpu(), "counts": counts.cpu(), "selected": selected.cpu(), "n": n},
+                   os.path.join(_K38_DUMP, f"sel-{os.getpid()}-{n:06d}.pt"))
+    if st["file"] is None and _K38_STATS:
+        os.makedirs(_K38_STATS, exist_ok=True)
+        st["file"] = open(os.path.join(_K38_STATS, f"k38stats-{os.getpid()}.jsonl"), "a", buffering=1)
+    keep = []
+    for r, h, ev, d in st["pending"]:
+        if not d.query():
+            keep.append((r, h, ev, d))
+            continue
+        r.update(zip(_K38_FIELDS, h.tolist()))
+        r["fused_ms"] = round(ev[0].elapsed_time(ev[1]), 4)
+        r["fb_ms"] = round(ev[1].elapsed_time(ev[2]), 4)
+        if st["file"] is not None:
+            st["file"].write(json.dumps(r) + "\n")
+    st["pending"] = keep
