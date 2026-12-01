@@ -255,8 +255,10 @@ def _install_torch():
         return _ew(self, twin(stream) if stream is not None else None)
 
     def sc_enter(self):
+        # re-entrant: a StreamContext object (e.g. the scheduler's forward_stream_ctx) is entered again by a nested
+        # decode pass inside a prefill launch; torch keeps the previous streams on the object, so save them too
         st = self.__dict__.setdefault("_s9_saved", [])
-        st.append(self.stream)
+        st.append((self.stream, self.__dict__.get("src_prev_stream"), self.__dict__.get("dst_prev_stream")))
         if current_lane() is not None and self.stream is not None:
             self.stream = twin(self.stream)
         return _sce(self)
@@ -267,7 +269,9 @@ def _install_torch():
         finally:
             st = self.__dict__.get("_s9_saved")
             if st:
-                self.stream = st.pop()
+                self.stream, sp, dp = st.pop()
+                self.__dict__["src_prev_stream"] = sp
+                self.__dict__["dst_prev_stream"] = dp
 
     def record_stream(self, stream):
         return _rs(self, twin(stream))
