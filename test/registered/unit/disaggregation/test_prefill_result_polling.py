@@ -1212,13 +1212,14 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
 
     def _relay_once(
         self, statuses, last_ages, *, any_state, pp0_staging=None, rounds=1, inflight_age=None,
-        stage_release_margin=None, flips=(), out=None,
+        stage_release_margin=None, stage_release_wait_s=2.0, flips=(), out=None,
     ):
         """One PP0-decided release pass over 3 stages. A None status: that stage never
         wrote the room. Returns PP0's polls per round, the rooms each stage failed, and
         the ERROR log lines. stage_release_margin turns SGLANG_PP_PD_STAGE_RELEASE on;
-        flips are (delay_s, stage, room, status) writes from a timer; out gets each
-        release as (stage, rid, that stage's own status then) and the stages' counters."""
+        flips are (stage, room, status) writes made when that stage first sleeps in its
+        stage-release wait; out gets each release as (stage, rid, that stage's own status
+        then) and the stages' counters."""
         pp_size = len(next(iter(statuses.values())))
         inboxes = defaultdict(deque)
         stores = [
@@ -1300,6 +1301,19 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                 room = req.disagg_kv_sender.bootstrap_room
                 releases.append((stage, req.rid, stores[stage].get(room)))
 
+            pending_flips = list(flips)
+
+            class _FlipOnWait:
+                # prefill.py's `time`: a stage's first sleep in its release wait makes its flips.
+                def __getattr__(self, name):
+                    return getattr(time, name)
+
+                def sleep(self, seconds):
+                    for flip in [f for f in pending_flips if f[0] == current_stage[0]]:
+                        pending_flips.remove(flip)
+                        stores[flip[0]][flip[1]] = flip[2]
+                    time.sleep(seconds)
+
             stage_release = stage_release_margin is not None
             with (
                 _single_rank_gloo_group(),
@@ -1309,10 +1323,12 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                     side_effect=record_release,
                 ),
                 patch("sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"),
+                patch("sglang.srt.disaggregation.prefill.time", _FlipOnWait()),
                 envs.SGLANG_PP_PD_STAGE_RELEASE.override(stage_release),
                 envs.SGLANG_PP_PD_STAGE_RELEASE_MARGIN.override(
                     stage_release_margin if stage_release else 2
                 ),
+                envs.SGLANG_PP_PD_STAGE_RELEASE_WAIT_S.override(stage_release_wait_s),
                 self.assertLogs("sglang.srt.disaggregation", level="WARNING") as logs,
             ):
                 import logging
@@ -1322,12 +1338,6 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                     scheduler.attn_tp_cpu_group = dist.group.WORLD
                     if stage_release:
                         scheduler._pp_init_stage_release(True)
-                timers = [
-                    threading.Timer(delay, stores[stage].__setitem__, (room, status))
-                    for delay, stage, room, status in flips
-                ]
-                for timer in timers:
-                    timer.start()
                 for _ in range(rounds):
                     for stage, scheduler in enumerate(schedulers):
                         current_stage[0] = stage
@@ -1338,8 +1348,6 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                             )
                         if stage == 0:
                             pp0_polls.append(polls)
-                for timer in timers:
-                    timer.join()
             if out is not None:
                 out["releases"] = releases
                 out["stats"] = [dict(s._pp_stage_release_stats) for s in schedulers]
@@ -1557,7 +1565,7 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
             any_state=False,
             rounds=3,
             stage_release_margin=2,
-            flips=[(0.5, 2, 2, ok)],
+            flips=[(2, 2, ok)],
             out=out,
         )
         self.assertEqual(polls[0], [ok, sending, failed])
@@ -1582,7 +1590,7 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
             {2: 1},
             any_state=False,
             stage_release_margin=0,
-            flips=[(0.5, 2, 2, failed)],
+            flips=[(2, 2, failed)],
             out=out,
         )
         self.assertEqual(polls, [[ok]])
@@ -1593,6 +1601,43 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
         )
         self.assertEqual([s["late_failed"] for s in out["stats"]], [0, 0, 1])
         self.assertTrue(any("after PP0 released it" in w for w in out["warnings"]))
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_stage_release_wait_is_bounded_and_fails_the_room_like_a_transfer_timeout(self):
+        # Room 2 never ends on stage 2. That stage's wait stops at the stage-release deadline,
+        # fails the room through the transfer-timeout path (decode is told), and frees it
+        # through the success path in the same pass as the other stages: the worker does
+        # not stall until the transfer timeout.
+        ok, sending = KVPoll.Success, KVPoll.Transferring
+        out = {}
+        polls, failed_rids, lines = self._relay_once(
+            {2: (ok, ok, sending)},
+            {2: 1},
+            any_state=False,
+            stage_release_margin=0,
+            stage_release_wait_s=0.05,
+            out=out,
+        )
+        self.assertEqual(polls, [[ok]])
+        self.assertEqual(failed_rids, [[], [], []])
+        self.assertEqual([stage for stage, _, _ in out["releases"]], [0, 1, 2])
+        self.assertEqual([s["wait_timeouts"] for s in out["stats"]], [0, 0, 1])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("stage 2", lines[0])
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_stage_release_margin_minus_one_waits_for_every_stage(self):
+        # The debug file's -1 turns the early release off at run time; the switch stays on,
+        # so the stages keep waiting for their own transfers if PP0 releases anyway.
+        ok, sending = KVPoll.Success, KVPoll.Transferring
+        out = {}
+        polls, _, _ = self._relay_once(
+            {2: (ok, ok, sending)}, {2: 1}, any_state=False, rounds=2,
+            stage_release_margin=-1, out=out,
+        )
+        self.assertEqual(polls, [[sending], [sending]])
+        self.assertEqual(out["releases"], [])
+        self.assertEqual(out["stats"][0]["early"], 0)
 
     @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
     def test_own_status_read_keeps_a_later_stage_failure_visible(self):

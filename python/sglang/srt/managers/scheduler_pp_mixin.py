@@ -14,6 +14,7 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
+    _all_reduce_polls,
     poll_own_and_all_reduce,
     poll_pp_consensus_and_all_reduce,
     pp_sync_polls,
@@ -1170,7 +1171,7 @@ class SchedulerPPMixin:
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
             )
-            if self._pp_stage_release_margin >= 0:
+            if self._pp_stage_release:
                 polls = self._pp_stage_release_polls(polls)
             data = (rids, polls)
         relayed_rids, polls = pp_sync_polls(
@@ -1204,16 +1205,25 @@ class SchedulerPPMixin:
     def _pp_init_stage_release(self: Scheduler, release_relay: bool) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: fixed at boot on every stage, since a stage that did not wait for its
         own transfer could free pages the transfer still reads; only PP0's margin may change later."""
-        self._pp_stage_release = envs.SGLANG_PP_PD_STAGE_RELEASE.get() and release_relay
-        if envs.SGLANG_PP_PD_STAGE_RELEASE.get() and not release_relay:
+        # prefill_complete: PP0's clear() would tell decode its transfer is complete while later stages still send.
+        prefill_complete = (
+            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+        )
+        self._pp_stage_release = (
+            envs.SGLANG_PP_PD_STAGE_RELEASE.get() and release_relay and not prefill_complete
+        )
+        if envs.SGLANG_PP_PD_STAGE_RELEASE.get() and not self._pp_stage_release:
             logger.warning(
-                "SGLANG_PP_PD_STAGE_RELEASE needs SGLANG_PP_PD_PREFILL_RELEASE_RELAY; staying off."
+                "SGLANG_PP_PD_STAGE_RELEASE needs SGLANG_PP_PD_PREFILL_RELEASE_RELAY and a decode allocation "
+                "policy other than prefill_complete; staying off."
             )
         if self._pp_stage_release:
             self._pp_stage_release_margin = envs.SGLANG_PP_PD_STAGE_RELEASE_MARGIN.get()
+            self._pp_stage_release_wait_s = envs.SGLANG_PP_PD_STAGE_RELEASE_WAIT_S.get()
             self._pp_own_sent_pass = {}
             self._pp_stage_release_stats = {
-                "early": 0, "waits": 0, "wait_ms": 0.0, "max_wait_ms": 0.0, "late_failed": 0
+                "early": 0, "waits": 0, "wait_ms": 0.0, "max_wait_ms": 0.0, "wait_timeouts": 0,
+                "late_failed": 0,
             }
             self._pp_stage_release_log_at = time.monotonic()
             logger.info(
@@ -1224,7 +1234,9 @@ class SchedulerPPMixin:
 
     def _pp_stage_release_polls(self: Scheduler, polls: List[int]) -> List[int]:
         """PP0: a room still sending on a later stage is released once PP0's own transfer of it ended
-        `margin` passes ago. A Failed anywhere, a pending bootstrap, or any other state keeps the consensus."""
+        `margin` passes ago (margin -1: never). A Failed anywhere, a pending bootstrap, or any other state
+        keeps the consensus. Both collectives run on every pass, and the result is MIN-reduced, so attention
+        TP / CP ranks that read the debug file's margin at different times still relay one decision."""
         queue = self.disagg_prefill_inflight_queue
         own = poll_own_and_all_reduce(
             [req.disagg_kv_sender for req in queue],
@@ -1232,21 +1244,26 @@ class SchedulerPPMixin:
             self.attn_tp_cpu_group,
         )
         self._pp_release_pass += 1
+        margin = self._pp_stage_release_margin
         sent_pass: Dict[str, int] = {}
         out = list(polls)
         for i, req in enumerate(queue):
             if (
-                polls[i] not in (KVPoll.WaitingForInput, KVPoll.Transferring)
+                margin < 0
+                or polls[i] not in (KVPoll.WaitingForInput, KVPoll.Transferring)
                 or own[i] != KVPoll.Success
                 or req.pending_bootstrap
             ):
                 continue
             first = self._pp_own_sent_pass.get(req.rid, self._pp_release_pass)
             sent_pass[req.rid] = first
-            if self._pp_release_pass - first >= self._pp_stage_release_margin:
+            if self._pp_release_pass - first >= margin:
                 out[i] = int(KVPoll.Success)
-                self._pp_stage_release_stats["early"] += 1
         self._pp_own_sent_pass = sent_pass
+        out = _all_reduce_polls(_all_reduce_polls(out, self.attn_tp_cpu_group), self.attn_cp_cpu_group)
+        self._pp_stage_release_stats["early"] += sum(
+            1 for i in range(len(out)) if out[i] == KVPoll.Success and polls[i] != KVPoll.Success
+        )
         return out
 
     def _pp_pd_send_consensus_bootstrapped_ids(

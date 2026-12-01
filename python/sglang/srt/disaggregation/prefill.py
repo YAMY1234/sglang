@@ -603,6 +603,7 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PP_PD_STAGE_RELEASE (set by event_loop_pp_disagg_prefill): a released room first waits for
     # this stage's own transfer; and its counters.
     _pp_stage_release: bool = False
+    _pp_stage_release_wait_s: float = 2.0
     _pp_stage_release_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
@@ -1338,30 +1339,40 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
-        once its own transfer ended (its poll() carries the transfer timeout, so the wait ends). A transfer
-        that failed here after PP0's release still frees through the success path: the KV is valid locally,
-        and decode fails the request for the KV it never got."""
-        status = req.disagg_kv_sender.poll()
-        if status not in (KVPoll.Success, KVPoll.Failed):
-            stats = self._pp_stage_release_stats
+        once its own transfer ended and its worker chunks drained, waiting at most _pp_stage_release_wait_s.
+        Past that the room is failed as a transfer timeout fails it (decode is told and keeps its pages).
+        A room failed here after PP0's release is still freed through the success path: the KV is valid
+        locally, and decode fails the request for the KV it never got."""
+        sender = req.disagg_kv_sender
+        kv_mgr = getattr(sender, "kv_mgr", None)
+        staging = getattr(kv_mgr, "_staging_outstanding", None) or {}
+        room = req.bootstrap_room
+
+        def settled(status: KVPoll) -> bool:
+            return status in (KVPoll.Success, KVPoll.Failed) and staging.get(room, 0) <= 0
+
+        stats = self._pp_stage_release_stats
+        status = sender.poll()
+        if not settled(status):
             start = time.perf_counter()
-            warn_at = start + 5.0
-            while status not in (KVPoll.Success, KVPoll.Failed):
-                time.sleep(0.0002)
+            deadline = start + self._pp_stage_release_wait_s
+            while not settled(status):
                 now = time.perf_counter()
-                if now >= warn_at:
-                    warn_at = now + 5.0
-                    logger.warning(
-                        "PP PD stage release: rid %s has waited %.1f s for this stage's own transfer (%s)",
-                        req.rid, now - start, status,
-                    )
-                status = req.disagg_kv_sender.poll()
+                if now >= deadline:
+                    stats["wait_timeouts"] += 1
+                    fail = getattr(kv_mgr, "fail_room_on_timeout", None)
+                    if fail is not None:
+                        fail(room, "the stage-release wait (" + str(status) + ")", now - start)
+                    status = KVPoll.Failed
+                    break
+                time.sleep(0.0002)
+                status = sender.poll()
             waited_ms = (time.perf_counter() - start) * 1e3
             stats["waits"] += 1
             stats["wait_ms"] += waited_ms
             stats["max_wait_ms"] = max(stats["max_wait_ms"], waited_ms)
         if status == KVPoll.Failed:
-            self._pp_stage_release_stats["late_failed"] += 1
+            stats["late_failed"] += 1
             logger.warning(
                 "PP PD stage release: rid %s failed on this stage after PP0 released it; freed locally, "
                 "decode fails it",

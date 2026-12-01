@@ -908,6 +908,9 @@ class Envs:
     # Under SGLANG_PP_PD_STAGE_RELEASE: release passes PP0 waits after its own transfer ended, so the later
     # stages (whose senders run behind PP0's) seldom wait for their own at the release.
     SGLANG_PP_PD_STAGE_RELEASE_MARGIN = EnvInt(2)
+    # Under SGLANG_PP_PD_STAGE_RELEASE: seconds a stage waits at a release for its own transfer to end and drain;
+    # past that the room is failed as a transfer timeout fails it (decode is told), and the stage frees it.
+    SGLANG_PP_PD_STAGE_RELEASE_WAIT_S = EnvFloat(2.0)
     # PP: leave pp_size + pp_async_batch_depth rounds of HiCache, PD bootstrap and
     # PD release relay sends un-waited, not one (a gloo send completes on the recv).
     SGLANG_PP_SYNC_WINDOW = EnvBool(False)
