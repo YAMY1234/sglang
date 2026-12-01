@@ -113,6 +113,33 @@ def _note_load_back_host_time(seconds: float, num_tokens: int) -> None:
         stats[0], stats[1], stats[2] = 0, 0.0, 0.0
 
 
+# Default off: SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE. A write-back copy reads rows that became
+# evictable at a release (radix insert / unlock); only forwards already enqueued on the forward
+# stream at that release can still write them. The copy waits on an event recorded there at the
+# latest release (note_release) instead of on the whole stream, so it overlaps forwards launched
+# after it. Before the first release, or for a controller no radix cache marks, the stock fence.
+_HICACHE_WRITE_BACK_RELEASE_FENCE = _env_flag("SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE")
+# [copies whose release event had completed at submit, still pending, whole-stream fence, releases]
+_release_fence_stats = [0, 0, 0, 0]
+_RELEASE_FENCE_REPORT_EVERY = 1024
+
+
+def _note_release_fence(kind: int) -> None:
+    stats = _release_fence_stats
+    stats[kind] += 1
+    copies = stats[0] + stats[1] + stats[2]
+    if kind < 3 and (copies == 1 or copies % _RELEASE_FENCE_REPORT_EVERY == 0):
+        logger.info(
+            "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: %d write-back copies: %d behind a completed "
+            "release event, %d behind a pending one, %d behind the forward stream; %d releases",
+            copies,
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[3],
+        )
+
+
 def _stage_pinned(host_indices: torch.Tensor, device) -> bool:
     """Whether ``host_indices`` is pageable host memory that pinned memory can
     stage for ``device``; the first staging logs once per process."""
@@ -521,6 +548,13 @@ class HiCacheController:
         # write D2H behind in-flight forwards (see start_loading, start_writing).
         self.load_fence_stream = None
         self.write_fence_stream = None
+        # SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: the forward stream at the latest release.
+        self.release_fence = (
+            _HICACHE_WRITE_BACK_RELEASE_FENCE
+            and write_policy == "write_back"
+            and io_backend == "kernel"
+        )
+        self._release_event: Optional[torch.cuda.Event] = None
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1119,6 +1153,16 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
+    def note_release(self) -> None:
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: rows that become evictable now were last
+        written by forwards already enqueued on the forward stream; mark that point."""
+        if self.write_fence_stream is None:
+            return
+        event = torch.cuda.Event()
+        event.record(self.write_fence_stream)
+        self._release_event = event
+        _note_release_fence(3)
+
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
             return
@@ -1132,9 +1176,16 @@ class HiCacheController:
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an
             # unfinished checkpoint. Later forwards still overlap with the copy.
-            self.l2_transfer_engine.device_to_host_stream.wait_stream(
-                self.write_fence_stream
-            )
+            release_event = self._release_event
+            if release_event is not None:
+                self.l2_transfer_engine.device_to_host_stream.wait_event(release_event)
+                _note_release_fence(0 if release_event.query() else 1)
+            else:
+                self.l2_transfer_engine.device_to_host_stream.wait_stream(
+                    self.write_fence_stream
+                )
+                if self.release_fence:
+                    _note_release_fence(2)
         # A backup may read state a late-joined post-verify commit still writes.
         post_verify_late_join.wait(
             "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
