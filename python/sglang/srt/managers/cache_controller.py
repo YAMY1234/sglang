@@ -16,6 +16,7 @@ limitations under the License.
 
 import logging
 import os
+from collections import deque
 import threading
 import time
 from dataclasses import dataclass
@@ -592,6 +593,12 @@ class HiCacheController:
         )
         self._release_event: Optional[torch.cuda.Event] = None
         self._s11_index_stream: Optional[bool] = None if _S11_INDEX_STREAM else False
+        # Rust tree core: (node id -> its Full value's epoch, current epoch); marks are
+        # (epoch, event recorded on the caller's stream once the epoch read that), in order.
+        self.s11_wants_epochs = _S11_INDEX_STREAM
+        self._s11_epochs = None
+        self._s11_marks: deque = deque()
+        self._s11_done_epoch = 0
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1259,6 +1266,44 @@ class HiCacheController:
             for e in entries
         )
 
+    def s11_step(self, tree_core) -> None:
+        """Once per scheduler step (check_hicache_events): bind the tree core's value epochs,
+        then mark the current (schedule) stream if tree values were made since the last mark."""
+        if self._s11_epochs is None:
+            binding = getattr(tree_core, "_binding", None)
+            per_node = getattr(binding, "device_value_epoch", None)
+            now = getattr(binding, "device_value_epoch_now", None)
+            self._s11_epochs = (per_node, now) if per_node and now else False
+            logger.info(
+                "SGLANG_S11_WRITE_BACK_INDEX_STREAM: tree value epochs %s",
+                "bound (Rust tree core)" if self._s11_epochs else "unavailable",
+            )
+        if self._s11_epochs:
+            self._s11_mark()
+
+    def _s11_mark(self) -> torch.cuda.Event:
+        now = self._s11_epochs[1]()
+        marks = self._s11_marks
+        if marks and marks[-1][0] >= now:
+            return marks[-1][1]
+        event = torch.cuda.Event()
+        event.record()
+        marks.append((now, event))
+        return event
+
+    def _s11_epoch_wait(self, epoch: int):
+        """None when every value up to ``epoch`` exists on the device, else the mark's event
+        that covers it (tree values are made on the caller's stream, which the marks follow)."""
+        marks = self._s11_marks
+        while marks and marks[0][1].query():
+            self._s11_done_epoch = marks.popleft()[0]
+        if epoch <= self._s11_done_epoch:
+            return None
+        for mark_epoch, event in marks:
+            if mark_epoch >= epoch:
+                return event
+        return self._s11_mark()
+
     def _start_writing_on_index_stream(self) -> bool:
         """SGLANG_S11_WRITE_BACK_INDEX_STREAM: submit the queued write-back with its index
         preparation and start event on the engine's index stream. The index stream waits on the
@@ -1288,7 +1333,17 @@ class HiCacheController:
             _note_s11(3)
             return False
         waits, inputs = {}, {}
+        epochs = self._s11_epochs
         for op in ops:
+            if epochs:
+                for node_id in op.node_ids:
+                    epoch = epochs[0](node_id) if node_id >= 0 else 0
+                    wait = self._s11_epoch_wait(epoch) if epoch > 0 else False
+                    if wait is False and not _S11_ORACLE:
+                        _note_s11(2)
+                        return False
+                    if wait:
+                        waits[id(wait)] = wait
             for t in (
                 op.device_indices,
                 op.host_indices,
@@ -1298,7 +1353,7 @@ class HiCacheController:
                 if t is None or not t.is_cuda or id(t) in inputs:
                     continue
                 inputs[id(t)] = t
-                if t.numel() == 0:
+                if t.numel() == 0 or epochs:
                     continue
                 wait = False if value_wait is None else value_wait(t)
                 if wait is False and _S11_ORACLE:

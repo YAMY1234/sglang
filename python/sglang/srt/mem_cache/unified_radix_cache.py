@@ -4272,6 +4272,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
 
+        cc = self.cache_controller
+        if cc is not None and getattr(cc, "s11_wants_epochs", False):
+            cc.s11_step(self.tree_core)
         # Reap the previous round's PP-sync sends before issuing new ones.
         self._drain_async_work()
         # Backups queued outside process_batch_result: the chunked-prefill stash
