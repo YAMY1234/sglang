@@ -8,6 +8,7 @@ built with ``cache_residency_features`` (see rust_tree_core/__init__.py).
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import Counter, OrderedDict
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
@@ -23,6 +24,15 @@ logger = logging.getLogger(__name__)
 # counts of an hour-long agentic replay (~20k sessions per worker).
 _MAX_SESSIONS = 1 << 17
 _MAX_NODES_PER_SESSION = 256
+# SOLIS S6 (F2): a child session whose FIRST prompt is shorter than this many tokens is taken for a
+# sub-agent, and the node each of its requests ends on is ranked host evict-first as soon as that
+# request is released, not only once the parent sends its next request (median ~270 s later on
+# AgentX, by when LRU has usually evicted it already). Long first prompts are mostly flat-async
+# chains, which live as long as a main session and keep the old rule. A later match clears the
+# mark. Input length only, known at the child's first request. 0 = off.
+_S6_SUBAGENT_FIRST_PROMPT_MAX = int(
+    os.environ.get("SGLANG_S6_SUBAGENT_FIRST_PROMPT_MAX", "0")
+)
 
 
 class CacheResidency:
@@ -136,6 +146,7 @@ class SubagentEvictFirstTracker:
         self._inflight: Counter[str] = Counter()
         self._children: OrderedDict[str, set[str]] = OrderedDict()
         self._nodes: OrderedDict[str, list[int]] = OrderedDict()
+        self._s6_first_len: OrderedDict[str, int] = OrderedDict()
 
     def on_admit(self, req: Req) -> None:
         session = req.session_id
@@ -158,6 +169,8 @@ class SubagentEvictFirstTracker:
                 children = set()
                 _put_bounded(self._children, parent, children)
             children.add(session)
+            if _S6_SUBAGENT_FIRST_PROMPT_MAX > 0 and session not in self._s6_first_len:
+                _put_bounded(self._s6_first_len, session, len(req.origin_input_ids))
         self._demote_finished_children(session)
 
     def on_release(self, req: Req) -> None:
@@ -175,6 +188,11 @@ class SubagentEvictFirstTracker:
             _put_bounded(self._nodes, session, nodes)
         nodes.append(req.last_node)
         del nodes[:-_MAX_NODES_PER_SESSION]
+        first_len = self._s6_first_len.get(session)
+        if first_len is not None and first_len < _S6_SUBAGENT_FIRST_PROMPT_MAX:
+            marked = self._mark([req.last_node])
+            self._counts["s6_release_marks"] += 1
+            self._counts["s6_release_nodes_marked"] += marked
 
     def _demote_finished_children(self, parent: str) -> None:
         children = self._children.get(parent)
