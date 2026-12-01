@@ -997,14 +997,15 @@ class TestCompressedHostTier(CustomTestCase):
         np, hc = self.np, self.hc
         boot = hc.bootstrap_tables()
         page = self.sample((hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW))
-        slot, tail = hc.ref_encode_kv_page(page, boot, hc.kv_geometry(), tail_id=3)
+        slot, tail = hc.ref_encode_kv_page(page, boot, hc.kv_geometry(), tail_id=0)
         self.assertTrue(hc.unpack_header(slot[: hc.HDR_BYTES])["spill"])
         np.testing.assert_array_equal(hc.ref_decode_kv_page(slot, tail[None, :], boot, hc.kv_geometry()), page)
-        kv = self.sample((4, 64, hc.KV_LAYERS * hc.KV_ROW))
+        rng = np.random.default_rng(3)
+        kv = (0x30 + rng.integers(0, 4, size=(4, 64, hc.KV_LAYERS * hc.KV_ROW))).astype(np.uint8)  # ~2 bits / byte
         H = hc._chan_hist(kv, hc.KV_LAYERS * hc.KV_ROW)
         HI = hc._chan_hist(self.sample((8, hc.IDX_ROWS, hc.IDX_LAYERS * hc.IDX_D)), hc.IDX_LAYERS * hc.IDX_D)
         t = hc.tables_from_hist(H, H, HI, {"source": "runtime"})
-        self.assertLess(t.meta["bits_K"], 6.0)
+        self.assertLess(t.meta["bits_K"], 3.0)
         blocks = kv[:1].reshape(hc.KV_PAGE, hc.KV_LAYERS, hc.KV_ROW).transpose(1, 0, 2)
         page = np.stack([blocks, blocks], 1).reshape(hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW)
         slot, tail = hc.ref_encode_kv_page(page, t, hc.kv_geometry())
