@@ -66,7 +66,12 @@ ENABLED = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS")
 SPLITS = _env_num("SGLANG_QSA_FP8_POOL_VERIFY_WS_SPLITS", None, int)
 # PDL into this kernel (gdc_wait after its setup); off by default until measured in the engine.
 PDL = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS_PDL")
-RESCALE_LOG2 = 8.0
+# Conditional-rescale threshold (log2): O and L are rescaled only when a q row's max grows by more than this, so
+# P <= 2^RESCALE_LOG2. K21b: 8 (FA4's) makes the rescale (wait for PV, TMEM round trip of O) frequent on real score
+# ranges and doubles ws4 at a score spread of ~5 (log2); P is BF16 and O, L accumulate in FP32, so up to ~100 cannot
+# overflow (|P V| <= 2^T * 448 per token, <= 2^14 tokens). SGLANG_QSA_K21B_WS_RESCALE_LOG2 (64 suggested); the math is
+# the same, P's rounding follows the stale max.
+RESCALE_LOG2 = _env_num("SGLANG_QSA_K21B_WS_RESCALE_LOG2", 8.0, float)
 # Split count by batch, "min_requests:splits,..." (K6, measured on VR200 with real verify top-k): the row with the
 # largest min_requests <= requests applies; no row (or unset) keeps SPLITS / choose_ws_splits.
 _SPLITS_BY_REQ = sorted(
