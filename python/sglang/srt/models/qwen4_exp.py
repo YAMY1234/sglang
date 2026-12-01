@@ -121,6 +121,9 @@ _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
+# K14: in the MTP draft extend, only each request's last accepted row (select_index) feeds the
+# lm_head and the next draft step; the rows after attention run on those rows only.
+_K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
 # SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT: see qsa_indexer.prefill_topk_output (read there too).
 _QSA_TOPK_BRIDGE_DIRECT = get_bool_env_var("SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT", "False")
 _QSA_TOPK_BRIDGE_LOGGED = [False]
@@ -1884,19 +1887,20 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        self._hc_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+            **self._combines_owing_sum(),
+        )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-                **self._combines_owing_sum(),
-            ).residual_ops(),
+            self._hc_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -2605,9 +2609,50 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            if _K14_EXTEND_PRUNE and self._q38_mtp_is_nextn:
+                hidden_states = self._k14_keep_selected_rows(hidden_states, forward_batch)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
+
+    def _k14_keep_selected_rows(self, hidden_states, forward_batch):
+        """MTP draft extend: keep the attention output and the streams of the rows
+        select_index names (K/V of every row are already written); the model's
+        caller then skips its own select_index gather (forward_batch._k14_pruned)."""
+        spec_info = forward_batch.spec_info
+        select = getattr(spec_info, "select_index", None)
+        stream = forward_batch.residual_stream
+        state = self._hc_state
+        rows = hidden_states.shape[0]
+        if (
+            not forward_batch.forward_mode.is_draft_extend_v2()
+            or select is None
+            or getattr(forward_batch, "_q38_full_tail", False)
+            or not isinstance(hidden_states, torch.Tensor)
+            or select.numel() >= rows
+            or stream is None
+            or stream.pending is not None
+            or stream.transport is not None
+            or stream.residual is None
+            or stream.residual.shape[0] != rows
+            or state.normed is None
+            or state.normed.shape[0] != rows
+            or (state.gate_partials is not None and state.gate_partials.shape[0] != rows)
+            or self._hc_norms is None
+            or self._hc_norms.attn_input is not None
+        ):
+            return hidden_states
+        select = select.to(torch.int64)
+        if state.gate_partials is not None:
+            gate_stream = self.attn_hyper_connection._gate_stream
+            if gate_stream is not None:
+                torch.cuda.current_stream().wait_stream(gate_stream)
+                state.gate_partials.record_stream(torch.cuda.current_stream())
+            state.gate_partials = state.gate_partials.index_select(0, select)
+        stream.residual = stream.residual.index_select(0, select)
+        state.normed = state.normed.index_select(0, select)
+        forward_batch._k14_pruned = True
+        return hidden_states.index_select(0, select)
 
 
 ALL_DECODER_LAYER_TYPES = {

@@ -81,6 +81,9 @@ _QSA_UNION_OUT_ALIAS_LOGGED = [False]
 # Opt-in, read once. MTP draft decode: the native deferred lookup (SGLANG_Q38C_LOOKUP_NATIVE)
 # at any batch, not only one request; _qsa_fused_kv_prepare already resolves it per row.
 _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED", "0") == "1"
+# K14 (default off, read once): MTP draft decode steps on an FP8 pool read the borrowed selection
+# straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
+_K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
 # MTP draft-extend: the seed capture as one kernel at any batch (the image's is one request).
 _QSA_MTP_CAPTURE_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_CAPTURE_BATCHED", "0") == "1"
 # Verify pool decode: the attention output gate rides the split-K merge (bit-identical).
@@ -2033,6 +2036,24 @@ class QwenSparseAttnBackend(AttentionBackend):
         if k.dtype != kc.dtype:  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
             k = k.to(kc.dtype)
             v = v.to(vc.dtype)
+        if (
+            _K14_MTP_POOL_DECODE
+            and mode.is_decode()
+            and isinstance(indices, DeferredMtpSparseIndices)
+            and get_parallel().tp_size == 1
+            and is_sm100_supported()
+            and not kv_prestored
+            and qsa_pool_decode.k14_admits(rows, kc, q, width)
+        ):
+            # K14: MTP draft decode read straight from the FP8 pool (no packed copy).
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            _log_qsa_mtp_batched_once("K14 MTP pool decode", rows)
+            return qsa_pool_decode.k14_mtp_lookup_pool_decode(
+                q, kc, vc, k, v, loc, self.req_to_token_pool.req_to_token, row_requests,
+                indices, metadata.sequence_lengths, layer.scaling,
+            )
         return self._forward_trtllm_sparse(
             q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
             kc,
