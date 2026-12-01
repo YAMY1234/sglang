@@ -3122,7 +3122,7 @@ def select_blocks(
         and debug_out is None
         and not skip_empty
         and query.dtype is torch.float8_e4m3fn
-        and capacity <= _K19_MAX_CAPACITY
+        and capacity <= _K19_CAP_GATE
     ):
         return k19_select_blocks(query, keys, request_starts, complete, capacity)
     selected = (
@@ -3211,6 +3211,8 @@ _K19_CAND = 2048
 _K19_BINS = 1024
 _K19_TIES = 64
 _K19_MAX_CAPACITY = 64 * _K19_SAMPLES
+# PG: per-shape dispatch; batches whose longest row sees more blocks than this take N2 (default = K19's own limit)
+_K19_CAP_GATE = int(os.environ.get("SGLANG_QSA_K19_MAX_CAPACITY", str(_K19_MAX_CAPACITY)))
 _K19_PACKED = os.environ.get("SGLANG_QSA_K19_PACKED", "1").strip() == "1"
 
 
