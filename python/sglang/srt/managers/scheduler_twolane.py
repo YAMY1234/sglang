@@ -98,6 +98,30 @@ def _setup(self):
     mr.forward = fwd
     L.S.ckpt_fn = lambda: _nested_decode(self)
 
+    # The unified pool settles "the in-flight forward" before it relocates pages (urgent flush, float make_room,
+    # hole compaction). Two lanes have two in-flight forwards: hand it an event that fires when both lanes' latest
+    # forwards have (a join on a primary-context stream), so a relocation never races the other lane.
+    alloc = self.token_to_kv_pool_allocator
+    if hasattr(alloc, "set_latest_forward_done_event"):
+        orig_set = alloc.set_latest_forward_done_event
+        last = {"A": None, "B": None}
+        join = torch.cuda.Stream()
+
+        def set_latest(ev):
+            ln = L.current_lane()
+            if ln in last and ev is not None:
+                last[ln] = ev
+            evs = [e for e in last.values() if e is not None]
+            if ev is None or len(evs) <= 1:
+                return orig_set(ev)
+            for e in evs:
+                L.raw_wait_event(e, join)
+            je = torch.cuda.Event()
+            L.raw_record(je, join)
+            return orig_set(je)
+
+        alloc.set_latest_forward_done_event = set_latest
+
     # Cross-lane couplings of the late-joined post-verify commit: lane B binds rows / slots that only lane B freed
     # unless lane A freed some since the last prefill (then the prefill plan waits on lane A first, see _pf_plan).
     orig_wait = post_verify_late_join.wait
