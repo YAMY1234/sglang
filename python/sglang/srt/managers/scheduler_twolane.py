@@ -83,13 +83,16 @@ def _setup(self):
     def fwd(forward_batch, *a, **k):
         fm = forward_batch.forward_mode
         if L.current_lane() == "B" and fm.is_extend() and not fm.is_target_verify():
-            before = L.learn_begin(roots)
             L.S.ckpt_ok = True
+            L.checkpoint()  # before the forward sets any per-forward state
+            before = L.learn_begin(roots)
             try:
-                return orig_fwd(forward_batch, *a, **k)
+                out = orig_fwd(forward_batch, *a, **k)
             finally:
-                L.S.ckpt_ok = False
                 L.learn_end(before, roots)
+            L.checkpoint()  # after it (the draft extend and sampling of this prefill launch come next)
+            L.S.ckpt_ok = False
+            return out
         return orig_fwd(forward_batch, *a, **k)
 
     mr.forward = fwd
