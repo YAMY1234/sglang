@@ -61,7 +61,9 @@ CUDNN_SHAPES_ENABLED = _flag(CUDNN_SHAPES_ENV)
 _INT32_MAX = 2**31 - 1
 _MAX_STATE_LEN = 16
 # The cuDNN-shape envelope whose stock bytes were measured equal to the forward tap order.
-_CUDNN_SHAPES_MAX_SEQS = 16
+# SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_MAX_SEQS (default 16): the envelope's sequence bound; 32K chunks can
+# carry more than 16 sequences, and stock's padded temporaries then exceed the runtime headroom.
+_CUDNN_SHAPES_MAX_SEQS = int(os.environ.get("SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_MAX_SEQS", "16"))
 _CUDNN_SHAPES_MAX_ROW = 32768
 
 STATS = {
