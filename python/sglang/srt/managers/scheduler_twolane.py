@@ -191,6 +191,14 @@ def _order_allocator(obj) -> None:
             ln = L.current_lane()
             if ln is not None and last["ev"] is not None and last["lane"] not in (None, ln):
                 L.raw_wait_event(last["ev"], torch.cuda.current_stream())
+            if ln is not None:
+                # the free-list tensors the other lane built must not return to their stream's cache while this
+                # lane's stream still reads them (caching-allocator reuse)
+                cur = torch.cuda.current_stream()
+                for nm in ("free_pages", "release_pages", "staged_pages", "free_slots"):
+                    t = obj.__dict__.get(nm)
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        t.record_stream(cur)
             try:
                 return f(*a, **k)
             finally:
