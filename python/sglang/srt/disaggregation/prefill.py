@@ -26,6 +26,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
+from types import MappingProxyType
 from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
@@ -595,6 +596,8 @@ class SchedulerDisaggregationPrefillMixin:
     # (SGLANG_PP_PD_PREFILL_EARLY_SEND). Class-level default for every other loop;
     # event_loop_pp_disagg_prefill replaces it with a set when the flag is on.
     disagg_prefill_early_sent_rids: frozenset = frozenset()
+    # Read by _log_pool_at_idle (SGLANG_PP_PD_DEFER_EARLY_SETTLE) also when early send is off.
+    disagg_prefill_early_send_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_WHEN_READY (set by event_loop_pp_disagg_prefill).
     _pp_early_send_when_ready: bool = False
 
