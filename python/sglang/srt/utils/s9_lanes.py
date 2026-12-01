@@ -286,6 +286,24 @@ def _install_torch():
             return _set(stream)
         return _set(twin(stream))
 
+    # cudaFree's implicit device synchronisation (and torch.cuda.synchronize) cover the primary context only, not the
+    # green contexts' streams: torch.cuda.graph() -> empty_cache() during a lazy capture (post-verify graphs at a new
+    # batch size) could release cached blocks a lane's queued kernels still read or write. Two lanes: keep the cache.
+    _ec = T.empty_cache
+
+    def empty_cache():
+        if S.created:
+            S.stats["empty_cache_skipped"] = S.stats.get("empty_cache_skipped", 0) + 1
+            return None
+        return _ec()
+
+    T.empty_cache = empty_cache
+    try:
+        import torch.cuda.memory as _tcm
+
+        _tcm.empty_cache = empty_cache
+    except Exception:
+        pass
     T.Stream.wait_stream = wait_stream
     T.Stream.wait_event = wait_event
     T.Stream.record_event = record_event
