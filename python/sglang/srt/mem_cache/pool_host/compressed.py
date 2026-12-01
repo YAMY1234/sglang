@@ -327,7 +327,10 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
                     tail_id=empty.to(torch.int32), enc=self.codec.enc, grp=self.codec.grp.view(-1), stats=self.enc_stats,
                     slots=self.slots, slot_bytes=self.geom.slot, tails=self.tails, tail_stride=self.geom.tail_stride,
                     src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=self._enc_ctas)
-        log_once("kv_pool", "encoder built; slot %d B, tail %d B x %d, quota %d CTAs, verify %d",
+        from sglang.kernels.ops.kvcache import hicache_compress_load
+
+        hicache_compress_load.prebuild()  # the decoder too: not inside the first load-back
+        log_once("kv_pool", "encoder and decoder built; slot %d B, tail %d B x %d, quota %d CTAs, verify %d",
                  self.geom.slot, self.geom.tail_stride, self.n_tail, self._enc_ctas, hc.VERIFY)
 
     @property
@@ -544,6 +547,10 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         self.codec = Codec(self.tables.idx_lens, self.tables.idx_grp, self.tables.table_tag, self.gpu_device)
         self.enc_stats = torch.zeros(4, dtype=torch.int32, device=self.gpu_device)
         self._enc_ctas = hc.enc_ctas(self.gpu_device)
+        from sglang.kernels.ops.kvcache import hicache_compress_encode, hicache_compress_load
+
+        hicache_compress_encode._jit_module()  # built at construction, not in the first write-back / load-back
+        hicache_compress_load.prebuild()
         self.book = anchor_host.book
         self.book.add_kind("idx", self.n_tail, self.spilled_pages)
         self.size_per_token = self.get_size_per_token()
