@@ -110,6 +110,7 @@ from sglang.srt.utils import get_bool_env_var, is_hip, logger
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 from sglang.srt.models import qwen4_exp_ple_gather as _ple_gather
+from sglang.srt.models import qwen4_exp_ple_codec as _ple_codec
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
@@ -1169,6 +1170,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+        # SGLANG_PLE_COMPRESS: set after loading (qwen4_exp_ple_codec); the table is then a stub.
+        self._ple_codec = None
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1202,6 +1205,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
+            if self._ple_codec is not None:
+                self._ple_codec.gather(
+                    flat_ids,
+                    output,
+                    self.shard_indices.org_vocab_start_index,
+                    self.shard_indices.org_vocab_end_index,
+                    pdl=_PDL_SMALL,
+                )
+                return output
             if self._file_prefetcher is not None:
                 self._file_prefetcher.enqueue(
                     flat_ids,
@@ -3317,6 +3329,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+
+        _ple_codec.compress_offloaded_tables(self, Qwen4ExpPinnedHostEmbedding)
 
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")

@@ -311,6 +311,100 @@ def test_qwen4_ple_file_backend_fp8_table():
         torch.testing.assert_close(filed(ids), expected, rtol=0, atol=0)
 
 
+def _ple_like_fp8_rows(n, *, seed=0):
+    """fp8 rows with the PLE table's byte statistics (i.i.d. Gaussian in fp8 units, sd ~38)."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    rows = (torch.randn((n, 160), generator=g) * 38.0).to(torch.float8_e4m3fn)
+    raw = rows.view(torch.uint8)
+    raw[3] = 0x80  # padding rows of the checkpoint are -0.0
+    raw[4] = 0
+    raw[7] = torch.tensor([0x7E, 0xFE, 0x01, 0x81], dtype=torch.uint8).repeat(40)  # rare codes: spills
+    raw[n - 1] = raw[7]
+    return rows
+
+
+def _pinned_copy(rows):
+    host = torch.empty(rows.shape, dtype=rows.dtype, pin_memory=True)
+    host.copy_(rows)
+    return host
+
+
+@pytest.mark.parametrize("nrows", [4097, 6000])
+def test_qwen4_ple_compressed_table_matches_reference_and_rows(nrows):
+    from sglang.srt.models import qwen4_exp_ple_codec as codec
+
+    rows = _ple_like_fp8_rows(nrows)
+    host = _pinned_copy(rows)
+    table = codec.compress_table(
+        host, torch.device("cuda"), verify=True, chunk_rows=1024
+    )
+    assert table.stats["verify_bad_rows"] == 0
+    assert 1 <= table.n_spill < nrows // 100
+    assert table.nbytes < 0.88 * nrows * 160
+
+    # Byte-identical to the reference encoder with the same code.
+    raw = rows.view(torch.uint8).numpy()
+    counts = torch.bincount(rows.view(torch.uint8).flatten().long(), minlength=256)
+    lens = codec.huffman_code_lengths(counts.numpy(), codec.MAX_CODE_LEN)
+    codes = codec.canonical_codes(lens)
+    ref_slots, ref_spill = codec.reference_encode(raw, lens, codes)
+    assert torch.equal(table.slots.view(torch.uint8).view(-1, codec.SLOT_BYTES), torch.from_numpy(ref_slots))
+    assert torch.equal(table.spill[: table.n_spill], torch.from_numpy(ref_spill))
+
+    # Random ids, a shifted shard and out-of-range ids, into a reused output buffer.
+    vocab_start = 1000
+    ids = torch.randint(vocab_start - 50, vocab_start + nrows + 50, (3, 4097), device="cuda")
+    out = torch.full((3, 4097, 160), torch.nan, dtype=torch.bfloat16, device="cuda")
+    table.gather(ids.flatten(), out, vocab_start, vocab_start + nrows)
+    local = (ids - vocab_start).clamp(0, nrows - 1)
+    expected = rows.cuda().to(torch.bfloat16)[local]
+    expected[(ids < vocab_start) | (ids >= vocab_start + nrows)] = 0
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_qwen4_ple_compressed_gather_cuda_graph():
+    from sglang.srt.models import qwen4_exp_ple_codec as codec
+
+    rows = _ple_like_fp8_rows(2048, seed=1)
+    table = codec.compress_table(_pinned_copy(rows), torch.device("cuda"), verify=False)
+    ids = torch.zeros(6144, dtype=torch.int64, device="cuda")
+    out = torch.empty((6144, 160), dtype=torch.bfloat16, device="cuda")
+    side = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    table.gather(ids, out, 0, 2048)  # compile outside the capture
+    with torch.cuda.stream(side), torch.cuda.graph(graph, stream=side):
+        table.gather(ids, out, 0, 2048)
+    expected_rows = rows.cuda().to(torch.bfloat16)
+    for seed in range(3):
+        ids.copy_(torch.randint(0, 2048, (6144,), device="cuda", generator=torch.Generator(device="cuda").manual_seed(seed)))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), expected_rows[ids].view(torch.int16))
+
+
+def test_qwen4_ple_compress_offloaded_tables_swaps_the_gather(monkeypatch):
+    from sglang.srt.models import qwen4_exp_ple_codec as codec
+
+    source = _make_source_embedding(
+        embedding_dim=160, dtype=torch.float8_e4m3fn, vocab_end=4096, org_vocab_size=4096
+    )
+    offloaded = Qwen4ExpPinnedHostEmbedding(source)
+    rows = _ple_like_fp8_rows(4096, seed=2).cuda()
+    _load_rows(offloaded, rows)
+    ids = torch.randint(-5, 4100, (512, 16), device="cuda")
+    before = offloaded(ids)
+
+    monkeypatch.setattr(codec, "ENABLED", False)
+    codec.compress_offloaded_tables(nn.ModuleList([offloaded]), Qwen4ExpPinnedHostEmbedding)
+    assert offloaded._ple_codec is None
+    monkeypatch.setattr(codec, "ENABLED", True)
+    codec.compress_offloaded_tables(nn.ModuleList([offloaded]), Qwen4ExpPinnedHostEmbedding)
+    assert offloaded._ple_codec is not None
+    assert offloaded.weight.numel() == 0
+    after = offloaded(ids)
+    assert torch.equal(after.view(torch.int16), before.view(torch.int16))
+
+
 if __name__ == "__main__":
     import sys
 
