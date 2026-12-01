@@ -492,6 +492,15 @@ def _patch_graph_runners():
     get_dm = bmod.get_device_module
     csv = bmod._current_stream_var
 
+    sync_dbg = os.environ.get("SGLANG_S9D_SYNC_SEGMENTS", "0") == "1"
+
+    def _sync(where):
+        try:
+            get_dm().current_stream().synchronize()
+        except Exception:
+            _log(f"SYNC_SEGMENTS: CUDA error surfaced right after {where} (lane {current_lane()})")
+            raise
+
     def replay(self) -> None:
         stream = get_dm().current_stream()
         token = csv.set(stream)
@@ -499,8 +508,13 @@ def _patch_graph_runners():
             n = len(self._break_fns)
             for i, seg in enumerate(self._segments):
                 seg.replay()
+                if sync_dbg:
+                    _sync(f"graph segment {i}/{len(self._segments)}")
                 if i < n:
                     self._break_fns[i]()
+                    if sync_dbg:
+                        fn = self._break_fns[i]
+                        _sync(f"break fn {i} {getattr(fn, '__qualname__', None) or getattr(getattr(fn, 'func', None), '__qualname__', repr(fn))[:80]}")
                     if S.ckpt_ok and S.ckpt_fn is not None:
                         checkpoint()
         finally:
