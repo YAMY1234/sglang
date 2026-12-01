@@ -2621,7 +2621,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     o = qsa_tma_prefill.chunk_prefill(*kernel_args, max_q=grid_q)
                 else:
                     o = _k31_triton_ck(*kernel_args, max_q=grid_q, config_rows=rows)
-                del packed_k, packed_v
+                # free this group's pack before the next group packs
+                del kernel_args, packed_k, packed_v
             if o.data_ptr() != result[q0:q1].data_ptr():
                 result[q0:q1].copy_(o.view(result[q0:q1].shape))
         return result

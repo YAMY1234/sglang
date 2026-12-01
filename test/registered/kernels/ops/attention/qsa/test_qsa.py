@@ -2314,11 +2314,12 @@ def test_qsa_chunk_prefill_bounded_pack_is_bitwise(monkeypatch, path, ext_lens):
     # contexts 5.6K + 4.3K | 20.2K (alone, over the cap) | 3.1K tokens at a 12,288-token (24 MiB) cap
     seq_lens = [5600, 4300, 20200, 3100]
     backend, batch, layer, q, topk = _k31_chunk_prefill_case(seq_lens, ext_lens)
-    packed = []
+    packed, allocated = [], []
     real_pack = qsa_backend_module.pack_qsa_prefill_kv
 
     def pack(**kw):
         packed.append(kw["total_k"])
+        allocated.append(torch.cuda.memory_allocated())
         return real_pack(**kw)
 
     monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack)
@@ -2326,6 +2327,7 @@ def test_qsa_chunk_prefill_bounded_pack_is_bitwise(monkeypatch, path, ext_lens):
     def run(cap_mb):
         monkeypatch.setattr(qsa_backend_module, "_K31_PACK_MAX_MB", cap_mb)
         packed.clear()
+        allocated.clear()
         out = backend.forward_extend(
             q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
         )
@@ -2336,6 +2338,8 @@ def test_qsa_chunk_prefill_bounded_pack_is_bitwise(monkeypatch, path, ext_lens):
     grouped, group_packs = run(24)
     assert one_packs == [sum(seq_lens)]
     assert group_packs == [5600 + 4300, 20200, 3100]
+    # each group's pack (>= 2 x 9,900 x 1 KiB) is freed before the next group packs
+    assert max(allocated) - allocated[0] < 10 << 20
     assert not one_pass.isnan().any()
     assert torch.equal(grouped, one_pass)
     # a cap above the batch keeps the one-pass code
