@@ -962,6 +962,10 @@ class Envs:
     SGLANG_PERFPF_SCHED_GC_FREEZE = EnvBool(False)
     # PERF-PF: API server and scheduler processes log every cyclic-GC pause of at least N ms (0 = off)
     SGLANG_PERFPF_GC_LOG_MS = EnvInt(0)
+    # K5: trim scheduler-thread host work that leaves the GPU idle between steps (outputs unchanged)
+    SGLANG_K5_SCHED_IDLE = EnvBool(False)
+    # K5 diagnostic: compare the prematched queue order with a fresh match (runs the fresh one)
+    SGLANG_K5_PREMATCH_CHECK = EnvBool(False)
     # TODO(yangminl): remove SGLANG_STAGING_USE_TORCH and the torch fallback in
     # staging_buffer.py once Triton kernels are fully validated in production.
     SGLANG_STAGING_USE_TORCH = EnvBool(False)

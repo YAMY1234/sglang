@@ -1453,6 +1453,20 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
+    def _k5_prematch(self) -> None:
+        """When the next step will try a prefill, match the waiting queue now, while the
+        batch just launched keeps the GPU busy, instead of in that step's critical path."""
+        if (
+            self.prefill_decode_interval == 0
+            or self._prefill_decode_interval_remaining != 0
+            or not self.waiting_queue
+            or (self.running_batch.batch_is_full and self.chunked_req is None)
+            or self.dllm_config is not None
+            or self.enable_priority_preemption
+        ):
+            return
+        self.policy.prematch(self.waiting_queue)
+
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
             return
@@ -2157,9 +2171,11 @@ class Scheduler(
 
         ls = l16_loopstat.init(self)
 
-        def pop_and_process():
+        def pop_and_process(overlapped: bool = False):
             # Process the results of the last batch
             tmp_batch, tmp_result = self.result_queue.popleft()
+            if overlapped and l16_loopstat.k5_on():
+                self._k5_prematch()
             if ls is not None and getattr(tmp_result, "copy_done", None) is not None:
                 ls.mark("pr")
                 tmp_result.copy_done.synchronize()
@@ -2240,7 +2256,7 @@ class Scheduler(
                 if not disable_overlap_for_batch:
                     if host_trace.ENABLED:
                         host_trace.mark(host_trace.PROC0)
-                    pop_and_process()
+                    pop_and_process(overlapped=batch is not None)
                     if host_trace.ENABLED:
                         host_trace.mark(host_trace.PROC1)
             elif batch is None:
@@ -4205,6 +4221,8 @@ class Scheduler(
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+        # A prematch serves only the prefill attempt right after it.
+        self.policy.drop_prematch()
         if host_trace.ENABLED:
             host_trace.mark(host_trace.NB3)
 
