@@ -2232,5 +2232,116 @@ def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
         torch.testing.assert_close(actual[row].double(), expected, rtol=2e-2, atol=2e-2)
 
 
+def _k31_chunk_prefill_case(seq_lens, ext_lens, *, page=64, seed=31):
+    """A chunk prefill over an FP8 paged pool (2 KV heads x 256, 24 query heads): q, block top-k
+    indices relative to each request's context, and a backend / batch that reach forward_extend's
+    chunk-prefill paths."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    heads, dim, q_heads = 2, 256, 24
+    pages = [(n + page - 1) // page for n in seq_lens]
+    perm = torch.randperm(sum(pages) + 4, generator=g) + 1
+    r2t = torch.zeros(len(seq_lens) + 1, max(seq_lens) + page, dtype=torch.int32)
+    p0 = 0
+    for r, n in enumerate(seq_lens):
+        pg = perm[p0 : p0 + pages[r]]
+        p0 += pages[r]
+        r2t[r + 1, :n] = (pg[:, None] * page + torch.arange(page)).flatten()[:n].int()
+    slots = (sum(pages) + 8) * page
+    kc = (torch.randn(slots, heads, dim, generator=g) * 0.7).to(torch.float8_e4m3fn).cuda()
+    vc = (torch.randn(slots, heads, dim, generator=g) * 0.7).to(torch.float8_e4m3fn).cuda()
+    rows = []
+    for n, e in zip(seq_lens, ext_lens):
+        for p in range(n - e, n):
+            idx = torch.full((FINAL_TOPK,), -1, dtype=torch.int32)
+            blocks = (p + 1) // COMPRESS_RATIO
+            pick = torch.randperm(blocks, generator=g)[:BLOCK_TOPK].sort().values
+            tok = (pick[:, None] * COMPRESS_RATIO + torch.arange(COMPRESS_RATIO)).flatten()
+            idx[: tok.numel()] = tok.int()
+            tail = torch.arange(blocks * COMPRESS_RATIO, p + 1)
+            idx[TOKEN_TOPK : TOKEN_TOPK + tail.numel()] = tail.int()
+            rows.append(idx)
+    topk = torch.stack(rows).cuda()
+    q = (torch.randn(len(rows), q_heads, dim, generator=g) * 2).to(torch.bfloat16).cuda()
+
+    class Pool:
+        def get_key_buffer(self, layer_id):
+            return kc
+
+        def get_value_buffer(self, layer_id):
+            return vc
+
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(Pool())
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=r2t.cuda())
+    backend._prefill_host_path = True
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens=torch.tensor(ext_lens, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=list(ext_lens),
+        seq_lens_cpu=list(seq_lens),
+        req_pool_indices=torch.arange(1, len(seq_lens) + 1, device="cuda"),
+        _attn_output=None,
+    )
+    layer = SimpleNamespace(tp_q_head_num=q_heads, head_dim=dim, layer_id=0, scaling=dim**-0.5)
+    return backend, batch, layer, q, topk
+
+
+@pytest.mark.parametrize(
+    "path,ext_lens",
+    [
+        ("union", [400, 300, 250, 150]),  # >= MIN_ROWS rows: union prefill
+        ("tma", [300, 150, 100, 50]),  # 513..1023 rows: TMA chunk prefill
+        ("stock", [100, 60, 50, 30]),  # <= 512 rows: stock tile picked by the batch's rows
+    ],
+)
+def test_qsa_chunk_prefill_bounded_pack_is_bitwise(monkeypatch, path, ext_lens):
+    """K31 (SGLANG_QSA_PREFILL_PACK_MAX_MB): a batch packed and attended in request groups under the
+    cap gives the bytes of the one-pass pack on every kernel path, and no pack holds more context
+    than max(cap, the longest request)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family GPU required")
+    from sglang.srt.layers.attention.qsa import prefill_pack
+    from sglang.srt.layers.attention.qsa import tma_prefill as qsa_tma
+    from sglang.srt.layers.attention.qsa import union_prefill as qsa_union
+
+    if path == "union" and not qsa_union._GLUON:
+        pytest.skip("Gluon Blackwell API required")
+    # the served switches; the batch's row count picks the path
+    monkeypatch.setattr(prefill_pack, "ENABLED", True)
+    monkeypatch.setattr(qsa_union, "ENABLED", True)
+    monkeypatch.setattr(qsa_union, "MIN_ROWS", 1024)
+    monkeypatch.setattr(qsa_tma, "ENABLED", True)
+    # contexts 5.6K + 4.3K | 20.2K (alone, over the cap) | 3.1K tokens at a 12,288-token (24 MiB) cap
+    seq_lens = [5600, 4300, 20200, 3100]
+    backend, batch, layer, q, topk = _k31_chunk_prefill_case(seq_lens, ext_lens)
+    packed = []
+    real_pack = qsa_backend_module.pack_qsa_prefill_kv
+
+    def pack(**kw):
+        packed.append(kw["total_k"])
+        return real_pack(**kw)
+
+    monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack)
+
+    def run(cap_mb):
+        monkeypatch.setattr(qsa_backend_module, "_K31_PACK_MAX_MB", cap_mb)
+        packed.clear()
+        out = backend.forward_extend(
+            q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
+        )
+        torch.cuda.synchronize()
+        return out.clone(), list(packed)
+
+    one_pass, one_packs = run(0)
+    grouped, group_packs = run(24)
+    assert one_packs == [sum(seq_lens)]
+    assert group_packs == [5600 + 4300, 20200, 3100]
+    assert not one_pass.isnan().any()
+    assert torch.equal(grouped, one_pass)
+    # a cap above the batch keeps the one-pass code
+    _, packs = run(1024)
+    assert packs == [sum(seq_lens)]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
