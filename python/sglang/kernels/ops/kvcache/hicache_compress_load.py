@@ -44,6 +44,11 @@ def _module() -> Module:
     )
 
 
+def prebuild() -> None:
+    """Compile the decoder at pool construction, not inside the first load-back (a ~5 s stall of that request)."""
+    _module()
+
+
 def _rows(buf: torch.Tensor, row_bytes: int) -> torch.Tensor:
     """A device layer buffer ([rows, ...], each row contiguous) as a [rows, row_bytes] uint8 view."""
     flat = buf.view(torch.uint8)
