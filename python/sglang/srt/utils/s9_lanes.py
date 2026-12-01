@@ -428,7 +428,8 @@ def install() -> None:
     S.installed = True
     _install_torch()
     _patch_graph_runners()
-    _patch_qsa()
+    if report_sm() is not None:
+        _patch_qsa()  # prototype treatment; with K23's lane_sm (SGLANG_S9_SM_REPORT=none) the kernels ask per lane
     _log(f"installed in pid {os.getpid()}: lanes {_SMS}, SM report {report_sm()}, "
          f"CUDA_DEVICE_MAX_CONNECTIONS={os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS')}")
 
