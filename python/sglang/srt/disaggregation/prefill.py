@@ -600,6 +600,13 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_WHEN_READY (set by event_loop_pp_disagg_prefill).
     _pp_early_send_when_ready: bool = False
+    # SGLANG_PP_PD_STAGE_RELEASE (set by event_loop_pp_disagg_prefill): a released room first waits for
+    # this stage's own transfer; and its counters.
+    _pp_stage_release: bool = False
+    _pp_stage_release_wait_s: float = 2.0
+    # The current release pass's wait deadline (perf_counter), shared by its rooms.
+    _pp_stage_release_deadline: Optional[float] = None
+    _pp_stage_release_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1202,6 +1209,7 @@ class SchedulerDisaggregationPrefillMixin:
             return []
 
         done_reqs = []
+        self._pp_stage_release_deadline = None
 
         if pp_consensus_polls is not None:
             polls = pp_consensus_polls
@@ -1269,6 +1277,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
+                if self._pp_stage_release:
+                    self._pp_wait_own_transfer(req)
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
@@ -1329,6 +1339,52 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_inflight_queue = undone_reqs
 
         return done_reqs
+
+    def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
+        """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
+        once its own transfer ended and its worker chunks drained. The rooms of one release pass share one
+        wait of _pp_stage_release_wait_s; a room still unsettled when it is spent is failed as a transfer
+        timeout fails it (decode is told and keeps its pages). A room failed here after PP0's release is
+        still freed through the success path: the KV is valid locally, and decode fails the request."""
+        sender = req.disagg_kv_sender
+        kv_mgr = getattr(sender, "kv_mgr", None)
+        staging = getattr(kv_mgr, "_staging_outstanding", None)
+        room = sender.bootstrap_room
+
+        def settled(status: KVPoll) -> bool:
+            return status in (KVPoll.Success, KVPoll.Failed) and (
+                staging is None or staging.get(room, 0) <= 0
+            )
+
+        stats = self._pp_stage_release_stats
+        status = sender.poll()
+        if not settled(status):
+            start = time.perf_counter()
+            if self._pp_stage_release_deadline is None:
+                self._pp_stage_release_deadline = start + self._pp_stage_release_wait_s
+            deadline = self._pp_stage_release_deadline
+            while not settled(status):
+                now = time.perf_counter()
+                if now >= deadline:
+                    stats["wait_timeouts"] += 1
+                    fail = getattr(kv_mgr, "fail_room_on_timeout", None)
+                    if fail is not None:
+                        fail(room, f"the stage-release wait (status {int(status)})", now - start)
+                    status = KVPoll.Failed
+                    break
+                time.sleep(0.0002)
+                status = sender.poll()
+            waited_ms = (time.perf_counter() - start) * 1e3
+            stats["waits"] += 1
+            stats["wait_ms"] += waited_ms
+            stats["max_wait_ms"] = max(stats["max_wait_ms"], waited_ms)
+        if status == KVPoll.Failed:
+            stats["late_failed"] += 1
+            logger.warning(
+                "PP PD stage release: rid %s failed on this stage after PP0 released it; freed locally, "
+                "decode fails it",
+                req.rid,
+            )
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req

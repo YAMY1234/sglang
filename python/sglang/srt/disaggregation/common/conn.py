@@ -2430,6 +2430,24 @@ class CommonKVSender(BaseKVSender):
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
 
+    def own_status(self) -> KVPoll:
+        """This stage's transfer status, held as Transferring while staging chunks are out; unlike poll(),
+        it never concludes the room, so PP0's consensus poll still sees a later stage's failure."""
+        if self.conclude_state is not None:
+            return self.conclude_state
+        if self.bootstrap_room not in self.kv_mgr.request_status:
+            return KVPoll.Failed
+        status = self.kv_mgr.check_status(self.bootstrap_room)
+        if status == KVPoll.Success and (
+            self.kv_mgr._staging_outstanding.get(self.bootstrap_room, 0) > 0
+            or (
+                self.kv_mgr.defer_decode_allocation
+                and self.bootstrap_room in self.kv_mgr._staging_outstanding
+            )
+        ):
+            return KVPoll.Transferring
+        return status
+
     def poll_pp_consensus(self) -> KVPoll:
         # Only the release relay polls this, so the first call is the room's first
         # inflight pass on PP0: the ANY_STATE deadline counts from it without a last chunk.

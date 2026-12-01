@@ -14,6 +14,8 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
+    _all_reduce_polls,
+    poll_own_and_all_reduce,
     poll_pp_consensus_and_all_reduce,
     pp_sync_polls,
     pp_sync_window,
@@ -138,6 +140,15 @@ class SchedulerPPMixin:
     # stage's own push of that batch, which may read the slot in place).
     _pp_ce: Optional[pp_ce_push.PPCEPush] = None
     _pp_ce_in_use: Optional[Tuple[int, int]] = None
+    # SGLANG_PP_LAUNCH_CREDIT: the bound in force (0: none), and the micro-batches the first stage launched or the
+    # last stage finished, counted whenever the credit word exists so a bound switched on later starts aligned.
+    _pp_launch_credit: int = 0
+    _pp_credit_count: int = 0
+    # SGLANG_PP_PD_STAGE_RELEASE: PP0's margin in release passes after its own transfer ended (-1: PP0 waits
+    # for every stage), the passes so far, and the pass at which PP0 first saw each in-flight rid sent.
+    _pp_stage_release_margin: int = -1
+    _pp_release_pass: int = 0
+    _pp_own_sent_pass: Dict[str, int] = {}
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -302,6 +313,7 @@ class SchedulerPPMixin:
                 release_relay,
                 pp_sync_window(),
             )
+        self._pp_init_stage_release(release_relay)
         early_send = self._pp_pd_early_send_enabled()
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
@@ -354,6 +366,9 @@ class SchedulerPPMixin:
                     self._pp_bound_host_lead()
                     if early_send:
                         self._pp_pd_flush_early_sends()
+                if self._pp_launch_credit and self.pp_group.is_first_rank:
+                    # Before ingest too, so what lands while it waits joins this batch.
+                    self._pp_wait_launch_credit(early_send)
                 if overlap_input_wait:
                     self._pp_overlap_input_wait(pp_decouple.relay_inbox())
                 recv_reqs = self.ingest_requests()
@@ -503,6 +518,8 @@ class SchedulerPPMixin:
                         self._pp_send_proxy_to_next_stage(result)
                 elif cur_batch:
                     self._pp_ce_release_input()
+                if cur_batch:
+                    self._pp_count_launch_credit()
                 if cur_batch and self._pp_host_lead_max:
                     self._pp_launch_events.append(self._pp_handoff_event())
 
@@ -817,9 +834,11 @@ class SchedulerPPMixin:
                 device_id=self.device_module.current_device(),
                 slots=max(2, tensor_bound),
                 slot_mb=self._pp_ce_slot_mb(),
+                credit_k=self._pp_launch_credit_bound(envs.SGLANG_PP_LAUNCH_CREDIT.get()),
             )
             if self._pp_ce is not None:
                 self._pp_ce.log_extra = self._pp_mem_stats
+                self._pp_launch_credit = self._pp_ce.credit_k
         pp_rank = get_parallel().pp_rank
         # Proxy and output dicts from the previous stage (PP0: outputs from the last);
         # the thread takes their CPU-group part, the loop the device tensors.
@@ -950,11 +969,20 @@ class SchedulerPPMixin:
         if len(fields) > 2 and bool(fields[2]) != self._pp_early_send_when_ready:
             logger.info("PP early send when ready -> %s (%s)", bool(fields[2]), self._pp_host_lead_file)
             self._pp_early_send_when_ready = bool(fields[2])
-        # A fifth switches SGLANG_ATTN_RES_FAST_INHERIT (the K3 attention-residual bank's inherit copy); a fourth is
-        # reserved for the launch credit bound.
+        # A fourth switches the launch credit bound; it needs the credit word set up at boot.
+        if len(fields) > 3 and self._pp_ce is not None and self._pp_ce.credit_k:
+            bound = self._pp_launch_credit_bound(fields[3])
+            if bound != self._pp_launch_credit:
+                logger.info("PP launch credit %d -> %d (%s)", self._pp_launch_credit, bound, self._pp_host_lead_file)
+                self._pp_launch_credit = bound
+        # A fifth switches SGLANG_ATTN_RES_FAST_INHERIT (the K3 attention-residual bank's inherit copy).
         if len(fields) > 4 and bool(fields[4]) != envs.SGLANG_ATTN_RES_FAST_INHERIT.get():
             logger.info("K3 attn-res fast inherit -> %s (%s)", bool(fields[4]), self._pp_host_lead_file)
             envs.SGLANG_ATTN_RES_FAST_INHERIT.set(bool(fields[4]))
+        # A sixth sets PP0's stage-release margin (-1: wait for every stage); it needs the switch at boot.
+        if len(fields) > 5 and self._pp_stage_release and fields[5] != self._pp_stage_release_margin:
+            logger.info("PP stage release margin %d -> %d (%s)", self._pp_stage_release_margin, fields[5], self._pp_host_lead_file)
+            self._pp_stage_release_margin = fields[5]
 
     def _pp_bound_host_lead(self: Scheduler) -> None:
         """SGLANG_PP_HOST_LEAD_MAX: wait until fewer than that many of this stage's forwards are not yet
@@ -968,6 +996,35 @@ class SchedulerPPMixin:
         with pp_bubble_diag.wait("host_lead"):
             while len(events) >= self._pp_host_lead_max:
                 events.popleft().synchronize()
+
+    @staticmethod
+    def _pp_launch_credit_bound(value: int) -> int:
+        return get_parallel().pp_size + 1 if value < 0 else value
+
+    def _pp_wait_launch_credit(self: Scheduler, early_send: bool) -> None:
+        """SGLANG_PP_LAUNCH_CREDIT (first stage): build the next micro-batch only once fewer than the bound of those
+        launched have not finished on the last stage. Early KV sends whose forward ended go out meanwhile."""
+        ce = self._pp_ce
+        if self._pp_credit_count - ce.credit_seen < self._pp_launch_credit:
+            return
+        with pp_bubble_diag.wait("launch_credit"):
+            ce.credit_wait(
+                launched=self._pp_credit_count,
+                k=self._pp_launch_credit,
+                between=self._pp_pd_flush_early_sends if early_send else None,
+            )
+
+    def _pp_count_launch_credit(self: Scheduler) -> None:
+        """After a stage launched a micro-batch (and on the last stage released its input slot): the first stage
+        counts it; the last stage counts it and stores the count into the first stage's word after the forward."""
+        ce = self._pp_ce
+        if ce is None or not ce.credit_k:
+            return
+        if self.pp_group.is_first_rank:
+            self._pp_credit_count += 1
+        elif self.pp_group.is_last_rank:
+            self._pp_credit_count += 1
+            ce.credit_return(self.forward_stream, self._pp_credit_count)
 
     def _pp_overlap_input_wait(self: Scheduler, inbox: Optional[PPRecvInbox]) -> None:
         """While the next input is still upstream, send the early KV chunks whose
@@ -1109,17 +1166,14 @@ class SchedulerPPMixin:
         rids = [req.rid for req in self.disagg_prefill_inflight_queue]
         data = None
         if self.pp_group.is_first_rank:
-            data = (
-                rids,
-                poll_pp_consensus_and_all_reduce(
-                    [
-                        req.disagg_kv_sender
-                        for req in self.disagg_prefill_inflight_queue
-                    ],
-                    self.attn_cp_cpu_group,
-                    self.attn_tp_cpu_group,
-                ),
+            polls = poll_pp_consensus_and_all_reduce(
+                [req.disagg_kv_sender for req in self.disagg_prefill_inflight_queue],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
             )
+            if self._pp_stage_release:
+                polls = self._pp_stage_release_polls(polls)
+            data = (rids, polls)
         relayed_rids, polls = pp_sync_polls(
             data,
             self.pp_group,
@@ -1132,7 +1186,85 @@ class SchedulerPPMixin:
         assert (
             relayed_rids == rids
         ), f"PP rank {get_parallel().pp_rank}: inflight queue differs from PP0's"
+        if self._pp_stage_release:
+            self._pp_stage_release_maybe_log()
         return polls
+
+    def _pp_stage_release_maybe_log(self: Scheduler) -> None:
+        now = time.monotonic()
+        if now - self._pp_stage_release_log_at < 60.0:
+            return
+        self._pp_stage_release_log_at = now
+        logger.info(
+            "PP PD stage release: margin %d, %s (since boot; early = released before every stage's transfer ended, "
+            "waits = releases that waited for this stage's own transfer)",
+            self._pp_stage_release_margin,
+            {k: round(v, 1) for k, v in self._pp_stage_release_stats.items()},
+        )
+
+    def _pp_init_stage_release(self: Scheduler, release_relay: bool) -> None:
+        """SGLANG_PP_PD_STAGE_RELEASE: fixed at boot on every stage, since a stage that did not wait for its
+        own transfer could free pages the transfer still reads; only PP0's margin may change later."""
+        # prefill_complete: PP0's clear() would tell decode its transfer is complete while later stages still send.
+        prefill_complete = (
+            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+        )
+        self._pp_stage_release = (
+            envs.SGLANG_PP_PD_STAGE_RELEASE.get() and release_relay and not prefill_complete
+        )
+        if envs.SGLANG_PP_PD_STAGE_RELEASE.get() and not self._pp_stage_release:
+            logger.warning(
+                "SGLANG_PP_PD_STAGE_RELEASE needs SGLANG_PP_PD_PREFILL_RELEASE_RELAY and a decode allocation "
+                "policy other than prefill_complete; staying off."
+            )
+        if self._pp_stage_release:
+            self._pp_stage_release_margin = envs.SGLANG_PP_PD_STAGE_RELEASE_MARGIN.get()
+            self._pp_stage_release_wait_s = envs.SGLANG_PP_PD_STAGE_RELEASE_WAIT_S.get()
+            self._pp_own_sent_pass = {}
+            self._pp_stage_release_stats = {
+                "early": 0, "waits": 0, "wait_ms": 0.0, "max_wait_ms": 0.0, "wait_timeouts": 0,
+                "late_failed": 0,
+            }
+            self._pp_stage_release_log_at = time.monotonic()
+            logger.info(
+                "PP PD prefill: PP0 releases a request %d release passes after its own transfer "
+                "ended; each stage frees it once its own transfer ended (SGLANG_PP_PD_STAGE_RELEASE).",
+                self._pp_stage_release_margin,
+            )
+
+    def _pp_stage_release_polls(self: Scheduler, polls: List[int]) -> List[int]:
+        """PP0: a room still sending on a later stage is released once PP0's own transfer of it ended
+        `margin` passes ago (margin -1: never). A Failed anywhere, a pending bootstrap, or any other state
+        keeps the consensus. Both collectives run on every pass, and the result is MIN-reduced, so attention
+        TP / CP ranks that read the debug file's margin at different times still relay one decision."""
+        queue = self.disagg_prefill_inflight_queue
+        own = poll_own_and_all_reduce(
+            [req.disagg_kv_sender for req in queue],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+        )
+        self._pp_release_pass += 1
+        margin = self._pp_stage_release_margin
+        sent_pass: Dict[str, int] = {}
+        out = list(polls)
+        for i, req in enumerate(queue):
+            if (
+                margin < 0
+                or polls[i] not in (KVPoll.WaitingForInput, KVPoll.Transferring)
+                or own[i] != KVPoll.Success
+                or req.pending_bootstrap
+            ):
+                continue
+            first = self._pp_own_sent_pass.get(req.rid, self._pp_release_pass)
+            sent_pass[req.rid] = first
+            if self._pp_release_pass - first >= margin:
+                out[i] = int(KVPoll.Success)
+        self._pp_own_sent_pass = sent_pass
+        out = _all_reduce_polls(_all_reduce_polls(out, self.attn_tp_cpu_group), self.attn_cp_cpu_group)
+        self._pp_stage_release_stats["early"] += sum(
+            1 for i in range(len(out)) if out[i] == KVPoll.Success and polls[i] != KVPoll.Success
+        )
+        return out
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,

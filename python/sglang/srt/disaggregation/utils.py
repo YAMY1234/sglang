@@ -176,6 +176,17 @@ def poll_pp_consensus_and_all_reduce(
     return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
+def poll_own_and_all_reduce(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """Each room's status on this stage alone (no room concluded), MIN-reduced across attention TP and CP."""
+    polls = [int(poller.own_status()) for poller in pollers]
+    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
+    return _all_reduce_polls(polls, attn_cp_cpu_group)
+
+
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
     if not getattr(hf_config, "index_share_for_mtp_iteration", False):
