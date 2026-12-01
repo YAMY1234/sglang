@@ -13,6 +13,8 @@ fp4_quantize; see the kernel header. Adapted from the Kimi-K3 fused routing
 
 from __future__ import annotations
 
+import os
+
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -64,12 +66,34 @@ def _jit_module() -> Module:
     )
 
 
+# K13: SGLANG_Q38_ROUTING_WIDE_MIN_ROWS = N (0 = off) routes N..512 rows with a 16 x 1024 routing cluster: one row
+# per warp up to 512 rows (16 x 512 gives warp 0 two rows above 256). Same kernel source and template, same outputs.
+_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_Q38_ROUTING_WIDE_MIN_ROWS", "0"))
+
+
+@cache_once
+def _jit_module_wide() -> Module:
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "q38_fused_routing_c16t1024",
+        *args,
+        cuda_files=["moe/q38_fused_routing.cuh"],
+        cuda_wrappers=[
+            ("run", f"Q38FusedRoutingKernel<{args}, 16, 1024>::run"),
+            ("cluster_ctas", f"Q38FusedRoutingKernel<{args}, 16, 1024>::cluster_ctas"),
+        ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
 @cache_once
 def available() -> bool:
     import logging
 
     try:
         _jit_module()
+        if _WIDE_MIN_ROWS:
+            _jit_module_wide().cluster_ctas()  # build and probe before any graph capture
         return True
     except Exception as e:  # pragma: no cover - toolchain dependent
         logging.getLogger(__name__).warning(
@@ -148,7 +172,12 @@ def fused_routing(
         cta_idx_xy_to_mn_limit=i32(num_ctas),
         num_non_exiting_ctas=i32(1),
     )
-    _jit_module().run(
+    mod = (
+        _jit_module_wide()
+        if _WIDE_MIN_ROWS and M >= _WIDE_MIN_ROWS and int(_jit_module_wide().cluster_ctas()) == 16
+        else _jit_module()
+    )
+    mod.run(
         router_logits,
         x,
         global_scale.reshape(1),
