@@ -1,0 +1,361 @@
+"""S9b two-lane scheduler loop (SGLANG_S9_TWOLANE=1; see sglang.srt.utils.s9_lanes).
+
+Lane A (decode) keeps the overlap loop's round structure: launch round t+1, then process round t once its copy is
+done; at most two rounds are in flight. Lane B (prefill) plans, launches and processes one prefill batch at a time.
+Both lanes are driven from the scheduler thread; lane A is also served from checkpoints inside the prefill launch.
+A prefilled request reaches lane A after lane B processed its result: it is merged into the running batch at the
+next round boundary, and lane A's schedule stream waits on lane B's events first. No prefill-decode interval.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections import deque
+
+import torch
+
+from sglang.srt.observability.req_time_stats import set_schedule_time_batch
+from sglang.srt.speculative import post_verify_late_join
+from sglang.srt.utils import DynamicGradMode
+from sglang.srt.utils import s9_lanes as L
+
+logger = logging.getLogger(__name__)
+
+_LANE_ATTRS = ("result_queue", "batch_record_buf", "batch_record_ct", "last_batch", "_sched_idled")
+
+
+def _done(item) -> bool:
+    cd = getattr(item[1], "copy_done", None)
+    return cd is None or cd.query()
+
+
+class _LaneScope:
+    def __init__(self, sched, name):
+        self.s, self.name = sched, name
+
+    def __enter__(self):
+        s = self.s
+        self.prev = {k: getattr(s, k) for k in _LANE_ATTRS}
+        for k, v in s._tl_ls[self.name].items():
+            setattr(s, k, v)
+        self.cm = L.lane(self.name, base_stream=s.schedule_stream)
+        self.cm.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        s = self.s
+        try:
+            self.cm.__exit__(*exc)
+        finally:
+            s._tl_ls[self.name] = {k: getattr(s, k) for k in _LANE_ATTRS}
+            for k, v in self.prev.items():
+                setattr(s, k, v)
+        return False
+
+
+def _setup(self):
+    assert not self.require_mlp_sync, "S9b two-lane: DP attention / MLP sync not supported"
+    self._tl_ls = {
+        n: {"result_queue": deque(), "batch_record_buf": [None] * 2, "batch_record_ct": 0, "last_batch": None,
+            "_sched_idled": False}
+        for n in ("A", "B")
+    }
+    self._tl_handoff = []  # (prefill batch, [events], t_enqueue)
+    self._tl_pf_inflight = None  # (batch, batch.copy(), result)
+    self._tl_dec_freed = False
+    self._tl_last_A_ev = None
+    self._tl_instr = L.LaneInstr(os.environ.get("SGLANG_S9_LANE_INSTR_OUT") or os.environ.get("H2_INSTR_OUT"))
+    self._tl_host = {"dec": 0.0, "dec_nested": 0.0, "pf_plan": 0.0, "pf_launch": 0.0, "pf_proc": 0.0, "idle": 0.0,
+                     "n_nested": 0, "n_dec": 0, "n_pf": 0}
+    self._tl_last_stats = time.time()
+    self._tl_in_nested = False
+
+    # Target prefill forward: checkpoints on, and the per-forward host attributes it sets are learned.
+    mr = self.tp_worker.model_runner
+    roots = [mr, mr.attn_backend, mr.model]
+    orig_fwd = mr.forward
+
+    def fwd(forward_batch, *a, **k):
+        fm = forward_batch.forward_mode
+        if L.current_lane() == "B" and fm.is_extend() and not fm.is_target_verify():
+            before = L.learn_begin(roots)
+            L.S.ckpt_ok = True
+            try:
+                return orig_fwd(forward_batch, *a, **k)
+            finally:
+                L.S.ckpt_ok = False
+                L.learn_end(before, roots)
+        return orig_fwd(forward_batch, *a, **k)
+
+    mr.forward = fwd
+    L.S.ckpt_fn = lambda: _nested_decode(self)
+
+    # Cross-lane couplings of the late-joined post-verify commit: lane B binds rows / slots that only lane B freed
+    # unless lane A freed some since the last prefill (then the prefill plan waits on lane A first, see _pf_plan).
+    orig_wait = post_verify_late_join.wait
+
+    def lj_wait(site, stream=None):
+        if L.current_lane() == "B" and site in ("row_bind", "slot_alloc"):
+            return False
+        return orig_wait(site, stream)
+
+    post_verify_late_join.wait = lj_wait
+    G = post_verify_late_join.FreeListGuard
+    orig_freed = G.freed
+
+    def freed(self_, *, free_len_before):
+        if L.current_lane() == "B":
+            return
+        return orig_freed(self_, free_len_before=free_len_before)
+
+    G.freed = freed
+    logger.info("S9b two-lane scheduler loop: lanes %s", L.S.sm or L._SMS)
+
+
+def _dec_has_work(self) -> bool:
+    rb = self.running_batch
+    return bool(self._tl_handoff) or (rb is not None and not rb.is_empty() and not rb.is_prefill_only)
+
+
+def _dec_queue(self):
+    return self.result_queue if L.current_lane() == "A" else self._tl_ls["A"]["result_queue"]
+
+
+def _dec_ready(self) -> bool:
+    q = _dec_queue(self)
+    if len(q) >= 2:
+        return _done(q[0])
+    if len(q) == 1:
+        return _dec_has_work(self) or _done(q[0])
+    return _dec_has_work(self)
+
+
+def _merge_handoff(self):
+    if not self._tl_handoff:
+        return
+    cur = torch.cuda.current_stream()
+    now = time.perf_counter()
+    for batch, evs, t_enq in self._tl_handoff:
+        for ev in evs:
+            L.raw_wait_event(ev, cur)
+        rb = self.running_batch
+        if rb.is_empty():
+            self.running_batch = batch
+        else:
+            rb.merge_batch(batch)
+        self._tl_instr.note({"handoff": batch.batch_size(), "wait_ms": round((now - t_enq) * 1e3, 3), "t": round(time.time(), 4)})
+    self._tl_handoff = []
+
+
+def _dec_launch(self) -> bool:
+    _merge_handoff(self)
+    rb = self.running_batch
+    n0 = rb.batch_size()
+    rb.filter_batch()
+    if rb.batch_size() < n0:
+        rb.batch_is_full = False
+    batch = None
+    if not rb.is_empty() and not rb.is_prefill_only:
+        b = self.update_running_batch(rb)
+        batch = b if b is not None and not b.is_empty() else None
+    if batch is None:
+        return False
+    batch = self.ngram_embedding_manager.prepare_for_forward(batch, chunked_req=None)
+    set_schedule_time_batch(batch)
+    fwd = L.twin(self.forward_stream)
+    tok = self._tl_instr.begin(fwd)
+    result = self.run_batch(batch)
+    self._apply_war_barrier()
+    ev = torch.cuda.Event()
+    L.raw_record(ev, fwd)
+    self._tl_last_A_ev = ev
+    self._tl_instr.end(tok, fwd, "A", batch, nested=int(self._tl_in_nested))
+    self.result_queue.append((batch.copy(), result))
+    self.launch_batch_sample_if_needed(result, batch)
+    self.last_batch = batch
+    self._tl_host["n_dec"] += 1
+    return True
+
+
+def _dec_process(self):
+    b, r = self.result_queue.popleft()
+    self.process_batch_result(b, r)
+    if any(req.finished() for req in b.reqs):
+        self._tl_dec_freed = True
+
+
+def _decode_service(self) -> bool:
+    did = False
+    with _LaneScope(self, "A"):
+        for _ in range(4):
+            q = self.result_queue
+            if q and (len(q) >= 2 or not _dec_has_work(self)):
+                if not _done(q[0]):
+                    break
+                if len(q) == 1 and not _dec_has_work(self):
+                    # no round carries the late join: finish the commit before the results free its rows
+                    post_verify_late_join.sync("idle_pass")
+                _dec_process(self)
+                did = True
+                continue
+            if len(q) <= 1 and _dec_has_work(self):
+                if _dec_launch(self):
+                    did = True
+                    continue
+                if q and _done(q[0]):
+                    _dec_process(self)
+                    did = True
+                    continue
+            break
+    return did
+
+
+def _nested_decode(self) -> bool:
+    """Checkpoint inside a lane-B prefill launch: serve lane A if it is ready, keeping lane B's host state."""
+    if not _dec_ready(self):
+        return False
+    t0 = time.perf_counter()
+    saved = L.save_transient()
+    runners = [self.tp_worker.model_runner]
+    dw = getattr(self.model_worker, "_draft_worker", None)
+    dr = getattr(dw, "draft_runner", None) if dw is not None else None
+    if dr is not None:
+        runners.append(dr)
+    ev_saved = [(r_, getattr(r_, "shared_read_done_event", None)) for r_ in runners]
+    for r_, _ in ev_saved:
+        r_.shared_read_done_event = None
+    self._tl_in_nested = True
+    try:
+        did = _decode_service(self)
+    finally:
+        self._tl_in_nested = False
+        for r_, e_ in ev_saved:
+            r_.shared_read_done_event = e_
+        L.restore_transient(saved)
+        self._tl_host["dec_nested"] += time.perf_counter() - t0
+        self._tl_host["n_nested"] += 1
+    return did
+
+
+def _pf_plan(self):
+    self.process_pending_chunked_abort()
+    self._process_hicache_events()
+    if self.chunked_req is not None and self.chunked_req.extend_end > self.chunked_req.prefix_len:
+        self.stash_chunked_request(self.chunked_req)
+    if not self.waiting_queue and self.chunked_req is None:
+        return None
+    if self._tl_dec_freed:
+        # rows / slots / pages lane A freed may still be read by its in-flight rounds or written by a pending commit
+        cur = torch.cuda.current_stream()
+        if self._tl_last_A_ev is not None:
+            L.raw_wait_event(self._tl_last_A_ev, cur)
+        ev = post_verify_late_join._pending_event()
+        if ev is not None:
+            L.raw_wait_event(ev, cur)
+        self._tl_dec_freed = False
+    plan = self.get_new_batch_prefill(self.running_batch)
+    self.running_batch = plan.running_batch
+    batch = plan.batch_to_run
+    if batch is None:
+        return None
+    batch = self.ngram_embedding_manager.prepare_for_forward(batch, chunked_req=self.chunked_req)
+    if batch is not None:
+        set_schedule_time_batch(batch)
+    return batch
+
+
+def _pf_launch(self, batch):
+    fwd = L.twin(self.forward_stream)
+    tok = self._tl_instr.begin(fwd)
+    t0 = time.perf_counter()
+    n0 = self._tl_host["dec_nested"]
+    result = self.run_batch(batch)
+    self._apply_war_barrier()
+    self._tl_instr.end(tok, fwd, "B", batch)
+    self._tl_pf_inflight = (batch, batch.copy(), result)
+    self.launch_batch_sample_if_needed(result, batch)
+    self.last_batch = batch
+    self._tl_host["pf_launch"] += (time.perf_counter() - t0) - (self._tl_host["dec_nested"] - n0)
+    self._tl_host["n_pf"] += 1
+
+
+def _pf_process(self, batch, cp, result):
+    self.process_batch_result(cp, result)
+    excl = [r for r in (self.chunked_req, batch.chunked_req) if r is not None]
+    n0 = batch.batch_size()
+    batch.filter_batch(reqs_to_exclude=excl)
+    if batch.batch_size() < n0:
+        self.running_batch.batch_is_full = False
+    if not batch.is_empty():
+        evs = []
+        for st in (L.twin(self.forward_stream), torch.cuda.current_stream()):
+            ev = torch.cuda.Event()
+            L.raw_record(ev, st)
+            evs.append(ev)
+        self._tl_handoff.append((batch, evs, time.perf_counter()))
+
+
+def _prefill_service(self) -> bool:
+    did = False
+    inf = self._tl_pf_inflight
+    if inf is not None:
+        if not _done((inf[1], inf[2])):
+            return False
+        t0 = time.perf_counter()
+        with _LaneScope(self, "B"):
+            _pf_process(self, *inf)
+        self._tl_pf_inflight = None
+        self._tl_host["pf_proc"] += time.perf_counter() - t0
+        did = True
+    t0 = time.perf_counter()
+    with _LaneScope(self, "B"):
+        batch = _pf_plan(self)
+        self._tl_host["pf_plan"] += time.perf_counter() - t0
+        if batch is not None:
+            _pf_launch(self, batch)
+            did = True
+    return did
+
+
+def _stats(self):
+    now = time.time()
+    if now - self._tl_last_stats < 5.0:
+        return
+    self._tl_last_stats = now
+    rec = {"host": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self._tl_host.items()},
+           "lanes": dict(L.S.stats), "t": round(now, 3), "n_learned": len(L.S.learned)}
+    self._tl_instr.note(rec)
+
+
+@DynamicGradMode()
+def event_loop_twolane(self):
+    _setup(self)
+    self.enable_skip_finishing_decode = True
+    instr = self._tl_instr
+    while True:
+        if self.gracefully_exit:
+            break
+        self.ingest_requests()
+        if self._engine_paused:
+            self._record_scheduler_state_for_paused_engine()
+            continue
+        t0 = time.perf_counter()
+        busy = False
+        if _dec_ready(self):
+            busy |= _decode_service(self)
+            self._tl_host["dec"] += time.perf_counter() - t0
+        busy |= _prefill_service(self)
+        instr.harvest()
+        _stats(self)
+        idle = (self._tl_pf_inflight is None and not _dec_has_work(self)
+                and not self._tl_ls["A"]["result_queue"] and not self.waiting_queue and self.chunked_req is None)
+        if idle:
+            post_verify_late_join.sync("idle_pass")
+            self._sched_idled = True
+            self.on_idle()
+        elif not busy:
+            t1 = time.perf_counter()
+            time.sleep(0.00005)
+            self._tl_host["idle"] += time.perf_counter() - t1

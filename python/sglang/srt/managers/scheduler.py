@@ -322,6 +322,7 @@ from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borro
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.utils import s9_lanes
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
     set_schedule_time_batch,
@@ -508,6 +509,8 @@ class Scheduler(
         # dedicated methods instead of adding inline blocks here.
         self.init_startup_timing_begin()
         self.is_initializing = True
+        if s9_lanes.ENABLED:
+            s9_lanes.install()  # S9b: before the model runner captures any graph
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
         self.forward_ct: int = 0
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
@@ -6522,6 +6525,10 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
             scheduler.event_loop_pp()
         elif scheduler.enable_overlap_mlx:
             scheduler.event_loop_overlap_mlx()
+        elif scheduler.enable_overlap and s9_lanes.ENABLED:
+            from sglang.srt.managers.scheduler_twolane import event_loop_twolane
+
+            event_loop_twolane(scheduler)
         elif scheduler.enable_overlap:
             scheduler.event_loop_overlap()
         else:
