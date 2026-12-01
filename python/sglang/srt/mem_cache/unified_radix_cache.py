@@ -756,6 +756,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if t0 is None:
                 t0 = now
                 st["defer_reqs"] += 1
+                self._kvz_first_miss(kvz_host, ahead, node, pages, now)
             if (now - t0) * 1e3 < hicache_kvz_host.DEFER_MS:
                 self._kvz_deferred[req.rid] = (t0, node, pages, fills)
                 st["defer_rounds"] += 1
@@ -774,6 +775,25 @@ class UnifiedRadixCache(BasePrefixCache):
             if len(self._kvz_ahead) > 4096:
                 self._kvz_ahead.clear()
         return True
+
+    def _kvz_first_miss(self, kvz_host, ahead, node, pages, now) -> None:
+        """Why a host hit is not ready at its first gate check, for the pool's logged counts.
+        ``ahead`` is its prefetch: (anchor, pages, queued at, clipped), or None."""
+        st = kvz_host.stats
+        if ahead is None:
+            st["miss_no_prefetch"] += 1
+        elif ahead[0] != node:
+            st["miss_anchor_moved"] += 1
+        elif pages is not ahead[1]:
+            st["miss_span_grew"] += 1
+        else:
+            need, filling = kvz_host.missing(pages)
+            if need:
+                st["miss_clipped" if ahead[3] else "miss_evicted"] += 1
+            else:
+                st["miss_in_flight"] += 1
+                st["miss_in_flight_pages"] += filling
+                kvz_host.record_inflight((now - ahead[2]) * 1e3)
 
     def kvz_prefetch_ahead(self, waiting_queue: list[Req], matched) -> None:
         """SGLANG_HICACHE_KVZ_AHEAD, at an admission pass after the queue is sorted: start
@@ -797,9 +817,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
             kv_xfer, _ = self.tree_core.build_load_back_spec(node)
             pages = kvz_host.pages_of(kv_xfer.host_indices)
-            self._kvz_ahead[req.rid] = (node, pages)
             kvz_host.stats["ahead_reqs"] += 1
-            kvz_host.prefetch(pages)
+            clipped = not kvz_host.prefetch(pages)
+            self._kvz_ahead[req.rid] = (node, pages, time.monotonic(), clipped)
         kvz_host.sched_exit("ahead", t)
 
     def kvz_prefetch_arrival(self, req: Req) -> None:
@@ -817,9 +837,9 @@ class UnifiedRadixCache(BasePrefixCache):
             node = result.best_match_node
             kv_xfer, _ = self.tree_core.build_load_back_spec(node)
             pages = kvz_host.pages_of(kv_xfer.host_indices)
-            self._kvz_ahead[req.rid] = (node, pages)
             kvz_host.stats["arrival_reqs"] += 1
-            kvz_host.prefetch(pages)
+            clipped = not kvz_host.prefetch(pages)
+            self._kvz_ahead[req.rid] = (node, pages, time.monotonic(), clipped)
         kvz_host.sched_exit("arrival", t)
 
     def _finalize_match_result(

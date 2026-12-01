@@ -481,6 +481,62 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(host.load_ready.call_count, 3)
         self.assertEqual(host.record_defer.call_count, 2)
 
+    def test_first_gate_misses_are_classified(self):
+        host = mock.Mock(stats=collections.Counter(), fills_done=0)
+        tree = self._tree(host)
+        tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        pages = np.arange(4)
+        host.pages_of.return_value = pages
+        host.load_ready.return_value = False
+        flight = np.arange(4)
+        t = time.monotonic()
+        tree._kvz_ahead = {
+            "moved": (9, pages, t, False),
+            "grew": (5, np.arange(2), t, False),
+            "clipped": (5, pages, t, True),
+            "evicted": (5, pages, t, False),
+            "flight": (5, flight, t - 0.05, False),
+        }
+        host.missing.side_effect = lambda p: (0, 3) if p is flight else (2, 0)
+        with mock.patch.object(kvz, "DEFER_MS", 10_000):
+            for rid in ("none", "moved", "grew", "clipped", "evicted", "flight"):
+                req = mock.Mock(rid=rid, host_hit_length=64, best_match_node=5)
+                if rid == "grew":
+                    host.load_ready.side_effect = lambda p: len(p) == 2
+                self.assertFalse(tree.kvz_load_ready(req))
+                host.load_ready.side_effect = None
+                # a held request is not classified again
+                self.assertFalse(tree.kvz_load_ready(req))
+        st = host.stats
+        self.assertEqual(
+            [st[f"miss_{k}"] for k in ("no_prefetch", "anchor_moved", "span_grew", "clipped", "evicted", "in_flight")],
+            [1, 1, 1, 1, 1, 1],
+        )
+        self.assertEqual((st["defer_reqs"], st["miss_in_flight_pages"]), (6, 3))
+        self.assertGreaterEqual(host.record_inflight.call_args.args[0], 50)
+
+    def test_missing_counts_compressed_and_filling_pages(self):
+        pool = self._pool()
+        ref, pages = {}, []
+        for _ in range(8):
+            pages += self._write(pool, DEVICE_PAGES, ref)
+        self._drain(pool)
+        cold = np.array([p for p in pages if not pool._page_in_ring(np.array([p]))[0]][:8])
+        self.assertEqual(pool.missing(cold), (8, 0))
+        gate = threading.Event()
+        decompress = pool._codec_d.decompress
+
+        def held(*args):
+            gate.wait()
+            return decompress(*args)
+
+        with mock.patch.object(pool._codec_d, "decompress", held):
+            self.assertTrue(pool.prefetch(cold[:4]))
+            self.assertEqual(pool.missing(cold), (4, 4))
+            gate.set()
+            self._drain(pool)
+        self.assertEqual(pool.missing(cold), (4, 0))
+
     def test_prefetch_ahead_once_per_hit(self):
         host = mock.Mock(stats=collections.Counter(), fills_done=0)
         tree = self._tree(host)

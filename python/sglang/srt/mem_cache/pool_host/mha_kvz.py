@@ -280,6 +280,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.fills_done = 0
             self._defer_ms = np.zeros(1 << 12, np.float32)
             self._n_defer = 0
+            self._inflight_ms = np.zeros(1 << 12, np.float32)
+            self._n_inflight = 0
             self._tick = 0
             self._load_pins: collections.deque = collections.deque()
             self._prepared: list = []
@@ -715,6 +717,18 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self._prefetch(need, held)
             return False
 
+    @_sched("missing")
+    def missing(self, pages: np.ndarray) -> tuple:
+        """Of ``pages``: how many are compressed outside the ring, and how many are still
+        being decompressed into it."""
+        with self._sched_lock():
+            in_ring = self._page_in_ring(pages)
+            need = (self.page_state[pages] == COMPRESSED) & ~in_ring
+            held = self.page_ring[pages[in_ring]]
+            return int(np.count_nonzero(need)), int(
+                np.count_nonzero(self.ring_state[held] == FILLING)
+            )
+
     def _prefetch(self, need: np.ndarray, held: np.ndarray) -> bool:
         # the hit's own ring pages become the most recent, so fills and writes evict others first
         self._touch(held)
@@ -869,6 +883,12 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self._defer_ms[self._n_defer % len(self._defer_ms)] = wait_ms
         self._n_defer += 1
 
+    def record_inflight(self, since_ms: float) -> None:
+        """A first gate miss whose prefetch was still decompressing: the time since it was
+        queued, for the logged distribution."""
+        self._inflight_ms[self._n_inflight % len(self._inflight_ms)] = since_ms
+        self._n_inflight += 1
+
     def _sched_line(self) -> str:
         wall = time.monotonic() - self._t_first_write if self._t_first_write else 0.0
         top = self.sched_top_ns / 1e6
@@ -891,6 +911,10 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         dq = (
             np.percentile(self._defer_ms[:d], (50, 90, 100)) if d else np.zeros(3)
         )
+        f = min(self._n_inflight, len(self._inflight_ms))
+        fq = (
+            np.percentile(self._inflight_ms[:f], (50, 90)) if f else np.zeros(2)
+        )
         page_gb = 2 * self.frame_bytes / 1e3
         logger.info(
             "HICACHE_KVZ stats: loads %d ops %d pages (%d already in the ring, %d ops refused; "
@@ -899,7 +923,9 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
             "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw, %d rANS; "
             "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
-            "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; ring "
+            "%d rounds, %d ready %d timed out, %.1f ms total, p50 %.0f p90 %.0f max %.0f ms; first gate "
+            "misses: %d no prefetch, %d anchor moved, %d span grew, %d clipped, %d evicted, %d in "
+            "flight (%d pages, queued p50 %.0f p90 %.0f ms before); ring "
             "copies evicted %d; free segments %d of %d; ring pinned %d of %d; write jobs %d, "
             "compress batches %d; codec threads' Python CPU outside the C calls and D2H waits "
             "(GIL held) %.1f ms compress %.1f ms decompress; sched: %s",
@@ -938,6 +964,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             st["defer_timeouts"],
             st["defer_wait_us"] / 1e3,
             *dq,
+            st["miss_no_prefetch"],
+            st["miss_anchor_moved"],
+            st["miss_span_grew"],
+            st["miss_clipped"],
+            st["miss_evicted"],
+            st["miss_in_flight"],
+            st["miss_in_flight_pages"],
+            *fq,
             st["ring_evicted_copies"],
             self.seg_top,
             self.n_seg,
