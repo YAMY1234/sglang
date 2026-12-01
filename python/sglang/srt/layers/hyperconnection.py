@@ -44,6 +44,11 @@ _KS_BOUNDARY_MAX_ROWS = (
     if _HC_MACRO and _Q38C_EXTEND_PATH
     else 0
 )
+# K24: SGLANG_HC_BOUNDARY_KSW_MAX_ROWS (<= 640, 0 = off) lets the one-launch boundary serve more rows through
+# hc_boundary_ks's wide kernel (up to 5 row tiles of up to 128 rows; every row bitwise the narrow kernel's).
+_KSW_MAX_ROWS = min(int(os.environ.get("SGLANG_HC_BOUNDARY_KSW_MAX_ROWS", "0")), 640)
+if 0 < _KS_BOUNDARY_MAX_ROWS < _KSW_MAX_ROWS:
+    _KS_BOUNDARY_MAX_ROWS = _KSW_MAX_ROWS
 _KS_BOUNDARY_FLAGS = int(os.environ.get("SGLANG_HC_BOUNDARY_KS_FLAGS", "3"))
 _KS_BOUNDARY_BUILT: list = []
 # Prefill write-back plus the next read's mix without the [rows, 10240] normalized copy (kernels/ops/gemm/hc_rstd:
