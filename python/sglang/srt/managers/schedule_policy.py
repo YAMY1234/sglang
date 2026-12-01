@@ -107,6 +107,21 @@ def _use_exact_chunk_fill() -> bool:
     return envs.SGLANG_EXACT_CHUNK_FILL.get() and is_gfx95_supported()
 
 
+# The waiting-queue radix tree is rebuilt every pass. Break the old tree's parent/child cycles before reset() so
+# refcounting frees its full-prompt keys and prompt-length values at once instead of at the next full GC.
+_WAITING_TREE_TEARDOWN = os.environ.get("SGLANG_WAITING_TREE_TEARDOWN") == "1"
+
+
+def _teardown_radix_tree(root) -> None:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children.values())
+        node.children.clear()
+        node.parent = None
+        node.value = None
+
+
 # Threshold for in-batch prefix cache.
 # If a request has a matched prefix length (against existing cache) less than this value,
 # the scheduler runs the in-batch prefix caching check for this request.
@@ -378,6 +393,8 @@ class SchedulePolicy:
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        if _WAITING_TREE_TEARDOWN:
+            _teardown_radix_tree(self.waiting_queue_radix_tree.root_node)
         self.waiting_queue_radix_tree.reset()
         rematch = self._prefix_rematch_rids(waiting_queue, policy)
 
