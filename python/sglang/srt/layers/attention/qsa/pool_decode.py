@@ -409,6 +409,9 @@ def _qsa_pool_merge(
         tl.store(O + row.to(tl.int64) * O_STRIDE + qh * D + d, out.to(O.dtype.element_ty))
 
 
+from sglang.srt.utils.lane_sm import lane_sm_count as _lane_sm_count  # noqa: E402
+from sglang.srt.utils.lane_sm import lane_sm_enabled as _lane_sm_enabled  # noqa: E402
+
 _SMS = {}
 _COUNTERS = {}
 LAST_KERNEL = {}
@@ -416,6 +419,9 @@ LAST_KERNEL = {}
 
 def _num_sms(device):
     key = device.index if device.index is not None else torch.cuda.current_device()
+    if _lane_sm_enabled():
+        # SMs of the current stream's green context (two-lane serving); importers share this function
+        return _lane_sm_count(key)
     if key not in _SMS:
         _SMS[key] = torch.cuda.get_device_properties(key).multi_processor_count
     return _SMS[key]

@@ -5757,6 +5757,12 @@ def _launch(
     B, H, HV = q.shape[0], q.shape[2], v.shape[2]
     hpk = HV // H
     nsm = int(num_sms) if num_sms is not None else target.num_sms
+    if num_sms is None and parts == 1:
+        from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+        if lane_sm_enabled() and lane_sm_count(q.device) < target.num_sms:
+            # a partial-device launch on the current stream's green context (two-lane serving)
+            num_sms = nsm = lane_sm_count(q.device)
     if parts > 1:
         assert not persistent and grid_override is None
         persistent = False

@@ -1258,6 +1258,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
         return True
 
+    def _split_sms(self) -> int:
+        """SMs the CP split plans for: the current stream's green context with SGLANG_LANE_SM=1, else the device."""
+        from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+        if lane_sm_enabled():
+            return lane_sm_count(self.device)
+        return self._cp_split_sms
+
     def _plannable_prefill_lens(self, forward_batch: ForwardBatch) -> Optional[list]:
         """Host extend lengths of an eager plain prefill whose calls may be planned."""
         meta = self.forward_metadata
@@ -1296,7 +1304,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 else None
             ),
             heads=self._cp_split_heads,
-            sms=self._cp_split_sms,
+            sms=self._split_sms(),
             device=self.device,
         )
         if plan is None:
@@ -1396,7 +1404,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if rows != stock_src_host.tolist():
                 return None
         # FlashInfer runs CP for a batch this small; the targets kernel is its non-CP.
-        if 2 <= len(lens) and len(lens) * 4 * self._cp_split_heads < self._cp_split_sms:
+        if 2 <= len(lens) and len(lens) * 4 * self._cp_split_heads < self._split_sms():
             return None
         return targets
 

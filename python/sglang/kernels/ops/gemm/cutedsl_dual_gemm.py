@@ -100,6 +100,16 @@ _FLOAT16_TACTICS: tuple[tuple[int, int, int, int, bool], ...] = (
 _COMPILED_DUAL_GEMM: dict[tuple[object, ...], object] = {}
 
 
+def _sm_count(device) -> int:
+    """SMs the launch can use: the current stream's green context with SGLANG_LANE_SM=1 (the dynamic-quant grid
+    barrier needs every CTA resident there), else the device."""
+    from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+    if lane_sm_enabled():
+        return lane_sm_count(device)
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
 def _resolve_tactic(
     tactic: int, quantize_output: bool
 ) -> tuple[int, int, int, int, bool]:
@@ -1336,9 +1346,7 @@ def _dual_gemm_swiglu_fp8_run(
             raise ValueError(
                 f"{quant_mode.name} requires {expected_scales} output scale value(s)"
             )
-    multiprocessor_count = torch.cuda.get_device_properties(
-        x.device
-    ).multi_processor_count
+    multiprocessor_count = _sm_count(x.device)
 
     if tactic < 0:
         tactic = _pick_fp8_tactic(
@@ -1471,9 +1479,7 @@ def _dual_gemm_swiglu_run(
     num_tokens, hidden_size, intermediate_size = _validate_float16_inputs(
         x, gate_up_weight
     )
-    multiprocessor_count = torch.cuda.get_device_properties(
-        x.device
-    ).multi_processor_count
+    multiprocessor_count = _sm_count(x.device)
     if tactic < 0:
         tactic = _pick_float16_tactic(
             num_tokens,
@@ -1627,9 +1633,7 @@ def can_use_dual_gemm(
     if not quant_mode.is_dynamic:
         return True
 
-    multiprocessor_count = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    multiprocessor_count = _sm_count(torch.cuda.current_device())
     tactic = _pick_fp8_tactic(
         num_tokens,
         hidden_size,

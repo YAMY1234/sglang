@@ -137,8 +137,16 @@ _TRACK_PROGRAMS_PER_SM = 4
 
 
 @functools.lru_cache(maxsize=None)
-def _num_sms(device_index: int) -> int:
+def _num_sms_cached(device_index: int) -> int:
     return get_device_core_count(device_index) or 132
+
+
+def _num_sms(device_index: int) -> int:
+    from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+    if lane_sm_enabled():
+        return lane_sm_count(device_index)
+    return _num_sms_cached(device_index)
 
 
 def _launch_track_mamba_states(

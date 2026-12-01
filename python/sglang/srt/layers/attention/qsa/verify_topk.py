@@ -30,8 +30,16 @@ _state = {"logged": set(), "checked": 0}
 
 
 @functools.lru_cache(maxsize=None)
-def _num_sms(device_index: int) -> int:
+def _device_num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _num_sms(device_index: int) -> int:
+    from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+    if lane_sm_enabled():
+        return lane_sm_count(device_index)
+    return _device_num_sms(device_index)
 
 
 def _impl_for(rows: int, device: torch.device) -> str:

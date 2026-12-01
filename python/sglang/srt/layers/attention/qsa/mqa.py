@@ -1650,8 +1650,17 @@ _QSA_GROUPED4_VERIFY_MAX_ROWS = 576
 
 
 @functools.lru_cache(maxsize=None)
-def _num_sms(device_index: int) -> int:
+def _device_num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _num_sms(device_index: int) -> int:
+    from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+    if lane_sm_enabled():
+        # SMs of the current stream's green context (two-lane serving)
+        return lane_sm_count(device_index)
+    return _device_num_sms(device_index)
 
 
 def _select_decode_ctas_per_row(

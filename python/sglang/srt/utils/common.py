@@ -1160,6 +1160,11 @@ def get_device_count() -> int:
 
 def get_device_core_count(device_id: int = 0) -> int:
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
+        from sglang.srt.utils.lane_sm import lane_sm_count, lane_sm_enabled
+
+        if lane_sm_enabled():
+            # SMs of the current stream's green context (two-lane serving), else the device's
+            return lane_sm_count(device_id)
         return torch.cuda.get_device_properties(device_id).multi_processor_count
     elif hasattr(torch, "xpu") and torch.xpu.is_available():
         return torch.xpu.get_device_properties(device_id).gpu_eu_count

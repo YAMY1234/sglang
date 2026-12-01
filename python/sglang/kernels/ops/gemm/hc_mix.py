@@ -1,7 +1,8 @@
 """Fused HC low-rank mix for decode-size batches.
 
 One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
-One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
+One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock
+(per green context with SGLANG_LANE_SM=1: one CTA per SM of the current stream's lane);
 the last CTA to finish resets the barrier counters,
 so a captured CUDA graph replays with them in their initial state.
 Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
@@ -12,6 +13,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+from sglang.srt.utils.lane_sm import lane_key, lane_sm_count, lane_sm_enabled
 
 _FUSED_MIX_MAX_ROWS = 16
 
@@ -141,10 +144,12 @@ _counters_cache = {}
 
 
 def _get_counters(device: torch.device) -> torch.Tensor:
-    buf = _counters_cache.get(device)
+    # one barrier per lane: two lanes may run the kernel at the same time
+    key = lane_key(device) if lane_sm_enabled() else device
+    buf = _counters_cache.get(key)
     if buf is None:
         buf = torch.zeros(3, dtype=torch.int32, device=device)
-        _counters_cache[device] = buf
+        _counters_cache[key] = buf
     return buf
 
 
@@ -190,7 +195,10 @@ def fused_hc_mix(
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device
-    num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
+    if lane_sm_enabled():
+        num_ctas = lane_sm_count(device)
+    else:
+        num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:

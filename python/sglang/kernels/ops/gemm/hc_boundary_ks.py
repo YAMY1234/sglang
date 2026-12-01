@@ -7,17 +7,21 @@ CTA waits for the norm before its GEMM (the reassociation upstream #40552 and #4
 40 partials of a row tile are reduced in a fixed order through an L2 scratch buffer, then each CTA runs the mix up
 and gated mean for 64 hidden columns. The combined streams are hc_combine_extend's bits; the normalized streams,
 next gate totals and mixed input are not bitwise to the separate kernels (rounding points and K order differ).
-Every CTA must be resident at once: rows <= 320 (200 CTAs), checked against the device at launch.
+Every CTA must be resident at once: rows <= 320 (200 CTAs), checked against the device at launch. With
+SGLANG_LANE_SM=1 the check is against the current stream's green context (srt/utils/lane_sm.py), and a grid larger
+than the lane holds runs as several launches of whole row tiles (tiles are independent; same bits).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, cuda_stubs_dir, is_arch_support_pdl, load_jit
+from sglang.srt.utils.lane_sm import device_sm_count, lane_key, lane_sm_count, lane_sm_enabled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -92,10 +96,12 @@ _workspaces: dict = {}
 
 
 def _workspace(device: torch.device):
-    key = device.index if device.index is not None else torch.cuda.current_device()
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    # one scratch set per lane: two lanes may run boundaries at the same time
+    key = lane_key(index) if lane_sm_enabled() else index
     ws = _workspaces.get(key)
     if ws is None:
-        dev = torch.device("cuda", key)
+        dev = torch.device("cuda", index)
         ws = (
             torch.empty(_MAX_ROW_TILES * _SLICES * _SLICES * _P_BLOCK, dtype=torch.float32, device=dev),
             torch.empty(_MAX_ROW_TILES * _SLICES * _ROW_TILE, dtype=torch.float32, device=dev),
@@ -123,7 +129,24 @@ def capacity(device_index: int) -> int:
     return int(_jit_module().capacity(probe))
 
 
+# SGLANG_HC_BOUNDARY_KS_LANE_CHUNK=1 (with SGLANG_LANE_SM=1): serve grids larger than the lane as several launches
+_LANE_CHUNK = os.environ.get("SGLANG_HC_BOUNDARY_KS_LANE_CHUNK", "0") == "1"
+
+
+def lane_capacity(device_index: int) -> int:
+    """CTAs resident at once on the current stream's lane (the device's capacity scaled to the lane's SMs)."""
+    per_sm = capacity(device_index) // device_sm_count(device_index)
+    return per_sm * lane_sm_count(device_index)
+
+
 def supported(rows: int, device_index: int) -> bool:
+    if lane_sm_enabled():
+        if _LANE_CHUNK:
+            # one row tile (_SLICES CTAs) must be resident; larger grids launch tile groups one after another
+            return MIN_ROWS <= rows <= MAX_ROWS and _SLICES <= lane_capacity(device_index)
+        # one launch on the lane: past it the separate kernels are faster (K23: 244 rows on 112 SMs, 2 launches
+        # 30.4 us vs 21.2 us)
+        return MIN_ROWS <= rows <= MAX_ROWS and grid_for(rows) <= lane_capacity(device_index)
     return MIN_ROWS <= rows <= MAX_ROWS and grid_for(rows) <= capacity(device_index)
 
 
@@ -166,26 +189,59 @@ def hc_boundary_ks(
             "reduction, tcgen05 up/gate); first rows=%d grid=%d next_gate=%s normed=%s",
             MIN_ROWS, MAX_ROWS, rows, grid_for(rows), next_gate, write_normed,
         )
-    getattr(_jit_module(), _name(next_gate, write_normed))(
-        block_output,
-        residual,
-        partials,
-        norm_weight,
-        next_inject_weight if next_gate else w_down,
-        w_down,
-        w_up_permuted,
-        out,
-        normed if write_normed else out,
-        next_partials if next_gate else partials,
-        mixed,
-        ws_p,
-        ws_ss,
-        ws_q,
-        ws_t,
-        ctr,
-        trace if trace is not None else ctr,
-        int(trace is not None),
-        FLAGS_DEFAULT if flags is None else int(flags) & (FLAG_DISCARD | FLAG_TANH),
-        float(eps),
-    )
+    run = getattr(_jit_module(), _name(next_gate, write_normed))
+    flag_bits = FLAGS_DEFAULT if flags is None else int(flags) & (FLAG_DISCARD | FLAG_TANH)
+    step = rows
+    if lane_sm_enabled():
+        step = max(lane_capacity(dev_index) // _SLICES, 1) * _ROW_TILE
+    if step >= rows:
+        run(
+            block_output,
+            residual,
+            partials,
+            norm_weight,
+            next_inject_weight if next_gate else w_down,
+            w_down,
+            w_up_permuted,
+            out,
+            normed if write_normed else out,
+            next_partials if next_gate else partials,
+            mixed,
+            ws_p,
+            ws_ss,
+            ws_q,
+            ws_t,
+            ctr,
+            trace if trace is not None else ctr,
+            int(trace is not None),
+            flag_bits,
+            float(eps),
+        )
+        return out, normed, next_partials, mixed
+    for r0 in range(0, rows, step):
+        # Groups of whole row tiles, one launch each that fits the lane. A later group touches the scratch only after
+        # griddepcontrol.wait (or stream order without PDL): after the earlier launch's last CTA re-armed it.
+        sl = slice(r0, min(r0 + step, rows))
+        run(
+            block_output[sl],
+            residual[sl],
+            partials[sl],
+            norm_weight,
+            next_inject_weight if next_gate else w_down,
+            w_down,
+            w_up_permuted,
+            out[sl],
+            normed[sl] if write_normed else out[sl],
+            next_partials[sl] if next_gate else partials[sl],
+            mixed[sl],
+            ws_p,
+            ws_ss,
+            ws_q,
+            ws_t,
+            ctr,
+            trace if trace is not None else ctr,
+            int(trace is not None),
+            flag_bits,
+            float(eps),
+        )
     return out, normed, next_partials, mixed
