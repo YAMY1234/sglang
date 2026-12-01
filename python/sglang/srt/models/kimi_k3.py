@@ -50,6 +50,10 @@ from sglang.srt.layers.cp.interleave import (
     cp_sequence_to_interleave_order,
     is_interleave_extend,
 )
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_model_inputs,
@@ -2945,7 +2949,7 @@ class KimiK3DeltaAttention(nn.Module):
                 self._basisb_bfao
                 and self._bfa_alt_stream is not None
                 and get_is_capture_mode()
-                and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
+                and 0 < _input_rows(hidden_states) <= self._bfa_bs_limit
             ):
                 alt = self._bfa_alt_stream
                 cur = torch.cuda.current_stream()
@@ -2976,8 +2980,17 @@ class KimiK3DeltaAttention(nn.Module):
     ) -> torch.Tensor:
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        if _is_mxfp8_input(hidden_states):
+            # F2' (SGLANG_K3_SP_AG_MXFP8): the gathered input arrived as MXFP8;
+            # only the in-proj linears read it. The fused gather never runs on
+            # interleaved CP rows.
+            assert not is_interleave_extend(forward_batch)
+            gathered_rows = _input_rows(hidden_states)
+        else:
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -3350,6 +3363,43 @@ def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
     )
 
 
+def _input_rows(x) -> int:
+    """Rows of an attention input: a tensor, or F2's Mxfp8SwizzledInput."""
+    return x.data.shape[0] if _is_mxfp8_input(x) else x.shape[0]
+
+
+def _is_mxfp8_input(x) -> bool:
+    """F2' (SGLANG_K3_SP_AG_MXFP8): the attention input arrived as MXFP8."""
+    return isinstance(x, Mxfp8SwizzledInput)
+
+
+def _layer_gathers_mxfp8(layer, config, layer_idx, sp_collective: bool) -> bool:
+    """F2' (SGLANG_K3_SP_AG_MXFP8): whether this layer's fused attention read
+    + all-gather may hand its attention the input as MXFP8. Only a KDA layer
+    qualifies whose sole readers of that input are the three basis-B MXFP8
+    in-proj linears (q/k/v/g, b, f_a) on a FlashInfer backend that takes
+    128x4-swizzled scales; the gather still falls back to BF16 per batch."""
+    if not (
+        envs.SGLANG_K3_SP_AG_MXFP8.get()
+        and envs.SGLANG_K3_SP_ATTN_RES.get()
+        and sp_collective
+        and layer._sp_moe
+        and config.is_kda_layer(layer_idx)
+    ):
+        return False
+    attn = layer.self_attn
+    return bool(
+        attn.use_full_rank_gate
+        and attn._basisb_bfao
+        and not _is_hip
+        and not _is_npu
+        and all(
+            accepts_mxfp8_swizzled_input(linear)
+            for linear in (attn.fused_qkvg_proj, attn.b_proj, attn.f_a_proj)
+        )
+    )
+
+
 def _shards_moe_rows() -> bool:
     """Whether an MoE layer runs on its attention-TP token shard (SP-MoE): an
     EP a2a backend with attention TP."""
@@ -3666,6 +3716,12 @@ class KimiK3DecoderLayer(nn.Module):
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
                 reads_slices=_carries_bank_slices(config),
+                **(
+                    {"gathers_mxfp8": True}
+                    if envs.SGLANG_K3_SP_AG_MXFP8.get()
+                    and _layer_gathers_mxfp8(self, config, layer_idx, sp_collective)
+                    else {}
+                ),
             ).residual_ops()
         attn, ffn = _stage_facts(
             config, layer_idx, sp_collective=sp_collective, bank=bank
@@ -3699,6 +3755,11 @@ class KimiK3DecoderLayer(nn.Module):
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models).
         if forward_batch.forward_mode.is_idle():
+            if _is_mxfp8_input(hidden_states):
+                # F2': the pass-through keeps the BF16 input's shape.
+                return hidden_states.data.new_zeros(
+                    hidden_states.data.shape, dtype=torch.bfloat16
+                )
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the

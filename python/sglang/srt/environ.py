@@ -2712,6 +2712,13 @@ class Envs:
     SGLANG_K31_DFLASH_CAPTURE_GATHER = EnvInt(0)
     # Eager forwards only: also run mode 0 and log whether the result is equal.
     SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK = EnvBool(False)
+    # F2' (needs SGLANG_K3_SP_ATTN_RES and the K3 SP collective): on KDA layers
+    # whose attention-input linears (q/k/v/g, b, f_a) are all basis-B MXFP8 on a
+    # FlashInfer backend, the fused attention-residual all-gather casts each
+    # normalized row to MXFP8 (mxfp8_quantize numerics, 128x4-swizzled UE8M0
+    # scales) and gathers the E4M3 rows and scales; the linears skip their own
+    # casts. Bitwise equal to the BF16 gather + cast. See k3_sp_collective.py.
+    SGLANG_K3_SP_AG_MXFP8 = EnvBool(False)
     # K3 attention-residual bank on a later pipeline stage: copy the inherited rows into the stage's bank with a
     # pitched row copy (16-byte vectors) instead of a strided elementwise copy_; bitwise identical. On by default.
     SGLANG_ATTN_RES_FAST_INHERIT = EnvBool(True)

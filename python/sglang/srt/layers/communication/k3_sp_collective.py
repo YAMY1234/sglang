@@ -34,6 +34,10 @@ _SUPPORTED_WORLD_SIZES = (4, 8, 16)
 _O_PROJ = "sp_o_proj"  # TP-partial o_proj output, read by the pull RS
 _ALL_GATHER = "sp_all_gather"  # full-batch output of the direct AG
 _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
+_ATTN_RES_AG_MX = "sp_attn_res_ag_mx"  # ... its MXFP8 form (F2'): E4M3 rows
+_ATTN_RES_AG_MX_SF = "sp_attn_res_ag_mx_sf"  # ... and their 128x4 UE8M0 scales
+_MX_BLOCK = 32  # elements per UE8M0 scale
+_MX_SF_ROW_TILE = 128  # the swizzled scale layout pads rows to this
 
 
 class _State:
@@ -149,6 +153,11 @@ def _create_sp_symm_buffers(state: _State) -> None:
         names.append(_ATTN_RES_AG)
     for name in names:
         _symm_buffer(state, name, 1, _HIDDEN_SIZE, torch.bfloat16)
+    if envs.SGLANG_K3_SP_AG_MXFP8.get() and envs.SGLANG_K3_SP_ATTN_RES.get():
+        _symm_buffer(state, _ATTN_RES_AG_MX, 1, _HIDDEN_SIZE, torch.uint8)
+        _symm_buffer(
+            state, _ATTN_RES_AG_MX_SF, 1, _HIDDEN_SIZE // _MX_BLOCK, torch.uint8
+        )
 
 
 def enabled() -> bool:
@@ -511,3 +520,79 @@ def attn_res_all_gather(
         write_prefix=write_prefix,
     )
     return output
+
+
+def attn_res_all_gather_mxfp8(
+    prefix: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    nvb: int,
+    eps: float,
+    *,
+    write_prefix: bool = False,
+):
+    """F2' (SGLANG_K3_SP_AG_MXFP8): attn_res_all_gather whose epilogue casts each
+    normalized row to MXFP8 (FlashInfer mxfp8_quantize numerics: one UE8M0 scale a
+    32-element block, 128x4-swizzled) and gathers the E4M3 rows and the scales,
+    0.52x the BF16 bytes. Returns Mxfp8SwizzledInput(data, scales), byte-equal to
+    the BF16 gather followed by the consumer's own cast, or None (nothing ran)
+    where the BF16 fused form would not take the batch either. Direct (barrier)
+    form only: the push all-gather's +0 sentinel is not safe for FP8 / UE8M0 bytes."""
+    state = _init_state()
+    if (
+        state is None
+        or not envs.SGLANG_K3_SP_AG_MXFP8.get()
+        or not envs.SGLANG_K3_SP_ATTN_RES.get()
+        or prefix.dtype != torch.bfloat16
+        or not prefix.is_contiguous()
+        or prefix.ndim != 2
+        or prefix.shape[1] != _HIDDEN_SIZE
+        or prefix.shape[0] <= 0
+        or bank.ndim != 3
+        or bank.shape[0] != prefix.shape[0]
+        or bank.shape[2] != _HIDDEN_SIZE
+        or not bank.is_contiguous()
+        or cw.shape != (_HIDDEN_SIZE,)
+        or ow.shape != (_HIDDEN_SIZE,)
+    ):
+        return None
+    from sglang.kernels.ops.communication import attn_res_collective, sp_collective
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    global_tokens = prefix.shape[0] * state.group.world_size
+    dispatch = sp_collective.get_fusion_dispatch(
+        "attn_res_all_gather",
+        state.group.world_size,
+        prefix.shape[1],
+        global_tokens,
+        prefix.device,
+    )
+    if dispatch is None or dispatch.strategy != "fused_direct":
+        return None
+    sf_rows = -(-global_tokens // _MX_SF_ROW_TILE) * _MX_SF_ROW_TILE
+    if sf_rows > k3_ar_fusion._max_buffer_rows():
+        return None
+    data = _symm_buffer(
+        state, _ATTN_RES_AG_MX, global_tokens, _HIDDEN_SIZE, torch.uint8
+    )
+    scales = _symm_buffer(
+        state, _ATTN_RES_AG_MX_SF, sf_rows, _HIDDEN_SIZE // _MX_BLOCK, torch.uint8
+    )
+    q, sf = attn_res_collective.attn_res_fused_direct_ag_mxfp8(
+        state.group.world_size,
+        prefix,
+        bank,
+        cw,
+        ow,
+        data,
+        scales.view(-1),
+        nvb,
+        eps,
+        data_mc_ptr=k3_ar_fusion.get_mc_ptr(data),
+        sf_mc_ptr=k3_ar_fusion.get_mc_ptr(scales),
+        max_blocks=dispatch.max_blocks,
+        write_prefix=write_prefix,
+    )
+    # FlashInfer mm_mxfp8 takes A's scales 1D: (round_up(M, 128) * K / 32,).
+    return Mxfp8SwizzledInput(q, sf)

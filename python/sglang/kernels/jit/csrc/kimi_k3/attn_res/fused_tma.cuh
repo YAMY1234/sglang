@@ -189,6 +189,12 @@ struct AttnResTMAParams {
   int64_t stride_bm;  // bank stride along T (in elements)
   float eps;
   uint32_t num_tokens;
+  // F2' (SGLANG_K3_SP_AG_MXFP8, default off): multicast base of the swizzled 128x4 E8M0 scale region of the
+  // gathered [world * T, kDim] MXFP8 output; output_mc then holds the FP8 data. nullptr on every other path.
+  uint8_t* sf_mc;
+  // F2' v3: every rank's semaphore array through this process's unicast (IPC / fabric) mapping, [rank] = sem_local.
+  // Only the F2' kernel reads it; nullptr on every other path.
+  device::distributed::Semaphore* sem_peer[device::distributed::kMaxWorldSize];
 };
 
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_ = 0>
@@ -248,6 +254,8 @@ struct KimiK3AttnResTrait {
     alignas(128) bf16_t buf[kNumStages][kChunkRows][kDim];
   };
 
+  // kMx 0 = stock epilogue; 1 = F2' MXFP8 epilogue; 2 / 3 = unit-only mutants (no ceil on the scale / swizzle strides swapped).
+  template <uint32_t kMx = 0>
   static SGL_DEVICE void forward(const AttnResTMAParams& params, Smem* smem);
 };
 
@@ -268,7 +276,109 @@ SGL_DEVICE float2 mul_f32x2(float2 a, float2 b) {
   return reinterpret_cast<const float2&>(result);
 }
 
+// ---- F2' MXFP8 epilogue (wcore 11-30; SGLANG_K3_SP_AG_MXFP8, default off) ----------------------------------------
+// Bit-exact with flashinfer 0.7.2 mxfp8_quantize(backend="cute-dsl", 128x4 swizzle, alignment 32) on the BF16 output the stock
+// epilogue writes: block amax of |bf16| (max.f32, no ftz), x f32(1/448), UE8M0 by the exact bit rule with ceil, inverse scale built
+// from bits, per element mul.f32 + clamp +-448 + cvt.rn.satfinite.e4m3x2 (PTX blocks copied from flashinfer
+// quantization_cute_dsl_utils.py float_to_ue8m0_fast / ue8m0_to_inv_scale_fast / bfloat2_to_fp8x2_scaled, Apache-2.0).
+// Inline PTX on purpose: this module builds with --use_fast_math, which would turn C++ fmaxf / * into ftz forms.
+namespace f2p_mx {
+SGL_DEVICE float max_f32(float a, float b) {
+  float r;
+  asm("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+SGL_DEVICE float mul_f32(float a, float b) {
+  float r;
+  asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+template <bool kCeil>
+SGL_DEVICE uint32_t ue8m0(float v) {
+  uint32_t r;
+  if constexpr (kCeil) {
+    asm("{\n .reg .pred p_zero, p_has_mant, p_exp_zero, p_tiny_sub, p_ovf;\n .reg .u32 bits, exp_biased, mantissa, bump, result;\n"
+        " setp.le.f32 p_zero, %1, 0f00000000;\n mov.b32 bits, %1;\n shr.b32 exp_biased, bits, 23;\n"
+        " and.b32 exp_biased, exp_biased, 255;\n and.b32 mantissa, bits, 0x7FFFFF;\n setp.ne.u32 p_has_mant, mantissa, 0;\n"
+        " selp.u32 bump, 1, 0, p_has_mant;\n setp.eq.u32 p_exp_zero, exp_biased, 0;\n setp.le.u32 p_tiny_sub, mantissa, 0x400000;\n"
+        " and.pred p_tiny_sub, p_exp_zero, p_tiny_sub;\n @p_tiny_sub mov.u32 bump, 0;\n add.u32 result, exp_biased, bump;\n"
+        " setp.gt.u32 p_ovf, result, 254;\n selp.u32 result, 254, result, p_ovf;\n selp.u32 %0, 0, result, p_zero;\n}"
+        : "=r"(r) : "f"(v));
+  } else {  // unit mutant 2: truncate (no ceil bump)
+    asm("{\n .reg .pred p_zero, p_ovf;\n .reg .u32 bits, exp_biased, result;\n setp.le.f32 p_zero, %1, 0f00000000;\n"
+        " mov.b32 bits, %1;\n shr.b32 exp_biased, bits, 23;\n and.b32 result, exp_biased, 255;\n setp.gt.u32 p_ovf, result, 254;\n"
+        " selp.u32 result, 254, result, p_ovf;\n selp.u32 %0, 0, result, p_zero;\n}"
+        : "=r"(r) : "f"(v));
+  }
+  return r;
+}
+SGL_DEVICE float inv_scale(uint32_t u) {
+  float r;
+  asm("{\n .reg .s32 new_exp;\n .reg .b32 float_bits;\n .reg .pred p_zero;\n setp.eq.u32 p_zero, %1, 0;\n"
+      " sub.s32 new_exp, 254, %1;\n max.s32 new_exp, new_exp, 0;\n shl.b32 float_bits, new_exp, 23;\n mov.b32 %0, float_bits;\n"
+      " @p_zero mov.b32 %0, 0;\n}"
+      : "=f"(r) : "r"(u));
+  return r;
+}
+SGL_DEVICE uint32_t bf2_to_fp8x2(uint32_t bf2, float inv) {
+  uint32_t r;
+  asm("{\n .reg .b32 lo, hi;\n .reg .f32 f0, f1;\n .reg .b16 fp8_pair;\n and.b32 lo, %1, 0xFFFF;\n shr.b32 hi, %1, 16;\n"
+      " shl.b32 lo, lo, 16;\n shl.b32 hi, hi, 16;\n mov.b32 f0, lo;\n mov.b32 f1, hi;\n mul.f32 f0, f0, %2;\n mul.f32 f1, f1, %2;\n"
+      " min.f32 f0, f0, 0f43E00000;\n max.f32 f0, f0, 0fC3E00000;\n min.f32 f1, f1, 0f43E00000;\n max.f32 f1, f1, 0fC3E00000;\n"
+      " cvt.rn.satfinite.e4m3x2.f32 fp8_pair, f1, f0;\n cvt.u32.u16 %0, fp8_pair;\n}"
+      : "=r"(r) : "r"(bf2), "f"(inv));
+  return r;
+}
+SGL_DEVICE void st_multimem_b32(uint8_t* mc_addr, uint32_t v) {
+  asm volatile("multimem.st.weak.global.b32 [%0], %1;" ::"l"(mc_addr), "r"(v) : "memory");
+}
+}  // namespace f2p_mx
+
+// One 16 B output vector (8 BF16 of one row) per thread; 4 consecutive lanes hold one 32-element MX block, 16 lanes hold
+// 4 consecutive blocks = one 4-byte word of the 128x4 scale layout. Called warp-uniformly (all 32 lanes).
+template <uint32_t kMx, int64_t kDim, typename Vec>
+SGL_DEVICE void f2p_mx_epilogue(const Vec& out_vec, const AttnResTMAParams& params, uint32_t token, uint32_t row_vid) {
+  static_assert(sizeof(Vec) == 16 && kDim % 128 == 0, "16 B vectors; whole 4-block scale words");
+  constexpr int64_t kSfCols = kDim / 32;
+  const uint32_t* w = reinterpret_cast<const uint32_t*>(&out_vec);
+  float amax = 0.f;
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    amax = f2p_mx::max_f32(amax, __uint_as_float((w[j] & 0x7FFFu) << 16));
+    amax = f2p_mx::max_f32(amax, __uint_as_float(w[j] & 0x7FFF0000u));
+  }
+  amax = f2p_mx::max_f32(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = f2p_mx::max_f32(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  const float normalized = f2p_mx::mul_f32(amax, __uint_as_float(0x3B124925u));  // f32(1 / 448)
+  const uint32_t s = f2p_mx::ue8m0<kMx != 2>(normalized);
+  const float inv = f2p_mx::inv_scale(s);
+  const uint32_t lo = f2p_mx::bf2_to_fp8x2(w[0], inv) | (f2p_mx::bf2_to_fp8x2(w[1], inv) << 16);
+  const uint32_t hi = f2p_mx::bf2_to_fp8x2(w[2], inv) | (f2p_mx::bf2_to_fp8x2(w[3], inv) << 16);
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t olo = __shfl_xor_sync(0xFFFFFFFFu, lo, 1);
+  const uint32_t ohi = __shfl_xor_sync(0xFFFFFFFFu, hi, 1);
+  const int64_t m = static_cast<int64_t>(params.rank) * params.num_tokens + token;  // global row
+  if ((lane & 1u) == 0) {  // even lane: its 8 FP8 bytes + its odd neighbour's = one 16 B multicast store
+    const uint4 v = make_uint4(lo, hi, olo, ohi);
+    device::ptx::st_multimem_16B(v, params.output_mc, m * (kDim / 16) + (row_vid >> 1));
+  }
+  uint32_t word = s << (8u * ((lane >> 2) & 3u));
+  word |= __shfl_xor_sync(0xFFFFFFFFu, word, 4);
+  word |= __shfl_xor_sync(0xFFFFFFFFu, word, 8);
+  if ((lane & 15u) == 0) {
+    const int64_t kb4 = static_cast<int64_t>(row_vid >> 4);  // = (first block of the word) / 4
+    int64_t off = (m >> 7) * (128 * kSfCols) + kb4 * 512;
+    if constexpr (kMx == 3) {  // unit mutant 3: row strides swapped
+      off += (m & 31) * 4 + ((m & 127) >> 5) * 16;
+    } else {
+      off += (m & 31) * 16 + ((m & 127) >> 5) * 4;
+    }
+    f2p_mx::st_multimem_b32(params.sf_mc + off, word);
+  }
+}
+
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
+template <uint32_t kMx>
 SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerRegs_>::forward(
     const AttnResTMAParams& params, Smem* smem) {
   using namespace device;
@@ -544,7 +654,9 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           out_vec[j] = cast<bf16x2_t>(mul_f32x2(scaled, q2[j]));
         }
         const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
-        if (params.output_mc != nullptr) {
+        if constexpr (kMx != 0) {
+          f2p_mx_epilogue<kMx, kDim>(out_vec, params, token, row_vid);
+        } else if (params.output_mc != nullptr) {
           const auto global_token = static_cast<int64_t>(params.rank) * params.num_tokens + token;
           const auto global_vid = global_token * (kDim / kVecElems) + row_vid;
           ptx::st_multimem_16B(out_vec, params.output_mc, global_vid);
@@ -646,6 +758,68 @@ __global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
   __syncthreads();
   device::distributed::McBarrier::arrive_at<true>(params.sem_local, params.sem_mc, params.world_size, exit_base);
 }
+// F2' v3 barrier words (SGLANG_K3_SP_AG_MXFP8 only). The F2' kernel signals through bytes [64, 72) of each block's 128-byte
+// Semaphore slot: word 0 counts arrivals (every rank adds 1 through its unicast mapping), word 1 is this GPU's window base.
+// Semaphore's members use bytes [0, 8) and the pull slab is zeroed at allocation (custom_all_reduce_v2), so both words start
+// at 0, and no stock multimem.red touches them: a counter written through two virtual aliases is not single-copy atomic in
+// the PTX model (ISA 8.6 proxies, 8.7 morally strong condition 2, 8.10.3), so F2' must not share McBarrier's flag word.
+namespace f2p_v3 {
+SGL_DEVICE uint32_t* flag_word(device::distributed::Semaphore* s) {
+  return reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(s) + 64);
+}
+SGL_DEVICE void red_add_relaxed_sys(uint32_t* p) {
+  asm volatile("red.relaxed.sys.global.add.u32 [%0], 1;" ::"l"(p) : "memory");
+}
+SGL_DEVICE uint32_t ld_relaxed_sys(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+SGL_DEVICE uint32_t ld_acquire_sys(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+}  // namespace f2p_v3
+
+// F2' (SGLANG_K3_SP_AG_MXFP8): the same kernel with the MXFP8 epilogue. The FP8 rows and scales go out through the multicast
+// alias (multimem.st) and are read through the unicast alias after the exit barrier. v3 edge (PTX ISA 9.4, fence section,
+// its alias producer / consumer example): writer = data stores; __syncthreads; fence.proxy.alias.release.sys; unicast
+// red.relaxed.sys on each rank's flag word -> reader thread 0 = ld.acquire.sys poll of its own flag word, then
+// fence.proxy.alias.acquire.sys; the next kernel reads the rows. The entry barrier stays relaxed, as in the stock kernel.
+template <typename Trait, uint32_t kOccupancy, uint32_t kMx>
+__global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
+    attn_res_fused_direct_ag_mx_kernel(const __grid_constant__ AttnResTMAParams params) {
+  __shared__ uint32_t exit_base;
+  {
+    uint32_t* const local_flag = f2p_v3::flag_word(&params.sem_local[blockIdx.x]);
+    uint32_t window = 0;
+    if (threadIdx.x == 0) {  // reserve this call's window: 2 arrivals (entry, exit) from each rank
+      window = atomicAdd(local_flag + 1, 2u * params.world_size);
+      exit_base = window + params.world_size;
+    }
+    if (threadIdx.x < params.world_size)  // entry: relaxed unicast fan-out, one thread a rank
+      f2p_v3::red_add_relaxed_sys(f2p_v3::flag_word(&params.sem_peer[threadIdx.x][blockIdx.x]));
+    if (threadIdx.x == 0)
+      while (f2p_v3::ld_relaxed_sys(local_flag) - window < params.world_size) {
+      }
+  }
+  __syncthreads();
+
+  extern __shared__ char smem_raw[];
+  Trait::template forward<kMx>(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+
+  __syncthreads();
+  if (threadIdx.x < params.world_size) {  // exit: alias release, then a relaxed unicast arrival on each rank's flag word
+    asm volatile("fence.proxy.alias.release.sys;" ::: "memory");
+    f2p_v3::red_add_relaxed_sys(f2p_v3::flag_word(&params.sem_peer[threadIdx.x][blockIdx.x]));
+  }
+  if (threadIdx.x == 0) {  // acquire every rank's arrival, then the alias acquire before the gathered rows are read
+    while (f2p_v3::ld_acquire_sys(f2p_v3::flag_word(&params.sem_local[blockIdx.x])) - exit_base < params.world_size) {
+    }
+    asm volatile("fence.proxy.alias.acquire.sys;" ::: "memory");
+  }
+}
 using host::distributed::CommunicatorRef;
 
 // Host launcher: constexpr kernel table over nvb.
@@ -676,6 +850,12 @@ struct AttnResFusedTmaKernel {
         nullptr, attn_res_fused_direct_ag_kernel<Trait<I + 1>, kOccupancy>...};
   }
   static constexpr auto kAgTable = make_ag_table(std::make_index_sequence<kMaxBankRows>{});
+  template <std::size_t... I>
+  static constexpr auto make_ag_mx_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{
+        nullptr, attn_res_fused_direct_ag_mx_kernel<Trait<I + 1>, kOccupancy, 1>...};
+  }
+  static constexpr auto kAgMxTable = make_ag_mx_table(std::make_index_sequence<kMaxBankRows>{});
 
   static void
   run(const tvm::ffi::TensorView prefix_sum,
@@ -905,6 +1085,103 @@ struct AttnResFusedTmaKernel {
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kAgTable[nvb], params);
+  }
+
+  // F2' (SGLANG_K3_SP_AG_MXFP8, default off): run_direct_ag with the MXFP8 epilogue. out_q [GT, kDim] uint8 and out_sf
+  // [ceil(GT / 128) * 128 * kDim / 32] uint8 are this rank's views of the symmetric regions whose multicast bases are data_mc_ptr /
+  // sf_mc_ptr (scale padding rows are never written). mx_mode 1 serves; 2 / 3 are the bitwise unit's mutants (nvb 4 only).
+  static void run_direct_ag_mx(
+      CommunicatorRef ref,
+      const tvm::ffi::TensorView prefix_sum,
+      const tvm::ffi::TensorView bank,
+      const tvm::ffi::TensorView cw,
+      const tvm::ffi::TensorView ow,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_sf,
+      int64_t nvb,
+      double eps,
+      int64_t data_mc_ptr,
+      int64_t sf_mc_ptr,
+      int64_t max_blocks,
+      bool write_prefix,
+      int64_t mx_mode) {
+    using namespace host;
+    const auto& pull = ref.get()->get_pull_obj();
+    auto T_ = SymbolicSize{"local_tokens"};
+    auto GT_ = SymbolicSize{"global_tokens"};
+    auto H_ = SymbolicSize{"hidden_size"};
+    auto NB_ = SymbolicSize{"num_bank_slots"};
+    auto SF_ = SymbolicSize{"scale_bytes"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(prefix_sum);
+    TensorMatcher({T_, NB_, H_}).with_dtype<bf16_t>().with_device(device).verify(bank);
+    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).verify(cw).verify(ow);
+    TensorMatcher({GT_, H_}).with_dtype<uint8_t>().with_device(device).verify(out_q);
+    TensorMatcher({SF_}).with_dtype<uint8_t>().with_device(device).verify(out_sf);
+
+    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
+    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
+    const auto H = static_cast<int64_t>(H_.unwrap());
+    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    RuntimeCheck(pull.world_size > 1, "F2' direct AG requires world_size > 1");
+    RuntimeCheck(global_tokens == num_tokens * pull.world_size, "global tokens must equal local tokens * world size");
+    RuntimeCheck(H == kDim, "F2' direct AG: H must be ", kDim, ", got ", H);
+    RuntimeCheck(static_cast<int64_t>(SF_.unwrap()) == (global_tokens + 127) / 128 * 128 * (kDim / 32),
+                 "F2' direct AG: out_sf must hold the padded 128x4 scale layout");
+    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "F2' direct AG: invalid nvb=", nvb, " NB=", NB);
+    RuntimeCheck(!write_prefix || nvb < NB, "F2' direct AG: write_prefix targets bank row nvb, needs nvb < NB");
+    RuntimeCheck(data_mc_ptr != 0 && sf_mc_ptr != 0 && data_mc_ptr % 16 == 0 && sf_mc_ptr % 16 == 0,
+                 "F2' direct AG requires 16 B aligned multicast data and scale regions");
+    RuntimeCheck(pull.mc_semaphore != nullptr, "F2' direct AG requires a multicast-capable pull plane");
+    RuntimeCheck(max_blocks > 0, "F2' direct AG requires max_blocks > 0");
+    RuntimeCheck(mx_mode == 1 || ((mx_mode == 2 || mx_mode == 3) && nvb == 4), "F2' direct AG: mx_mode 1 (2 / 3 unit mutants, nvb 4)");
+    if (num_tokens == 0) return;
+
+    [[maybe_unused]] static const bool attrs_set = [] {
+      for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
+        RuntimeDeviceCheck(cudaFuncSetAttribute(kAgMxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+      }
+      RuntimeDeviceCheck(cudaFuncSetAttribute(attn_res_fused_direct_ag_mx_kernel<Trait<4>, kOccupancy, 2>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+      RuntimeDeviceCheck(cudaFuncSetAttribute(attn_res_fused_direct_ag_mx_kernel<Trait<4>, kOccupancy, 3>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+      return true;
+    }();
+
+    const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
+    const auto grid = std::min<int64_t>(
+        {static_cast<int64_t>(num_sm) * kOccupancy,
+         num_tokens,
+         max_blocks,
+         static_cast<int64_t>(ref.get()->get_pull_blocks())});
+    auto params = AttnResTMAParams{
+        .prefix_sum = static_cast<const bf16_t*>(prefix_sum.data_ptr()),
+        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
+        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
+        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
+        .out = nullptr,
+        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * H : nullptr,
+        .input_mc = nullptr,
+        .residual = nullptr,
+        .prefix_out = nullptr,
+        .sem_local = pull.semaphores[pull.rank],
+        .sem_mc = pull.mc_semaphore,
+        .output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(data_mc_ptr)),
+        .world_size = pull.world_size,
+        .rank = pull.rank,
+        .stride_bm = NB * H,
+        .eps = static_cast<float>(eps),
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .sf_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(sf_mc_ptr)),
+    };
+    RuntimeCheck(pull.world_size <= device::distributed::kMaxWorldSize, "F2' direct AG: world size above kMaxWorldSize");
+    for (uint32_t i = 0; i < pull.world_size; ++i) params.sem_peer[i] = pull.semaphores[i];
+    const KernelFn kernel = mx_mode == 1   ? kAgMxTable[nvb]
+                            : mx_mode == 2 ? attn_res_fused_direct_ag_mx_kernel<Trait<4>, kOccupancy, 2>
+                                           : attn_res_fused_direct_ag_mx_kernel<Trait<4>, kOccupancy, 3>;
+    LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kernel, params);
   }
 };
 

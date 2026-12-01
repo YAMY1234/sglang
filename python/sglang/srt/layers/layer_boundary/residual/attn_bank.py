@@ -103,6 +103,9 @@ class AttnBankState:
     # The bank stays on each rank's attention-TP slice across layers;
     # otherwise every rank writes every row and the attention reads them all.
     reads_slices: bool = False
+    # F2' (SGLANG_K3_SP_AG_MXFP8): the gathering read may hand the attention its
+    # input as MXFP8 (Mxfp8SwizzledInput); set only where every reader takes it.
+    gathers_mxfp8: bool = False
 
     def _aggregate(
         self, contribution, residual, norm, *, score_proj, score_norm, write
@@ -177,6 +180,7 @@ class AttnBankState:
             norm,
             rows=rows,
             write=self.writes_block,
+            **({"mxfp8": True} if self.gathers_mxfp8 else {}),
         )
         if read is None:
             return None
