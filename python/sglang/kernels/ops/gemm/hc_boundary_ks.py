@@ -1211,7 +1211,7 @@ def capacity(device_index: int) -> int:
 
 
 def supported(rows: int, device_index: int) -> bool:
-    if rows < _KS_MIN_ROWS:
+    if rows < _KS_MIN_ROWS and not _lanes():  # whole-GPU threshold; on a lane KS still wins at 128 rows (K23)
         return False
     if _ksw_serves(rows, device_index):
         return True
@@ -1296,7 +1296,8 @@ def hc_boundary_ks(
 # separate kernels. Same 40 K slices per row tile and the same per-row arithmetic and reduction order as the
 # narrow kernel, up to 5 row tiles of up to 128 rows (M = 128 MMAs): every output row is bitwise the narrow kernel's.
 _KSW_MAX_ROWS = min(int(os.environ.get("SGLANG_HC_BOUNDARY_KSW_MAX_ROWS", "0")), 640)
-# SGLANG_HC_BOUNDARY_KS_MIN_ROWS (default MIN_ROWS = 33): below it the separate kernels serve (they are faster at few rows).
+# SGLANG_HC_BOUNDARY_KS_MIN_ROWS (default MIN_ROWS = 33): below it the separate kernels serve (faster at few rows on the
+# whole GPU; not applied on a lane, where KS still wins at 128 rows).
 _KS_MIN_ROWS = max(MIN_ROWS, int(os.environ.get("SGLANG_HC_BOUNDARY_KS_MIN_ROWS", "0")))
 _KSW_MIN_ROWS = int(os.environ.get("SGLANG_HC_BOUNDARY_KSW_MIN_ROWS", "0")) or MAX_ROWS + 1
 _KSW_RT = 128
