@@ -419,11 +419,12 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             s = self.book.stats
             logger.info(
                 "HICACHE_COMPRESS backup: %d ops; %d pages done, %d spilled (kv), %d / %d (idx); tails free kv %d%s; "
-                "refused allocs %d",
+                "refused allocs %d%s",
                 self._ops, s["kv_pages"], s["kv_spilled_pages"], s["idx_spilled_pages"], s["idx_pages"],
                 self.book.free_tails("kv"),
                 f", idx {self.book.free_tails('idx')}" if "idx" in self.book.kinds else "",
                 s["refused"],
+                f"; verify {s['verify_pages']} pages, {s['verify_bad']} differ" if hc.VERIFY else "",
             )
 
     def _verify(self, pages: np.ndarray, dev_tok: torch.Tensor) -> None:
