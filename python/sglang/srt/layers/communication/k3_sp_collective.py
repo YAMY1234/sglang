@@ -522,6 +522,9 @@ def attn_res_all_gather(
     return output
 
 
+_MX_ENGAGED_LOGGED = False
+
+
 def attn_res_all_gather_mxfp8(
     prefix: torch.Tensor,
     bank: torch.Tensor,
@@ -594,5 +597,9 @@ def attn_res_all_gather_mxfp8(
         max_blocks=dispatch.max_blocks,
         write_prefix=write_prefix,
     )
+    global _MX_ENGAGED_LOGGED
+    if not _MX_ENGAGED_LOGGED:
+        _MX_ENGAGED_LOGGED = True
+        logger.info("K3 SP F2' MXFP8 attn-res gather ENGAGED rows=%d", global_tokens)
     # FlashInfer mm_mxfp8 takes A's scales 1D: (round_up(M, 128) * K / 32,).
     return Mxfp8SwizzledInput(q, sf)

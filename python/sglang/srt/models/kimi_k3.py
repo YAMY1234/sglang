@@ -3388,7 +3388,7 @@ def _layer_gathers_mxfp8(layer, config, layer_idx, sp_collective: bool) -> bool:
     ):
         return False
     attn = layer.self_attn
-    return bool(
+    takes = bool(
         attn.use_full_rank_gate
         and attn._basisb_bfao
         and not _is_hip
@@ -3398,6 +3398,23 @@ def _layer_gathers_mxfp8(layer, config, layer_idx, sp_collective: bool) -> bool:
             for linear in (attn.fused_qkvg_proj, attn.b_proj, attn.f_a_proj)
         )
     )
+    if not takes and not _F2_DECLINE_LOGGED[0]:
+        _F2_DECLINE_LOGGED[0] = True
+        logger.info(
+            "K3 SP F2' MXFP8 gather declined on KDA layer %d: full_rank_gate=%s "
+            "basisb_bfao=%s mxfp8_inputs=%s",
+            layer_idx,
+            attn.use_full_rank_gate,
+            attn._basisb_bfao,
+            [
+                accepts_mxfp8_swizzled_input(linear)
+                for linear in (attn.fused_qkvg_proj, attn.b_proj, attn.f_a_proj)
+            ],
+        )
+    return takes
+
+
+_F2_DECLINE_LOGGED = [False]
 
 
 def _shards_moe_rows() -> bool:
@@ -3419,6 +3436,7 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
 
 
 _CAPTURE_GATHER_CHECKS = [0]
+_CAPTURE_GATHER_DECLINE_LOGGED = [False]
 
 
 def _check_capture_gather(
@@ -4153,6 +4171,13 @@ class KimiK3LinearModel(nn.Module):
             if gathered is not None:
                 _check_capture_gather(mixed, gathered, mixed.shape[-1])
                 return gathered
+            if not _CAPTURE_GATHER_DECLINE_LOGGED[0]:
+                _CAPTURE_GATHER_DECLINE_LOGGED[0] = True
+                logger.info(
+                    "K31 DFLASH capture gather mode 1 declined (NCCL): shape=%s dtype=%s",
+                    tuple(mixed.shape),
+                    mixed.dtype,
+                )
         return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
 
 
