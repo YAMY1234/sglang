@@ -9,10 +9,11 @@ budget without losing what was written through them, and is off when the budget
 is zero or the mapping is pinned.
 
 Shared backend (CPU, registration stubbed): an attacher sees the creator's
-bytes through its own mapping; a shape, size or checksum mismatch is refused;
-two servers starting at once end with one table; an attacher reports a
-creator that exits before publishing, and a server started after the creator
-exited reuses the published table.
+bytes through the descriptor it is handed; a shape, size or checksum mismatch
+is refused; two servers starting at once end with one table; an attacher
+reports a creator that exits before publishing, and a server started after the
+creator exited creates a new table; without a huge-page tmpfs the creator
+falls back to a memfd and says so.
 
 GPU part (skipped unless the device reads pageable host memory through the host
 page tables, i.e. unified-memory parts such as GB10): the production Triton
@@ -31,6 +32,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     PleFilePrefetcher,
     PleFileRssTrimmer,
     PleSharedTable,
+    _ple_shared_memory_fd,
     _mapping_rss_bytes,
     allocate_ple_host_table,
     default_ple_shared_name,
@@ -40,6 +42,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
     ple_table_checksum,
     ple_table_file_name,
+    ple_table_sample_digest,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -323,13 +326,15 @@ def _fill(table):
 
 
 def _starter(path, barrier, results):
-    """One server start: open, fill if creator (as the weight loader does), finish."""
+    """One server start: open, fill if creator (as the weight loader does), finish, and
+    stay up until the other one has too (the creator hands out the table while it lives)."""
     barrier.wait()
     shared = _open_shared(path)
     if shared.creator:
         _fill(shared.table)
     shared.finish_load()
-    results.put((shared.creator, shared.inode, ple_table_checksum(shared.bytes)))
+    results.put((shared.creator, tuple(shared.inode), ple_table_checksum(shared.bytes)))
+    barrier.wait()
 
 
 def _creator_that_exits(path, opened, release, publish):
@@ -368,7 +373,8 @@ class TestPleSharedTable(CustomTestCase):
         # One copy: a write through one mapping is seen through the other.
         creator.table[5][7] = -3.0
         self.assertEqual(attacher.table[5][7].item(), -3.0)
-        self.assertEqual(sorted(os.listdir(self._dir.name)), ["t", "t.json", "t.lock"])
+        # No file holds the table, only the rendezvous.
+        self.assertEqual(sorted(os.listdir(self._dir.name)), ["t.json", "t.lock"])
 
     def test_shape_mismatch_is_refused(self):
         creator = _open_shared(self.path)
@@ -418,9 +424,7 @@ class TestPleSharedTable(CustomTestCase):
             self.assertEqual(sorted(c for c, _, _ in got), [False, True])
             self.assertEqual(len({inode for _, inode, _ in got}), 1)
             self.assertEqual(len({s for _, _, s in got}), 1)
-            self.assertEqual(
-                sorted(os.listdir(self._dir.name)), ["t", "t.json", "t.lock"]
-            )
+            self.assertEqual(sorted(os.listdir(self._dir.name)), ["t.json", "t.lock"])
 
     def test_creator_exit_before_publishing_is_reported(self):
         opened, release = self.ctx.Event(), self.ctx.Event()
@@ -436,7 +440,7 @@ class TestPleSharedTable(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "exited before"):
             attacher.finish_load()
 
-    def test_restart_after_the_creator_exited_reuses_the_table(self):
+    def test_restart_after_the_creator_exited_creates_a_new_table(self):
         opened, release = self.ctx.Event(), self.ctx.Event()
         proc = self.ctx.Process(
             target=_creator_that_exits, args=(self.path, opened, release, True)
@@ -445,14 +449,15 @@ class TestPleSharedTable(CustomTestCase):
         self.assertTrue(opened.wait(60))
         release.set()
         proc.join(timeout=60)
-        inode = os.stat(self.path).st_ino
         again = _open_shared(self.path)
-        self.assertFalse(again.creator)
+        self.assertTrue(again.creator)
+        # The exited creator's publication describes memory nobody can be handed any more.
+        self.assertFalse(os.path.exists(self.path + ".json"))
+        _fill(again.table)
         again.finish_load()
-        self.assertEqual(again.inode, inode)
-        expected = torch.empty(_SHAPE, dtype=_DTYPE)
-        _fill(expected)
-        self.assertTrue(torch.equal(again.table, expected))
+        attacher = _open_shared(self.path)
+        attacher.finish_load()
+        self.assertEqual(attacher.inode, again.inode)
 
     def test_attacher_times_out_while_the_creator_lives(self):
         creator = _open_shared(self.path)
@@ -478,6 +483,40 @@ class TestPleSharedTable(CustomTestCase):
         self.assertIsNone(make_ple_file_prefetcher(table))
         self.assertIsNone(make_ple_file_rss_trimmer(table))
 
+    def test_creator_takes_a_private_huge_tmpfs_or_says_why_not(self):
+        creator = _open_shared(self.path)
+        self.assertIn(creator.backing, ("tmpfs huge=always", "memfd"))
+        if creator.backing == "tmpfs huge=always":
+            # Its own mount, not /dev/shm (which has no huge pages on the VR200 nodes).
+            self.assertNotEqual(
+                os.fstat(creator._fd).st_dev, os.stat("/dev/shm").st_dev
+            )
+
+    def test_without_a_huge_tmpfs_the_creator_falls_back_to_a_memfd(self):
+        with (
+            mock.patch(
+                "sglang.srt.models.qwen4_exp_ple_table._HUGE_TMPFS_HELPER",
+                "raise SystemExit('unshare: Operation not permitted')",
+            ),
+            self.assertLogs("sglang.srt.models.qwen4_exp_ple_table", "WARNING") as logs,
+        ):
+            creator = _open_shared(self.path)
+        self.assertEqual(creator.backing, "memfd")
+        (warning,) = [line for line in logs.output if "KiB pages" in line]
+        self.assertIn("Operation not permitted", warning)
+        _fill(creator.table)
+        creator.finish_load()
+        attacher = _open_shared(self.path)
+        attacher.finish_load()
+        self.assertTrue(torch.equal(attacher.table, creator.table))
+
+    def test_memory_fd_has_the_requested_size(self):
+        fd, _ = _ple_shared_memory_fd(3 << 20)
+        try:
+            self.assertEqual(os.fstat(fd).st_size, 3 << 20)
+        finally:
+            os.close(fd)
+
     def test_default_name_is_per_job_and_checkpoint(self):
         with mock.patch.dict(os.environ, {"SLURM_JOB_ID": "188199"}):
             self.assertEqual(
@@ -493,6 +532,16 @@ class TestPleSharedTable(CustomTestCase):
         data[-1] ^= 1
         data[17] ^= 1
         self.assertNotEqual(before, ple_table_checksum(data))
+
+    def test_sample_digest_reads_seeded_chunks(self):
+        step = 16 << 20
+        data = torch.zeros(8 * step, dtype=torch.uint8)
+        seed = "0" * 64
+        before = ple_table_sample_digest(data, seed)
+        self.assertEqual(before, ple_table_sample_digest(data.clone(), seed))
+        # 64 draws over 8 chunks: every chunk is sampled.
+        data[5 * step + 3] = 1
+        self.assertNotEqual(before, ple_table_sample_digest(data, seed))
 
 
 @unittest.skipUnless(

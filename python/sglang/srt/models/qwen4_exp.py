@@ -1088,6 +1088,30 @@ def _gather_ple_embedding_from_pinned_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _time_ple_gather(
+    emb: "Qwen4ExpPinnedHostEmbedding", rows: int = 16384 * 16
+) -> float:
+    """Median ms of a prefill-sized gather of random rows: about 0.29 on huge pages
+    near the table on VR200, 1.19 from the far socket, 3-6 on 64 KiB pages."""
+    ids = torch.randint(
+        emb.shard_indices.org_vocab_start_index,
+        emb.shard_indices.org_vocab_end_index,
+        (rows,),
+        device=torch.cuda.current_device(),
+    )
+    out = emb.gather(ids)
+    times = []
+    for _ in range(5):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        emb.gather(ids, out=out)
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[2]
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
@@ -3314,6 +3338,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shared = getattr(ple_mod.ngram_embedding, "_shared_table", None)
             if shared is not None:
                 shared.finish_load()
+                logger.info(
+                    "PLE table: a 16K-token gather (262144 random rows) takes %.3f ms",
+                    _time_ple_gather(ple_mod.ngram_embedding),
+                )
 
         if skipped_visual_count > 0:
             logger.info(
