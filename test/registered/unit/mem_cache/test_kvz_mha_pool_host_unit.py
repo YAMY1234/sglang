@@ -420,6 +420,7 @@ class TestZstdHostPool(CustomTestCase):
         host = mock.Mock(lock=threading.Lock(), stats=collections.Counter(), fills_done=0)
         tree = self._tree(host)
         tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        host.pages_of.return_value = np.arange(4)
         req = mock.Mock(rid="r", host_hit_length=64, best_match_node=5)
         host.load_ready.return_value = False
         with mock.patch.object(kvz, "DEFER_MS", 10_000):
@@ -430,8 +431,9 @@ class TestZstdHostPool(CustomTestCase):
             host.fills_done = 1
             host.load_ready.return_value = True
             self.assertTrue(tree.kvz_load_ready(req))
-        # the hit's pages are looked up once while the request waits
-        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, 1)
+        # the hit's pages are looked up once while the request waits, again when it is ready
+        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, 2)
+        self.assertEqual(host.stats["gate_stale"], 0)
         self.assertEqual((host.stats["defer_reqs"], host.stats["defer_rounds"]), (1, 2))
         self.assertEqual(host.stats["defer_ready"], 1)
         self.assertEqual(tree._kvz_deferred, {})
@@ -450,6 +452,7 @@ class TestZstdHostPool(CustomTestCase):
         host = mock.Mock(stats=collections.Counter(), fills_done=0)
         tree = self._tree(host)
         tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        host.pages_of.return_value = np.arange(4)
         reqs = [
             mock.Mock(rid=str(i), host_hit_length=64 * (i % 4 != 1), best_match_node=i)
             for i in range(8)
@@ -471,12 +474,19 @@ class TestZstdHostPool(CustomTestCase):
             with mock.patch.object(kvz, "AHEAD", 0):
                 tree.kvz_prefetch_ahead(reqs[5:], matched)
             self.assertEqual(host.prefetch.call_count, 5)
-        # the gate takes a prefetched hit's pages as they are
+        # the gate checks a prefetched hit's pages, and before admitting looks the span up again
         host.load_ready.return_value = True
         calls = tree.tree_core.build_load_back_spec.call_count
         self.assertTrue(tree.kvz_load_ready(reqs[0]))
-        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, calls)
+        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, calls + 1)
+        self.assertEqual(host.load_ready.call_count, 1)
         self.assertNotIn("0", tree._kvz_ahead)
+        # the anchor's host span grew since the prefetch: the gate judges the new span
+        host.pages_of.return_value = np.arange(6)
+        host.load_ready.side_effect = lambda pages: len(pages) == 4
+        self.assertFalse(tree.kvz_load_ready(reqs[3]))
+        self.assertEqual(host.stats["gate_stale"], 1)
+        self.assertEqual(len(host.load_ready.call_args[0][0]), 6)
 
     def test_a_write_back_is_one_job_while_the_ring_has_room(self):
         pool = self._pool()

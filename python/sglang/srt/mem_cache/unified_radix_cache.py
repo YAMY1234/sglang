@@ -725,6 +725,7 @@ class UnifiedRadixCache(BasePrefixCache):
         held = self._kvz_deferred.get(req.rid)
         t0 = held[0] if held is not None else None
         st = kvz_host.stats
+        memo = True
         if held is not None and held[1] == node:
             if (
                 held[3] == kvz_host.fills_done
@@ -740,8 +741,17 @@ class UnifiedRadixCache(BasePrefixCache):
             else:
                 kv_xfer, _ = self.tree_core.build_load_back_spec(node)
                 pages = kvz_host.pages_of(kv_xfer.host_indices)
+                memo = False
         fills = kvz_host.fills_done
         ready = kvz_host.load_ready(pages)
+        if ready and memo:
+            # the anchor is the same, but its path's host span can have grown since
+            kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+            fresh = kvz_host.pages_of(kv_xfer.host_indices)
+            if len(fresh) != len(pages) or (fresh != pages).any():
+                st["gate_stale"] += 1
+                pages = fresh
+                ready = kvz_host.load_ready(pages)
         if not ready:
             if t0 is None:
                 t0 = now
