@@ -548,18 +548,18 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.ring_gen[slots] = self.page_gen[pages]
         self.ring_state[slots] = FILLING
         self._touch(slots)
+        cols = (
+            pages,
+            self.ring_gen[slots],
+            slots,
+            self.page_segs[pages],
+            self.page_ksize[pages],
+            self.page_vsize[pages],
+            self.page_codec[pages],
+            self.page_crc[pages],
+        )
         for i in range(0, len(pages), FILL_CHUNK_PAGES):
-            p, s = pages[i : i + FILL_CHUNK_PAGES], slots[i : i + FILL_CHUNK_PAGES]
-            job = (
-                p,
-                self.ring_gen[s].copy(),
-                s,
-                self.page_segs[p].copy(),
-                self.page_ksize[p].copy(),
-                self.page_vsize[p].copy(),
-                self.page_codec[p].copy(),
-                self.page_crc[p].copy(),
-            )
+            job = tuple(c[i : i + FILL_CHUNK_PAGES] for c in cols)
             self._decompress_q.put((prio, next(self._job_seq), job))
 
     def wait_load_ready(self, host_indices: torch.Tensor) -> torch.Tensor:
