@@ -6,8 +6,12 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cpu_ci(est_time=5, suite="stage-b-test-cpu-intel")
 
 import unittest
-from unittest.mock import MagicMock
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from sglang.srt.mem_cache import cache_residency
+from sglang.srt.mem_cache.cache_residency import SubagentEvictFirstTracker
 from sglang.srt.mem_cache.evict_policy import (
     FIFOStrategy,
     FILOStrategy,
@@ -185,6 +189,118 @@ class TestEvictionOrdering(unittest.TestCase):
         ]
         actual = [strategy.get_priority(n) for n in eviction_order]
         self.assertEqual(actual, expected)
+
+
+class TestSubagentEvictFirstTracker(unittest.TestCase):
+    """Host evict-first marks of sub-agent sessions (S6 F2 and S12 F2idle)."""
+
+    def _tracker(self, first_prompt_max, idle_s):
+        for name, value in (
+            ("_S6_SUBAGENT_FIRST_PROMPT_MAX", first_prompt_max),
+            ("_S12_SUBAGENT_IDLE_MARK_S", idle_s),
+        ):
+            p = patch.object(cache_residency, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.marked = []
+        self.now = 0.0
+        self.counts = Counter()
+        tracker = SubagentEvictFirstTracker(
+            mark_host_evict_first=lambda ids: self.marked.append(list(ids))
+            or len(ids),
+            counts=self.counts,
+            note_once=lambda *args: None,
+        )
+        tracker._clock = lambda: self.now
+        self.rid = 0
+        return tracker
+
+    def _turn(self, tracker, session, parent, isl, node, t_admit, t_release):
+        self.rid += 1
+        req = SimpleNamespace(
+            rid=f"r{self.rid}",
+            session_id=session,
+            parent_session_id=parent,
+            origin_input_ids=[0] * isl,
+            last_node=None,
+        )
+        self.now = t_admit
+        tracker.on_admit(req)
+        if t_release is not None:
+            self.now = t_release
+            req.last_node = node
+            tracker.on_release(req)
+        return req
+
+    def _poll(self, tracker, t):
+        self._turn(tracker, "other", None, 10, None, t, None)
+
+    def test_idle_mark_after_idle_window(self):
+        tracker = self._tracker(32768, 30.0)
+        self._turn(tracker, "main", None, 50000, 1, 0.0, 5.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 6.0, 10.0)
+        self.assertEqual(self.marked, [])  # no mark at release
+        self._poll(tracker, 39.9)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 40.0)
+        self.assertEqual(self.marked, [[7]])
+        self.assertEqual(self.counts["s12_idle_children"], 1)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [[7]])  # marked once
+
+    def test_short_gap_turn_keeps_path(self):
+        tracker = self._tracker(32768, 30.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
+        # Next turn arrives 15 s later and runs past the first due time (40 s).
+        req = self._turn(tracker, "sub", "main", 1200, None, 25.0, None)
+        self._poll(tracker, 41.0)
+        self.assertEqual(self.marked, [])
+        self.assertEqual(self.counts["s12_idle_busy"], 1)
+        self.now = 45.0
+        req.last_node = 8
+        tracker.on_release(req)
+        self._poll(tracker, 74.0)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 75.0)
+        self.assertEqual(self.marked, [[7, 8]])
+
+    def test_release_rearms_idle_window(self):
+        tracker = self._tracker(32768, 30.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
+        self._turn(tracker, "sub", "main", 1100, 8, 20.0, 25.0)
+        self._poll(tracker, 41.0)
+        self.assertEqual(self.marked, [])
+        self._poll(tracker, 55.0)
+        self.assertEqual(self.marked, [[7, 8]])
+
+    def test_long_first_prompt_keeps_parent_rule(self):
+        tracker = self._tracker(32768, 30.0)
+        self._turn(tracker, "flat", "main", 40000, 9, 0.0, 10.0)
+        self._turn(tracker, "flat", "main", 1000, 10, 15.0, 20.0)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [])
+        # The parent's next request still demotes its finished children.
+        self._turn(tracker, "main", None, 60000, None, 101.0, None)
+        self.assertEqual(self.marked, [[9, 10]])
+
+    def test_parent_demote_after_idle_mark_is_empty(self):
+        tracker = self._tracker(32768, 30.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
+        self._poll(tracker, 40.0)
+        self._turn(tracker, "main", None, 60000, None, 50.0, None)
+        self.assertEqual(self.marked, [[7]])
+
+    def test_zero_idle_marks_at_release(self):
+        tracker = self._tracker(32768, 0.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
+        self.assertEqual(self.marked, [[7]])
+        self.assertEqual(self.counts["s6_release_marks"], 1)
+
+    def test_off_by_default(self):
+        tracker = self._tracker(0, 30.0)
+        self._turn(tracker, "sub", "main", 1000, 7, 0.0, 10.0)
+        self._poll(tracker, 100.0)
+        self.assertEqual(self.marked, [])
 
 
 if __name__ == "__main__":
