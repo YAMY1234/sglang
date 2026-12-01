@@ -112,7 +112,7 @@ def _create():
         try:
             wq_type = _find(RT, "WORKQUEUE_CONFIG")
             wq = _cu_check(cu.cuDeviceGetDevResource(cudev, wq_type))
-            scope_enum = getattr(cu, "CUdevWorkqueueConfigScope", None) or getattr(cu, "CUdevWorkqueueConfigScope_enum", None)
+            scope_enum = next(getattr(cu, n) for n in dir(cu) if "WorkqueueConfigScope" in n)
             bal = _find(scope_enum, "BALANCED")
             wq.wqConfig.sharingScope = bal
             wq.wqConfig.wqConcurrencyLimit = _WQ_LIMIT
@@ -149,7 +149,7 @@ def new_stream(lane: str, priority: int = 0):
     if not S.created:
         _create()
     flags = _find(cu.CUstream_flags, "NON_BLOCKING")
-    h = _cu_check(cu.cuGreenCtxStreamCreate(S.gctx[lane], flags, int(priority)))
+    h = _cu_check(cu.cuGreenCtxStreamCreate(S.gctx[lane], int(flags), int(priority)))
     s = torch.cuda.ExternalStream(stream_ptr=int(h), device=torch.device("cuda", S.device))
     lsm = getattr(S, "lane_sm", None)
     if lsm is not None:
@@ -439,15 +439,28 @@ _SKIP_KEYS = {"_parameters", "_buffers", "_modules", "_forward_hooks", "_forward
               "_state_dict_hooks", "_load_state_dict_pre_hooks", "_non_persistent_buffers_set", "training"}
 
 
+# Objects whose per-forward attributes are learned: model modules, attention / linear-attention backends and their
+# helpers, graph runners. Never memory pools / allocators / caches / controllers: lane A's allocations must survive.
+_LEARN_NAME = ("Backend", "Indexer", "Metadata", "Runner", "Attn", "Attention", "Sparse", "Qsa", "QSA", "Gdn", "GDN", "Ple",
+               "PLE", "Mamba", "Hc", "HC")
+_LEARN_NOT = ("Pool", "Allocator", "Cache", "Controller", "Band", "Chain", "Tree", "Storage", "Coordinator", "Router",
+              "Manager", "Ring", "Batch", "Req", "Output", "Event", "Stream")
+_LEARN_MODS = ("sglang.srt.layers", "sglang.srt.models", "sglang.srt.model_executor")
+
+
 def _candidate(v) -> bool:
+    import torch
+
     t = type(v)
     m = getattr(t, "__module__", "") or ""
-    if not m.startswith("sglang"):
+    if not m.startswith("sglang") or not hasattr(v, "__dict__"):
         return False
+    if isinstance(v, torch.nn.Module):
+        return True
     n = t.__name__
-    if n in ("ForwardBatch", "ScheduleBatch", "Req", "ModelWorkerBatch", "LogitsProcessorOutput"):
+    if any(x in n for x in _LEARN_NOT):
         return False
-    return hasattr(v, "__dict__")
+    return any(x in n for x in _LEARN_NAME)
 
 
 def _scan(roots, max_objs: int = 40000):
@@ -475,7 +488,7 @@ def _scan(roots, max_objs: int = 40000):
                 stack.extend(x for x in v.values() if _candidate(x))
     mods = {}
     for name, mod in list(sys.modules.items()):
-        if not name.startswith("sglang.srt") or mod is None:
+        if not name.startswith(_LEARN_MODS) or mod is None:
             continue
         d = getattr(mod, "__dict__", None)
         if d is None:

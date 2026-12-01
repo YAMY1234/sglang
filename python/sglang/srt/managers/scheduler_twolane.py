@@ -111,6 +111,19 @@ def _setup(self):
         return orig_freed(self_, free_len_before=free_len_before)
 
     G.freed = freed
+
+    # A prefill joins the decode's pending mamba commit (stock: same stream, so the next decode round needs no join of
+    # its own). Two lanes: the join would stall lane B by up to a round AND clear the flag lane A's next round joins on.
+    from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
+
+    orig_join = EaglePostVerifyGraphs.join
+
+    def pv_join(self_):
+        if L.current_lane() == "B":
+            return
+        return orig_join(self_)
+
+    EaglePostVerifyGraphs.join = pv_join
     logger.info("S9b two-lane scheduler loop: lanes %s", L.S.sm or L._SMS)
 
 
