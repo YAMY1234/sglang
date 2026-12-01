@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     SWAPrefillBudget,
     estimate_swa_kv_tokens,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context
@@ -353,28 +354,41 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_memory_cut_continuation_stays_page_aligned(self):
         # A continuation cut by the remaining KV must end on a page: the next
-        # chunk's prefix must cover whole sparse-attention key groups.
+        # chunk's prefix must cover whole sparse-attention key groups. Under a
+        # page only QSA needs that, at its compress ratio.
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
-        for available, rest, extend_len in (
-            (1000, 4096, 960),  # under the chunk budget, off the page grid
-            (40, 4096, 40),  # under one page: rounding up would overrun the KV
-            (300, 300, 300),  # covers the rest of the prompt
-            (1000, 300, 300),
-            (32768, 4096, 1024),  # ample memory: the chunk budget
+        qsa_pool = MagicMock(spec=QSATokenToKVPool, qsa_compress_ratio=4)
+        for qsa, available, rest, extend_len in (
+            (False, 1000, 4096, 960),  # under the chunk budget, off the page grid
+            (True, 1000, 4096, 960),
+            (False, 42, 4096, 42),  # under one page: rounding up would overrun
+            (True, 42, 4096, 40),  # QSA floors it to a key group
+            (True, 3, 4096, None),  # no whole key group: not scheduled this round
+            (False, 300, 300, 300),  # covers the rest of the prompt
+            (True, 1000, 300, 300),
+            (False, 32768, 4096, 1024),  # ample memory: the chunk budget
         ):
-            with self.subTest(available=available, rest=rest):
+            with self.subTest(qsa=qsa, available=available, rest=rest):
+                self.mock_token_allocator.get_kvcache.return_value = (
+                    qsa_pool if qsa else MagicMock()
+                )
                 self.mock_token_allocator.available_size.return_value = available
                 adder = self.create_adder(
                     self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
                 )
-                req = self.create_shared_req(f"cut-{available}-{rest}")
+                req = self.create_shared_req(f"cut-{qsa}-{available}-{rest}")
                 req.prefix_len = 1024
                 req.kv = SimpleNamespace(req_pool_idx=0)
                 req.full_untruncated_fill_ids = list(range(1024 + rest))
-                truncated = rest > extend_len
+                truncated = extend_len != rest
                 self.assertIs(adder.add_chunked_req(req), req if truncated else None)
-                self.assertEqual(req.extend_len, extend_len)
+                if extend_len is None:
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertIsNone(req.extend_end)
+                    self.assertEqual(adder.memory_budget.total_offset, 0)
+                else:
+                    self.assertEqual(req.extend_len, extend_len)
 
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an

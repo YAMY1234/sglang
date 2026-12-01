@@ -59,6 +59,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
@@ -688,6 +689,18 @@ def mamba_prefill_chunk_grid() -> int:
     return mamba_cache_chunk_size()
 
 
+def qsa_key_group_size(allocator) -> int:
+    """Key group a QSA chunk's prefix must land on, or 1 for other models.
+
+    The sparse-attention write plan asserts that every prefix is a whole
+    number of compressed key groups, i.e. a multiple of the compress ratio.
+    """
+    kvcache = allocator.get_kvcache()
+    if isinstance(kvcache, QSATokenToKVPool):
+        return kvcache.qsa_compress_ratio
+    return 1
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -714,6 +727,8 @@ class PrefillAdder:
         # Without DCP the prefix-relative depth rule already donates, and
         # rounding would only shorten the chunk.
         self.mamba_chunk_grid = mamba_prefill_chunk_grid()
+        # QSA needs whole key groups even when a cut is too short for a page.
+        self.qsa_key_group = qsa_key_group_size(token_to_kv_pool_allocator)
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -1231,6 +1246,12 @@ class PrefillAdder:
             # A cut made by the remaining KV must land on a page like any other
             # cut: the sparse-attention write plan needs whole key groups.
             _rem_tokens = _rem_tokens // self.page_size * self.page_size
+        elif cand_extend_input_len > _rem_tokens and self.qsa_key_group > 1:
+            # Under a page only QSA needs alignment; without one whole key
+            # group, wait for decode to free KV.
+            _rem_tokens = _rem_tokens // self.qsa_key_group * self.qsa_key_group
+            if _rem_tokens == 0:
+                return req
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
