@@ -1,13 +1,14 @@
-"""Compressed MHA host (L2) KV pool (``SGLANG_HICACHE_KVZ_HOST=zstd``, see
+"""Compressed MHA host (L2) KV pool (``SGLANG_HICACHE_KVZ_HOST=zstd`` / ``rans``, see
 ``sglang.srt.mem_cache.hicache_kvz_host``).
 
 - Logical slots: the stock allocator over ``page_num`` pages; the tree, the controller and the
   index host pool (which shares the slot ids) see an ordinary host pool.
 - Pinned ring: ``kv_buffer`` holds ``RING_PAGES`` whole pages in the stock ``page_first``
   geometry, so the stock staged write-back and per-layer load kernels run on ring token ids.
-- Arena: anonymous memory cut into fixed segments; a page's blob (K frame, then V frame) lives in
-  the segments of its row of ``page_segs``. ``alloc`` reserves a page's raw size in segments and
-  the compression returns what the blob does not use, so ``available_size`` is
+- Arena: anonymous memory cut into fixed segments; a page's blob (K frame, then V frame, or one
+  rANS blob once the tables are trained) lives in the segments of its row of ``page_segs``.
+  ``alloc`` reserves a page's raw size in segments and the compression returns what the blob
+  does not use, so ``available_size`` is
   min(free slots, free segments // segments per page * page_size).
 - Page states: FREE, RESERVED (allocated, not written), IN_RING (written into a dirty ring page,
   owned by a compression job), COMPRESSED. Ring page s holds a valid copy of logical page p while
@@ -39,7 +40,14 @@ import torch
 from sglang.srt.mem_cache import hicache_kvz_host as kvz
 from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
 from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
-from sglang.srt.mem_cache.pool_host.kvz_codec import PageCodec, zstd_version
+from sglang.srt.mem_cache.pool_host.kvz_codec import (
+    CODEC_RANS,
+    CODEC_RAW,
+    PageCodec,
+    RansTables,
+    rans_bits,
+    zstd_version,
+)
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.utils import get_device_module
 
@@ -60,6 +68,9 @@ LOAD, DEFERRED = 0, 1
 # Pages per decompression batch call: a load queued behind a running deferred batch waits
 # for at most this many pages (~6 ms on 16 threads).
 FILL_CHUNK_PAGES = 128
+# rANS: pages per decompression thread in a batch call (the decoder reuses each context's table
+# across a thread's pages: 16 pages run ~1.5x as fast as 4), ~22 ms per call.
+RANS_FILL_GROUP = 16
 
 
 class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
@@ -87,7 +98,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 f"SGLANG_HICACHE_KVZ_RING_PAGES={self.ring_pages}: needs >= {2 * WRITE_RESERVE_PAGES}"
             )
         self._codec_c = PageCodec(kvz.THREADS, kvz.LEVEL)
-        self._codec_d = PageCodec(kvz.THREADS, kvz.LEVEL)
+        self._codec_d = PageCodec(kvz.DECODE_THREADS, kvz.LEVEL)
         super().__init__(
             buffer_info,
             host_to_device_ratio,
@@ -118,7 +129,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         kvz.log_once(
             "host_pool",
             "%d logical KV tokens (%d pages of %d B), ring %d pages %.2f GB pinned, arena %d x %d KB "
-            "segments %.2f GB (ratio cap %.3g), libzstd %s level %d, %d threads per direction%s",
+            "segments %.2f GB (ratio cap %.3g), %s, libzstd %s level %d, %d / %d compression / "
+            "decompression threads%s",
             self.size,
             self.page_num,
             2 * self.frame_bytes,
@@ -128,9 +140,16 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             self.seg_bytes // 1024,
             self.arena_bytes / 1e9,
             self.ratio_cap,
+            (
+                f"rANS {rans_bits()}-bit tables {self.table_bytes / 1e9:.2f} GB, "
+                f"{self._rans.lanes} lanes, trained on the first {kvz.RANS_TRAIN_PAGES} pages"
+                if self._rans
+                else "zstd"
+            ),
             zstd_version(),
             kvz.LEVEL,
             kvz.THREADS,
+            kvz.DECODE_THREADS,
             ", CRC32C verify" if self.verify else "",
         )
 
@@ -144,6 +163,10 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         self.arena_bytes = self.n_seg * self.seg_bytes
         self.ring_bytes = self.ring_pages * 2 * self.frame_bytes
         self.meta_bytes = self.page_num * (self.max_seg * 4 + kvz.PAGE_META_BYTES)
+        self._rans = (
+            RansTables(self.frame_bytes, self.page_size) if kvz.RANS else None
+        )
+        self.table_bytes = RansTables.nbytes(self._rans.nctx) if self._rans else 0
         requested = self.physical_bytes()
         available = host_memory_budget_bytes(requested)
         if requested > available:
@@ -167,12 +190,13 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         )
 
     def physical_bytes(self) -> int:
-        return self.ring_bytes + self.arena_bytes + self.meta_bytes
+        return self.ring_bytes + self.arena_bytes + self.meta_bytes + self.table_bytes
 
     def host_bytes_detail(self) -> str:
         return (
             f"ring {self.ring_bytes / 1e9:.3f} GB pinned + arena {self.arena_bytes / 1e9:.3f} GB + "
-            f"metadata {self.meta_bytes / 1e9:.3f} GB for {self.size} logical tokens"
+            f"metadata {self.meta_bytes / 1e9:.3f} GB + rANS tables "
+            f"{self.table_bytes / 1e9:.3f} GB for {self.size} logical tokens"
         )
 
     def init_kv_buffer(self):
@@ -410,6 +434,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             n = len(pages)
             ks, vs = np.zeros(n, np.int32), np.zeros(n, np.int32)
             codec, crc = np.zeros(n, np.int8), np.zeros(n, np.uint32)
+            rans = self._rans
             t0 = time.perf_counter()
             bad = self._codec_c.compress(
                 self._ring_k[slots],
@@ -422,8 +447,12 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 vs,
                 codec,
                 crc if self.verify else None,
+                rans if rans and rans.fc is not None else None,
             )
             dt = time.perf_counter() - t0
+            if rans and rans.fc is None:
+                # the ring pages stay DIRTY, so unchanged, until this batch is marked CLEAN
+                self._train(rans, slots)
             with self.lock:
                 if bad.any():
                     self._error = (
@@ -447,12 +476,25 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 st["raw_bytes"] += 2 * self.frame_bytes * len(p)
                 st["stored_bytes"] += int((ks[fresh] + vs[fresh]).sum())
                 st["segment_bytes"] += int(used[fresh].sum()) * self.seg_bytes
-                st["raw_pages"] += int(np.count_nonzero(codec[fresh] == 0))
+                st["raw_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RAW))
+                st["rans_pages"] += int(np.count_nonzero(codec[fresh] == CODEC_RANS))
                 r = 2 * self.frame_bytes / (ks[fresh] + vs[fresh])
                 at = (self._n_ratios + np.arange(len(r))) % len(self._ratios)
                 self._ratios[at] = r
                 self._n_ratios += len(r)
                 self._cv.notify_all()
+
+    def _train(self, rans: RansTables, slots: np.ndarray) -> None:
+        t0 = time.perf_counter()
+        rans.count(self._codec_c, self._ring_k[slots], self._ring_v[slots])
+        if rans.pages >= kvz.RANS_TRAIN_PAGES:
+            rans.build()
+            kvz.log_once(
+                "rans",
+                "tables built from %d pages in %.2f s; later pages are coded with them",
+                rans.pages,
+                time.perf_counter() - t0,
+            )
 
     # ------------------------------------------------------------ load-back
     def prepare_load(self, host_indices: torch.Tensor) -> bool:
@@ -608,16 +650,20 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 self._log_stats()
 
     def _decompress_jobs(self) -> list:
-        """Up to FILL_CHUNK_PAGES pages, in priority order; the rest of a fill goes back
-        under its own (priority, sequence), so a load queued meanwhile still goes first."""
+        """Up to FILL_CHUNK_PAGES pages (rANS: RANS_FILL_GROUP per decompression thread), in
+        priority order; the rest of a fill goes back under its own (priority, sequence), so a
+        load queued meanwhile still goes first."""
+        chunk = (
+            RANS_FILL_GROUP * self._codec_d.threads if self._rans else FILL_CHUNK_PAGES
+        )
         items, n = [], 0
-        while n < FILL_CHUNK_PAGES:
+        while n < chunk:
             try:
                 item = self._decompress_q.get_nowait() if items else self._decompress_q.get()
             except queue.Empty:
                 break
             prio, seq, job = item
-            room = FILL_CHUNK_PAGES - n
+            room = chunk - n
             if len(job[0]) > room:
                 self._decompress_q.put((prio, seq, tuple(c[room:] for c in job)))
                 job = tuple(c[:room] for c in job)
@@ -645,6 +691,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 vs,
                 codec,
                 crc if self.verify else None,
+                self._rans if self._rans and self._rans.dt is not None else None,
             )
             dt = time.perf_counter() - t0
             with self.lock:
@@ -670,8 +717,8 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             "HICACHE_KVZ stats: loads %d ops %d pages (%d already in the ring, %d ops refused); "
             "wait_load_ready %d calls %.1f ms total %.2f ms max; load slot waits %d %.1f ms; writes %d "
             "pages, back-pressure %d waits %.1f ms; compressed %d pages at %.2f GB/s, ratio %.4f, "
-            "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw; decompressed "
-            "%d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
+            "%.4f with segment waste, per page p5 %.4f p50 %.4f min %.4f, %d stored raw, %d rANS; "
+            "decompressed %d pages at %.2f GB/s; prefetch %d calls %d pages (%d clipped); admission deferred %d reqs "
             "%d rounds, %d ready %d timed out, %.1f ms total; ring copies evicted %d; free segments "
             "%d of %d; ring pinned %d of %d",
             st["load_ops"],
@@ -694,6 +741,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             float(np.percentile(r, 50)),
             float(r.min()),
             st["raw_pages"],
+            st["rans_pages"],
             st["decompress_pages"],
             st["decompress_pages"] * page_gb / max(st["decompress_us"], 1),
             st["prefetch_calls"],

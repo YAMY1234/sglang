@@ -1,6 +1,6 @@
-"""Unit tests for the zstd-compressed MHA host pool: pages must come back byte-exact
-through the pinned ring and the segment arena under any interleaving of alloc,
-write-back, free and load, with compression lagging behind the writes."""
+"""Unit tests for the compressed MHA host pool (zstd, and rANS after its training pages): pages
+must come back byte-exact through the pinned ring and the segment arena under any interleaving
+of alloc, write-back, free and load, with compression lagging behind the writes."""
 
 import collections
 import random
@@ -16,6 +16,7 @@ import torch
 from sglang.srt.mem_cache import hicache_kvz_host as kvz
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import mha_kvz
+from sglang.srt.mem_cache.pool_host.kvz_codec import CODEC_RANS
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mha_kvz import MHATokenToKVPoolZstdHost
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -69,6 +70,8 @@ def _tokens(pages):
 
 
 class TestZstdHostPool(CustomTestCase):
+    SHARES_GB = (0.002, 0.0123, 0.05)
+
     def setUp(self):
         self.device_pool = MHATokenToKVPool(
             size=DEVICE_PAGES * PAGE_SIZE,
@@ -86,7 +89,12 @@ class TestZstdHostPool(CustomTestCase):
         self.event_delay = 0.002
         patches = [
             mock.patch.multiple(
-                kvz, RING_PAGES=RING_PAGES, SEGMENT_BYTES=64, THREADS=4, VERIFY=False
+                kvz,
+                RING_PAGES=RING_PAGES,
+                SEGMENT_BYTES=64,
+                THREADS=4,
+                DECODE_THREADS=4,
+                VERIFY=False,
             ),
             mock.patch.object(mha_kvz, "FILL_CHUNK_PAGES", 8),
             mock.patch.object(
@@ -230,6 +238,8 @@ class TestZstdHostPool(CustomTestCase):
         self.assertGreater(pool.stats["ring_evicted_copies"], 0)
         self.assertGreater(pool.stats["raw_pages"], 0)
         self.assertLess(pool.stats["raw_pages"], pool.stats["compress_pages"])
+        if kvz.RANS:
+            self.assertGreater(pool.stats["rans_pages"], 0)
 
     def test_free_of_an_in_ring_page(self):
         self.event_delay = None
@@ -521,7 +531,7 @@ class TestZstdHostPool(CustomTestCase):
         index_bytes = 13
         meta_bytes = kvz.segments_per_page(PAGE_SIZE * token_bytes) * 4
         meta_bytes += kvz.PAGE_META_BYTES
-        for share_gb in (0.002, 0.0123, 0.05):
+        for share_gb in self.SHARES_GB:
             host_gb = kvz.size_host_tier(
                 kv_share_gb=share_gb,
                 kv_bytes_per_token=token_bytes,
@@ -549,22 +559,52 @@ class TestZstdHostPool(CustomTestCase):
             )
             self.assertGreater(side, share_gb * 1e9 - 4 * page_cost)
 
+    def _coded_pages(self, pool, ref, n):
+        """n compressed pages of two-bit noise."""
+        pages = self._write(pool, n, ref, kind="low")
+        self._drain(pool)
+        return pages
+
     def test_verify_flags_a_corrupted_page(self):
         with mock.patch.object(kvz, "VERIFY", True):
             pool = self._pool()
         ref = {}
-        pages = self._write(pool, 4, ref, kind="low")
-        self._drain(pool)
+        pages = self._coded_pages(pool, ref, 4)
         with pool.lock:
             pool.page_ring[pages] = -1
             pool.arena[pool.page_segs[pages[2], 0] * pool.seg_bytes + 7] ^= 0xFF
         self.assertTrue(pool.prepare_load(_tokens(pages)))
-        # A flipped byte either breaks the zstd frame or decodes to wrong bytes.
+        # A flipped byte either breaks the zstd frame / rANS lane or decodes to wrong bytes.
         with self.assertRaisesRegex(
             RuntimeError,
             r"failed on (1 pages, CRC mismatch on 0|0 pages, CRC mismatch on 1)",
         ):
             pool.wait_load_ready(_tokens(pages))
+
+
+class TestRansHostPool(TestZstdHostPool):
+    """The same with SGLANG_HICACHE_KVZ_HOST=rans: the first TRAIN pages are stored as zstd
+    while their bytes train the tables, later ones as rANS (or raw)."""
+
+    TRAIN = 32
+    # the tables alone take 3.5 MB at this geometry
+    SHARES_GB = (0.01, 0.0123, 0.05)
+
+    def setUp(self):
+        super().setUp()
+        for p in (
+            mock.patch.multiple(kvz, RANS=True, RANS_TRAIN_PAGES=self.TRAIN),
+            mock.patch.object(mha_kvz, "RANS_FILL_GROUP", 2),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _coded_pages(self, pool, ref, n):
+        self._write(pool, self.TRAIN, ref, kind="low")
+        self._drain(pool)
+        pages = super()._coded_pages(pool, ref, n)
+        self.assertTrue((pool.page_codec[pages] == CODEC_RANS).all())
+        return pages
 
 
 if __name__ == "__main__":
