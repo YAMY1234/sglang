@@ -179,9 +179,8 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                            recv_reqs,
-                            async_send=True,
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(
+                            recv_reqs
                         )
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     plan = self.get_next_batch_to_run(
@@ -490,9 +489,7 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
-                    )
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     if not release_relay:
                         send_transfer_work = self._pp_send_pyobj_to_next_stage(
                             transferred_rids, async_send=True
@@ -679,9 +676,7 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
-                    )
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     send_retract_work = self._pp_send_pyobj_to_next_stage(
                         retract_rids, async_send=True
                     )
@@ -1286,6 +1281,10 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
+    def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List):
+        """Send this iteration's request list on; plugins hook this name."""
+        return self._pp_send_pyobj_to_next_stage(recv_reqs, async_send=True)
+
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
