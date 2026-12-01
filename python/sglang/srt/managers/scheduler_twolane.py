@@ -63,7 +63,10 @@ def _setup(self):
         for n in ("A", "B")
     }
     self._tl_handoff = []  # (prefill batch, [events], t_enqueue)
-    self._tl_pf_inflight = None  # (batch, batch.copy(), result)
+    self._tl_pf_q = deque()  # in-flight prefill batches: (batch, batch.copy(), result)
+    # Like the stock overlap loop with consecutive prefills: the next prefill batch is planned and launched while the
+    # previous one runs, so lane B has no host gap between batches.
+    self._tl_pf_depth = int(os.environ.get("SGLANG_S9_PF_DEPTH", "2"))
     self._tl_dec_freed = False
     self._tl_last_A_ev = None
     self._tl_instr = L.LaneInstr(os.environ.get("SGLANG_S9_LANE_INSTR_OUT") or os.environ.get("H2_INSTR_OUT"))
@@ -294,7 +297,7 @@ def _pf_launch(self, batch):
     result = self.run_batch(batch)
     self._apply_war_barrier()
     self._tl_instr.end(tok, fwd, "B", batch)
-    self._tl_pf_inflight = (batch, batch.copy(), result)
+    self._tl_pf_q.append((batch, batch.copy(), result))
     self.launch_batch_sample_if_needed(result, batch)
     self.last_batch = batch
     if getattr(self, "_s10_gate", None) is not None:
@@ -321,16 +324,15 @@ def _pf_process(self, batch, cp, result):
 
 def _prefill_service(self) -> bool:
     did = False
-    inf = self._tl_pf_inflight
-    if inf is not None:
-        if not _done((inf[1], inf[2])):
-            return False
+    q = self._tl_pf_q
+    while q and _done((q[0][1], q[0][2])):
         t0 = time.perf_counter()
         with _LaneScope(self, "B"):
-            _pf_process(self, *inf)
-        self._tl_pf_inflight = None
+            _pf_process(self, *q.popleft())
         self._tl_host["pf_proc"] += time.perf_counter() - t0
         did = True
+    if len(q) >= self._tl_pf_depth:
+        return did
     t0 = time.perf_counter()
     with _LaneScope(self, "B"):
         batch = _pf_plan(self)
@@ -371,7 +373,7 @@ def event_loop_twolane(self):
         busy |= _prefill_service(self)
         instr.harvest()
         _stats(self)
-        idle = (self._tl_pf_inflight is None and not _dec_has_work(self)
+        idle = (not self._tl_pf_q and not _dec_has_work(self)
                 and not self._tl_ls["A"]["result_queue"] and not self.waiting_queue and self.chunked_req is None)
         if idle:
             post_verify_late_join.sync("idle_pass")
