@@ -337,7 +337,9 @@ class TestZstdHostPool(CustomTestCase):
         with mock.patch.object(pool._codec_d, "decompress", held):
             self.assertFalse(pool.load_ready(_tokens(cold)))
             self.assertEqual(pool.stats["prefetch_pages"], 32)
-            self.assertTrue((pool.page_state[cold] == mha_kvz.IN_RING).all())
+            self.assertTrue(
+                (pool.ring_state[pool.page_ring[cold]] == mha_kvz.FILLING).all()
+            )
             self.assertFalse(pool.load_ready(_tokens(cold)))
             self.assertEqual(pool.stats["prefetch_pages"], 32)
             gate.set()
