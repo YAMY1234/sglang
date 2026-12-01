@@ -475,6 +475,156 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _hist_quantile(hist: List[int], n: int, q: float) -> int:
+    k = min(n - 1, max(0, int(round(q * (n - 1)))))
+    for i, c in enumerate(hist):
+        k -= c
+        if k < 0:
+            return i
+    return len(hist) - 1
+
+
+class MemGatedPrefillAdmission:
+    """Admit prefill while device KV usage is below a threshold, instead of every
+    --prefill-decode-interval decode rounds (SGLANG_S10_MEM_GATE=1; the interval and
+    its min-bs are then unused). After max_consec_prefill back-to-back prefill batches
+    the next min_decode_rounds rounds are decode. Decisions read device KV usage, the
+    queue and the running batch size only, never output lengths. SGLANG_S10_STATS=1
+    logs the same window stats for the stock interval."""
+
+    _USAGE_BINS = 101  # 0.01-wide bins
+    _BS_BINS = 513
+
+    def __init__(
+        self,
+        *,
+        gate: bool,
+        threshold: float,
+        max_consec_prefill: int,
+        min_decode_rounds: int,
+        log_interval_s: float,
+        usage_fn: Callable[[], float],
+        log_enabled: bool = True,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.gate = gate
+        self.threshold = threshold
+        self.max_consec_prefill = max_consec_prefill
+        self.min_decode_rounds = min_decode_rounds
+        self.log_interval_s = log_interval_s
+        self.usage_fn = usage_fn
+        self.log_enabled = log_enabled
+        self.clock = clock
+        self._consec = 0
+        self._decode_owed = 0
+        self._usage: Optional[float] = None  # read by this step's gate decision
+        self.totals = {"prefill": 0, "decode": 0, "blocked": 0, "guard": 0}
+        self._reset_window(clock())
+
+    @classmethod
+    def from_env(
+        cls, usage_fn: Callable[[], float], log_enabled: bool
+    ) -> Optional["MemGatedPrefillAdmission"]:
+        gate = get_bool_env_var("SGLANG_S10_MEM_GATE")
+        if not (gate or get_bool_env_var("SGLANG_S10_STATS")):
+            return None
+        env = os.environ.get
+        return cls(
+            gate=gate,
+            threshold=float(env("SGLANG_S10_MEM_GATE_USAGE", "0.9")),
+            max_consec_prefill=int(env("SGLANG_S10_MEM_GATE_MAX_CONSEC_PREFILL", "2")),
+            min_decode_rounds=int(env("SGLANG_S10_MEM_GATE_MIN_DECODE_ROUNDS", "1")),
+            log_interval_s=float(env("SGLANG_S10_STATS_INTERVAL_S", "300")),
+            usage_fn=usage_fn,
+            log_enabled=log_enabled,
+        )
+
+    def _reset_window(self, now: float) -> None:
+        self._win_start = now
+        self._win = {"prefill": 0, "decode": 0, "blocked": 0, "guard": 0}
+        self._bs_hist = [0] * self._BS_BINS
+        self._usage_hist = [0] * self._USAGE_BINS
+        self._usage_sum = 0.0
+        self._usage_max = 0.0
+        self._queue_sum = 0
+        self._steps = 0
+        self._max_streak = 0
+
+    def should_defer(self, running_bs: int, has_pending: bool) -> bool:
+        self._usage = None
+        if running_bs == 0:
+            # No decode to protect, and nothing running will free memory.
+            self._decode_owed = 0
+            return False
+        if self._decode_owed > 0:
+            self._decode_owed -= 1
+            self._win["guard"] += 1
+            return True
+        if not has_pending:
+            return False
+        self._usage = self.usage_fn()
+        if self._usage >= self.threshold:
+            self._win["blocked"] += 1
+            return True
+        return False
+
+    def on_batch(self, is_extend: bool, is_decode: bool, bs: int, queue_len: int) -> None:
+        if not (is_extend or is_decode):
+            return
+        usage = self._usage if self._usage is not None else self.usage_fn()
+        self._usage = None
+        self._steps += 1
+        self._usage_hist[min(self._USAGE_BINS - 1, max(0, int(usage * 100 + 1e-9)))] += 1
+        self._usage_sum += usage
+        self._usage_max = max(self._usage_max, usage)
+        self._queue_sum += queue_len
+        if is_extend:
+            self._win["prefill"] += 1
+            self._consec += 1
+            self._max_streak = max(self._max_streak, self._consec)
+            if self.gate and 0 < self.max_consec_prefill <= self._consec:
+                self._decode_owed = self.min_decode_rounds
+                self._consec = 0
+        else:
+            self._win["decode"] += 1
+            self._consec = 0
+            self._bs_hist[min(self._BS_BINS - 1, bs)] += 1
+        now = self.clock()
+        if now - self._win_start >= self.log_interval_s:
+            self._log_window(now)
+
+    def window_stats(self, now: float) -> Dict[str, Any]:
+        w = self._win
+        nd, n = w["decode"], self._steps
+        bs = [_hist_quantile(self._bs_hist, nd, q) for q in (0.1, 0.5, 0.9)] if nd else []
+        us = [_hist_quantile(self._usage_hist, n, q) / 100 for q in (0.5, 0.9, 0.99)] if n else []
+        return {
+            "gate": self.gate,
+            "secs": round(now - self._win_start, 1),
+            **w,
+            "eff_pdi": round(nd / w["prefill"], 2) if w["prefill"] else None,
+            "bs_mean": round(sum(i * c for i, c in enumerate(self._bs_hist)) / nd, 1) if nd else None,
+            "bs_p10_p50_p90": bs,
+            "bs_max": max((i for i, c in enumerate(self._bs_hist) if c), default=None),
+            "usage_mean": round(self._usage_sum / n, 3) if n else None,
+            "usage_p50_p90_p99": us,
+            "usage_max": round(self._usage_max, 3),
+            "queue_mean": round(self._queue_sum / n, 1) if n else None,
+            "max_prefill_streak": self._max_streak,
+        }
+
+    def _log_window(self, now: float) -> None:
+        stats = self.window_stats(now)
+        for k, v in self._win.items():
+            self.totals[k] += v
+        if self.log_enabled:
+            logger.info(
+                f"[S10] thr={self.threshold} consec={self.max_consec_prefill}/"
+                f"{self.min_decode_rounds} window={stats} totals={self.totals}"
+            )
+        self._reset_window(now)
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -496,6 +646,8 @@ class Scheduler(
     _deferred_responses: Optional[Dict[str, Tuple[Req, ResponseCompletion]]] = None
     # SGLANG_PERFLL_STEP5A_SEQ_LENS (init_overlap); a class default for harnesses without it
     _perfll_staged_seq_lens: Optional[Callable] = None
+    # SGLANG_S10_MEM_GATE / SGLANG_S10_STATS (init_chunked_prefill)
+    _s10_gate: Optional[MemGatedPrefillAdmission] = None
 
     def __init__(
         self,
@@ -1398,6 +1550,18 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._s10_gate = MemGatedPrefillAdmission.from_env(
+            usage_fn=lambda: self.pool_stats_observer.get_pool_stats().full_token_usage,
+            log_enabled=get_parallel().attn_tp_rank == 0,
+        )
+        if self._s10_gate is not None:
+            g = self._s10_gate
+            logger.info(
+                f"[S10] mem-gated prefill admission gate={g.gate} usage<{g.threshold} "
+                f"max_consec_prefill={g.max_consec_prefill} min_decode_rounds="
+                f"{g.min_decode_rounds} (prefill-decode-interval "
+                f"{self.prefill_decode_interval} {'unused' if g.gate else 'kept'})"
+            )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1441,6 +1605,11 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self._s10_gate is not None and self._s10_gate.gate:
+            return self._s10_gate.should_defer(
+                running_batch.batch_size(),
+                has_pending=bool(self.waiting_queue) or self.chunked_req is not None,
+            )
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1454,6 +1623,20 @@ class Scheduler(
         return True
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
+        if self._s10_gate is not None and batch is not None:
+            is_extend = (
+                batch.is_extend_in_batch
+                if self.require_mlp_sync
+                else batch.forward_mode.is_extend()
+            )
+            self._s10_gate.on_batch(
+                is_extend,
+                is_decode=not is_extend and not batch.forward_mode.is_idle(),
+                bs=batch.batch_size(),
+                queue_len=len(self.waiting_queue),
+            )
+            if self._s10_gate.gate:
+                return
         if self.prefill_decode_interval == 0 or batch is None:
             return
 
