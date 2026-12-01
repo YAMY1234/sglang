@@ -1,5 +1,6 @@
 import sys
 
+import numpy as np
 import pytest
 import torch
 
@@ -893,6 +894,116 @@ def test_can_use_page_unified_load_back_jit_kernel(group_bytes, expected):
     assert (
         can_use_page_unified_load_back_jit_kernel(group_bytes=group_bytes) is expected
     )
+
+
+def _c4_skewed_bytes(rng, shape):
+    """FP8-like bytes: a few small exponents dominate, so the static codes compress."""
+    mag = np.minimum(rng.geometric(0.2, size=shape), 120)
+    return ((mag + 64 * (rng.random(shape) < 0.5)) & 0xFF).astype(np.uint8)
+
+
+def _c4_tables(kv, idx):
+    """Static tables from pages kv [n][26][64][512] and idx [n][13][2048], as build_from_dump groups them."""
+    from sglang.srt.mem_cache import hicache_compress as hc
+
+    def kv_pool(blocks):  # channel = (layer, byte of the 512 B row)
+        x = blocks.transpose(0, 2, 1, 3).reshape(-1, hc.KV_LAYERS * hc.KV_ROW)
+        grp, lens = hc._build_pool(hc._chan_hist(x, x.shape[1]), hc.KV_GROUPS, hc.LMAX)
+        return grp.reshape(hc.KV_LAYERS, hc.KV_ROW), lens
+
+    gk, lk = kv_pool(kv[:, 0::2])
+    gv, lv = kv_pool(kv[:, 1::2])
+    kv_grp = np.empty((hc.KV_BLOCKS, hc.KV_ROW), dtype=np.uint8)
+    kv_grp[0::2], kv_grp[1::2] = gk, gv + hc.KV_GROUPS
+    ich = idx.reshape(-1, hc.IDX_LAYERS, hc.IDX_ROWS, hc.IDX_D).transpose(0, 2, 1, 3)
+    gi, li = hc._build_pool(hc._chan_hist(ich, hc.IDX_LAYERS * hc.IDX_D), hc.IDX_GROUPS, hc.LMAX)
+    kv_lens = np.concatenate([lk, lv])
+    return hc.Tables(kv_lens, kv_grp, li, gi, {}, hc.tables_id(kv_lens, kv_grp, li, gi))
+
+
+def _c4_pool(slots, tails, lens, grp):
+    from types import SimpleNamespace
+
+    from sglang.srt.mem_cache import hicache_compress as hc
+
+    _, lut = hc.build_codes(lens)
+    codec = SimpleNamespace(
+        lut=torch.from_numpy(lut.view(np.int16).copy()).to(DEVICE),
+        grp=torch.from_numpy(np.ascontiguousarray(grp)).to(DEVICE),
+    )
+    return SimpleNamespace(slots=slots, tails=tails, page_size=64, codec=codec)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="cp.async.bulk decoder is CUDA only")
+@pytest.mark.parametrize("num_pages", [1, 5, 70, 1100])
+def test_hicache_compress_load_back(num_pages):
+    """Compressed host slots (numpy reference encoder, incl. spilled pages) decode bit-exactly into the
+    device KV of every layer (draft layer 12 via is_draft) and into all 13 indexer layers."""
+    from sglang.kernels.ops.kvcache.hicache_compress_load import (
+        load_idx_layer,
+        load_kv_layer,
+    )
+    from sglang.srt.mem_cache import hicache_compress as hc
+
+    rng = np.random.default_rng(num_pages)
+    distinct = 3
+    kv = _c4_skewed_bytes(rng, (distinct, hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW))
+    kv[-1, 7] = rng.integers(0, 256, size=kv[-1, 7].shape)  # incompressible block -> spilled page
+    idx = _c4_skewed_bytes(rng, (distinct, hc.IDX_LAYERS, hc.IDX_ITEM))
+    idx[-1] = rng.integers(0, 256, size=idx[-1].shape)
+    tables = _c4_tables(kv[:-1], idx[:-1])
+    kv_geom, idx_geom = hc.kv_geometry(), hc.idx_geometry()
+    kv_slots = torch.zeros((2 * num_pages + 3, kv_geom.slot), dtype=torch.uint8, pin_memory=True)
+    kv_tails = torch.zeros((distinct, kv_geom.tail_stride), dtype=torch.uint8, pin_memory=True)
+    idx_slots = torch.zeros((2 * num_pages + 3, idx_geom.slot), dtype=torch.uint8, pin_memory=True)
+    idx_tails = torch.zeros((distinct, idx_geom.tail_stride), dtype=torch.uint8, pin_memory=True)
+    kv_img, idx_img = [], []
+    for p in range(distinct):
+        s, t = hc.ref_encode_kv_page(kv[p], tables, kv_geom, tail_id=p)
+        assert (t is not None) == (p == distinct - 1)
+        if t is not None:
+            kv_tails[p, : t.size] = torch.from_numpy(t)
+        kv_img.append(torch.from_numpy(s))
+        s, t = hc.ref_encode_idx_page(idx[p], tables, idx_geom, tail_id=p)
+        if t is not None:
+            idx_tails[p, : t.size] = torch.from_numpy(t)
+        idx_img.append(torch.from_numpy(s))
+    host_pages = rng.permutation(2 * num_pages + 3)[:num_pages]
+    dev_pages = rng.permutation(num_pages + 4)[:num_pages]
+    src = np.arange(num_pages) % distinct
+    for h, s in zip(host_pages, src):
+        kv_slots[h] = kv_img[s]
+        idx_slots[h] = idx_img[s]
+    tok = lambda pages: torch.from_numpy((pages[:, None] * 64 + np.arange(64)).reshape(-1)).to(DEVICE)
+    host_idx, dev_idx = tok(host_pages), tok(dev_pages)
+
+    rows = (num_pages + 4) * 64
+    k_bufs = [torch.zeros((rows, 2, 256), dtype=torch.uint8, device=DEVICE) for _ in range(13)]
+    v_bufs = [torch.zeros((rows, 2, 256), dtype=torch.uint8, device=DEVICE) for _ in range(13)]
+    kv_pool = _c4_pool(kv_slots, kv_tails, tables.kv_lens, tables.kv_grp)
+    kv_pool.target_layer_num, kv_pool.device_k_buffers, kv_pool.device_v_buffers = 12, k_bufs, v_bufs
+    for layer in range(12):
+        load_kv_layer(kv_pool, host_idx, dev_idx, layer, is_draft=False)
+    load_kv_layer(kv_pool, host_idx, dev_idx, 12, is_draft=False)  # no-op: the draft layer needs is_draft
+    assert not k_bufs[12].any()
+    load_kv_layer(kv_pool, host_idx, dev_idx, 12, is_draft=True)
+
+    i_bufs = [torch.zeros((num_pages + 4, hc.IDX_ITEM), dtype=torch.uint8, device=DEVICE) for _ in range(13)]
+    idx_pool = _c4_pool(idx_slots, idx_tails, tables.idx_lens, tables.idx_grp)
+    idx_pool.device_buffers = i_bufs
+    load_idx_layer(idx_pool, host_idx, dev_idx, 3, is_draft=False)  # no-op
+    assert not any(b.any() for b in i_bufs)
+    load_idx_layer(idx_pool, host_idx, dev_idx, 0, is_draft=False)
+    torch.cuda.synchronize()
+
+    dp = torch.from_numpy(dev_pages).to(DEVICE)
+    want_kv = torch.from_numpy(kv[src]).to(DEVICE)  # [n][26][64][512]
+    for layer in range(13):
+        assert torch.equal(k_bufs[layer].view(-1, 64, 512)[dp], want_kv[:, 2 * layer])
+        assert torch.equal(v_bufs[layer].view(-1, 64, 512)[dp], want_kv[:, 2 * layer + 1])
+    want_idx = torch.from_numpy(idx[src]).to(DEVICE)  # [n][13][2048]
+    for layer in range(13):
+        assert torch.equal(i_bufs[layer][dp], want_idx[:, layer])
 
 
 if __name__ == "__main__":
