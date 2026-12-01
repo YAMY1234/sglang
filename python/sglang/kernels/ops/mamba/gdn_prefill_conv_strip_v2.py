@@ -490,9 +490,12 @@ def _b(x: bool) -> str:
 
 @cache_once
 def _jit_module(threads: int, tokens: int, unroll: int, l2: bool, ftz: bool, rcp: bool = False) -> Module:
-    # The image's JIT target on VR200 is sm_100f (FlashInfer's CUTLASS lacks sm107); fma.rn.f32x2.bf16x2
-    # builds and runs there (measured), so the default target is kept.
-    return _build(threads, tokens, unroll, l2, ftz, rcp)
+    # fma.rn.f32x2.bf16x2 is an sm_107 family instruction (ptxas rejects it for sm_100f, the image's default
+    # JIT target on VR200 because FlashInfer's CUTLASS lacks sm107), so pin sm_107a for this module.
+    from sglang.kernels.jit.utils import override_jit_cuda_arch
+
+    with override_jit_cuda_arch(10, 7, "a"):
+        return _build(threads, tokens, unroll, l2, ftz, rcp)
 
 
 def _build(threads: int, tokens: int, unroll: int, l2: bool, ftz: bool, rcp: bool = False) -> Module:

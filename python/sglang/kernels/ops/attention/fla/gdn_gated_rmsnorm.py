@@ -278,7 +278,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, z, bias, eps, group_size, n
 
 def gated_rmsnorm_sigmoid(
     x: torch.Tensor, weight: torch.Tensor, z: torch.Tensor, eps: float,
-    threads: int = 256, rows: int = 4, pdl: bool = True, rcp: bool = False,
+    threads: int = 256, rows: int = 4, pdl: bool = True, rcp: bool = True,
 ) -> torch.Tensor:
     """y [M, 128] bf16 = rmsnorm(x) * weight * sigmoid(z), z a [T, heads, 128] view."""
     y = torch.empty((x.shape[0], 128), dtype=x.dtype, device=x.device)
