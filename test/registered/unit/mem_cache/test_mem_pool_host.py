@@ -959,5 +959,219 @@ class TestMambaHostPoolOnXpu(CustomTestCase):
             )
 
 
+class TestCompressedHostTier(CustomTestCase):
+    """SGLANG_HICACHE_COMPRESS: the slot format, the numpy reference codec and the spill-tail bookkeeping
+    (the GPU encoder / decoder are checked against the reference on device)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+
+        from sglang.srt.mem_cache import hicache_compress as hc
+
+        cls.np, cls.hc = np, hc
+        rng = np.random.default_rng(7)
+        # FP8-like bytes: a few hot exponents per channel, so the code is far from flat.
+        hot = rng.integers(0x20, 0x60, size=(8,))
+
+        def sample(shape):
+            base = hot[rng.integers(0, len(hot), size=shape)]
+            return ((base + rng.integers(0, 8, size=shape)) | (rng.integers(0, 2, size=shape) << 7)).astype(np.uint8)
+
+        cls.sample = staticmethod(sample)
+        kv = sample((4, 64, hc.KV_LAYERS * hc.KV_ROW))
+        idx = sample((8, hc.IDX_ROWS, hc.IDX_LAYERS * hc.IDX_D))
+        gk, lk = hc._build_pool(hc._chan_hist(kv, hc.KV_LAYERS * hc.KV_ROW), hc.KV_GROUPS, hc.LMAX)
+        gi, li = hc._build_pool(hc._chan_hist(idx, hc.IDX_LAYERS * hc.IDX_D), hc.IDX_GROUPS, hc.LMAX)
+        kv_grp = np.empty((hc.KV_BLOCKS, hc.KV_ROW), dtype=np.uint8)
+        for layer in range(hc.KV_LAYERS):
+            kv_grp[2 * layer] = gk.reshape(hc.KV_LAYERS, hc.KV_ROW)[layer]
+            kv_grp[2 * layer + 1] = gk.reshape(hc.KV_LAYERS, hc.KV_ROW)[layer] + hc.KV_GROUPS
+        cls.tables = hc.Tables(np.concatenate([lk, lk]), kv_grp, li, gi, {}, 0)
+        cls.tables.table_id = hc.tables_id(cls.tables.kv_lens, kv_grp, li, gi)
+        hc.validate_tables(cls.tables)
+
+    def test_geometry_matches_interface(self):
+        hc = self.hc
+        kv, idx = hc.kv_geometry(0.795), hc.idx_geometry(fraction=0.823)
+        self.assertEqual((kv.raw, kv.slot, kv.payload, kv.tail_len, kv.tail_stride), (851968, 677376, 677312, 174656, 174720))
+        self.assertEqual((idx.raw, idx.slot, idx.payload, idx.tail_len, idx.tail_stride), (26624, 22016, 21952, 4672, 4736))
+
+    def test_header_round_trip(self):
+        hc = self.hc
+        off = list(range(4, 4 + 27 * 3, 3))
+        h = hc.unpack_header(hc.pack_header(off, spill=False, table_tag=0xBEEF))
+        self.assertEqual(list(h["off"]), off)
+        self.assertEqual((h["magic"], h["version"], h["spill"], h["tail_id"], h["table_tag"]), (0xC4, 1, False, hc.NO_TAIL, 0xBEEF))
+        h = hc.unpack_header(hc.pack_header([], spill=True, tail_id=12345))
+        self.assertEqual((h["spill"], h["tail_id"], int(h["off"].sum())), (True, 12345, 0))
+
+    def test_canonical_codes_are_complete_and_decodable(self):
+        np, hc = self.np, self.hc
+        enc, lut = hc.build_codes(self.tables.kv_lens)
+        for g in (0, 17):
+            for s in range(256):
+                code, n = int(enc[g, s] & 0xFFFF), int(enc[g, s] >> 16)
+                e = int(lut[g, code << (hc.LMAX - n)])
+                self.assertEqual((e & 0xFF, e >> 8), (s, n))
+        with self.assertRaises(ValueError):
+            hc.build_codes(np.full((1, 256), 7))  # incomplete prefix code
+
+    def test_reference_block_round_trip(self):
+        np, hc = self.np, self.hc
+        enc, lut = hc.build_codes(self.tables.kv_lens)
+        block = self.sample((hc.KV_PAGE, hc.KV_ROW))
+        for b in (0, 25):
+            words = hc.ref_encode_block(block, self.tables.kv_grp[b], enc, 1, hc.KV_PAGE, hc.KV_ROW)
+            self.assertLess(4 * len(words), block.size)
+            out = hc.ref_decode_block(words, self.tables.kv_grp[b], lut, 1, hc.KV_PAGE, hc.KV_ROW)
+            self.assertTrue(np.array_equal(out, block.reshape(-1)))
+        # Any bytes encode (all 256 symbols have codes), even when the block grows.
+        noise = np.random.default_rng(1).integers(0, 256, size=(hc.KV_PAGE, hc.KV_ROW), dtype=np.uint8)
+        words = hc.ref_encode_block(noise, self.tables.kv_grp[3], enc, 1, hc.KV_PAGE, hc.KV_ROW)
+        self.assertTrue(np.array_equal(hc.ref_decode_block(words, self.tables.kv_grp[3], lut, 1, hc.KV_PAGE, hc.KV_ROW), noise.reshape(-1)))
+
+    def test_indexer_page_fits_or_spills_losslessly(self):
+        np, hc = self.np, self.hc
+        geom = hc.idx_geometry(fraction=0.823)
+        page = self.sample((hc.IDX_LAYERS, hc.IDX_ITEM))
+        slot, tail = hc.ref_encode_idx_page(page, self.tables, geom)
+        self.assertIsNone(tail)
+        self.assertFalse(hc.unpack_header(slot[: hc.HDR_BYTES])["spill"])
+        self.assertTrue(np.array_equal(hc.ref_decode_idx_page(slot, None, self.tables, geom), page))
+        noise = np.random.default_rng(2).integers(0, 256, size=(hc.IDX_LAYERS, hc.IDX_ITEM), dtype=np.uint8)
+        with self.assertRaises(ValueError):
+            hc.ref_encode_idx_page(noise, self.tables, geom)  # no tail reserved
+        slot, tail = hc.ref_encode_idx_page(noise, self.tables, geom, tail_id=3)
+        tails = np.zeros((4, geom.tail_stride), dtype=np.uint8)
+        tails[3, : tail.size] = tail
+        h = hc.unpack_header(slot[: hc.HDR_BYTES])
+        self.assertEqual((h["spill"], h["tail_id"]), (True, 3))
+        self.assertTrue(np.array_equal(hc.ref_decode_idx_page(slot, tails, self.tables, geom), noise))
+
+    def test_table_file_round_trip(self):
+        import os
+        import tempfile
+
+        hc = self.hc
+        t = self.tables
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.npz")
+            saved = hc.save_tables(path, t.kv_lens, t.kv_grp, t.idx_lens, t.idx_grp, {"source": "unit"})
+            loaded = hc.load_tables(path)
+        self.assertEqual(loaded.table_id, saved.table_id)
+        self.assertEqual(loaded.table_id, t.table_id)
+
+    def _book(self, page_num, n_tail):
+        from sglang.srt.mem_cache.pool_host.compressed import TailBook
+
+        np = self.np
+        spilled = np.zeros(page_num, dtype=bool)
+        book = TailBook(page_num)
+        book.add_kind("kv", n_tail, lambda pages: spilled[pages])
+        book.add_kind("idx", n_tail, lambda pages: spilled[pages])
+        return book, spilled
+
+    class _Event:
+        def __init__(self):
+            self.done = False
+
+        def query(self):
+            return self.done
+
+    def test_tail_book_random_sequence_keeps_its_invariants(self):
+        np = self.np
+        rng = np.random.default_rng(11)
+        page_num, n_tail = 64, 24
+        book, spilled = self._book(page_num, n_tail)
+        allocated = set()
+        events = []
+        for step in range(100_000):
+            op = rng.integers(0, 4)
+            if op == 0:  # alloc 1-4 pages
+                free_pages = np.array(sorted(set(range(page_num)) - allocated), dtype=np.int64)
+                if free_pages.size:
+                    pages = rng.choice(free_pages, size=min(free_pages.size, int(rng.integers(1, 5))), replace=False)
+                    if book.reserve(pages):
+                        allocated.update(pages.tolist())
+            elif op == 1 and allocated:  # write back some allocated pages (some spill)
+                pages = np.array(rng.choice(sorted(allocated), size=min(len(allocated), 3), replace=False), dtype=np.int64)
+                ev = self._Event()
+                for kind in ("kv", "idx"):
+                    book.on_backup(kind, pages, book.tails_for(kind, pages), ev)
+                spilled[pages] = rng.random(pages.size) < 0.2
+                events.append(ev)
+            elif op == 2 and events:  # complete the oldest write-back
+                events.pop(0).done = True
+                book.poll()
+            elif op == 3 and allocated:  # free a page (possibly while its write-back is in flight)
+                p = np.array([rng.choice(sorted(allocated))], dtype=np.int64)
+                allocated.discard(int(p[0]))
+                book.release_pages(p)
+                spilled[p] = False
+            if step % 997 == 0:
+                for kind, k in book.kinds.items():
+                    owned = k["of_page"][k["of_page"] >= 0]
+                    free = k["free"][: k["top"]]
+                    self.assertEqual(len(set(owned.tolist())), owned.size, "a tail owned by two pages")
+                    self.assertFalse(set(owned.tolist()) & set(free.tolist()), "an owned tail is also free")
+                    self.assertLessEqual(owned.size + free.size, n_tail)
+                    self.assertTrue((k["of_page"][list(set(range(page_num)) - allocated)] == -1).all())
+        for ev in events:
+            ev.done = True
+        book.poll()
+        for p in sorted(allocated):
+            book.release_pages(np.array([p], dtype=np.int64))
+        for k in book.kinds.values():
+            self.assertEqual(k["top"], n_tail, "tails leaked")
+            self.assertTrue((k["inflight"] == 0).all())
+
+    def test_tail_of_a_page_freed_in_flight_returns_only_at_completion(self):
+        np = self.np
+        book, spilled = self._book(8, 2)
+        pages = np.array([0, 1], dtype=np.int64)
+        self.assertTrue(book.reserve(pages))
+        ev = self._Event()
+        book.on_backup("kv", pages, book.tails_for("kv", pages), ev)
+        book.on_backup("idx", pages, book.tails_for("idx", pages), ev)
+        book.release_pages(pages)
+        self.assertFalse(book.reserve(np.array([2], dtype=np.int64)))  # the encoder may still spill into them
+        ev.done = True
+        self.assertTrue(book.reserve(np.array([2, 3], dtype=np.int64)))
+
+    def test_spilled_page_keeps_its_tail_until_free(self):
+        np = self.np
+        book, spilled = self._book(8, 2)
+        pages = np.array([0, 1], dtype=np.int64)
+        book.reserve(pages)
+        ev = self._Event()
+        for kind in ("kv", "idx"):
+            book.on_backup(kind, pages, book.tails_for(kind, pages), ev)
+        spilled[0] = True
+        ev.done = True
+        book.poll()
+        self.assertEqual((book.free_tails("kv"), book.free_tails("idx")), (1, 1))
+        self.assertGreaterEqual(int(book.kinds["kv"]["of_page"][0]), 0)
+        book.release_pages(np.array([0], dtype=np.int64))
+        self.assertEqual((book.free_tails("kv"), book.free_tails("idx")), (2, 2))
+
+    def test_pool_alloc_refused_without_tails_returns_its_slots(self):
+        from sglang.srt.mem_cache.pool_host.compressed import CompressedMHATokenToKVPoolHost
+
+        pool = CompressedMHATokenToKVPoolHost.__new__(CompressedMHATokenToKVPoolHost)
+        pool.lock = threading.RLock()
+        pool.page_size, pool.size, pool.dcp_size = 4, 4 * 8, 1
+        pool.book, _ = self._book(8, 3)
+        base.HostKVCache.clear(pool)
+        self.assertIsNotNone(pool.alloc(8))  # 2 pages, 2 tails
+        before = pool.available_size()
+        self.assertIsNone(pool.alloc(8))  # 1 tail left: refused, slots returned
+        self.assertEqual(pool.available_size(), before)
+        got = pool.alloc(4)
+        self.assertIsNotNone(got)
+        pool.free(got)
+        self.assertEqual(pool.book.free_tails("kv"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
