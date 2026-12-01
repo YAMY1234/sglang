@@ -3714,6 +3714,8 @@ class Scheduler(
                 self._release_aborted_request(req)
                 return
             self._prefetch_kvcache(req)
+            if hicache_kvz_host.ENABLED and hicache_kvz_host.DEFER:
+                self.tree_cache.kvz_prefetch_arrival(req)
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter

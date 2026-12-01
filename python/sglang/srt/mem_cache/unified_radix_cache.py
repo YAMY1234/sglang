@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.cache_residency import (
     CacheResidency,
     SubagentEvictFirstTracker,
 )
-from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.common import RetractionBackup, _req_radix_key
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -801,6 +801,26 @@ class UnifiedRadixCache(BasePrefixCache):
             kvz_host.stats["ahead_reqs"] += 1
             kvz_host.prefetch(pages)
         kvz_host.sched_exit("ahead", t)
+
+    def kvz_prefetch_arrival(self, req: Req) -> None:
+        """SGLANG_HICACHE_KVZ_AHEAD, as req enters the waiting queue: start decompressing its
+        host hit. SPF sorts a host hit to the head of the queue in the pass that first matches
+        it, so the admission pass would find it still compressed. The match is not adopted
+        (req's prefix fields stay unset), so the policy orders the queue as without kvz."""
+        kvz_host = self.cache_controller.kvz_host
+        if kvz_host is None or not hicache_kvz_host.AHEAD:
+            return
+        t = kvz_host.sched_enter()
+        key = _req_radix_key(self, req, req.origin_input_ids + req.output_ids)
+        result = self._match_tree(MatchPrefixParams(key=key))
+        if result.host_hit_length > 0:
+            node = result.best_match_node
+            kv_xfer, _ = self.tree_core.build_load_back_spec(node)
+            pages = kvz_host.pages_of(kv_xfer.host_indices)
+            self._kvz_ahead[req.rid] = (node, pages)
+            kvz_host.stats["arrival_reqs"] += 1
+            kvz_host.prefetch(pages)
+        kvz_host.sched_exit("arrival", t)
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult

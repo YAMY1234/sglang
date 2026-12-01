@@ -504,6 +504,31 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(host.stats["gate_stale"], 1)
         self.assertEqual(len(host.load_ready.call_args[0][0]), 6)
 
+    def test_prefetch_on_arrival_leaves_the_request_unmatched(self):
+        host = mock.Mock(stats=collections.Counter(), fills_done=0)
+        tree = self._tree(host)
+        tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
+        host.pages_of.return_value = np.arange(4)
+        req = SimpleNamespace(rid="r", origin_input_ids=[1, 2], output_ids=[3])
+        tree._match_tree = mock.Mock(
+            return_value=SimpleNamespace(host_hit_length=64, best_match_node=7)
+        )
+        with mock.patch(
+            "sglang.srt.mem_cache.unified_radix_cache._req_radix_key"
+        ) as key:
+            tree.kvz_prefetch_arrival(req)
+            key.assert_called_once_with(tree, req, [1, 2, 3])
+            self.assertIsNone(tree._match_tree.call_args[0][0].req)
+            host.prefetch.assert_called_once()
+            self.assertEqual(tree._kvz_ahead["r"][0], 7)
+            self.assertEqual(vars(req).keys(), {"rid", "origin_input_ids", "output_ids"})
+            tree._match_tree.return_value = SimpleNamespace(
+                host_hit_length=0, best_match_node=8
+            )
+            tree.kvz_prefetch_arrival(SimpleNamespace(rid="s", origin_input_ids=[1], output_ids=[]))
+            self.assertEqual(host.prefetch.call_count, 1)
+            self.assertNotIn("s", tree._kvz_ahead)
+
     def test_a_write_back_is_one_job_while_the_ring_has_room(self):
         pool = self._pool()
         self._write(pool, DEVICE_PAGES, {})
