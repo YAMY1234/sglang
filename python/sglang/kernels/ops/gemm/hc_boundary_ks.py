@@ -1196,6 +1196,12 @@ def warmup(device: Optional[torch.device] = None) -> None:
     """Compile (or load from the JIT cache) and allocate the scratch before graph capture."""
     _jit_module()
     _workspace(device if device is not None else torch.device("cuda", torch.cuda.current_device()))
+    if _C16_MAX_ROWS > 0:
+        for _rgv in _C16_RG_VARIANTS:
+            _c16_jit_module(_rgv)
+        _dw = device if device is not None else torch.device("cuda", torch.cuda.current_device())
+        _c16_workspace(_dw)
+        _c16_clusters(_dw.index if _dw.index is not None else torch.cuda.current_device())
 
 
 def grid_for(rows: int) -> int:
@@ -1209,6 +1215,8 @@ def capacity(device_index: int) -> int:
 
 
 def supported(rows: int, device_index: int) -> bool:
+    if _c16_rows(rows, device_index):
+        return True
     return MIN_ROWS <= rows <= MAX_ROWS and grid_for(rows) <= capacity(device_index)
 
 
@@ -1234,6 +1242,11 @@ def hc_boundary_ks(
     """
     global _logged
     rows = residual.shape[0]
+    _dev = residual.device.index if residual.device.index is not None else torch.cuda.current_device()
+    if _c16_rows(rows, _dev):
+        return _hc_boundary_c16(block_output, residual, partials=partials, norm_weight=norm_weight, eps=eps,
+                                next_inject_weight=next_inject_weight, w_down=w_down,
+                                w_up_permuted=w_up_permuted, write_normed=write_normed, flags=flags, trace=trace)
     device = residual.device
     dev_index = device.index if device.index is not None else torch.cuda.current_device()
     if not supported(rows, dev_index):
@@ -1272,6 +1285,973 @@ def hc_boundary_ks(
         ctr,
         trace if trace is not None else ctr,
         int(trace is not None),
+        FLAGS_DEFAULT if flags is None else int(flags) & (FLAG_DISCARD | FLAG_TANH),
+        float(eps),
+    )
+    return out, normed, next_partials, mixed
+
+
+# ------------------------------------------------------------------------------------------------- K27 cluster boundary
+# SGLANG_HC_BOUNDARY_C16_MIN_ROWS .. SGLANG_HC_BOUNDARY_C16_MAX_ROWS (0 = off): one HC boundary per 16-CTA cluster
+# (hc_boundary_c16: K split 16 ways inside the cluster, exchanges through L2, cluster-scope mbarriers only, no grid-wide
+# wait, so clusters need not be co-resident). combined is hc_combine_extend's bits; mixed / next totals differ from the
+# 40-slice kernel only in the fp32 summation order (Q2). Off on a K23 lane unless SGLANG_HC_BOUNDARY_C16_LANES=1.
+_C16_MIN_ROWS = int(os.environ.get("SGLANG_HC_BOUNDARY_C16_MIN_ROWS", "0"))
+_C16_MAX_ROWS = min(int(os.environ.get("SGLANG_HC_BOUNDARY_C16_MAX_ROWS", "0")), 1024)
+_C16_LANES = os.environ.get("SGLANG_HC_BOUNDARY_C16_LANES", "0") == "1"
+_C16_CS = 16
+_C16_RG_VARIANTS = (32, 48, 64)  # compiled rows-per-cluster maxima (the MMA N)
+_C16_NOUT = LOWRANK + HC
+_c16_logged = False
+
+HCC_CUDA_SOURCE = r'''#pragma once
+#include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
+
+#include <sgl_kernel/math.cuh>
+#include <sgl_kernel/mbarrier.cuh>
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/type.cuh>
+#include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
+#include <sgl_kernel/warp.cuh>
+
+#include <tvm/ffi/container/tensor.h>
+
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#if !SGL_ARCH_BLACKWELL_OR_GREATER
+#error "hc_boundary_ks requires SM100-class tensor cores"
+#endif
+
+namespace sglang {
+
+
+#ifndef HCC_RG
+#define HCC_RG 32
+#endif
+#ifndef HCC_CS
+#define HCC_CS 16
+#endif
+#define HCC_CAT2(a, b) a##b
+#define HCC_CAT(a, b) HCC_CAT2(a, b)
+// One namespace / struct name per compiled variant: the variants' modules share a process and their template
+// symbols would otherwise interpose (one variant's kernel, statics and attributes standing in for another's).
+#define HCC_NS HCC_CAT(HCC_CAT(hcc_c, HCC_CS), HCC_CAT(_rg, HCC_RG))
+#define HCC_STRUCT HCC_CAT(HCC_CAT(HcBoundaryCluster, HCC_CS), HCC_CAT(Rg, HCC_RG))
+namespace HCC_NS {
+
+// K27 cluster boundary: one decode-verify HC site (write-back + next read's mix) with all cross-CTA traffic inside
+// one 16-CTA cluster. Cluster c owns token rows [rg c, rg c + rg) (rg <= 32 = the MMA N); CTA rank j owns the K slice
+// [640 j, 640 j + 640) (branch j / 4) for the down projection and hidden columns [160 j, 160 j + 160) (x 4 branches)
+// for the up projection. Both GEMMs are swap-AB (M = 128 weight rows, N = 32 tokens). The two exchanges (down
+// partials, t) go through L2 and synchronise with cluster-scope mbarriers only: no grid-wide wait, so clusters need
+// not be co-resident (any SM partition that fits one 16-CTA cluster runs it, in waves if need be).
+constexpr int kHC = 4;
+constexpr int kH = 2560;
+constexpr int kW = kHC * kH;           // 10240
+constexpr int kL = 320;
+constexpr int kCS = HCC_CS;            // CTAs per cluster (16 or 8)
+static_assert(kCS == 16 || kCS == 8, "cluster size");
+constexpr int kKC = kW / kCS;          // 640 K columns per CTA
+constexpr int kSPB = kH / kKC;         // 4 K slices per branch
+constexpr int kNC = kH / kCS;          // 160 hidden columns per CTA in the up projection
+constexpr int kNR = kHC * kNC;         // 640 permuted W_up rows per CTA
+constexpr int kRG = HCC_RG;            // max token rows per cluster: the MMA N (16..64, % 16)
+static_assert(kRG % 16 == 0 && kRG >= 16 && kRG <= 64, "rows per cluster");
+constexpr int kBK = 64;                // K per 128B-swizzled box
+constexpr int kKB1 = kKC / kBK;        // 10
+constexpr int kKB2 = kL / kBK;         // 5
+constexpr int kMT1 = 3;                // down M tiles: W_down rows 0-127, 128-255, 256-319 + 4 next gate rows
+constexpr int kMT2 = kNR / 128;        // 5 up M tiles
+constexpr int kNQ = 16;                // next gate box rows (4 real, 12 zero-filled out of bounds)
+constexpr int kNOut = kL + kHC;        // 324 partial features kept per (source, token)
+constexpr int kUnits1 = kMT1 * kKB1;   // 30 down (tile, K box) units
+constexpr int kUnits = kUnits1 + kMT2 * kKB2;  // + 25 up units
+constexpr int kSlotBytes = 128 * 128;
+constexpr int kXBox = kRG * 128;       // one 64-column box of a 32-row operand
+constexpr int kFixed = kKB1 * kXBox + kKB2 * kXBox + kRG * kNC * 2;
+constexpr int kSlots = (221184 - kFixed) / kSlotBytes < 9 ? (221184 - kFixed) / kSlotBytes : 9;  // 16 KB weight ring slots
+static_assert(kSlots >= 4, "weight ring");
+constexpr int kOffX = kSlots * kSlotBytes;     // phase-1 x (10 boxes); later the R' staging of the epilogue
+constexpr int kOffT = kOffX + kKB1 * kXBox;    // t (5 boxes)
+constexpr int kOffM = kOffT + kKB2 * kXBox;    // mixed staging [kRG][kNC] bf16
+constexpr int kPool = kOffM + kRG * kNC * 2;
+constexpr int kRpCols = 160;                   // R' staging box columns (TMA box dims <= 256)
+constexpr int kRpHalves = kNC / kRpCols;       // boxes per branch
+constexpr int kRpBytes = kRG * kRpCols * 2;    // one box of the R' staging
+static_assert(kHC * kRpHalves * kRpBytes <= kKB1 * kXBox, "the R' staging fits the x region");
+static_assert(kOffX % 1024 == 0 && kOffT % 1024 == 0 && kOffM % 1024 == 0, "aligned regions");
+constexpr int kTmemCols = (kMT1 + kMT2) * kRG <= 256 ? 256 : 512;  // down D: 3 x kRG columns at 0; up D after
+static_assert((kMT1 + kMT2) * kRG <= 512, "TMEM");
+constexpr int kPass = (kRG + 31) / 32;  // 32-row passes of phase 1 / 32-token passes of phase 2
+constexpr int kNWork = 512;            // warps 0-15
+constexpr int kThreads = kNWork + 64;  // + producer warp 16 + MMA warp 17
+constexpr int kWarpProd = 16;
+constexpr int kWarpMma = 17;
+constexpr int kDbgSlots = 16;
+constexpr int kSmemCap = 232448;
+
+struct Params {
+  const void* block_output;  // [M, H]
+  const void* residual;      // [M, W]
+  const float* partials;     // [M, HC] this read's gate dot totals
+  const void* norm_weight;   // [W]
+  void* output;              // [M, W] combined streams
+  void* normed_output;       // [M, W] or nullptr
+  float* next_partials;      // [M, HC] (kNextGate)
+  void* mixed;               // [M, H]
+  float* ws_p;               // [clusters][kCS src][kNOut feature][kRG token] down partials
+  float* ws_ss;              // [clusters][kCS src][kRG] sums of squares
+  void* ws_t;                // [rows_alloc, kL] bf16 silu'd low-rank activations
+  long long* dbg;            // optional [grid, kDbgSlots]
+  int rows;
+  int rg;                    // token rows per cluster (<= kRG)
+  int flags;
+  float eps;
+};
+
+constexpr int kFlagDiscard = 1;
+constexpr int kFlagTanh = 2;
+
+struct alignas(1024) Smem {
+  alignas(1024) uint8_t pool[kPool];
+  float wn2[kHC][kNC];
+  float rs[kRG][kHC];
+  uint64_t full[kSlots];
+  uint64_t empty[kSlots];
+  uint64_t x_full;
+  uint64_t d1[kMT1];
+  uint64_t d2[kMT2];
+  uint64_t t_full;
+  uint64_t rp_full;
+  uint64_t cl1;
+  uint64_t cl2;
+  uint32_t taddr;
+};
+// ---------------------------------------------------------------------------------------------- PTX
+// TMA and tcgen05 wrappers follow kernels/jit/csrc/deepseek_v4/wo_a_fused.cuh (measured on SM100).
+SGL_DEVICE uint32_t smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+SGL_DEVICE void prefetch_tensormap(const void* tmap) {
+  asm volatile("prefetch.tensormap [%0];" ::"l"(tmap) : "memory");
+}
+
+SGL_DEVICE void tma_2d(uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint64_t* bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+          dst),
+      "l"(tmap),
+      "r"(x),
+      "r"(y),
+      "r"(smem_u32(bar))
+      : "memory");
+}
+
+SGL_DEVICE void prefetch_l2_2d(const CUtensorMap* tmap, int32_t x, int32_t y) {
+  asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(tmap), "r"(x), "r"(y)
+               : "memory");
+}
+
+SGL_DEVICE void signal_add(int* p, int v) {
+  asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+SGL_DEVICE int ld_acquire(const int* p) {
+  int v;
+  asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+SGL_DEVICE void wait_ge(const int* p, int target) {
+  while (ld_acquire(p) < target) {
+  }
+}
+
+// Drop a consumed scratch line from L2 without writing it back to DRAM.
+SGL_DEVICE void discard_l2(const void* p) {
+  asm volatile("discard.global.L2 [%0], 128;" ::"l"(p) : "memory");
+}
+
+SGL_DEVICE void fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+SGL_DEVICE void fence_proxy_async_global() {
+  asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
+SGL_DEVICE void tc_alloc(uint32_t smem_dst, uint32_t n_cols) {
+  asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smem_dst), "r"(n_cols));
+}
+SGL_DEVICE void tc_relinquish() {
+  asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+}
+SGL_DEVICE void tc_dealloc(uint32_t taddr, uint32_t n_cols) {
+  asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(taddr), "r"(n_cols));
+}
+SGL_DEVICE void tc_commit(uint64_t* bar) {
+  asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smem_u32(bar)));
+}
+SGL_DEVICE void tc_fence_after() {
+  asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+}
+SGL_DEVICE void tc_fence_before() {
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+}
+SGL_DEVICE void tc_wait_ld() {
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
+SGL_DEVICE void tc_ld_x8(uint32_t taddr, uint32_t* d) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+               : "r"(taddr));
+}
+
+SGL_DEVICE void tc_ld_x16(uint32_t taddr, uint32_t* d) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+        "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+      : "r"(taddr));
+}
+
+SGL_DEVICE void tc_ld_x32(uint32_t taddr, uint32_t* d) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x32.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%"
+      "28,%29,%30,%31}, [%32];"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+        "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15]),
+        "=r"(d[16]), "=r"(d[17]), "=r"(d[18]), "=r"(d[19]), "=r"(d[20]), "=r"(d[21]), "=r"(d[22]), "=r"(d[23]),
+        "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
+      : "r"(taddr));
+}
+
+// Dense kind::f16 shapes: M in {64, 128}, N in {8..256 step 8}, K = 16.
+SGL_DEVICE void tc_mma(uint32_t d, uint64_t desc_a, uint64_t desc_b, uint32_t idesc, uint32_t accumulate) {
+  asm volatile(
+      "{ .reg .pred p; setp.ne.b32 p, %4, 0;"
+      "  tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p; }" ::"r"(d),
+      "l"(desc_a),
+      "l"(desc_b),
+      "r"(idesc),
+      "r"(accumulate));
+}
+
+// K-major, 128B-swizzled operand in 8-row groups of 1024 B (what a 64-column TMA box writes): addr>>4 | SBO
+// 1024>>4 at bit 32 | version 1 at bit 46 | layout 2 (128B) at bit 61. A K step of 16 adds 32 B.
+SGL_DEVICE uint64_t smem_desc(uint32_t addr) {
+  auto enc = [](uint32_t v) -> uint64_t { return uint64_t((v & 0x3FFFFu) >> 4); };
+  return enc(addr) | (enc(1024u) << 32) | (uint64_t(1) << 46) | (uint64_t(2) << 61);
+}
+
+// kind::f16 instruction descriptor: F32 accumulator, BF16 A and B, both K-major.
+constexpr uint32_t idesc_bf16(uint32_t M, uint32_t N) {
+  return (1u << 4) | (1u << 7) | (1u << 10) | (((N >> 3) & 0x3Fu) << 17) | (((M >> 4) & 0x1Fu) << 24);
+}
+
+SGL_DEVICE long long global_ns() {
+  long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+SGL_DEVICE void trace(const Params& p, int slot) {
+  if (p.dbg != nullptr) p.dbg[static_cast<int64_t>(blockIdx.x) * kDbgSlots + slot] = global_ns();
+}
+
+// Triton's tl.sigmoid on fp32 as the up/gate kernel's PTX has it: ex2.approx(x * -log2 e), add, div.full.
+SGL_DEVICE float sigmoid_triton(float x) {
+  float e, r;
+  const float xm = __fmul_rn(x, -1.44269502162933349609375f);
+  asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(xm));
+  const float d = __fadd_rn(1.0f, e);
+  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(1.0f), "f"(d));
+  return r;
+}
+
+SGL_DEVICE float sigmoid_tanh(float x) {
+  float th;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(0.5f * x));
+  return __fmaf_rn(0.5f, th, 0.5f);
+}
+
+SGL_DEVICE float round_bf16(float x) {
+  return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+using Vec8 = device::AlignedVector<packed_t<bf16_t>, 4>;  // 8 bf16, 16 bytes
+
+// ---------------------------------------------------------------------------------------------- cluster PTX
+SGL_DEVICE uint32_t cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+
+SGL_DEVICE void cluster_sync_all() {
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+// Arrive (release, cluster scope) on the same-offset mbarrier of CTA `cta` of this cluster.
+SGL_DEVICE void arrive_remote(uint64_t* bar, uint32_t cta) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(smem_u32(bar)), "r"(cta));
+  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" ::"r"(r) : "memory");
+}
+
+SGL_DEVICE void wait_cluster(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n .reg .pred p;\n"
+      "W_%=:\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n"
+      " @!p bra W_%=;\n}" ::"r"(smem_u32(bar)),
+      "r"(parity)
+      : "memory");
+}
+
+SGL_DEVICE void bar_work() {
+  asm volatile("bar.sync 1, 512;" ::: "memory");
+}
+
+SGL_DEVICE void st_v8(float* p, const uint32_t* v) {
+  asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(p), "r"(v[0]), "r"(v[1]),
+               "r"(v[2]), "r"(v[3]), "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7])
+               : "memory");
+}
+
+// ---------------------------------------------------------------------------------------------- kernel
+template <bool kUsePDL, bool kNextGate>
+__global__ __launch_bounds__(kThreads, 1) void hc_boundary_c16_kernel(
+    const __grid_constant__ CUtensorMap wd_map,   // W_down [320, W], box 64 x 64
+    const __grid_constant__ CUtensorMap inj_map,  // next inject [4, W], box 64 x 16
+    const __grid_constant__ CUtensorMap wu_map,   // permuted W_up [W, ldu], box 64 x 128
+    const __grid_constant__ CUtensorMap t_map,    // ws_t [rows_alloc, 320], box 64 x 32
+    const __grid_constant__ CUtensorMap rp_map,   // output [M, W], box 160 x 32, no swizzle
+    const Params __grid_constant__ p) {
+  using namespace device;
+  using Float2 = packed_t<bf16_t>;
+  extern __shared__ __align__(1024) uint8_t hcc_smem_raw[];
+  Smem& sm = *reinterpret_cast<Smem*>(hcc_smem_raw + ((1024u - (smem_u32(hcc_smem_raw) & 1023u)) & 1023u));
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int rank = static_cast<int>(cluster_rank());
+  const int cl = blockIdx.x / kCS;
+  const int branch = rank / kSPB;
+  const int k0 = rank * kKC;
+  const int kh0 = k0 - branch * kH;
+  const int R = p.rows;
+  const int RG = p.rg;
+  const int row0 = cl * RG;
+  uint8_t* const pool = sm.pool;
+
+  if (tid == 0) trace(p, 0);
+  if (warp == 0) {
+    tc_alloc(smem_u32(&sm.taddr), kTmemCols);
+    tc_relinquish();
+  } else if (warp == 1 && lane == 0) {
+    for (int i = 0; i < kSlots; ++i) {
+      device::ptx::mbar_init(&sm.full[i], 1);
+      device::ptx::mbar_init(&sm.empty[i], 1);
+    }
+    device::ptx::mbar_init(&sm.x_full, 1);
+    for (int i = 0; i < kMT1; ++i) device::ptx::mbar_init(&sm.d1[i], 1);
+    for (int i = 0; i < kMT2; ++i) device::ptx::mbar_init(&sm.d2[i], 1);
+    device::ptx::mbar_init(&sm.t_full, 1);
+    device::ptx::mbar_init(&sm.rp_full, 1);
+    device::ptx::mbar_init(&sm.cl1, kCS);
+    device::ptx::mbar_init(&sm.cl2, kCS);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  // Norm weight of the up columns (epilogue) and of the K slice (phase 1): weights, not the producer's output.
+  const bf16_t* nw = static_cast<const bf16_t*>(p.norm_weight);
+  for (int i = tid; i < kHC * kNC; i += kThreads) {
+    const int g = i / kNC, c = i % kNC;
+    sm.wn2[g][c] = 1.0f + __bfloat162float(nw[g * kH + rank * kNC + c]);
+  }
+  __syncthreads();
+  cluster_sync_all();  // every CTA's mbarriers exist before any remote arrive
+  const uint32_t taddr = sm.taddr;
+
+  if (warp == kWarpProd) {
+    // ---- weight ring producer: 30 down units (tile-major), then 25 up units; no dependence on the producer grid.
+    if (lane == 0) {
+      prefetch_tensormap(&wd_map);
+      prefetch_tensormap(&wu_map);
+      if constexpr (kNextGate) prefetch_tensormap(&inj_map);
+      for (int u = 0; u < kUnits; ++u) {
+        const int slot = u % kSlots;
+        if (u >= kSlots) device::ptx::mbar_wait_parity(&sm.empty[slot], ((u / kSlots) - 1) & 1);
+        uint8_t* dst = pool + slot * kSlotBytes;
+        if (u < kUnits1) {
+          const int tt = (u / kKB1 + cl) % kMT1, kb = u % kKB1;  // tile order rotated per cluster (K order kept)
+          const int kx = k0 + kb * kBK;
+          if (tt < 2) {
+            device::ptx::mbar_arrive_expect_tx(&sm.full[slot], kSlotBytes);
+            tma_2d(smem_u32(dst), &wd_map, kx, tt * 128, &sm.full[slot]);
+            tma_2d(smem_u32(dst + 64 * 128), &wd_map, kx, tt * 128 + 64, &sm.full[slot]);
+          } else {
+            device::ptx::mbar_arrive_expect_tx(&sm.full[slot], (64 + (kNextGate ? kNQ : 0)) * 128);
+            tma_2d(smem_u32(dst), &wd_map, kx, 256, &sm.full[slot]);
+            if constexpr (kNextGate) tma_2d(smem_u32(dst + 64 * 128), &inj_map, kx, 0, &sm.full[slot]);
+          }
+        } else {
+          const int v = u - kUnits1;
+          const int tt = (v / kKB2 + cl) % kMT2, kb = v % kKB2;
+          device::ptx::mbar_arrive_expect_tx(&sm.full[slot], kSlotBytes);
+          tma_2d(smem_u32(dst), &wu_map, kb * kBK, rank * kNR + tt * 128, &sm.full[slot]);
+        }
+      }
+      trace(p, 12);
+    }
+    __syncwarp();
+  } else if (warp == kWarpMma) {
+    // ---- MMA issuer: D[w_row, token] += W[w_row, k] x[token, k] (swap-AB), K boxes in ascending order per tile.
+    if (lane == 0) {
+      constexpr uint32_t idesc = idesc_bf16(128, kRG);
+      device::ptx::mbar_wait_parity(&sm.x_full, 0);
+      tc_fence_after();
+      trace(p, 10);
+      for (int u = 0; u < kUnits; ++u) {
+        const int slot = u % kSlots;
+        const bool down = u < kUnits1;
+        const int v = down ? u : u - kUnits1;
+        const int nkb = down ? kKB1 : kKB2;
+        const int tt = (v / nkb + cl) % (down ? kMT1 : kMT2), kb = v % nkb;
+        if (u == kUnits1) {
+          device::ptx::mbar_wait_parity(&sm.t_full, 0);
+          trace(p, 11);
+        }
+        device::ptx::mbar_wait_parity(&sm.full[slot], (u / kSlots) & 1);
+        tc_fence_after();
+        const uint64_t dw = smem_desc(smem_u32(pool + slot * kSlotBytes));
+        const uint64_t db = smem_desc(smem_u32(pool + (down ? kOffX : kOffT) + kb * kXBox));
+        const uint32_t d = taddr + (down ? 0 : kMT1 * kRG) + tt * kRG;
+#pragma unroll
+        for (int k = 0; k < kBK / 16; ++k) tc_mma(d, dw + 2 * k, db + 2 * k, idesc, (kb | k) != 0);
+        tc_commit(&sm.empty[slot]);
+        if (kb == nkb - 1) tc_commit(down ? &sm.d1[tt] : &sm.d2[tt]);
+      }
+    }
+    __syncwarp();
+  } else {
+    // ---------------------------------------------------------------- workers (warps 0-15)
+    const int cg = tid & 15;    // phase 1: 16-byte chunks cg + 16 i of the slice
+    constexpr int kCh = kKC / 8 / 16;  // 5 (16-CTA) or 10 (8-CTA) chunks per thread, in groups of 5
+    constexpr int kG = 5;
+    device::PDLWaitPrimary<kUsePDL>();
+    if (tid == 0) trace(p, 1);
+
+    // ---- phase 1: combine (hc_combine_extend's bits), sums of squares, down operand x = bf16(c (1 + w))
+#pragma unroll 1
+    for (int h = 0; h < kPass; ++h) {
+      const int prow = (tid >> 4) + 32 * h;  // token row of the cluster (warp-uniform pair of rows)
+      if (prow >= kRG) break;
+      constexpr int64_t kHcCount = kHC;
+      const int m = row0 + prow;
+      const bool valid = prow < RG && m < R;
+      float a = 0.0f;
+      if (valid) {
+        const float total = p.partials[static_cast<int64_t>(m) * kHcCount + branch];
+        a = 2.0f / (1.0f + math::exp(-total / kHcCount));
+      }
+      float ss = 0.0f;
+      const auto out_ptr =
+          reinterpret_cast<Vec8*>(static_cast<bf16_t*>(p.output) + static_cast<int64_t>(m) * kW + k0);
+      const auto rp = reinterpret_cast<const Vec8*>(static_cast<const bf16_t*>(p.residual) +
+                                                    static_cast<int64_t>(m) * kW + k0);
+      const auto yp = reinterpret_cast<const Vec8*>(static_cast<const bf16_t*>(p.block_output) +
+                                                    static_cast<int64_t>(m) * kH + kh0);
+      const auto wp = reinterpret_cast<const Vec8*>(nw + k0);
+#pragma unroll 1
+      for (int grp = 0; grp < kCh / kG; ++grp) {
+      Vec8 r_vec[kG], y_vec[kG], w_vec[kG];
+#pragma unroll
+      for (int i = 0; i < kG; ++i) {
+        const int c = cg + 16 * (kG * grp + i);
+        w_vec[i] = wp[c];
+        if (valid) {
+          r_vec[i] = rp[c];
+          y_vec[i] = yp[c];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kG; ++i) {
+        const int c = cg + 16 * (kG * grp + i);
+        Vec8 xw_vec;
+        if (valid) {
+          Vec8 out_vec;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const auto [rx, ry] = cast<fp32x2_t>(r_vec[i][e]);
+            const auto [yx, yy] = cast<fp32x2_t>(y_vec[i][e]);
+            out_vec[e] = cast<Float2>(fp32x2_t{rx + a * yx, ry + a * yy});
+          }
+          out_ptr[c] = out_vec;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const auto [x0, x1] = cast<fp32x2_t>(out_vec[e]);
+            const auto [w0, w1] = cast<fp32x2_t>(w_vec[i][e]);
+            ss = __fmaf_rn(x0, x0, ss);
+            ss = __fmaf_rn(x1, x1, ss);
+            xw_vec[e] = cast<Float2>(fp32x2_t{__fmul_rn(x0, 1.0f + w0), __fmul_rn(x1, 1.0f + w1)});
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) xw_vec[e] = cast<Float2>(fp32x2_t{0.0f, 0.0f});
+        }
+        *reinterpret_cast<Vec8*>(pool + kOffX + (c >> 3) * kXBox + prow * 128 + (((c & 7) ^ (prow & 7)) << 4)) =
+            xw_vec;
+      }
+      }
+#pragma unroll
+      for (int off = 1; off < 16; off <<= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+      if (cg == 0) p.ws_ss[(static_cast<int64_t>(cl) * kCS + rank) * kRG + prow] = ss;
+    }
+    fence_proxy_async_shared();
+    fence_proxy_async_global();  // peers read our R' by TMA (epilogue staging)
+    bar_work();
+    if (tid == 0) {
+      trace(p, 2);
+      device::ptx::mbar_arrive(&sm.x_full);
+    }
+
+    // ---- drain: warp (tile w / 4, band w % 4): TMEM lane = W_down row 128 tile + 32 band + lane, column = token
+    if (warp < 4 * kMT1) {
+      const int tt = warp >> 2, band = warp & 3;
+      const int f = tt * 128 + band * 32 + lane;
+      device::ptx::mbar_wait_parity(&sm.d1[tt], 0);
+      tc_fence_after();
+      const bool live = tt < 2 || band < 2 || (kNextGate && band == 2);  // warp-uniform
+      if (live) {
+        float* dst = p.ws_p + ((static_cast<int64_t>(cl) * kCS + rank) * kNOut + f) * kRG;
+#pragma unroll
+        for (int c0 = 0; c0 < kRG; c0 += 16) {
+          uint32_t v[16];
+          tc_ld_x16(taddr + ((band * 32) << 16) + tt * kRG + c0, v);
+          tc_wait_ld();
+          if (f < kNOut) {
+            st_v8(dst + c0, v);
+            st_v8(dst + c0 + 8, v + 8);
+          }
+        }
+      }
+      tc_fence_before();
+    }
+    bar_work();
+    if (tid == 0) trace(p, 3);
+    if (tid < kCS) arrive_remote(&sm.cl1, tid);
+    wait_cluster(&sm.cl1, 0);
+    if (tid == 0) trace(p, 4);
+    if (tid == 32) {
+      // R' of this CTA's up columns, all 4 branches, into the x region (free once every down MMA is done).
+      device::ptx::mbar_wait_parity(&sm.d1[kMT1 - 1], 0);
+      fence_proxy_async_global();
+      device::ptx::mbar_arrive_expect_tx(&sm.rp_full, kHC * kRpHalves * kRpBytes);
+      for (int g = 0; g < kHC; ++g) {
+        for (int hh = 0; hh < kRpHalves; ++hh) {
+          tma_2d(smem_u32(pool + kOffX + (g * kRpHalves + hh) * kRpBytes), &rp_map, g * kH + rank * kNC + hh * kRpCols,
+                 row0, &sm.rp_full);
+        }
+      }
+    }
+
+    // ---- phase 2: owner of 8-feature units rank, rank + 16, rank + 32 (unit 40 = next gate dots): fixed-order sum
+    {
+      for (int i = tid; i < kRG * kHC; i += kNWork) {
+        const int n = i % kRG, g = i / kRG;
+        const float* src = p.ws_ss + (static_cast<int64_t>(cl) * kCS + g * kSPB) * kRG + n;
+        float tot_ss = __ldcg(src);
+#pragma unroll
+        for (int j = 1; j < kSPB; ++j) tot_ss += __ldcg(src + j * kRG);
+        constexpr int64_t kHiddenSize = kH;
+        sm.rs[n][g] = math::rsqrt(tot_ss / kHiddenSize + p.eps);
+      }
+      bar_work();
+      const int n_units = (kL / 8 + (kNextGate ? 1 : 0) - rank + kCS - 1) / kCS;
+      for (int pq = warp; pq < n_units * 8 * kPass; pq += 16) {
+        const int pi = pq / kPass;
+        const int n = lane + 32 * (pq % kPass);
+        const int m = row0 + n;
+        const bool st_ok = n < RG && m < R;
+        const int u = rank + kCS * (pi >> 3);
+        const int f = u * 8 + (pi & 7);
+        if (f >= kNOut || n >= kRG) continue;
+        const float* src = p.ws_p + (static_cast<int64_t>(cl) * kCS * kNOut + f) * kRG + n;
+        float pv[kCS];
+#pragma unroll
+        for (int s = 0; s < kCS; ++s) pv[s] = __ldcg(src + static_cast<int64_t>(s) * kNOut * kRG);
+        float tot = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kHC; ++g) {
+          float gs = pv[g * kSPB];
+#pragma unroll
+          for (int j = 1; j < kSPB; ++j) gs = __fadd_rn(gs, pv[g * kSPB + j]);
+          tot = __fmaf_rn(sm.rs[n][g], gs, tot);
+        }
+        if (f < kL) {
+          const float v = __fmul_rn(tot, 0.25f);
+          const float sig = __frcp_rn(__fadd_rn(expf(-v), 1.0f));
+          if (st_ok) static_cast<bf16_t*>(p.ws_t)[static_cast<int64_t>(m) * kL + f] = __float2bfloat16_rn(__fmul_rn(v, sig));
+        } else if constexpr (kNextGate) {
+          if (st_ok) p.next_partials[static_cast<int64_t>(m) * kHC + (f - kL)] = tot;
+        }
+      }
+    }
+    fence_proxy_async_global();  // peers read t by TMA
+    bar_work();
+    if (tid == 0) trace(p, 5);
+    if (tid < kCS) arrive_remote(&sm.cl2, tid);
+    device::PDLTriggerSecondary<kUsePDL>();
+    if (tid == 0) {
+      wait_cluster(&sm.cl2, 0);
+      trace(p, 6);
+      fence_proxy_async_global();
+      device::ptx::mbar_arrive_expect_tx(&sm.t_full, kKB2 * kXBox);
+      for (int kb = 0; kb < kKB2; ++kb) tma_2d(smem_u32(pool + kOffT + kb * kXBox), &t_map, kb * kBK, row0, &sm.t_full);
+    }
+    if (p.flags & kFlagDiscard) {
+      // Drop this CTA's consumed partial lines (its own units, 16 sources) without a DRAM write-back.
+      const int n_units = (kL / 8 + (kNextGate ? 1 : 0) - rank + kCS - 1) / kCS;
+      for (int i = tid; i < n_units * 8 * kCS; i += kNWork) {
+        const int pi = i / kCS, s = i % kCS;
+        const int f = (rank + kCS * (pi >> 3)) * 8 + (pi & 7);
+        if (f < kNOut) discard_l2(p.ws_p + ((static_cast<int64_t>(cl) * kCS + s) * kNOut + f) * kRG);
+      }
+    }
+
+    // ---- epilogue: TMEM lane = permuted W_up row (hidden column 4 x + branch), column = token
+    device::ptx::mbar_wait_parity(&sm.rp_full, 0);
+    const bool use_tanh = (p.flags & kFlagTanh) != 0;
+    const bf16_t* rps = reinterpret_cast<const bf16_t*>(pool + kOffX);
+    bf16_t* mix_s = reinterpret_cast<bf16_t*>(pool + kOffM);
+    for (int task = warp; task < kMT2 * 4; task += 16) {
+      const int tt = task >> 2, band = task & 3;  // band == warp % 4
+      device::ptx::mbar_wait_parity(&sm.d2[tt], 0);
+      tc_fence_after();
+      if (tid == 0 && tt == 0) trace(p, 7);
+      const int g = lane & 3;
+      const int col = tt * 32 + band * 8 + (lane >> 2);
+      const float wg = sm.wn2[g][col];
+#pragma unroll 1
+      for (int c0 = 0; c0 < kRG; c0 += 16) {
+      uint32_t v[16];
+      tc_ld_x16(taddr + ((band * 32) << 16) + kMT1 * kRG + tt * kRG + c0, v);
+      tc_wait_ld();
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const int n = c0 + i;
+        const float logit = round_bf16(__uint_as_float(v[i]));
+        const float sg = use_tanh ? sigmoid_tanh(logit) : sigmoid_triton(logit);
+        const float ix = __bfloat162float(rps[((g * kRpHalves + col / kRpCols) * kRG + n) * kRpCols + col % kRpCols]);
+        const bf16_t xb = __float2bfloat16_rn(ix * sm.rs[n][g] * wg);
+        const float x = __bfloat162float(xb);
+        if (p.normed_output != nullptr && n < RG && row0 + n < R) {
+          static_cast<bf16_t*>(p.normed_output)[static_cast<int64_t>(row0 + n) * kW + g * kH + rank * kNC + col] = xb;
+        }
+        const float s1 = __shfl_down_sync(0xffffffffu, sg, 1), x1 = __shfl_down_sync(0xffffffffu, x, 1);
+        const float s2 = __shfl_down_sync(0xffffffffu, sg, 2), x2 = __shfl_down_sync(0xffffffffu, x, 2);
+        const float s3 = __shfl_down_sync(0xffffffffu, sg, 3), x3 = __shfl_down_sync(0xffffffffu, x, 3);
+        if (g == 0) {
+          float total = __fadd_rn(__fmul_rn(sg, x), __fmul_rn(s1, x1));
+          total = __fmaf_rn(s2, x2, total);
+          total = __fmaf_rn(s3, x3, total);
+          mix_s[n * kNC + col] = __float2bfloat16_rn(__fmul_rn(total, 0.25f));
+        }
+      }
+      }
+      tc_fence_before();
+    }
+    bar_work();
+    if (tid == 0) trace(p, 8);
+    {
+      constexpr int kVecRow = kNC * 2 / 16;  // 20 16-byte chunks per token row
+      for (int i = tid; i < kRG * kVecRow; i += kNWork) {
+        const int n = i / kVecRow, c = i % kVecRow;
+        const int m = row0 + n;
+        if (n < RG && m < R) {
+          *reinterpret_cast<uint4*>(static_cast<bf16_t*>(p.mixed) + static_cast<int64_t>(m) * kH + rank * kNC + 8 * c) =
+              *reinterpret_cast<const uint4*>(mix_s + n * kNC + 8 * c);
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) trace(p, 9);
+  if (warp == 0) {
+    tc_fence_after();
+    tc_dealloc(taddr, kTmemCols);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- host
+inline CUtensorMap make_map(const void* base, uint64_t cols, uint64_t rows, uint64_t row_stride_bytes,
+                            uint32_t box_cols, uint32_t box_rows, bool swizzle = true) {
+  CUtensorMap map{};
+  uint64_t dim[2] = {cols, rows};
+  uint64_t stride[1] = {row_stride_bytes};
+  uint32_t box[2] = {box_cols, box_rows};
+  uint32_t elem_stride[2] = {1, 1};
+  const CUresult res = cuTensorMapEncodeTiled(
+      &map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(base), dim, stride, box, elem_stride,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  host::RuntimeCheck(res == CUDA_SUCCESS, "hc_boundary_c16: cuTensorMapEncodeTiled failed");
+  return map;
+}
+
+}  // namespace HCC_NS
+
+template <bool kUsePDL, bool kNextGate>
+struct HCC_STRUCT {
+  static constexpr auto kernel = HCC_NS::hc_boundary_c16_kernel<kUsePDL, kNextGate>;
+  static constexpr int kSmem = sizeof(HCC_NS::Smem) + 1024;
+  static_assert(kSmem <= HCC_NS::kSmemCap, "shared memory");
+
+  static void prepare() {
+    static bool done = false;
+    if (!done) {
+      host::RuntimeCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess,
+                         "hc_boundary_c16: smem attribute");
+      host::RuntimeCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess,
+                         "hc_boundary_c16: non-portable cluster size");
+      done = true;
+    }
+  }
+
+  // Clusters of 16 resident at once on the current stream's device (SM partition).
+  static int64_t max_clusters(const tvm::ffi::TensorView probe, int64_t stream) {
+    prepare();
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(HCC_NS::kCS * 64, 1, 1);
+    cfg.blockDim = dim3(HCC_NS::kThreads, 1, 1);
+    cfg.dynamicSmemBytes = kSmem;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim = {static_cast<unsigned>(HCC_NS::kCS), 1, 1};
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    (void)probe;
+    cfg.stream = reinterpret_cast<cudaStream_t>(stream);
+    int n = 0;
+    const cudaError_t e = cudaOccupancyMaxActiveClusters(&n, kernel, &cfg);
+    if (e != cudaSuccess) {
+      cudaFuncAttributes fa{};
+      cudaFuncGetAttributes(&fa, kernel);
+      (void)cudaGetLastError();
+      // -1000000 - code; the caller prints the attributes encoded below.
+      return -(1000000LL * static_cast<int64_t>(e) + 1000LL * fa.numRegs + fa.maxThreadsPerBlock / 4);
+    }
+    return n;
+  }
+
+  static void
+  run(const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView partials,
+      const tvm::ffi::TensorView norm_weight,
+      const tvm::ffi::TensorView next_inject_weight,
+      const tvm::ffi::TensorView w_down,
+      const tvm::ffi::TensorView w_up,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView normed_output,
+      int64_t write_normed,
+      const tvm::ffi::TensorView next_partials,
+      const tvm::ffi::TensorView mixed,
+      const tvm::ffi::TensorView ws_p,
+      const tvm::ffi::TensorView ws_ss,
+      const tvm::ffi::TensorView ws_t,
+      const tvm::ffi::TensorView dbg,
+      int64_t use_dbg,
+      int64_t rg,
+      int64_t flags,
+      double eps) {
+    using namespace host;
+    prepare();
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({M, HCC_NS::kH}).with_dtype<bf16_t>().with_device(device).verify(block_output).verify(mixed);
+    TensorMatcher({M, HCC_NS::kW}).with_dtype<bf16_t>().with_device(device).verify(residual).verify(output);
+    TensorMatcher({M, HCC_NS::kHC}).with_dtype<fp32_t>().with_device(device).verify(partials);
+    if (write_normed) TensorMatcher({M, HCC_NS::kW}).with_dtype<bf16_t>().with_device(device).verify(normed_output);
+    TensorMatcher({HCC_NS::kW}).with_dtype<bf16_t>().with_device(device).verify(norm_weight);
+    if constexpr (kNextGate) {
+      TensorMatcher({HCC_NS::kHC, HCC_NS::kW}).with_dtype<bf16_t>().with_device(device).verify(next_inject_weight);
+      TensorMatcher({M, HCC_NS::kHC}).with_dtype<fp32_t>().with_device(device).verify(next_partials);
+    }
+    TensorMatcher({HCC_NS::kL, HCC_NS::kW}).with_dtype<bf16_t>().with_device(device).verify(w_down);
+    auto LDU = SymbolicSize{"ldu"};
+    TensorMatcher({HCC_NS::kW, LDU}).with_dtype<bf16_t>().with_device(device).verify(w_up);
+    auto TR = SymbolicSize{"t_rows"};
+    TensorMatcher({TR, HCC_NS::kL}).with_dtype<bf16_t>().with_device(device).verify(ws_t);
+    auto PN = SymbolicSize{"p_numel"};
+    TensorMatcher({PN}).with_dtype<fp32_t>().with_device(device).verify(ws_p);
+    auto SN = SymbolicSize{"ss_numel"};
+    TensorMatcher({SN}).with_dtype<fp32_t>().with_device(device).verify(ws_ss);
+    const auto rows = static_cast<int64_t>(M.unwrap());
+    const auto ldu = static_cast<int64_t>(LDU.unwrap());
+    RuntimeCheck(rg >= 8 && rg <= HCC_NS::kRG, "hc_boundary_c16: rows per cluster in 8..kRG");
+    const int64_t clusters = (rows + rg - 1) / rg;
+    RuntimeCheck(static_cast<int64_t>(TR.unwrap()) >= clusters * rg, "hc_boundary_c16: ws_t rows");
+    RuntimeCheck(static_cast<int64_t>(PN.unwrap()) >= clusters * HCC_NS::kCS * HCC_NS::kNOut * HCC_NS::kRG, "ws_p too small");
+    RuntimeCheck(static_cast<int64_t>(SN.unwrap()) >= clusters * HCC_NS::kCS * HCC_NS::kRG, "ws_ss too small");
+    RuntimeCheck(ldu >= HCC_NS::kL && ldu % 8 == 0, "w_up must hold >= 320 columns, 16-byte rows");
+    const int64_t grid = clusters * HCC_NS::kCS;
+    if (use_dbg) {
+      auto DN = SymbolicSize{"dbg_numel"};
+      TensorMatcher({DN}).with_dtype<int64_t>().with_device(device).verify(dbg);
+      RuntimeCheck(static_cast<int64_t>(DN.unwrap()) >= grid * HCC_NS::kDbgSlots, "trace buffer too small");
+    }
+    const auto dev = device.unwrap();
+    const auto wd_map = HCC_NS::make_map(w_down.data_ptr(), HCC_NS::kW, HCC_NS::kL, HCC_NS::kW * 2, HCC_NS::kBK, 64);
+    const auto inj_map = HCC_NS::make_map(kNextGate ? next_inject_weight.data_ptr() : w_down.data_ptr(), HCC_NS::kW,
+                                       HCC_NS::kHC, HCC_NS::kW * 2, HCC_NS::kBK, HCC_NS::kNQ);
+    const auto wu_map = HCC_NS::make_map(w_up.data_ptr(), ldu, HCC_NS::kW, ldu * 2, HCC_NS::kBK, 128);
+    const auto t_map = HCC_NS::make_map(ws_t.data_ptr(), HCC_NS::kL, TR.unwrap(), HCC_NS::kL * 2, HCC_NS::kBK, HCC_NS::kRG);
+    const auto rp_map = HCC_NS::make_map(output.data_ptr(), HCC_NS::kW, rows, HCC_NS::kW * 2, HCC_NS::kRpCols, HCC_NS::kRG, false);
+    const auto params = HCC_NS::Params{
+        .block_output = block_output.data_ptr(),
+        .residual = residual.data_ptr(),
+        .partials = static_cast<const float*>(partials.data_ptr()),
+        .norm_weight = norm_weight.data_ptr(),
+        .output = output.data_ptr(),
+        .normed_output = write_normed ? normed_output.data_ptr() : nullptr,
+        .next_partials = kNextGate ? static_cast<float*>(next_partials.data_ptr()) : nullptr,
+        .mixed = mixed.data_ptr(),
+        .ws_p = static_cast<float*>(ws_p.data_ptr()),
+        .ws_ss = static_cast<float*>(ws_ss.data_ptr()),
+        .ws_t = ws_t.data_ptr(),
+        .dbg = use_dbg ? static_cast<long long*>(dbg.data_ptr()) : nullptr,
+        .rows = static_cast<int>(rows),
+        .rg = static_cast<int>(rg),
+        .flags = static_cast<int>(flags),
+        .eps = static_cast<float>(eps),
+    };
+    LaunchKernel(static_cast<uint32_t>(grid), HCC_NS::kThreads, dev, kSmem)
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(HCC_NS::kCS, 1, 1)})(
+            kernel, wd_map, inj_map, wu_map, t_map, rp_map, params);
+  }
+};
+
+}  // namespace sglang
+'''
+
+
+def _c16_source_path(rgv: int) -> str:
+    import hashlib
+
+    from sglang.kernels.jit.utils.compile.cache import cache_root
+
+    data = (f"#define HCC_RG {rgv}\n#define HCC_CS 16\n" + HCC_CUDA_SOURCE).encode()
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    directory = cache_root() / "inline-src"
+    path = directory / f"hc_boundary_c16_rg{rgv}-{digest}.cuh"
+    if not path.is_file() or path.read_bytes() != data:
+        directory.mkdir(parents=True, exist_ok=True)
+        staged = directory / f".{path.name}.{os.getpid()}.tmp"
+        staged.write_bytes(data)
+        os.replace(staged, path)
+    return str(path)
+
+
+@cache_once
+def _c16_jit_module(rgv: int):
+    pdl = is_arch_support_pdl()
+    wrappers = [(f"run_{'g' if g else 'x'}", f"HcBoundaryCluster16Rg{rgv}<{_b(pdl)}, {_b(g)}>::run") for g in (True, False)]
+    wrappers.append(("max_clusters", f"HcBoundaryCluster16Rg{rgv}<{_b(pdl)}, true>::max_clusters"))
+    return load_jit(
+        f"hc_boundary_c16_rg{rgv}",
+        str(pdl),
+        cuda_files=[_c16_source_path(rgv)],
+        cuda_wrappers=wrappers,
+        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
+    )
+
+
+_c16_workspaces: dict = {}
+
+
+def _c16_workspace(device: torch.device):
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    ws = _c16_workspaces.get(key)
+    if ws is None:
+        dev = torch.device("cuda", key)
+        tok = _C16_MAX_ROWS + _C16_RG_VARIANTS[-1]  # clusters x rg <= rows + rg
+        ws = (
+            torch.zeros(tok * _C16_CS * _C16_NOUT, dtype=torch.float32, device=dev),
+            torch.zeros(tok * _C16_CS, dtype=torch.float32, device=dev),
+            torch.zeros((tok, LOWRANK), dtype=torch.bfloat16, device=dev),
+        )
+        _c16_workspaces[key] = ws
+    return ws
+
+
+@cache_once
+def _c16_clusters(device_index: int) -> int:
+    probe = torch.empty(1, device=f"cuda:{device_index}")
+    return int(_c16_jit_module(_C16_RG_VARIANTS[0]).max_clusters(probe, torch.cuda.current_stream(device_index).cuda_stream))
+
+
+def _c16_on_lane() -> bool:
+    try:
+        from sglang.srt.utils.lane_sm import lane_sm_enabled
+    except ImportError:
+        return False
+    return lane_sm_enabled()
+
+
+def _c16_rows(rows: int, device_index: int) -> bool:
+    return (
+        _C16_MAX_ROWS > 0
+        and max(_C16_MIN_ROWS, 1) <= rows <= _C16_MAX_ROWS
+        and (_C16_LANES or not _c16_on_lane())
+        and _c16_clusters(device_index) > 0
+    )
+
+
+def _c16_rg(rows: int, device_index: int) -> int:
+    per = -(-rows // max(1, _c16_clusters(device_index)))
+    per = -(-per // 8) * 8
+    return max(8, min(_C16_RG_VARIANTS[-1], per))
+
+
+def _hc_boundary_c16(block_output, residual, *, partials, norm_weight, eps, next_inject_weight, w_down,
+                     w_up_permuted, write_normed, flags, trace):
+    global _c16_logged
+    rows = residual.shape[0]
+    device = residual.device
+    dev_index = device.index if device.index is not None else torch.cuda.current_device()
+    rg = _c16_rg(rows, dev_index)
+    next_gate = next_inject_weight is not None
+    ws_p, ws_ss, ws_t = _c16_workspace(device)
+    out = torch.empty_like(residual)
+    normed = torch.empty_like(residual) if write_normed else None
+    mixed = torch.empty((rows, HS), dtype=residual.dtype, device=device)
+    next_partials = torch.empty((rows, HC), dtype=torch.float32, device=device) if next_gate else None
+    if not _c16_logged:
+        _c16_logged = True
+        logger.info(
+            "HC boundary C16 on (K27): rows %d..%d, one 16-CTA cluster per <= 32 rows (cluster-scope syncs); "
+            "first rows=%d rg=%d clusters resident=%d next_gate=%s normed=%s",
+            max(_C16_MIN_ROWS, 1), _C16_MAX_ROWS, rows, rg, _c16_clusters(dev_index), next_gate, write_normed,
+        )
+    rgv = next(v for v in _C16_RG_VARIANTS if rg <= v)
+    getattr(_c16_jit_module(rgv), f"run_{'g' if next_gate else 'x'}")(
+        block_output, residual, partials, norm_weight,
+        next_inject_weight if next_gate else w_down, w_down, w_up_permuted,
+        out, normed if write_normed else out, int(write_normed), next_partials if next_gate else partials, mixed,
+        ws_p, ws_ss, ws_t,
+        trace if trace is not None else ws_ss, int(trace is not None), int(rg),
         FLAGS_DEFAULT if flags is None else int(flags) & (FLAG_DISCARD | FLAG_TANH),
         float(eps),
     )

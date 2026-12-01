@@ -44,6 +44,11 @@ _KS_BOUNDARY_MAX_ROWS = (
     if _HC_MACRO and _Q38C_EXTEND_PATH
     else 0
 )
+# K27: SGLANG_HC_BOUNDARY_C16_MAX_ROWS (<= 1024, 0 = off) lets the one-launch boundary serve more rows through
+# hc_boundary_ks's cluster kernel (one 16-CTA cluster per <= 32 rows; kernels/ops/gemm/hc_boundary_ks.py).
+_C16_MAX_ROWS = min(int(os.environ.get("SGLANG_HC_BOUNDARY_C16_MAX_ROWS", "0")), 1024)
+if 0 < _KS_BOUNDARY_MAX_ROWS < _C16_MAX_ROWS:
+    _KS_BOUNDARY_MAX_ROWS = _C16_MAX_ROWS
 _KS_BOUNDARY_FLAGS = int(os.environ.get("SGLANG_HC_BOUNDARY_KS_FLAGS", "3"))
 _KS_BOUNDARY_BUILT: list = []
 # Prefill write-back plus the next read's mix without the [rows, 10240] normalized copy (kernels/ops/gemm/hc_rstd:
