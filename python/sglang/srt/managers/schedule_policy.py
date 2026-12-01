@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.disaggregation import l16_loopstat
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
@@ -204,6 +205,8 @@ class SchedulePolicy:
         self._spf_match_round = 0
         # rid -> round of its last prefix match in calc_priority
         self._spf_matched: Dict[str, int] = {}
+        # (policy, rids matched, temporary_deprioritized) from prematch, for the next calc_priority
+        self._prematched = None
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -233,9 +236,19 @@ class SchedulePolicy:
                     waiting_queue, self.priority_sign
                 )
         elif isinstance(policy, CacheAwarePolicy):
-            temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
-            )
+            temporary_deprioritized = self._take_prematch(waiting_queue, policy)
+            if (
+                temporary_deprioritized is not None
+                and policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                and envs.SGLANG_K5_PREMATCH_CHECK.get()
+            ):
+                temporary_deprioritized = self._k5_check_order(
+                    waiting_queue, policy, temporary_deprioritized
+                )
+            if temporary_deprioritized is None:
+                temporary_deprioritized = self._compute_prefix_matches(
+                    waiting_queue, policy
+                )
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
                     waiting_queue, temporary_deprioritized
@@ -282,6 +295,71 @@ class SchedulePolicy:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 
         self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
+
+    def prematch(self, waiting_queue: List[Req]) -> None:
+        """calc_priority's prefix matching, run ahead while the GPU still has work queued.
+
+        The next calc_priority reuses it and matches only requests that arrived since;
+        the sort only needs an estimate, admission re-matches what it considers.
+        """
+        policy = self._determine_active_policy(waiting_queue)
+        self._prematched = None
+        if not isinstance(policy, CacheAwarePolicy) or self._spf_match_every > 1:
+            return
+        deprioritized = self._compute_prefix_matches(waiting_queue, policy)
+        self._prematched = (policy, {r.rid for r in waiting_queue}, deprioritized)
+
+    def drop_prematch(self) -> None:
+        self._prematched = None
+
+    def _take_prematch(
+        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+    ) -> Optional[Set[int]]:
+        pm, self._prematched = self._prematched, None
+        if pm is None or pm[0] != policy:
+            return None
+        _, seen, deprioritized = pm
+        for r in waiting_queue:
+            if r.rid in seen:
+                continue
+            prefix_ids = (
+                r.origin_input_ids
+                if not r.output_ids
+                else r.origin_input_ids + r.output_ids
+            )
+            match_kv_cache(r, self.tree_cache, prefix_ids)
+            # A new in-batch caching candidate changes who is deprioritized: redo all.
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                return None
+        return deprioritized
+
+    def _k5_check_order(
+        self, waiting_queue: List[Req], policy: CacheAwarePolicy, deprioritized: Set[int]
+    ) -> Set[int]:
+        def order(dep):
+            q = list(waiting_queue)
+            SchedulePolicy._sort_by_shortest_prefill(q, dep)
+            return [r.rid for r in q]
+
+        stale = order(deprioritized)
+        stale_work = {r.rid: self._shortest_prefill_work(r) for r in waiting_queue}
+        fresh_dep = self._compute_prefix_matches(waiting_queue, policy)
+        fresh = order(fresh_dep)
+        diff = max(
+            (abs(self._shortest_prefill_work(r) - stale_work[r.rid]) for r in waiting_queue),
+            default=0,
+        )
+        st = self.__dict__.setdefault("_k5_check", [0, 0, 0, 0])
+        st[0] += 1
+        st[1] += stale[:1] == fresh[:1]
+        st[2] += stale[:8] == fresh[:8]
+        st[3] = max(st[3], diff)
+        if st[0] % 50 == 0:
+            logger.info(
+                "K5_CHECK prematch calls=%d head_same=%d top8_same=%d max_work_diff=%d",
+                *st,
+            )
+        return fresh_dep
 
     def _touch_waiting_prefixes(
         self,
@@ -370,6 +448,10 @@ class SchedulePolicy:
             self._spf_match_round += 1
             last, self._spf_matched = self._spf_matched, {}
 
+        # The match only reads its key: a request with no output yet matches its
+        # prompt as is, without an O(context) copy per round.
+        no_copy = l16_loopstat.k5_on()
+
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
@@ -386,7 +468,10 @@ class SchedulePolicy:
                     self._spf_matched[r.rid] = seen
                     continue
                 self._spf_matched[r.rid] = self._spf_match_round
-            prefix_ids = r.origin_input_ids + r.output_ids
+            if no_copy and not r.output_ids:
+                prefix_ids = r.origin_input_ids
+            else:
+                prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.

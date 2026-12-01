@@ -86,6 +86,8 @@ class LoopStat:
         self.ab_graph = self.ab_base_bs is not None or self.ab_treat_bs is not None
         self.ab_defer = os.environ.get("SGLANG_TRTL16_AB_DEFER", "") == "1"
         self.defer_on = False
+        self.ab_k5 = os.environ.get("SGLANG_TRTL16_AB_K5", "") == "1"
+        self.k5_on = False
         self.sync_counts = {}
         self.knob = 0
         if os.environ.get("SGLANG_TRTL16_SYNC_DEBUG", "") == "1" and self.write:
@@ -134,7 +136,7 @@ class LoopStat:
             return
         w = self.sched.forward_ct // self.win
         # Each enabled knob takes the next bit of the window index; the row's knob keeps
-        # fixed positions (bit0 poll, bit1 graph buckets, bit2 deferred metadata send).
+        # fixed positions (bit0 poll, bit1 graph buckets, bit2 deferred metadata send, bit3 k5).
         k = pos = 0
         if self.ab_poll is not None:
             b = (w >> pos) & 1
@@ -151,8 +153,15 @@ class LoopStat:
             COARSE_ACTIVE = self.ab_treat_bs if b else self.ab_base_bs
         if self.ab_defer:
             b = (w >> pos) & 1
+            pos += 1
             k |= b << 2
             self.defer_on = bool(b)
+        if self.ab_k5:
+            b = (w >> pos) & 1
+            k |= b << 3
+            if self.k5_on != bool(b):
+                torch.cuda.nvtx.mark(f"k5ab={b}")
+            self.k5_on = bool(b)
         self.knob = k
 
     # ---- GPU events -----------------------------------------------------------
@@ -260,6 +269,13 @@ _NO_SYNC_ENV = os.environ.get("SGLANG_TRTL16_PREALLOC_NO_SYNC", "").lower() in (
 def prealloc_no_sync() -> bool:
     """SGLANG_TRTL16_PREALLOC_NO_SYNC, or its A/B window when loopstat alternates it."""
     return _NO_SYNC_ENV or (STAT is not None and STAT.defer_on)
+
+
+def k5_on() -> bool:
+    """SGLANG_K5_SCHED_IDLE, or its A/B window when loopstat alternates it (SGLANG_TRTL16_AB_K5=1)."""
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_K5_SCHED_IDLE.get() or (STAT is not None and STAT.k5_on)
 
 
 def init(scheduler) -> Optional[LoopStat]:
