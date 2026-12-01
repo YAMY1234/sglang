@@ -351,6 +351,36 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIs(adder.add_chunked_req(req), req)
         self.assertEqual(req.extend_len, 4096)
 
+    def test_memory_limited_continuation_cut_ends_on_a_page(self):
+        # SGLANG_S8_CHUNK_PAGE_ALIGN: a continuation the memory budget cuts short
+        # ends on a page, so the next chunk's prefix stays on a QSA compress
+        # group; a cut the budget does not shorten keeps its length.
+        import sglang.srt.mem_cache.prefill_budget as prefill_budget
+
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = (
+            (5003, False, 5003),
+            (5003, True, 4992),
+            (37, True, 64),
+            (32768, False, 16384),
+            (32768, True, 16384),
+        )
+        for available, align, expected in cases:
+            with (
+                self.subTest(available=available, align=align),
+                patch.object(prefill_budget, "_ALIGN_MEMORY_CUT", align),
+            ):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=16384
+                )
+                req = self.create_shared_req("continuation")
+                req.prefix_len = 16384
+                req.full_untruncated_fill_ids = list(range(65536))
+                self.assertIs(adder.add_chunked_req(req), req)
+                self.assertEqual(req.extend_len, expected)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without
