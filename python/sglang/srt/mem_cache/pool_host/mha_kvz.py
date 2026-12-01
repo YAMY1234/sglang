@@ -17,8 +17,9 @@
   writes it), CLEAN. A CLEAN unpinned page is reusable, stale copies and then the least recently
   used first. ``prepare_load`` pins a load's ring pages and fills the missing ones; the pins go
   once the load's completion event has passed. Loads pin at most ``ring - WRITE_RESERVE_PAGES``
-  pages, so a write-back always finds ring pages that free without the scheduler. ``prefetch``
-  (at a waiting request's match) fills ring pages without pinning them, behind the loads.
+  pages, so a write-back always finds ring pages that free without the scheduler; the ring is
+  sized so that the longest request's load fits there alone. ``prefetch`` (for a request held
+  back at admission) fills ring pages without pinning them, behind the loads.
 """
 
 from __future__ import annotations
@@ -54,10 +55,10 @@ WRITE_RESERVE_PAGES = 4 * WRITE_CHUNK_PAGES
 # Jobs a codec thread takes in one batch call.
 JOB_BATCH = 64
 # Decompression job priorities: an admitted load, then a request held back at admission
-# until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER), then a match-stage prefetch.
-LOAD, DEFERRED, PREFETCH = 0, 1, 2
+# until its hit is in the ring (SGLANG_HICACHE_KVZ_DEFER).
+LOAD, DEFERRED = 0, 1
 # Pages per decompression job and about per batch call: a load queued behind a running
-# prefetch batch waits for at most this many pages (~6 ms on 16 threads).
+# deferred batch waits for at most this many pages (~6 ms on 16 threads).
 FILL_CHUNK_PAGES = 128
 
 
@@ -70,13 +71,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         page_size,
         layout,
         *args,
+        max_load_tokens: Optional[int],
         **kwargs,
     ):
         if layout != "page_first" or buffer_info.head_dim != buffer_info.v_head_dim:
             raise NotImplementedError(
                 f"{kvz.ENV}: needs the page_first host layout and equal K / V widths"
             )
-        self.ring_pages = kvz.RING_PAGES
+        self.ring_pages = kvz.ring_pages(page_size, max_load_tokens)
         self.ratio_cap = kvz.RATIO_CAP
         self.seg_bytes = kvz.SEGMENT_BYTES
         self.verify = kvz.VERIFY
@@ -458,6 +460,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 raise RuntimeError(
                     "HICACHE_KVZ: load of a host page that holds no data"
                 )
+            if len(pages) > self.ring_pages - WRITE_RESERVE_PAGES:
+                raise RuntimeError(
+                    f"HICACHE_KVZ: a load of {len(pages)} pages does not fit the "
+                    f"{self.ring_pages}-page ring beside its write reserve"
+                )
             hit = self._page_in_ring(pages)
             held = self.page_ring[pages[hit]]
             need = pages[~hit]
@@ -485,11 +492,14 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
         with self.lock:
             np.subtract.at(self.ring_pin, self._prepared.pop(), 1)
 
-    def prefetch(self, host_indices: torch.Tensor, prio: int = PREFETCH) -> bool:
-        """At a waiting request's match: start decompressing its host pages that are not in
-        the ring into reusable ring pages, unpinned, at most ``PREFETCH_PAGES`` in flight and
-        never into the write reserve. False when the budget clipped it."""
-        pages = np.unique(host_indices.numpy() // self.page_size)
+    def pages_of(self, host_indices: torch.Tensor) -> np.ndarray:
+        """The logical pages of a page-aligned span of host slots."""
+        return self._pages(host_indices)
+
+    def prefetch(self, pages: np.ndarray, prio: int = DEFERRED) -> bool:
+        """Start decompressing those of ``pages`` that are not in the ring into reusable ring
+        pages, unpinned, at most ``PREFETCH_PAGES`` in flight and never into the write
+        reserve. False when the budget clipped it."""
         with self.lock:
             in_ring = self._page_in_ring(pages)
             need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
@@ -515,11 +525,11 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 self.stats["prefetch_pages"] += n
             return n == len(need)
 
-    def load_ready(self, host_indices: torch.Tensor) -> bool:
-        """At admission (SGLANG_HICACHE_KVZ_DEFER): True when the hit loads without waiting for
-        a decompression; else its missing pages are queued ahead of prefetches, and False.
+    def load_ready(self, pages: np.ndarray) -> bool:
+        """At admission (SGLANG_HICACHE_KVZ_DEFER): True when a load of ``pages`` needs no
+        decompression; else the missing pages are queued behind admitted loads, and False.
+        Vectorized over the pages, so the scheduler thread pays microseconds per call.
         """
-        pages = np.unique(host_indices.numpy() // self.page_size)
         with self.lock:
             in_ring = self._page_in_ring(pages)
             slots = self.page_ring[pages[in_ring]]
@@ -528,7 +538,7 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
                 or (self.ring_state[slots] == FILLING).any()
             ):
                 return True
-            self.prefetch(host_indices, DEFERRED)
+            self.prefetch(pages)
             return False
 
     def _fill(self, pages: np.ndarray, slots: np.ndarray, prio: int = LOAD) -> None:

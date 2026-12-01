@@ -11,8 +11,8 @@ fixed segments, behind a pinned ring of whole pages that the stock copy kernels 
   pages into the arena and leaves the ring copy clean for reuse;
 - a load-back is prepared at admission (``prepare_load``: the pages not in the ring are
   decompressed into it on a decompression thread) and ``start_loading`` waits for them
-  (``wait_load_ready``) and loads from the ring; ``SGLANG_HICACHE_KVZ_PREFETCH=1`` (default)
-  also starts the decompression when a waiting request's match finds host pages.
+  (``wait_load_ready``) and loads from the ring. The ring holds at least the longest request's
+  pages (``--context-length``) beside the write reserve, so every load can be prepared.
 
 Sizing: the KV + index share of ``--hicache-size`` holds the ring, the page metadata, the arena
 and the index host pool. Logical KV slots are sized for the arena at
@@ -20,21 +20,25 @@ and the index host pool. Logical KV slots are sized for the arena at
 reserves its raw size in segments until it is compressed, so pages that compress worse only
 lower ``available_size()`` (host eviction frees more), never fail a write.
 
-Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096), ``SGLANG_HICACHE_KVZ_THREADS`` (16, per
+Other switches: ``SGLANG_HICACHE_KVZ_RING_PAGES`` (4096, raised to fit the longest load),
+``SGLANG_HICACHE_KVZ_THREADS`` (16, per
 direction), ``SGLANG_HICACHE_KVZ_LEVEL`` (1), ``SGLANG_HICACHE_KVZ_SEGMENT_KB`` (16),
 ``SGLANG_HICACHE_KVZ_VERIFY=1`` (CRC32C per page, checked on every decompression; default 0),
-``SGLANG_HICACHE_KVZ_PREFETCH_PAGES`` (1024 prefetched pages in flight at most),
+``SGLANG_HICACHE_KVZ_PREFETCH_PAGES`` (1024 pages in flight at most for deferred requests),
 ``SGLANG_HICACHE_KVZ_LIBZSTD`` (a libzstd file to link instead of the system one),
 ``SGLANG_HICACHE_KVZ_DEFER`` (1: a request whose host hit is still decompressing stays in the
 waiting queue, so the scheduler never waits in ``start_loading``; 0: it waits there) and
-``SGLANG_HICACHE_KVZ_DEFER_MS`` (500: after this the request is admitted and waits as with 0).
+``SGLANG_HICACHE_KVZ_DEFER_MS`` (500: after this the request is admitted and waits as with 0)
+and ``SGLANG_HICACHE_KVZ_DEFER_PER_ROUND`` (2: after this many deferred requests the round admits
+no more, which bounds the gate's work per round; their unpinned ring pages compete with each
+other, so a larger value wants a larger ring).
 The pool logs ``HICACHE_KVZ <key>: ...`` lines: sizing, the physical tier, and counters at 1, 2,
 4, 8, ... load-backs and at the first load-back after 60 s without a line.
 """
 
 import logging
 import os
-from typing import Sequence
+from typing import Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +65,11 @@ RING_PAGES = _env("SGLANG_HICACHE_KVZ_RING_PAGES", 4096)
 THREADS = _env("SGLANG_HICACHE_KVZ_THREADS", 16)
 LEVEL = _env("SGLANG_HICACHE_KVZ_LEVEL", 1)
 SEGMENT_BYTES = _env("SGLANG_HICACHE_KVZ_SEGMENT_KB", 16) * 1024
-PREFETCH = os.environ.get("SGLANG_HICACHE_KVZ_PREFETCH", "1") == "1"
 PREFETCH_PAGES = _env("SGLANG_HICACHE_KVZ_PREFETCH_PAGES", 1024)
 VERIFY = os.environ.get("SGLANG_HICACHE_KVZ_VERIFY", "0") == "1"
 DEFER = os.environ.get("SGLANG_HICACHE_KVZ_DEFER", "1") == "1"
 DEFER_MS = _env("SGLANG_HICACHE_KVZ_DEFER_MS", 500)
+DEFER_PER_ROUND = _env("SGLANG_HICACHE_KVZ_DEFER_PER_ROUND", 2)
 
 # Metadata bytes per page besides its segment table: state, codec, two frame sizes, CRC, ring
 # slot, generation.
@@ -97,18 +101,32 @@ def engaged(*, use_mla: bool, layout: str, io_backend: str, storage_backend) -> 
     return True
 
 
+def ring_pages(page_size: int, max_load_tokens: Optional[int]) -> int:
+    """SGLANG_HICACHE_KVZ_RING_PAGES, raised so that a load of the longest request fits beside
+    the write reserve: prepare_load refuses a larger one at every admission."""
+    from sglang.srt.mem_cache.pool_host.mha_kvz import WRITE_RESERVE_PAGES
+
+    if not max_load_tokens:
+        raise ValueError(
+            f"{ENV}: needs --context-length, the longest load the ring must hold"
+        )
+    return max(RING_PAGES, -(-max_load_tokens // page_size) + WRITE_RESERVE_PAGES)
+
+
 def size_host_tier(
     *,
     kv_share_gb: float,
     kv_bytes_per_token: int,
     index_bytes_per_token: float,
     page_size: int,
+    max_load_tokens: Optional[int],
 ) -> float:
     """The GB the compressed pool sizes its logical KV slots from (slots x raw bytes per token):
     the KV + index share holds the ring, the metadata, the arena at RATIO_CAP and the index pool.
     """
     page_bytes = page_size * kv_bytes_per_token
-    ring = RING_PAGES * page_bytes
+    n_ring = ring_pages(page_size, max_load_tokens)
+    ring = n_ring * page_bytes
     per_token = (
         kv_bytes_per_token / RATIO_CAP
         + index_bytes_per_token
@@ -127,7 +145,7 @@ def size_host_tier(
         "(arena %d B/token raw / ratio cap %.3g, index %.0f B/token, metadata); uncompressed this "
         "share would hold %.2fM",
         kv_share_gb,
-        RING_PAGES,
+        n_ring,
         ring / 1e9,
         tokens / 1e6,
         per_token,

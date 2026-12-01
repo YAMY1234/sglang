@@ -176,6 +176,30 @@ class TestKvzDeferredAdmission(CustomTestCase):
         self.assertFalse(held.kv.mamba_needs_clear)
         self.assertTrue(ready.kv.mamba_needs_clear)
 
+    def test_the_gate_asks_at_most_defer_per_round_requests(self):
+        # w12a: with ~300 queued requests the scheduler's kvz work per round must not grow
+        # with the queue.
+        waiting = [_Req(holds_row=False) for _ in range(300)]
+        for req in waiting:
+            req.kv.holds_mamba = False
+        s = self._scheduler(DisaggregationMode.NULL, [], None, list(waiting))
+        s.tree_cache.kvz_load_ready = Mock(return_value=False)
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.multiple(hicache_kvz_host, ENABLED=True, DEFER=True),
+            patch.object(ScheduleBatch, "init_new") as init_new,
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None,
+                running_batch=ScheduleBatch(reqs=[]),
+            )
+        init_new.assert_not_called()
+        self.assertEqual(
+            s.tree_cache.kvz_load_ready.call_count, hicache_kvz_host.DEFER_PER_ROUND
+        )
+        self.assertEqual(s.waiting_queue, waiting)
+
     def test_defer_off_admits_without_asking(self):
         can_run_list, s, held, ready = self._admit(defer=False)
         self.assertEqual(can_run_list, [held, ready])

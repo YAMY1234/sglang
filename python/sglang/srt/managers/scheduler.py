@@ -4437,6 +4437,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        kvz_deferred = 0
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
@@ -4510,6 +4511,10 @@ class Scheduler(
                 and not self.tree_cache.kvz_load_ready(req)
             ):
                 self._release_unadmitted_match(req)
+                kvz_deferred += 1
+                # bounds the gate's work per round by a constant, not by the queue
+                if kvz_deferred >= hicache_kvz_host.DEFER_PER_ROUND:
+                    break
                 continue
             res = adder.add_one_req(
                 req,

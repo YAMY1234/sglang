@@ -6,7 +6,6 @@ import os
 import threading
 import time
 from array import array
-from collections import OrderedDict
 from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
@@ -483,10 +482,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
-        # SGLANG_HICACHE_KVZ_PREFETCH: anchors whose host hit is already prefetched.
-        self._kvz_prefetched: OrderedDict[NodeId, None] = OrderedDict()
-        # SGLANG_HICACHE_KVZ_DEFER: rid -> when its admission was first held back.
-        self._kvz_deferred: dict[str, float] = {}
+        # SGLANG_HICACHE_KVZ_DEFER: rid -> (when its admission was first held back, the
+        # anchor of its hit, the hit's host pages).
+        self._kvz_deferred: dict[str, tuple] = {}
+        self._kvz_swept = time.monotonic()
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -702,57 +701,44 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
-        result = self._finalize_match_result(params, result)
-        if (
-            hicache_kvz_host.ENABLED
-            and hicache_kvz_host.PREFETCH
-            and params.req is not None
-            and result.host_hit_length > 0
-        ):
-            self._kvz_prefetch(result.best_match_node)
-        return result
-
-    def _kvz_prefetch(self, node_id: NodeId) -> None:
-        """Start decompressing a waiting request's host hit into the compressed pool's
-        ring, so its admission finds the pages there."""
-        kvz_host = self.cache_controller.kvz_host
-        if kvz_host is None or node_id in self._kvz_prefetched:
-            return
-        kv_xfer, _ = self.tree_core.build_load_back_spec(node_id)
-        if kvz_host.prefetch(kv_xfer.host_indices):
-            self._kvz_prefetched[node_id] = None
-            if len(self._kvz_prefetched) > 4096:
-                self._kvz_prefetched.popitem(last=False)
+        return self._finalize_match_result(params, result)
 
     def kvz_load_ready(self, req: Req) -> bool:
         """SGLANG_HICACHE_KVZ_DEFER, before admission: False keeps req in the waiting
         queue while its host hit decompresses in the background, for up to DEFER_MS;
-        then it is admitted and start_loading waits for the rest."""
+        then it is admitted and start_loading waits for the rest. The hit's pages are
+        looked up once per anchor; a later call is one vectorized check over them."""
         kvz_host = self.cache_controller.kvz_host
         if kvz_host is None or req.host_hit_length <= 0:
             return True
-        kv_xfer, _ = self.tree_core.build_load_back_spec(req.best_match_node)
-        ready = kvz_host.load_ready(kv_xfer.host_indices)
         now = time.monotonic()
-        t0 = self._kvz_deferred.get(req.rid)
+        held = self._kvz_deferred.get(req.rid)
+        t0 = held[0] if held is not None else None
+        if held is not None and held[1] == req.best_match_node:
+            pages = held[2]
+        else:
+            kv_xfer, _ = self.tree_core.build_load_back_spec(req.best_match_node)
+            pages = kvz_host.pages_of(kv_xfer.host_indices)
+        ready = kvz_host.load_ready(pages)
         with kvz_host.lock:
             st = kvz_host.stats
             if not ready:
                 if t0 is None:
-                    t0 = self._kvz_deferred[req.rid] = now
+                    t0 = now
                     st["defer_reqs"] += 1
                 if (now - t0) * 1e3 < hicache_kvz_host.DEFER_MS:
+                    self._kvz_deferred[req.rid] = (t0, req.best_match_node, pages)
                     st["defer_rounds"] += 1
                     return False
             if t0 is not None:
-                del self._kvz_deferred[req.rid]
+                self._kvz_deferred.pop(req.rid, None)
                 st["defer_ready" if ready else "defer_timeouts"] += 1
                 st["defer_wait_us"] += int((now - t0) * 1e6)
-        if len(self._kvz_deferred) > 1024:
+        if now - self._kvz_swept > 10:
             # requests aborted while deferred
-            stale = [r for r, t in self._kvz_deferred.items() if now - t > 60]
-            for r in stale:
-                del self._kvz_deferred[r]
+            self._kvz_swept = now
+            for rid in [r for r, h in self._kvz_deferred.items() if now - h[0] > 60]:
+                del self._kvz_deferred[rid]
         return True
 
     def _finalize_match_result(

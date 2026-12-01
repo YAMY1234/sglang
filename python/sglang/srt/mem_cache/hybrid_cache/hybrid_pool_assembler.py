@@ -44,7 +44,12 @@ from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_model,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
@@ -194,6 +199,7 @@ def _mha_host_inputs(pool, drafts=(), fp4_host=False, kvz_host=False):
                 draft.get_device_pool_infos()[0].buffer_info for draft in drafts
             ),
             write_back_staging=pool.hicache_write_back_staging,
+            **(dict(max_load_tokens=get_model().context_length) if kvz_host else {}),
         ),
     )
 
@@ -1421,6 +1427,7 @@ def build_hybrid_mamba_stack(
             )
             / kv_pool.size,
             page_size=params.page_size,
+            max_load_tokens=get_model().context_length,
         )
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,

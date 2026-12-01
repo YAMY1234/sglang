@@ -7,6 +7,7 @@ import random
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -29,6 +30,8 @@ HEAD_NUM = 2
 HEAD_DIM = 8
 DEVICE_PAGES = 96
 RING_PAGES = 2 * mha_kvz.WRITE_RESERVE_PAGES
+# the longest load a fixed RING_PAGES ring holds beside its write reserve
+FITS_TOKENS = (RING_PAGES - mha_kvz.WRITE_RESERVE_PAGES) * PAGE_SIZE
 
 
 class _Event:
@@ -103,7 +106,7 @@ class TestZstdHostPool(CustomTestCase):
             return self.events[-1]
         return _Event(self.rng.uniform(0, self.event_delay))
 
-    def _pool(self, ratio=16.0):
+    def _pool(self, ratio=16.0, max_load_tokens=FITS_TOKENS):
         return MHATokenToKVPoolZstdHost(
             buffer_info=self.device_pool.get_device_pool_infos()[0].buffer_info,
             host_to_device_ratio=ratio,
@@ -115,7 +118,16 @@ class TestZstdHostPool(CustomTestCase):
             device_capacity_tokens=self.device_pool.size,
             start_layer=self.device_pool.start_layer,
             end_layer=self.device_pool.end_layer,
+            max_load_tokens=max_load_tokens,
         )
+
+    def _tree(self, pool):
+        tree = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        tree._kvz_deferred = {}
+        tree._kvz_swept = time.monotonic()
+        tree.cache_controller = SimpleNamespace(kvz_host=pool)
+        tree.tree_core = mock.Mock()
+        return tree
 
     def _fill_device(self, n_pages, kind=None):
         """Device rows 0..n_pages*P get pages of zeros, two-bit noise or random bytes."""
@@ -303,12 +315,12 @@ class TestZstdHostPool(CustomTestCase):
         cold = [p for p in pages if not pool._page_in_ring(np.array([p]))[0]]
         self.assertGreater(len(cold), 100)
         with mock.patch.object(kvz, "PREFETCH_PAGES", 16):
-            self.assertFalse(pool.prefetch(_tokens(cold[:40])))
+            self.assertFalse(pool.prefetch(np.array(cold[:40])))
             self.assertEqual(pool.stats["prefetch_pages"], 16)
             self._drain(pool)
-            self.assertTrue(pool.prefetch(_tokens(cold[:16])))
+            self.assertTrue(pool.prefetch(np.array(cold[:16])))
         self.assertEqual(pool.pinned_slots(), 0)
-        self.assertTrue(pool.prefetch(_tokens(cold[:64])))
+        self.assertTrue(pool.prefetch(np.array(cold[:64])))
         pool.free(_tokens(cold[60:64]))
         for p in cold[60:64]:
             del ref[p]
@@ -335,16 +347,16 @@ class TestZstdHostPool(CustomTestCase):
             return decompress(*args)
 
         with mock.patch.object(pool._codec_d, "decompress", held):
-            self.assertFalse(pool.load_ready(_tokens(cold)))
+            self.assertFalse(pool.load_ready(np.array(cold)))
             self.assertEqual(pool.stats["prefetch_pages"], 32)
             self.assertTrue(
                 (pool.ring_state[pool.page_ring[cold]] == mha_kvz.FILLING).all()
             )
-            self.assertFalse(pool.load_ready(_tokens(cold)))
+            self.assertFalse(pool.load_ready(np.array(cold)))
             self.assertEqual(pool.stats["prefetch_pages"], 32)
             gate.set()
             self._drain(pool)
-        self.assertTrue(pool.load_ready(_tokens(cold)))
+        self.assertTrue(pool.load_ready(np.array(cold)))
         self.assertEqual(pool.pinned_slots(), 0)
         hits = pool.stats["load_ring_hits"]
         ring, event = self._load(pool, cold)
@@ -353,19 +365,18 @@ class TestZstdHostPool(CustomTestCase):
         event.set()
 
     def test_deferred_admission_counts_ready_and_timeout(self):
-        tree = UnifiedRadixCache.__new__(UnifiedRadixCache)
-        tree._kvz_deferred = {}
         host = mock.Mock(lock=threading.Lock(), stats=collections.Counter())
-        tree.cache_controller = mock.Mock(kvz_host=host)
-        tree.tree_core = mock.Mock()
+        tree = self._tree(host)
         tree.tree_core.build_load_back_spec.return_value = (mock.Mock(), None)
-        req = mock.Mock(rid="r", host_hit_length=64)
+        req = mock.Mock(rid="r", host_hit_length=64, best_match_node=5)
         host.load_ready.return_value = False
         with mock.patch.object(kvz, "DEFER_MS", 10_000):
             self.assertFalse(tree.kvz_load_ready(req))
             self.assertFalse(tree.kvz_load_ready(req))
             host.load_ready.return_value = True
             self.assertTrue(tree.kvz_load_ready(req))
+        # the hit's pages are looked up once while the request waits
+        self.assertEqual(tree.tree_core.build_load_back_spec.call_count, 1)
         self.assertEqual((host.stats["defer_reqs"], host.stats["defer_rounds"]), (1, 2))
         self.assertEqual(host.stats["defer_ready"], 1)
         self.assertEqual(tree._kvz_deferred, {})
@@ -379,6 +390,86 @@ class TestZstdHostPool(CustomTestCase):
         self.assertTrue(tree.kvz_load_ready(req))
         self.assertEqual(host.load_ready.call_count, 4)
 
+    def test_the_longest_load_fits_the_ring(self):
+        # w12a: a host hit longer than ring - reserve pages was refused at every admission,
+        # and as the shortest prefill it blocked the waiting queue for good.
+        longest = RING_PAGES
+        pool = self._pool(max_load_tokens=longest * PAGE_SIZE)
+        self.assertEqual(pool.ring_pages, longest + mha_kvz.WRITE_RESERVE_PAGES)
+        ref, pages = {}, []
+        while len(pages) < longest:
+            pages += self._write(pool, min(DEVICE_PAGES, longest - len(pages)), ref)
+        self._drain(pool)
+        loaded = self._load(pool, pages)
+        self.assertIsNotNone(loaded)
+        self._assert_loaded(pool, pages, loaded[0], ref)
+        loaded[1].set()
+        fixed = self._pool()
+        self.assertEqual(fixed.ring_pages, RING_PAGES)
+        over = []
+        while len(over) <= RING_PAGES - mha_kvz.WRITE_RESERVE_PAGES:
+            over += self._write(fixed, DEVICE_PAGES, {})
+        with self.assertRaisesRegex(RuntimeError, "does not fit"):
+            fixed.prepare_load(_tokens(over))
+        with self.assertRaisesRegex(ValueError, "context-length"):
+            self._pool(max_load_tokens=None)
+
+    def test_admission_gate_cost_per_round_is_bounded(self):
+        """300 waiting requests of 1,400 host-hit pages each: the scheduler thread's kvz work
+        per round (the gate, for DEFER_PER_ROUND deferred and up to 4 admitted requests, as
+        the scheduler calls it) stays under 1 ms."""
+        hit, n_req = 1400, 300
+        self.event_delay = 0.0
+        pool = self._pool(ratio=48.0, max_load_tokens=2 * hit * PAGE_SIZE)
+        ref, pages = {}, []
+        while len(pages) < 4000:
+            pages += self._write(pool, DEVICE_PAGES, ref, kind="low")
+        self._drain(pool)
+        rng = np.random.default_rng(0)
+        toks = [_tokens(rng.choice(pages, hit, replace=False)) for _ in range(n_req)]
+        tree = self._tree(pool)
+        tree.tree_core.build_load_back_spec.side_effect = lambda node: (
+            SimpleNamespace(host_indices=toks[node]),
+            None,
+        )
+        waiting = [
+            SimpleNamespace(
+                rid=str(i), host_hit_length=hit * PAGE_SIZE, best_match_node=i
+            )
+            for i in range(n_req)
+        ]
+        per_round = []
+        with (
+            mock.patch.object(mha_kvz, "FILL_CHUNK_PAGES", 128),
+            mock.patch.object(kvz, "DEFER_MS", 50),
+        ):
+            while waiting and len(per_round) < 5000:
+                spent, admitted, deferred = 0.0, set(), 0
+                for req in waiting:
+                    t0 = time.perf_counter()
+                    ready = tree.kvz_load_ready(req)
+                    spent += time.perf_counter() - t0
+                    if ready:
+                        admitted.add(req.rid)
+                        if len(admitted) == 4:
+                            break
+                    else:
+                        deferred += 1
+                        if deferred >= kvz.DEFER_PER_ROUND:
+                            break
+                per_round.append(spent)
+                waiting = [r for r in waiting if r.rid not in admitted]
+                time.sleep(0.002)
+        self.assertEqual(waiting, [])
+        ms = np.array(per_round) * 1e3
+        print(
+            f"gate per round over {len(ms)} rounds: p50 {np.percentile(ms, 50):.3f} "
+            f"p99 {np.percentile(ms, 99):.3f} max {ms.max():.3f} ms; deferred "
+            f"{pool.stats['defer_reqs']} ready {pool.stats['defer_ready']} timed out "
+            f"{pool.stats['defer_timeouts']}"
+        )
+        self.assertLess(np.percentile(ms, 99), 1.0)
+
     def test_sized_pool_fits_its_share(self):
         token_bytes = 2 * LAYER_NUM * HEAD_NUM * HEAD_DIM * 2
         index_bytes = 13
@@ -390,6 +481,7 @@ class TestZstdHostPool(CustomTestCase):
                 kv_bytes_per_token=token_bytes,
                 index_bytes_per_token=index_bytes,
                 page_size=PAGE_SIZE,
+                max_load_tokens=FITS_TOKENS,
             )
             pool = MHATokenToKVPoolZstdHost(
                 buffer_info=self.device_pool.get_device_pool_infos()[0].buffer_info,
@@ -402,6 +494,7 @@ class TestZstdHostPool(CustomTestCase):
                 device_capacity_tokens=self.device_pool.size,
                 start_layer=self.device_pool.start_layer,
                 end_layer=self.device_pool.end_layer,
+                max_load_tokens=FITS_TOKENS,
             )
             side = pool.physical_bytes() + pool.page_num * PAGE_SIZE * index_bytes
             self.assertLessEqual(side, share_gb * 1e9)
