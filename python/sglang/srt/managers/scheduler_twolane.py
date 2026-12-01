@@ -311,6 +311,14 @@ def _pf_launch(self, batch):
 
 def _pf_process(self, batch, cp, result):
     self.process_batch_result(cp, result)
+    early = [r for r in batch.reqs if r.finished() and len(r.output_ids) < r.sampling_params.max_new_tokens
+             and not isinstance(r.finished_reason, type(None)) and "ABORT" not in type(r.finished_reason).__name__
+             and len(r.output_ids) <= 1 < r.sampling_params.max_new_tokens]
+    if early:  # a request with more tokens to go finished at its prefill: a lane bug, never expected
+        self._tl_instr.note({"pf_early_finish": len(early), "reasons": sorted({repr(r.finished_reason)[:80] for r in early}),
+                             "t": round(time.time(), 4)})
+        logger.warning("[s9b] %d requests finished at prefill with max_new_tokens > 1: %s", len(early),
+                       sorted({repr(r.finished_reason)[:80] for r in early})[:3])
     excl = [r for r in (self.chunked_req, batch.chunked_req) if r is not None]
     n0 = batch.batch_size()
     batch.filter_batch(reqs_to_exclude=excl)
