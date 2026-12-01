@@ -88,6 +88,11 @@ def _setup(self):
     self._tl_freed_at = -1
     self._tl_a_launches = 0
     self._tl_gate_blk_at = -1
+    # S9d: pdi-style pacing of the prefill lane (no gate): a new prefill batch only after lane A launched
+    # SGLANG_S9_PF_ROUNDS rounds since the previous prefill launch, while the running batch is at least the
+    # interval's min bs (the whole-GPU pdi rhythm: same B, rounds per prefill batch = max(N, P_B / D_A))
+    self._tl_pf_rounds = int(os.environ.get("SGLANG_S9_PF_ROUNDS", "0"))
+    self._tl_pf_launch_at = -(1 << 30)
     self._tl_n = {"xrec_handoff": 0, "xrec_retract": 0, "a_free_marks": 0, "b_free_waits": 0,
                   "gate_blocked": 0, "reap_deferred": 0}
     _assert_supported(self)
@@ -196,6 +201,7 @@ def _setup(self):
 
     EaglePostVerifyGraphs.join = pv_join
     logger.info("S9b two-lane scheduler loop: lanes %s", L.S.sm or L._SMS)
+    L._log(L.input_pool_report())
 
 
 _ALLOC_OPS = ("alloc", "alloc_extend", "alloc_decode", "free", "free_segment", "free_page_ids", "free_group_end",
@@ -452,6 +458,12 @@ def _pf_plan(self):
             gate.totals["blocked"] += 1
             self._tl_n["gate_blocked"] += 1
         return None
+    if self._tl_pf_rounds > 0 and not (gate is not None and gate.gate):
+        rb = self.running_batch
+        n_run = rb.batch_size() + sum(b.batch_size() for b, _, _ in self._tl_handoff)
+        if (n_run >= (self.prefill_decode_interval_min_bs or 0)
+                and self._tl_a_launches - self._tl_pf_launch_at < self._tl_pf_rounds):
+            return None
     f = self._tl_freed
     if f is not None:
         # rows / slots / pages lane A released may still be read by the round in flight then or written by the
@@ -478,6 +490,7 @@ def _pf_launch(self, batch):
     tok = self._tl_instr.begin(fwd)
     t0 = time.perf_counter()
     n0 = self._tl_host["dec_nested"]
+    self._tl_pf_launch_at = self._tl_a_launches
     result = self.run_batch(batch)
     self._apply_war_barrier()
     self._tl_instr.end(tok, fwd, "B", batch)

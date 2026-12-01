@@ -579,6 +579,65 @@ def _patch_max_active_clusters():
         _log(f"flashinfer get_max_active_clusters not patched {e!r}")
 
 
+def _patch_input_pool():
+    """S9d: the process-wide forward-input buffer pool (model_executor.input_buffers) coalesces same-named static
+    inputs of every runner (req_pool_indices, seq_lens, input_ids, positions, ...) into one allocation, safe only if
+    the forwards that use them are sequential. With two lanes the prefill-lane runners (PrefillCudaGraphRunner, the
+    EagerRunner) and the decode-lane graph runners replay concurrently: give lane-B runners their own pool. The keys
+    both groups register are logged (what the stock pool would have aliased across lanes)."""
+    try:
+        from sglang.srt.model_executor import input_buffers as IB
+        from sglang.srt.model_executor import cuda_graph_buffer_registry as R
+        from sglang.srt.model_executor.runner import eager_runner as E
+        from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as P
+    except Exception as e:  # noqa: BLE001
+        _log(f"input pool not split {e!r}")
+        return
+    orig = IB.share_input_buffer
+    pool_b: Dict[Any, Any] = {}
+    S.pool_keys = {"A": set(), "B": set()}
+
+    def share(name, new_buffer):
+        g = getattr(S, "reg_group", "A")
+        key = (name, new_buffer.numel(), new_buffer.dtype, new_buffer.device)
+        S.pool_keys[g].add(key)
+        if g != "B":
+            return orig(name, new_buffer)
+        canonical = pool_b.get(key)
+        if canonical is None:
+            pool_b[key] = new_buffer
+            canonical = new_buffer
+        return canonical.as_strided(new_buffer.size(), new_buffer.stride())
+
+    IB.share_input_buffer = share
+    if getattr(R, "share_input_buffer", None) is orig:
+        R.share_input_buffer = share
+
+    def as_b(cls):
+        init = cls.__init__
+
+        def __init__(self, *a, **k):
+            prev = getattr(S, "reg_group", "A")
+            S.reg_group = "B"
+            try:
+                return init(self, *a, **k)
+            finally:
+                S.reg_group = prev
+
+        cls.__init__ = __init__
+
+    as_b(P.PrefillCudaGraphRunner)
+    as_b(E.EagerRunner)
+
+
+def input_pool_report() -> str:
+    k = getattr(S, "pool_keys", None)
+    if not k:
+        return "input pool not split"
+    both = sorted((n, numel, str(dt)) for (n, numel, dt, _) in k["A"] & k["B"])
+    return f"input pool split: A {len(k['A'])} keys, B {len(k['B'])} keys; stock pool would alias across lanes: {both}"
+
+
 def install() -> None:
     """Patch torch / graph runners once per scheduler process (before the model runner is created)."""
     if not ENABLED or S.installed:
@@ -586,6 +645,7 @@ def install() -> None:
     S.installed = True
     _install_torch()
     _patch_graph_runners()
+    _patch_input_pool()
     if report_sm() is not None:
         _patch_qsa()
     else:
