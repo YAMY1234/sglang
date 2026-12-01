@@ -126,6 +126,14 @@ SK_DIAG = 0  # bench only (timing diagnostics, see _sk_softmax)
 # K35: ws4 / ws4sk q columns per tile (MMA N): 64 pads the W x GQ = 48 q rows with 16 zero rows the softmax still
 # masks and exponentiates; 48 drops them (same per-element MMA results and order: bit-identical outputs)
 WS4_QP = _env_num("SGLANG_QSA_K35_WS4_QP", 64, int)
+# K35: ws4's softmax (default partition) warps and loader warps. The softmax partition bounds a tile (~1,780 of
+# ~3,250 cycles at 4 warps, one per SM sub-partition); 8 warps split its S columns across two warp groups. Same
+# per-element math and reductions: bit-identical. 8 + 4 + LDW + 1 warps x maxnreg 128 must fit 64K registers.
+WS4_SMW = _env_num("SGLANG_QSA_K35_WS4_SMW", 4, int)
+WS4_LDW = _env_num("SGLANG_QSA_K35_WS4_LDW", 4, int)
+# launch register cap: 8 softmax + 4 convert + 4 load + 1 (padded to 4) MMA warps = 640 threads need <= 102
+WS4_MAXNREG = _env_num("SGLANG_QSA_K35_WS4_MAXNREG", 128, int)
+WS4_DPV = 0  # K35 bench only (timing diagnostic, wrong output): 1 = PV without the ones-MMA, 2 = ones-MMA without PV
 
 _LOGGED_ROWS: set = set()
 
@@ -310,18 +318,25 @@ if _GLUON:
             mbarrier.arrive(v_ready.index(bv))
 
     @gluon.jit
-    def _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, j, NBV: gl.constexpr):
+    def _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, j, NBV: gl.constexpr,
+               DPV: gl.constexpr = 0):
         bv = j % NBV
         mbarrier.wait(v_ready.index(bv), (j // NBV) & 1)
         mbarrier.wait(p_ready.index(0), j & 1)
-        # O^T [D, QP] += V^T [D, BN] @ P^T [BN, QP]
-        tcgen05_mma(vb.index(bv).permute((1, 0)), p_smem, o_tmem, use_acc=j > 0)
-        # row sums on the tensor core: every row of L [LM, QP] += ones [LM, BN] @ P^T, P^T's column sums
-        tcgen05_mma(ones_smem, p_smem, l_tmem, use_acc=j > 0, mbarriers=[p_free.index(0), v_empty.index(bv)])
+        if DPV == 1:  # K35 bench only (wrong output): PV without the ones-MMA row sums
+            tcgen05_mma(vb.index(bv).permute((1, 0)), p_smem, o_tmem, use_acc=j > 0,
+                        mbarriers=[p_free.index(0), v_empty.index(bv)])
+        elif DPV == 2:  # K35 bench only (wrong output): the row sums without PV
+            tcgen05_mma(ones_smem, p_smem, l_tmem, use_acc=j > 0, mbarriers=[p_free.index(0), v_empty.index(bv)])
+        else:
+            # O^T [D, QP] += V^T [D, BN] @ P^T [BN, QP]
+            tcgen05_mma(vb.index(bv).permute((1, 0)), p_smem, o_tmem, use_acc=j > 0)
+            # row sums on the tensor core: every row of L [LM, QP] += ones [LM, BN] @ P^T, P^T's column sums
+            tcgen05_mma(ones_smem, p_smem, l_tmem, use_acc=j > 0, mbarriers=[p_free.index(0), v_empty.index(bv)])
 
     @gluon.jit
     def _ws_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
-                s_ready, p_ready, p_free, n_tiles, NBV: gl.constexpr):
+                s_ready, p_ready, p_free, n_tiles, NBV: gl.constexpr, DPV: gl.constexpr = 0):
         # QK of tile i is issued before PV of tile i - 1, so the softmax of tile i - 1 overlaps QK of tile i.
         # S buffer i % 2 last held tile i - 2, whose P this warp waited for before PV of tile i - 2.
         for i in range(n_tiles):
@@ -331,9 +346,9 @@ if _GLUON:
             tcgen05_mma(k_tmem, q_smem.permute((1, 0)), s_tmem.index(b), use_acc=False,
                         mbarriers=[s_ready.index(b), k_empty.index(0)])
             if i > 0:
-                _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, i - 1, NBV)
+                _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, i - 1, NBV, DPV)
         if n_tiles > 0:
-            _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, n_tiles - 1, NBV)
+            _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, n_tiles - 1, NBV, DPV)
 
     @gluon.jit
     def _ws_scale_o(o_tmem, a_smem, alpha, QP: gl.constexpr, OC: gl.constexpr, o_layout: gl.constexpr):
@@ -889,10 +904,10 @@ if _GLUON:
 
     @gluon.jit
     def _w3_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
-                s_ready, p_ready, p_free, q_ready, n_tiles, NBV: gl.constexpr):
+                s_ready, p_ready, p_free, q_ready, n_tiles, NBV: gl.constexpr, DPV: gl.constexpr = 0):
         mbarrier.wait(q_ready.index(0), 0)
         _ws_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
-                s_ready, p_ready, p_free, n_tiles, NBV)
+                s_ready, p_ready, p_free, n_tiles, NBV, DPV)
 
     @gluon.jit
     def _w3_softmax(Q, Q_STRIDE, q_smem, q_ready, s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM,
@@ -1467,7 +1482,8 @@ if _GLUON:
         Q, k_desc, v_desc, TS, TM, NTOK, NINV, M_OUT, L_OUT, ACC_OUT, SEG0, SEGN, qk_scale, Q_STRIDE, R, G,
         H: gl.constexpr, D: gl.constexpr, GQ: gl.constexpr, QP: gl.constexpr, W: gl.constexpr, NT: gl.constexpr,
         RESCALE: gl.constexpr, USE_PDL: gl.constexpr, NS: gl.constexpr, NBV: gl.constexpr, RP: gl.constexpr,
-        PIPE: gl.constexpr = 3, KP=None, VP=None, LOADER: gl.constexpr = 0,
+        PIPE: gl.constexpr = 3, KP=None, VP=None, LOADER: gl.constexpr = 0, LDW: gl.constexpr = 4,
+        DPV: gl.constexpr = 0,
     ):
         BN: gl.constexpr = 128
         LM: gl.constexpr = 64
@@ -1556,9 +1572,9 @@ if _GLUON:
                     (_ws_load, (k_desc, v_desc, TS, TM, k8, v8, kf_ready, kf_empty, r, head, start, end, n_tiles, NT,
                                 D, BN, NS)),
                     (_w3_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty,
-                               v_ready, v_empty, s_ready, p_ready, p_free, q_ready, n_tiles, NBV)),
+                               v_ready, v_empty, s_ready, p_ready, p_free, q_ready, n_tiles, NBV, DPV)),
                 ],
-                [4, 4, 1],
+                [4, LDW, 1],
                 [112, 56, 56],
             )
         else:
@@ -2791,9 +2807,9 @@ def union_ws4_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out
         q3, _pool_desc(k_cache), _pool_desc(v_cache), tok_slots, tok_masks, ntok, ninv, m_buf, l_buf, acc_buf, seg0,
         segn, float(scale) * LOG2E, q3.stride(0), requests, grid, kv_heads, dim, gq, qp, width, nt, RESCALE_LOG2,
         bool(pdl), WS3_NS, WS3_NBV, max(128, triton.next_power_of_2(requests)), WS4_PIPE,
-        k_cache, v_cache, int(WS4_LOADER == 1 and _ac is not None and WS4_PIPE == 1),
-        num_warps=4,
-        maxnreg=128,
+        k_cache, v_cache, int(WS4_LOADER == 1 and _ac is not None and WS4_PIPE == 1), WS4_LDW, WS4_DPV,
+        num_warps=WS4_SMW,
+        maxnreg=WS4_MAXNREG,
         **({"launch_pdl": True} if pdl else {}),
     )
     _qsa_pool_union_merge_w4[(rows * qh,)](
