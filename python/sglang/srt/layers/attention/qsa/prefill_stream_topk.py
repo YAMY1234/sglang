@@ -4468,9 +4468,12 @@ def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor):
     """Flagged rows (fallback > 0) packed to the front in row order, without a host sync: (starts, complete, row_map)
     of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program."""
     rows = fallback.shape[0]
-    out = torch.empty((3, rows), dtype=torch.int32, device=fallback.device)
+    # Row pitch padded to 32 so each output starts 128-B aligned: the select kernel is compiled with 16-B aligned
+    # int32 operands (TVM-FFI rejects out[1] / out[2] at offsets 4 * rows / 8 * rows when rows % 4 != 0).
+    pitch = -(-rows // 32) * 32
+    out = torch.empty((3, pitch), dtype=torch.int32, device=fallback.device)
     _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
-    return out[0], out[1], out[2]
+    return out[0, :rows], out[1, :rows], out[2, :rows]
 
 
 @functools.lru_cache(maxsize=None)
