@@ -81,4 +81,74 @@ struct MlaOutputGateKernel {
   }
 };
 
+
+// K31PF_MLAGATE2: the same per-element math as mla_output_gate_kernel with kVecN elements per access
+// and kUnroll accesses per thread, all loads issued before the math (the stock kernel's 8-byte accesses
+// leave HBM at ~1/5 of its bandwidth at T 16K).
+template <int kThreads, int kVecN, int kUnroll, bool kUsePDL>
+__global__ void mla_output_gate_wide_kernel(const MlaOutputGateParams __grid_constant__ params) {
+  using namespace device;
+
+  using vec_bf16_t = AlignedVector<bf16_t, kVecN>;
+  const uint32_t base = blockIdx.x * (kThreads * kUnroll) + threadIdx.x;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  vec_bf16_t xv[kUnroll], gv[kUnroll];
+#pragma unroll
+  for (int u = 0; u < kUnroll; ++u) {
+    const uint32_t v = base + u * kThreads;
+    if (v < params.n_vecs) {
+      xv[u].load(params.x, v);
+      gv[u].load(params.gate, v);
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < kUnroll; ++u) {
+    const uint32_t v = base + u * kThreads;
+    if (v < params.n_vecs) {
+      vec_bf16_t ov;
+#pragma unroll
+      for (int i = 0; i < kVecN; ++i) {
+        const float g = cast<fp32_t>(gv[u][i]);
+        const bf16_t s = cast<bf16_t>(1.0f / (1.0f + expf(-g)));
+        ov[i] = cast<bf16_t>(cast<fp32_t>(xv[u][i]) * cast<fp32_t>(s));
+      }
+      ov.store(params.out, v);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <int kThreads, int kVecN, int kUnroll, bool kUsePDL>
+struct MlaOutputGateWideKernel {
+  static constexpr auto kernel = mla_output_gate_wide_kernel<kThreads, kVecN, kUnroll, kUsePDL>;
+
+  static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView gate, const tvm::ffi::TensorView out) {
+    using namespace host;
+
+    auto N_ = SymbolicSize{"numel"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(x);
+    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(gate);
+    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(out);
+
+    const auto N = static_cast<uint32_t>(N_.unwrap());
+    RuntimeCheck(N % kVecN == 0, "numel must be divisible by the vector width");
+    if (N == 0) return;
+
+    const auto params = MlaOutputGateParams{
+        .x = static_cast<const bf16_t*>(x.data_ptr()),
+        .gate = static_cast<const bf16_t*>(gate.data_ptr()),
+        .out = static_cast<bf16_t*>(out.data_ptr()),
+        .n_vecs = N / kVecN,
+    };
+    const uint32_t n_blocks = (params.n_vecs + kThreads * kUnroll - 1) / (kThreads * kUnroll);
+    LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+  }
+};
+
 }  // namespace sglang

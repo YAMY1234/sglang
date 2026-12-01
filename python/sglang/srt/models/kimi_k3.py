@@ -113,6 +113,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+from sglang.srt.layers.quantization.mxfp8_input import accepts_mxfp8_swizzled_input
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -171,6 +172,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_spec,
@@ -203,6 +205,43 @@ _K31PO_BBX_W = k31po_bbx_has("qkva:w,qb:w,g:w,o:w,lat:w")
 _K31PO_BBX_MLA_W = k31po_bbx_has("qkva:w,qb:w,o:w")
 _K31PO_BBX_G_W = k31po_bbx_has("g:w")
 _K31PO_BBX_LAT_W = k31po_bbx_has("lat:w")
+
+
+# K31PF_KDA_QX1=1 (default off): under basis B the KDA in-proj (outside the decode side-stream branch)
+# quantizes hidden_states to MXFP8 once for the q/k/v/g, b and f_a GEMMs (today each quantizes it).
+def _k31pf_kda_qx1_word() -> bool:
+    v = os.environ.get("K31PF_KDA_QX1", "")
+    if v not in ("", "0", "1"):
+        raise ValueError(f"K31PF_KDA_QX1={v!r}: use 0 or 1")
+    return v == "1"
+
+
+_K31PF_KDA_QX1 = _k31pf_kda_qx1_word()
+_k31pf_kda_qx1_noted = False
+
+
+def _k31pf_kda_qx1_input(hidden_states: torch.Tensor):
+    """hidden_states as one Mxfp8SwizzledInput, quantized by the call the three GEMMs make today."""
+    if (
+        hidden_states.shape[0] == 0
+        or hidden_states.dtype != torch.bfloat16
+        or get_forward().sp_active
+    ):
+        return hidden_states
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    global _k31pf_kda_qx1_noted
+    if not _k31pf_kda_qx1_noted:
+        _k31pf_kda_qx1_noted = True
+        logger.info(
+            f"K31PF_KDA_QX1 on: one MXFP8 quantization feeds KDA q/k/v/g, b and f_a "
+            f"(first call rows={hidden_states.shape[0]})"
+        )
+    x2d = hidden_states.view(-1, hidden_states.shape[-1])
+    return Mxfp8SwizzledInput(
+        *flashinfer_mxfp8_quantize(x2d, is_sf_swizzled_layout=True, alignment=32)
+    )
 
 # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
 # key FusedMoE.make_expert_params_mapping entries match on.
@@ -2436,6 +2475,14 @@ class KimiK3DeltaAttention(nn.Module):
                 parallel_group=self.head_group,
                 prefix=f"{prefix}.f_b_proj",
             )
+            self._kda_qx1 = (
+                _K31PF_KDA_QX1
+                and self._basisb_bfao
+                and all(
+                    accepts_mxfp8_swizzled_input(m)
+                    for m in (self.fused_qkvg_proj, self.b_proj, self.f_a_proj)
+                )
+            )
             # Merged [f_a | b] weight, built after weight loading by
             # _merge_bfa_weights().
             self._bfa_w: Optional[torch.Tensor] = None
@@ -2960,9 +3007,14 @@ class KimiK3DeltaAttention(nn.Module):
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 cur.wait_stream(alt)
             else:
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                x = (
+                    _k31pf_kda_qx1_input(hidden_states)
+                    if self._kda_qx1
+                    else hidden_states
+                )
+                fused_states, _ = self.fused_qkvg_proj(x)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                beta, forget_gate = self._unfused_b_f(hidden_states, defer_f_b)
+                beta, forget_gate = self._unfused_b_f(x, defer_f_b)
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
             qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)

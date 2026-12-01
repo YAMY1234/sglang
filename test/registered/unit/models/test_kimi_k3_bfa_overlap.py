@@ -198,6 +198,61 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                     torch.cuda.synchronize()
                     self.assertTrue(torch.equal(captured, expected))
 
+    def test_k31pf_kda_qx1_matches_three_quantizations(self):
+        """K31PF_KDA_QX1: one MXFP8 quantization of hidden_states feeds the
+        basis-B q/k/v/g, b and f_a GEMMs; outputs are bitwise today's."""
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("FlashInfer MXFP8 dense GEMM needs SM10x")
+        from flashinfer import block_scale_interleave
+
+        from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3_basisb import (
+            _BasisBMxfp8Config,
+            _BasisBMxfp8LinearMethod,
+        )
+
+        method = _BasisBMxfp8LinearMethod(_BasisBMxfp8Config())
+
+        def mx_linear(n):
+            w = torch.randn(n, _H, device="cuda").mul(0.02).to(torch.bfloat16)
+            q, scale = method._mxfp8_weight_cast(w)
+            layer = SimpleNamespace(
+                weight=q,
+                weight_scale_inv_swizzled=block_scale_interleave(scale.contiguous()),
+                output_size_per_partition=n,
+            )
+            return lambda x: (method.apply(layer, x), None)
+
+        f_b_w = torch.randn(1536, _N_FA, device="cuda", dtype=torch.bfloat16)
+        owner = SimpleNamespace(
+            use_full_rank_gate=True,
+            _bfa_w=None,
+            _basisb_bfao=True,
+            _bfa_alt_stream=None,
+            split_sizes=[3 * 1536, 1536],
+            fused_qkvg_proj=mx_linear(_QKVG),
+            b_proj=mx_linear(_N_B),
+            f_a_proj=mx_linear(_N_FA),
+            f_b_proj=lambda x: (torch.nn.functional.linear(x, f_b_w), None),
+        )
+        owner._unfused_b_f = lambda x, defer: KimiK3DeltaAttention._unfused_b_f(
+            owner, x, defer
+        )
+        forward = KimiK3DeltaAttention.forward_qkvbfg_fused
+        for T in (1, 37, 256):
+            with self.subTest(T=T):
+                x = torch.randn(T, _H, device="cuda", dtype=torch.bfloat16)
+                self.assertIsInstance(
+                    kimi_k3._k31pf_kda_qx1_input(x), Mxfp8SwizzledInput
+                )
+                owner._kda_qx1 = False
+                ref = forward(owner, x)
+                owner._kda_qx1 = True
+                got = forward(owner, x)
+                for a, b, name in zip(got, ref, ("qkv", "beta", "forget_gate", "g")):
+                    self.assertTrue(torch.equal(a, b), name)
+
     def test_block_fp8_weight_is_dequantized_for_tiny_gemm(self):
         module = SimpleNamespace(
             weight=torch.nn.Parameter(
