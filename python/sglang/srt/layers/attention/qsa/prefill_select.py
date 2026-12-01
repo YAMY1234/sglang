@@ -90,6 +90,12 @@ _topk_checked = [0]
 _HALF_MAX_KEYS = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_HALF_MAX_KEYS", 57344)
 # CTAs of the scorer resident per SM (for the key-split sizing).
 _SCORER_CTAS_PER_SM = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_SCORER_CTAS_PER_SM", 1)
+# prefill_stream_topk.py (TokenSpeed's CuTe stream top-k, smallest-index ties): the
+# same selected set without the logits workspace, on calls wider than 4096 keys with
+# at least _STREAM_MIN_ROWS rows. Default off.
+_STREAM_TOPK = os.environ.get("SGLANG_QSA_PREFILL_STREAM_TOPK", "0").strip() == "1"
+_STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 256)
+_STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's dense/small paths)
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
 _BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
@@ -370,6 +376,13 @@ def select_prefill_fast(
     _log_on_once(device_index)
     rows = q.shape[0]
     width = max(int(max_row_keys), 1)
+    if _STREAM_TOPK:
+        _stream_warmup_once(device_index)
+        if _select_stream(
+            indexer, q, compressed_keys, row_starts, row_ends, query_positions,
+            sequence_lengths_for_rows, width, output,
+        ):
+            return True
     chunk = plan_chunk_rows(
         rows,
         width,
@@ -407,6 +420,62 @@ def select_prefill_fast(
         indexer.token_topk,
     )
     return True
+
+
+def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_positions,
+                   sequence_lengths, width, output) -> bool:
+    """prefill_stream_topk's top-512 block sets, expanded as stock. False (nothing
+    touched) when the call is outside its range."""
+    from sglang.srt.layers.attention.qsa import kernel as qsa_kernel
+    from sglang.srt.layers.attention.qsa import prefill_stream_topk as stream
+
+    rows = q.shape[0]
+    capacity = -(-width // 64) * 64  # upstream's page-table capacity
+    q = q.contiguous()
+    if (
+        rows < _STREAM_MIN_ROWS
+        or width < _STREAM_MIN_KEYS
+        or not stream.supported(q, compressed_keys, capacity)
+    ):
+        return False
+    _log_stream_once(rows, width)
+    starts = row_starts.to(dtype=torch.int32).contiguous()
+    complete = (row_ends.to(dtype=torch.int32) - starts).contiguous()
+    block_indices = stream.select_blocks(q, compressed_keys, starts, complete, capacity)
+    _expand_into(
+        qsa_kernel,
+        block_indices,
+        query_positions,
+        sequence_lengths,
+        output,
+        indexer.compress_ratio,
+        indexer.token_topk,
+    )
+    return True
+
+
+@functools.lru_cache(maxsize=None)
+def _stream_warmup_once(device_index: int) -> None:
+    # Compile on the first (usually short warmup) prefill, not the first long one.
+    from sglang.srt.layers.attention.qsa import prefill_stream_topk as stream
+
+    stream.warmup(torch.device("cuda", device_index))
+
+
+_stream_logged = [False]
+
+
+def _log_stream_once(rows: int, width: int) -> None:
+    if _stream_logged[0]:
+        return
+    _stream_logged[0] = True
+    logger.info(
+        "QSA prefill stream top-k: on (prefill_stream_topk.py, min_rows=%d), first call "
+        "rows=%d width=%d (SGLANG_QSA_PREFILL_STREAM_TOPK)",
+        _STREAM_MIN_ROWS,
+        rows,
+        width,
+    )
 
 
 class _ChunkWork:
