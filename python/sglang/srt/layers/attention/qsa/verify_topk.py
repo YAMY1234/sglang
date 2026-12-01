@@ -27,6 +27,21 @@ if MODE not in _MODES:
 _CHECK_CALLS = int(os.environ.get("SGLANG_QSA_VERIFY_TOPK_CHECK_CALLS", "0") or 0)
 _TOPK = 512
 _state = {"logged": set(), "checked": 0}
+# K21 (SGLANG_QSA_K21_TOPK_ZERO_STARTS=1, default off): verify rows start at column 0; take the row starts from a
+# zero buffer kept per device instead of a torch.zeros per call (a ~1 us memset node per layer in the graph).
+_ZERO_STARTS = os.environ.get("SGLANG_QSA_K21_TOPK_ZERO_STARTS", "0").strip() == "1"
+_zeros: dict = {}
+
+
+def _row_starts(rows: int, device: torch.device) -> torch.Tensor:
+    if not _ZERO_STARTS:
+        return torch.zeros(rows, dtype=torch.int32, device=device)
+    buf = _zeros.get(device)
+    if buf is None or buf.numel() < rows:
+        # first reached by the eager warmup before graph capture; never written
+        buf = torch.zeros(max(rows, 4096), dtype=torch.int32, device=device)
+        _zeros[device] = buf
+    return buf[:rows]
 
 
 @functools.lru_cache(maxsize=None)
@@ -81,7 +96,7 @@ def select(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
     impl = _impl_for(rows, logits.device)
     _log_once(rows, impl)
     indices = logits.new_empty((rows, _TOPK), dtype=torch.int32)
-    starts = torch.zeros(rows, dtype=torch.int32, device=logits.device)
+    starts = _row_starts(rows, logits.device)
     _topk_launcher(impl)(logits, starts, indices, lengths)
     if _CHECK_CALLS:
         _check(logits, lengths, indices)
