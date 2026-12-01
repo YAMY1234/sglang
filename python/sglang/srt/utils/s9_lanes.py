@@ -56,6 +56,7 @@ class _State:
     learned: List[Tuple[Any, str]] = []
     learn_n = 0
     stats: Dict[str, Any] = {"twins": 0, "ckpt_calls": 0, "ckpt_served": 0, "restored_attrs": 0}
+    xlane: Dict[str, int] = {}
 
 
 S = _State
@@ -230,6 +231,7 @@ def _install_torch():
         return _sw(twin(self), twin(other))
 
     def wait_event(self, ev):
+        _xlane(ev)
         return _swe(twin(self), ev)
 
     def record_event(self, ev=None):
@@ -242,9 +244,14 @@ def _install_torch():
         return _ssy(twin(self))
 
     def ev_record(self, stream=None):
+        try:
+            self._s9_lane = current_lane()
+        except Exception:
+            pass
         return _er(self, twin(stream) if stream is not None else None)
 
     def ev_wait(self, stream=None):
+        _xlane(self)
         return _ew(self, twin(stream) if stream is not None else None)
 
     def sc_enter(self):
@@ -282,6 +289,27 @@ def _install_torch():
     T.StreamContext.__exit__ = sc_exit
     torch.Tensor.record_stream = record_stream
     T.set_stream = set_stream
+
+
+def _xlane(ev) -> None:
+    """Count (and log the first few of) GPU waits in one lane on an event the other lane recorded: such a wait makes
+    that lane's stream wait for the other lane's work. The explicit handoff waits use raw_wait_event and are not seen."""
+    cur = current_lane()
+    if cur is None:
+        return
+    src = getattr(ev, "_s9_lane", None)
+    if src is None or src == cur:
+        return
+    f = sys._getframe(2)
+    site = []
+    while f is not None and len(site) < 4:
+        site.append(f"{os.path.basename(f.f_code.co_filename)}:{f.f_lineno}:{f.f_code.co_name}")
+        f = f.f_back
+    key = " < ".join(site)
+    n = S.xlane.get(key, 0) + 1
+    S.xlane[key] = n
+    if n <= 3 or n in (10, 100, 1000):
+        _log(f"cross-lane wait #{n}: lane {cur} waits on a lane-{src} event at {key}")
 
 
 def raw_wait_event(ev, stream) -> None:

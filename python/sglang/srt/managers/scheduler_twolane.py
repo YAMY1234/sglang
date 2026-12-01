@@ -31,6 +31,11 @@ def _done(item) -> bool:
     return cd is None or cd.query()
 
 
+# FutureMap attributes that are per forward stream: publish_ready is one event re-recorded by every publish, and the
+# next decode round waits on it (resolve_seq_lens_cpu) -- shared, lane A would wait for lane B's prefill forward.
+_FM_ATTRS = ("publish_ready", "_publish_fresh")
+
+
 class _LaneScope:
     def __init__(self, sched, name):
         self.s, self.name = sched, name
@@ -38,6 +43,10 @@ class _LaneScope:
     def __enter__(self):
         s = self.s
         self.prev = {k: getattr(s, k) for k in _LANE_ATTRS}
+        fm = s.future_map
+        self.prev_fm = {k: getattr(fm, k, None) for k in _FM_ATTRS}
+        for k, v in s._tl_fm[self.name].items():
+            setattr(fm, k, v)
         for k, v in s._tl_ls[self.name].items():
             setattr(s, k, v)
         self.cm = L.lane(self.name, base_stream=s.schedule_stream)
@@ -52,6 +61,10 @@ class _LaneScope:
             s._tl_ls[self.name] = {k: getattr(s, k) for k in _LANE_ATTRS}
             for k, v in self.prev.items():
                 setattr(s, k, v)
+            fm = s.future_map
+            s._tl_fm[self.name] = {k: getattr(fm, k, None) for k in _FM_ATTRS}
+            for k, v in self.prev_fm.items():
+                setattr(fm, k, v)
         return False
 
 
@@ -62,6 +75,7 @@ def _setup(self):
             "_sched_idled": False}
         for n in ("A", "B")
     }
+    self._tl_fm = {n: {"publish_ready": None, "_publish_fresh": False} for n in ("A", "B")}
     self._tl_handoff = []  # (prefill batch, [events], t_enqueue)
     self._tl_pf_q = deque()  # in-flight prefill batches: (batch, batch.copy(), result)
     # Like the stock overlap loop with consecutive prefills: the next prefill batch is planned and launched while the
@@ -384,7 +398,7 @@ def _stats(self):
         return
     self._tl_last_stats = now
     rec = {"host": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self._tl_host.items()},
-           "lanes": dict(L.S.stats), "t": round(now, 3), "n_learned": len(L.S.learned)}
+           "lanes": dict(L.S.stats), "t": round(now, 3), "n_learned": len(L.S.learned), "xlane": dict(L.S.xlane)}
     self._tl_instr.note(rec)
 
 
