@@ -8,11 +8,18 @@ resident-set trimmer measures only its own mapping, drops its pages once over
 budget without losing what was written through them, and is off when the budget
 is zero or the mapping is pinned.
 
+Shared backend (CPU, registration stubbed): an attacher sees the creator's
+bytes through its own mapping; a shape, size or checksum mismatch is refused;
+two servers starting at once end with one table; an attacher reports a
+creator that exits before publishing, and a server started after the creator
+exited reuses the published table.
+
 GPU part (skipped unless the device reads pageable host memory through the host
 page tables, i.e. unified-memory parts such as GB10): the production Triton
 gather kernel reading from the file-backed table matches a torch gather.
 """
 
+import multiprocessing
 import os
 import tempfile
 import unittest
@@ -23,18 +30,21 @@ import torch
 from sglang.srt.models.qwen4_exp_ple_table import (
     PleFilePrefetcher,
     PleFileRssTrimmer,
+    PleSharedTable,
     _mapping_rss_bytes,
     allocate_ple_host_table,
+    default_ple_shared_name,
     default_ple_table_dir,
     device_uses_host_page_tables,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
+    ple_table_checksum,
     ple_table_file_name,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=14, suite="base-a-test-cpu")
 
 
 class TestPleFileTableAllocator(CustomTestCase):
@@ -293,6 +303,196 @@ class TestPleFileRssTrimmer(CustomTestCase):
                 trimmer.close()
                 trimmer._thread.join(timeout=5)
             self.assertFalse(trimmer._thread.is_alive())
+
+
+_SHAPE, _DTYPE, _TAG = (64, 32), torch.bfloat16, "rows0-64"
+
+
+def _no_register(ptr, nbytes):
+    pass
+
+
+def _open_shared(path, shape=_SHAPE, dtype=_DTYPE, wait_s=20.0):
+    return PleSharedTable(
+        path, shape, dtype, _TAG, register=_no_register, wait_s=wait_s
+    )
+
+
+def _fill(table):
+    table.copy_(torch.arange(table.numel(), dtype=torch.float32).view_as(table))
+
+
+def _starter(path, barrier, results):
+    """One server start: open, fill if creator (as the weight loader does), finish."""
+    barrier.wait()
+    shared = _open_shared(path)
+    if shared.creator:
+        _fill(shared.table)
+    shared.finish_load()
+    results.put((shared.creator, shared.inode, ple_table_checksum(shared.bytes)))
+
+
+def _creator_that_exits(path, opened, release, publish):
+    shared = _open_shared(path)
+    _fill(shared.table)
+    if publish:
+        shared.finish_load()
+    opened.set()
+    release.wait(20)
+    os._exit(0)
+
+
+@unittest.skipUnless(
+    os.path.exists("/proc/self/smaps"), "flock and fork as on the Linux servers"
+)
+class TestPleSharedTable(CustomTestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self._dir.name, "t")
+        self.ctx = multiprocessing.get_context("fork")
+
+    def tearDown(self):
+        self._dir.cleanup()
+
+    def test_attacher_sees_the_creators_bytes(self):
+        creator = _open_shared(self.path)
+        self.assertTrue(creator.creator)
+        _fill(creator.table)
+        creator.finish_load()
+        attacher = _open_shared(self.path)
+        self.assertFalse(attacher.creator)
+        attacher.finish_load()
+        self.assertEqual(attacher.inode, creator.inode)
+        self.assertNotEqual(attacher.table.data_ptr(), creator.table.data_ptr())
+        self.assertTrue(torch.equal(attacher.table, creator.table))
+        # One copy: a write through one mapping is seen through the other.
+        creator.table[5][7] = -3.0
+        self.assertEqual(attacher.table[5][7].item(), -3.0)
+        self.assertEqual(sorted(os.listdir(self._dir.name)), ["t", "t.json", "t.lock"])
+
+    def test_shape_mismatch_is_refused(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        # Same bytes, other shape: refused once the publication is read.
+        transposed = _open_shared(self.path, shape=(32, 64))
+        with self.assertRaisesRegex(ValueError, "shape"):
+            transposed.finish_load()
+        # Other size: refused before it is mapped.
+        with self.assertRaisesRegex(ValueError, "bytes"):
+            _open_shared(self.path, shape=(128, 32))
+
+    def test_dtype_mismatch_is_refused(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        other = _open_shared(self.path, shape=(64, 64), dtype=torch.float8_e4m3fn)
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            other.finish_load()
+
+    def test_checksum_mismatch_is_refused(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        creator.bytes[100] ^= 0xFF
+        attacher = _open_shared(self.path)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            attacher.finish_load()
+
+    def test_two_concurrent_starters_end_with_one_table(self):
+        for _ in range(3):
+            for name in os.listdir(self._dir.name):
+                os.unlink(os.path.join(self._dir.name, name))
+            barrier = self.ctx.Barrier(2)
+            results = self.ctx.Queue()
+            procs = [
+                self.ctx.Process(target=_starter, args=(self.path, barrier, results))
+                for _ in range(2)
+            ]
+            for p in procs:
+                p.start()
+            got = [results.get(timeout=60) for _ in procs]
+            for p in procs:
+                p.join(timeout=60)
+                self.assertEqual(p.exitcode, 0)
+            self.assertEqual(sorted(c for c, _, _ in got), [False, True])
+            self.assertEqual(len({inode for _, inode, _ in got}), 1)
+            self.assertEqual(len({s for _, _, s in got}), 1)
+            self.assertEqual(
+                sorted(os.listdir(self._dir.name)), ["t", "t.json", "t.lock"]
+            )
+
+    def test_creator_exit_before_publishing_is_reported(self):
+        opened, release = self.ctx.Event(), self.ctx.Event()
+        proc = self.ctx.Process(
+            target=_creator_that_exits, args=(self.path, opened, release, False)
+        )
+        proc.start()
+        self.assertTrue(opened.wait(60))
+        attacher = _open_shared(self.path)
+        self.assertFalse(attacher.creator)
+        release.set()
+        proc.join(timeout=60)
+        with self.assertRaisesRegex(RuntimeError, "exited before"):
+            attacher.finish_load()
+
+    def test_restart_after_the_creator_exited_reuses_the_table(self):
+        opened, release = self.ctx.Event(), self.ctx.Event()
+        proc = self.ctx.Process(
+            target=_creator_that_exits, args=(self.path, opened, release, True)
+        )
+        proc.start()
+        self.assertTrue(opened.wait(60))
+        release.set()
+        proc.join(timeout=60)
+        inode = os.stat(self.path).st_ino
+        again = _open_shared(self.path)
+        self.assertFalse(again.creator)
+        again.finish_load()
+        self.assertEqual(again.inode, inode)
+        expected = torch.empty(_SHAPE, dtype=_DTYPE)
+        _fill(expected)
+        self.assertTrue(torch.equal(again.table, expected))
+
+    def test_attacher_times_out_while_the_creator_lives(self):
+        creator = _open_shared(self.path)
+        attacher = _open_shared(self.path, wait_s=0.5)
+        with self.assertRaises(TimeoutError):
+            attacher.finish_load()
+        self.assertTrue(creator.creator)
+
+    def test_allocator_names_the_table_and_attaches_it(self):
+        with mock.patch(
+            "sglang.srt.models.qwen4_exp_ple_table._cuda_host_register", _no_register
+        ):
+            table = allocate_ple_host_table(
+                _SHAPE, _DTYPE, "shared", self._dir.name, tag=_TAG, shared_name="job7"
+            )
+        shared = table._sglang_ple_shared
+        self.assertIs(shared.table, table)
+        self.assertTrue(shared.creator)
+        self.assertEqual(
+            os.path.basename(shared.path),
+            "job7-" + ple_table_file_name(_SHAPE, _DTYPE, _TAG),
+        )
+        self.assertIsNone(make_ple_file_prefetcher(table))
+        self.assertIsNone(make_ple_file_rss_trimmer(table))
+
+    def test_default_name_is_per_job_and_checkpoint(self):
+        with mock.patch.dict(os.environ, {"SLURM_JOB_ID": "188199"}):
+            self.assertEqual(
+                default_ple_shared_name("/model/"), "sglang-ple-188199-model"
+            )
+
+    def test_checksum_sees_one_flipped_byte_and_odd_tails(self):
+        data = torch.randint(0, 256, (1000 * 8 + 3,), dtype=torch.uint8)
+        before = ple_table_checksum(data)
+        self.assertEqual(before, ple_table_checksum(data.clone()))
+        data[-1] ^= 1
+        self.assertNotEqual(before, ple_table_checksum(data))
+        data[-1] ^= 1
+        data[17] ^= 1
+        self.assertNotEqual(before, ple_table_checksum(data))
 
 
 @unittest.skipUnless(

@@ -835,6 +835,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                shared_name=getattr(config, "ple_offload_shared_name", None),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1121,6 +1122,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        shared_name: Optional[str] = None,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1153,7 +1155,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 f"rows{self.shard_indices.org_vocab_start_index}"
                 f"-{self.shard_indices.org_vocab_end_index}"
             ),
+            shared_name=shared_name,
         )
+        # Shared backend only: an attaching server skips the copy and checks the
+        # creator's table once loading ends.
+        self._shared_table = getattr(host_table, "_sglang_ple_shared", None)
         # Only the file backend has anything to prefetch (rows live on storage).
         self._file_prefetcher = make_ple_file_prefetcher(host_table)
         # ... and only it needs its resident set bounded: a fault maps a whole
@@ -3102,7 +3108,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shard_start = shard_idx * shard_size
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
-            copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+            shared = getattr(emb, "_shared_table", None)
+            if shared is None or shared.creator:
+                copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
 
@@ -3302,6 +3310,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
+        for ple_mod in ple_modules.values():
+            shared = getattr(ple_mod.ngram_embedding, "_shared_table", None)
+            if shared is not None:
+                shared.finish_load()
 
         if skipped_visual_count > 0:
             logger.info(
