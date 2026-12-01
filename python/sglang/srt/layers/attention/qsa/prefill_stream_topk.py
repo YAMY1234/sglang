@@ -30,6 +30,10 @@
 #   3. Keys are read from the packed per-request compressed-key buffer at each
 #      request's first slot (request_indices carries that slot) instead of 64-slot pages.
 #   4. Only the overlap (capacity > 4096) algorithm is kept; the dispatch uses ragged groups.
+#   5. (2026-11-30, K10) An e4m3 variant for --qsa-indexer-dtype fp8_e4m3 under
+#      SGLANG_QSA_K10_FP8_FAST=1: e4m3 q and keys, tcgen05 kind::f8f6f4 MMA (fp32
+#      accumulation), one 128-byte swizzle band per row instead of two; the score
+#      epilogue and selection are unchanged.
 
 """Exact prefill top-512 block selection streamed over compressed keys (opt-in).
 
@@ -55,6 +59,7 @@ is cleared only after both selector warps have loaded the retained candidates.
 from __future__ import annotations
 
 import functools
+import os
 from typing import NamedTuple
 
 import cuda.bindings.driver as cuda
@@ -85,6 +90,7 @@ _TOPK_FIRST_WARP = 10
 _MMA_WARP = 9
 _MAX_CAPACITY = 131072
 _NO_ID_LIMIT = 0x7FFFFFFF
+_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
 
 
 @dsl_user_op
@@ -277,8 +283,16 @@ class StreamPrefillTopK:
         k_stages: int,
         stream_tile: int,
         debug_scores: bool = False,
+        fp8: bool = False,
     ):
         self.debug_scores = debug_scores
+        # Operand element: e4m3 rows are one 128-byte swizzle band, bf16 rows two.
+        self.fp8 = fp8
+        self.elem_dtype = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
+        self.elem_bytes = 1 if fp8 else 2
+        self.band_cols = 128 // self.elem_bytes
+        self.dim_bands = _HEAD_DIM // self.band_cols
+        self.stage_bytes = _MMA_M * _HEAD_DIM * self.elem_bytes
         self.enable_pdl = enable_pdl
         self.group_layout = group_layout
         assert query_group in (4, 8)
@@ -300,7 +314,8 @@ class StreamPrefillTopK:
         self.histogram_items_per_thread = 512 // self.selector_threads_per_row
         self.exact_items_per_thread = 256 // self.selector_threads_per_row
         self.mma_n = self.query_group * _HEADS
-        query_vectors = self.query_group * _HEADS * (_HEAD_DIM // 8)
+        self.vectors_per_head = _HEAD_DIM * self.elem_bytes // 16
+        query_vectors = self.query_group * _HEADS * self.vectors_per_head
         self.query_copy_iterations = query_vectors // _K_COPY_THREADS
         self.mma_warp = _MMA_WARP
         self.topk_first_warp = _TOPK_FIRST_WARP
@@ -450,7 +465,7 @@ class StreamPrefillTopK:
         queries_per_request: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        mma_dtype = cutlass.BFloat16
+        mma_dtype = self.elem_dtype
         acc_dtype = cutlass.Float32
         mma_tile_mnk = (_MMA_M, self.mma_n, _HEAD_DIM)
         tiled_mma = sm100_utils.make_trivial_tiled_mma(
@@ -472,22 +487,23 @@ class StreamPrefillTopK:
             mma_dtype,
             1,
         )
+        # fp8 keys arrive as bytes (DLPack has no e4m3); the TMA reads them as e4m3.
         k_source = cute.make_tensor(
-            keys.iterator,
+            cute.recast_ptr(keys.iterator, dtype=mma_dtype),
             cute.make_layout((keys.shape[0], _HEAD_DIM), stride=(_HEAD_DIM, 1)),
         )
         k_page_layout = cute.tile_to_shape(
             tcgen05.make_smem_layout_atom(
                 tcgen05.SmemLayoutAtomKind.K_SW128, mma_dtype
             ),
-            (64, 64),
+            (64, self.band_cols),
             order=(1, 0),
         )
         k_tma_atom, k_tma_tensor = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             k_source,
             k_page_layout,
-            (64, 64),
+            (64, self.band_cols),
         )
         load_mma = sm100_utils.make_trivial_tiled_mma(
             mma_dtype,
@@ -2012,10 +2028,10 @@ class StreamPrefillTopK:
             _SCORE_STAGES * 4,
         )
         sK = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_k.outer, 1024, smem_layout_k.inner
+            self.elem_dtype, smem_layout_k.outer, 1024, smem_layout_k.inner
         )
         sQ = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_q.outer, 128, smem_layout_q.inner
+            self.elem_dtype, smem_layout_q.outer, 128, smem_layout_q.inner
         )
         score_buffers = smem.allocate_tensor(
             cutlass.Float32,
@@ -2291,7 +2307,7 @@ class StreamPrefillTopK:
             num_stages=self.k_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            tx_count=32768,
+            tx_count=self.stage_bytes,
             barrier_storage=k_pipeline_ptr,
             defer_sync=True,
         ).make_participants()
@@ -2357,15 +2373,15 @@ class StreamPrefillTopK:
         ):
             q_base_addr = cute.recast_ptr(
                 sQ.iterator,
-                dtype=cutlass.BFloat16,
+                dtype=self.elem_dtype,
             ).toint()
             for iteration in cutlass.range_constexpr(
                 self.query_copy_iterations,
             ):
                 copy_thread = tidx - _K_COPY_FIRST_WARP * 32
                 vector = copy_thread + iteration * _K_COPY_THREADS
-                q_head = vector // 16
-                col = (vector - q_head * 16) * 8
+                q_head = vector // self.vectors_per_head
+                col = (vector - q_head * self.vectors_per_head) * (16 // self.elem_bytes)
                 q_row = q_head // _HEADS
                 head = q_head - q_row * _HEADS
                 # Runtime strides scale in int64; the in-row column stays int32.
@@ -2375,13 +2391,13 @@ class StreamPrefillTopK:
                     + cutlass.Int64(head) * q_stride_head
                     + col
                 )
-                head_offset = q_head * 128 + (col % 64) * 2
-                logical_byte = head_offset + (col // 64) * self.query_band_bytes
+                head_offset = q_head * 128 + (col % self.band_cols) * self.elem_bytes
+                logical_byte = head_offset + (col // self.band_cols) * self.query_band_bytes
                 logical_address = q_base_addr + logical_byte
                 swizzle_bits = (logical_address >> 3) & 0x70
                 swizzled_address = logical_address ^ swizzle_bits
                 destination = cute.make_ptr(
-                    cutlass.BFloat16,
+                    self.elem_dtype,
                     swizzled_address,
                     cute.AddressSpace.smem,
                     assumed_align=16,
@@ -2451,7 +2467,7 @@ class StreamPrefillTopK:
         )
         k_base_addr = cute.recast_ptr(
             sK.iterator,
-            dtype=cutlass.BFloat16,
+            dtype=self.elem_dtype,
         ).toint()
 
         if warp_idx == _K_COPY_FIRST_WARP:
@@ -2464,23 +2480,26 @@ class StreamPrefillTopK:
                 # Two 64-key halves, each split into the two 64-feature bands
                 # of the existing MMA swizzle. All four transactions complete
                 # the stage barrier; the next slot can be issued independently.
+                # (fp8: one 128-byte band per row, so two transactions.)
                 for row_half in cutlass.range_constexpr(2):
-                    for dim_half in cutlass.range_constexpr(2):
+                    for dim_half in cutlass.range_constexpr(self.dim_bands):
                         address = (
                             k_base_addr
-                            + k_handle.index * 32768
+                            + k_handle.index * self.stage_bytes
                             + row_half * 8192
                             + dim_half * 16384
                         )
                         pointer = cute.make_ptr(
-                            cutlass.BFloat16,
+                            self.elem_dtype,
                             address,
                             cute.AddressSpace.smem,
                             assumed_align=128,
                         )
                         destination = cute.make_tensor(pointer, k_page_layout)
                         source = cute.local_tile(
-                            k_rows, (64, 64), (tile_idx * 2 + row_half, dim_half)
+                            k_rows,
+                            (64, self.band_cols),
+                            (tile_idx * 2 + row_half, dim_half),
                         )
                         tS, tG = cpasync.tma_partition(
                             k_tma_atom,
@@ -2925,14 +2944,23 @@ def _meta(tensor: torch.Tensor, leading_dim: int):
     )
 
 
+def _operands(query: torch.Tensor, keys: torch.Tensor):
+    """The kernel's q / keys arguments: e4m3 as their bytes (recast inside)."""
+    if query.dtype is torch.float8_e4m3fn:
+        return query.view(torch.uint8), keys.view(torch.uint8)
+    return query, keys
+
+
 def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
                   pipeline_config, enable_pdl: bool, debug: bool):
-    key = (query.device.index, pipeline_config, enable_pdl, debug)
+    fp8 = query.dtype is torch.uint8
+    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8)
     compiled = _COMPILED.get(key)
     if compiled is None:
         k_stages, stream_tile = pipeline_config
         op = StreamPrefillTopK(
-            enable_pdl, "ragged", _QUERY_GROUP, k_stages, stream_tile, debug_scores=debug
+            enable_pdl, "ragged", _QUERY_GROUP, k_stages, stream_tile, debug_scores=debug,
+            fp8=fp8,
         )
         compiled = cute.compile(
             op,
@@ -2954,16 +2982,17 @@ def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
 
 
 def supported(query: torch.Tensor, keys: torch.Tensor, capacity: int) -> bool:
+    fp8 = _FP8_FAST and query.dtype is keys.dtype is torch.float8_e4m3fn
+    align = 16 if fp8 else 8  # elements per 16 bytes
     return (
         query.is_cuda
         and torch.cuda.get_device_capability(query.device)[0] == 10
-        and query.dtype is torch.bfloat16
-        and keys.dtype is torch.bfloat16
+        and (fp8 or (query.dtype is torch.bfloat16 and keys.dtype is torch.bfloat16))
         and query.ndim == 3
         and tuple(query.shape[1:]) == (_HEADS, _HEAD_DIM)
         and query.stride(2) == 1
-        and query.stride(0) % 8 == 0
-        and query.stride(1) % 8 == 0
+        and query.stride(0) % align == 0
+        and query.stride(1) % align == 0
         and query.data_ptr() % 16 == 0
         and keys.ndim == 3
         and tuple(keys.shape[1:]) == (1, _HEAD_DIM)
@@ -2986,7 +3015,7 @@ def select_blocks(
 ) -> torch.Tensor:
     """Top-512 block ids per row, [rows, 512] int32 (-1 padded; any order).
 
-    query [rows, 4, 128] bf16; keys [slots, 1, 128] bf16, the packed per-request
+    query [rows, 4, 128] bf16 (or e4m3 with keys e4m3); keys [slots, 1, 128], the packed per-request
     compressed keys; request_starts [rows] int32, each row's request's first slot
     in ``keys`` (rows of one request are consecutive and share it); complete
     [rows] int32, the row's visible blocks (<= capacity). Ties at the boundary
@@ -2999,6 +3028,7 @@ def select_blocks(
     debug = debug_out is not None
     if not debug:
         debug_out = _dummy_debug(query.device.index or 0)
+    query, keys = _operands(query, keys)
     compiled = _get_compiled(
         query,
         keys,
@@ -3030,10 +3060,12 @@ def _dummy_debug(device_index: int) -> torch.Tensor:
     return torch.zeros((1, 4), dtype=torch.float32, device=f"cuda:{device_index}")
 
 
-def warmup(device: torch.device, enable_pdl: bool = False) -> None:
+def warmup(device: torch.device, enable_pdl: bool = False,
+           dtype: torch.dtype = torch.bfloat16) -> None:
     """Compile both pipeline configurations without launching them."""
-    q = torch.zeros((8, _HEADS, _HEAD_DIM), dtype=torch.bfloat16, device=device)
-    k = torch.zeros((64, 1, _HEAD_DIM), dtype=torch.bfloat16, device=device)
+    q = torch.zeros((8, _HEADS, _HEAD_DIM), dtype=dtype, device=device)
+    k = torch.zeros((64, 1, _HEAD_DIM), dtype=dtype, device=device)
+    q, k = _operands(q, k)
     starts = torch.zeros(8, dtype=torch.int32, device=device)
     selected = torch.empty((8, _TOPK), dtype=torch.int32, device=device)
     for capacity in (8192, 32768):

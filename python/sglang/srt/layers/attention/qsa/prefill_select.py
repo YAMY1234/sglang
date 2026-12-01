@@ -24,8 +24,8 @@ the stock one:
 
 The logits workspace keeps stock's 128 MiB budget unless
 ``SGLANG_QSA_PREFILL_FAST_SELECT_LOGITS_MB`` raises it. Anything this path does
-not cover (fp8 index, no scale fold, batch-invariant mode, other shapes, no
-TileLang) returns False and the stock code runs.
+not cover (fp8 index unless SGLANG_QSA_K10_FP8_FAST=1, no scale fold,
+batch-invariant mode, other shapes, no TileLang) returns False and the stock code runs.
 """
 
 from __future__ import annotations
@@ -97,6 +97,11 @@ _SCORER_CTAS_PER_SM = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_SCORER_CTAS_PER_S
 _STREAM_TOPK = os.environ.get("SGLANG_QSA_PREFILL_STREAM_TOPK", "0").strip() == "1"
 _STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 4096)
 _STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's dense/small paths)
+
+# SGLANG_QSA_K10_FP8_FAST=1 (default off): an fp8 index (--qsa-indexer-dtype fp8_e4m3, q and
+# keys both e4m3) takes this path too, scoring with e4m3 GEMMs as the stock fp8 kernels do.
+_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
+_TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
 _BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
@@ -284,7 +289,8 @@ def _skip_reason(indexer, q, compressed_keys, max_row_keys) -> Optional[str]:
         return "batch-invariant mode"
     if compressed_keys.shape[0] == 0:
         return "no compressed keys"
-    if q.dtype != torch.bfloat16 or compressed_keys.dtype != torch.bfloat16:
+    fp8 = _FP8_FAST and q.dtype == compressed_keys.dtype == torch.float8_e4m3fn
+    if not fp8 and (q.dtype != torch.bfloat16 or compressed_keys.dtype != torch.bfloat16):
         return f"index dtype q={q.dtype} k={compressed_keys.dtype} (bf16 only)"
     if q.ndim != 3 or q.shape[1] * _BLOCK_Q != 128 or q.shape[2] != 128:
         return f"q shape {tuple(q.shape)} (4 heads x 128 only)"
@@ -307,8 +313,8 @@ def _log_on_once(device_index: int) -> None:
     block_n, threads, stages, policy, waves = CONFIG
     logger.info(
         "QSA prefill fast select: on (scorer block_n=%d threads=%d stages=%d "
-        "policy=%s waves=%d ctas_per_sm=%d; top-k %s, slots=%d; logits budget %d MiB) "
-        "(SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT)",
+        "policy=%s waves=%d ctas_per_sm=%d; top-k %s, slots=%d; logits budget %d MiB; "
+        "fp8 index %s) (SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT)",
         block_n,
         threads,
         stages,
@@ -318,6 +324,7 @@ def _log_on_once(device_index: int) -> None:
         _TOPK_IMPL,
         _topk_slots(device_index),
         _LOGITS_BUDGET_BYTES >> 20,
+        "on" if _FP8_FAST else "off",
     )
 
 
@@ -338,6 +345,7 @@ def score_chunk(q_rows, keys_2d, logits, starts, ends, width, config=None):
         num_stages=stages,
         threads=threads,
         policy=policy,
+        dtype=_TILELANG_DTYPE[q_rows.dtype],
     )(
         q_rows.reshape(-1, head_dim),
         keys_2d,
@@ -378,7 +386,7 @@ def select_prefill_fast(
     rows = q.shape[0]
     width = max(int(max_row_keys), 1)
     if _STREAM_TOPK:
-        _stream_warmup_once(device_index)
+        _stream_warmup_once(device_index, q.dtype)
         if _select_stream(
             indexer, q, compressed_keys, row_starts, row_ends, query_positions,
             sequence_lengths_for_rows, width, output,
@@ -439,7 +447,7 @@ def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_posi
         or not stream.supported(q, compressed_keys, capacity)
     ):
         return False
-    _log_stream_once(rows, width)
+    _log_stream_once(rows, width, q.dtype)
     starts = row_starts.to(dtype=torch.int32).contiguous()
     complete = (row_ends.to(dtype=torch.int32) - starts).contiguous()
     block_indices = stream.select_blocks(q, compressed_keys, starts, complete, capacity)
@@ -456,26 +464,27 @@ def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_posi
 
 
 @functools.lru_cache(maxsize=None)
-def _stream_warmup_once(device_index: int) -> None:
+def _stream_warmup_once(device_index: int, dtype: torch.dtype) -> None:
     # Compile on the first (usually short warmup) prefill, not the first long one.
     from sglang.srt.layers.attention.qsa import prefill_stream_topk as stream
 
-    stream.warmup(torch.device("cuda", device_index))
+    stream.warmup(torch.device("cuda", device_index), dtype=dtype)
 
 
 _stream_logged = [False]
 
 
-def _log_stream_once(rows: int, width: int) -> None:
+def _log_stream_once(rows: int, width: int, dtype) -> None:
     if _stream_logged[0]:
         return
     _stream_logged[0] = True
     logger.info(
         "QSA prefill stream top-k: on (prefill_stream_topk.py, min_rows=%d), first call "
-        "rows=%d width=%d (SGLANG_QSA_PREFILL_STREAM_TOPK)",
+        "rows=%d width=%d dtype=%s (SGLANG_QSA_PREFILL_STREAM_TOPK)",
         _STREAM_MIN_ROWS,
         rows,
         width,
+        dtype,
     )
 
 

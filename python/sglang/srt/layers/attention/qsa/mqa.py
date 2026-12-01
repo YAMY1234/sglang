@@ -1647,6 +1647,10 @@ if _QSA_GROUPED4_VERIFY_PIPELINE_STAGES < 0:
 # Validated bit-identical up to 576 rows (144 requests); larger batches keep the
 # stock path.
 _QSA_GROUPED4_VERIFY_MAX_ROWS = 576
+# SGLANG_QSA_K10_FP8_FAST=1 (default off): with --qsa-indexer-dtype fp8_e4m3 the grouped4
+# verify / draft-extend scorer also takes fp8 operands (the same e4m3 GEMM as the stock
+# fp8 kernels it replaces); without it fp8 falls back to the per-group v7 kernel.
+QSA_K10_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
 
 
 @functools.lru_cache(maxsize=None)
@@ -1750,8 +1754,11 @@ def _grouped4_verify_applies(
         and kernel_heads == 8
         and head_dim == 128
         and page_size == 16
-        # Validated on the BF16 index cache only.
-        and scoring_dtype == torch.bfloat16
+        # Validated on the BF16 index cache; fp8 under SGLANG_QSA_K10_FP8_FAST.
+        and (
+            scoring_dtype == torch.bfloat16
+            or (QSA_K10_FP8_FAST and scoring_dtype == torch.float8_e4m3fn)
+        )
         and not is_hip()
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) == (10, 7)
