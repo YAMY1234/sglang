@@ -815,6 +815,9 @@ class Envs:
     # Rig only: FakeKVSender takes Mooncake's non-blocking index readback, so a
     # microbenchmark does not pay the .cpu() sync production never pays.
     SGLANG_DISAGG_FAKE_SENDER_ASYNC_INDICES = EnvBool(False)
+    # Rig only: a fake-bootstrap request checkpoints into the radix tree like a
+    # real one, so a prefill-only rig exercises the prefix cache and its linker.
+    SGLANG_DISAGG_FAKE_BOOTSTRAP_RADIX_INSERT = EnvBool(False)
     # PD decode: cap the KV held by reservations whose prefill KV has not arrived
     # (transfer queue, the "pre-allocated usage" log field) at this fraction of
     # the pool; 0 disables. One reservation is always allowed.
