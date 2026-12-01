@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -175,6 +176,68 @@ def _build_sparse_target_support_tensors(
     )
 
 
+# K22 (SGLANG_K22_SPLIT_TOPK=S, default off): the compact support's top-k in two stages -- each row's
+# vocabulary as S sub-rows (top-k of each), then the top-k of the S*k candidates. The global top-k is inside
+# the union, so the sorted values are bitwise the one-stage call's; ids differ only among exactly tied logits
+# (the one-stage call is deterministic=False there too). S times the CTAs of the one-CTA-per-row kernel.
+_K22_SPLIT_TOPK = int(os.environ.get("SGLANG_K22_SPLIT_TOPK", "0") or 0)
+
+
+def _k22_split_top_k(logits: torch.Tensor, k: int, splits: int) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, vocab = logits.shape
+    sub = vocab // splits
+    v1, i1 = _flashinfer_top_k(logits.view(rows * splits, sub), k, sorted=False, deterministic=False)
+    v2, p2 = _flashinfer_top_k(v1.view(rows, splits * k), k, sorted=True, deterministic=False)
+    p2 = p2.long()
+    ids = torch.gather(i1.view(rows, splits * k).long(), 1, p2) + (p2 // k) * sub
+    return v2, ids.to(i1.dtype)
+
+
+@torch.compile(dynamic=True)
+def _k22_support_from_topk(
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    batch_size: int,
+    forward_width: int,
+    max_top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """_build_sparse_target_support_tensors after its top-k (same ops)."""
+    rows = batch_size * forward_width
+    expanded_temperatures = torch.repeat_interleave(
+        temperatures,
+        forward_width,
+        dim=0,
+    ).reshape(rows, -1)
+    expanded_top_ks = torch.repeat_interleave(
+        top_ks,
+        forward_width,
+        dim=0,
+    ).reshape(rows, 1)
+    expanded_top_ps = torch.repeat_interleave(
+        top_ps,
+        forward_width,
+        dim=0,
+    ).reshape(rows, 1)
+    ranks = torch.arange(
+        max_top_k,
+        dtype=expanded_top_ks.dtype,
+        device=topk_logits.device,
+    )[None, :]
+    probs = _normalize_sparse_topk_probs(
+        topk_logits,
+        expanded_temperatures,
+        ranks < expanded_top_ks,
+        expanded_top_ps,
+    )
+    return (
+        topk_ids.view(batch_size, forward_width, max_top_k),
+        probs.view(batch_size, forward_width, max_top_k),
+    )
+
+
 def _build_sparse_target_support(
     *,
     next_token_logits: torch.Tensor,
@@ -193,6 +256,26 @@ def _build_sparse_target_support(
             device=next_token_logits.device,
         )
 
+    if (
+        _K22_SPLIT_TOPK > 1
+        and next_token_logits.is_cuda
+        and next_token_logits.dim() == 2
+        and next_token_logits.shape[1] % _K22_SPLIT_TOPK == 0
+        and next_token_logits.shape[1] // _K22_SPLIT_TOPK >= 4 * max_top_k
+    ):
+        topk_logits, topk_ids = _k22_split_top_k(
+            next_token_logits.contiguous(), max_top_k, _K22_SPLIT_TOPK
+        )
+        return _k22_support_from_topk(
+            topk_logits,
+            topk_ids,
+            sampling_info.temperatures,
+            sampling_info.top_ks,
+            top_ps,
+            batch_size,
+            forward_width,
+            max_top_k,
+        )
     return _build_sparse_target_support_tensors(
         next_token_logits,
         sampling_info.temperatures,
