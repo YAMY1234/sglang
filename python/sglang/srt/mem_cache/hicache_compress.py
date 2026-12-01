@@ -45,6 +45,8 @@ SLOT_IDX_ENV = "SGLANG_HICACHE_COMPRESS_SLOT_IDX"
 TAIL_PAGES_ENV = "SGLANG_HICACHE_COMPRESS_TAIL_PAGES"
 ENC_CTAS_ENV = "SGLANG_HICACHE_COMPRESS_ENC_CTAS"
 VERIFY_ENV = "SGLANG_HICACHE_COMPRESS_VERIFY"
+RUNTIME_PAGES_ENV = "SGLANG_HICACHE_COMPRESS_RUNTIME_PAGES"
+RUNTIME_TABLES = "runtime"  # SGLANG_HICACHE_COMPRESS_TABLES=runtime: build the tables from the first write-backs
 
 
 def _pools_from_env() -> frozenset:
@@ -66,6 +68,8 @@ SLOT_IDX = float(os.environ.get(SLOT_IDX_ENV, "") or 0.823)
 TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 4096)
 ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next prefill waits on the write)
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
+RUNTIME = os.environ.get(TABLES_ENV, "") == RUNTIME_TABLES
+RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 512)
 for _name, _v in ((SLOT_KV_ENV, SLOT_KV), (SLOT_IDX_ENV, SLOT_IDX)):
     if not 0.1 < _v <= 1.0:
         raise ValueError(f"{_name}={_v}: expected a slot fraction in (0.1, 1]")
@@ -254,8 +258,46 @@ def save_tables(path: str, kv_lens, kv_grp, idx_lens, idx_grp, meta: dict) -> Ta
     return t
 
 
+def bootstrap_tables() -> Tables:
+    """Flat 8-bit codes, the tables of ``SGLANG_HICACHE_COMPRESS_TABLES=runtime`` until the runtime tables are built:
+    no block fits in 8 bits per byte plus its stream tail, so every page is stored raw (spill) and nothing written
+    meanwhile depends on these tables."""
+    kv_lens = np.full((2 * KV_GROUPS, 256), 8, dtype=np.uint8)
+    kv_grp = np.zeros((KV_BLOCKS, KV_ROW), dtype=np.uint8)
+    kv_grp[1::2] = KV_GROUPS
+    idx_lens = np.full((IDX_GROUPS, 256), 8, dtype=np.uint8)
+    idx_grp = np.zeros(IDX_LAYERS * IDX_D, dtype=np.uint8)
+    t = Tables(kv_lens, kv_grp, idx_lens, idx_grp, meta={"source": "bootstrap"},
+               table_id=tables_id(kv_lens, kv_grp, idx_lens, idx_grp))
+    validate_tables(t)
+    return t
+
+
+def tables_from_hist(HK: np.ndarray, HV: np.ndarray, HI: Optional[np.ndarray], meta: dict) -> Tables:
+    """Tables from channel histograms (as ``build_from_dump``): HK / HV [13 * 512][256] with channel = layer * 512 + d,
+    HI [13 * 128][256] with channel = layer * 128 + d (None: the indexer keeps flat codes)."""
+    gk, lk = _build_pool(HK, KV_GROUPS, LMAX)
+    gv, lv = _build_pool(HV, KV_GROUPS, LMAX)
+    kv_grp = np.empty((KV_BLOCKS, KV_ROW), dtype=np.uint8)
+    kv_grp[0::2] = gk.reshape(KV_LAYERS, KV_ROW)
+    kv_grp[1::2] = gv.reshape(KV_LAYERS, KV_ROW) + KV_GROUPS
+    kv_lens = np.concatenate([lk, lv])
+    meta = dict(meta, bits_K=round(_bits(HK, gk, lk), 4), bits_V=round(_bits(HV, gv, lv), 4))
+    if HI is None:
+        boot = bootstrap_tables()
+        idx_lens, idx_grp = boot.idx_lens, boot.idx_grp
+    else:
+        idx_grp, idx_lens = _build_pool(HI, IDX_GROUPS, LMAX)
+        meta["bits_IDX"] = round(_bits(HI, idx_grp, idx_lens), 4)
+    t = Tables(kv_lens, kv_grp, idx_lens, idx_grp, meta=meta, table_id=tables_id(kv_lens, kv_grp, idx_lens, idx_grp))
+    validate_tables(t)
+    return t
+
+
 def load_tables(path: Optional[str] = None) -> Tables:
     path = path or os.environ.get(TABLES_ENV, "")
+    if path == RUNTIME_TABLES:
+        return bootstrap_tables()
     if not path:
         raise ValueError(f"{ENV} needs {TABLES_ENV}=<tables .npz> (built offline)")
     with np.load(path, allow_pickle=False) as z:

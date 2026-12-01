@@ -991,6 +991,26 @@ class TestCompressedHostTier(CustomTestCase):
         cls.tables.table_id = hc.tables_id(cls.tables.kv_lens, kv_grp, li, gi)
         hc.validate_tables(cls.tables)
 
+    def test_runtime_tables(self):
+        """SGLANG_HICACHE_COMPRESS_TABLES=runtime: the bootstrap tables store every page raw (spill), and tables
+        built from write-back histograms are valid and compress."""
+        np, hc = self.np, self.hc
+        boot = hc.bootstrap_tables()
+        page = self.sample((hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW))
+        slot, tail = hc.ref_encode_kv_page(page, boot, hc.kv_geometry(), tail_id=3)
+        self.assertTrue(hc.unpack_header(slot[: hc.HDR_BYTES])["spill"])
+        np.testing.assert_array_equal(hc.ref_decode_kv_page(slot, tail[None, :], boot, hc.kv_geometry()), page)
+        kv = self.sample((4, 64, hc.KV_LAYERS * hc.KV_ROW))
+        H = hc._chan_hist(kv, hc.KV_LAYERS * hc.KV_ROW)
+        HI = hc._chan_hist(self.sample((8, hc.IDX_ROWS, hc.IDX_LAYERS * hc.IDX_D)), hc.IDX_LAYERS * hc.IDX_D)
+        t = hc.tables_from_hist(H, H, HI, {"source": "runtime"})
+        self.assertLess(t.meta["bits_K"], 6.0)
+        blocks = kv[:1].reshape(hc.KV_PAGE, hc.KV_LAYERS, hc.KV_ROW).transpose(1, 0, 2)
+        page = np.stack([blocks, blocks], 1).reshape(hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW)
+        slot, tail = hc.ref_encode_kv_page(page, t, hc.kv_geometry())
+        self.assertIsNone(tail)
+        np.testing.assert_array_equal(hc.ref_decode_kv_page(slot, None, t, hc.kv_geometry()), page)
+
     def test_geometry_matches_interface(self):
         hc = self.hc
         kv, idx = hc.kv_geometry(0.795), hc.idx_geometry(fraction=0.823)
