@@ -35,9 +35,9 @@ _S6_SUBAGENT_FIRST_PROMPT_MAX = int(
 )
 # SOLIS S12 (F2idle): with > 0, such a sub-agent is marked only once it has had no request
 # in flight and no release for this many seconds, so its short-gap next turn keeps its
-# path. Due marks are applied on the next match (the scheduler matches every waiting
-# request before admitting any), so a turn that already arrived is never marked.
-# Time-based: meant for single-rank workers. 0 = mark at every release (S6 F2).
+# path. Due marks are applied in on_admit: the scheduler matches (and so unmarks) every
+# waiting request before any admission evicts, so a turn that already arrived keeps its
+# path. Time-based: meant for single-rank workers. 0 = mark at every release (S6 F2).
 _S12_SUBAGENT_IDLE_MARK_S = float(
     os.environ.get("SGLANG_S12_SUBAGENT_IDLE_MARK_S", "0")
 )
