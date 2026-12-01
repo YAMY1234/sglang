@@ -901,6 +901,13 @@ class Envs:
     # PP prefill: PP0 decides each KV transfer's release from every stage's status
     # (PPConsensusStore) and relays it in one pass, instead of the two-pass ring.
     SGLANG_PP_PD_PREFILL_RELEASE_RELAY = EnvBool(False)
+    # Under SGLANG_PP_PD_PREFILL_RELEASE_RELAY: PP0 decides a release from its own transfer status, not every
+    # stage's, and each stage frees the request only once its own transfer ended. Every stage still releases
+    # at the same loop iteration; a request no longer stays locked until the last stage has sent its KV.
+    SGLANG_PP_PD_STAGE_RELEASE = EnvBool(False)
+    # Under SGLANG_PP_PD_STAGE_RELEASE: release passes PP0 waits after its own transfer ended, so the later
+    # stages (whose senders run behind PP0's) seldom wait for their own at the release.
+    SGLANG_PP_PD_STAGE_RELEASE_MARGIN = EnvInt(2)
     # PP: leave pp_size + pp_async_batch_depth rounds of HiCache, PD bootstrap and
     # PD release relay sends un-waited, not one (a gloo send completes on the recv).
     SGLANG_PP_SYNC_WINDOW = EnvBool(False)
@@ -922,7 +929,8 @@ class Envs:
     # are queued or running on its GPU (0 = no bound). Admission then stays near its forward.
     SGLANG_PP_HOST_LEAD_MAX = EnvInt(0)
     # Debug (A/B in one run): a file whose integer replaces SGLANG_PP_HOST_LEAD_MAX, re-read every 5 s; optional further
-    # fields set SGLANG_PP_CE_PUSH_GATED, SGLANG_PP_PD_EARLY_SEND_WHEN_READY and SGLANG_PP_LAUNCH_CREDIT.
+    # fields set SGLANG_PP_CE_PUSH_GATED, SGLANG_PP_PD_EARLY_SEND_WHEN_READY, SGLANG_PP_LAUNCH_CREDIT,
+    # SGLANG_ATTN_RES_FAST_INHERIT and SGLANG_PP_PD_STAGE_RELEASE_MARGIN (-1: PP0 decides from every stage).
     SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE = EnvStr(None)
     # PP PD prefill: every proxy message carries its micro-batch's identity (request count, new
     # tokens, a hash of the rids) and the next stage asserts it is the batch it is about to run.

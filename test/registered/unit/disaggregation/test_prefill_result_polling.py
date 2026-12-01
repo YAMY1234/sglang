@@ -1211,11 +1211,14 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                 store.close()
 
     def _relay_once(
-        self, statuses, last_ages, *, any_state, pp0_staging=None, rounds=1, inflight_age=None
+        self, statuses, last_ages, *, any_state, pp0_staging=None, rounds=1, inflight_age=None,
+        stage_release_margin=None, flips=(), out=None,
     ):
         """One PP0-decided release pass over 3 stages. A None status: that stage never
         wrote the room. Returns PP0's polls per round, the rooms each stage failed, and
-        the ERROR log lines."""
+        the ERROR log lines. stage_release_margin turns SGLANG_PP_PD_STAGE_RELEASE on;
+        flips are (delay_s, stage, room, status) writes from a timer; out gets each
+        release as (stage, rid, that stage's own status then) and the stages' counters."""
         pp_size = len(next(iter(statuses.values())))
         inboxes = defaultdict(deque)
         stores = [
@@ -1289,11 +1292,27 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                 scheduler.req_to_metadata_buffer_idx_allocator = Mock()
                 schedulers.append(scheduler)
             pp0_polls = []
+            releases = []
+            current_stage = [0]
+
+            def record_release(req, *args, **kwargs):
+                stage = current_stage[0]
+                room = req.disagg_kv_sender.bootstrap_room
+                releases.append((stage, req.rid, stores[stage].get(room)))
+
+            stage_release = stage_release_margin is not None
             with (
                 _single_rank_gloo_group(),
                 published_topology(),
-                patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.prefill.release_kv_cache",
+                    side_effect=record_release,
+                ),
                 patch("sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"),
+                envs.SGLANG_PP_PD_STAGE_RELEASE.override(stage_release),
+                envs.SGLANG_PP_PD_STAGE_RELEASE_MARGIN.override(
+                    stage_release_margin if stage_release else 2
+                ),
                 self.assertLogs("sglang.srt.disaggregation", level="WARNING") as logs,
             ):
                 import logging
@@ -1301,8 +1320,17 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                 for scheduler in schedulers:
                     scheduler.attn_cp_cpu_group = dist.group.WORLD
                     scheduler.attn_tp_cpu_group = dist.group.WORLD
+                    if stage_release:
+                        scheduler._pp_init_stage_release(True)
+                timers = [
+                    threading.Timer(delay, stores[stage].__setitem__, (room, status))
+                    for delay, stage, room, status in flips
+                ]
+                for timer in timers:
+                    timer.start()
                 for _ in range(rounds):
                     for stage, scheduler in enumerate(schedulers):
+                        current_stage[0] = stage
                         with get_parallel().override(pp_size=pp_size, pp_rank=stage):
                             polls = scheduler._pp_pd_relay_prefill_release_polls()
                             scheduler.process_disagg_prefill_inflight_queue(
@@ -1310,6 +1338,12 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                             )
                         if stage == 0:
                             pp0_polls.append(polls)
+                for timer in timers:
+                    timer.join()
+            if out is not None:
+                out["releases"] = releases
+                out["stats"] = [dict(s._pp_stage_release_stats) for s in schedulers]
+                out["warnings"] = [r for r in logs.output if "PP PD stage release" in r]
             failed = [
                 [c.args[0].rid for c in s.handle_inflight_transfer_failure.call_args_list]
                 for s in schedulers
@@ -1508,6 +1542,101 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                         [send.wait.called for send in sends],
                         [j + window <= k for j in range(k + 1)],
                     )
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_stage_release_frees_each_stage_after_its_own_transfer(self):
+        # SGLANG_PP_PD_STAGE_RELEASE, margin 2: room 2 is sent on PP0 but still sending on
+        # stage 2. PP0 holds it for two passes after its own transfer ended, then every
+        # stage releases it in the same pass, stage 2 only once its own transfer ended.
+        # Room 3 failed on stage 1 and fails everywhere at once, as without the switch.
+        ok, sending, failed = KVPoll.Success, KVPoll.Transferring, KVPoll.Failed
+        out = {}
+        polls, failed_rids, _ = self._relay_once(
+            {1: (ok, ok, ok), 2: (ok, ok, sending), 3: (ok, failed, ok)},
+            {1: 1, 2: 1, 3: 1},
+            any_state=False,
+            rounds=3,
+            stage_release_margin=2,
+            flips=[(0.5, 2, 2, ok)],
+            out=out,
+        )
+        self.assertEqual(polls[0], [ok, sending, failed])
+        self.assertEqual([p[0] for p in polls[1:]], [sending, ok])
+        self.assertEqual(failed_rids, [["r3"]] * 3)
+        self.assertEqual(
+            [(stage, own) for stage, rid, own in out["releases"] if rid == "r2"],
+            [(0, ok), (1, ok), (2, ok)],
+        )
+        self.assertEqual(out["stats"][0]["early"], 1)
+        self.assertEqual([s["waits"] for s in out["stats"]], [0, 0, 1])
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_stage_release_frees_a_room_failed_after_pp0_released_it(self):
+        # PP0 released room 2 on its own transfer (margin 0); its transfer then fails on
+        # stage 2. Every stage still frees it through the success path in the same pass
+        # (the KV is valid locally; decode fails the request), so the stages stay in step.
+        ok, sending, failed = KVPoll.Success, KVPoll.Transferring, KVPoll.Failed
+        out = {}
+        polls, failed_rids, _ = self._relay_once(
+            {2: (ok, ok, sending)},
+            {2: 1},
+            any_state=False,
+            stage_release_margin=0,
+            flips=[(0.5, 2, 2, failed)],
+            out=out,
+        )
+        self.assertEqual(polls, [[ok]])
+        self.assertEqual(failed_rids, [[], [], []])
+        self.assertEqual(
+            [(stage, rid) for stage, rid, _ in out["releases"]],
+            [(0, "r2"), (1, "r2"), (2, "r2")],
+        )
+        self.assertEqual([s["late_failed"] for s in out["stats"]], [0, 0, 1])
+        self.assertTrue(any("after PP0 released it" in w for w in out["warnings"]))
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_own_status_read_keeps_a_later_stage_failure_visible(self):
+        # PP0 reads its own Success while stage 1 still sends, then stage 1 fails. The
+        # consensus poll must report Failed: an own-status read that concluded the room
+        # would pin Success and release a request whose KV never reached decode.
+        ok, sending, failed = KVPoll.Success, KVPoll.Transferring, KVPoll.Failed
+        inboxes = defaultdict(deque)
+        stores = [PPConsensusStore(2, k, _RelayPPGroup(k, 2, inboxes)) for k in range(2)]
+        try:
+            stores[0][5], stores[1][5] = ok, sending
+
+            def wait_for(want):
+                deadline = time.monotonic() + 5
+                while stores[0].collect(5) != want:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+
+            wait_for([ok, sending])
+            kv_mgr = SimpleNamespace(
+                request_status=stores[0],
+                _staging_outstanding={},
+                defer_decode_allocation=False,
+                reports_transfer_latency=False,
+                transfer_timeout=0,
+            )
+            for check in ("check_status", "check_status_pp_consensus"):
+                setattr(kv_mgr, check, partial(getattr(CommonKVManager, check), kv_mgr))
+            sender = CommonKVSender.__new__(CommonKVSender)
+            sender.conclude_state = None
+            sender.bootstrap_room = 5
+            sender.kv_mgr = kv_mgr
+            sender.trace_ctx = Mock()
+            sender._inflight_since = None
+            sender._last_chunk_time = None
+            self.assertEqual(sender.own_status(), ok)
+            self.assertEqual(sender.poll_pp_consensus(), sending)
+            stores[1][5] = failed
+            wait_for([ok, failed])
+            self.assertEqual(sender.own_status(), ok)
+            self.assertEqual(sender.poll_pp_consensus(), failed)
+        finally:
+            for store in stores:
+                store.close()
 
 
 class _ForwardEvent:

@@ -238,6 +238,11 @@ class BaseKVSender(ABC):
         """
         ...
 
+    def own_status(self) -> KVPoll:
+        """This stage's own transfer status (SGLANG_PP_PD_STAGE_RELEASE). A sender whose consensus
+        poll shares poll()'s concluded state must override it so that reading it never concludes."""
+        return self.poll()
+
     def clear(self):
         """
         Clear any internal states.

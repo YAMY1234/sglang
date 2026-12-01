@@ -600,6 +600,10 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_WHEN_READY (set by event_loop_pp_disagg_prefill).
     _pp_early_send_when_ready: bool = False
+    # SGLANG_PP_PD_STAGE_RELEASE (set by event_loop_pp_disagg_prefill): a released room first waits for
+    # this stage's own transfer; and its counters.
+    _pp_stage_release: bool = False
+    _pp_stage_release_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1269,6 +1273,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
+                if self._pp_stage_release:
+                    self._pp_wait_own_transfer(req)
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
@@ -1329,6 +1335,38 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_inflight_queue = undone_reqs
 
         return done_reqs
+
+    def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
+        """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
+        once its own transfer ended (its poll() carries the transfer timeout, so the wait ends). A transfer
+        that failed here after PP0's release still frees through the success path: the KV is valid locally,
+        and decode fails the request for the KV it never got."""
+        status = req.disagg_kv_sender.poll()
+        if status not in (KVPoll.Success, KVPoll.Failed):
+            stats = self._pp_stage_release_stats
+            start = time.perf_counter()
+            warn_at = start + 5.0
+            while status not in (KVPoll.Success, KVPoll.Failed):
+                time.sleep(0.0002)
+                now = time.perf_counter()
+                if now >= warn_at:
+                    warn_at = now + 5.0
+                    logger.warning(
+                        "PP PD stage release: rid %s has waited %.1f s for this stage's own transfer (%s)",
+                        req.rid, now - start, status,
+                    )
+                status = req.disagg_kv_sender.poll()
+            waited_ms = (time.perf_counter() - start) * 1e3
+            stats["waits"] += 1
+            stats["wait_ms"] += waited_ms
+            stats["max_wait_ms"] = max(stats["max_wait_ms"], waited_ms)
+        if status == KVPoll.Failed:
+            self._pp_stage_release_stats["late_failed"] += 1
+            logger.warning(
+                "PP PD stage release: rid %s failed on this stage after PP0 released it; freed locally, "
+                "decode fails it",
+                req.rid,
+            )
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req
