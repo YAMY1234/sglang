@@ -1337,7 +1337,10 @@ class HiCacheController:
         for op in ops:
             if epochs:
                 for node_id in op.node_ids:
-                    epoch = epochs[0](node_id) if node_id >= 0 else 0
+                    try:
+                        epoch = epochs[0](node_id) if node_id >= 0 else 0
+                    except KeyError:  # no longer a live node: producer unknown
+                        epoch = 0
                     wait = self._s11_epoch_wait(epoch) if epoch > 0 else False
                     if wait is False and not _S11_ORACLE:
                         _note_s11(2)
