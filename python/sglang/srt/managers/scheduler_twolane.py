@@ -189,6 +189,8 @@ def _dec_launch(self) -> bool:
     self.launch_batch_sample_if_needed(result, batch)
     self.last_batch = batch
     self._tl_host["n_dec"] += 1
+    if getattr(self, "_s10_gate", None) is not None:
+        self._arm_prefill_decode_interval(batch)  # S10 window stats
     return True
 
 
@@ -259,6 +261,11 @@ def _pf_plan(self):
         self.stash_chunked_request(self.chunked_req)
     if not self.waiting_queue and self.chunked_req is None:
         return None
+    gate = getattr(self, "_s10_gate", None)
+    if (gate is not None and gate.gate and self.chunked_req is None and not self.running_batch.is_empty()
+            and gate.usage_fn() >= gate.threshold):
+        # S10 memory-gated admission: no new request while device KV usage is at the gate (continuations still run)
+        return None
     if self._tl_dec_freed:
         # rows / slots / pages lane A freed may still be read by its in-flight rounds or written by a pending commit
         cur = torch.cuda.current_stream()
@@ -290,6 +297,8 @@ def _pf_launch(self, batch):
     self._tl_pf_inflight = (batch, batch.copy(), result)
     self.launch_batch_sample_if_needed(result, batch)
     self.last_batch = batch
+    if getattr(self, "_s10_gate", None) is not None:
+        self._arm_prefill_decode_interval(batch)  # S10 window stats
     self._tl_host["pf_launch"] += (time.perf_counter() - t0) - (self._tl_host["dec_nested"] - n0)
     self._tl_host["n_pf"] += 1
 
