@@ -51,6 +51,9 @@ def _hc_inject_rstd_kernel(
     HAS_INJECT: tl.constexpr,
     HAS_SHARED: tl.constexpr,
     INJECT_TOTALS: tl.constexpr = False,
+    WRITE_OUT: tl.constexpr = True,
+    GATE_OUT: tl.constexpr = False,
+    gate_out_ptr=None,
 ):
     # One program per (row, stream), stream-minor: a row's block output (and the
     # combine's operands) come from HBM once and from L2 for the other programs. The
@@ -78,7 +81,11 @@ def _hc_inject_rstd_kernel(
             # fp32 (expf, round-to-nearest divisions), so the combined streams keep its bits.
             g = tl.math.div_rn(2.0, 1.0 + tldevice.exp(-tl.math.div_rn(g, HC_COUNT * 1.0)))
         xr = (x + b * g).to(hc_out_ptr.dtype.element_ty)
-        tl.store(hc_out_ptr + row * stride_out + offs, xr, mask=mask)
+        if WRITE_OUT:
+            tl.store(hc_out_ptr + row * stride_out + offs, xr, mask=mask)
+        if GATE_OUT:
+            # K18: the fp32 gate for a consumer that forms the combined streams itself (first_rescale).
+            tl.store(gate_out_ptr + row * HC_COUNT + stream, g)
         x = xr.to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
     tl.store(rstd_ptr + row * HC_COUNT + stream, rstd)
@@ -171,13 +178,15 @@ class Qwen4ExpHcInjectRstd(OpWrapper):
         shared: Optional[torch.Tensor] = None,
         gate_logits: Optional[torch.Tensor] = None,
         inject_totals: bool = False,
+        write_out: bool = True,
+        gate_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         rows, width = hyper_input.shape
         hidden = width // hc_count
         rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=hyper_input.device)
         has_inject = block_out is not None
         has_shared = shared is not None
-        hc_out = torch.empty_like(hyper_input) if has_inject else hyper_input
+        hc_out = torch.empty_like(hyper_input) if has_inject and write_out else hyper_input
         if rows > 0:
             block = triton.next_power_of_2(hidden)
             _hc_inject_rstd_kernel[(rows * hc_count,)](
@@ -201,6 +210,9 @@ class Qwen4ExpHcInjectRstd(OpWrapper):
                 HAS_INJECT=has_inject,
                 HAS_SHARED=has_shared,
                 INJECT_TOTALS=inject_totals,
+                WRITE_OUT=write_out,
+                GATE_OUT=gate_out is not None,
+                gate_out_ptr=gate_out if gate_out is not None else rstd,
                 num_warps=(2 if rows >= _FEW_WARPS_MIN_ROWS else 8) if block >= 2048 else 4,
             )
         return hc_out, rstd

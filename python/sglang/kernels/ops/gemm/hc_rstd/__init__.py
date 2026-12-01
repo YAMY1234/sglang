@@ -14,12 +14,17 @@ both GEMMs and the gate's tanh.approx sigmoid differ (Q2 order changes; tanh.app
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 
 HC, HS, LOWRANK = 4, 2560, 320
 _FIRST_ROWS = 352  # [W_down (320); W_inject (4); zeros], the first projection's padded N
+# K18: the write-back folded into the first projection (qwen4_exp_hc_first_fused) from this many rows (0 = off).
+FUSED_MIN_ROWS = int(os.environ.get("SGLANG_HC_FUSED_FIRST_MIN_ROWS", "0"))
+_GATE_STASH: list = []  # [(next totals, its gate)] of the last fused site
+_FUSED_LOGGED: list = []
 
 
 @dataclass
@@ -79,6 +84,31 @@ def prefill_boundary(
     )
 
     warmup()
+    rows = residual.shape[0]
+    if FUSED_MIN_ROWS > 0 and rows >= FUSED_MIN_ROWS:
+        from sglang.kernels.ops.gemm.hc_rstd._trt.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_fused import (
+            gate_from_totals,
+            hc_first_fused,
+        )
+
+        # The previous fused site's combine already wrote this site's gate from the totals it returned.
+        if _GATE_STASH and _GATE_STASH[0][0] is partials:
+            gate = _GATE_STASH[0][1]
+        else:
+            gate = gate_from_totals(partials, HC)
+        gate_next = torch.empty_like(partials)
+        combined, low, next_partials, rstd = hc_first_fused(
+            residual, block_output, gate, site.norm_weight, site.first, HC, LOWRANK, eps, gate_out=gate_next
+        )
+        _GATE_STASH[:] = [(next_partials, gate_next)]
+        if not _FUSED_LOGGED:
+            _FUSED_LOGGED.append(True)
+            import logging
+
+            logging.getLogger(__name__).info("HC fused first projection on (K18): rows >= %d, first rows=%d",
+                                             FUSED_MIN_ROWS, rows)
+        mixed = hc_up_gate_mean_rstd(low, site.up_t, combined, rstd, site.norm_w1, HC)
+        return combined, next_partials, mixed
     # The gate from this read's totals inside the combine: hc_combine_extend's a = 2 / (1 + exp(-total / hc)).
     combined, rstd = _inject(residual, block_output, partials, eps, HC, inject_totals=True)
     low, next_partials = hc_first_rescale(combined, rstd, site.norm_weight, site.first, HC, LOWRANK, True)
