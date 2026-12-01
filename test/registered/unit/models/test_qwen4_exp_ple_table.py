@@ -20,6 +20,7 @@ page tables, i.e. unified-memory parts such as GB10): the production Triton
 gather kernel reading from the file-backed table matches a torch gather.
 """
 
+import ctypes
 import multiprocessing
 import os
 import tempfile
@@ -497,6 +498,22 @@ class TestPleSharedTable(CustomTestCase):
             _open_shared(self.path, role="creator")
         with self.assertRaisesRegex(ValueError, "expected auto"):
             _open_shared(self.path, role="leader")
+
+    def test_remap_maps_dropped_pages_again(self):
+        creator = _open_shared(self.path)
+        _fill(creator.table)
+        creator.finish_load()
+        self.assertEqual(creator.remap(), 0)
+        before = creator.table.clone()
+        libc = ctypes.CDLL(None, use_errno=True)
+        ptr = ctypes.c_void_p(creator.bytes.data_ptr())
+        n = ctypes.c_size_t(creator.nbytes)
+        self.assertEqual(libc.munlock(ptr, n), 0)
+        # MADV_DONTNEED drops the page-table entries; the tmpfs file keeps the bytes.
+        self.assertEqual(libc.madvise(ptr, n, 4), 0)
+        self.assertEqual(creator.remap(), creator._pages)
+        self.assertEqual(creator.remap(), 0)
+        self.assertTrue(torch.equal(creator.table, before))
 
     def test_attacher_times_out_while_the_creator_lives(self):
         creator = _open_shared(self.path)

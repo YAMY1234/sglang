@@ -69,6 +69,10 @@ PLE_SHARED_CHECKSUM_CHUNK_BYTES = 1 << 30
 # socket took 102 s on VR200 and left the mapping's PTEs to be faulted back by the GPU.
 PLE_SHARED_SAMPLE_CHUNKS = 64
 PLE_SHARED_SAMPLE_CHUNK_BYTES = 16 << 20
+# Page-table entries of the table went away while the node's servers loaded at once
+# (mlock does not keep them); a thread puts back whatever is missing.
+PLE_SHARED_REMAP_S = 10.0
+_MADV_POPULATE_WRITE = 23
 _MPOL_BIND = 2
 _THP_SYSFS = "/sys/kernel/mm/transparent_hugepage"
 # Runs as `python -S -c`: unshare(CLONE_NEWUSER) needs a single-threaded process. In its own
@@ -311,6 +315,7 @@ class PleSharedTable:
             numel *= int(d)
         self.path = path
         self.nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+        self._pages = -(-self.nbytes // mmap.PAGESIZE)
         self.ident = {
             "shape": [int(d) for d in shape],
             "dtype": str(dtype),
@@ -455,7 +460,58 @@ class PleSharedTable:
         )
 
     def finish_load(self) -> None:
-        """Creator: publish the filled table. Attacher: wait for it and check it."""
+        """Publish (creator) or check (attacher) the table, then keep all of it mapped."""
+        self._publish_or_check()
+        t0 = time.monotonic()
+        missing = self.remap()
+        logger.info(
+            "PLE table: %d of %d pages of %s were unmapped at the end of load, "
+            "mapped again in %.2f s; re-checked every %.0f s",
+            missing,
+            self._pages,
+            self.path,
+            time.monotonic() - t0,
+            PLE_SHARED_REMAP_S,
+        )
+        threading.Thread(
+            target=self._keep_mapped, name="ple-shared-remap", daemon=True
+        ).start()
+
+    def remap(self) -> int:
+        """Map the pages whose page-table entries the kernel dropped; returns how many.
+
+        The GPU reads the table through the CPU page tables, so an unmapped page costs a
+        fault on every gather that lands on it (simultaneous start: 0.3 -> 1.7 ms near).
+        """
+        with open("/proc/self/pagemap", "rb") as f:
+            f.seek(self.bytes.data_ptr() // mmap.PAGESIZE * 8)
+            entries = torch.frombuffer(
+                bytearray(f.read(self._pages * 8)), dtype=torch.int64
+            )
+        # Bit 63 (present) makes the entry negative.
+        missing = int((entries >= 0).sum())
+        if missing and not _madvise(
+            self.bytes.data_ptr(), self.nbytes, _MADV_POPULATE_WRITE
+        ):
+            raise OSError(
+                ctypes.get_errno(), "madvise(MADV_POPULATE_WRITE) on the PLE table"
+            )
+        return missing
+
+    def _keep_mapped(self) -> None:
+        while True:
+            time.sleep(PLE_SHARED_REMAP_S)
+            missing = self.remap()
+            if missing:
+                logger.warning(
+                    "PLE table: %d of %d pages of %s had lost their page-table entries; "
+                    "mapped them again",
+                    missing,
+                    self._pages,
+                    self.path,
+                )
+
+    def _publish_or_check(self) -> None:
         t0 = time.monotonic()
         meta_path = self.path + ".json"
         if self.creator:
