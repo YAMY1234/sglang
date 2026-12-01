@@ -1369,7 +1369,7 @@ class SchedulerDisaggregationPrefillMixin:
                     stats["wait_timeouts"] += 1
                     fail = getattr(kv_mgr, "fail_room_on_timeout", None)
                     if fail is not None:
-                        fail(room, f"the stage-release wait ({KVPoll(status).name})", now - start)
+                        fail(room, f"the stage-release wait (status {int(status)})", now - start)
                     status = KVPoll.Failed
                     break
                 time.sleep(0.0002)
