@@ -15,6 +15,11 @@ import triton.language as tl
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.common import get_device_core_count
 
+import os as _os
+
+# K50: SGLANG_K50_CONV_SCATTER=1 routes fused_conv_window_scatter_with_mask to k50_conv_scatter (same bits).
+_K50_CONV_SCATTER = _os.environ.get("SGLANG_K50_CONV_SCATTER", "0") == "1"
+
 
 def _require_entry_contiguous_dst(
     dst: torch.Tensor, entry_start_dim: int, fn_name: str
@@ -500,6 +505,13 @@ def fused_conv_window_scatter_with_mask(
     ``dst`` (the real conv-state pool) is the usual contiguous
     ``[layers, cache, dim, K-1]``.
     """
+    if _K50_CONV_SCATTER:
+        # K50 (q38fn-solis): vectorized CuTe DSL copy for the deduplicated window layout (same bits); returns False
+        # for any other layout, which then takes the Triton kernel below.
+        from sglang.kernels.ops.mamba.k50_conv_scatter import k50_conv_window_scatter
+
+        if k50_conv_window_scatter(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw):
+            return
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
         return
