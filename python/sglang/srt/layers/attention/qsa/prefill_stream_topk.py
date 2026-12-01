@@ -96,6 +96,8 @@ _K19_FLOOR = os.environ.get("SGLANG_QSA_K19_FLOOR_SELECT", "0").strip() == "1"
 _K19_CFG = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_CFG", "16,4,4").split(","))
 _K19_SAMPLE_CFG = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_SAMPLE_CFG", "16,2,2").split(","))
 _K19_FUSED = os.environ.get("SGLANG_QSA_K19_FUSED", "1").strip() == "1"
+_K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
+_K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
 _K19_FALLBACK_CTAS = 32
 
 
@@ -3350,8 +3352,14 @@ def _k19_find_top(hist: cute.Tensor, base, bins_per_lane: cutlass.Constexpr, nbi
 
 class FloorPrefillTopK:
     def __init__(self, query_group: int, epi_wgs: int, k_stages: int, mode: int, cap: int = _K19_CAND,
-                 sample_stride: int = 16, sample_off: int = 3, z: float = 4.5):
+                 sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = False,
+                 fuse_select: bool = False):
         assert query_group in (8, 16, 32)
+        # pair: the epilogue takes two subtiles per step (four accumulator stages) for more ILP
+        self.pair = pair
+        self.acc_stages = 4 if pair else _K19_ACC_STAGES
+        # mode 5 + fuse_select: the CTA selects its rows' top 512 after the stream (no CandidateSelect launch)
+        self.fuse_select = fuse_select and mode == 5
         self.query_group = query_group
         self.mma_n = query_group * _HEADS
         self.epi_wgs = epi_wgs
@@ -3374,7 +3382,8 @@ class FloorPrefillTopK:
         self.threads = (epi_wgs * 4 + 2) * 32
         self.q_vectors = query_group * _HEADS * (_HEAD_DIM // 16)
         self.q_iters = (self.q_vectors + self.epi_threads - 1) // self.epi_threads
-        self.tmem_cols = self.mma_n * _K19_ACC_STAGES
+        self.tmem_cols = self.mma_n * self.acc_stages
+        assert self.tmem_cols <= 512
         self.hist_words = 256 + 8  # padded 256-bin floor histogram per warp
 
     @cute.jit
@@ -3387,6 +3396,8 @@ class FloorPrefillTopK:
         floors: cute.Tensor,
         counts: cute.Tensor,
         cand: cute.Tensor,
+        selected: cute.Tensor,
+        fallback: cute.Tensor,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
         stream: cuda.CUstream,
@@ -3426,7 +3437,8 @@ class FloorPrefillTopK:
         self._kernel(
             tiled_mma, load_mma, smem_layout_k, smem_layout_q, k_tma_atom, k_tma_tensor, s_tma_atom,
             s_tma_tensor, k_page_layout,
-            query, request_indices, complete_blocks, floors, counts, cand, q_stride_row, q_stride_head,
+            query, request_indices, complete_blocks, floors, counts, cand, selected, fallback,
+            q_stride_row, q_stride_head,
         ).launch(
             grid=(cute.ceil_div(query.shape[0], self.query_group), 1, 1),
             block=(self.threads, 1, 1),
@@ -3463,6 +3475,8 @@ class FloorPrefillTopK:
         floors: cute.Tensor,
         counts: cute.Tensor,
         cand: cute.Tensor,
+        selected: cute.Tensor,
+        fallback: cute.Tensor,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
     ):
@@ -3473,7 +3487,7 @@ class FloorPrefillTopK:
         smem = utils.SmemAllocator()
         tmem_ptr_smem = smem.allocate_array(cutlass.Int32)
         k_pipeline_ptr = smem.allocate_array(cutlass.Int64, self.k_stages * 2)
-        acc_pipeline_ptr = smem.allocate_array(cutlass.Int64, _K19_ACC_STAGES * 2)
+        acc_pipeline_ptr = smem.allocate_array(cutlass.Int64, self.acc_stages * 2)
         sK = smem.allocate_tensor(self.elem_dtype, smem_layout_k.outer, 1024, smem_layout_k.inner)
         sQ = smem.allocate_tensor(self.elem_dtype, smem_layout_q.outer, 1024, smem_layout_q.inner)
         row_completes = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.query_group,)), 16)
@@ -3499,7 +3513,8 @@ class FloorPrefillTopK:
             self._run_group(
                 tiled_mma, load_mma, smem_layout_k, smem_layout_q, k_tma_atom, k_tma_tensor, s_tma_atom,
                 s_tma_tensor, k_page_layout,
-                query, request_indices, complete_blocks, floors, counts, cand, q_stride_row, q_stride_head,
+                query, request_indices, complete_blocks, floors, counts, cand, selected, fallback,
+                q_stride_row, q_stride_head,
                 window, cutlass.Int32(self.query_group),
                 tmem_ptr_smem, k_pipeline_ptr, acc_pipeline_ptr, sK, sQ, row_completes, samples, hist, row_umins,
             )
@@ -3510,7 +3525,8 @@ class FloorPrefillTopK:
                 self._run_group(
                     tiled_mma, load_mma, smem_layout_k, smem_layout_q, k_tma_atom, k_tma_tensor, s_tma_atom,
                     s_tma_tensor, k_page_layout,
-                    query, request_indices, complete_blocks, floors, counts, cand, q_stride_row, q_stride_head,
+                    query, request_indices, complete_blocks, floors, counts, cand, selected, fallback,
+                q_stride_row, q_stride_head,
                     row_base, valid_rows,
                     tmem_ptr_smem, k_pipeline_ptr, acc_pipeline_ptr, sK, sQ, row_completes, samples, hist,
                     row_umins,
@@ -3631,6 +3647,109 @@ class FloorPrefillTopK:
         return _k19_umin(floor16 << 16)
 
     @cute.jit
+    def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane):
+        """CandidateSelect's exact top-512 for one row (one warp), on this CTA's just-written (L2-resident)
+        candidates; 512 score bins of 2^-9 relative width over one octave above F (top bin open)."""
+        lower = cute.arch.lanemask_lt()
+        step = 8 * 32
+        nbins = 512
+        seg_counts = cute.make_rmem_tensor((_K19_SEGS,), cutlass.Int32)
+        n = cutlass.Int32(0)
+        overflow = cutlass.Boolean(False)
+        for s in cutlass.range_constexpr(_K19_SEGS):
+            c = counts[row, s]
+            if c > self.seg:
+                overflow = cutlass.Boolean(True)
+            seg_counts[s] = c
+            n += c
+        segs = [
+            cute.make_tensor(cand.iterator + cutlass.Int64(row) * self.cap + s * self.seg,
+                             cute.make_layout((self.seg,)))
+            for s in range(_K19_SEGS)
+        ]
+        redo = cutlass.Int32(0)
+        if blocks <= _TOPK:
+            for item in cutlass.range_constexpr(_TOPK // 32):
+                index = lane + item * 32
+                value = cutlass.Int32(-1)
+                if index < blocks:
+                    value = index
+                selected[row, index] = value
+        elif overflow or n < _TOPK or n > _K19_SEL_MAX:
+            redo = blocks
+        else:
+            base = _k19_mul_bits(umin, _K19_SCALE_HEX)
+            for j in cutlass.range_constexpr(nbins // 32):
+                hist[hbase + _k19_pad(lane * (nbins // 32) + j)] = cutlass.Int32(0)
+            cute.arch.sync_warp()
+            for s in cutlass.range_constexpr(_K19_SEGS):
+                c = seg_counts[s]
+                view = segs[s]
+                for i0 in cutlass.range(0, c, step):
+                    for u in cutlass.range_constexpr(8):
+                        i = i0 + u * 32 + lane
+                        v = view[cutlass.min(i, c - 1)]
+                        score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
+                        if i < c:
+                            b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(nbins - 1))
+                            cute.arch.atomic_add(
+                                hist.iterator + hbase + _k19_pad(b), cutlass.Int32(1), sem="relaxed", scope="cta"
+                            )
+            cute.arch.sync_warp()
+            bsel, above, count = _k19_find_top(hist, hbase, nbins // 32, nbins, _TOPK, lane)
+            need = _TOPK - above
+            whole = count == need
+            if count <= _K19_TIES or whole:
+                outpos = cutlass.Int32(0)
+                tpos = cutlass.Int32(0)
+                for s in cutlass.range_constexpr(_K19_SEGS):
+                    c = seg_counts[s]
+                    view = segs[s]
+                    for i0 in cutlass.range(0, c, step):
+                        for u in cutlass.range_constexpr(8):
+                            i = i0 + u * 32 + lane
+                            v = view[cutlass.min(i, c - 1)]
+                            score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
+                            blk = cutlass.Int32(v & cutlass.Int64(0xFFFFFFFF))
+                            b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(nbins - 1))
+                            take = i < c and (b > bsel or (whole and b == bsel))
+                            tie = i < c and not whole and b == bsel
+                            m = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                            if take:
+                                selected[row, outpos + cutlass.Int32(cute.arch.popc(m & lower))] = blk
+                            outpos += cutlass.Int32(cute.arch.popc(m))
+                            mt = cutlass.Uint32(cute.arch.vote_ballot_sync(tie))
+                            if tie:
+                                ties[tbase + tpos + cutlass.Int32(cute.arch.popc(mt & lower))] = (
+                                    cutlass.Int64(score_bits) << cutlass.Int64(32)
+                                ) | cutlass.Int64(cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(blk))
+                            tpos += cutlass.Int32(cute.arch.popc(mt))
+                if not whole:
+                    cute.arch.sync_warp()
+                    for t in cutlass.range_constexpr(_K19_TIES // 32):
+                        j = lane + t * 32
+                        xj = cutlass.Int64(0)
+                        take = cutlass.Boolean(False)
+                        if j < count:
+                            xj = ties[tbase + j]
+                            rank = cutlass.Int32(0)
+                            for k in cutlass.range(count):
+                                if ties[tbase + k] > xj:
+                                    rank += 1
+                            take = rank < need
+                        m = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
+                        if take:
+                            selected[row, outpos + cutlass.Int32(cute.arch.popc(m & lower))] = cutlass.Int32(
+                                cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(xj & cutlass.Int64(0xFFFFFFFF))
+                            )
+                        outpos += cutlass.Int32(cute.arch.popc(m))
+            else:
+                # crowded boundary bin (> 64 members): exact reselection by N2
+                redo = blocks
+        if lane == 0:
+            fallback[row] = redo
+
+    @cute.jit
     def _run_group(
         self,
         tiled_mma: cute.TiledMma,
@@ -3648,6 +3767,8 @@ class FloorPrefillTopK:
         floors: cute.Tensor,
         counts: cute.Tensor,
         cand: cute.Tensor,
+        selected: cute.Tensor,
+        fallback: cute.Tensor,
         q_stride_row: cutlass.Int32,
         q_stride_head: cutlass.Int32,
         row_base: cutlass.Int32,
@@ -3677,7 +3798,7 @@ class FloorPrefillTopK:
             defer_sync=True,
         ).make_participants()
         acc_producer, acc_consumer = pipeline.PipelineUmmaAsync.create(
-            num_stages=_K19_ACC_STAGES,
+            num_stages=self.acc_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.epi_threads),
             barrier_storage=acc_pipeline_ptr,
@@ -3741,7 +3862,7 @@ class FloorPrefillTopK:
         thr_mma = tiled_mma.get_slice(0)
         k_fragment = thr_mma.make_fragment_A(sK)
         q_desc = thr_mma.make_fragment_B(sQ)
-        acc_shape = tiled_mma.partition_shape_C((_MMA_M, self.mma_n, _K19_ACC_STAGES))
+        acc_shape = tiled_mma.partition_shape_C((_MMA_M, self.mma_n, self.acc_stages))
         acc_fragment = thr_mma.make_fragment_C(acc_shape)
         tmem_ptr = cute.arch.retrieve_tmem_ptr(cutlass.Int32, 16, tmem_ptr_smem)
         tAcc = cute.make_tensor(cute.recast_ptr(tmem_ptr, dtype=cutlass.Float32), acc_fragment.layout)
@@ -3800,7 +3921,7 @@ class FloorPrefillTopK:
             segment = warp_idx % _K19_SEGS
             load_slice = load_mma.get_slice(0)
             load_fragment = load_slice.make_fragment_C(
-                load_mma.partition_shape_C((_MMA_M, self.cols_per_wg, _K19_ACC_STAGES))
+                load_mma.partition_shape_C((_MMA_M, self.cols_per_wg, self.acc_stages))
             )
             part_layout = cute.make_layout(
                 load_fragment.layout.shape,
@@ -3876,7 +3997,30 @@ class FloorPrefillTopK:
                     for r in cutlass.range_constexpr(self.rows_per_wg):
                         if frontiers[r] > 0:
                             umins[r] = row_umins[row0 + r]
-            for subtile in cutlass.range(full_subtiles):
+            subtile = cutlass.Int32(0)
+            if cutlass.const_expr(self.pair and self.mode != 4):
+                second_scores = cute.make_rmem_tensor(tCoord.shape, cutlass.Float32)
+                while subtile + 1 < full_subtiles:
+                    first = acc_consumer.wait_and_advance()
+                    second = acc_consumer.wait_and_advance()
+                    cute.copy(tmem_copy, tSrc[None, None, None, None, first.index], register_scores)
+                    cute.copy(tmem_copy, tSrc[None, None, None, None, second.index], second_scores)
+                    cute.arch.fence_view_async_tmem_load()
+                    first.release()
+                    second.release()
+                    index = subtile * _MMA_M + key_row
+                    if (subtile + 2) * _MMA_M <= tail_start:
+                        self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
+                                          segments, False)
+                        self._append_rows(second_scores, umins, frontiers, row_counts, index + _MMA_M, lower,
+                                          segments, False)
+                    else:
+                        self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
+                                          segments, True)
+                        self._append_rows(second_scores, umins, frontiers, row_counts, index + _MMA_M, lower,
+                                          segments, True)
+                    subtile += 2
+            while subtile < full_subtiles:
                 acc_handle = acc_consumer.wait_and_advance()
                 cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
                 cute.arch.fence_view_async_tmem_load()
@@ -3889,6 +4033,7 @@ class FloorPrefillTopK:
                     else:
                         self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
                                           segments, True)
+                subtile += 1
             if cutlass.const_expr(self.mode == 1):
                 for r in cutlass.range_constexpr(self.rows_per_wg):
                     if row_counts[r] > 0:
@@ -3901,6 +4046,21 @@ class FloorPrefillTopK:
                     for r in cutlass.range_constexpr(self.rows_per_wg):
                         if row0 + r < valid_rows:
                             counts[row_base + row0 + r, segment] = row_counts[r]
+            if cutlass.const_expr(self.fuse_select):
+                # every segment and count of the group is written (bar.sync orders the global writes CTA-wide);
+                # the sample buffer becomes the per-warp histograms and the floor histograms the tie lists
+                pipeline.NamedBarrier(barrier_id=1, num_threads=self.epi_threads).arrive_and_wait()
+                sel_hist = cute.make_tensor(
+                    cute.recast_ptr(samples.iterator, dtype=cutlass.Int32), cute.make_layout((self.epi_warps * 528,))
+                )
+                sel_ties = cute.make_tensor(
+                    cute.recast_ptr(hist.iterator, dtype=cutlass.Int64), cute.make_layout((self.epi_warps * _K19_TIES,))
+                )
+                for item in cutlass.range_constexpr((self.query_group + self.epi_warps - 1) // self.epi_warps):
+                    r = warp_idx + item * self.epi_warps
+                    if r < self.query_group and r < valid_rows:
+                        self._select_row(cand, counts, row_base + r, row_completes[r], row_umins[r], selected,
+                                         fallback, sel_hist, warp_idx * 528, sel_ties, warp_idx * _K19_TIES, lane)
 
 
 class CandidateSelect:
@@ -4114,16 +4274,20 @@ class CandidateSelect:
 _K19_COMPILED = {}
 
 
-def k19_compiled(query, keys, request_starts, complete, floors, counts, cand,
+def k19_compiled(query, keys, request_starts, complete, floors, counts, cand, selected, fallback,
                  query_group: int, epi_wgs: int, k_stages: int, mode: int,
-                 sample_stride: int = 16, sample_off: int = 3, z: float = 4.5):
+                 sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = None,
+                 fuse_select: bool = False):
     """query / keys: uint8 views of e4m3 (see _operands); floors [rows] int32 (u_min bits);
     counts [rows, 4] int32; cand [rows, cap] int64 (4 segments of cap / 4)."""
     cap = int(cand.shape[1])
-    key = (query.device.index, query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z)
+    pair = _K19_PAIR if pair is None else pair
+    key = (query.device.index, query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
+           fuse_select)
     compiled = _K19_COMPILED.get(key)
     if compiled is None:
-        op = FloorPrefillTopK(query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z)
+        op = FloorPrefillTopK(query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
+                              fuse_select)
         compiled = cute.compile(
             op,
             _meta(query, 2),
@@ -4133,6 +4297,8 @@ def k19_compiled(query, keys, request_starts, complete, floors, counts, cand,
             _meta(floors, 0),
             _meta(counts, 1),
             _meta(cand, 1),
+            _meta(selected, 1),
+            _meta(fallback, 0),
             int(query.stride(0)),
             int(query.stride(1)),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -4166,10 +4332,12 @@ def k19_sample_stride(capacity: int) -> int:
 
 
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
-                      sample_cfg=None):
+                      sample_cfg=None, fuse_select=None):
     """select_blocks' result via K19: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
-    query_group, epi_wgs, k_stages = cfg or _K19_CFG
+    cfg = tuple(cfg or _K19_CFG)
+    query_group, epi_wgs, k_stages = cfg[:3]
+    pair = bool(cfg[3]) if len(cfg) > 3 else None
     rows = query.shape[0]
     device = query.device
     stride = k19_sample_stride(capacity)
@@ -4180,21 +4348,20 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     selected = torch.empty((rows, _TOPK), dtype=torch.int32, device=device)
     fallback = torch.empty(rows, dtype=torch.int32, device=device)
     s0, s1 = int(q.stride(0)), int(q.stride(1))
+    args = (q, k, request_starts, complete, floors, counts, cand, selected, fallback)
+    fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
     if _K19_FUSED and sample_cfg is None:
-        # one kernel: sample + floor, then append, per query group
-        k19_compiled(q, k, request_starts, complete, floors, counts, cand,
-                     query_group, epi_wgs, k_stages, 5, stride)(
-            q, k, request_starts, complete, floors, counts, cand, s0, s1)
+        # one kernel: sample + floor, then append (and, with fuse_select, the exact select) per query group
+        k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, pair=pair, fuse_select=fuse_select)(
+            *args, s0, s1)
     else:
+        fuse_select = False
         sample_group, sample_wgs, sample_stages = sample_cfg or _K19_SAMPLE_CFG
-        k19_compiled(q, k, request_starts, complete, floors, counts, cand,
-                     sample_group, sample_wgs, sample_stages, 4, stride)(
-            q, k, request_starts, complete, floors, counts, cand, s0, s1)
-        k19_compiled(q, k, request_starts, complete, floors, counts, cand,
-                     query_group, epi_wgs, k_stages, 2)(
-            q, k, request_starts, complete, floors, counts, cand, s0, s1)
-    k19_select_compiled(cand, counts, complete, floors, selected, fallback)(
-        cand, counts, complete, floors, selected, fallback)
+        k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)(*args, s0, s1)
+        k19_compiled(*args, query_group, epi_wgs, k_stages, 2, pair=pair)(*args, s0, s1)
+    if not fuse_select:
+        k19_select_compiled(cand, counts, complete, floors, selected, fallback)(
+            cand, counts, complete, floors, selected, fallback)
     select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True)
     if buffers is not None:
         buffers.update(floors=floors, counts=counts, cand=cand, fallback=fallback)
@@ -4209,16 +4376,18 @@ def k19_warmup(device: torch.device) -> None:
     counts = torch.zeros((8, _K19_SEGS), dtype=torch.int32, device=device)
     cand = torch.empty((8, _K19_CAND), dtype=torch.int64, device=device)
     selected = torch.empty((8, _TOPK), dtype=torch.int32, device=device)
-    query_group, epi_wgs, k_stages = _K19_CFG
+    query_group, epi_wgs, k_stages = _K19_CFG[:3]
     sample_group, sample_wgs, sample_stages = _K19_SAMPLE_CFG
+    args = (q, k, i32, i32, i32, counts, cand, selected, i32)
     for stride in (16, 32, 64):
         if _K19_FUSED:
-            k19_compiled(q, k, i32, i32, i32, counts, cand, query_group, epi_wgs, k_stages, 5, stride)
+            k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, fuse_select=_K19_FUSE_SELECT)
         else:
-            k19_compiled(q, k, i32, i32, i32, counts, cand, sample_group, sample_wgs, sample_stages, 4, stride)
+            k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)
     if not _K19_FUSED:
-        k19_compiled(q, k, i32, i32, i32, counts, cand, query_group, epi_wgs, k_stages, 2)
-    k19_select_compiled(cand, counts, i32, i32, selected, i32)
+        k19_compiled(*args, query_group, epi_wgs, k_stages, 2)
+    if not (_K19_FUSED and _K19_FUSE_SELECT):
+        k19_select_compiled(cand, counts, i32, i32, selected, i32)
     for capacity in (8192, 32768):
         _get_compiled(q, k, i32, i32, selected, _dummy_debug(device.index or 0),
                       _overlap_pipeline(capacity), False, False, True)
