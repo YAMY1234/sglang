@@ -604,6 +604,8 @@ class SchedulerDisaggregationPrefillMixin:
     # this stage's own transfer; and its counters.
     _pp_stage_release: bool = False
     _pp_stage_release_wait_s: float = 2.0
+    # The current release pass's wait deadline (perf_counter), shared by its rooms.
+    _pp_stage_release_deadline: Optional[float] = None
     _pp_stage_release_stats: MappingProxyType = MappingProxyType({})
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
@@ -1207,6 +1209,7 @@ class SchedulerDisaggregationPrefillMixin:
             return []
 
         done_reqs = []
+        self._pp_stage_release_deadline = None
 
         if pp_consensus_polls is not None:
             polls = pp_consensus_polls
@@ -1339,30 +1342,34 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
-        once its own transfer ended and its worker chunks drained, waiting at most _pp_stage_release_wait_s.
-        Past that the room is failed as a transfer timeout fails it (decode is told and keeps its pages).
-        A room failed here after PP0's release is still freed through the success path: the KV is valid
-        locally, and decode fails the request for the KV it never got."""
+        once its own transfer ended and its worker chunks drained. The rooms of one release pass share one
+        wait of _pp_stage_release_wait_s; a room still unsettled when it is spent is failed as a transfer
+        timeout fails it (decode is told and keeps its pages). A room failed here after PP0's release is
+        still freed through the success path: the KV is valid locally, and decode fails the request."""
         sender = req.disagg_kv_sender
         kv_mgr = getattr(sender, "kv_mgr", None)
-        staging = getattr(kv_mgr, "_staging_outstanding", None) or {}
+        staging = getattr(kv_mgr, "_staging_outstanding", None)
         room = req.bootstrap_room
 
         def settled(status: KVPoll) -> bool:
-            return status in (KVPoll.Success, KVPoll.Failed) and staging.get(room, 0) <= 0
+            return status in (KVPoll.Success, KVPoll.Failed) and (
+                staging is None or staging.get(room, 0) <= 0
+            )
 
         stats = self._pp_stage_release_stats
         status = sender.poll()
         if not settled(status):
             start = time.perf_counter()
-            deadline = start + self._pp_stage_release_wait_s
+            if self._pp_stage_release_deadline is None:
+                self._pp_stage_release_deadline = start + self._pp_stage_release_wait_s
+            deadline = self._pp_stage_release_deadline
             while not settled(status):
                 now = time.perf_counter()
                 if now >= deadline:
                     stats["wait_timeouts"] += 1
                     fail = getattr(kv_mgr, "fail_room_on_timeout", None)
                     if fail is not None:
-                        fail(room, "the stage-release wait (" + str(status) + ")", now - start)
+                        fail(room, f"the stage-release wait ({KVPoll(status).name})", now - start)
                     status = KVPoll.Failed
                     break
                 time.sleep(0.0002)

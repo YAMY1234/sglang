@@ -1608,27 +1608,29 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
         # fails the room through the transfer-timeout path (decode is told), and frees it
         # through the success path in the same pass as the other stages: the worker does
         # not stall until the transfer timeout.
+        # Two such rooms in one pass share one wait, not one each.
         ok, sending = KVPoll.Success, KVPoll.Transferring
         out = {}
         polls, failed_rids, lines = self._relay_once(
-            {2: (ok, ok, sending)},
-            {2: 1},
+            {2: (ok, ok, sending), 3: (ok, ok, sending)},
+            {2: 1, 3: 1},
             any_state=False,
             stage_release_margin=0,
-            stage_release_wait_s=0.05,
+            stage_release_wait_s=0.5,
             out=out,
         )
-        self.assertEqual(polls, [[ok]])
+        self.assertLess(out["stats"][2]["wait_ms"], 750)
+        self.assertEqual(polls, [[ok, ok]])
         self.assertEqual(failed_rids, [[], [], []])
-        self.assertEqual([stage for stage, _, _ in out["releases"]], [0, 1, 2])
-        self.assertEqual([s["wait_timeouts"] for s in out["stats"]], [0, 0, 1])
-        self.assertEqual(len(lines), 1)
-        self.assertIn("stage 2", lines[0])
+        self.assertEqual([stage for stage, _, _ in out["releases"]], [0, 0, 1, 1, 2, 2])
+        self.assertEqual([s["wait_timeouts"] for s in out["stats"]], [0, 0, 2])
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("stage 2" in line for line in lines))
 
     @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
     def test_stage_release_margin_minus_one_waits_for_every_stage(self):
-        # The debug file's -1 turns the early release off at run time; the switch stays on,
-        # so the stages keep waiting for their own transfers if PP0 releases anyway.
+        # Margin -1 (the debug file's run-time off): PP0 releases nothing before every
+        # stage's transfer ended, although the switch, fixed at boot, stays on.
         ok, sending = KVPoll.Success, KVPoll.Transferring
         out = {}
         polls, _, _ = self._relay_once(
