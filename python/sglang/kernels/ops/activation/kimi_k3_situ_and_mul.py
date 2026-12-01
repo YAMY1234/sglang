@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -78,3 +78,37 @@ def situ_and_mul(
         has_linear_beta,
     )
     return out
+
+
+@cache_once
+def _jit_situ_and_mul_mxfp8_module(vec: int) -> Module:
+    args = make_cpp_args(vec, is_arch_support_pdl())
+    return load_jit(
+        _make_name("situ_and_mul_mxfp8", vec),
+        *args,
+        cuda_files=["kimi_k3/situ_and_mul.cuh"],
+        cuda_wrappers=[("run", f"SituAndMulMxfp8Kernel<{args}>::run")],
+        extra_cuda_cflags=get_activation_cuda_cflags(),
+    )
+
+
+def situ_and_mul_mxfp8(
+    input: torch.Tensor, beta: float, linear_beta: Optional[float], vec: int = 16
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """situ_and_mul (bf16 [N, 2*D] -> bf16 [N, D]) then FlashInfer
+    mxfp8_quantize(is_sf_swizzled_layout=True) in one kernel; returns the same
+    bytes: e4m3 [N, D] and 128x4-swizzled UE8M0 scales [round_up(N, 128) * D / 32].
+    Needs D % 128 == 0 and a row stride that is a multiple of vec (8 or 16 outputs a thread)."""
+    n, hidden_size = input.shape[0], input.shape[1] // 2
+    q = input.new_empty((n, hidden_size), dtype=torch.uint8)
+    sf = input.new_empty(((n + 127) // 128 * 128 * hidden_size // 32,), dtype=torch.uint8)
+    has_linear_beta = linear_beta is not None
+    _jit_situ_and_mul_mxfp8_module(vec).run(
+        input,
+        q,
+        sf,
+        float(beta),
+        float(linear_beta) if has_linear_beta else 0.0,
+        has_linear_beta,
+    )
+    return q.view(torch.float8_e4m3fn), sf

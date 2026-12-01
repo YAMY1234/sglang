@@ -243,6 +243,91 @@ def _k31pf_kda_qx1_input(hidden_states: torch.Tensor):
         *flashinfer_mxfp8_quantize(x2d, is_sf_swizzled_layout=True, alignment=32)
     )
 
+
+# K31PF_SITUQ=1 (default off): the shared-expert (KimiK3MLP) SiTU kernel also writes the MXFP8 input
+# of an MXFP8 down_proj (situ_and_mul_mxfp8: the bytes of situ_and_mul + mxfp8_quantize).
+def _k31pf_situq_word() -> bool:
+    v = os.environ.get("K31PF_SITUQ", "")
+    if v not in ("", "0", "1"):
+        raise ValueError(f"K31PF_SITUQ={v!r}: use 0 or 1")
+    return v == "1"
+
+
+_K31PF_SITUQ = _k31pf_situq_word()
+_k31pf_situq_noted = False
+
+
+def _k31pf_situq_input(gate_up: torch.Tensor, act_fn: SituAndMul):
+    """act_fn(gate_up) as the Mxfp8SwizzledInput the down_proj would make, or None when not covered."""
+    d2 = gate_up.shape[-1]
+    if (
+        gate_up.dim() != 2
+        or gate_up.shape[0] == 0
+        or gate_up.dtype != torch.bfloat16
+        or gate_up.stride(1) != 1
+        or gate_up.stride(0) % 16 != 0
+        or (d2 // 2) % 128 != 0
+        or get_forward().sp_active
+    ):
+        return None
+    from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import situ_and_mul_mxfp8
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    global _k31pf_situq_noted
+    if not _k31pf_situq_noted:
+        _k31pf_situq_noted = True
+        logger.info(
+            f"K31PF_SITUQ on: SiTU + MXFP8 quantization in one kernel for the shared-expert "
+            f"down_proj (first call {tuple(gate_up.shape)})"
+        )
+    return Mxfp8SwizzledInput(
+        *situ_and_mul_mxfp8(gate_up, act_fn.beta, act_fn.linear_beta)
+    )
+
+
+# K31PF_NORMQ=1 (default off): KDA's gated RMSNorm (o_norm) also writes the MXFP8 input of an MXFP8
+# o_proj (rms_norm_sigmoid_gated_mxfp8: the bytes of o_norm + mxfp8_quantize).
+def _k31pf_normq_word() -> bool:
+    v = os.environ.get("K31PF_NORMQ", "")
+    if v not in ("", "0", "1"):
+        raise ValueError(f"K31PF_NORMQ={v!r}: use 0 or 1")
+    return v == "1"
+
+
+_K31PF_NORMQ = _k31pf_normq_word()
+_k31pf_normq_noted = False
+
+
+def _k31pf_normq_input(o_norm, x: torch.Tensor, gate: torch.Tensor, forward_batch):
+    """o_norm(x, gate) flattened to [tokens, heads * head_dim] as the o_proj's Mxfp8SwizzledInput,
+    or None when not covered."""
+    heads, d = x.shape[-2], x.shape[-1]
+    if (
+        x.numel() == 0
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or d not in (64, 128, 256, 512)
+        or (heads * d // 32) % 4 != 0
+        or is_interleave_extend(forward_batch)
+        or get_forward().sp_active
+    ):
+        return None
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import (
+        rms_norm_sigmoid_gated_mxfp8,
+    )
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+    global _k31pf_normq_noted
+    if not _k31pf_normq_noted:
+        _k31pf_normq_noted = True
+        logger.info(
+            f"K31PF_NORMQ on: KDA gated RMSNorm + MXFP8 quantization in one kernel for o_proj "
+            f"(first call {tuple(x.shape)})"
+        )
+    return Mxfp8SwizzledInput(
+        *rms_norm_sigmoid_gated_mxfp8(x, gate, o_norm.weight, o_norm.eps)
+    )
+
 # `experts.<expert_id>.<w1|w2|w3>.` fragment of a checkpoint tensor name, the
 # key FusedMoE.make_expert_params_mapping entries match on.
 _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
@@ -643,12 +728,20 @@ class KimiK3MLP(nn.Module):
             )
         else:
             raise ValueError(f"Unsupported activation: {hidden_act}")
+        self._situq = (
+            _K31PF_SITUQ
+            and hidden_act == "situ"
+            and accepts_mxfp8_swizzled_input(self.down_proj)
+        )
 
     # Rows whose down_proj runs as DeepGEMM bf16_gemm_nt (SGLANG_K31_MOE_SIDE_DG_ROWS "down").
     _k31_down_dg_rows = ()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
+        x = _k31pf_situq_input(gate_up, self.act_fn) if self._situq else None
+        if x is not None:
+            return self.down_proj(x)[0]
         hidden_states = self.act_fn(gate_up)
         if (
             _k31_in_rows(hidden_states.shape[0], self._k31_down_dg_rows)
@@ -2654,6 +2747,13 @@ class KimiK3DeltaAttention(nn.Module):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
             self.o_proj.use_dp_attention_reduce = True
+        self._normq = (
+            _K31PF_NORMQ
+            and not self.all_reduce_fusion
+            and self.o_norm.activation == "sigmoid"
+            and self.o_norm.weight is not None
+            and accepts_mxfp8_swizzled_input(self.o_proj)
+        )
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
 
@@ -3092,6 +3192,13 @@ class KimiK3DeltaAttention(nn.Module):
             self.attn._k3_deferred_f_b = False
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            x = (
+                _k31pf_normq_input(self.o_norm, core_attn_out, norm_gate, forward_batch)
+                if self._normq
+                else None
+            )
+            if x is not None:
+                return self.o_proj(x)[0]
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
         # Back to the boundary's interleave rows before o_proj, whose input is

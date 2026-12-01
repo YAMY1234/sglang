@@ -5,6 +5,7 @@ import torch
 from sglang.kernels.ops.elementwise.mla_output_gate import (
     covered,
     kimi_k3_mla_output_gate,
+    kimi_k3_mla_output_gate_lut,
     kimi_k3_mla_output_gate_wide,
 )
 from sglang.srt.utils import get_device_sm
@@ -55,6 +56,10 @@ class TestMlaOutputGate(CustomTestCase):
             for threads, vec, unroll in ((256, 8, 4), (256, 16, 2), (128, 8, 1)):
                 with self.subTest(shape=tuple(x.shape), cfg=(threads, vec, unroll)):
                     got = kimi_k3_mla_output_gate_wide(x, gate, threads, vec, unroll)
+                    self.assertTrue(torch.equal(got.view(torch.int16), expected))
+            for threads, unroll in ((1024, 2), (512, 1)):
+                with self.subTest(shape=tuple(x.shape), lut=(threads, unroll)):
+                    got = kimi_k3_mla_output_gate_lut(x, gate, threads, unroll)
                     self.assertTrue(torch.equal(got.view(torch.int16), expected))
 
 

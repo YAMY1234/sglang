@@ -137,3 +137,35 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("num_tokens", [1, 33, 300])
+@torch.inference_mode()
+def test_k31pf_normq_matches_norm_then_mxfp8(num_tokens):
+    """K31PF_NORMQ: rms_norm_sigmoid_gated_mxfp8 gives the bytes of the sigmoid-gated
+    RMSNorm followed by FlashInfer mxfp8_quantize (swizzled) of [tokens, heads * D]."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("FlashInfer MXFP8 quantize needs SM10x")
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import (
+        rms_norm_sigmoid_gated_mxfp8,
+    )
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+    torch.manual_seed(num_tokens)
+    norm = FusedRMSNormGated(
+        _HEAD_DIM, eps=1e-6, activation="sigmoid", device="cuda", dtype=torch.bfloat16
+    )
+    torch.nn.init.normal_(norm.weight, 1.0, 0.1)
+    gate = _strided_gate(num_tokens)
+    x = torch.randn(
+        1, num_tokens, _HEADS, _HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    ref_q, ref_sf = flashinfer_mxfp8_quantize(
+        norm(x.clone(), gate).squeeze(0).flatten(-2),
+        is_sf_swizzled_layout=True,
+        alignment=32,
+    )
+    for g in (gate, gate.contiguous()):
+        q, sf = rms_norm_sigmoid_gated_mxfp8(x, g, norm.weight, norm.eps)
+        assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(sf, ref_sf.view(torch.uint8))

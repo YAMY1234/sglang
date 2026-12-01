@@ -314,6 +314,170 @@ def layer_norm_gated_fwd(
     return y, mean, rstd, residual_out if residual_out is not None else x
 
 
+# K31PF_NORMQ (kimi_k3.py): layer_norm_gated_fwd_kernel's RMS + sigmoid-gate arithmetic, line for line,
+# with the MXFP8 quantization of its bf16 output fused (FlashInfer mxfp8_quantize numerics: bf16 group
+# amax, UE8M0 scale rounded up, x * 2^-e clamped to +-448, RN e4m3; 128x4-swizzled scales). Rows are
+# (token, head) pairs; ROW_GROUP consecutive rows form one quantized row of ROW_GROUP * D.
+@triton.jit
+def rms_norm_sigmoid_gated_mxfp8_fwd_kernel(
+    x,
+    g,
+    w,
+    q,
+    sf,
+    rstd,
+    eps,
+    T,
+    PADDED_COLS,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+    BD: tl.constexpr,
+    ROW_GROUP: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+    G_STRIDED: tl.constexpr = False,
+    G_HEADS: tl.constexpr = 1,
+    stride_g_tok=0,
+    stride_g_head=0,
+):
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+
+    i_t = tl.program_id(0)
+
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
+
+    p_x = tl.make_block_ptr(x, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
+    b_x = tl.load(p_x, boundary_check=(0, 1)).to(tl.float32)
+    b_xbar = tl.where(m_d[None, :], b_x, 0.0)
+    b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
+    b_rstd = 1 / tl.sqrt(b_var + eps)
+
+    p_rstd = tl.make_block_ptr(rstd, (T,), (1,), (i_t * BT,), (BT,), (0,))
+    tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), boundary_check=(0,))
+
+    b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
+    b_x_hat = b_x * b_rstd[:, None]
+    b_y = b_x_hat * b_w[None, :]
+
+    if G_STRIDED:
+        o_r = i_t * BT + tl.arange(0, BT)
+        m_r = o_r < T
+        g_off = (o_r // G_HEADS).to(tl.int64) * stride_g_tok + (
+            o_r % G_HEADS
+        ) * stride_g_head
+        b_g = tl.load(
+            g + g_off[:, None] + o_d[None, :],
+            mask=m_r[:, None] & m_d[None, :],
+            other=0.0,
+        ).to(tl.float32)
+    else:
+        p_g = tl.make_block_ptr(g, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
+        b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
+    b_y = b_y * tl.sigmoid(b_g)
+
+    # The stock kernel's bf16 store rounding, then FlashInfer's MXFP8 quantization.
+    b_y3 = tl.reshape(b_y.to(tl.bfloat16).to(tl.float32), (BT, BD // 32, 32))
+    b_nm = tl.max(tl.abs(b_y3), axis=2) * (1.0 / 448.0)
+    b_bits = b_nm.to(tl.int32, bitcast=True)
+    b_exp = (b_bits >> 23) & 255
+    b_man = b_bits & 0x7FFFFF
+    b_e = b_exp + tl.where(b_man != 0, 1, 0)
+    b_e = tl.where((b_exp == 0) & (b_man <= 0x400000), b_exp, b_e)
+    b_e = tl.where(b_nm <= 0.0, 0, tl.minimum(b_e, 254))
+    b_inv = tl.where(b_e == 0, 0, tl.maximum(254 - b_e, 0) << 23).to(
+        tl.float32, bitcast=True
+    )
+    b_q = tl.maximum(tl.minimum(b_y3 * b_inv[:, :, None], 448.0), -448.0)
+    # Offsets known contiguous in 8s only: a 16-byte fp8 store would move the tile to 16
+    # columns a thread and change the sum's order (the stock tile is the bf16 load's 8).
+    o_r = i_t * BT + tl.arange(0, BT)
+    o_d8 = (o_d // 8) * 8 + o_d % 8
+    tl.store(
+        q + o_r.to(tl.int64)[:, None] * D + o_d8[None, :],
+        tl.reshape(b_q.to(tl.float8e4nv), (BT, BD)),
+        mask=(o_r < T)[:, None],
+    )
+
+    tok = o_r // ROW_GROUP
+    col = (o_r % ROW_GROUP)[:, None] * (BD // 32) + tl.arange(0, BD // 32)[None, :]
+    sf_off = (
+        col % 4
+        + (col // 4) * 512
+        + ((tok % 32) * 16 + ((tok % 128) // 32) * 4)[:, None]
+        + ((tok // 128).to(tl.int64) * 128 * PADDED_COLS)[:, None]
+    )
+    tl.store(sf + sf_off, b_e.to(tl.uint8), mask=(o_r < T)[:, None])
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def rms_norm_sigmoid_gated_mxfp8(
+    x: torch.Tensor, g: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FusedRMSNormGated(activation="sigmoid") on x [..., H, D] then FlashInfer
+    mxfp8_quantize(is_sf_swizzled_layout=True) of the [tokens, H * D] result:
+    returns those bytes (e4m3 [tokens, H * D], swizzled UE8M0 scales).
+    Needs D a power of two <= 512 and H * D / 32 a multiple of 4."""
+    heads, D = x.shape[-2], x.shape[-1]
+    x = x.reshape(-1, D)
+    g_strided = None
+    if (
+        not g.is_contiguous()
+        and g.dim() >= 3
+        and g.shape[-1] == D
+        and g.stride(-1) == 1
+        and g.stride(-2) == D
+        and all(n == 1 for n in g.shape[:-3])
+    ):
+        g_strided = (g.shape[-2], g.stride(-3), g.stride(-2))
+    else:
+        g = g.reshape(-1, D).contiguous()
+    T = x.shape[0]
+    tokens, cols = T // heads, heads * D // 32
+    padded_tokens = (tokens + 127) // 128 * 128
+    q = torch.empty((tokens, heads * D), dtype=torch.float8_e4m3fn, device=x.device)
+    alloc = torch.zeros if tokens % 128 else torch.empty
+    sf = alloc((padded_tokens * cols,), dtype=torch.uint8, device=x.device)
+    rstd = torch.empty((T,), dtype=torch.float, device=x.device)
+    # BT, warps and PDL exactly as layer_norm_gated_fwd picks them (same per-row arithmetic).
+    use_pdl = is_arch_support_pdl()
+    BT = 32
+    if use_pdl and 8 <= T <= 256 and (D, x.dtype) == (128, torch.bfloat16):
+        arch = get_jit_cuda_arch()
+        if (arch.major, arch.minor) == (10, 3):
+            BT = 8
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if use_pdl else {}
+    rms_norm_sigmoid_gated_mxfp8_fwd_kernel[(cdiv(T, BT),)](
+        x=x,
+        g=g,
+        w=weight,
+        q=q,
+        sf=sf,
+        rstd=rstd,
+        eps=eps,
+        T=T,
+        PADDED_COLS=cols,
+        D=D,
+        BT=BT,
+        BD=D,
+        ROW_GROUP=heads,
+        num_warps=4,
+        **pdl_kwargs,
+        **(
+            dict(
+                G_STRIDED=True,
+                G_HEADS=g_strided[0],
+                stride_g_tok=g_strided[1],
+                stride_g_head=g_strided[2],
+            )
+            if g_strided is not None
+            else {}
+        ),
+    )
+    return q, sf
+
+
 class LayerNormGatedFunction(torch.autograd.Function):
     @staticmethod
     def forward(

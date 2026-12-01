@@ -179,6 +179,234 @@ struct SituAndMulKernel {
 };
 
 // ---------------------------------------------------------------------------
+// K31PF_SITUQ: situ_and_mul_kernel's bf16 output quantized to MXFP8 in the same
+// kernel, with FlashInfer mxfp8_quantize numerics (bf16 group amax, UE8M0 scale
+// rounded up, x * 2^-e clamped to +-448, cvt.rn.satfinite; 128x4-swizzled
+// scales, padding rows zeroed): bytes equal situ_and_mul + mxfp8_quantize.
+
+namespace kimi_k3 {
+
+// FlashInfer float_to_ue8m0_fast + ue8m0_to_inv_scale_fast, verbatim PTX.
+SGL_DEVICE uint32_t mx_ue8m0(float v) {
+  uint32_t r;
+  asm("{\n"
+      ".reg .pred p_zero, p_has_mant, p_exp_zero, p_tiny_sub, p_ovf;\n"
+      ".reg .u32 bits, exp_biased, mantissa, bump, result;\n"
+      "setp.le.f32 p_zero, %1, 0f00000000;\n"
+      "mov.b32 bits, %1;\n"
+      "shr.b32 exp_biased, bits, 23;\n"
+      "and.b32 exp_biased, exp_biased, 255;\n"
+      "and.b32 mantissa, bits, 0x7FFFFF;\n"
+      "setp.ne.u32 p_has_mant, mantissa, 0;\n"
+      "selp.u32 bump, 1, 0, p_has_mant;\n"
+      "setp.eq.u32 p_exp_zero, exp_biased, 0;\n"
+      "setp.le.u32 p_tiny_sub, mantissa, 0x400000;\n"
+      "and.pred p_tiny_sub, p_exp_zero, p_tiny_sub;\n"
+      "@p_tiny_sub mov.u32 bump, 0;\n"
+      "add.u32 result, exp_biased, bump;\n"
+      "setp.gt.u32 p_ovf, result, 254;\n"
+      "selp.u32 result, 254, result, p_ovf;\n"
+      "selp.u32 %0, 0, result, p_zero;\n"
+      "}\n"
+      : "=r"(r)
+      : "f"(v));
+  return r;
+}
+
+SGL_DEVICE float mx_inv_scale(uint32_t e) {
+  float r;
+  asm("{\n"
+      ".reg .s32 new_exp;\n"
+      ".reg .b32 float_bits;\n"
+      ".reg .pred p_zero;\n"
+      "setp.eq.u32 p_zero, %1, 0;\n"
+      "sub.s32 new_exp, 254, %1;\n"
+      "max.s32 new_exp, new_exp, 0;\n"
+      "shl.b32 float_bits, new_exp, 23;\n"
+      "mov.b32 %0, float_bits;\n"
+      "@p_zero mov.b32 %0, 0;\n"
+      "}\n"
+      : "=f"(r)
+      : "r"(e));
+  return r;
+}
+
+// FlashInfer bfloat2_to_fp8x2_scaled, verbatim PTX (non-ftz mul, clamp, satfinite cvt).
+SGL_DEVICE uint32_t mx_bf16x2_to_fp8x2(uint32_t bf2, float inv_scale) {
+  uint32_t r;
+  asm("{\n"
+      ".reg .b32 lo, hi;\n"
+      ".reg .f32 f0, f1;\n"
+      ".reg .b16 fp8_pair;\n"
+      "and.b32 lo, %1, 0xFFFF;\n"
+      "shr.b32 hi, %1, 16;\n"
+      "shl.b32 lo, lo, 16;\n"
+      "shl.b32 hi, hi, 16;\n"
+      "mov.b32 f0, lo;\n"
+      "mov.b32 f1, hi;\n"
+      "mul.f32 f0, f0, %2;\n"
+      "mul.f32 f1, f1, %2;\n"
+      "min.f32 f0, f0, 0f43E00000;\n"
+      "max.f32 f0, f0, 0fC3E00000;\n"
+      "min.f32 f1, f1, 0f43E00000;\n"
+      "max.f32 f1, f1, 0fC3E00000;\n"
+      "cvt.rn.satfinite.e4m3x2.f32 fp8_pair, f1, f0;\n"
+      "cvt.u32.u16 %0, fp8_pair;\n"
+      "}\n"
+      : "=r"(r)
+      : "r"(bf2), "f"(inv_scale));
+  return r;
+}
+
+// amax * (1/448) with a non-ftz multiply (the kernel is built with fast math).
+SGL_DEVICE float mx_normalize(float amax) {
+  float r;
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(amax), "f"(1.0f / 448.0f));
+  return r;
+}
+
+// Byte offset of (row, 32-column group) in FlashInfer's 128x4-swizzled scale layout.
+SGL_DEVICE uint32_t mx_sf_offset_128x4(uint32_t row, uint32_t col, uint32_t padded_cols) {
+  return (col % 4) + (col / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + (row / 128) * 128 * padded_cols;
+}
+
+}  // namespace kimi_k3
+
+struct SituMxfp8Params {
+  const bf16_t* __restrict__ input;  // [N, 2*D] rows, row stride stride_in elements
+  uint8_t* __restrict__ out_q;       // [N, D] e4m3
+  uint8_t* __restrict__ out_sf;      // [round_up(N, 128) * D / 32] swizzled UE8M0
+  float beta;
+  float inv_beta;
+  float linear_beta;
+  float inv_linear_beta;
+  uint32_t hidden_dim;  // D, a multiple of 128
+  uint32_t num_tokens;
+  uint32_t padded_tokens;
+  uint32_t stride_in;
+};
+
+// One thread: kVec outputs; 32 / kVec adjacent lanes: one 32-element scale group.
+template <int kVec, bool kHasLinearBeta, bool kUsePDL>
+__global__ void situ_and_mul_mxfp8_kernel(const __grid_constant__ SituMxfp8Params params) {
+  using namespace device;
+  using vec_t = AlignedVector<bf16_t, kVec>;
+  constexpr int kLanes = 32 / kVec;
+
+  const uint32_t vecs_per_row = params.hidden_dim / kVec;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t token = tid / vecs_per_row;
+  const uint32_t v = tid % vecs_per_row;
+  const bool live = token < params.num_tokens;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  vec_t out;
+  float amax = 0.0f;
+  if (live) {
+    const auto row = params.input + static_cast<uint64_t>(token) * params.stride_in;
+    vec_t gate, up;
+    gate.load(row, v);
+    up.load(row + params.hidden_dim, v);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      out[i] = cast<bf16_t>(kimi_k3::situ_activate<kHasLinearBeta>(
+          cast<fp32_t>(gate[i]),
+          cast<fp32_t>(up[i]),
+          params.beta,
+          params.inv_beta,
+          params.linear_beta,
+          params.inv_linear_beta));
+      amax = fmaxf(amax, fabsf(cast<fp32_t>(out[i])));
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
+
+#pragma unroll
+  for (int m = 1; m < kLanes; m *= 2) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+  }
+  if (token >= params.padded_tokens) return;
+  const uint32_t e = kimi_k3::mx_ue8m0(kimi_k3::mx_normalize(amax));
+  if (live) {
+    const float inv_scale = kimi_k3::mx_inv_scale(e);
+    const auto w = reinterpret_cast<const uint32_t*>(&out);
+    AlignedVector<uint32_t, kVec / 4> q;
+#pragma unroll
+    for (int i = 0; i < kVec / 4; ++i) {
+      q[i] = kimi_k3::mx_bf16x2_to_fp8x2(w[2 * i], inv_scale) |
+             (kimi_k3::mx_bf16x2_to_fp8x2(w[2 * i + 1], inv_scale) << 16);
+    }
+    q.store(params.out_q + static_cast<uint64_t>(token) * params.hidden_dim, v);
+  }
+  if (v % kLanes == 0) {
+    params.out_sf[kimi_k3::mx_sf_offset_128x4(token, v / kLanes, params.hidden_dim / 32)] = live ? e : 0;
+  }
+}
+
+template <int kVec, bool kUsePDL>
+struct SituAndMulMxfp8Kernel {
+  static constexpr auto kBlockSize = 256u;
+
+  static void
+  run(const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_sf,
+      const double beta,
+      const double linear_beta,
+      const bool has_linear_beta) {
+    using namespace host;
+
+    auto N = SymbolicSize{"num_tokens"};
+    auto D_in = SymbolicSize{"input_width"};
+    auto D_out = SymbolicSize{"output_width"};
+    auto SF = SymbolicSize{"scale_bytes"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLCUDA>();
+
+    TensorMatcher({N, D_out}).with_dtype<uint8_t>().with_device(device_).verify(out_q);
+    TensorMatcher({SF}).with_dtype<uint8_t>().with_device(device_).verify(out_sf);
+    TensorMatcher({N, D_in}).with_dtype<bf16_t>().with_device(device_).with_strides({-1, 1}).verify(input);
+
+    const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto padded_tokens = div_ceil(num_tokens, 128u) * 128u;
+    if (num_tokens == 0) return;
+    RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension: D_out * 2 != D_in");
+    RuntimeCheck(hidden_size % 128 == 0, "hidden size must be a multiple of 128");
+    RuntimeCheck(input.stride(0) % kVec == 0, "input row stride must be a multiple of the vector width");
+    RuntimeCheck(SF.unwrap() == static_cast<int64_t>(padded_tokens) * hidden_size / 32, "scale buffer size");
+    const auto num_items = static_cast<uint64_t>(padded_tokens) * (hidden_size / kVec);
+    RuntimeCheck(num_items <= std::numeric_limits<uint32_t>::max(), "too many items for 32-bit indexing");
+
+    const float beta_f = static_cast<float>(beta);
+    const float linear_beta_f = static_cast<float>(linear_beta);
+    const auto params = SituMxfp8Params{
+        .input = static_cast<const bf16_t*>(input.data_ptr()),
+        .out_q = static_cast<uint8_t*>(out_q.data_ptr()),
+        .out_sf = static_cast<uint8_t*>(out_sf.data_ptr()),
+        .beta = beta_f,
+        .inv_beta = 1.0f / beta_f,
+        .linear_beta = linear_beta_f,
+        .inv_linear_beta = linear_beta_f != 0.0f ? 1.0f / linear_beta_f : 0.0f,
+        .hidden_dim = hidden_size,
+        .num_tokens = num_tokens,
+        .padded_tokens = padded_tokens,
+        .stride_in = static_cast<uint32_t>(input.stride(0)),
+    };
+    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_items), kBlockSize);
+    const auto device = device_.unwrap();
+    if (has_linear_beta) {
+      LaunchKernel(num_blocks, kBlockSize, device)
+          .enable_pdl(kUsePDL)(situ_and_mul_mxfp8_kernel<kVec, true, kUsePDL>, params);
+    } else {
+      LaunchKernel(num_blocks, kBlockSize, device)
+          .enable_pdl(kUsePDL)(situ_and_mul_mxfp8_kernel<kVec, false, kUsePDL>, params);
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
 // varlen masked variant with the grouped-quant epilogue. Same activation, a
 // different kernel: __launch_bounds__(1024, 2) plus a per-group scale writeback.
 // ---------------------------------------------------------------------------

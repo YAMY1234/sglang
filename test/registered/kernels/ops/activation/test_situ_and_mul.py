@@ -60,6 +60,39 @@ class TestSituAndMul(CustomTestCase):
             atol=4e-2,
         )
 
+    def test_situ_and_mul_mxfp8_matches_quantize(self):
+        # K31PF_SITUQ: bytes of situ_and_mul + flashinfer mxfp8_quantize (swizzled), with
+        # ragged token counts (zeroed padding scale rows) and a strided input.
+        from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import (
+            situ_and_mul_mxfp8,
+        )
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+        generator = torch.Generator(device="cuda").manual_seed(3)
+        hidden_size = 1024
+        for tokens in (1, 129, 300):
+            storage = torch.randn(
+                (tokens, 2 * hidden_size + 32),
+                generator=generator,
+                device="cuda",
+                dtype=torch.bfloat16,
+            ).mul(3)
+            gate_up = storage[:, : 2 * hidden_size]
+            gate_up[0, :32] = 0
+            for linear_beta in (_LINEAR_BETA, None):
+                ref_q, ref_sf = flashinfer_mxfp8_quantize(
+                    situ_and_mul(gate_up, None, beta=_BETA, linear_beta=linear_beta),
+                    is_sf_swizzled_layout=True,
+                    alignment=32,
+                )
+                for vec in (8, 16):
+                    with self.subTest(tokens=tokens, linear_beta=linear_beta, vec=vec):
+                        q, sf = situ_and_mul_mxfp8(gate_up, _BETA, linear_beta, vec=vec)
+                        self.assertTrue(
+                            torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+                        )
+                        self.assertTrue(torch.equal(sf, ref_sf.view(torch.uint8)))
+
 
 if __name__ == "__main__":
     unittest.main()
