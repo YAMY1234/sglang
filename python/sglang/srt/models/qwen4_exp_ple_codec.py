@@ -259,9 +259,16 @@ class PleCompressedTable:
         )
 
 
-def _alloc_pinned(shape, dtype) -> torch.Tensor:
+def _alloc_pinned(shape, dtype, tag: Optional[str] = None) -> torch.Tensor:
     from sglang.srt.models import qwen4_exp_ple_table as ple_table
 
+    if ple_table._SHARED_NAME:
+        # The ranks of one step write the same deterministic code, as they load the same table.
+        t = ple_table._shared_pinned_table(shape, dtype, tag)
+        if t is not None:
+            return t
+        if ple_table._SHARED_REQUIRE:
+            raise RuntimeError("SGLANG_PLE_SHARED_REQUIRE: the compressed PLE table could not be shared")
     if ple_table._PINNED_HUGEPAGE:
         t = ple_table._pinned_hugepage_table(shape, dtype)
         if t is not None:
@@ -277,6 +284,7 @@ def compress_table(
     max_len: int = MAX_CODE_LEN,
     verify: bool = VERIFY,
     chunk_rows: int = CHUNK_ROWS,
+    tag: Optional[str] = None,
 ) -> PleCompressedTable:
     """Compress a [rows, 160] one-byte host table (pinned) into a PleCompressedTable; ``table`` is not freed."""
     from sglang.kernels.ops.embeddings import qwen4_ple_codec as ops
@@ -321,7 +329,7 @@ def compress_table(
     spill_idx[spill_pos] = torch.arange(n_spill, dtype=torch.int32, device=device)
     t0 = tick("measure", t0)
 
-    slots = _alloc_pinned((npairs, slot_words), torch.int32)
+    slots = _alloc_pinned((npairs, slot_words), torch.int32, tag)
     spill = torch.zeros((max(n_spill, 1), 2, ROW_BYTES), dtype=torch.uint8, pin_memory=True)
     t0 = tick("alloc", t0)
     done_spill = 0
@@ -416,14 +424,24 @@ def compress_offloaded_tables(model: torch.nn.Module, embedding_cls: type) -> No
         device = torch.device("cuda", torch.cuda.current_device())
         t0 = time.perf_counter()
         before = _process_memory()
-        codec = compress_table(weight, device)
+        shard = module.shard_indices
+        codec = compress_table(
+            weight,
+            device,
+            tag=f"c6slots-rows{shard.org_vocab_start_index}-{shard.org_vocab_end_index}",
+        )
         torch.cuda.synchronize(device)
         module._ple_codec = codec
         module.weight.data = weight.new_empty((0, weight.shape[1]))
+        addr = weight.data_ptr()
         _release_host_table(weight)
         del weight
         if hasattr(torch._C, "_host_emptyCache"):
             torch._C._host_emptyCache()
+        from sglang.srt.models import qwen4_exp_ple_table as ple_table
+
+        # A shared (tmpfs) table stays mapped after its tensor is gone; unmap it explicitly.
+        ple_table.unmap_shared_pinned_table(addr)
         logger.info(
             "SGLANG_PLE_COMPRESS: %s %.2f GiB -> %.2f GiB (saved %.2f GiB) in %.1f s; %s; process %s -> %s",
             name,

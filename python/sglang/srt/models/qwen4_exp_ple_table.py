@@ -84,6 +84,16 @@ _SHARED_PER_NUMA = os.environ.get("SGLANG_PLE_SHARED_PER_NUMA", "0").strip().low
     "yes",
     "on",
 )
+# Fail instead of falling back to a private table: a deployment that sizes its host pools
+# on one shared copy would otherwise exceed its memory limit after a silent fallback.
+_SHARED_REQUIRE = os.environ.get("SGLANG_PLE_SHARED_REQUIRE", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+# address -> bytes of each shared mapping, for unmap_shared_pinned_table.
+_SHARED_MAPPINGS: dict[int, int] = {}
 _MADV_DONTNEED = 4
 _PAGE_SHIFT = 12
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
@@ -276,6 +286,10 @@ def allocate_ple_host_table(
             table = _shared_pinned_table(shape, dtype, tag)
             if table is not None:
                 return table
+            if _SHARED_REQUIRE:
+                raise RuntimeError(
+                    "SGLANG_PLE_SHARED_REQUIRE: the PLE table could not be shared (see the warning above)"
+                )
         if _PINNED_HUGEPAGE:
             table = _pinned_hugepage_table(shape, dtype)
             if table is not None:
@@ -784,9 +798,10 @@ def _shared_pinned_table(
         )
         return None
     table = storage.view(dtype).view(*[int(d) for d in shape])
-    # The mapping is never unmapped or unregistered (one per process).
+    # Kept for the process's life unless unmap_shared_pinned_table releases it.
     table._sglang_ple_mapping = (raw,)
     table._sglang_ple_shared_path = path
+    _SHARED_MAPPINGS[base] = nbytes
     pmd = _mapping_smaps_bytes(base, nbytes, "ShmemPmdMapped")
     logger.info(
         "SGLANG_PLE_SHARED_NAME: PLE table shared through %s (%.1f GiB, %s; attach %d of "
@@ -801,6 +816,21 @@ def _shared_pinned_table(
         "?" if pmd is None else f"{pmd / 2**30:.1f}",
     )
     return table
+
+
+def unmap_shared_pinned_table(addr: int) -> bool:
+    """Unmap a table from _shared_pinned_table once it is unregistered and no tensor uses it.
+
+    The ctypes buffer behind the tensor does not own the mapping, so dropping the tensor
+    leaves the tmpfs pages mapped; they are freed when the last sharer unmaps an unlinked file.
+    False when ``addr`` is not a shared mapping of this process."""
+    nbytes = _SHARED_MAPPINGS.pop(addr, None)
+    if nbytes is None:
+        return False
+    libc = _libc()
+    if libc is None or libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes)) != 0:
+        raise OSError(f"munmap of the shared PLE table at {addr:#x} failed")
+    return True
 
 
 def _clear_cuda_last_error() -> None:

@@ -405,6 +405,61 @@ def test_qwen4_ple_compress_offloaded_tables_swaps_the_gather(monkeypatch):
     assert torch.equal(after.view(torch.int16), before.view(torch.int16))
 
 
+def test_qwen4_ple_compressed_table_shared_by_two_ranks(monkeypatch, tmp_path):
+    """Two ranks of one step (here: two modules of one process) map one copy of the
+    uncompressed table, then one copy of the compressed slots; the uncompressed
+    mappings are unmapped after compression and the gather stays bit-identical."""
+    if os.environ.get("_QWEN4_PLE_SHARED_CHILD") != "1":
+        # Run in a fresh process: earlier tests' huge-page tables stay registered with CUDA
+        # after they are freed, and a new mapping at the same address cannot be registered.
+        import subprocess
+        import sys
+
+        env = dict(os.environ, _QWEN4_PLE_SHARED_CHILD="1")
+        test_id = f"{__file__}::test_qwen4_ple_compressed_table_shared_by_two_ranks"
+        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test_id]
+        assert subprocess.run(cmd, env=env).returncode == 0
+        return
+    from sglang.srt.models import qwen4_exp_ple_codec as codec
+    from sglang.srt.models import qwen4_exp_ple_table as ple_table
+
+    monkeypatch.setenv("SLURM_JOB_ID", "s14")
+    monkeypatch.setenv("SLURM_STEP_ID", "0")
+    monkeypatch.setattr(ple_table, "_SHARED_NAME", "t")
+    monkeypatch.setattr(ple_table, "_SHARED_DIR", str(tmp_path))
+    monkeypatch.setattr(ple_table, "_SHARED_PEERS", 2)
+    monkeypatch.setattr(ple_table, "_SHARED_REQUIRE", True)
+    monkeypatch.setattr(codec, "ENABLED", True)
+    rows = _ple_like_fp8_rows(4096, seed=3).cuda()
+    ranks = []
+    for _ in range(2):
+        source = _make_source_embedding(
+            embedding_dim=160, dtype=torch.float8_e4m3fn, vocab_end=4096, org_vocab_size=4096
+        )
+        ranks.append(Qwen4ExpPinnedHostEmbedding(source))
+    tables = [r.weight.data_ptr() for r in ranks]
+    assert all(t in ple_table._SHARED_MAPPINGS for t in tables)
+    assert os.listdir(tmp_path) == []  # the second attach unlinked the table file
+    for r in ranks:
+        _load_rows(r, rows)
+    ids = torch.randint(-5, 4100, (512, 16), device="cuda")
+    before = ranks[0](ids)
+    for r in ranks:
+        codec.compress_offloaded_tables(nn.ModuleList([r]), Qwen4ExpPinnedHostEmbedding)
+    assert not any(t in ple_table._SHARED_MAPPINGS for t in tables)
+    slots = [r._ple_codec.slots for r in ranks]
+    assert all(s.data_ptr() in ple_table._SHARED_MAPPINGS for s in slots)
+    assert slots[0].data_ptr() != slots[1].data_ptr()
+    assert os.listdir(tmp_path) == []
+    word = int(slots[0][7, 3])
+    slots[0][7, 3] = word ^ 1  # one physical copy: a write through rank 0 shows in rank 1
+    assert int(slots[1][7, 3]) == word ^ 1
+    slots[0][7, 3] = word
+    for r in ranks:
+        after = r(ids)
+        assert torch.equal(after.view(torch.int16), before.view(torch.int16))
+
+
 if __name__ == "__main__":
     import sys
 

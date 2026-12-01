@@ -34,7 +34,9 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     memory_cgroup_scope,
     ple_table_file_name,
     shared_ple_table_path,
+    unmap_shared_pinned_table,
 )
+from sglang.srt.models import qwen4_exp_ple_table as ple_table_module
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -431,6 +433,31 @@ class TestSharedPinnedTable(CustomTestCase):
 
         with tempfile.TemporaryDirectory() as d:
             self.assertIsNone(self._attach(d, register=fail))
+
+    def test_unmap_releases_only_its_own_mapping(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = self._attach(d, peers=2), self._attach(d, peers=2)
+            b[1].fill_(1.0)
+            addr = a.data_ptr()
+            del a
+            self.assertTrue(unmap_shared_pinned_table(addr))
+            self.assertFalse(unmap_shared_pinned_table(addr))
+            self.assertFalse(unmap_shared_pinned_table(b.data_ptr() + 160))
+            with open("/proc/self/maps") as f:
+                starts = {int(line.split("-", 1)[0], 16) for line in f}
+            self.assertNotIn(addr, starts)
+            self.assertIn(b.data_ptr(), starts)
+            self.assertEqual(float(b[1, 7].float()), 1.0)
+
+    def test_require_refuses_a_private_fallback(self):
+        with mock.patch.multiple(
+            ple_table_module,
+            _SHARED_NAME="t",
+            _SHARED_REQUIRE=True,
+            _shared_pinned_table=mock.Mock(return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SGLANG_PLE_SHARED_REQUIRE"):
+                allocate_ple_host_table(self.SHAPE, torch.float8_e4m3fn)
 
 
 @unittest.skipUnless(
