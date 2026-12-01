@@ -266,6 +266,9 @@ def _install_torch():
         return _rs(self, twin(stream))
 
     def set_stream(stream):
+        # a lane stream is set as is: StreamContext.__exit__ restores the previous (possibly other-lane) stream this way
+        if stream is not None and stream.cuda_stream in S.twin_of:
+            return _set(stream)
         return _set(twin(stream))
 
     T.Stream.wait_stream = wait_stream
@@ -331,15 +334,21 @@ def lane(name: str, base_stream=None, capture: bool = False):
         _create()
     if capture:
         torch.cuda.synchronize()
+    base = base_stream if base_stream is not None else torch.cuda.current_stream()
+    cm = torch.cuda.stream(base)
     _tl.lane = name
     _set_cublas(name)
+    cm.__enter__()  # base -> its lane twin (sc_enter)
     try:
-        base = base_stream if base_stream is not None else torch.cuda.current_stream()
-        with torch.cuda.stream(base):  # remapped to the lane twin by sc_enter
-            yield
+        yield
     finally:
+        # back to the previous lane BEFORE the stream context restores the previous stream, so that stream is not
+        # remapped into this lane (a nested lane-A pass inside a lane-B launch must hand lane B its own stream back)
         _tl.lane = prev
-        _set_cublas(prev)
+        try:
+            cm.__exit__(None, None, None)
+        finally:
+            _set_cublas(prev)
 
 
 # ----------------------------------------------------------------------------- graph capture / replay hooks
