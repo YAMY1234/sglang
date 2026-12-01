@@ -22,6 +22,11 @@ PIECE = 16
 # 1.45 us per chunk-walk + 5 per tile alone, x XS while the chain and prep run.
 T_CHAIN, T_START, T_PREP, T_FI, XS = 1.0, 15.0, 1.58, 1.45, 1.2
 MIN_LONG = 2048
+# Tested envelope (K44b fuzz: every chunk count of the long sequence 32..256 with ragged tails and checkpoint rows,
+# 1..32 sequences, totals up to one 16K chunked-prefill batch); any other shape runs the production path.
+MAX_LONG = 16384
+MAX_SEQS = 32
+MAX_TOTAL = 16384
 NS_OPTS = (32, 48, 64)  # short-call grid sizes the planner may pick (each one is a compiled variant; ties -> first)
 SM_SLACK = int(os.environ.get("K44_SM_SLACK", "40"))  # SMs left out of the prep grid (fewer prep CTAs interfere less)
 ENABLED = os.environ.get("SGLANG_GDN_PREFILL_K44", "0") == "1"
@@ -31,16 +36,34 @@ def _sms():
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
+def _npieces(L):
+    """Prep pieces of a long sequence of L tokens (PIECES, then PIECE chunks each), as _batch_meta cuts them."""
+    nblk, n, b0 = (L + 63) // 64, 0, 0
+    for sz in list(PIECES) + [PIECE] * nblk:
+        if b0 >= nblk:
+            break
+        b0 += min(sz, nblk - b0)
+        n += 1
+    return n
+
+
 def plan(lens, prod_us):
     """Host decision for one eager prefill batch: (long index, short grid, est us, prod us) or None (stock path).
     prod_us: production's own modeled time of the batch (us / layer).  Cached: every GDN layer of a batch asks."""
     return _plan(tuple(int(n) for n in lens), round(float(prod_us), 1))
 
 
+def ck_ok(lens, ck_tok):
+    """Checkpoint tokens inside the tested envelope: 0 (none) or a multiple of 64 strictly inside its sequence."""
+    return len(ck_tok) == len(lens) and all(t == 0 or (t % 64 == 0 and 0 < t < n) for n, t in zip(lens, ck_tok))
+
+
 @functools.lru_cache(maxsize=1024)
 def _plan(lens, prod_us):
+    if not lens or len(lens) > MAX_SEQS or min(lens) < 1 or sum(lens) > MAX_TOTAL:
+        return None
     i = max(range(len(lens)), key=lambda j: lens[j])
-    if lens[i] < MIN_LONG:
+    if not MIN_LONG <= lens[i] <= MAX_LONG:
         return None
     blocks = [(n + 63) // 64 for n in lens]
     long_b = blocks[i]
@@ -101,6 +124,8 @@ class K44Runner:
         self.wsb = {}  # workspaces (stream-ordered reuse)
         self.dummy_ck = None
         self.compile_s = {}  # variant -> JIT compile seconds
+        self.warm = False  # precompile() done: a later compile is logged as late JIT
+        self.late_jit = []
 
     # ------------------------------------------------------------ buffers
     def _records(self, nblk, dev):
@@ -109,6 +134,19 @@ class K44Runner:
         if self.rec is None or self.rec.shape[0] < rows:
             self.rec = torch.zeros(rows, HV, D, D, dtype=torch.float16, device=dev)  # flags start at 0
         return self.rec
+
+    def _pinit(self, npc, dev):
+        """The prep's zero initial states (read only), one buffer sliced per piece count."""
+        if npc not in self.pinit:
+            if self.pinit.get("max") is None or self.pinit["max"].shape[0] < npc:
+                self.pinit["max"] = torch.zeros(max(npc, _npieces(MAX_LONG)), HV, D, D, dtype=torch.float16,
+                                                device=dev)
+            self.pinit[npc] = self.pinit["max"][:npc]
+        return self.pinit[npc]
+
+    def _jit(self, tag):
+        if self.warm:
+            self.late_jit.append(tag)
 
     # ------------------------------------------------------------ compile
     def _compile_chain(self, k, q, v, alpha, rec, init0, st0, ck, o, ws):
@@ -266,24 +304,36 @@ class K44Runner:
         main = torch.cuda.current_stream()
         np_ = _sms() - HV - ns - SM_SLACK
         rec4 = self._records(nblk, dev)
-        if npc not in self.pinit:
-            self.pinit[npc] = torch.zeros(npc, HV, D, D, dtype=torch.float16, device=dev)
-        pinit = self.pinit[npc]
+        pinit = self._pinit(npc, dev)
         ql, kl, vl, al, bl, ol = (x[t0:t1] for x in (q, k, v, alpha, beta, out))
-        if runs:  # fork before the prep: the side stream sees the inputs and the batch metadata
-            ev = torch.cuda.Event()
-            ev.record(main)
-            self.s_short.wait_event(ev)
+        # every kernel compiled before the first launch: a prep never runs without its chain (stale flags)
         if np_ not in self.prep_c:
+            self._jit(f"prep{np_}")
             tc = time.perf_counter()
             self.prep_c[np_] = self._compile_prep(np_, ql, kl, vl, al, bl, ol, cu_p, pinit, rec4, cu_ck, scale)
             self.compile_s[f"prep{np_}"] = round(time.perf_counter() - tc, 1)
         if self.chain_c is None:
+            self._jit("chain")
             tc = time.perf_counter()
             self.chain_c = self._compile_chain(kl, ql, vl, al, rec4.view(torch.int32).view(-1), init[i],
                                                out_state[i], ckpts[0] if ckpts is not None else init[i], ol,
                                                self._ws(HV * 512, dev, "chain"))
             self.compile_s["chain"] = round(time.perf_counter() - tc, 1)
+        if ckpts is None and runs and self.dummy_ck is None:
+            self.dummy_ck = torch.zeros(1, HV, D, D, dtype=torch.float16, device=dev)
+        cks = ckpts if ckpts is not None else self.dummy_ck
+        if runs and ns not in self.short_c:
+            a, b, cu_s, codes = runs[0]
+            ta, tb = cu[a], cu[b]
+            self._jit(f"short{ns}")
+            tc = time.perf_counter()
+            self.short_c[ns] = self._compile_short(ns, q[ta:tb], k[ta:tb], v[ta:tb], alpha[ta:tb], beta[ta:tb],
+                                                   out[ta:tb], cu_s, init[a:b], out_state[a:b], codes, cks, scale)
+            self.compile_s[f"short{ns}"] = round(time.perf_counter() - tc, 1)
+        if runs:  # fork before the prep: the side stream sees the inputs and the batch metadata
+            ev = torch.cuda.Event()
+            ev.record(main)
+            self.s_short.wait_event(ev)
         ck_chunk = ck_tok[i] // 64 if ck_tok[i] else -1
         ck_dst = ckpts[ck_row[i]] if ck_tok[i] else init[i]
         wsp = self._ws(self.kpr.GatedDeltaNetK44Prep.get_workspace_size(np_, npc, HQ, HV, True), dev, "prep")
@@ -295,17 +345,8 @@ class K44Runner:
             return
         # ---- short sequences: FlashInfer non-CP on a capped grid, one call per contiguous run
         with torch.cuda.stream(self.s_short):  # TVM-FFI launches go to the current stream
-            if ckpts is None and self.dummy_ck is None:
-                self.dummy_ck = torch.zeros(1, HV, D, D, dtype=torch.float16, device=dev)
-            cks = ckpts if ckpts is not None else self.dummy_ck
             for a, b, cu_s, codes in runs:
                 ta, tb = cu[a], cu[b]
-                if ns not in self.short_c:
-                    tc = time.perf_counter()
-                    self.short_c[ns] = self._compile_short(ns, q[ta:tb], k[ta:tb], v[ta:tb], alpha[ta:tb],
-                                                           beta[ta:tb], out[ta:tb], cu_s, init[a:b],
-                                                           out_state[a:b], codes, cks, scale)
-                    self.compile_s[f"short{ns}"] = round(time.perf_counter() - tc, 1)
                 cls, fn = self.short_c[ns]
                 ws = self._ws(cls.get_workspace_size(ns, b - a, HQ, HV, True), dev, ("short", a))
                 fn(q[ta:tb], k[ta:tb], v[ta:tb], alpha[ta:tb], beta[ta:tb], out[ta:tb], cu_s, init[a:b],
@@ -313,3 +354,34 @@ class K44Runner:
         e2 = torch.cuda.Event()
         e2.record(self.s_short)
         main.wait_event(e2)
+
+
+def precompile(dev=None):
+    """JIT every kernel variant the planner can pick (prep per short grid incl. none, the chain, the capped short
+    calls) and allocate the records / prep states at their largest, by running small dummy batches through run().
+    Called once per process at backend init, before the server takes requests.  Returns {variant: seconds}."""
+    dev = torch.device("cuda", torch.cuda.current_device()) if dev is None else dev
+    r = runner()
+    t0 = time.perf_counter()
+    lens2 = (4096, 1024)
+    T = sum(lens2)
+    q = torch.zeros(T, HQ, D, dtype=torch.bfloat16, device=dev)
+    k = torch.zeros_like(q)
+    v = torch.zeros(T, HV, D, dtype=torch.bfloat16, device=dev)
+    alpha = torch.ones(T, HV, dtype=torch.float32, device=dev)
+    beta = torch.zeros(T, HV, dtype=torch.float32, device=dev)
+    init = torch.zeros(2, HV, D, D, dtype=torch.float16, device=dev)
+    ost = torch.empty_like(init)
+    out = torch.empty_like(v)
+    ck = torch.empty(2, HV, D, D, dtype=torch.float16, device=dev)
+    scale = 1.0 / math.sqrt(D)
+    r._records((MAX_LONG + 63) // 64, dev)
+    r._pinit(_npieces(MAX_LONG), dev)
+    r.run(lens2[:1], (64,), (0,), q[:4096], k[:4096], v[:4096], alpha[:4096], beta[:4096], init[:1], ost[:1],
+          out[:4096], ck, scale, (0, 0, 0.0, 0.0))
+    for ns in NS_OPTS:
+        r.run(lens2, (64, 128), (0, 1), q, k, v, alpha, beta, init, ost, out, ck, scale, (0, ns, 0.0, 0.0))
+        r.run(lens2, (0, 0), (0, 0), q, k, v, alpha, beta, init, ost, out, None, scale, (0, ns, 0.0, 0.0))
+    torch.cuda.synchronize(dev)
+    r.warm = True
+    return dict(r.compile_s, total=round(time.perf_counter() - t0, 1))

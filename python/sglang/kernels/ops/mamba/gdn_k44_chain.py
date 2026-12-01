@@ -31,6 +31,9 @@ ACC = cutlass.Float32
 HV = 48
 REC_BYTES = 16384 + 128
 FLAG_OFF = 16384
+# Flag-wait bound (polls of one record, each an L2 round trip of >= ~0.25 us: >= ~4 s against a prep that finishes in
+# well under 1 ms); past it the chain traps, so a prep that never raises a flag fails loudly instead of hanging.
+SPIN_LIMIT = 1 << 24
 
 # mbarrier ids
 B_KS0, B_KS1, B_NV0, B_NV1, B_KV, B_QS, B_QKV = 0, 1, 2, 3, 4, 5, 6  # MMA commits
@@ -66,6 +69,12 @@ def _bulk_g2s(dst_smem, src, nbytes, mbar_smem, *, loc=None, ip=None):
          Int32(mbar_smem).ir_value(loc=loc, ip=ip)],
         "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
         "r,l,r,r,~{memory}", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def _trap(*, loc=None, ip=None):
+    llvm.inline_asm(None, [], "trap;", "", has_side_effects=True, is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT)
 
 
 @dsl_user_op
@@ -399,8 +408,12 @@ class K44Chain:
             rec = base + cutlass.Int64(c * HV + head) * REC_BYTES
             # every lane polls (a loop inside an elected region makes ptxas issue TMA in collective mode)
             if cutlass.const_expr(not (self.dbg_skip & 512)):  # 512: no flag wait (interference probe)
+                spins = cutlass.Int32(0)
                 while f == 0:
                     f = _ld_acquire(rec + FLAG_OFF)
+                    spins = spins + 1
+                    if spins > SPIN_LIMIT:
+                        _trap()
             if c >= NS:
                 self._wait(mbar + self.EMPTY(s), ((c // NS) - 1) & 1)
             if c >= NQ:

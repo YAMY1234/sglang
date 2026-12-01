@@ -756,6 +756,24 @@ def _run_prefill_sparse_checkpoints(
 GDN_PREFILL_K44 = os.environ.get("SGLANG_GDN_PREFILL_K44", "0") == "1"
 _K44_LOGGED = [False]
 _K44_LAST = [None]  # last (lens, prod_us, decision), for benches
+_K44_WARM = [False]
+
+
+def _k44_precompile() -> None:
+    """JIT all K44 kernel variants once per process (backend init, before any
+    request); K44 stays off if that fails."""
+    global GDN_PREFILL_K44
+    if _K44_WARM[0]:
+        return
+    _K44_WARM[0] = True
+    try:
+        from sglang.kernels.ops.mamba import gdn_k44_core as k44
+
+        t = k44.precompile()
+        logger.info("SGLANG_GDN_PREFILL_K44: precompiled at init in %.1f s %s", t["total"], t)
+    except Exception as e:  # noqa: BLE001
+        GDN_PREFILL_K44 = False
+        logger.error("SGLANG_GDN_PREFILL_K44: precompile failed, K44 off: %r", e)
 
 
 def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
@@ -785,10 +803,17 @@ def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
     if out is None:
         out = q.new_empty((q.shape[0], max(q.shape[1], v.shape[1]), q.shape[2]))
     ck_tok = list(targets) if targets else [0] * len(lens)
+    if not k44.ck_ok(lens, ck_tok):
+        return None
     ck_row, it = [0] * len(lens), iter(src_host)
     for i, t in enumerate(ck_tok):
         if t:
             ck_row[i] = next(it)
+    if any(ck_tok) and (
+        kw["state_checkpoints"] is None
+        or max(r for r, t in zip(ck_row, ck_tok) if t) >= kw["state_checkpoints"].shape[0]
+    ):
+        return None
     scale = kw["scale"] if kw["scale"] else 1.0 / math.sqrt(q.shape[-1])
     k44.runner().run(
         lens, ck_tok, ck_row, q, k, v, g, beta, init, out_state, out,
@@ -800,6 +825,11 @@ def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
             "SGLANG_GDN_PREFILL_K44 on: first hybrid batch %s (long %d, short grid %d, est %.0f us vs %.0f)",
             lens, decision[0], decision[1], decision[2], decision[3],
         )
+    if k44.runner().late_jit:
+        logger.warning(
+            "SGLANG_GDN_PREFILL_K44: late JIT %s at batch %s", k44.runner().late_jit, lens
+        )
+        k44.runner().late_jit = []
     return out, out_state
 
 
@@ -897,6 +927,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
             self._mtp_fn = _mtp_bf16_adapted
 
+        if GDN_PREFILL_K44 and self.use_state_pool and not self._prefill_needs_fp32_state:
+            _k44_precompile()
         logger.info("Using FlashInfer GDN kernels")
 
     def _prepare_dynamic_input(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
