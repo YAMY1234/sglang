@@ -98,6 +98,7 @@ _K19_SAMPLE_CFG = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_SAMPLE_CF
 _K19_FUSED = os.environ.get("SGLANG_QSA_K19_FUSED", "1").strip() == "1"
 _K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
 _K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
+_K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 _K19_FALLBACK_CTAS = 32
 
 
@@ -3505,6 +3506,9 @@ class FloorPrefillTopK:
             )
         if warp_idx == self.mma_warp:
             cute.arch.alloc_tmem(self.tmem_cols, tmem_ptr_smem)
+        # the N2 fallback (PDL) waits for this grid's completion before reading; letting it launch early
+        # places its CTAs on SMs this grid's partial last wave leaves idle
+        cute.arch.griddepcontrol_launch_dependents()
 
         window = block_idx * self.query_group
         end = cutlass.min(rows, window + self.query_group)
@@ -4362,7 +4366,8 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     if not fuse_select:
         k19_select_compiled(cand, counts, complete, floors, selected, fallback)(
             cand, counts, complete, floors, selected, fallback)
-    select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True)
+    select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True,
+                  enable_pdl=_K19_PDL)
     if buffers is not None:
         buffers.update(floors=floors, counts=counts, cand=cand, fallback=fallback)
     return selected
@@ -4390,4 +4395,4 @@ def k19_warmup(device: torch.device) -> None:
         k19_select_compiled(cand, counts, i32, i32, selected, i32)
     for capacity in (8192, 32768):
         _get_compiled(q, k, i32, i32, selected, _dummy_debug(device.index or 0),
-                      _overlap_pipeline(capacity), False, False, True)
+                      _overlap_pipeline(capacity), _K19_PDL, False, True)
