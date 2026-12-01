@@ -757,6 +757,8 @@ GDN_PREFILL_K44 = os.environ.get("SGLANG_GDN_PREFILL_K44", "0") == "1"
 _K44_LOGGED = [False]
 _K44_LAST = [None]  # last (lens, prod_us, decision), for benches
 _K44_WARM = [False]
+# hybrid GDN calls, of which multi-sequence, most sequences, longest sequence (logged at powers of two)
+_K44_STATS = [0, 0, 0, 0]
 
 
 def _k44_precompile() -> None:
@@ -824,6 +826,16 @@ def _k44_prefill(lens, targets, src_host, cp_split, kw) -> Optional[tuple]:
         logger.info(
             "SGLANG_GDN_PREFILL_K44 on: first hybrid batch %s (long %d, short grid %d, est %.0f us vs %.0f)",
             lens, decision[0], decision[1], decision[2], decision[3],
+        )
+    st = _K44_STATS
+    st[0] += 1
+    st[1] += len(lens) > 1
+    st[2] = max(st[2], len(lens))
+    st[3] = max(st[3], max(lens))
+    if st[0] >= 64 and st[0] & (st[0] - 1) == 0:
+        logger.info(
+            "SGLANG_GDN_PREFILL_K44: %d hybrid GDN calls (%d multi-sequence, up to %d sequences, longest %d)",
+            *st,
         )
     if k44.runner().late_jit:
         logger.warning(
