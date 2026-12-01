@@ -84,6 +84,9 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # K14 (default off, read once): MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# K14 (default 0 = off, read once): cap on the context tokens one union-prefill pack holds; larger batches
+# are packed and attended in request groups (see _qsa_union_chunk_prefill). 2097152 = 2 GiB per BF16 K or V.
+_K14_UNION_PACK_MAX_TOKENS = int(os.environ.get("SGLANG_K14_UNION_PACK_MAX_TOKENS", "0") or 0)
 # K14 (default off, read once; needs SGLANG_K14_DRAFT_EXTEND_PRUNE=1 in the model): the MTP draft extend
 # attends only each request's select_index row (qsa/pool_decode.k14_selected_rows_attend).
 _K14_EXTEND_SELECT = (
@@ -2442,13 +2445,100 @@ class QwenSparseAttnBackend(AttentionBackend):
         out=None,
     ):
         """SGLANG_ENABLE_QSA_UNION_PREFILL: the stock pack, then row-group union attention on
-        tcgen05 (qsa/union_prefill.py; not bitwise). None keeps the code below."""
+        tcgen05 (qsa/union_prefill.py; not bitwise). None keeps the code below.
+
+        K14 (SGLANG_K14_UNION_PACK_MAX_TOKENS=N, default off): a batch whose contexts sum past N
+        tokens is packed and attended in consecutive request groups of at most N context tokens
+        (a request is never split), so the BF16 pack peaks at N rows instead of every context of
+        the batch. Bitwise to one pass: the pack is per token, the union groups are per request,
+        and every group keeps the batch's kv_max (same union capacity and bitmap width)."""
+        cap = _K14_UNION_PACK_MAX_TOKENS
+        if (
+            cap <= 0
+            or torch.cuda.is_current_stream_capturing()
+            or len(sequence_lens) < 2
+            or sum(sequence_lens) <= cap
+            or len(extend_lens) != len(sequence_lens)
+            or sum(int(n) for n in extend_lens) != q.shape[0]
+            or forward_batch.req_pool_indices.numel() != len(sequence_lens)
+            or cu_seqlens_q.numel() != len(sequence_lens) + 1
+            or cu_seqlens_k.numel() != len(sequence_lens) + 1
+        ):
+            return self._qsa_union_chunk_prefill_one(
+                q=q, layer=layer, req_indices=forward_batch.req_pool_indices,
+                topk_indices=topk_indices, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+                extend_lens=extend_lens, sequence_lens=sequence_lens,
+                sequence_lens_tensor=sequence_lens_tensor, max_q=max_q, out=out,
+            )
+        kv_max = max(sequence_lens, default=1)
+        if not qsa_union_prefill.applies(
+            q, topk_indices,
+            kv_heads=self.token_to_kv_pool.layer_router.read(layer.layer_id).key().shape[1],
+            kv_dtype=q.dtype, extend_lens=extend_lens, kv_max=kv_max, total_k=sum(sequence_lens),
+        ):
+            return None
+        groups, start, tok = [], 0, 0
+        for i, n in enumerate(sequence_lens):
+            if i > start and tok + n > cap:
+                groups.append((start, i))
+                start, tok = i, 0
+            tok += n
+        groups.append((start, len(sequence_lens)))
+        if not getattr(self, "_k14_pack_logged", False):
+            self._k14_pack_logged = True
+            logger.info("K14 union prefill pack in %d request groups (cap %d tokens, total %d, %d requests)",
+                        len(groups), cap, sum(sequence_lens), len(sequence_lens))
+        result = out
+        q_off = [0]
+        for n in extend_lens:
+            q_off.append(q_off[-1] + int(n))
+        k_off = [0]
+        for n in sequence_lens:
+            k_off.append(k_off[-1] + int(n))
+        for r0, r1 in groups:
+            q0, q1 = q_off[r0], q_off[r1]
+            group_out = None if result is None else result[q0:q1]
+            o = self._qsa_union_chunk_prefill_one(
+                q=q[q0:q1], layer=layer, req_indices=forward_batch.req_pool_indices[r0:r1],
+                topk_indices=topk_indices[q0:q1],
+                cu_seqlens_q=cu_seqlens_q[r0:r1 + 1] - q0,
+                cu_seqlens_k=cu_seqlens_k[r0:r1 + 1] - k_off[r0],
+                extend_lens=extend_lens[r0:r1], sequence_lens=sequence_lens[r0:r1],
+                sequence_lens_tensor=sequence_lens_tensor[r0:r1], max_q=max_q, out=group_out,
+                kv_max=kv_max,
+            )
+            if o is None:
+                raise RuntimeError("K14 union prefill group fell back after the batch was admitted")
+            if result is None:
+                result = o.new_empty((q.shape[0],) + tuple(o.shape[1:]))
+            if o.data_ptr() != result[q0:q1].data_ptr():
+                result[q0:q1].copy_(o.view(result[q0:q1].shape))
+        return result
+
+    def _qsa_union_chunk_prefill_one(
+        self,
+        *,
+        q,
+        layer,
+        req_indices,
+        topk_indices,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        extend_lens,
+        sequence_lens,
+        sequence_lens_tensor,
+        max_q,
+        out=None,
+        kv_max=None,
+    ):
         if torch.cuda.is_current_stream_capturing():
             return None
         layer_kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-        kv_max = max(sequence_lens, default=1)
+        grouped = kv_max is not None  # a K14 request group of a batch that passed applies() whole
+        if kv_max is None:
+            kv_max = max(sequence_lens, default=1)
         total_k = sum(sequence_lens)
-        if not qsa_union_prefill.applies(
+        if not grouped and not qsa_union_prefill.applies(
             q,
             topk_indices,
             kv_heads=layer_kv.key().shape[1],
@@ -2462,7 +2552,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k=layer_kv.key(),
             v=layer_kv.value(),
             req_to_token=self.req_to_token_pool.req_to_token,
-            req_indices=forward_batch.req_pool_indices,
+            req_indices=req_indices,
             cu_k=cu_seqlens_k,
             total_k=total_k,
             max_k=kv_max,

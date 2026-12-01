@@ -124,6 +124,7 @@ _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
 # K14: in the MTP draft extend, only each request's last accepted row (select_index) feeds the
 # lm_head and the next draft step; the rows after attention run on those rows only.
 _K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
+_K14_LOGGED: set = set()
 # SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT: see qsa_indexer.prefill_topk_output (read there too).
 _QSA_TOPK_BRIDGE_DIRECT = get_bool_env_var("SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT", "False")
 _QSA_TOPK_BRIDGE_LOGGED = [False]
@@ -2658,6 +2659,9 @@ class Qwen4ExpAttentionDecoderLayer(
         stream.residual = stream.residual.index_select(0, select)
         state.normed = state.normed.index_select(0, select)
         forward_batch._k14_pruned = True
+        if rows not in _K14_LOGGED:  # once per row count, at graph capture
+            _K14_LOGGED.add(rows)
+            logger.info("K14 draft-extend prune engaged rows=%d kept=%d attn_selected=%s", rows, select.numel(), selected)
         return hidden_states if selected else hidden_states.index_select(0, select)
 
 
