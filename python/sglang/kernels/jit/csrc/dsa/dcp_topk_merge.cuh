@@ -980,6 +980,14 @@ SGL_DEVICE void poll_tagged_wd(const uint64_t* src, int step, uint64_t tag, uint
   }
 }
 
+/// Owner merge v2: the same wait without backoff (one thread a block; each try is a full .sys load round trip).
+SGL_DEVICE uint64_t poll_tstar_tight(const uint64_t* slot, uint64_t tag, int rank, int row, int64_t c) {
+  uint64_t t0 = 0, v;
+  uint32_t n = 0;
+  while (((v = device::ptx::load_relaxed_sys(slot)) >> 24 & 255) != tag) spin_watchdog(t0, n, rank, row, c, "t*");
+  return unpack_tstar(v);
+}
+
 /// A non-owner's wait for the row's t*, with backoff (the owner CTAs may share its SM).
 SGL_DEVICE uint64_t poll_tstar(const uint64_t* slot, uint64_t tag, int rank, int row, int64_t c) {
   uint64_t t0 = 0, v;
@@ -998,7 +1006,16 @@ SGL_DEVICE uint64_t poll_tstar(const uint64_t* slot, uint64_t tag, int rank, int
 /// the four candidate blocks, select t* and publish it; the other blocks wait for their row's t* and write this rank's
 /// keys >= t* from its own block. Owners never wait on a non-owner. kSkipNonOwner (bench only): non-owner blocks only
 /// advance the row counter, to time the owners without them.
-template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kTrace, bool kOwner = false, bool kSkipNonOwner = false>
+/// kV2 (owner merge v2, word SGLANG_DCP4_PUSH_OWNER_MERGE_V2): this rank's page-table slots are gathered into shared
+/// memory off the t* critical path (a non-owner block before its t* wait, an owner block right after its t* publish), and
+/// the non-owner t* wait polls without backoff. Same wire protocol, same outputs. kMut (bench only, unit-test mutants
+/// of the gather): 1 = slots skip the page table, 2 = shared slots written transposed.
+/// kV4 (owner merge v4, with kV2; word SGLANG_DCP4_PUSH_OWNER_MERGE_V4): in an owner block the own threads store their
+/// candidates' positions in slot_s before the select, and after the t* publish all of the block's threads turn them into
+/// slots (one round of kTopK / block-size page-table loads a thread). The non-owner blocks gather as v2. kMut with kV4
+/// (the owner gather only): 1 = slots skip the page table, 2 = positions stored transposed.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kTrace, bool kOwner = false, bool kSkipNonOwner = false,
+          bool kV2 = false, int kMut = 0, bool kV4 = false>
 SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   constexpr int kRankThreads = 32 * kWarpsPerRank;
   constexpr int kPer = kTopK / kRankThreads;
@@ -1009,6 +1026,7 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   __shared__ uint32_t sel_bits[kWords];
   __shared__ int sel_before[kWords];
   __shared__ int n_cand_smem, n_sel_smem;
+  __shared__ int32_t slot_s[kV2 ? kTopK : 1];  // kV2: entry i * kRankThreads + t is thread t's i-th own candidate's slot
 
   const int tid = threadIdx.x;
   const int n_own = kOwner && static_cast<int>(gridDim.x) > p.rank
@@ -1030,6 +1048,7 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
         uint64_t now;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
         p.trace[row * 8 + k] = static_cast<int64_t>(now);
+        if (k == 2 || k == 3) p.trace[row * 8 + 4 + k] = static_cast<int64_t>(clock64());  // wattn ost0 (bench only): SM cycles
       }
     }
   };
@@ -1049,6 +1068,69 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   }
   uint64_t cand[kPer];
   uint64_t ts;
+  // kV2: the page-table slot of each of this thread's own-rank candidates into slot_s, loads issued kChunk at a time (each
+  // thread later reads back only its own entries, so no barrier is needed for slot_s).
+  constexpr int kMutV2 = kV4 ? 0 : kMut;
+  const auto gather = [&]() {
+    constexpr int kChunk = kPer < 8 ? kPer : 8;
+#pragma unroll
+    for (int i0 = 0; i0 < kPer; i0 += kChunk) {
+      int32_t v[kChunk];
+#pragma unroll
+      for (int j = 0; j < kChunk; ++j) {
+        const int i = i0 + j;
+        v[j] = 0;
+        if (i < kPer && cand[i] != 0) {
+          const int pos = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(cand[i]));
+          if constexpr (kMutV2 == 1) {
+            v[j] = pos;
+          } else {
+            v[j] = p.page_table[row * p.page_table_stride + pos / p.span] * p.span + pos % p.span;
+          }
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kChunk; ++j) {
+        const int i = i0 + j;
+        if (i < kPer) slot_s[kMutV2 == 2 ? t * kPer + i : i * kRankThreads + t] = v[j];
+      }
+    }
+  };
+  // kV4, owner blocks. put_positions (own threads, before the select): entry i * kRankThreads + t = thread t's i-th
+  // candidate's position, -1 if none (plain shared stores; the __syncthreads before the select orders them before every
+  // read below). gather_block (every thread, after the t* publish): entries j * kBlock + tid become slots in place, all
+  // kEach loads in one round; the __syncthreads after the ballot orders these stores before the own threads read their
+  // entries at the output. One row a block: slot_s is never reused within the grid (no WAR / re-arm across rows).
+  const auto put_positions = [&]() {
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+      slot_s[kMut == 2 ? t * kPer + i : i * kRankThreads + t] =
+          cand[i] != 0 ? static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(cand[i])) : -1;
+    }
+  };
+  const auto gather_block = [&]() {
+    constexpr int kBlock = kNumRanks * kRankThreads;
+    constexpr int kEach = kTopK / kBlock;
+    static_assert(kTopK % kBlock == 0 && kEach >= 1 && kEach <= 16);
+    int pos[kEach];
+    int32_t v[kEach];
+#pragma unroll
+    for (int j = 0; j < kEach; ++j) {
+      pos[j] = slot_s[j * kBlock + tid];
+      v[j] = 0;
+      if (pos[j] >= 0) {
+        if constexpr (kMut == 1) {
+          v[j] = pos[j] / p.span;
+        } else {
+          v[j] = p.page_table[row * p.page_table_stride + pos[j] / p.span];
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kEach; ++j) {
+      if (pos[j] >= 0) slot_s[j * kBlock + tid] = v[j] * p.span + pos[j] % p.span;
+    }
+  };
   if (owner) {
     if constexpr (kOwner) {
       poll_tagged_wd<kPer>(p.buffer + base + q * kTopK + t, kRankThreads, tag, cand, p.rank, row, c);
@@ -1060,6 +1142,9 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
     for (int i = 0; i < kPer; ++i) {
       cand[i] = entry_key(cand[i]);
       mine += cand[i] != 0;
+    }
+    if constexpr (kV4) {
+      if (q == p.rank) put_positions();  // before the select's barriers
     }
     mine = device::warp::reduce_sum(mine);
     __syncthreads();  // n_cand_smem zeroed
@@ -1076,15 +1161,27 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
                      : "memory");
       }
     }
+    if constexpr (kV4) {
+      gather_block();  // after the publish, every thread of the block, one round of loads
+    } else if constexpr (kV2) {
+      if (q == p.rank) gather();  // after the publish: off the non-owners' path
+    }
   } else {  // kOwner, another rank's row: this rank's own block (its top-k wrote it before the PDL wait), then t*
     if (q == p.rank) {
       poll_tagged_wd<kPer>(p.buffer + base + q * kTopK + t, kRankThreads, tag, cand, p.rank, row, c);
 #pragma unroll
       for (int i = 0; i < kPer; ++i) cand[i] = entry_key(cand[i]);
+      if constexpr (kV2) gather();  // before the t* wait
     }
     stamp(2);
     __shared__ uint64_t ts_smem;
-    if (tid == 0) ts_smem = poll_tstar(p.buffer + base + kNumRanks * kTopK + kTopK + kTStarEntry, tag, p.rank, row, c);
+    if (tid == 0) {
+      if constexpr (kV2) {
+        ts_smem = poll_tstar_tight(p.buffer + base + kNumRanks * kTopK + kTopK + kTStarEntry, tag, p.rank, row, c);
+      } else {
+        ts_smem = poll_tstar(p.buffer + base + kNumRanks * kTopK + kTopK + kTStarEntry, tag, p.rank, row, c);
+      }
+    }
     __syncthreads();
     ts = ts_smem;
     stamp(3);
@@ -1130,8 +1227,13 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
     for (int i = 0; i < kPer; ++i) {
       if (m[i] >> lane & 1) {
         const int e = sel_before[i * kWarpsPerRank + t / 32] + __popc(m[i] & ((1u << lane) - 1));
-        const int pos = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(cand[i]));
-        const int slot = p.page_table[row * p.page_table_stride + pos / p.span] * p.span + pos % p.span;
+        int slot;
+        if constexpr (kV2) {
+          slot = slot_s[i * kRankThreads + t];
+        } else {
+          const int pos = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(cand[i]));
+          slot = p.page_table[row * p.page_table_stride + pos / p.span] * p.span + pos % p.span;
+        }
         out[e] = slot;
         out_local[e] = slot / kNumRanks;
       }
@@ -1147,7 +1249,11 @@ SGL_DEVICE void merge_pushed_wide_body(const PushedParams& p) {
   if (tid == 0) p.counters[row] = c + 1;
   if constexpr (kTrace) {
     stamp(4);
-    if (tid == 0) p.trace[row * 8 + 5] = row;
+    if (tid == 0) {  // wattn ost0 (bench only): row | SM id << 32
+      uint32_t smid;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+      p.trace[row * 8 + 5] = static_cast<int64_t>(row) | (static_cast<int64_t>(smid) << 32);
+    }
   }
 }
 
@@ -1176,6 +1282,35 @@ template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kSkipN
 __global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, 2)
     merge_pushed_owner_traced_kernel(const __grid_constant__ PushedParams p) {
   merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, true, true, kSkipNonOwner>(p);
+}
+
+/// Owner merge v2 (merge_pushed_wide_body kV2; word SGLANG_DCP4_PUSH_OWNER_MERGE_V2). kMut != 0: bench-only unit-test mutants.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, int kMut>
+__global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, 2)
+    merge_pushed_owner2_kernel(const __grid_constant__ PushedParams p) {
+  merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, false, true, false, true, kMut>(p);
+}
+
+/// Bench only: owner merge v2 with stamps.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kSkipNonOwner>
+__global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, 2)
+    merge_pushed_owner2_traced_kernel(const __grid_constant__ PushedParams p) {
+  merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, true, true, kSkipNonOwner, true>(p);
+}
+
+/// Owner merge v4 (merge_pushed_wide_body kV2 + kV4; word SGLANG_DCP4_PUSH_OWNER_MERGE_V4 on top of V2). kMut != 0: bench-only
+/// unit-test mutants of the v4 owner gather.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, int kMut>
+__global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, 2)
+    merge_pushed_owner4_kernel(const __grid_constant__ PushedParams p) {
+  merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, false, true, false, true, kMut, true>(p);
+}
+
+/// Bench only: owner merge v4 with stamps.
+template <int kNumRanks, int kTopK, int kWarpsPerRank, bool kUsePDL, bool kSkipNonOwner>
+__global__ void __launch_bounds__(32 * kNumRanks * kWarpsPerRank, 2)
+    merge_pushed_owner4_traced_kernel(const __grid_constant__ PushedParams p) {
+  merge_pushed_wide_body<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, true, true, kSkipNonOwner, true, 0, true>(p);
 }
 
 }  // namespace dcp_topk_merge
@@ -1401,6 +1536,138 @@ struct DcpTopKMergePushedWideKernel {
     run_impl<2>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, &trace);
   }
 
+  /// Owner merge v2 (word SGLANG_DCP4_PUSH_OWNER_MERGE_V2): run_owner with the early page-table gather and the tight t*
+  /// poll. Same outputs as `run_owner`.
+  static void
+  run_owner2(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc) {
+    run_impl<4>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+  }
+
+  /// Bench only: run_owner2 with the trace; skip_non_owner as run_owner_traced.
+  static void
+  run_owner2_traced(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc,
+      tvm::ffi::TensorView trace,
+      bool skip_non_owner) {
+    if (skip_non_owner) return run_impl<6>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, &trace);
+    run_impl<5>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, &trace);
+  }
+
+  /// Bench only (unit-test mutants of the v2 gather): mutant 1 = slots skip the page table, 2 = shared slots transposed.
+  static void
+  run_owner2_mutant(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc,
+      int64_t mutant) {
+    if (mutant == 1) return run_impl<7>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+    run_impl<8>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+  }
+
+  /// Owner merge v4 (word SGLANG_DCP4_PUSH_OWNER_MERGE_V4 on top of V2): run_owner2 with the owner block's gather shared by
+  /// all of its threads after the t* publish. Same outputs as `run_owner`.
+  static void
+  run_owner4(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc) {
+    run_impl<9>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+  }
+
+  /// Bench only: run_owner4 with the trace; skip_non_owner as run_owner_traced.
+  static void
+  run_owner4_traced(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc,
+      tvm::ffi::TensorView trace,
+      bool skip_non_owner) {
+    if (skip_non_owner) return run_impl<11>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, &trace);
+    run_impl<10>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, &trace);
+  }
+
+  /// Bench only (unit-test mutants of the v4 owner gather): mutant 1 = slots skip the page table, 2 = positions transposed.
+  static void
+  run_owner4_mutant(tvm::ffi::TensorView logits,
+      tvm::ffi::TensorView local_lens,
+      tvm::ffi::TensorView buffer,
+      tvm::ffi::TensorView peer_ptrs,
+      tvm::ffi::TensorView counters,
+      tvm::ffi::TensorView global_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out_slots,
+      tvm::ffi::TensorView out_local,
+      tvm::ffi::TensorView out_lengths,
+      tvm::ffi::TensorView out_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t rank,
+      int64_t span,
+      int64_t mc,
+      int64_t mutant) {
+    if (mutant == 1) return run_impl<12>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+    run_impl<13>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, mc, nullptr);
+  }
+
   /// Bench only: `run`, plus each CTA's {start, PDL wait done, candidates in, t* known, end, row} into trace [rows, 8].
   static void
   run_traced(tvm::ffi::TensorView logits,
@@ -1421,7 +1688,9 @@ struct DcpTopKMergePushedWideKernel {
     run_impl<-1>(logits, local_lens, buffer, peer_ptrs, counters, global_lens, page_table, out_slots, out_local, out_lengths, out_fallback, stats, rank, span, 0, &trace);
   }
 
-  /// kMode: 0 wide, -1 wide traced, 1 owner, 2 owner traced, 3 owner traced without the non-owner blocks.
+  /// kMode: 0 wide, -1 wide traced, 1 owner, 2 owner traced, 3 owner traced without the non-owner blocks,
+  /// 4 owner v2, 5 owner v2 traced, 6 owner v2 traced without the non-owner blocks, 7 / 8 owner v2 mutant 1 / 2,
+  /// 9 owner v4, 10 owner v4 traced, 11 owner v4 traced without the non-owner blocks, 12 / 13 owner v4 mutant 1 / 2.
   template <int kMode>
   static void
   run_impl(tvm::ffi::TensorView logits,
@@ -1440,7 +1709,7 @@ struct DcpTopKMergePushedWideKernel {
       int64_t span,
       int64_t mc,
       const tvm::ffi::TensorView* trace) {
-    constexpr bool kTrace = kMode == -1 || kMode >= 2;
+    constexpr bool kTrace = kMode == -1 || kMode == 2 || kMode == 3 || kMode == 5 || kMode == 6 || kMode == 10 || kMode == 11;
     using namespace host;
 
     auto R = SymbolicSize{"rows"};
@@ -1498,6 +1767,22 @@ struct DcpTopKMergePushedWideKernel {
       RuntimeCheck(mc != 0, "dcp_topk_merge_pushed_owner: no multicast address");
       q.mc = reinterpret_cast<uint64_t*>(mc);
     }
+    if constexpr (kMode >= 4) {  // owner merge v2: its larger static shared memory must keep the 2 blocks an SM owner mode needs
+      static const int occ = [] {
+        int n = 0;
+        if constexpr (kMode >= 9) {
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+              &n, dcp_topk_merge::merge_pushed_owner4_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, 0>,
+              static_cast<int>(32 * kNumRanks * kWarpsPerRank), 0);
+        } else {
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+              &n, dcp_topk_merge::merge_pushed_owner2_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, 0>,
+              static_cast<int>(32 * kNumRanks * kWarpsPerRank), 0);
+        }
+        return n;
+      }();
+      RuntimeCheck(occ >= 2, "dcp_topk_merge_pushed_owner2: ", occ, " blocks an SM, owner mode needs 2");
+    }
     LaunchKernel launch(rows, static_cast<int>(32 * kNumRanks * kWarpsPerRank), device_.unwrap());
     if constexpr (kMode == 0) {
       launch.enable_pdl(kUsePDL)(kernel, q);
@@ -1505,9 +1790,24 @@ struct DcpTopKMergePushedWideKernel {
       launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_wide_traced_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL>, q);
     } else if constexpr (kMode == 1) {
       launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL>, q);
-    } else {
+    } else if constexpr (kMode == 2 || kMode == 3) {
       launch.enable_pdl(kUsePDL)(
           dcp_topk_merge::merge_pushed_owner_traced_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode == 3>, q);
+    } else if constexpr (kMode == 4) {
+      launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner2_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, 0>, q);
+    } else if constexpr (kMode == 5 || kMode == 6) {
+      launch.enable_pdl(kUsePDL)(
+          dcp_topk_merge::merge_pushed_owner2_traced_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode == 6>, q);
+    } else if constexpr (kMode == 7 || kMode == 8) {
+      launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner2_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode - 6>, q);
+    } else if constexpr (kMode == 9) {
+      launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner4_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, 0>, q);
+    } else if constexpr (kMode == 10 || kMode == 11) {
+      launch.enable_pdl(kUsePDL)(
+          dcp_topk_merge::merge_pushed_owner4_traced_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode == 11>, q);
+    } else {
+      static_assert(kMode == 12 || kMode == 13, "unknown merge mode");
+      launch.enable_pdl(kUsePDL)(dcp_topk_merge::merge_pushed_owner4_kernel<kNumRanks, kTopK, kWarpsPerRank, kUsePDL, kMode - 11>, q);
     }
   }
 };

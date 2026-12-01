@@ -54,6 +54,8 @@ def _jit_fused_tma_module(
                 ("run", f"AttnResFusedTmaKernel<{args}>::run"),
                 ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
                 ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
+                # F2' (SGLANG_K3_SP_AG_MXFP8): fused direct AG with the MXFP8 epilogue.
+                ("run_direct_ag_mx", f"AttnResFusedTmaKernel<{args}>::run_direct_ag_mx"),
             ],
             extra_cuda_cflags=["-O3", "--use_fast_math"],
         )

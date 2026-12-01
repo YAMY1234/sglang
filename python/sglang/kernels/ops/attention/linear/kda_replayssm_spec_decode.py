@@ -385,6 +385,34 @@ def commit_kda_replayssm_spec(
     )
 
 
+# K31HT_KDA_FOLD=f6 (wkda port (A), default off; read once at import; decode, with SGLANG_OPT_KDA_PENDING_FOLD=0): the all-layer
+# commit fold below runs the F6 CUDA fold (k31ht_kda_fold_f6.py / .cu next to this file), bit-identical to this file's Triton fold
+# and to the FAST_FOLD row fold. It engages at ring length 8 (the ring bounds the accepted window to F6's 8 tokens); any other
+# ring, an unsupported layout or a first call under CUDA graph capture runs the served fold (F6 logs the reason once).
+import os as _k31ht_fold_os
+
+_K31HT_FOLD_F6 = _k31ht_fold_os.environ.get("K31HT_KDA_FOLD", "0").strip() == "f6"
+_K31HT_FOLD_FORM = "f6"  # the F6 form the word runs (the unit's must-fail plant swaps in another form)
+
+
+def _k31ht_fold_f6(
+    st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads, tidx, tstep, l2norm, null_id
+) -> bool:
+    """Launch the F6 fold on the current stream and return True; False = the caller runs its own fold."""
+    if ring_len != 8:
+        _log_once(
+            "k31ht_fold_ring",
+            "KDA fold F6 declined (served fold runs): ring length %d (the F6 hook runs ring 8)",
+            ring_len,
+        )
+        return False
+    from sglang.kernels.ops.attention.linear.k31ht_kda_fold_f6 import try_fold_f6
+
+    return try_fold_f6(
+        _K31HT_FOLD_FORM, st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads, tidx, tstep, l2norm, null_id, None, 16
+    )
+
+
 def commit_kda_replayssm_spec_all_layers(
     checkpoint_state: torch.Tensor,  # [num_layers, num_slots, HV, V, K] fp32, in place
     rawv_cache: torch.Tensor,  # [num_layers, num_slots, HV, L, V]
@@ -409,6 +437,22 @@ def commit_kda_replayssm_spec_all_layers(
     the same per-slot recurrent replay. ssm_state_indices / accept_lens / track
     are per-request and shared across layers.
     """
+    if _K31HT_FOLD_F6 and _k31ht_fold_f6(
+        checkpoint_state,
+        rawv_cache,
+        rawk_cache,
+        gk_cache,
+        beta_cache,
+        ssm_state_indices,
+        accept_lens,
+        max_cache_len,
+        num_k_heads,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        use_qk_l2norm_in_kernel,
+        null_block_id,
+    ):
+        return
     if use_qk_l2norm_in_kernel and _fast_fold_eligible(
         checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache
     ):
@@ -480,6 +524,20 @@ def commit_kda_replayssm_spec_all_layers(
     )
 
 
+# K31HT_CONV_C4 (default off; read once at import): the conv accept-rollback in commit_kda_replayssm_after_verify runs one CUDA copy
+# kernel a (request, layer) (kernels/ops/mamba/k31ht_conv_c4.py / .cu), bit-identical to fused_conv_window_scatter_with_mask; every
+# call it cannot take (another entry size, layout or device, a first call under CUDA graph capture) runs that function.
+import os as _k31ht_c4_os
+
+_K31HT_CONV_C4 = _k31ht_c4_os.environ.get("K31HT_CONV_C4", "0").strip() == "1"
+
+
+def _k31ht_conv_c4_wrap(fn):
+    from sglang.kernels.ops.mamba.k31ht_conv_c4 import wrap
+
+    return wrap(fn)
+
+
 def commit_kda_replayssm_after_verify(
     *,
     spec_state,  # MambaPool.SpeculativeState (all layers)
@@ -507,6 +565,11 @@ def commit_kda_replayssm_after_verify(
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
     )
+
+    if _K31HT_CONV_C4:
+        fused_conv_window_scatter_with_mask = _k31ht_conv_c4_wrap(
+            fused_conv_window_scatter_with_mask
+        )
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]

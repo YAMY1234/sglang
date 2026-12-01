@@ -50,6 +50,10 @@ from sglang.srt.layers.cp.interleave import (
     cp_sequence_to_interleave_order,
     is_interleave_extend,
 )
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_model_inputs,
@@ -2945,7 +2949,7 @@ class KimiK3DeltaAttention(nn.Module):
                 self._basisb_bfao
                 and self._bfa_alt_stream is not None
                 and get_is_capture_mode()
-                and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
+                and 0 < _input_rows(hidden_states) <= self._bfa_bs_limit
             ):
                 alt = self._bfa_alt_stream
                 cur = torch.cuda.current_stream()
@@ -2976,8 +2980,17 @@ class KimiK3DeltaAttention(nn.Module):
     ) -> torch.Tensor:
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        if _is_mxfp8_input(hidden_states):
+            # F2' (SGLANG_K3_SP_AG_MXFP8): the gathered input arrived as MXFP8;
+            # only the in-proj linears read it. The fused gather never runs on
+            # interleaved CP rows.
+            assert not is_interleave_extend(forward_batch)
+            gathered_rows = _input_rows(hidden_states)
+        else:
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -3350,6 +3363,62 @@ def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
     )
 
 
+def _input_rows(x) -> int:
+    """Rows of an attention input: a tensor, or F2's Mxfp8SwizzledInput."""
+    return x.data.shape[0] if _is_mxfp8_input(x) else x.shape[0]
+
+
+def _is_mxfp8_input(x) -> bool:
+    """F2' (SGLANG_K3_SP_AG_MXFP8): the attention input arrived as MXFP8."""
+    return isinstance(x, Mxfp8SwizzledInput)
+
+
+def _layer_gathers_mxfp8(layer, config, layer_idx, sp_collective: bool) -> bool:
+    """F2' (SGLANG_K3_SP_AG_MXFP8): whether this layer's fused attention read
+    + all-gather may hand its attention the input as MXFP8. Only a KDA layer
+    qualifies whose sole readers of that input are the three basis-B MXFP8
+    in-proj linears (q/k/v/g, b, f_a) on a FlashInfer backend that takes
+    128x4-swizzled scales; the gather still falls back to BF16 per batch."""
+    if not (
+        envs.SGLANG_K3_SP_AG_MXFP8.get()
+        and envs.SGLANG_K3_SP_ATTN_RES.get()
+        and sp_collective
+        and layer._sp_moe
+        and config.is_kda_layer(layer_idx)
+    ):
+        return False
+    attn = layer.self_attn
+    takes = bool(
+        attn.use_full_rank_gate
+        and attn._basisb_bfao
+        and not _is_hip
+        and not _is_npu
+        and all(
+            accepts_mxfp8_swizzled_input(linear)
+            for linear in (attn.fused_qkvg_proj, attn.b_proj, attn.f_a_proj)
+        )
+    )
+    if not takes and not _F2_DECLINE_LOGGED[0]:
+        _F2_DECLINE_LOGGED[0] = True
+        logger.info(
+            "K3 SP F2' MXFP8 gather declined on KDA layer %d: full_rank_gate=%s "
+            "basisb_bfao=%s mxfp8_inputs=%s",
+            layer_idx,
+            attn.use_full_rank_gate,
+            attn._basisb_bfao,
+            [
+                accepts_mxfp8_swizzled_input(getattr(attn, name, None))
+                for name in ("fused_qkvg_proj", "b_proj", "f_a_proj")
+            ]
+            if attn.use_full_rank_gate
+            else "no full-rank gate",
+        )
+    return takes
+
+
+_F2_DECLINE_LOGGED = [False]
+
+
 def _shards_moe_rows() -> bool:
     """Whether an MoE layer runs on its attention-TP token shard (SP-MoE): an
     EP a2a backend with attention TP."""
@@ -3366,6 +3435,63 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
         and config.attn_res_block_size is not None
         and k3_ar_fusion.enabled()
     )
+
+
+_CAPTURE_GATHER_CHECKS = [0]
+_CAPTURE_GATHER_DECLINE_LOGGED = [False]
+
+
+def _check_capture_gather(
+    shard: torch.Tensor, gathered: torch.Tensor, width: int
+) -> None:
+    """SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK: compare with the per-capture NCCL
+    gathers on the first eager calls (warmup); never inside a graph capture.
+    Every rank of the attention-TP group reaches it the same number of times."""
+    if (
+        not envs.SGLANG_K31_DFLASH_CAPTURE_GATHER_CHECK.get()
+        or torch.cuda.is_current_stream_capturing()
+        or _CAPTURE_GATHER_CHECKS[0] >= 8
+    ):
+        return
+    _CAPTURE_GATHER_CHECKS[0] += 1
+    group = get_parallel().attn_tp_group
+    reference = torch.cat(
+        [
+            group.all_gather(shard[:, c : c + width].contiguous(), dim=0)
+            for c in range(0, shard.shape[-1], width)
+        ],
+        dim=-1,
+    )
+    logger.info(
+        "K31 DFLASH capture gather check: rows=%d width=%d value_equal=%s "
+        "bytes_equal=%s abs_sum=%.6g",
+        gathered.shape[0],
+        gathered.shape[-1],
+        torch.equal(reference, gathered),
+        torch.equal(reference.view(torch.int16), gathered.view(torch.int16)),
+        float(reference.float().abs().sum()),
+    )
+
+
+def _gather_packed_captures(
+    shard: torch.Tensor, forward_batch: ForwardBatch, width: int
+) -> torch.Tensor:
+    """Mode 2: one all-gather of every capture's shard rows ([rows/tp, K*H]);
+    row block r holds rank r's rows of all K captures, the same bytes the
+    per-capture gathers pack."""
+    group = get_parallel().attn_tp_group
+    shape = (shard.shape[0] * group.world_size, shard.shape[-1])
+    out = forward_batch.aux_hidden_states_buffer
+    if out is None:
+        out = shard.new_empty(shape)
+    elif tuple(out.shape) != shape or out.dtype != shard.dtype:
+        raise ValueError(
+            f"aux hidden output buffer is {tuple(out.shape)} {out.dtype}, "
+            f"gathered captures need {shape} {shard.dtype}"
+        )
+    group.all_gather_into_tensor(out, shard)
+    _check_capture_gather(shard, out, width)
+    return out
 
 
 def _carries_bank_slices(config: KimiLinearConfig) -> bool:
@@ -3613,6 +3739,12 @@ class KimiK3DecoderLayer(nn.Module):
                 and sp_collective
                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
                 reads_slices=_carries_bank_slices(config),
+                **(
+                    {"gathers_mxfp8": True}
+                    if envs.SGLANG_K3_SP_AG_MXFP8.get()
+                    and _layer_gathers_mxfp8(self, config, layer_idx, sp_collective)
+                    else {}
+                ),
             ).residual_ops()
         attn, ffn = _stage_facts(
             config, layer_idx, sp_collective=sp_collective, bank=bank
@@ -3646,6 +3778,11 @@ class KimiK3DecoderLayer(nn.Module):
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models).
         if forward_batch.forward_mode.is_idle():
+            if _is_mxfp8_input(hidden_states):
+                # F2': the pass-through keeps the BF16 input's shape.
+                return hidden_states.data.new_zeros(
+                    hidden_states.data.shape, dtype=torch.bfloat16
+                )
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the
@@ -3878,8 +4015,16 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
 
         packs_aux = self.packs_aux_hidden_states
+        # Captures on the sharded bank: gather mode (0 = per-capture NCCL).
+        gather_mode = (
+            envs.SGLANG_K31_DFLASH_CAPTURE_GATHER.get()
+            if packs_aux and self.carries_bank_slices
+            else 0
+        )
         aux_hidden_states: AuxHiddenStateAccumulator = (
-            AuxHiddenStatePacker.for_batch(
+            AuxHiddenStatePacker(len(self.dspark_layers_to_capture))
+            if gather_mode == 2
+            else AuxHiddenStatePacker.for_batch(
                 forward_batch, len(self.dspark_layers_to_capture)
             )
             if packs_aux
@@ -3922,7 +4067,9 @@ class KimiK3LinearModel(nn.Module):
                 and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
             ):
                 aux_hidden_states.append(
-                    self._dspark_capture_stream(i, hidden_states, forward_batch)
+                    self._dspark_capture_stream(
+                        i, hidden_states, forward_batch, gather_mode=gather_mode
+                    )
                 )
         k3_sp_rs_overlap.check_consumed()
 
@@ -3957,7 +4104,12 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.close()
 
         if packs_aux:
-            return hidden_states, aux_hidden_states.finalize()
+            packed = aux_hidden_states.finalize()
+            if gather_mode == 2:
+                packed = _gather_packed_captures(
+                    packed, forward_batch, self.config.hidden_size
+                )
+            return hidden_states, packed
         if self.dspark_layers_to_capture is not None:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -3987,6 +4139,7 @@ class KimiK3LinearModel(nn.Module):
         layer_idx: int,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        gather_mode: int = 0,
     ) -> torch.Tensor:
         """Stream value after `layer_idx` on the bank path: the pre-norm
         mixture its next consumer would compute (next layer's attention side;
@@ -4014,9 +4167,32 @@ class KimiK3LinearModel(nn.Module):
         )
         # Only the mixture is needed by the draft. Keep the bank sharded and
         # return owned storage so a later layer's gather cannot overwrite it.
-        if rows is not None:
-            return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
-        return mixed
+        if gather_mode == 2:
+            if rows is not None:
+                return mixed
+            # Full rows are the same on every rank: keep this rank's block so the
+            # single packed gather rebuilds them.
+            group = get_parallel().attn_tp_group
+            shard = mixed.shape[0] // group.world_size
+            assert shard * group.world_size == mixed.shape[0], mixed.shape
+            return mixed[group.rank_in_group * shard : (group.rank_in_group + 1) * shard]
+        if rows is None:
+            return mixed
+        if gather_mode == 1:
+            # K3's SP all-gather may return its reused symmetric buffer: only a
+            # packer, which copies the value before the next layer, takes it.
+            gathered = k3_sp_collective.all_gather(mixed)
+            if gathered is not None:
+                _check_capture_gather(mixed, gathered, mixed.shape[-1])
+                return gathered
+            if not _CAPTURE_GATHER_DECLINE_LOGGED[0]:
+                _CAPTURE_GATHER_DECLINE_LOGGED[0] = True
+                logger.info(
+                    "K31 DFLASH capture gather mode 1 declined (NCCL): shape=%s dtype=%s",
+                    tuple(mixed.shape),
+                    mixed.dtype,
+                )
+        return get_parallel().attn_tp_group.all_gather(mixed, dim=0)
 
 
 class KimiK3LinearForCausalLM(nn.Module):

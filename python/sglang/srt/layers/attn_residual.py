@@ -593,8 +593,11 @@ class AttnResidual:
         out_norm: RMSNorm,
         rows: slice,
         write: bool = False,
+        mxfp8: bool = False,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-        """Fuse a local aggregation point and the following row all-gather."""
+        """Fuse a local aggregation point and the following row all-gather.
+        With ``mxfp8`` (F2', SGLANG_K3_SP_AG_MXFP8) the gathered rows come back as
+        Mxfp8SwizzledInput when the MXFP8 form takes the batch, else in BF16."""
         nvb = self.num_valid_blocks
         if nvb == 0:
             return None
@@ -606,6 +609,20 @@ class AttnResidual:
         assert score_norm.variance_epsilon == out_norm.variance_epsilon
         from sglang.srt.layers.communication import k3_sp_collective
 
+        if mxfp8:
+            gathered = k3_sp_collective.attn_res_all_gather_mxfp8(
+                prefix,
+                bank,
+                cw,
+                out_norm.weight,
+                nvb,
+                score_norm.variance_epsilon,
+                write_prefix=write,
+            )
+            if gathered is not None:
+                if write:
+                    self._count_write(rows)
+                return gathered, prefix
         normed = k3_sp_collective.attn_res_all_gather(
             prefix,
             bank,

@@ -171,3 +171,85 @@ def attn_res_fused_pull_rs(
         *_tuning(nvb, prefix_out.shape[0]),
     )
     return out, prefix_out
+
+
+@register_custom_op(mutates_args=["bank", "out_q", "out_sf"])
+def _attn_res_fused_direct_ag_mxfp8_op(
+    world_size: int,
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out_q: torch.Tensor,
+    out_sf: torch.Tensor,
+    nvb: int,
+    eps: float,
+    data_mc_ptr: int,
+    sf_mc_ptr: int,
+    max_blocks: int,
+    write_prefix: bool,
+    chunk_rows: int,
+    occupancy: int,
+    consumer_regs: int,
+) -> None:
+    _jit_fused_tma_module(chunk_rows, occupancy, consumer_regs).run_direct_ag_mx(
+        _COMM_MAP[world_size],
+        prefix_sum,
+        bank,
+        cw,
+        ow,
+        out_q,
+        out_sf,
+        nvb,
+        eps,
+        data_mc_ptr,
+        sf_mc_ptr,
+        max_blocks,
+        write_prefix,
+        1,
+    )
+
+
+def attn_res_fused_direct_ag_mxfp8(
+    world_size: int,
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out_q: torch.Tensor,
+    out_sf: torch.Tensor,
+    nvb: int,
+    eps: float,
+    *,
+    data_mc_ptr: int,
+    sf_mc_ptr: int,
+    max_blocks: int = 128,
+    write_prefix: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """F2': attn_res_fused_direct_ag whose epilogue casts each normalized row to MXFP8 (bit-exact with flashinfer
+    mxfp8_quantize(backend="cute-dsl", 128x4 swizzled scales, alignment 32) on the BF16 rows the stock op gathers) and multicasts
+    7,168 FP8 bytes + 224 scale bytes a row instead of 14,336 BF16 bytes.
+
+    out_q  : [world * T, 7168] uint8 view of a symmetric region (FP8 E4M3 data), multicast base data_mc_ptr
+    out_sf : [ceil(world * T / 128) * 128 * 224] uint8 view of a symmetric region (swizzled E8M0), multicast base sf_mc_ptr;
+             padding rows are never written (the GEMM reads rows < M only).
+    Returns (q, sf) as the MXFP8 linear's input_scale path takes them: (out_q.view(float8_e4m3fn), out_sf).
+    Direct (barrier) form only: the push all-gather's Lamport +0 sentinel is not safe for FP8 / E8M0 bytes.
+    """
+    _attn_res_fused_direct_ag_mxfp8_op(
+        world_size,
+        prefix_sum,
+        bank,
+        cw,
+        ow,
+        out_q,
+        out_sf,
+        nvb,
+        eps,
+        data_mc_ptr,
+        sf_mc_ptr,
+        max_blocks,
+        write_prefix,
+        *_tuning(nvb, prefix_sum.shape[0]),
+    )
+    return out_q.view(torch.float8_e4m3fn), out_sf
