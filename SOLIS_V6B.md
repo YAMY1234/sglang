@@ -12,7 +12,7 @@ Labels such as K21 or S11 are the campaign's work-item IDs. They are used in the
 All three points ran on one VR200 node in the same 1-hour window, one single-GPU server each. The fourth GPU carried a background load.
 
 - Benchmark: AgentX (InferenceX agentic-coding traces, aiperf client), `DURATION=3600`.
-- Acceptance was real: no synthetic-acceptance env was set, and the mean accept length was about 2.32 at 3 draft steps / 4 draft tokens. An InferenceX submission would instead inject the golden AL through the srt driver.
+- **These are real-acceptance runs.** No synthetic-acceptance env was set (NEXTN, 3 steps, 4 draft tokens); the measured mean accept length was 2.32. A counted InferenceX throughput run must use synthetic acceptance at the golden AL instead (Check 11); see [Compliant counted configuration](#compliant-counted-configuration). The golden AL for this setup is also 2.32.
 - Host memory: each worker step was capped at 336,378 MiB, the per-GPU share of node memory under InferenceX #4754. This cap covers the HiCache host KV, the host Mamba pool, the pinned PLE table and the process itself.
 
 | CONC | tok/s/GPU | P90 interactivity (tok/s/user) | TTFT p90 (s) | E2E-norm p90 | mean decode batch | mean AL | requests completed / sent | errors |
@@ -27,9 +27,24 @@ Caveats:
 - The "requests completed / sent" gap is requests still queued or running at the cutoff. No request failed.
 - These are not an official InferenceX submission.
 
+## Compliant counted configuration
+
+InferenceX Check 11 requires synthetic acceptance at the golden AL for throughput runs. The drafter still runs at full fidelity. For a counted run, add these three env vars to the worker:
+
+```bash
+export SGLANG_SIMULATE_ACC_LEN=2.32
+export SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+```
+
+- **Where 2.32 comes from.** `python -m infx.golden_al_distribution lookup qwen3.8next nextn 3` (same result for `mtp`) on SemiAnalysisAI/InferenceX `main` @ `8cda79a1` (2026-12-01) returns curve `qwen3.8-flash-next-fp8__mtp__native__default-default`, thinking_on, 3 tokens, AL **2.32**.
+- **Why that curve.** V6b serves NEXTN with the native MTP head, 3 steps, the default draft sampler and standard verification, with thinking on. The golden value equals the mean AL measured in the real-acceptance runs.
+- **Do not hard-code these in a recipe.** The InferenceX srt driver injects them from the curve (`infx/srt_slurm/synthetic_acceptance.py`). Set them by hand only for local runs.
+- **These vars were not set in the measured run.** Its numbers above are real-acceptance results.
+
 ## Not in this branch
 
-- **One internal change** used in the measured run: 3 override files and 1 env var. It is not public. Without it, that code path behaves as in a89019e.
+- **K26.** This branch is V6b minus K26. K26 is an internal fix used in the measured run (3 override files and 1 env var). It is not on this branch, is delivered separately and is not public. Without it, that code path behaves as in a89019e.
 - **Benchmark harness mounts**: runner, client, caches and logs. They do not change the server.
 - **AOT assets** mounted over `/opt/q38-runtime/aot`. Their cubins and manifests are byte-identical to the ones already in the a89019e image; only 3 compile logs differ. There is nothing to carry over.
 - No V6b override targets a file outside the SGLang tree (plugin dirs, site-packages or scripts), so this branch has no `solis_overrides/` directory.
@@ -107,7 +122,7 @@ The worker env is the recipe env, with the V6b env below applied on top. The lau
 
 ### V6b env (62 vars, grouped by component)
 
-One more internal env var was set in the measured run. It belongs to the internal change above and is omitted here.
+The measured run also set one K26 env var. It is internal and omitted here (see Not in this branch).
 
 ```bash
 # KC
@@ -339,6 +354,22 @@ This branch holds 54 files in 3 commits (kernels / scheduling / capacity) on top
 | C6 | capacity | Host-pool reserve margin and host-memory log; host Mamba pool 50 GB | `srt/mem_cache/pool_host/base.py` | `SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB=5`<br>`SGLANG_HICACHE_HOST_MEMORY_LOG_S=60`<br>`SGLANG_HICACHE_MAMBA_SIZE_GB=50`<br>arg `--hicache-size 285` | solis/ple-compress |
 | C6b | capacity | Lossless PLE pair compression of the pinned PLE table | `kernels/jit/csrc/elementwise/qwen4_ple_codec.cuh`<br>`kernels/ops/embeddings/qwen4_ple_codec.py`<br>`srt/models/qwen4_exp_ple_codec.py` | `SGLANG_PLE_COMPRESS=1`<br>`SGLANG_PLE_COMPRESS_WARPS=8` | solis/ple-compress |
 | K14+C6b | capacity | Model file: K14 draft-path changes plus the 14-line PLE codec hooks | `srt/models/qwen4_exp.py` | - | solis/k-draft (K14 proto3 model) + solis/ple-compress hooks (14 lines) |
+
+## Boot check (2026-12-01)
+
+A server was started from this branch's 54 files, without K26, on the a89019e image. It used the args and env above with `--hicache-size 100`, which was smaller for the check.
+
+- It came up in about 12 minutes.
+- It logged the same feature lines as the measured run:
+  - K39 die-local MoE engaged, with expert weights split over 2 LDs.
+  - K37 HC boundary (variant 3114).
+  - PLE compression, 47.68 GiB to 40.57 GiB.
+  - Rust TreeCore loaded with sha256 `f838581f`.
+  - HiCache compressed host pool.
+  - Weight-load memory equal to the measured run.
+- It answered an arithmetic prompt and a 26.5K-token passkey prompt correctly.
+
+This was a boot and smoke check. It was not a throughput run.
 
 ## Verify
 
