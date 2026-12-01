@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import heapq
+import os
+from collections import deque
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
@@ -43,6 +45,51 @@ if TYPE_CHECKING:
         NodeId,
         UnifiedTreeNode,
     )
+
+
+# Default off: SGLANG_S11_WRITE_BACK_INDEX_STREAM (cache_controller.py). A write-back's index
+# preparation then runs on the transfer engine's index stream, which is not ordered after the
+# stream that produced the victims' Full device values (a clone on the schedule stream, queued
+# behind the in-flight forward). Every Full value the tree stores gets a sequence number whose
+# event, recorded right after the clone on its stream, says whether the value exists yet.
+S11_VALUE_EVENTS = os.environ.get(
+    "SGLANG_S11_WRITE_BACK_INDEX_STREAM", ""
+).strip().lower() in ("1", "true", "yes", "y")
+_s11_seq = 0
+_s11_done = 0  # every tag up to this one has a completed event
+_s11_pending: deque = deque()  # (seq, event) of the later tags, in order
+
+
+def _s11_reap() -> None:
+    global _s11_done
+    while _s11_pending and _s11_pending[0][1].query():
+        _s11_done = _s11_pending.popleft()[0]
+
+
+def s11_note_value(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Tag a Full device value just produced on the current stream."""
+    if not S11_VALUE_EVENTS or value is None or not value.is_cuda:
+        return value
+    global _s11_seq
+    _s11_reap()
+    _s11_seq += 1
+    event = torch.cuda.Event()
+    event.record()
+    _s11_pending.append((_s11_seq, event))
+    value._s11_seq = _s11_seq
+    return value
+
+
+def s11_value_wait(value: torch.Tensor):
+    """``None`` when the value exists on the device, the event to wait on when its producer is
+    still queued, ``False`` when the value carries no tag (producer unknown)."""
+    seq = getattr(value, "_s11_seq", None)
+    if seq is None:
+        return False
+    _s11_reap()
+    if seq <= _s11_done:
+        return None
+    return _s11_pending[seq - _s11_pending[0][0]][1]
 
 
 class FullComponent(TreeComponent):
@@ -161,8 +208,10 @@ class FullComponent(TreeComponent):
         assert new_parent.component_data[ct].session_ids is None
         split_len = len(new_parent.key)
         if child_cd.value is not None:
-            new_parent.component_data[ct].value = child_cd.value[:split_len].clone()
-            child_cd.value = child_cd.value[split_len:].clone()
+            new_parent.component_data[ct].value = s11_note_value(
+                child_cd.value[:split_len].clone()
+            )
+            child_cd.value = s11_note_value(child_cd.value[split_len:].clone())
         if child_cd.host_value is not None:
             new_parent.component_data[ct].host_value = child_cd.host_value[
                 :split_len
@@ -464,7 +513,9 @@ class FullComponent(TreeComponent):
             for n in loaded:
                 cd = n.component_data[ct]
                 n_len = len(cd.host_value)
-                cd.value = device_indices[offset : offset + n_len].clone()
+                cd.value = s11_note_value(
+                    device_indices[offset : offset + n_len].clone()
+                )
                 offset += n_len
                 # Full uses leaf sets, not LRU. A value materialized under
                 # lock is protected; the last release moves it to evictable.

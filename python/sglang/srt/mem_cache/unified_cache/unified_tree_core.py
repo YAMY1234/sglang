@@ -67,6 +67,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     TreeComponent,
     get_and_increase_time_counter,
 )
+from sglang.srt.mem_cache.unified_cache.components.full import s11_note_value
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -1611,7 +1612,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # rotation, so stamping the inserting request's base keeps every node
         # on a root path carrying the same base.
         new_node.rotation_base = rotation_base
-        new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
+        new_node.component_data[BASE_COMPONENT_TYPE].value = s11_note_value(
+            value.clone()
+        )
         parent.children[key.child_key(self.page_size)] = new_node
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += self.components_by_type[
             BASE_COMPONENT_TYPE
@@ -1635,7 +1638,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         cd = node.component_data[ct]
         assert cd.value is None
-        cd.value = fresh_value.clone()
+        cd.value = s11_note_value(fresh_value.clone())
         n = self.components_by_type[ct].reclaimable_value_len(node)
         if cd.lock_ref > 0:
             self.component_protected_size_[ct] += n
