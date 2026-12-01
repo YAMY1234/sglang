@@ -11,7 +11,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache import write_back_order
-from sglang.srt.mem_cache.pool_host import slot_state_copy
+from sglang.srt.mem_cache.pool_host import mamba_host_8bit, slot_state_copy
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_budget_bytes,
@@ -86,6 +86,9 @@ class MambaPoolHost(HostKVCache):
     # Set by the cache controller (SGLANG_HICACHE_LOAD_BACK_DEVICE_ORDERED) when this pool's first
     # layer is transfer layer 0, so the side-state load is queued before every load event.
     slot_state_load_on_stream: bool = False
+    # SGLANG_HICACHE_MAMBA_HOST_8BIT: the host temporal buffer holds packed 8-bit bytes per
+    # layer and device_temporal_state_shape keeps the device state's shape.
+    host_8bit: bool = False
 
     def __init__(
         self,
@@ -162,6 +165,15 @@ class MambaPoolHost(HostKVCache):
         self.conv_dtype = self.buffer_info.conv[0].dtype
         self.temporal_dtype = self.buffer_info.temporal.dtype
         self.dtype = self.conv_dtype
+        if mamba_host_8bit.ENABLED and self.temporal_state_elem_size > 0:
+            assert _is_cuda, "SGLANG_HICACHE_MAMBA_HOST_8BIT needs CUDA"
+            self.host_8bit = True
+            self.device_temporal_state_shape = tuple(self.temporal_state_shape)
+            self.temporal_state_shape = (
+                mamba_host_8bit.packed_bytes(self.device_temporal_state_shape),
+            )
+            self.temporal_state_elem_size = self.temporal_state_shape[0]
+            self.temporal_dtype = torch.uint8
         # Registered side states share the checkpoint slot with conv/temporal,
         # so a host round trip that skips them leaves the previous occupant's rows.
         self.slot_state_device_tensors = [
@@ -204,6 +216,13 @@ class MambaPoolHost(HostKVCache):
             self.size,
             self.layout,
         )
+        if self.host_8bit:
+            logger.info(
+                "HiCache Mamba host states in 8 bit (SGLANG_HICACHE_MAMBA_HOST_8BIT): "
+                "%d bytes per state, %.2f states per GB.",
+                self.size_per_token,
+                1e9 / self.size_per_token,
+            )
 
         self.temporal_device_ptrs = torch.tensor(
             [layer.data_ptr() for layer in self.temporal_device_layers],
@@ -761,7 +780,15 @@ class MambaPoolHost(HostKVCache):
                         )
             else:
                 # no ssm state on conv-only models: nothing to transfer
-                if self.temporal_state_elem_size > 0:
+                if self.host_8bit:
+                    self._load_temporal_8bit(
+                        temporal_layers[layer_id],
+                        host_indices,
+                        device_indices,
+                        layer_id,
+                        io_backend,
+                    )
+                elif self.temporal_state_elem_size > 0:
                     self._copy_tensor_pf_lf(
                         src=self.temporal_buffer,
                         dst=temporal_layers[layer_id],
@@ -818,7 +845,11 @@ class MambaPoolHost(HostKVCache):
                 # Convert once here rather than per conv/temporal tensor.
                 host_indices = host_indices.to(device_indices.device, non_blocking=True)
             # no ssm state on conv-only models: a 0-size batched memcpy errors
-            if self.temporal_state_elem_size > 0:
+            if self.host_8bit:
+                self._backup_temporal_8bit(
+                    temporal_layers, host_indices, device_indices, io_backend
+                )
+            elif self.temporal_state_elem_size > 0:
                 self._copy_tensor_all_layers_lf_pf(
                     src_layers=temporal_layers,
                     dst=self.temporal_buffer,
@@ -860,6 +891,71 @@ class MambaPoolHost(HostKVCache):
                         io_backend,
                     )
         self._transfer_slot_states(host_indices, device_indices, to_device=False)
+
+    def _backup_temporal_8bit(
+        self, temporal_layers, host_indices, device_indices, io_backend
+    ):
+        if device_indices.numel() == 0:
+            return
+        device = temporal_layers[0].device
+        device_indices = device_indices.to(device)
+        packed = torch.empty(
+            (
+                self.num_mamba_layers,
+                device_indices.numel(),
+                self.temporal_state_elem_size,
+            ),
+            dtype=torch.uint8,
+            device=device,
+        )
+        for layer_id in range(self.num_mamba_layers):
+            mamba_host_8bit.quantize_into(
+                temporal_layers[layer_id].index_select(0, device_indices),
+                packed[layer_id],
+            )
+        # Layer pointers computed on the device: no host round trip.
+        packed_ptrs = (
+            torch.arange(self.num_mamba_layers, dtype=torch.int64, device=device)
+            * packed.stride(0)
+            + packed.data_ptr()
+        ).view(torch.uint64)
+        self._copy_tensor_all_layers_lf_pf(
+            src_layers=packed,
+            dst=self.temporal_buffer,
+            src_indices=torch.arange(packed.shape[1], device=device),
+            dst_indices=host_indices,
+            num_layers=self.num_mamba_layers,
+            io_backend=io_backend,
+            src_ptrs=packed_ptrs,
+        )
+
+    def _load_temporal_8bit(
+        self, dst, host_indices, device_indices, layer_id, io_backend
+    ):
+        if device_indices.numel() == 0:
+            return
+        device_indices = device_indices.to(dst.device)
+        packed = torch.empty(
+            (device_indices.numel(), self.temporal_state_elem_size),
+            dtype=torch.uint8,
+            device=dst.device,
+        )
+        self._copy_tensor_pf_lf(
+            src=self.temporal_buffer,
+            dst=packed,
+            src_indices=host_indices,
+            dst_indices=torch.arange(packed.shape[0], device=dst.device),
+            layer_id=layer_id,
+            num_layers=self.num_mamba_layers,
+            io_backend=io_backend,
+        )
+        dst.index_copy_(
+            0,
+            device_indices,
+            mamba_host_8bit.dequantize(
+                packed, self.device_temporal_state_shape, dst.dtype
+            ),
+        )
 
     def _transfer_slot_states(self, host_indices, device_indices, *, to_device):
         """Copy the registered side-state rows for these slots, one leg or the
