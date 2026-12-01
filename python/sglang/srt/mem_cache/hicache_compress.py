@@ -65,7 +65,7 @@ KV_ENABLED = "kv" in POOLS
 IDX_ENABLED = "idx" in POOLS
 SLOT_KV = float(os.environ.get(SLOT_KV_ENV, "") or 0.795)
 SLOT_IDX = float(os.environ.get(SLOT_IDX_ENV, "") or 0.823)
-TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 4096)
+TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 16384)  # 4096 refused large batched-eviction allocs (C4b ev3)
 ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next prefill waits on the write)
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
 RUNTIME = os.environ.get(TABLES_ENV, "") == RUNTIME_TABLES
