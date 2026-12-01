@@ -342,6 +342,22 @@ class TestZstdHostPool(CustomTestCase):
         self.assertEqual(pool.stats["load_ring_hits"] - hits, 60)
         self._assert_loaded(pool, cold[:60], ring, ref)
 
+    def test_a_ready_hit_is_evicted_last(self):
+        for check in ("load_ready", "prefetch"):
+            with self.subTest(check=check):
+                pool = self._pool()
+                pages = []
+                for _ in range(8):
+                    pages += self._write(pool, DEVICE_PAGES, {})
+                self._drain(pool)
+                pages = np.array(pages)
+                in_ring = pages[pool._page_in_ring(pages)]
+                oldest = in_ring[np.argsort(pool.ring_used[pool.page_ring[in_ring]])][:16]
+                self.assertTrue(getattr(pool, check)(oldest))
+                # the next write-back takes the least recently used ring pages
+                self._write(pool, DEVICE_PAGES, {})
+                self.assertTrue(pool._page_in_ring(oldest).all())
+
     def test_load_ready_defers_until_the_hit_is_in_the_ring(self):
         pool = self._pool()
         ref = {}

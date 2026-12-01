@@ -676,15 +676,17 @@ class MHATokenToKVPoolZstdHost(MHATokenToKVPoolHost):
             need = pages[(self.page_state[pages] == COMPRESSED) & ~in_ring]
             held = self.page_ring[pages[in_ring]]
             if not len(need) and not (self.ring_state[held] == FILLING).any():
+                # admitted next: until prepare_load pins them, write-backs evict others first
+                self._touch(held)
                 return True
             self._prefetch(need, held)
             return False
 
     def _prefetch(self, need: np.ndarray, held: np.ndarray) -> bool:
+        # the hit's own ring pages become the most recent, so fills and writes evict others first
+        self._touch(held)
         if not len(need):
             return True
-        # the hit's own ring pages become the most recent, so the fill evicts others first
-        self._touch(held)
         cand = self._reusable()
         n = min(
             len(need),
