@@ -532,6 +532,18 @@ def test_qsa_multi_group_ring_keeps_pending_members_under_speculation(draft_toke
     req_pool = torch.arange(1, num_requests + 1, dtype=torch.int32)
     ring = torch.full(((num_requests + 1) * ring_size,), -1, dtype=torch.int64)
     committed = torch.tensor([61, 66, 71])
+    rows = torch.arange(num_requests).repeat_interleave(committed)
+    positions = torch.cat([torch.arange(int(n)) for n in committed])
+    prefill_slots = build_pending_ring_slots(
+        token_to_batch_idx=torch.arange(rows.numel(), dtype=torch.int32),
+        req_pool_indices=req_pool[rows],
+        sequence_lengths=committed[rows].to(torch.int32),
+        logical_positions=positions,
+        compress_ratio=ratio,
+        ring_size=ring_size,
+        is_extend=True,
+    )
+    ring[prefill_slots] = positions
     for _ in range(200):
         rows = torch.arange(num_requests).repeat_interleave(draft_tokens)
         positions = committed[rows] + torch.arange(draft_tokens).repeat(num_requests)
