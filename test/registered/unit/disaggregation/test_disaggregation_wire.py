@@ -1284,6 +1284,77 @@ class TestQwen4StateWire(unittest.TestCase):
             np.array([7], dtype=np.int32),
         )
 
+    def test_qsa_retraction_rebuilds_request_ring_instead_of_partial_backup(self):
+        from sglang.srt.mem_cache.common import backup_kv_cache
+
+        pool = self._qsa_pool(24)
+        pool.device = "cpu"
+        allocator = SimpleNamespace(state=None, get_kvcache=lambda: pool)
+        for resumable in (True, False):
+            for backend in ("cpu_tensor", "host_pool"):
+                with self.subTest(resumable=resumable, backend=backend):
+                    req = SimpleNamespace(
+                        resumable_by_rebootstrap=resumable,
+                        kv=ReqKvInfo(req_pool_idx=2),
+                    )
+                    # No host cache is available: a partial KV-only backup must
+                    # not make this request resumable with a stale pending ring.
+                    self.assertEqual(
+                        backup_kv_cache(req, None, None, allocator, backend), resumable
+                    )
+                    self.assertIsNone(req.kv.retraction_backup)
+
+    def test_mori_qsa_compressed_dtype_transfer_preserves_request_rows(self):
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        for src_rows, dst_rows in ((8, 8), (16, 16), (8, 16), (16, 8)):
+            with self.subTest(src_rows=src_rows, dst_rows=dst_rows):
+                src_lens = [src_rows, src_rows]
+                dst_lens = [dst_rows, dst_rows]
+                sources = [bytearray((i % 251 for i in range(6 * n))) for n in src_lens]
+                destinations = [bytearray([255] * (6 * n)) for n in dst_lens]
+                expected = [bytearray(x) for x in destinations]
+                manager = object.__new__(MoriKVManager)
+                manager.pp_size = manager.state_tp_size = 1
+                manager._peers = {"decode": SimpleNamespace(remote=None)}
+
+                def write(*, remote, src, dst, plan):
+                    for begin, end, count in plan.tolist():
+                        memoryview(destinations[dst])[end : end + count] = sources[src][
+                            begin : begin + count
+                        ]
+                    return []
+
+                manager._submit_batch_transfer_plan = write
+                kwargs = dict(
+                    peer_info=SimpleNamespace(decode_tp_size=1, engine_key="decode"),
+                    src_state_indices=np.array([2], dtype=np.int32),
+                    dst_state_indices=np.array([3], dtype=np.int32),
+                    src_keys=[0, 1],
+                    dst_keys=[0, 1],
+                    src_state_item_lens=src_lens,
+                    dst_state_item_lens=dst_lens,
+                    state_type=StateType.QSA_COMPRESSED,
+                    src_layer_ids=[12, 24],
+                    dst_layer_ids=[12, 24],
+                )
+                if src_rows != dst_rows:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "QSA_COMPRESSED layout differs"
+                    ):
+                        manager._send_swa_dsa_state(**kwargs)
+                else:
+                    manager._send_swa_dsa_state(**kwargs)
+                    for i, n in enumerate(src_lens):
+                        expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
+                self.assertEqual(destinations, expected)
+
     def test_elided_dsa_layers_are_not_registered(self):
         """A 0-row index-K buffer must not reach Mooncake's registration.
 
