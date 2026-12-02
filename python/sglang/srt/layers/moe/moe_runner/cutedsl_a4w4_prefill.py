@@ -252,6 +252,10 @@ def run(
     from flashinfer.tllm_enums import ActivationType
 
     num_tokens, top_k = topk_ids.shape
+    if _f3ho is not None and _f3ho.accepts(num_tokens, top_k):
+        _f3ho_note(num_tokens)
+        x_fp4, x_sf = _quantize_tokens(weights, x)
+        return _f3ho.run(weights, x_fp4, x_sf, topk_ids, topk_weights, output)
     tactic = None
     if _table is not None and num_tokens <= _table.max_tokens:
         tactic = _table.tactics.get(map_to_hybrid_bucket(num_tokens, _table.max_tokens))
@@ -376,6 +380,8 @@ def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) ->
     )
     if _DL is not None:
         _dl_engage(weights, top_k)
+    if _F3HO is not None:
+        _f3ho_engage(weights, top_k, max_tokens)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1220,3 +1226,134 @@ def _dl_run(
         st["calls"] += 1
         _dl_note("call", st["calls"], "rows=%d top_k=%d tile=%d calls=%d", num_tokens, top_k, tile, st["calls"])
     return output
+
+# ---------------------------------------------------------------------------------------------------------------------
+# K31PF_F3HO: full prefill chunks run the hybrid 2-CTA / 1-CTA form in k31_vendor/f3ho.py (Rubin, FlashInfer 0.7.2 only).
+# Word: unset, "" or "0" -> off: k31_vendor is never imported. "1" -> on for calls of >= 12288 tokens; an integer N >= 2 ->
+# on for calls of >= N tokens. Calls above f3ho.MAX_ROWS, of another top_k, or under CUDA graph capture take the code above.
+# ensure_tuned (once a process) builds the buffers, compiles the vendored kernels on one full-size call and compares it
+# with the served call (a gross-error guard; the accuracy class is reorder). Any failure: one WARNING and the served path.
+# Log lines: 'K31PF_F3HO=<word> on:' once, 'K31PF_F3HO=<word> declined:' once, 'K31PF_F3HO call' on counts 1-3 and then
+# powers of 2.
+# ---------------------------------------------------------------------------------------------------------------------
+_F3HO_ENV = "K31PF_F3HO"
+_F3HO_DEFAULT_MIN_ROWS = 12288  # below a full 16K chunk the hybrid lost on real weights (M3, T 6,144 / 8,192)
+_F3HO_MAX_REL_ERR = 0.02  # per-token relative L2 vs the served call; atomic reorder alone stays below 0.01
+
+
+def _f3ho_parse():
+    value = os.environ.get(_F3HO_ENV, "").strip()
+    if value in ("", "0"):
+        return None
+    rows = int(value)
+    if rows < 1:
+        raise ValueError(
+            f"{_F3HO_ENV}={value!r}: expected 0, 1 or a minimum token count"
+        )
+    return _F3HO_DEFAULT_MIN_ROWS if rows == 1 else rows
+
+
+_F3HO = _f3ho_parse()
+_f3ho = None  # the engaged f3ho.F3hoRunner
+_F3HO_STATE = {"declined": None, "calls": 0}
+
+
+def _f3ho_note(num_tokens: int) -> None:
+    n = _F3HO_STATE["calls"] = _F3HO_STATE["calls"] + 1
+    if n <= 3 or (n & (n - 1)) == 0:
+        logger.info(
+            "K31PF_F3HO call rank=%d rows=%d calls=%d", _dl_rank(), num_tokens, n
+        )
+
+
+def _f3ho_selfcheck(runner, weights: CuteDslA4W4Weights, top_k: int) -> float:
+    """Max per-token relative L2 of the hybrid against the served call on one random max-size batch."""
+    device = weights.w13.device
+    gen = torch.Generator(device=device).manual_seed(0)
+    rows = runner.max_rows
+    x = torch.randn(
+        rows, weights.hidden, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    ids = (
+        torch.rand(rows, weights.num_experts, device=device, generator=gen)
+        .topk(top_k, dim=1)
+        .indices
+    )
+    w = torch.rand(rows, top_k, device=device, generator=gen) + 0.1
+    w = (w / w.sum(dim=1, keepdim=True)).contiguous()
+    ref = torch.empty(rows, weights.hidden, device=device, dtype=torch.bfloat16)
+    run(weights, x, ids, w, output=ref)
+    out = torch.empty_like(ref)
+    runner.run(weights, *_quantize_tokens(weights, x), ids, w, out)
+    err = (out.float() - ref.float()).norm(dim=1) / ref.float().norm(dim=1).clamp_min(
+        1e-6
+    )
+    return float(err.max())
+
+
+def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> None:
+    global _f3ho
+    st = _F3HO_STATE
+    if _f3ho is not None or st["declined"] is not None:
+        return
+    from sglang.srt.layers.moe.k31_vendor import f3ho
+
+    word = os.environ.get(_F3HO_ENV, "").strip()
+    max_rows = min(max_tokens, f3ho.MAX_ROWS)
+    reason = f3ho.unsupported_reason(weights.w13.device)
+    if reason is None and _DL is not None:
+        reason = f"{_DL_ENV} is on (one split form at a time)"
+    if reason is None and max_rows < _F3HO:
+        reason = f"no call reaches {_F3HO} tokens (max {max_rows})"
+    if reason is None and not (_table and _table.tactics):
+        reason = "no tuned tactics"
+    runner, err = None, -1.0
+    if reason is None:
+        try:
+            ws = _get_workspace(weights, top_k)
+            runner = f3ho.build(
+                num_experts=weights.num_experts,
+                hidden=weights.hidden,
+                inter=weights.inter,
+                top_k=top_k,
+                min_rows=_F3HO,
+                max_rows=max_rows,
+                fc1_sf_cols=_fc1_sf_cols(weights.inter),
+                device=weights.w13.device,
+                served_fc1=ws.fc1,
+                served_fc1_sf=ws.fc1_sf,
+            )
+            err = _f3ho_selfcheck(runner, weights, top_k)
+            if not err <= _F3HO_MAX_REL_ERR:
+                reason = f"self-check per-token relative error {err:.4g} > {_F3HO_MAX_REL_ERR}"
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+    if reason is not None:
+        st["declined"] = reason
+        logger.warning(
+            "%s=%s declined: rank=%d %s (served path)",
+            _F3HO_ENV,
+            word,
+            _dl_rank(),
+            reason[:400],
+        )
+        return
+    _f3ho = runner
+    logger.info(
+        "%s=%s on: rank=%d rows=[%d, %d] top_k=%d grid_clusters_b=%d grid_clusters_s=%d own_buffers_gb=%.3f "
+        "fc1_in_served_workspace=%d selfcheck_rel_err=%.5f flashinfer=%s",
+        _F3HO_ENV,
+        word,
+        _dl_rank(),
+        runner.min_rows,
+        runner.max_rows,
+        top_k,
+        runner.b_clusters,
+        runner.s_clusters,
+        runner.bufs.nbytes_own / 1e9,
+        int(
+            runner.bufs.fc1.data_ptr() == _get_workspace(weights, top_k).fc1.data_ptr()
+        ),
+        err,
+        f3ho.FLASHINFER_VERSION,
+    )

@@ -4,7 +4,9 @@ The direct path hands FlashInfer views of one persistent workspace sized per cal
 output and its MMA-layout scales); with the same tactic it must equal FlashInfer's functional API bit for bit.
 """
 
+import os
 import unittest
+from unittest import mock
 
 import torch
 
@@ -95,6 +97,118 @@ class TestCuteDslA4W4DirectPath(CustomTestCase):
             )
             self.assertTrue(torch.equal(direct, functional), num_tokens)
             self.assertGreater(direct.float().abs().sum().item(), 0)
+
+
+class TestK31F3hoWord(CustomTestCase):
+    def test_parse(self):
+        for word, want in (("", None), ("0", None), ("1", 12288), ("9000", 9000)):
+            with mock.patch.dict(os.environ, {"K31PF_F3HO": word}):
+                self.assertEqual(a4w4._f3ho_parse(), want, word)
+        with mock.patch.dict(os.environ, {"K31PF_F3HO": "-3"}):
+            with self.assertRaises(ValueError):
+                a4w4._f3ho_parse()
+
+
+# The served Rubin tactic at full prefill chunks: tile 128, MMA 128x256, cluster (1, 1), FC1 and FC2.
+_RUBIN_GEMM = ((128, 256, 256), (128, 256, 128), (1, 1), False)
+_RUBIN_SERVED = (128, _RUBIN_GEMM, _RUBIN_GEMM)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7),
+    "needs an SM107 GPU (K31PF_F3HO)",
+)
+class TestK31F3ho(CustomTestCase):
+    """K31PF_F3HO: FC1 equals the served path bit for bit; the output differs only in the order of FC2's atomic adds."""
+
+    def _engage(self, *, top_k, max_rows):
+        from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+        from sglang.srt.layers.moe.k31_vendor import f3ho
+
+        weights = a4w4.prepare_weights(*_mxfp4_experts(0), beta=4.0, lbeta=25.0)
+        saved = a4w4._table, a4w4._workspace, a4w4._f3ho
+        self.addCleanup(
+            lambda: [
+                setattr(a4w4, k, v)
+                for k, v in zip(("_table", "_workspace", "_f3ho"), saved)
+            ]
+        )
+        a4w4._table = a4w4._TacticTable(
+            max_tokens=max_rows,
+            tactics={b: _RUBIN_SERVED for b in get_hybrid_num_tokens_buckets(max_rows)},
+        )
+        a4w4._workspace = None
+        a4w4._f3ho = None
+        ws = a4w4._get_workspace(weights, top_k)
+        runner = f3ho.build(
+            num_experts=_E,
+            hidden=_H,
+            inter=_I,
+            top_k=top_k,
+            min_rows=64,
+            max_rows=max_rows,
+            fc1_sf_cols=a4w4._fc1_sf_cols(_I),
+            device=weights.w13.device,
+            served_fc1=ws.fc1,
+            served_fc1_sf=ws.fc1_sf,
+        )
+        return weights, runner
+
+    def _both(self, weights, runner, x, ids, w):
+        served = torch.empty(x.shape, dtype=torch.bfloat16, device="cuda")
+        a4w4._f3ho = None
+        a4w4.run(weights, x, ids, w, output=served)
+        hybrid = torch.full_like(served, float("nan"))
+        a4w4._f3ho = runner
+        a4w4.run(weights, x, ids, w, output=hybrid)
+        a4w4._f3ho = None
+        return served, hybrid
+
+    def test_matches_served_bitwise_top1(self):
+        weights, runner = self._engage(top_k=1, max_rows=2048)
+        gen = torch.Generator(device="cuda").manual_seed(2)
+        # Expert row counts around the 128-row tile and the 256-row pair: empty, partial, exact, pair + partial.
+        counts = torch.tensor([0, 1, 127, 128, 129, 255, 256, 385])
+        fixed = torch.repeat_interleave(torch.arange(_E), counts)
+        for ids in (
+            fixed[
+                torch.randperm(
+                    fixed.numel(), generator=torch.Generator().manual_seed(3)
+                )
+            ],
+            torch.randint(0, _E, (2048,), generator=torch.Generator().manual_seed(4)),
+            torch.randint(0, _E, (700,), generator=torch.Generator().manual_seed(5)),
+        ):
+            ids = ids.to("cuda", torch.int32).view(-1, 1)
+            n = ids.shape[0]
+            self.assertTrue(runner.accepts(n, 1), n)
+            x = torch.randn(n, _H, device="cuda", generator=gen).bfloat16()
+            w = torch.rand(n, 1, device="cuda", generator=gen) + 0.5
+            served, hybrid = self._both(weights, runner, x, ids, w)
+            self.assertTrue(torch.equal(served, hybrid), n)
+            self.assertGreater(served.float().abs().sum().item(), 0)
+        self.assertFalse(runner.accepts(63, 1))
+        self.assertFalse(runner.accepts(2049, 1))
+
+    def test_matches_served_up_to_add_order_top8(self):
+        weights, runner = self._engage(top_k=8, max_rows=4096)
+        gen = torch.Generator(device="cuda").manual_seed(6)
+        for n in (4096, 1500):
+            x = torch.randn(n, _H, device="cuda", generator=gen).bfloat16()
+            ids = (
+                torch.rand(n, _E, device="cuda", generator=gen)
+                .topk(8, dim=1)
+                .indices.to(torch.int32)
+            )
+            w = torch.rand(n, 8, device="cuda", generator=gen) + 0.1
+            w = (w / w.sum(dim=1, keepdim=True)).contiguous()
+            served, hybrid = self._both(weights, runner, x, ids, w)
+            rel = (hybrid.float() - served.float()).norm(dim=1) / served.float().norm(
+                dim=1
+            )
+            # BF16 atomic adds of 8 routes in another order: a few BF16 ulps per element.
+            self.assertLess(rel.max().item(), 1e-2, n)
 
 
 if __name__ == "__main__":
