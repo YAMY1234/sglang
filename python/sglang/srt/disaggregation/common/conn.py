@@ -759,7 +759,9 @@ class CommonKVManager(BaseKVManager):
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
         gate.fail(room)
-        if room in self.request_status and self.request_status[room] != KVPoll.Success:
+        # One read: the scheduler thread's clear() may pop the room meanwhile.
+        status = self.request_status.get(room)
+        if status is not None and status != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
 
@@ -1793,10 +1795,12 @@ class CommonKVManager(BaseKVManager):
             if is_ipv6:
                 sock.setsockopt(zmq.IPV6, 1)
             sock.setsockopt(zmq.RECONNECT_IVL, -1)
+            # Deferred policies send readiness on the scheduler thread (prefill_start:
+            # PP0's), which a dead decode peer must not hold for 30 s per send.
             sock.setsockopt(
                 zmq.SNDTIMEO,
                 envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000
-                if self.defer_decode_allocation
+                if self.defer_decode_allocation or self.reserve_gate is not None
                 else 30000,
             )
             sock.setsockopt(zmq.LINGER, 0)
@@ -2314,6 +2318,10 @@ class CommonKVSender(BaseKVSender):
     def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
         self.num_kv_indices = num_kv_indices
         self.aux_index = aux_index
+        if self.kv_mgr.reserve_gate is not None:
+            # prefill_start relays polls while the request waits for decode, so the
+            # ANY_STATE deadline counts from the reservation, not from arrival.
+            self._inflight_since = time.perf_counter()
         logger.debug(
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
@@ -2677,6 +2685,10 @@ class CommonKVSender(BaseKVSender):
             bootstrap_room=self.bootstrap_room,
             failure_reason="Aborted by AbortReq.",
         )
+        if self.kv_mgr.reserve_gate is not None:
+            # A request aborted mid-compute is never cleared: retire the owner now and
+            # keep the failed room as an expiring tombstone.
+            self.kv_mgr.reserve_gate.discard(self.bootstrap_room, self)
         self.conclude_state = KVPoll.Failed
         self.trace_ctx.abort(abort_info={"reason": "Aborted"})
         self.trace_ctx.trace_req_finish()

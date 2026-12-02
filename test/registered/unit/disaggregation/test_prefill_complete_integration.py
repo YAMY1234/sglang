@@ -1,17 +1,24 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
 import threading
+import time
 import unittest
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import zmq
+
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap, ReserveGate
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVReceiver,
+    CommonKVSender,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
@@ -21,6 +28,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVSender,
 )
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -365,6 +373,74 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.assertIsNone(self.prefill.reserve_gate.rooms[1].owner)
         self.assertNotIn(1, self.prefill.request_status)
+        self.assertNotIn(1, self.prefill.failure_records)
+
+    def test_prefill_start_abort_mid_compute_retires_the_owner(self):
+        """An abort after admission is never followed by clear(): the abort itself must
+        retire the owner, leaving a failed tombstone that a late decode rank still sees."""
+        self.use_prefill_start()
+        sender, receiver = self.sender(), self.receiver(policy="prefill_start")
+        self.flush()
+        sender.request_reservation()
+        self.flush()
+        sender.abort()
+        self.assertIsNone(self.prefill.reserve_gate.rooms[1].owner)
+        late = self.receiver(policy="prefill_start")
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertEqual(late.poll(), KVPoll.Failed)
+
+    def test_prefill_start_decode_abort_reads_the_status_once(self):
+        """Decode's ABORT runs on the bootstrap thread while PP0's clear() may pop the
+        room between a membership check and a read."""
+        self.use_prefill_start()
+        self.sender()
+
+        class ClearedAfterCheck(dict):
+            def __contains__(self, room):
+                found = dict.__contains__(self, room)
+                self.pop(room, None)
+                return found
+
+        self.prefill.request_status = ClearedAfterCheck(self.prefill.request_status)
+        self.prefill._handle_bootstrap_message([b"ABORT", b"1", b"decode", b"2"])
+        self.assertTrue(self.prefill.reserve_gate.rooms[1].failed)
+
+    def test_prefill_start_any_state_deadline_counts_from_the_reservation(self):
+        """PP0 relays a prefill_start request's polls while it waits for decode, so the
+        ANY_STATE transfer deadline restarts when the reservation lands (init)."""
+        self.use_prefill_start()
+        mgr = self.prefill
+        mgr.transfer_timeout, mgr.transfer_timeout_any_state = 300, True
+        mgr._timed_out_rooms, mgr.room_rids, mgr.pp_rank = set(), {}, 0
+        mgr.enable_deferred_decode_kv_release = False
+        sender = self.sender()
+        sender._inflight_since = time.perf_counter() - 1000
+        sender.init(4, 0)
+        status = KVPoll.WaitingForInput
+        self.assertIsNone(sender._check_transfer_timeout(status, mgr.check_status))
+        sender._inflight_since -= 1000
+        self.assertEqual(
+            sender._check_transfer_timeout(status, mgr.check_status), KVPoll.Failed
+        )
+
+    def test_prefill_start_readiness_sends_use_the_short_send_timeout(self):
+        """prefill_start sends readiness on PP0's scheduler thread: a dead decode peer
+        may hold it only for the short send timeout, as under prefill_complete."""
+        mgr = self.prefill
+        mgr._zmq_ctx = zmq.Context()
+        self.addCleanup(mgr._zmq_ctx.destroy, linger=0)
+        mgr._socket_lock = threading.Lock()
+        mgr._socket_cache, mgr._monitor_cache, mgr._socket_send_locks = {}, {}, {}
+        short = envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000
+        self.assertNotEqual(short, 30000)
+        mgr.defer_decode_allocation = False
+        for port, gate in enumerate((None, ReserveGate(8)), start=1):
+            with self.subTest(prefill_start=gate is not None):
+                mgr.reserve_gate = gate
+                sock = mgr._connect(f"tcp://127.0.0.1:{port}")
+                want = 30000 if gate is None else short
+                self.assertEqual(sock.getsockopt(zmq.SNDTIMEO), want)
 
     def test_fake_warmup_sender_never_registers_deferred_bootstrap(self):
         sender = FakeKVSender(self.prefill, "fake:0", 0)

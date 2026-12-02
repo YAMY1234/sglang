@@ -744,6 +744,8 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 # Nothing else clears a sender that never reached a forward.
                 sender.clear()
+                with sender.kv_mgr.failure_lock:
+                    sender.kv_mgr.failure_records.pop(sender.bootstrap_room, None)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
