@@ -57,10 +57,14 @@ class Disagg(msgspec.Struct):
         'Only used for PD disaggregation. "prefill" for prefill-only server, and "decode" for decode-only server. If not specified, it is not PD disaggregated',
     ] = "null"
     disaggregation_decode_allocation_policy: A[
-        Literal["early", "prefill_complete"],
+        Literal["early", "prefill_complete", "prefill_start"],
         "When to reserve per-request decode KV in disaggregated serving. "
         "prefill_complete retains KV on prefill until prefill finishes, then "
-        "admits it on decode. Set the same policy on both roles. Default: early.",
+        "admits it on decode. prefill_start reserves on decode only when the "
+        "first prefill stage asks for the requests it will admit next "
+        "(SGLANG_DISAGG_PREFILL_START_LOOKAHEAD); prefill admits a request only "
+        "once its decode reservation exists. Set the same policy on both roles. "
+        "Default: early.",
     ] = "early"
     disaggregation_transfer_backend: A[
         str,

@@ -290,6 +290,10 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     transfer_timeout_any_state: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # prefill_start: decode endpoints by room; prefill PP0 asks decode to reserve.
+    reserve_gate: Optional[DeferredBootstrap] = None
+    # Decode waits for a prefill readiness notice before it reserves.
+    decode_waits_for_prefill: bool = False
     _staging_ctx = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
@@ -430,6 +434,17 @@ class CommonKVManager(BaseKVManager):
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         )
         self.deferred_bootstrap = None
+        self.reserve_gate = None
+        policy = get_disagg().disaggregation_decode_allocation_policy
+        self.decode_waits_for_prefill = policy in ("prefill_complete", "prefill_start")
+        if (
+            policy == "prefill_start"
+            and disaggregation_mode == DisaggregationMode.PREFILL
+        ):
+            self.reserve_gate = DeferredBootstrap(
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+            )
         if self.defer_decode_allocation:
             if any(state != StateType.DSA for state in args.state_types):
                 raise ValueError(
@@ -688,10 +703,11 @@ class CommonKVManager(BaseKVManager):
             return
         if status == KVPoll.Failed:
             self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is not None:
-                self._notify_bootstrap(
-                    bootstrap_room, self.deferred_bootstrap.fail(bootstrap_room)
-                )
+            gate = self.deferred_bootstrap or self.reserve_gate
+            if gate is not None:
+                # Before its reservation decode has no destination on this rank,
+                # so the gate is the only way it learns of the failure.
+                self._notify_bootstrap(bootstrap_room, gate.fail(bootstrap_room))
             return
         if current == KVPoll.Failed:
             # Failed is terminal. It also sorts lowest, so the max() below would
@@ -713,7 +729,8 @@ class CommonKVManager(BaseKVManager):
         )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
-        if self.deferred_bootstrap is None or not msg:
+        gate = self.deferred_bootstrap or self.reserve_gate
+        if gate is None or not msg:
             return False
         if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
             return False
@@ -724,13 +741,11 @@ class CommonKVManager(BaseKVManager):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
-            )
+            self._notify_bootstrap(room, gate.register(room, endpoint))
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.fail(room)
+        gate.fail(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
@@ -956,7 +971,7 @@ class CommonKVManager(BaseKVManager):
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
-        if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
+        if status == KVPoll.WaitingForInput and self.decode_waits_for_prefill:
             # The policy currently requires one authoritative prefill rank.
             # Do not mix this notification into the transfer-success counter.
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
@@ -1187,7 +1202,7 @@ class CommonKVManager(BaseKVManager):
         Deferred allocation consumes endpoint registration here, before backend
         metadata handling; ABORT still reaches the backend's drain/ACK handler.
         """
-        if self.deferred_bootstrap is not None:
+        if self.deferred_bootstrap is not None or self.reserve_gate is not None:
 
             def recv_bootstrap():
                 msg = socket.recv_multipart()
@@ -2216,8 +2231,9 @@ class CommonKVSender(BaseKVSender):
         self.init_time: Optional[float] = None
         self._prefill_complete_time: Optional[float] = None
         self._owns_bootstrap_room = True
-        if mgr.deferred_bootstrap is not None:
-            room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
+        gate = mgr.deferred_bootstrap or mgr.reserve_gate
+        if gate is not None:
+            room_state = gate.open(bootstrap_room, self)
             self._owns_bootstrap_room = room_state is not None
             mgr.update_status(bootstrap_room, KVPoll.Bootstrapping)
             if room_state is None or room_state.failed:
@@ -2291,6 +2307,15 @@ class CommonKVSender(BaseKVSender):
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
+
+    def request_reservation(self) -> None:
+        """prefill_start: ask decode to reserve this room now (idempotent per room)."""
+        gate = self.kv_mgr.reserve_gate
+        if gate is None or not self._owns_bootstrap_room:
+            return
+        self.kv_mgr._notify_bootstrap(
+            self.bootstrap_room, gate.complete(self.bootstrap_room, self)
+        )
 
     def pop_decode_prefix_len(self) -> int:
         return self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, 0)
@@ -2571,6 +2596,11 @@ class CommonKVSender(BaseKVSender):
                 == KVPoll.Success,
             )
             self._owns_bootstrap_room = False
+        elif self.kv_mgr.reserve_gate is not None and self._owns_bootstrap_room:
+            # No notice here: under stage release PP0 clears before later stages
+            # finish, and failures already notified decode through update_status.
+            self.kv_mgr.reserve_gate.discard(self.bootstrap_room, self)
+            self._owns_bootstrap_room = False
         if self.conclude_state is None:
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
@@ -2609,7 +2639,7 @@ class CommonKVSender(BaseKVSender):
         )
 
     def abort(self):
-        if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
+        if not self._owns_bootstrap_room:
             return
         self.kv_mgr.conclude_failure(
             bootstrap_room=self.bootstrap_room,
@@ -3071,7 +3101,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self._owns_bootstrap_room:
             return
         if (
-            self.kv_mgr.defer_decode_allocation
+            self.kv_mgr.decode_waits_for_prefill
             and self.kv_mgr.request_status.get(self.bootstrap_room) != KVPoll.Success
             and not self.abort_notified
             and getattr(self, "bootstrap_infos", None) is not None

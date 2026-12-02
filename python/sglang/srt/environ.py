@@ -837,6 +837,12 @@ class Envs:
     # (transfer queue, the "pre-allocated usage" log field) at this fraction of
     # the pool; 0 disables. One reservation is always allowed.
     SGLANG_DISAGG_DECODE_PREALLOC_CAP = EnvFloat(0.0)
+    # PD prefill, decode allocation policy prefill_start: requests per prefill
+    # worker that may hold a decode reservation before their first forward
+    # (reserved and queued, plus asked and not yet reserved). Arbitrary default.
+    SGLANG_DISAGG_PREFILL_START_LOOKAHEAD = EnvInt(16)
+    # prefill_start: ask in arrival order instead of the scheduler's admission order.
+    SGLANG_DISAGG_PREFILL_START_ASK_FIFO = EnvBool(False)
     # PD DCP sends: build Mooncake descriptors from NumPy runs instead of per-run
     # Python lists (same descriptors; cost no longer grows with Python objects).
     SGLANG_DISAGG_DCP_VECTORIZED_BLOCKS = EnvBool(False)

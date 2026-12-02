@@ -107,6 +107,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.prefill_response_tracker = defaultdict(set)
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
+        mgr.decode_waits_for_prefill = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
@@ -238,6 +239,78 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Failed)
         sender.clear()
         self.assertIsNone(self.prefill.deferred_bootstrap.rooms[1].owner)
+
+    def use_prefill_start(self):
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.prefill.defer_decode_allocation = False
+        self.decode.defer_decode_allocation = False
+        self.prefill.deferred_bootstrap = None
+        self.prefill.reserve_gate = DeferredBootstrap(8)
+
+    def test_prefill_start_decode_reserves_once_asked_and_clear_stays_silent(self):
+        """Decode sees an allocatable room only after prefill asks, once, in either
+        arrival order; prefill_complete's room is never announced by an ask. A clear
+        after success sends nothing: under stage release PP0 clears while later
+        stages may still be sending."""
+        sender, receiver = self.sender(9), self.receiver(9)
+        self.flush()
+        sender.request_reservation()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+
+        self.use_prefill_start()
+        for room, receiver_first in ((1, True), (2, False)):
+            with self.subTest(receiver_first=receiver_first):
+                if receiver_first:
+                    receiver = self.receiver(room, policy="prefill_start")
+                    self.flush()
+                    sender = self.sender(room)
+                else:
+                    sender = self.sender(room)
+                    receiver = self.receiver(room, policy="prefill_start")
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+                sender.request_reservation()
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                sender.request_reservation()
+                self.prefill._handle_bootstrap_message(
+                    [b"BOOTSTRAP", str(room).encode(), b"decode", b"2"]
+                )
+                self.assertEqual(list(self.wire), [])
+                self.prefill.update_status(room, KVPoll.Success)
+                sender.clear()
+                self.assertEqual(list(self.wire), [])
+                self.assertNotIn(room, self.prefill.reserve_gate.rooms)
+
+    def test_prefill_start_failure_reaches_decode_before_or_after_the_ask(self):
+        """An abort before or after the ask fails the decode request, also when decode
+        registers only after the sender was cleared: the failed room must outlive its
+        sender, or decode would hold its slot until the waiting timeout."""
+        self.use_prefill_start()
+        room = 0
+        for asked in (False, True):
+            for late_receiver in (False, True):
+                room += 1
+                with self.subTest(asked=asked, late_receiver=late_receiver):
+                    sender = self.sender(room)
+                    if not late_receiver:
+                        receiver = self.receiver(room, policy="prefill_start")
+                        self.flush()
+                    if asked:
+                        sender.request_reservation()
+                        self.flush()
+                    sender.abort()
+                    sender.clear()
+                    if late_receiver:
+                        receiver = self.receiver(room, policy="prefill_start")
+                    self.flush()
+                    self.assertEqual(receiver.poll(), KVPoll.Failed)
+                    self.assertIsNone(self.prefill.reserve_gate.rooms[room].owner)
 
     def test_fake_warmup_sender_never_registers_deferred_bootstrap(self):
         sender = FakeKVSender(self.prefill, "fake:0", 0)

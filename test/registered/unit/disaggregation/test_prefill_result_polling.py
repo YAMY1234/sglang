@@ -20,7 +20,10 @@ import torch.distributed as dist
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
@@ -41,6 +44,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -1690,6 +1694,136 @@ class TestPPPrefillReleaseRelay(CustomTestCase):
                 store.close()
 
 
+class _StartSender:
+    """A sender as one stage sees it; only PP0's poll may decide."""
+
+    def __init__(self, status):
+        self.status = status
+        self.polled = 0
+        self.asks = 0
+        self.init_args = None
+
+    def poll_pp_consensus(self):
+        self.polled += 1
+        return self.status
+
+    def request_reservation(self):
+        self.asks += 1
+
+    def pop_decode_prefix_len(self):
+        return 0
+
+    def init(self, num_pages, metadata_buffer_index):
+        self.init_args = (num_pages, metadata_buffer_index)
+
+
+class _StartReq(SimpleNamespace):
+    __hash__ = object.__hash__
+
+
+def _start_req(rid, status, pending=True, entry=0.0):
+    return _StartReq(
+        rid=rid,
+        disagg_kv_sender=_StartSender(status),
+        pending_bootstrap=pending,
+        disagg_reserve_asked=False,
+        metadata_buffer_index=-1 if pending else 0,
+        origin_input_ids=[0] * 8,
+        is_retracted=False,
+        arrival_processed_tokens=None,
+        time_stats=Mock(wait_queue_entry_time=entry),
+    )
+
+
+def _start_queue(stage, pp_size, inboxes, waiting, bootstrapping, lookahead=3):
+    queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+    queue.scheduler_stage_metrics = None
+    queue.prefill_start = True
+    queue.pp_size, queue.pp_rank = pp_size, stage
+    queue.asks_reservations = stage == 0
+    queue.reserve_lookahead = lookahead
+    queue.reserve_ask_fifo = False
+    queue._reserve_asks, queue._reserve_log_at = 0, 0.0
+    queue.pp_poll_sync_work_list = []
+    queue.queue = bootstrapping
+    free = [5, 4]
+    queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+        available_size=lambda: len(free), alloc=free.pop
+    )
+    queue.scheduler = SimpleNamespace(
+        waiting_queue=waiting,
+        attn_cp_cpu_group=None,
+        attn_tp_cpu_group=None,
+        pp_group=_RelayPPGroup(stage, pp_size, inboxes),
+        processed_tokens_counter=0,
+        handle_bootstrap_failure=Mock(),
+        token_to_kv_pool_allocator=SimpleNamespace(page_size=1),
+    )
+    return queue
+
+
+class TestPPPrefillStartBootstrap(CustomTestCase):
+    """prefill_start: requests decode has not reserved wait in the waiting queue; every
+    stage resolves them from PP0's relayed polls, and only PP0 asks for reservations."""
+
+    def test_stages_resolve_pending_requests_alike_and_pp0_asks_within_lookahead(self):
+        ready, fail, wait = KVPoll.WaitingForInput, KVPoll.Failed, KVPoll.Bootstrapping
+        # PP0 sees a ready, f failed, w and n unreserved; stage 1's local view differs.
+        views = [
+            {"a": ready, "f": fail, "w": wait, "n": wait},
+            {"a": wait, "f": ready, "w": fail, "n": ready},
+        ]
+        pp_size = len(views)
+        inboxes = defaultdict(deque)
+        queues = []
+        for stage, view in enumerate(views):
+            waiting = [_start_req("r", ready, pending=False)] + [
+                _start_req(rid, view[rid]) for rid in ("a", "f", "w")
+            ]
+            queues.append(
+                _start_queue(
+                    stage, pp_size, inboxes, waiting, [_start_req("n", view["n"])]
+                )
+            )
+        with patch(
+            "sglang.srt.disaggregation.utils._all_reduce_polls",
+            side_effect=lambda polls, group: polls,
+        ):
+            for queue in queues:
+                popped = queue.pop_bootstrapped()
+                queue.scheduler.waiting_queue.extend(popped)
+                queue.ask_reservations(queue.scheduler.waiting_queue)
+
+        for stage, queue in enumerate(queues):
+            with self.subTest(stage=stage):
+                waiting = {r.rid: r for r in queue.scheduler.waiting_queue}
+                self.assertEqual(list(waiting), ["r", "a", "w", "n"])
+                self.assertEqual(queue.queue, [])
+                self.assertFalse(waiting["a"].pending_bootstrap)
+                self.assertEqual(waiting["a"].disagg_kv_sender.init_args, (8, 4))
+                self.assertTrue(waiting["w"].pending_bootstrap)
+                self.assertTrue(waiting["n"].pending_bootstrap)
+                failed = queue.scheduler.handle_bootstrap_failure.call_args.args[0]
+                self.assertEqual(failed.rid, "f")
+                if stage > 0:
+                    self.assertEqual(
+                        sum(r.disagg_kv_sender.polled for r in waiting.values()), 0
+                    )
+                # r and a are reserved, so a lookahead of 3 asks for w alone.
+                asks = {rid: r.disagg_kv_sender.asks for rid, r in waiting.items()}
+                expected = {"w": 1} if stage == 0 else {}
+                self.assertEqual({k: v for k, v in asks.items() if v}, expected)
+
+        pp0 = queues[0]
+        pp0.ask_reservations(pp0.scheduler.waiting_queue)
+        self.assertEqual(pp0._reserve_asks, 1)
+        pp0.reserve_ask_fifo = True
+        pp0.reserve_lookahead = 4
+        n = pp0.scheduler.waiting_queue[-1]
+        pp0.ask_reservations(pp0.scheduler.waiting_queue)
+        self.assertEqual(n.disagg_kv_sender.asks, 1)
+
+
 class _ForwardEvent:
     """A launched forward's event: ready once the test says the forward ended."""
 
@@ -1899,6 +2033,30 @@ class TestPPPrefillEarlySend(CustomTestCase):
             # Its own switch does not turn early send on.
             with switch.override(PPEarlySendLinkerLevel.LANDED.value):
                 self.assertFalse(stage._pp_pd_early_send_enabled())
+
+    def test_only_prefill_complete_turns_off_early_send_and_stage_release(self):
+        """prefill_start keeps early's data path after the reservation; a policy check
+        widened from prefill_complete to anything but early would silently drop both."""
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage.kv_checksum_computer = None
+        stage.enable_staging = False
+        stage.enable_unified_cache_external_linker = False
+        stage.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        with (
+            envs.SGLANG_PP_PD_PREFILL_EARLY_SEND.override(True),
+            envs.SGLANG_PP_PD_STAGE_RELEASE.override(True),
+        ):
+            for policy in ("early", "prefill_start", "prefill_complete"):
+                with (
+                    self.subTest(policy=policy),
+                    published_topology(
+                        pp_size=2, disaggregation_decode_allocation_policy=policy
+                    ),
+                ):
+                    kept = policy != "prefill_complete"
+                    self.assertEqual(stage._pp_pd_early_send_enabled(), kept)
+                    SchedulerPPMixin._pp_init_stage_release(stage, True)
+                    self.assertEqual(stage._pp_stage_release, kept)
 
     def test_one_stage_failed_load_and_the_early_sent_set(self):
         """SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER. UNLOADED: a stage whose load failed

@@ -4532,6 +4532,8 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if self.disagg_prefill_bootstrap_queue is not None:
+            self.disagg_prefill_bootstrap_queue.ask_reservations(self.waiting_queue)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -4624,6 +4626,17 @@ class Scheduler(
             pp_full_chunk = chunked_prefill_size
             chunked_prefill_size = self._pp_chunk_size_for_pending(chunked_prefill_size)
 
+        # prefill_start: a request is admissible only once decode has reserved it.
+        reserved_only = (
+            self.disagg_prefill_bootstrap_queue is not None
+            and self.disagg_prefill_bootstrap_queue.prefill_start
+        )
+        num_admissible = (
+            sum(1 for r in self.waiting_queue if not r.pending_bootstrap)
+            if reserved_only
+            else len(self.waiting_queue)
+        )
+
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
         attn_backend = self.tp_worker.model_runner.attn_backend
@@ -4647,7 +4660,7 @@ class Scheduler(
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
-            waiting_queue_len=len(self.waiting_queue),
+            waiting_queue_len=num_admissible,
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
@@ -4659,7 +4672,11 @@ class Scheduler(
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
-                self.waiting_queue,
+                (
+                    [r for r in self.waiting_queue if not r.pending_bootstrap]
+                    if reserved_only
+                    else self.waiting_queue
+                ),
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
                 adder=adder,
@@ -4681,7 +4698,7 @@ class Scheduler(
 
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+            mamba_allocator.alloc_group_begin(num_admissible)
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # #44823 (gated): a parked chunk found no budget in this pass. Admit no
         # one ahead of it, so no batch carries a chunked request it does not run.
@@ -4699,6 +4716,8 @@ class Scheduler(
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                continue
+            if reserved_only and req.pending_bootstrap:
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests

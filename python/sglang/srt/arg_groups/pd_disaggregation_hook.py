@@ -46,6 +46,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
 
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
+    elif cfg.disaggregation_decode_allocation_policy == "prefill_start":
+        _validate_prefill_start(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -238,6 +240,30 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
     if unsupported:
         raise ValueError(
             "--disaggregation-decode-allocation-policy prefill_complete does not "
+            "yet support " + ", ".join(unsupported)
+        )
+
+
+def _validate_prefill_start(server_args: ServerArgs) -> None:
+    # The handshake rides the Mooncake rank sockets that prefill_complete uses;
+    # the data path after the reservation is the early policy's.
+    cfg = resolving_view(server_args)
+    unsupported = []
+    if cfg.disaggregation_mode not in ("prefill", "decode"):
+        unsupported.append("aggregated serving")
+    if cfg.disaggregation_transfer_backend != "mooncake":
+        unsupported.append("transfer backends other than Mooncake")
+    if cfg.enable_pd_role_switch:
+        unsupported.append("runtime PD role switching")
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        unsupported.append("decode host KV buffering")
+    if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+        unsupported.append("staging buffers")
+    if envs.SGLANG_RUST_SERVER.get():
+        unsupported.append("the Rust bootstrap registry")
+    if unsupported:
+        raise ValueError(
+            "--disaggregation-decode-allocation-policy prefill_start does not "
             "yet support " + ", ".join(unsupported)
         )
 

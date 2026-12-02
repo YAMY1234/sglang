@@ -9,7 +9,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from collections import defaultdict, deque
+
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.environ import envs
@@ -96,6 +101,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.disagg_prefill_bootstrap_queue = None
         s.enable_hicache_storage = False
         s.enable_lmcache = False
+        s.enable_unified_cache_external_linker = False
         s.truncation_align_size = None
         s.model_config = None
         s.enable_overlap = False
@@ -139,6 +145,205 @@ class TestHeldRowAdmission(CustomTestCase):
                 can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
+
+    def test_prefill_start_admits_only_requests_decode_has_reserved(self):
+        """Under prefill_start a request decode has not reserved is never computed;
+        under the other policies a pending (optimistic) request is admitted as before."""
+        for prefill_start in (True, False):
+            with self.subTest(prefill_start=prefill_start):
+                pending, reserved = _Req(holds_row=False), _Req(holds_row=False)
+                pending.pending_bootstrap, reserved.pending_bootstrap = True, False
+                s = self._scheduler(
+                    DisaggregationMode.PREFILL, [], None, [pending, reserved]
+                )
+                s.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                    prefill_start=prefill_start, queue=[]
+                )
+
+                def capture(can_run_list, *args, **kwargs):
+                    raise _BatchBuilt(list(can_run_list))
+
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                self.assertEqual(
+                    built.exception.args[0],
+                    [reserved] if prefill_start else [pending, reserved],
+                )
+                self.assertEqual(s.waiting_queue, [pending] if prefill_start else [])
+
+
+class _RelayGroup:
+    """In-process PP group: what a stage sends lands in the next stage's inbox."""
+
+    def __init__(self, rank, inboxes):
+        self.rank_in_group = rank
+        self._inboxes = inboxes
+
+    def send_object(self, obj, dst, async_send=False, tag=0):
+        self._inboxes[dst].append(obj)
+        return []
+
+    def recv_object(self, src, tag=0):
+        return self._inboxes[self.rank_in_group].popleft()
+
+
+class _FakeDecode:
+    """Decode as prefill's PP0 sees it: a room it was asked to reserve becomes
+    WaitingForInput one pass later; a room it fails becomes Failed."""
+
+    def __init__(self):
+        self.status = {}
+        self.asked = {}
+        self.reserved_at = {}
+
+    def tick(self, pass_no):
+        for rid, asked_at in self.asked.items():
+            if asked_at < pass_no and self.status[rid] == KVPoll.Bootstrapping:
+                self.status[rid] = KVPoll.WaitingForInput
+                self.reserved_at[rid] = pass_no
+
+
+class _StageSender:
+    def __init__(self, decode, rid, stage):
+        self.decode, self.rid, self.stage = decode, rid, stage
+
+    def poll_pp_consensus(self):
+        assert self.stage == 0, "only PP0 polls; later stages take its relay"
+        return self.decode.status[self.rid]
+
+    def request_reservation(self):
+        assert self.stage == 0
+        self.decode.asked.setdefault(self.rid, self.decode.pass_no)
+
+    def pop_decode_prefix_len(self):
+        return 0
+
+    def init(self, num_pages, metadata_buffer_index):
+        pass
+
+
+class TestPrefillStartPasses(CustomTestCase):
+    """prefill_start through the PP prefill pass order (intake, then admission) on
+    two stages: an idle first pass, then requests that wait for decode's
+    reservation, a decode-side failure, and a bounded lookahead."""
+
+    LOOKAHEAD = 2
+
+    def _stage(self, stage, inboxes):
+        s = TestHeldRowAdmission._scheduler(self, DisaggregationMode.PREFILL, [], None, [])
+        s.max_running_requests = 8
+        s.running_batch = ScheduleBatch(reqs=[])
+        s.enable_priority_scheduling = False
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 8)
+        s.prefill_delayer = None
+        s.hisparse_coordinator = None
+        s.enable_hierarchical_cache = False
+        s.tp_worker.model_runner.prefill_aware_swa = False
+        s.load_inquirer = SimpleNamespace(_get_num_pending_tokens=lambda **kw: 0)
+        s.attn_cp_cpu_group = s.attn_tp_cpu_group = None
+        s.pp_group = _RelayGroup(stage, inboxes)
+        s.handle_bootstrap_failure = Mock()
+        s.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
+        q = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        q.scheduler_stage_metrics = None
+        q.prefill_start = True
+        q.pp_size, q.pp_rank = 2, stage
+        q.asks_reservations = stage == 0
+        q.reserve_lookahead = self.LOOKAHEAD
+        q.reserve_ask_fifo = False
+        q._reserve_asks, q._reserve_log_at = 0, 0.0
+        q.pp_poll_sync_work_list = []
+        q.queue = []
+        free = list(range(8))
+        q.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: len(free), alloc=free.pop
+        )
+        q.scheduler = s
+        s.disagg_prefill_bootstrap_queue = q
+        return s
+
+    def _req(self, decode, rid, stage):
+        req = _Req(holds_row=False)
+        req.rid = rid
+        req.disagg_kv_sender = _StageSender(decode, rid, stage)
+        req.pending_bootstrap = True
+        req.disagg_reserve_asked = False
+        req.metadata_buffer_index = -1
+        req.origin_input_ids = [0] * 4
+        req.is_retracted = False
+        req.arrival_processed_tokens = None
+        req.time_stats = Mock(wait_queue_entry_time=0.0)
+        return req
+
+    def test_requests_run_only_after_decode_reserved_them_on_every_stage(self):
+        decode = _FakeDecode()
+        inboxes = defaultdict(deque)
+        stages = [self._stage(stage, inboxes) for stage in range(2)]
+        arrivals = {1: ["a", "b", "c"], 2: ["d"]}
+        decode_fails = {3: "d"}
+        admitted = [defaultdict(list) for _ in stages]
+
+        def capture(can_run_list, *args, **kwargs):
+            return Mock(reqs=list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=8),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+            patch("sglang.srt.managers.scheduler.PrefillStats"),
+            patch(
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
+            ),
+        ):
+            for pass_no in range(7):
+                decode.pass_no = pass_no
+                decode.tick(pass_no)
+                for rid in arrivals.get(pass_no, []):
+                    decode.status[rid] = KVPoll.Bootstrapping
+                if pass_no in decode_fails:
+                    decode.status[decode_fails[pass_no]] = KVPoll.Failed
+                for stage, s in enumerate(stages):
+                    for rid in arrivals.get(pass_no, []):
+                        s.disagg_prefill_bootstrap_queue.queue.append(
+                            self._req(decode, rid, stage)
+                        )
+                    SchedulerPPMixin.process_bootstrapped_queue(s)
+                    plan = Scheduler.get_new_batch_prefill(s, s.running_batch)
+                    if plan.batch_to_run is not None:
+                        admitted[stage][pass_no] = [
+                            r.rid for r in plan.batch_to_run.reqs
+                        ]
+                    held = [
+                        r
+                        for r in s.waiting_queue
+                        if not r.pending_bootstrap or r.disagg_reserve_asked
+                    ]
+                    self.assertLessEqual(len(held), self.LOOKAHEAD)
+
+        self.assertEqual(admitted[0], admitted[1])
+        self.assertNotIn(0, admitted[0])
+        for pass_no, rids in admitted[0].items():
+            for rid in rids:
+                self.assertLess(decode.reserved_at[rid], pass_no + 1)
+        ran = sorted(rid for rids in admitted[0].values() for rid in rids)
+        self.assertEqual(ran, ["a", "b", "c"])
+        for s in stages:
+            self.assertEqual(s.waiting_queue, [])
+            self.assertEqual(
+                [c.args[0].rid for c in s.handle_bootstrap_failure.call_args_list],
+                ["d"],
+            )
 
 
 PAGE = 512  # DCP8-widened allocator page (64 x 8)

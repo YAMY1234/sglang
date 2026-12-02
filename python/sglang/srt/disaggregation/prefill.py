@@ -194,6 +194,9 @@ class PrefillBootstrapQueue:
     Store the requests in bootstrapping
     """
 
+    prefill_start: bool = False
+    asks_reservations: bool = False
+
     def __init__(
         self,
         token_to_kv_pool: KVCache,
@@ -233,6 +236,16 @@ class PrefillBootstrapQueue:
         )
         self.transfer_backend = transfer_backend
         self.pp_poll_sync_work_list: List = []
+        # prefill_start: requests leave this queue before decode reserves; the
+        # waiting queue admits only reserved ones, and PP0 asks for the next ones.
+        self.prefill_start = (
+            get_disagg().disaggregation_decode_allocation_policy == "prefill_start"
+        )
+        self.asks_reservations = self.prefill_start and self.pp_rank == 0
+        self.reserve_lookahead = envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD.get()
+        self.reserve_ask_fifo = envs.SGLANG_DISAGG_PREFILL_START_ASK_FIFO.get()
+        self._reserve_asks = 0
+        self._reserve_log_at = 0.0
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -523,12 +536,20 @@ class PrefillBootstrapQueue:
         bootstrapped_reqs = []
         indices_to_remove = set()
 
-        if len(self.queue) == 0:
+        # prefill_start: pending waiting requests ride the same PP0 poll relay, so
+        # every stage finalizes or fails them in the same iteration.
+        pending = (
+            [r for r in self.scheduler.waiting_queue if r.pending_bootstrap]
+            if self.prefill_start and self.pp_size > 1
+            else []
+        )
+        if len(self.queue) == 0 and not pending:
             return []
 
         if self.pp_size > 1:
             polls = poll_and_all_reduce_prefill_pp(
-                [req.disagg_kv_sender for req in self.queue],
+                [req.disagg_kv_sender for req in self.queue]
+                + [req.disagg_kv_sender for req in pending],
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
                 self.scheduler.pp_group,
@@ -544,12 +565,23 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_tp_cpu_group,
             )
 
+        if pending:
+            self._resolve_pending_waiting(pending, polls[len(self.queue) :])
         for i, (req, poll) in enumerate(zip(self.queue, polls)):
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
                 indices_to_remove.add(i)
             elif poll == KVPoll.Bootstrapping:
-                if not req.is_retracted and self.can_prefill_before_bootstrap(req):
+                if self.prefill_start:
+                    # No metadata buffer yet: finalize_bootstrap takes it once
+                    # decode has reserved.
+                    bootstrapped_reqs.append(req)
+                    indices_to_remove.add(i)
+                    req.time_stats.set_wait_queue_entry_time()
+                    req.arrival_processed_tokens = (
+                        self.scheduler.processed_tokens_counter
+                    )
+                elif not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):
                         continue  # no more metadata buffer
                     req.prefill_attempt_count += 1
@@ -580,6 +612,57 @@ class PrefillBootstrapQueue:
         ]
 
         return bootstrapped_reqs
+
+    def _resolve_pending_waiting(self, pending: List[Req], polls: List[int]) -> None:
+        failed = set()
+        for req, poll in zip(pending, polls):
+            if poll == KVPoll.Failed:
+                self.scheduler.handle_bootstrap_failure(req)
+                failed.add(req)
+            elif poll == KVPoll.WaitingForInput:
+                # False (no metadata buffer) keeps it pending; it retries next pass.
+                self.finalize_bootstrap(req)
+        if failed:
+            self.scheduler.waiting_queue = [
+                r for r in self.scheduler.waiting_queue if r not in failed
+            ]
+
+    def ask_reservations(self, waiting_queue: List[Req]) -> None:
+        """prefill_start, first PP stage: ask decode to reserve the requests that
+        come next in admission order, keeping at most reserve_lookahead held
+        (reserved and queued, or asked) before their first forward."""
+        if not self.asks_reservations:
+            return
+        held = sum(
+            1 for r in waiting_queue if not r.pending_bootstrap or r.disagg_reserve_asked
+        )
+        order = (
+            sorted(waiting_queue, key=lambda r: r.time_stats.wait_queue_entry_time)
+            if self.reserve_ask_fifo
+            else waiting_queue
+        )
+        for req in order:
+            if held >= self.reserve_lookahead:
+                break
+            if req.pending_bootstrap and not req.disagg_reserve_asked:
+                req.disagg_kv_sender.request_reservation()
+                req.disagg_reserve_asked = True
+                self._reserve_asks += 1
+                held += 1
+        now = time.monotonic()
+        if now >= self._reserve_log_at:
+            self._reserve_log_at = now + 30.0
+            pending = sum(1 for r in waiting_queue if r.pending_bootstrap)
+            logger.info(
+                "PD prefill_start: waiting %d (reserved %d, pending %d), held %d of "
+                "lookahead %d, asks %d",
+                len(waiting_queue),
+                len(waiting_queue) - pending,
+                pending,
+                held,
+                self.reserve_lookahead,
+                self._reserve_asks,
+            )
 
     def release_memory_occupation(self):
         self.queue.clear()

@@ -88,6 +88,7 @@ class TestDeferredBootstrap(unittest.TestCase):
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
             lambda: self.table.close(1, self.owner),
+            lambda: self.table.discard(1, self.owner),
         ):
             operation()
             self.assertTrue(self.table.lock.acquire(blocking=False))

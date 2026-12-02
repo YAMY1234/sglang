@@ -91,6 +91,19 @@ class DeferredBootstrap:
             state.failed = True
             return self._notification(state)
 
+    def discard(self, room: int, owner: object) -> None:
+        """Retire the owner without notifying; a failed room stays a tombstone
+        so a late endpoint still learns of the failure."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is not owner:
+                return
+            if not state.failed:
+                del self.rooms[room]
+                return
+            state.owner = None
+            state.expires_at = time.monotonic() + self.timeout
+
     def close(
         self, room: int, owner: object, *, success: bool = False
     ) -> BootstrapNotification:
