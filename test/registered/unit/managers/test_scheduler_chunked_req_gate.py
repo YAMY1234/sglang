@@ -155,6 +155,7 @@ class TestPdPrefillParkedChunk(CustomTestCase):
         s = Scheduler.__new__(Scheduler)
         s.chunked_req = req
         s.enable_overlap = enable_overlap
+        s.tree_cache = _make_tree_cache()
         s.checkpoint_disagg_prefill = MagicMock()
         s.check_bootstrap = MagicMock(return_value=True)
         s.send_kv_chunk = MagicMock()

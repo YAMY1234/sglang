@@ -217,3 +217,44 @@ class TestEarlySentLastChunkResult(CustomTestCase):
                     scheduler._send_kv_chunk.assert_called_once_with(
                         req, last_chunk=True, end_idx=None
                     )
+
+
+class TestFencedLastChunkResult(CustomTestCase):
+    """SGLANG_PP_PD_FENCE_TRANSFER_READS: the result sends the last chunk from the rows its
+    own forward wrote, before the checkpoint's dedup can rebind them to another writer's."""
+
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_fenced_last_chunk_is_sent_before_its_checkpoint(self):
+        for fenced in (False, True):
+            with self.subTest(fenced=fenced):
+                scheduler = _Scheduler()
+                req = _Req(inflight_middle_chunks=0)
+                req.to_finish = None
+                req.pending_bootstrap = False
+                req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+                if fenced:
+                    # The PP launch stamps a request only with the switch on.
+                    req.disagg_forward_event = object()
+                order = []
+                scheduler.checkpoint_disagg_prefill = lambda r, **kwargs: order.append(
+                    ("checkpoint", kwargs)
+                )
+                scheduler.send_kv_chunk.side_effect = lambda r, **kwargs: order.append(
+                    ("send", kwargs)
+                )
+                scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+                send = ("send", {"last_chunk": True})
+                self.assertEqual(
+                    order,
+                    [send, ("checkpoint", {"defer_frees": True})]
+                    if fenced
+                    else [("checkpoint", {}), send],
+                )
+                self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])

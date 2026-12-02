@@ -145,6 +145,17 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
+def _send_before_checkpoint(req: Req, cache: object) -> bool:
+    """SGLANG_PP_PD_FENCE_TRANSFER_READS: send a computed chunk before its checkpoint, since the checkpoint's
+    dedup may rebind req's row to tree slots that a later forward writes, past req's fence;
+    the checkpoint's frees then wait for the room's transfer (_apply_deferred_frees)."""
+    return (
+        getattr(req, "disagg_forward_event", None) is not None
+        and not req.pending_bootstrap
+        and hasattr(cache, "defer_device_frees")
+    )
+
+
 def _transfer_start_layer(*, pool, hf_text_config) -> int:
     # Hybrid pools count all layers in start_layer, but peer KV lists contain only
     # full-attention layers, so translate to a full-attention-relative offset.
@@ -716,14 +727,16 @@ class SchedulerDisaggregationPrefillMixin:
             if room is not None and room in kv_mgr.transfer_infos:
                 prefetch(room)
 
-    def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> None:
+    def checkpoint_disagg_prefill(
+        self: Scheduler, req: Req, defer_frees: bool = False
+    ) -> None:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
             return
 
-        if getattr(req, "disagg_settle_deferred", False) and hasattr(
+        if (defer_frees or getattr(req, "disagg_settle_deferred", False)) and hasattr(
             cache, "defer_device_frees"
         ):
             sink = getattr(req, "disagg_deferred_frees", None) or []
@@ -1179,7 +1192,9 @@ class SchedulerDisaggregationPrefillMixin:
                         advance_logprob_pt(i, req)
                         continue
 
-                self.checkpoint_disagg_prefill(req)
+                send_first = _send_before_checkpoint(req, self.tree_cache)
+                if not send_first:
+                    self.checkpoint_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1220,6 +1235,8 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                if send_first:
+                    self.checkpoint_disagg_prefill(req, defer_frees=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1562,13 +1579,13 @@ class SchedulerDisaggregationPrefillMixin:
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
         self._settle_early_sent_last_chunk(req, forget=True)
-        self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
         owns_resources = (
             req.kv.holds_kv or req.kv.holds_mamba or req.metadata_buffer_index >= 0
         )
         if not owns_resources:
             # A bootstrap failure or earlier abort already retired it.
+            self._apply_deferred_frees(req)
             return False
 
         sender = req.disagg_kv_sender
@@ -1582,6 +1599,8 @@ class SchedulerDisaggregationPrefillMixin:
             if self._pp_fence_reads:
                 # After the abort: it stops the chunks not yet dequeued, so the count covers every read left.
                 self._pp_fence_drain_room(req)
+        # After the drain: a chunk sent before its checkpoint may still read these slots.
+        self._apply_deferred_frees(req)
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
@@ -1666,7 +1685,11 @@ class SchedulerDisaggregationPrefillMixin:
             computed = (
                 not park_chunked_prefill_enabled() or req.extend_end > req.prefix_len
             )
-            if computed:
+            send_first = computed and _send_before_checkpoint(req, self.tree_cache)
+            if send_first:
+                self.send_kv_chunk(req)
+                self.checkpoint_disagg_prefill(req, defer_frees=True)
+            elif computed:
                 self.checkpoint_disagg_prefill(req)
 
             if not self.check_bootstrap(req):
@@ -1690,7 +1713,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.extend_end,
                     len(req.origin_input_ids),
                 )
-            elif computed:
+            elif computed and not send_first:
                 self.send_kv_chunk(req)
 
             if self.chunked_req is not None:

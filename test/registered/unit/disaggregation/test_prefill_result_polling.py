@@ -2172,6 +2172,35 @@ class TestFenceTransferReads(CustomTestCase):
                         order, (["drain"] if fence else []) + ["frees", "release"]
                     )
 
+    def test_aborted_result_frees_held_slots_after_the_drain(self):
+        # A chunk sent before its checkpoint may still read the slots that checkpoint freed late.
+        mixin = SchedulerDisaggregationPrefillMixin
+        order = []
+        req = SimpleNamespace(
+            rid="r",
+            kv=SimpleNamespace(holds_kv=True, holds_mamba=False),
+            metadata_buffer_index=-1,
+            disagg_kv_sender=SimpleNamespace(abort=lambda: order.append("abort")),
+            to_finish=None,
+            cache_request_handle=None,
+        )
+        sched = SimpleNamespace(
+            _pp_fence_reads=True,
+            _settle_early_sent_last_chunk=lambda r, forget: False,
+            clear_pending_chunk_send=lambda r: None,
+            _pp_fence_drain_room=lambda r: order.append("drain"),
+            _apply_deferred_frees=lambda r: order.append("frees"),
+            req_to_metadata_buffer_idx_allocator=Mock(),
+            tree_cache=Mock(),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.release_kv_cache",
+            side_effect=lambda *a, **k: order.append("release"),
+        ):
+            retired = mixin._retire_aborted_prefill_result(sched, req)
+        self.assertTrue(retired)
+        self.assertEqual(order, ["abort", "drain", "frees", "release"])
+
 
 class TestDeferredEarlySettle(CustomTestCase):
     """SGLANG_PP_PD_DEFER_EARLY_SETTLE: a result does not wait for its early-sent last

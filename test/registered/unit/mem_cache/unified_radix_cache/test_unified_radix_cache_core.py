@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import (
     FINISH_LENGTH,
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingWriteThrough,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_serving,
     publish,
     reset_context,
@@ -679,6 +681,68 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertFalse(req.lock.swa_released)
 
         cache.unlock(req.lock)
+        cache.sanity_check()
+
+    @requires(lambda cfg: cfg.components == (ComponentType.FULL,), "requires Full only")
+    def test_fenced_pd_prefill_chunk_is_sent_from_its_own_slots(self):
+        # A chunked PD prefill request that matched one page; a twin inserted the same
+        # chain meanwhile. With SGLANG_PP_PD_FENCE_TRANSFER_READS its middle chunk leaves
+        # from the slots its own forward wrote, which stay allocated until its room ends.
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+        tokens = self._make_seq(1, 3)
+        twin, twin_slots = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        req, own_slots = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        req_to_token_pool.write((req.kv.req_pool_idx, slice(0, ps)), twin_slots[:ps])
+        allocator.free(own_slots[:ps])
+        req.kv.cache_protected_len = req.prefix_len = req.start_send_idx = ps
+        req.origin_input_ids = array("q", self._make_seq(1, 4))  # one page still to go
+        req.disagg_forward_event = object()  # the PP launch stamps it with the fence on
+        sent = []
+        req.disagg_kv_sender = SimpleNamespace(
+            get_max_transfer_tokens=lambda: None,
+            should_send_kv_chunk=lambda num_pages, is_last: True,
+            send=lambda pages, state_indices, **kwargs: sent.append(pages.tolist()),
+        )
+        sched = SchedulerDisaggregationPrefillMixin()
+        sched.chunked_req = req
+        sched.enable_overlap = sched.enable_staging = False
+        sched._pp_pd_local_placeholder = False
+        sched.kv_checksum_computer = None
+        sched.tree_cache = cache
+        sched.req_to_token_pool = req_to_token_pool
+        sched.token_to_kv_pool_allocator = allocator
+        sched.disagg_prefill_pending_chunk_rids = set()
+
+        with get_disagg().override(disaggregation_mode="prefill"):
+            cache.checkpoint(twin, up_to=twin.extend_end)
+            avail_before = allocator.available_size()
+            sched.process_prefill_chunk(
+                last_batch=None, running_batch=SimpleNamespace(batch_is_full=True)
+            )
+
+        # This fixture's allocator pages may be finer than the tree's.
+        page = allocator.page_size
+        self.assertEqual(sent, [(own_slots[ps : 3 * ps : page] // page).tolist()])
+        self.assertEqual(req.start_send_idx, 3 * ps)
+        # The checkpoint still rebinds the row; the slots it replaced are held.
+        self.assertTrue(
+            torch.equal(
+                req_to_token_pool.req_to_token[req.kv.req_pool_idx, : 3 * ps],
+                twin_slots.to(req_to_token_pool.req_to_token.dtype),
+            )
+        )
+        self.assertEqual(allocator.available_size(), avail_before)
+        sched._apply_deferred_frees(req)  # the inflight queue saw Success or Failed
+        self.assertEqual(allocator.available_size(), avail_before + 2 * ps)
+        sched._apply_deferred_frees(req)
+        self.assertEqual(allocator.available_size(), avail_before + 2 * ps)
+        cache.unlock(req.lock)
+        cache.unlock(twin.lock)
         cache.sanity_check()
 
     @requires_swa_only
