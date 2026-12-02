@@ -229,6 +229,16 @@ class TestK31F3ho(CustomTestCase):
             # BF16 atomic adds of 8 routes in another order: a few BF16 ulps per element.
             self.assertLess(rel.max().item(), 1e-2, n)
 
+    def test_selfcheck_under_bf16_default_dtype(self):
+        """Model load runs under a bf16 default dtype; the engage self-check must still pass float32 router weights."""
+        weights, runner = self._engage(top_k=8, max_rows=4096)
+        saved = torch.get_default_dtype()
+        self.addCleanup(torch.set_default_dtype, saved)
+        torch.set_default_dtype(torch.bfloat16)
+        self.assertLess(
+            a4w4._f3ho_selfcheck(runner, weights, 8), a4w4._F3HO_MAX_REL_ERR
+        )
+
     def test_declines_on_another_flashinfer_build(self):
         """The vendored kernels are copies of FlashInfer 0.7.2 files: another build must leave the served path alone."""
         import flashinfer
