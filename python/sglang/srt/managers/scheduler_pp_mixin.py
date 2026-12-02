@@ -320,6 +320,14 @@ class SchedulerPPMixin:
                 "PP PD prefill: every KV transfer read waits for the forward that wrote its rows, and a failed room "
                 "is freed once its transfer drains (SGLANG_PP_PD_FENCE_TRANSFER_READS)."
             )
+            backend = get_disagg().disaggregation_transfer_backend
+            if backend not in ("mooncake", "mori"):
+                logger.warning(
+                    "SGLANG_PP_PD_FENCE_TRANSFER_READS: the %s transfer backend does not wait on a chunk's event; "
+                    "only the failed-room drain applies.",
+                    backend,
+                )
+            self._pp_fence_log_at = time.monotonic()
         early_send = self._pp_pd_early_send_enabled()
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
@@ -451,6 +459,7 @@ class SchedulerPPMixin:
                         # The forward-end event every later KV read of these rows waits for.
                         for req in cur_batch.reqs:
                             req.disagg_forward_event = self.launch_event
+                        self._pp_fence_log(len(cur_batch.reqs))
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
@@ -1211,6 +1220,17 @@ class SchedulerPPMixin:
             self._pp_stage_release_margin,
             {k: round(v, 1) for k, v in self._pp_stage_release_stats.items()},
         )
+
+    def _pp_fence_log(self: Scheduler, stamped: int) -> None:
+        """SGLANG_PP_PD_FENCE_TRANSFER_READS: count the stamped requests; one counter line every 60 s per stage."""
+        from sglang.srt.disaggregation.prefill import _FENCE_STATS
+
+        _FENCE_STATS["stamped_reqs"] += stamped
+        now = time.monotonic()
+        if now - self._pp_fence_log_at < 60.0:
+            return
+        self._pp_fence_log_at = now
+        logger.info("PP PD fence: %s (since boot)", dict(_FENCE_STATS))
 
     def _pp_init_stage_release(self: Scheduler, release_relay: bool) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: fixed at boot on every stage, since a stage that did not wait for its

@@ -120,6 +120,8 @@ logger = logging.getLogger(__name__)
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
 # Arbitrary bound (a chunk's write takes milliseconds): past it a stuck transfer must not stall the loop.
 _FENCE_DRAIN_TIMEOUT_S = 30.0
+# SGLANG_PP_PD_FENCE_TRANSFER_READS counters, logged by the PP prefill loop every 60 s.
+_FENCE_STATS = {"fenced_segments": 0, "stamped_reqs": 0, "drains": 0, "drain_waits": 0}
 
 _is_npu = is_npu()
 
@@ -1357,8 +1359,10 @@ class SchedulerDisaggregationPrefillMixin:
         if outstanding is None:
             return
         room = sender.bootstrap_room
+        _FENCE_STATS["drains"] += 1
         if outstanding.get(room, 0) <= 0:
             return
+        _FENCE_STATS["drain_waits"] += 1
         start = time.perf_counter()
         while outstanding.get(room, 0) > 0:
             if time.perf_counter() - start > _FENCE_DRAIN_TIMEOUT_S:
@@ -1462,8 +1466,6 @@ class SchedulerDisaggregationPrefillMixin:
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
         self._settle_early_sent_last_chunk(req, forget=True)
-        if self._pp_fence_reads:
-            self._pp_fence_drain_room(req)
         self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
         owns_resources = (
@@ -1481,6 +1483,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # Transport notification is best effort; local ownership must
                 # still be released or the next idle invariant check will fail.
                 logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+            if self._pp_fence_reads:
+                # After the abort: it stops the chunks not yet dequeued, so the count covers every read left.
+                self._pp_fence_drain_room(req)
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
@@ -2161,10 +2166,8 @@ class SchedulerDisaggregationPrefillMixin:
                 payloads[st]() if st in payloads else None for st in state_types
             ]
 
-        # Stamped at the PP launch of the micro-batch that last computed this request's rows.
-        fence_event = (
-            getattr(req, "disagg_forward_event", None) if self._pp_fence_reads else None
-        )
+        # SGLANG_PP_PD_FENCE_TRANSFER_READS: stamped at the PP launch of the micro-batch that last computed the rows.
+        fence_event = getattr(req, "disagg_forward_event", None)
         transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
@@ -2214,6 +2217,7 @@ class SchedulerDisaggregationPrefillMixin:
             if fence_event is not None:
                 # send() consumes the event per call: give every segment the forward that wrote its rows.
                 sender._early_send_wait_event = fence_event
+                _FENCE_STATS["fenced_segments"] += 1
             if indices_event is not None:
                 sender.send(
                     page_indices,
