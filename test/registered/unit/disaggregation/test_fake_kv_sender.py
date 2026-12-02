@@ -140,6 +140,23 @@ class _RecordingSender:
         self.calls.append((kv_indices, state_indices, kwargs))
 
 
+class _SegmentSender(_RecordingSender):
+    """Splits a send into segments and, like CommonKVSender.send, consumes the early-send event per call."""
+
+    def __init__(self):
+        super().__init__()
+        self._early_send_wait_event = None
+        self.events = []
+
+    def get_max_transfer_tokens(self):
+        return 64
+
+    def send(self, kv_indices, state_indices=None, num_kv_tokens=None, **kwargs):
+        self.events.append(self._early_send_wait_event)
+        self._early_send_wait_event = None
+        super().send(kv_indices, state_indices, num_kv_tokens, **kwargs)
+
+
 class TestFakeSenderAsyncIndices(unittest.TestCase):
     """SGLANG_DISAGG_FAKE_SENDER_ASYNC_INDICES: the fake sender takes Mooncake's
     async_d2h readback (no .cpu()) and still concludes; other senders keep the
@@ -302,6 +319,28 @@ class TestFakeSenderAsyncIndices(unittest.TestCase):
             sent[1].tobytes(), self._expected_pages(72, self.TOTAL).tobytes()
         )
         self.assertEqual(req2.start_send_idx, self.TOTAL)
+
+    def test_fence_gives_every_segment_the_forward_that_wrote_its_rows(self):
+        """SGLANG_PP_PD_FENCE_TRANSFER_READS: under PP a middle chunk is sent before its forward ends; every segment
+        of the send must wait for that forward, not only the first (send() consumes the event per call)."""
+        for fence in (False, True):
+            with self.subTest(fence=fence):
+                sender = _SegmentSender()
+                scheduler, req = self._make(sender, start=0, end=192)
+                scheduler._pp_fence_reads = fence
+                forward_end = object()
+                req.disagg_forward_event = forward_end
+                self._run(
+                    True,
+                    SchedulerDisaggregationPrefillMixin._send_kv_chunk,
+                    scheduler,
+                    req,
+                    last_chunk=False,
+                )
+                self.assertGreater(len(sender.events), 1)
+                self.assertEqual(
+                    sender.events, [forward_end if fence else None] * len(sender.events)
+                )
 
     def test_flag_off_fake_sender_unchanged(self):
         sender = self._fake_sender()

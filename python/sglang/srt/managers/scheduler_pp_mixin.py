@@ -314,6 +314,12 @@ class SchedulerPPMixin:
                 pp_sync_window(),
             )
         self._pp_init_stage_release(release_relay)
+        self._pp_fence_reads = envs.SGLANG_PP_PD_FENCE_TRANSFER_READS.get()
+        if self._pp_fence_reads:
+            logger.info(
+                "PP PD prefill: every KV transfer read waits for the forward that wrote its rows, and a failed room "
+                "is freed once its transfer drains (SGLANG_PP_PD_FENCE_TRANSFER_READS)."
+            )
         early_send = self._pp_pd_early_send_enabled()
         if early_send:
             self.disagg_prefill_early_sent_rids = set()
@@ -441,6 +447,10 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if self._pp_fence_reads:
+                        # The forward-end event every later KV read of these rows waits for.
+                        for req in cur_batch.reqs:
+                            req.disagg_forward_event = self.launch_event
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event

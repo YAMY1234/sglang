@@ -911,6 +911,10 @@ class Envs:
     # Under SGLANG_PP_PD_STAGE_RELEASE: seconds a stage waits at a release for its own transfer to end and drain;
     # past that the room is failed as a transfer timeout fails it (decode is told), and the stage frees it.
     SGLANG_PP_PD_STAGE_RELEASE_WAIT_S = EnvFloat(2.0)
+    # PP prefill: every KV transfer read waits for the forward that wrote its rows (a chunked request's
+    # middle chunks are sent at the next build, before that forward ends), and a failed room's rows are freed
+    # only once the transfer engine has no chunk of it dequeued or in flight.
+    SGLANG_PP_PD_FENCE_TRANSFER_READS = EnvBool(False)
     # PP: leave pp_size + pp_async_batch_depth rounds of HiCache, PD bootstrap and
     # PD release relay sends un-waited, not one (a gloo send completes on the recv).
     SGLANG_PP_SYNC_WINDOW = EnvBool(False)

@@ -21,7 +21,11 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import DisaggregationMode, pp_sync_polls
+from sglang.srt.disaggregation.utils import (
+    FAKE_BOOTSTRAP_HOST,
+    DisaggregationMode,
+    pp_sync_polls,
+)
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
@@ -1934,6 +1938,71 @@ class TestPPPrefillEarlySend(CustomTestCase):
             else:
                 self.assertEqual(landed, {"plain", "loaded"})
                 self.assertEqual(failed, {"plain"})
+
+
+class TestFenceTransferReads(CustomTestCase):
+    """SGLANG_PP_PD_FENCE_TRANSFER_READS: a room's rows are freed only once the transfer engine has no chunk of it
+    dequeued or in flight; Failed (an abort) stops only the chunks not yet dequeued."""
+
+    def test_drain_waits_for_the_in_flight_chunk(self):
+        outstanding = {7: 1}
+        order = []
+        sender = SimpleNamespace(
+            bootstrap_room=7, kv_mgr=SimpleNamespace(_staging_outstanding=outstanding)
+        )
+        req = SimpleNamespace(rid="r", disagg_kv_sender=sender)
+
+        def write_ends():
+            time.sleep(0.05)
+            order.append("write_end")
+            outstanding[7] = 0
+
+        writer = threading.Thread(target=write_ends)
+        writer.start()
+        SchedulerDisaggregationPrefillMixin._pp_fence_drain_room(SimpleNamespace(), req)
+        order.append("free")
+        writer.join()
+        self.assertEqual(order, ["write_end", "free"])
+
+    def test_release_drains_before_any_free_on_success_and_failure(self):
+        mixin = SchedulerDisaggregationPrefillMixin
+        for fence in (False, True):
+            for poll in (KVPoll.Success, KVPoll.Failed):
+                with self.subTest(fence=fence, poll=poll):
+                    order = []
+                    req = SimpleNamespace(
+                        rid="r",
+                        pending_bootstrap=False,
+                        return_routed_experts=False,
+                        finished_reason=FINISH_ABORT("aborted"),
+                        bootstrap_host=FAKE_BOOTSTRAP_HOST,
+                        metadata_buffer_index=-1,
+                        time_stats=Mock(),
+                        disagg_kv_sender=Mock(),
+                        cache_request_handle=None,
+                        return_logprob=False,
+                    )
+                    sched = SimpleNamespace(
+                        disagg_prefill_inflight_queue=[req],
+                        _pp_stage_release=False,
+                        _pp_fence_reads=fence,
+                        _pp_fence_drain_room=lambda r: order.append("drain"),
+                        _apply_deferred_frees=lambda r: order.append("frees"),
+                        handle_inflight_transfer_failure=lambda r: order.append("release"),
+                        tree_cache=Mock(),
+                        output_streamer=Mock(),
+                        req_to_metadata_buffer_idx_allocator=Mock(),
+                    )
+                    with patch(
+                        "sglang.srt.disaggregation.prefill.release_kv_cache",
+                        side_effect=lambda *a, **k: order.append("release"),
+                    ):
+                        mixin.process_disagg_prefill_inflight_queue(
+                            sched, pp_consensus_polls=[poll]
+                        )
+                    self.assertEqual(
+                        order, (["drain"] if fence else []) + ["frees", "release"]
+                    )
 
 
 class TestDeferredEarlySettle(CustomTestCase):

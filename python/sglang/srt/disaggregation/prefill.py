@@ -118,6 +118,8 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
+# Arbitrary bound (a chunk's write takes milliseconds): past it a stuck transfer must not stall the loop.
+_FENCE_DRAIN_TIMEOUT_S = 30.0
 
 _is_npu = is_npu()
 
@@ -607,6 +609,8 @@ class SchedulerDisaggregationPrefillMixin:
     # The current release pass's wait deadline (perf_counter), shared by its rooms.
     _pp_stage_release_deadline: Optional[float] = None
     _pp_stage_release_stats: MappingProxyType = MappingProxyType({})
+    # SGLANG_PP_PD_FENCE_TRANSFER_READS (set by event_loop_pp_disagg_prefill).
+    _pp_fence_reads: bool = False
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
@@ -1279,6 +1283,8 @@ class SchedulerDisaggregationPrefillMixin:
             elif poll == KVPoll.Success:  # transfer done
                 if self._pp_stage_release:
                     self._pp_wait_own_transfer(req)
+                if self._pp_fence_reads:
+                    self._pp_fence_drain_room(req)
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
@@ -1294,6 +1300,8 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
+                if self._pp_fence_reads:
+                    self._pp_fence_drain_room(req)
                 self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(req)
                 done_reqs.append(req)
@@ -1339,6 +1347,29 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_inflight_queue = undone_reqs
 
         return done_reqs
+
+    def _pp_fence_drain_room(self: Scheduler, req: Req) -> None:
+        """SGLANG_PP_PD_FENCE_TRANSFER_READS: before a room's rows are freed, wait until the transfer engine has no
+        chunk of it dequeued or in flight; Failed (an abort, a timeout) stops only chunks not yet dequeued. Every
+        stage waits at the same release, so the stages stay in step; bounded, after which it frees as before."""
+        sender = req.disagg_kv_sender
+        outstanding = getattr(getattr(sender, "kv_mgr", None), "_staging_outstanding", None)
+        if outstanding is None:
+            return
+        room = sender.bootstrap_room
+        if outstanding.get(room, 0) <= 0:
+            return
+        start = time.perf_counter()
+        while outstanding.get(room, 0) > 0:
+            if time.perf_counter() - start > _FENCE_DRAIN_TIMEOUT_S:
+                logger.warning(
+                    "PP PD fence: room %s still has %d transfer chunks out after %.0f s; freeing its rows",
+                    room,
+                    outstanding.get(room, 0),
+                    _FENCE_DRAIN_TIMEOUT_S,
+                )
+                return
+            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
     def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
@@ -1431,6 +1462,8 @@ class SchedulerDisaggregationPrefillMixin:
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
         self._settle_early_sent_last_chunk(req, forget=True)
+        if self._pp_fence_reads:
+            self._pp_fence_drain_room(req)
         self._apply_deferred_frees(req)
         self.clear_pending_chunk_send(req)
         owns_resources = (
@@ -2128,6 +2161,10 @@ class SchedulerDisaggregationPrefillMixin:
                 payloads[st]() if st in payloads else None for st in state_types
             ]
 
+        # Stamped at the PP launch of the micro-batch that last computed this request's rows.
+        fence_event = (
+            getattr(req, "disagg_forward_event", None) if self._pp_fence_reads else None
+        )
         transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
@@ -2174,6 +2211,9 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             send_state_indices = state_indices if segment_is_last else None
             aux_kwargs = {} if send_aux else {"send_aux": False}
+            if fence_event is not None:
+                # send() consumes the event per call: give every segment the forward that wrote its rows.
+                sender._early_send_wait_event = fence_event
             if indices_event is not None:
                 sender.send(
                     page_indices,
