@@ -327,9 +327,10 @@ class TestFakeSenderAsyncIndices(unittest.TestCase):
             with self.subTest(fence=fence):
                 sender = _SegmentSender()
                 scheduler, req = self._make(sender, start=0, end=192)
-                scheduler._pp_fence_reads = fence
                 forward_end = object()
-                req.disagg_forward_event = forward_end
+                if fence:
+                    # The PP launch stamps a request only with the switch on.
+                    req.disagg_forward_event = forward_end
                 self._run(
                     True,
                     SchedulerDisaggregationPrefillMixin._send_kv_chunk,
