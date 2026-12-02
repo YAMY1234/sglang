@@ -3,7 +3,7 @@
 import itertools
 import unittest
 
-from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap, ReserveGate
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -88,11 +88,65 @@ class TestDeferredBootstrap(unittest.TestCase):
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
             lambda: self.table.close(1, self.owner),
-            lambda: self.table.discard(1, self.owner),
         ):
             operation()
             self.assertTrue(self.table.lock.acquire(blocking=False))
             self.table.lock.release()
+
+
+class TestReserveGate(unittest.TestCase):
+    """prefill_start: decode attention TP > 1 registers one endpoint per rank."""
+
+    def setUp(self):
+        self.gate = ReserveGate(timeout=10)
+        self.owner = object()
+        self.ranks = [("decode", port) for port in (1, 2, 3, 4)]
+
+    def test_every_rank_hears_readiness_once_including_late_registers(self):
+        self.gate.open(1, self.owner)
+        for rank in self.ranks[:2]:
+            self.assertEqual(self.gate.register(1, rank), [])
+        self.assertEqual(
+            self.gate.complete(1, self.owner), [(r, False) for r in self.ranks[:2]]
+        )
+        self.assertEqual(self.gate.complete(1, self.owner), [])
+        self.assertEqual(self.gate.register(1, self.ranks[2]), [(self.ranks[2], False)])
+        self.assertEqual(self.gate.register(1, self.ranks[2]), [])
+        self.assertEqual(self.gate.complete(1, object()), [])
+        self.assertEqual(self.gate.fail(1), [(r, True) for r in self.ranks[:3]])
+        self.assertEqual(self.gate.fail(1), [])
+        self.assertEqual(self.gate.register(1, self.ranks[3]), [(self.ranks[3], True)])
+
+    def test_discard_keeps_only_a_failed_room_as_a_tombstone(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.gate.open(1, self.owner)
+                if failed:
+                    self.gate.fail(1)
+                self.gate.discard(1, object())
+                self.assertIs(self.gate.rooms[1].owner, self.owner)
+                self.gate.discard(1, self.owner)
+                if failed:
+                    self.assertIsNone(self.gate.rooms[1].owner)
+                    self.assertEqual(
+                        self.gate.register(1, self.ranks[0]), [(self.ranks[0], True)]
+                    )
+                    del self.gate.rooms[1]
+                else:
+                    self.assertNotIn(1, self.gate.rooms)
+
+    def test_no_lock_escapes_any_operation(self):
+        for operation in (
+            lambda: self.gate.open(1, self.owner),
+            lambda: self.gate.register(1, self.ranks[0]),
+            lambda: self.gate.has_endpoint(1),
+            lambda: self.gate.complete(1, self.owner),
+            lambda: self.gate.fail(1),
+            lambda: self.gate.discard(1, self.owner),
+        ):
+            operation()
+            self.assertTrue(self.gate.lock.acquire(blocking=False))
+            self.gate.lock.release()
 
 
 if __name__ == "__main__":

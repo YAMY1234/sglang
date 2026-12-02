@@ -7,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap, ReserveGate
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -72,6 +73,22 @@ class TestAllocationConfiguration(CustomTestCase):
                 values.update(changed)
                 with self.assertRaisesRegex(ValueError, "prefill_complete"):
                     handle_pd_disaggregation(ServerArgs(**values))
+
+
+    def test_only_prefill_complete_turns_on_optimistic_prefill(self):
+        """prefill_complete needs optimistic prefill and enables it by default; a
+        policy branch added beside it once took that default away."""
+        for policy, attempts in (("prefill_complete", 1), ("prefill_start", 0)):
+            with self.subTest(policy=policy):
+                args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="prefill",
+                    disaggregation_decode_allocation_policy=policy,
+                )
+                handle_pd_disaggregation(args)
+                self.assertEqual(
+                    resolving_view(args).optimistic_prefill_attempts, attempts
+                )
 
 
 class TestAllocationIntegration(CustomTestCase):
@@ -249,13 +266,13 @@ class TestAllocationIntegration(CustomTestCase):
         self.prefill.defer_decode_allocation = False
         self.decode.defer_decode_allocation = False
         self.prefill.deferred_bootstrap = None
-        self.prefill.reserve_gate = DeferredBootstrap(8)
+        self.prefill.reserve_gate = ReserveGate(8)
 
     def test_prefill_start_decode_reserves_once_asked_and_clear_stays_silent(self):
         """Decode sees an allocatable room only after prefill asks, once, in either
-        arrival order; prefill_complete's room is never announced by an ask. A clear
-        after success sends nothing: under stage release PP0 clears while later
-        stages may still be sending."""
+        arrival order, on every decode attention rank; prefill_complete's room is
+        never announced by an ask. A clear after success sends nothing: under stage
+        release PP0 clears while later stages may still be sending."""
         sender, receiver = self.sender(9), self.receiver(9)
         self.flush()
         sender.request_reservation()
@@ -272,9 +289,19 @@ class TestAllocationIntegration(CustomTestCase):
                 else:
                     sender = self.sender(room)
                     receiver = self.receiver(room, policy="prefill_start")
+                    self.assertFalse(sender.can_request_reservation())
                 self.flush()
+                self.assertTrue(sender.can_request_reservation())
+                peer = [b"BOOTSTRAP", str(room).encode(), b"decode", b"3"]
+                self.prefill._handle_bootstrap_message(peer)
+                self.assertEqual(list(self.wire), [])
                 self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
                 sender.request_reservation()
+                to_peer = [m for m in self.wire if m[0] == "tcp://decode:3"]
+                self.assertEqual(len(to_peer), 1)
+                self.wire.remove(to_peer[0])
+                _, status, _, _ = self.decode.parse_kv_status_message(to_peer[0][1])
+                self.assertEqual(status, KVPoll.WaitingForInput)
                 self.flush()
                 self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
                 sender.request_reservation()
@@ -311,6 +338,33 @@ class TestAllocationIntegration(CustomTestCase):
                     self.flush()
                     self.assertEqual(receiver.poll(), KVPoll.Failed)
                     self.assertIsNone(self.prefill.reserve_gate.rooms[room].owner)
+
+    def test_prefill_start_aborted_waiting_request_retires_its_room(self):
+        """A client abort of a request still waiting for admission fails decode and
+        retires the room: nothing else clears a sender that never ran a forward."""
+        self.use_prefill_start()
+        sender, receiver = self.sender(), self.receiver(policy="prefill_start")
+        self.flush()
+        sender.request_reservation()
+        self.flush()
+        req = SimpleNamespace(
+            disagg_kv_sender=sender,
+            kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
+            pending_bootstrap=True,
+            metadata_buffer_index=-1,
+        )
+        scheduler = SimpleNamespace(
+            clear_pending_chunk_send=Mock(),
+            req_to_metadata_buffer_idx_allocator=Mock(),
+            tree_cache=Mock(),
+        )
+        SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req(
+            scheduler, req
+        )
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertIsNone(self.prefill.reserve_gate.rooms[1].owner)
+        self.assertNotIn(1, self.prefill.request_status)
 
     def test_fake_warmup_sender_never_registers_deferred_bootstrap(self):
         sender = FakeKVSender(self.prefill, "fake:0", 0)

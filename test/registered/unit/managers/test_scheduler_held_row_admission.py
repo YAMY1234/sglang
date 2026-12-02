@@ -221,6 +221,10 @@ class _StageSender:
         assert self.stage == 0, "only PP0 polls; later stages take its relay"
         return self.decode.status[self.rid]
 
+    def can_request_reservation(self):
+        assert self.stage == 0
+        return True
+
     def request_reservation(self):
         assert self.stage == 0
         self.decode.asked.setdefault(self.rid, self.decode.pass_no)

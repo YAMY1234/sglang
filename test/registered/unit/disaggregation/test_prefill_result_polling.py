@@ -1699,6 +1699,7 @@ class _StartSender:
 
     def __init__(self, status):
         self.status = status
+        self.registered = True
         self.polled = 0
         self.asks = 0
         self.init_args = None
@@ -1706,6 +1707,9 @@ class _StartSender:
     def poll_pp_consensus(self):
         self.polled += 1
         return self.status
+
+    def can_request_reservation(self):
+        return self.registered
 
     def request_reservation(self):
         self.asks += 1
@@ -1817,9 +1821,14 @@ class TestPPPrefillStartBootstrap(CustomTestCase):
         pp0 = queues[0]
         pp0.ask_reservations(pp0.scheduler.waiting_queue)
         self.assertEqual(pp0._reserve_asks, 1)
-        pp0.reserve_ask_fifo = True
-        pp0.reserve_lookahead = 4
+        # A room decode has not registered is neither asked nor held.
         n = pp0.scheduler.waiting_queue[-1]
+        n.disagg_kv_sender.registered = False
+        pp0.reserve_lookahead = 4
+        pp0.ask_reservations(pp0.scheduler.waiting_queue)
+        self.assertEqual(n.disagg_kv_sender.asks, 0)
+        n.disagg_kv_sender.registered = True
+        pp0.reserve_ask_fifo = True
         pp0.ask_reservations(pp0.scheduler.waiting_queue)
         self.assertEqual(n.disagg_kv_sender.asks, 1)
 

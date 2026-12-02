@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 BootstrapNotification = tuple[tuple[str, int], bool] | None
 
@@ -91,19 +91,6 @@ class DeferredBootstrap:
             state.failed = True
             return self._notification(state)
 
-    def discard(self, room: int, owner: object) -> None:
-        """Retire the owner without notifying; a failed room stays a tombstone
-        so a late endpoint still learns of the failure."""
-        with self.lock:
-            state = self.rooms.get(room)
-            if state is None or state.owner is not owner:
-                return
-            if not state.failed:
-                del self.rooms[room]
-                return
-            state.owner = None
-            state.expires_at = time.monotonic() + self.timeout
-
     def close(
         self, room: int, owner: object, *, success: bool = False
     ) -> BootstrapNotification:
@@ -123,3 +110,89 @@ class DeferredBootstrap:
             # Retain a bounded tombstone: a late endpoint must not wait forever
             # or attach to a second request using the same bootstrap room.
             return None if already_failed else self._notification(state)
+
+
+@dataclass
+class ReserveRoom:
+    owner: object | None = None
+    endpoints: list[tuple[str, int]] = field(default_factory=list)
+    ready: bool = False
+    failed: bool = False
+    expires_at: float = 0.0
+
+
+class ReserveGate:
+    """prefill_start: a room's decode endpoints, one per decode attention rank.
+    Each endpoint hears readiness once (at the ask, or at its own later register)
+    and every endpoint hears a failure. Like DeferredBootstrap, no I/O."""
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        self.rooms: dict[int, ReserveRoom] = {}
+        self.lock = threading.Lock()
+        self._next_cleanup = 0.0
+
+    def _room(self, room: int) -> ReserveRoom:
+        now = time.monotonic()
+        if now >= self._next_cleanup:
+            self.rooms = {
+                key: state
+                for key, state in self.rooms.items()
+                if state.owner is not None or state.expires_at > now
+            }
+            self._next_cleanup = now + min(1.0, self.timeout)
+        return self.rooms.setdefault(room, ReserveRoom(expires_at=now + self.timeout))
+
+    def open(self, room: int, owner: object) -> ReserveRoom | None:
+        with self.lock:
+            state = self._room(room)
+            if state.owner is not None:
+                return None
+            state.owner = owner
+            return state
+
+    def register(
+        self, room: int, endpoint: tuple[str, int]
+    ) -> list[tuple[tuple[str, int], bool]]:
+        with self.lock:
+            state = self._room(room)
+            if endpoint in state.endpoints:
+                return []
+            state.endpoints.append(endpoint)
+            if state.failed or state.ready:
+                return [(endpoint, state.failed)]
+            return []
+
+    def has_endpoint(self, room: int) -> bool:
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and bool(state.endpoints)
+
+    def complete(self, room: int, owner: object) -> list[tuple[tuple[str, int], bool]]:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is not owner or state.failed or state.ready:
+                return []
+            state.ready = True
+            return [(endpoint, False) for endpoint in state.endpoints]
+
+    def fail(self, room: int) -> list[tuple[tuple[str, int], bool]]:
+        with self.lock:
+            state = self._room(room)
+            if state.failed:
+                return []
+            state.failed = True
+            return [(endpoint, True) for endpoint in state.endpoints]
+
+    def discard(self, room: int, owner: object) -> None:
+        """Retire the owner without notifying; a failed room stays a tombstone
+        so a late endpoint still learns of the failure."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is not owner:
+                return
+            if not state.failed:
+                del self.rooms[room]
+                return
+            state.owner = None
+            state.expires_at = time.monotonic() + self.timeout

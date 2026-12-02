@@ -40,7 +40,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -623,7 +623,8 @@ class PrefillBootstrapQueue:
                 # False (no metadata buffer) keeps it pending; it retries next pass.
                 self.finalize_bootstrap(req)
         if failed:
-            self.scheduler.waiting_queue = [
+            # In place: a caller may already hold the list it will extend.
+            self.scheduler.waiting_queue[:] = [
                 r for r in self.scheduler.waiting_queue if r not in failed
             ]
 
@@ -644,7 +645,11 @@ class PrefillBootstrapQueue:
         for req in order:
             if held >= self.reserve_lookahead:
                 break
-            if req.pending_bootstrap and not req.disagg_reserve_asked:
+            if (
+                req.pending_bootstrap
+                and not req.disagg_reserve_asked
+                and req.disagg_kv_sender.can_request_reservation()
+            ):
                 req.disagg_kv_sender.request_reservation()
                 req.disagg_reserve_asked = True
                 self._reserve_asks += 1
@@ -733,6 +738,12 @@ class SchedulerDisaggregationPrefillMixin:
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is not None and hasattr(sender, "abort"):
             sender.abort()
+            if (
+                isinstance(sender, CommonKVSender)
+                and sender.kv_mgr.reserve_gate is not None
+            ):
+                # Nothing else clears a sender that never reached a forward.
+                sender.clear()
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)

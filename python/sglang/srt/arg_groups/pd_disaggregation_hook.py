@@ -46,8 +46,6 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
 
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
-    elif cfg.disaggregation_decode_allocation_policy == "prefill_start":
-        _validate_prefill_start(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -55,6 +53,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             declare_resolution(
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
+    elif cfg.disaggregation_decode_allocation_policy == "prefill_start":
+        _validate_prefill_start(server_args)
 
     if cfg.disaggregation_mode == "prefill" and cfg.dcp_size > 1:
         logger.warning(
@@ -255,12 +255,25 @@ def _validate_prefill_start(server_args: ServerArgs) -> None:
         unsupported.append("transfer backends other than Mooncake")
     if cfg.enable_pd_role_switch:
         unsupported.append("runtime PD role switching")
+    if cfg.disaggregation_mode == "prefill" and cfg.attn_cp_size != 1:
+        unsupported.append("prefill attention context parallelism")
+    if cfg.enable_pdmux or cfg.decoupled_spec_role != "null":
+        unsupported.append("PD multiplexing or decoupled speculation")
+    if cfg.encoder_only or cfg.language_only:
+        unsupported.append("encoder disaggregation")
+    if cfg.enable_hisparse:
+        unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
     if envs.SGLANG_RUST_SERVER.get():
         unsupported.append("the Rust bootstrap registry")
+    if cfg.enable_priority_scheduling and not cfg.disable_priority_preemption:
+        # A preempted request is re-added with a second sender for its room.
+        unsupported.append("priority preemption")
+    if envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD.get() < 1:
+        unsupported.append("SGLANG_DISAGG_PREFILL_START_LOOKAHEAD below 1")
     if unsupported:
         raise ValueError(
             "--disaggregation-decode-allocation-policy prefill_start does not "

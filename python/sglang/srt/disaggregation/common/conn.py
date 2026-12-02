@@ -41,6 +41,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
+    ReserveGate,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -291,7 +292,7 @@ class CommonKVManager(BaseKVManager):
     transfer_timeout_any_state: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     # prefill_start: decode endpoints by room; prefill PP0 asks decode to reserve.
-    reserve_gate: Optional[DeferredBootstrap] = None
+    reserve_gate: Optional[ReserveGate] = None
     # Decode waits for a prefill readiness notice before it reserves.
     decode_waits_for_prefill: bool = False
     _staging_ctx = None
@@ -444,7 +445,7 @@ class CommonKVManager(BaseKVManager):
             policy == "prefill_start"
             and disaggregation_mode == DisaggregationMode.PREFILL
         ):
-            self.reserve_gate = DeferredBootstrap(
+            self.reserve_gate = ReserveGate(
                 envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
                 + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
             )
@@ -718,8 +719,17 @@ class CommonKVManager(BaseKVManager):
             return
         self.request_status[bootstrap_room] = max(current, status)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification | List[BootstrapNotification],
+    ) -> None:
         if notification is None:
+            return
+        if isinstance(notification, list):
+            # A ReserveGate room answers every decode endpoint it holds.
+            for each in notification:
+                self._notify_bootstrap(room, each)
             return
         endpoint, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
@@ -2319,6 +2329,15 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
 
+    def can_request_reservation(self) -> bool:
+        """prefill_start: decode has registered this room here, so an ask reaches it."""
+        gate = self.kv_mgr.reserve_gate
+        return (
+            gate is not None
+            and self._owns_bootstrap_room
+            and gate.has_endpoint(self.bootstrap_room)
+        )
+
     def request_reservation(self) -> None:
         """prefill_start: ask decode to reserve this room now (idempotent per room)."""
         gate = self.kv_mgr.reserve_gate
@@ -2607,7 +2626,9 @@ class CommonKVSender(BaseKVSender):
                 == KVPoll.Success,
             )
             self._owns_bootstrap_room = False
-        elif self.kv_mgr.reserve_gate is not None and self._owns_bootstrap_room:
+        elif self.kv_mgr.reserve_gate is not None:
+            if not self._owns_bootstrap_room:
+                return
             # No notice here: under stage release PP0 clears before later stages
             # finish, and failures already notified decode through update_status.
             self.kv_mgr.reserve_gate.discard(self.bootstrap_room, self)
