@@ -196,6 +196,20 @@ class TestK31F3ho(CustomTestCase):
         self.assertFalse(runner.accepts(weights, 63, 1))
         self.assertFalse(runner.accepts(weights, 2305, 1))
 
+    def test_alternating_split_matches_served_bitwise_top1(self):
+        """K31PF_F3HO_BSMS with two splits: both alternating calls on one layer run, and each equals served bit for bit."""
+        with mock.patch.dict(os.environ, {"K31PF_F3HO_BSMS": "150,164"}):
+            weights, runner = self._engage(top_k=1, max_rows=2304)
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        ids = torch.randint(0, _E, (2048,), generator=torch.Generator().manual_seed(8))
+        ids = ids.to("cuda", torch.int32).view(-1, 1)
+        x = torch.randn(2048, _H, device="cuda", generator=gen).bfloat16()
+        w = torch.rand(2048, 1, device="cuda", generator=gen) + 0.5
+        for _ in range(2):
+            served, hybrid = self._both(weights, runner, x, ids, w)
+            self.assertTrue(torch.equal(served, hybrid))
+        self.assertEqual(runner.alt_calls[id(weights)], 2)
+
     def test_matches_served_up_to_add_order_top8(self):
         weights, runner = self._engage(top_k=8, max_rows=4096)
         gen = torch.Generator(device="cuda").manual_seed(6)

@@ -1283,12 +1283,15 @@ def _f3ho_selfcheck(runner, weights: CuteDslA4W4Weights, top_k: int) -> float:
     w = (w / w.sum(dim=1, keepdim=True)).contiguous()
     ref = torch.empty(rows, weights.hidden, device=device, dtype=torch.bfloat16)
     run(weights, x, ids, w, output=ref)
-    out = torch.empty_like(ref)
-    runner.run(weights, *_quantize_tokens(weights, x), ids, w, out)
-    err = (out.float() - ref.float()).norm(dim=1) / ref.float().norm(dim=1).clamp_min(
-        1e-6
-    )
-    return float(err.max())
+    err = 0.0
+    # An alternating runner (K31PF_F3HO_BSMS with two splits) checks both splits.
+    for _ in range(2 if runner.alt_b_clusters else 1):
+        out = torch.empty_like(ref)
+        runner.run(weights, *_quantize_tokens(weights, x), ids, w, out)
+        rel = (out.float() - ref.float()).norm(dim=1)
+        rel = rel / ref.float().norm(dim=1).clamp_min(1e-6)
+        err = max(err, float(rel.max()))
+    return err
 
 
 def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> None:
@@ -1344,7 +1347,8 @@ def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> No
         return
     _f3ho = runner
     logger.info(
-        "%s=%s on: rank=%d rows=[%d, %d] top_k=%d grid_clusters_b=%d grid_clusters_s=%d own_buffers_gb=%.3f "
+        "%s=%s on: rank=%d rows=[%d, %d] top_k=%d grid_clusters_b=%d grid_clusters_s=%d "
+        "alt_clusters_b=%d alt_clusters_s=%d own_buffers_gb=%.3f "
         "fc1_in_served_workspace=%d selfcheck_rel_err=%.5f flashinfer=%s",
         _F3HO_ENV,
         word,
@@ -1354,6 +1358,8 @@ def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> No
         top_k,
         runner.b_clusters,
         runner.s_clusters,
+        runner.alt_b_clusters,
+        runner.alt_s_clusters,
         runner.bufs.nbytes_own / 1e9,
         int(
             runner.bufs.fc1.data_ptr() == _get_workspace(weights, top_k).fc1.data_ptr()

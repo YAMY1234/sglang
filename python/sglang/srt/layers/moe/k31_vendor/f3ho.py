@@ -39,6 +39,9 @@ MAX_ROWS = 16384
 # (more 1-CTA tiles want fewer B SMs). Measured at T 16,384 on 212 SMs: 150 and 164 tie on captured layers 1/46/92,
 # 150 wins on the median real count profile (-13 % vs -3 % of the call) and loses less under uniform routing.
 _B_SMS = 150
+# Screen word K31PF_F3HO_BSMS=<b>[,<b2>]: the B group's SMs; with two values each layer alternates them on successive
+# calls, so one profiled boot compares both splits per layer under the same clocks.
+_BSMS_ENV = "K31PF_F3HO_BSMS"
 # (mma_tiler, mma_inst_shape, cluster_shape_mn) per group, as measured in M3 (F3ho_150_150S).
 _B_GEMM = ((256, 256, 256), (256, 256, 128), (2, 1))
 _S_GEMM = ((128, 256, 256), (128, 256, 128), (1, 1))
@@ -236,6 +239,9 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
     fc1_sf_cols: int
     b_clusters: int  # persistent grid of the B group (2-CTA clusters)
     s_clusters: int
+    alt_b_clusters: int = 0  # K31PF_F3HO_BSMS second split; 0 = none
+    alt_s_clusters: int = 0
+    alt_calls: dict[int, int] = {}  # calls per weights object while alternating
     bufs: _Buffers
     side: torch.cuda.Stream
     fork: torch.cuda.Event
@@ -283,11 +289,21 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
             out_total_num_padded_tokens=b.total_padded,
             out_num_non_exiting_tiles=b.non_exiting_tiles,
         )
+        grids = self._grids(weights)
         self._plan_and_scatter(x_fp4, x_sf, sort)
-        self._two_groups(lambda g: self._fc1(weights, g))
+        self._two_groups(lambda g: self._fc1(weights, g, grids))
         moe_output_memset_inplace(output)
-        self._two_groups(lambda g: self._fc2(weights, g, topk_weights, output))
+        self._two_groups(lambda g: self._fc2(weights, g, topk_weights, output, grids))
         return output
+
+    def _grids(self, weights) -> tuple[int, int]:
+        if not self.alt_b_clusters:
+            return self.b_clusters, self.s_clusters
+        n = self.alt_calls.get(id(weights), 0)
+        self.alt_calls[id(weights)] = n + 1
+        if n % 2:
+            return self.alt_b_clusters, self.alt_s_clusters
+        return self.b_clusters, self.s_clusters
 
     def _plan_and_scatter(self, x_fp4, x_sf, sort):
         b = self.bufs
@@ -342,7 +358,7 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
             **blocks,
         )
 
-    def _group(self, g):
+    def _group(self, g, grids):
         b = self.bufs
         if g == "B":
             return (
@@ -352,7 +368,7 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
                 b.b_limit,
                 b.counts[0:1],
                 _B_GEMM,
-                self.b_clusters,
+                grids[0],
             )
         return (
             b.s_offset,
@@ -361,7 +377,7 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
             b.s_limit,
             b.counts[1:2],
             _S_GEMM,
-            self.s_clusters,
+            grids[1],
         )
 
     def _sf_view(self, r0, r1):
@@ -374,7 +390,7 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
         half = self.inter // 2
         return self.bufs.fc1[r0 * half : r1 * half].view(r1 - r0, half)
 
-    def _fc1(self, weights, g):
+    def _fc1(self, weights, g, grids):
         from flashinfer.fused_moe.cute_dsl.moe_utils import (
             normalize_cute_dsl_moe_activation_type,
         )
@@ -384,7 +400,9 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
             blockscaled_contiguous_gather_grouped_gemm_act_fusion as fc1,
         )
 
-        r0, r1, tile_e, tile_l, n_tiles, (tiler, inst, cluster), grid = self._group(g)
+        r0, r1, tile_e, tile_l, n_tiles, (tiler, inst, cluster), grid = self._group(
+            g, grids
+        )
         act, gated = normalize_cute_dsl_moe_activation_type(ActivationType.Swiglu.value)
         b = self.bufs
         fc1(
@@ -421,12 +439,14 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
             max_active_clusters=grid,
         )
 
-    def _fc2(self, weights, g, topk_weights, output):
+    def _fc2(self, weights, g, topk_weights, output, grids):
         from sglang.srt.layers.moe.k31_vendor.fi072_finalize_fusion import (
             blockscaled_contiguous_grouped_gemm_finalize_fusion as fc2,
         )
 
-        r0, r1, tile_e, tile_l, n_tiles, (tiler, inst, cluster), grid = self._group(g)
+        r0, r1, tile_e, tile_l, n_tiles, (tiler, inst, cluster), grid = self._group(
+            g, grids
+        )
         fc2(
             a=self._fc1_out(r0, r1),
             b=weights.w2,
@@ -587,8 +607,13 @@ def build(
     served_fc1_sf: torch.Tensor,
 ) -> F3hoRunner:
     nsm = torch.cuda.get_device_properties(device).multi_processor_count
-    if nsm - _B_SMS < 8:
-        raise RuntimeError(f"{nsm} SMs leave the 1-CTA group under 8 of them")
+    word = os.environ.get(_BSMS_ENV, "").strip()
+    b_sms = tuple(int(v) for v in word.split(",")) if word else (_B_SMS,)
+    if len(b_sms) > 2 or any(b <= 0 or b % 2 or nsm - b < 8 for b in b_sms):
+        raise RuntimeError(
+            f"{_BSMS_ENV}={word!r}: one or two even B-group SM counts, each leaving >= 8 of {nsm} SMs"
+        )
+    alt = b_sms[1] if len(b_sms) == 2 else 0
     return F3hoRunner(
         min_rows=min_rows,
         max_rows=max_rows,
@@ -597,8 +622,10 @@ def build(
         hidden=hidden,
         inter=inter,
         fc1_sf_cols=fc1_sf_cols,
-        b_clusters=_B_SMS // 2,
-        s_clusters=nsm - _B_SMS,
+        b_clusters=b_sms[0] // 2,
+        s_clusters=nsm - b_sms[0],
+        alt_b_clusters=alt // 2,
+        alt_s_clusters=nsm - alt if alt else 0,
         bufs=_buffers(
             num_experts=num_experts,
             hidden=hidden,
