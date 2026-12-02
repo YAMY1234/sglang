@@ -13,7 +13,9 @@ compile caches; the installed flashinfer package is imported, never patched.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 
 import msgspec
 import torch
@@ -23,14 +25,21 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 FLASHINFER_VERSION = "0.7.2"
+# The installed files the vendored copies were made from (sha256, as in the 0.7.2 wheel RECORD).
+_STOCK_SHA256 = {
+    "blockscaled_contiguous_gather_grouped_gemm_act_fusion.py": "c37d340ec26a4b7b5a35ef016f5e740b85bbdd09db70031889337f0f2ca33609",
+    "rubin/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py": "2bc636f899c447927d6cf0b9fcce4d87d7d1c4ac46933fbc12a5d3327136aa51",
+    "blockscaled_contiguous_grouped_gemm_finalize_fusion.py": "0c27cab0a4cdd36a2b3ddcfeef940986e9dce593f5602efba7b19114ec612c50",
+}
 _TILE = 128  # moe_sort tile; a B-group tile is two of them
 _SF_VEC = 16
 # Largest T measured on real weights (M3); the buffers scale with it.
 MAX_ROWS = 16384
-# SMs of the B group's persistent grid in FC1 and FC2; the S group gets the rest.
-# Measured on real layers 1 / 46 / 92 at T 16,384 (M3 p16b): 164 beat 136 and 150.
-_B_SMS = 164
-# (mma_tiler, mma_inst_shape, cluster_shape_mn) per group, as measured in M3 (F3ho_164_164S).
+# SMs of the B group's persistent grid in FC1 and FC2; the S group gets the rest. The best split follows the routing
+# (more 1-CTA tiles want fewer B SMs). Measured at T 16,384 on 212 SMs: 150 and 164 tie on captured layers 1/46/92,
+# 150 wins on the median real count profile (-13 % vs -3 % of the call) and loses less under uniform routing.
+_B_SMS = 150
+# (mma_tiler, mma_inst_shape, cluster_shape_mn) per group, as measured in M3 (F3ho_150_150S).
 _B_GEMM = ((256, 256, 256), (256, 256, 128), (2, 1))
 _S_GEMM = ((128, 256, 256), (128, 256, 128), (1, 1))
 
@@ -222,6 +231,7 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
     max_rows: int
     top_k: int
     num_experts: int
+    hidden: int
     inter: int
     fc1_sf_cols: int
     b_clusters: int  # persistent grid of the B group (2-CTA clusters)
@@ -231,12 +241,20 @@ class F3hoRunner(msgspec.Struct, frozen=True, kw_only=True):
     fork: torch.cuda.Event
     join: torch.cuda.Event
 
-    def accepts(self, num_tokens: int, top_k: int) -> bool:
+    def accepts(self, weights, num_tokens: int, top_k: int) -> bool:
         return (
             self.min_rows <= num_tokens <= self.max_rows
             and top_k == self.top_k
+            and (weights.num_experts, weights.hidden, weights.inter)
+            == (self.num_experts, self.hidden, self.inter)
             and not torch.cuda.is_current_stream_capturing()
         )
+
+    def close(self) -> None:
+        from cuda.bindings import runtime as cudart
+
+        self.side.synchronize()
+        cudart.cudaStreamDestroy(self.side.cuda_stream)
 
     def run(self, weights, x_fp4, x_sf, topk_ids, topk_weights, output):
         """weights: CuteDslA4W4Weights; x_fp4 / x_sf: _quantize_tokens(x); output: [T, H] BF16, zeroed here."""
@@ -543,6 +561,13 @@ def unsupported_reason(device: torch.device) -> str | None:
 
     if flashinfer.__version__ != FLASHINFER_VERSION:
         return f"flashinfer {flashinfer.__version__} installed, the vendored files are {FLASHINFER_VERSION}"
+    root = os.path.join(os.path.dirname(flashinfer.__file__), "fused_moe", "cute_dsl")
+    for rel, want in _STOCK_SHA256.items():
+        with open(os.path.join(root, rel), "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != want:
+                return (
+                    f"installed {rel} is not the 0.7.2 file the vendored copy came from"
+                )
     if torch.cuda.get_device_capability(device) != (10, 7):
         return f"needs SM107 (Rubin), device is SM{''.join(map(str, torch.cuda.get_device_capability(device)))}"
     return None
@@ -569,6 +594,7 @@ def build(
         max_rows=max_rows,
         top_k=top_k,
         num_experts=num_experts,
+        hidden=hidden,
         inter=inter,
         fc1_sf_cols=fc1_sf_cols,
         b_clusters=_B_SMS // 2,

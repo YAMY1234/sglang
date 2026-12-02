@@ -252,7 +252,7 @@ def run(
     from flashinfer.tllm_enums import ActivationType
 
     num_tokens, top_k = topk_ids.shape
-    if _f3ho is not None and _f3ho.accepts(num_tokens, top_k):
+    if _f3ho is not None and _f3ho.accepts(weights, num_tokens, top_k):
         _f3ho_note(num_tokens)
         x_fp4, x_sf = _quantize_tokens(weights, x)
         return _f3ho.run(weights, x_fp4, x_sf, topk_ids, topk_weights, output)
@@ -1296,20 +1296,20 @@ def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> No
     st = _F3HO_STATE
     if _f3ho is not None or st["declined"] is not None:
         return
-    from sglang.srt.layers.moe.k31_vendor import f3ho
-
     word = os.environ.get(_F3HO_ENV, "").strip()
-    max_rows = min(max_tokens, f3ho.MAX_ROWS)
-    reason = f3ho.unsupported_reason(weights.w13.device)
-    if reason is None and _DL is not None:
-        reason = f"{_DL_ENV} is on (one split form at a time)"
-    if reason is None and max_rows < _F3HO:
-        reason = f"no call reaches {_F3HO} tokens (max {max_rows})"
-    if reason is None and not (_table and _table.tactics):
-        reason = "no tuned tactics"
-    runner, err = None, -1.0
-    if reason is None:
-        try:
+    runner, err, reason = None, -1.0, None
+    try:
+        from sglang.srt.layers.moe.k31_vendor import f3ho
+
+        max_rows = min(max_tokens, f3ho.MAX_ROWS)
+        reason = f3ho.unsupported_reason(weights.w13.device)
+        if reason is None and _DL is not None:
+            reason = f"{_DL_ENV} is on (one split form at a time)"
+        if reason is None and max_rows < _F3HO:
+            reason = f"no call reaches {_F3HO} tokens (max {max_rows})"
+        if reason is None and not (_table and _table.tactics):
+            reason = "no tuned tactics"
+        if reason is None:
             ws = _get_workspace(weights, top_k)
             runner = f3ho.build(
                 num_experts=weights.num_experts,
@@ -1326,9 +1326,13 @@ def _f3ho_engage(weights: CuteDslA4W4Weights, top_k: int, max_tokens: int) -> No
             err = _f3ho_selfcheck(runner, weights, top_k)
             if not err <= _F3HO_MAX_REL_ERR:
                 reason = f"self-check per-token relative error {err:.4g} > {_F3HO_MAX_REL_ERR}"
-        except Exception as e:  # noqa: BLE001
-            reason = f"{type(e).__name__}: {e}"
+    except torch.AcceleratorError:
+        raise  # a device fault leaves the context unusable for the served path as well
+    except Exception as e:  # noqa: BLE001
+        reason = f"{type(e).__name__}: {e}"
     if reason is not None:
+        if runner is not None:
+            runner.close()
         st["declined"] = reason
         logger.warning(
             "%s=%s declined: rank=%d %s (served path)",

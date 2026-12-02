@@ -166,30 +166,35 @@ class TestK31F3ho(CustomTestCase):
         return served, hybrid
 
     def test_matches_served_bitwise_top1(self):
-        weights, runner = self._engage(top_k=1, max_rows=2048)
+        weights, runner = self._engage(top_k=1, max_rows=2304)
         gen = torch.Generator(device="cuda").manual_seed(2)
-        # Expert row counts around the 128-row tile and the 256-row pair: empty, partial, exact, pair + partial.
-        counts = torch.tensor([0, 1, 127, 128, 129, 255, 256, 385])
-        fixed = torch.repeat_interleave(torch.arange(_E), counts)
+        perm = torch.Generator().manual_seed(3)
+        # Rows per expert around the 128-row tile and the 256-row pair: a pair takes two tiles, an odd last tile goes to
+        # the 1-CTA group. 385 = two pairs; 300 / 384 / 640 = pair(s) + partial / full / full 1-CTA tile; the last set
+        # has no 1-CTA tile at all.
+        fixed = [
+            torch.repeat_interleave(torch.arange(_E), torch.tensor(c))
+            for c in (
+                [0, 1, 127, 128, 129, 255, 256, 385],
+                [257, 300, 384, 512, 0, 640, 1, 129],
+                [256, 512, 0, 0, 256, 0, 0, 0],
+            )
+        ]
         for ids in (
-            fixed[
-                torch.randperm(
-                    fixed.numel(), generator=torch.Generator().manual_seed(3)
-                )
-            ],
+            *(f[torch.randperm(f.numel(), generator=perm)] for f in fixed),
             torch.randint(0, _E, (2048,), generator=torch.Generator().manual_seed(4)),
             torch.randint(0, _E, (700,), generator=torch.Generator().manual_seed(5)),
         ):
             ids = ids.to("cuda", torch.int32).view(-1, 1)
             n = ids.shape[0]
-            self.assertTrue(runner.accepts(n, 1), n)
+            self.assertTrue(runner.accepts(weights, n, 1), n)
             x = torch.randn(n, _H, device="cuda", generator=gen).bfloat16()
             w = torch.rand(n, 1, device="cuda", generator=gen) + 0.5
             served, hybrid = self._both(weights, runner, x, ids, w)
             self.assertTrue(torch.equal(served, hybrid), n)
             self.assertGreater(served.float().abs().sum().item(), 0)
-        self.assertFalse(runner.accepts(63, 1))
-        self.assertFalse(runner.accepts(2049, 1))
+        self.assertFalse(runner.accepts(weights, 63, 1))
+        self.assertFalse(runner.accepts(weights, 2305, 1))
 
     def test_matches_served_up_to_add_order_top8(self):
         weights, runner = self._engage(top_k=8, max_rows=4096)
@@ -209,6 +214,23 @@ class TestK31F3ho(CustomTestCase):
             )
             # BF16 atomic adds of 8 routes in another order: a few BF16 ulps per element.
             self.assertLess(rel.max().item(), 1e-2, n)
+
+    def test_declines_on_another_flashinfer_build(self):
+        """The vendored kernels are copies of FlashInfer 0.7.2 files: another build must leave the served path alone."""
+        import flashinfer
+
+        weights = a4w4.prepare_weights(*_mxfp4_experts(0), beta=4.0, lbeta=25.0)
+        with (
+            mock.patch.object(a4w4, "_F3HO", 64),
+            mock.patch.object(a4w4, "_F3HO_STATE", {"declined": None, "calls": 0}),
+            mock.patch.object(a4w4, "_f3ho", None),
+            mock.patch.object(flashinfer, "__version__", "0.7.3"),
+        ):
+            with self.assertLogs(a4w4.logger, "WARNING") as logs:
+                a4w4._f3ho_engage(weights, 1, 2048)
+            self.assertIsNone(a4w4._f3ho)
+        self.assertIn("K31PF_F3HO", logs.output[0])
+        self.assertIn("declined", logs.output[0])
 
 
 if __name__ == "__main__":
