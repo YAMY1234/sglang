@@ -1983,6 +1983,7 @@ class TestFenceTransferReads(CustomTestCase):
                         return_logprob=False,
                     )
                     sched = SimpleNamespace(
+                        scheduler_stage_metrics=None,
                         disagg_prefill_inflight_queue=[req],
                         _pp_stage_release=False,
                         _pp_fence_reads=fence,
