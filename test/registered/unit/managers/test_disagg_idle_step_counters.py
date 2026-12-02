@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import torch
 from parameterized import parameterized
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
@@ -22,7 +23,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
 )
@@ -768,6 +769,64 @@ class TestPPLaunchWriteBackEvictionFence(CustomTestCase):
         scheduler._hicache_fence_controller = None
         with patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"):
             scheduler._pp_launch_batch(0, batch, None, [None], deque())
+
+
+class TestPPLaunchProxyRecordStream(CustomTestCase):
+    def test_received_device_proxy_tensors_are_recorded_on_the_forward_stream(self):
+        """A received device proxy tensor must be recorded on the forward stream before
+        the forward that reads it is enqueued, or the PP comm stream can reuse its memory
+        while that forward is still queued."""
+        order = Mock()
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.pp_bubble_diag = None
+        scheduler._hicache_fence_controller = None
+        scheduler.forward_stream = "forward-stream"
+        scheduler.schedule_stream = SimpleNamespace(record_event=lambda: "barrier")
+        scheduler.forward_stream_ctx = nullcontext()
+        scheduler._pp_wait_forward_dependencies = order.wait_dependencies
+        scheduler.run_batch = order.run_batch
+        scheduler.device_module = SimpleNamespace(Event=Mock, current_stream=Mock())
+        scheduler.pp_group = SimpleNamespace(is_last_rank=False)
+        batch = SimpleNamespace(
+            reqs=[], spec_algorithm=SpeculativeAlgorithm.NONE, copy=Mock()
+        )
+        hidden = Mock(spec=torch.Tensor, is_cpu=False)
+        residual = Mock(spec=torch.Tensor, is_cpu=False)
+        host_part = Mock(spec=torch.Tensor, is_cpu=True)
+        order.attach_mock(hidden.record_stream, "hidden_record_stream")
+        order.attach_mock(residual.record_stream, "residual_record_stream")
+        proxy = PPProxyTensors(
+            {
+                "hidden_states": hidden,
+                "residual": residual,
+                "host_part": host_part,
+                "__msg_type__": "proxy",
+                "absent": None,
+            }
+        )
+        with patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"):
+            scheduler._pp_launch_batch(0, batch, proxy, [None], deque())
+        self.assertEqual(
+            [c[0] for c in order.mock_calls],
+            [
+                "wait_dependencies",
+                "hidden_record_stream",
+                "residual_record_stream",
+                "run_batch",
+            ],
+        )
+        hidden.record_stream.assert_called_once_with("forward-stream")
+        residual.record_stream.assert_called_once_with("forward-stream")
+        host_part.record_stream.assert_not_called()
+
+        # The first stage receives no proxy.
+        order.reset_mock()
+        with patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"):
+            scheduler._pp_launch_batch(0, batch, None, [None], deque())
+        self.assertEqual(
+            [c[0] for c in order.mock_calls], ["wait_dependencies", "run_batch"]
+        )
 
 
 if __name__ == "__main__":
