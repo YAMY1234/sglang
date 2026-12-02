@@ -843,6 +843,9 @@ class Envs:
     SGLANG_DISAGG_PREFILL_START_LOOKAHEAD = EnvInt(16)
     # prefill_start: ask in arrival order instead of the scheduler's admission order.
     SGLANG_DISAGG_PREFILL_START_ASK_FIFO = EnvBool(False)
+    # Diagnostic, PD decode: log a PD_DEC_TL timeline line at the first decode step
+    # of 1 in N requests (by bootstrap room); 0 = off.
+    SGLANG_PD_DEC_TL_SAMPLE = EnvInt(0)
     # PD DCP sends: build Mooncake descriptors from NumPy runs instead of per-run
     # Python lists (same descriptors; cost no longer grows with Python objects).
     SGLANG_DISAGG_DCP_VECTORIZED_BLOCKS = EnvBool(False)

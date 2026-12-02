@@ -123,6 +123,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.req_time_stats import (
+    convert_time_to_realtime,
     set_schedule_time_batch,
     set_time_batch,
 )
@@ -3181,6 +3182,32 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         pass
 
 
+def _log_decode_timeline(reqs: List[Req], first_resp: Dict[int, float]) -> None:
+    """SGLANG_PD_DEC_TL_SAMPLE: wall-clock seconds of one sampled request's decode
+    phases, from prealloc entry to its first decode step (-1 if not stamped)."""
+
+    def wall(ts: float) -> float:
+        return convert_time_to_realtime(ts) if ts else -1.0
+
+    for req in reqs:
+        resp = first_resp.pop(req.bootstrap_room, None)
+        if resp is None:
+            continue
+        stats = req.time_stats
+        logger.info(
+            "PD_DEC_TL rid=%s room=%s dp=%d t_prealloc_in=%.4f t_reserved=%.4f "
+            "t_first_resp=%.4f t_success=%.4f t_first_step=%.4f",
+            req.rid,
+            req.bootstrap_room,
+            get_parallel().attn_dp_rank,
+            wall(stats.decode_prealloc_queue_entry_time),
+            wall(stats.decode_transfer_queue_entry_time),
+            wall(resp),
+            wall(stats.wait_queue_entry_time),
+            wall(stats.forward_entry_time),
+        )
+
+
 class SchedulerDisaggregationDecodeMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
@@ -3499,6 +3526,10 @@ class SchedulerDisaggregationDecodeMixin:
             return None
 
         set_time_batch(can_run_list, "set_forward_entry_time")
+        if envs.SGLANG_PD_DEC_TL_SAMPLE.get() > 0 and get_parallel().attn_tp_rank == 0:
+            first_resp = self.disagg_decode_prealloc_queue.kv_manager.dec_tl_first_resp
+            if first_resp is not None:
+                _log_decode_timeline(can_run_list, first_resp)
 
         # construct a schedule batch with those requests and mark as decode
         new_batch = ScheduleBatch.init_new(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import numpy as np
 import numpy.typing as npt
@@ -140,6 +140,8 @@ class BaseKVManager(ABC):
 
     enable_deferred_decode_kv_release: bool = False
     supports_host_destination: bool = False
+    # SGLANG_PD_DEC_TL_SAMPLE, decode: perf_counter of a sampled room's first prefill-rank Success.
+    dec_tl_first_resp: Optional[Dict[int, float]] = None
 
     def should_verify_kv_checksum(self, bootstrap_addr: str) -> bool:
         """Whether the checksum sent by the prefill at bootstrap_addr is comparable

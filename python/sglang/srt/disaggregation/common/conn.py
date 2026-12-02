@@ -437,6 +437,9 @@ class CommonKVManager(BaseKVManager):
         self.reserve_gate = None
         policy = get_disagg().disaggregation_decode_allocation_policy
         self.decode_waits_for_prefill = policy in ("prefill_complete", "prefill_start")
+        self.dec_tl_sample = envs.SGLANG_PD_DEC_TL_SAMPLE.get()
+        if self.dec_tl_sample > 0 and disaggregation_mode == DisaggregationMode.DECODE:
+            self.dec_tl_first_resp = {}
         if (
             policy == "prefill_start"
             and disaggregation_mode == DisaggregationMode.PREFILL
@@ -984,6 +987,14 @@ class CommonKVManager(BaseKVManager):
                 bootstrap_room
             )
             completed_ranks.add(prefill_rank)
+            if (
+                self.dec_tl_first_resp is not None
+                and len(completed_ranks) == 1
+                and bootstrap_room % self.dec_tl_sample == 0
+            ):
+                if len(self.dec_tl_first_resp) > 4096:
+                    self.dec_tl_first_resp.clear()  # rooms that failed never pop
+                self.dec_tl_first_resp[bootstrap_room] = time.perf_counter()
             if expected_response_num is None:
                 logger.warning(
                     "No expected prefill response count for room %s, prefill rank %s",
