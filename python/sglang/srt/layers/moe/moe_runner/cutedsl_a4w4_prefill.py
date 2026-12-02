@@ -1275,11 +1275,14 @@ def _f3ho_selfcheck(runner, weights: CuteDslA4W4Weights, top_k: int) -> float:
         rows, weights.hidden, device=device, dtype=torch.bfloat16, generator=gen
     )
     ids = (
-        torch.rand(rows, weights.num_experts, device=device, generator=gen)
+        torch.rand(
+            rows, weights.num_experts, device=device, dtype=torch.float32, generator=gen
+        )
         .topk(top_k, dim=1)
         .indices
     )
-    w = torch.rand(rows, top_k, device=device, generator=gen) + 0.1
+    # Router weights are float32 in serving; model load runs under a bf16 default dtype.
+    w = torch.rand(rows, top_k, device=device, dtype=torch.float32, generator=gen) + 0.1
     w = (w / w.sum(dim=1, keepdim=True)).contiguous()
     ref = torch.empty(rows, weights.hidden, device=device, dtype=torch.bfloat16)
     run(weights, x, ids, w, output=ref)
