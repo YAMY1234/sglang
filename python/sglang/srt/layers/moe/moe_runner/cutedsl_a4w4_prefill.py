@@ -252,6 +252,8 @@ def run(
     from flashinfer.tllm_enums import ActivationType
 
     num_tokens, top_k = topk_ids.shape
+    if _f3ho_pending and num_tokens >= _F3HO and not torch.cuda.is_current_stream_capturing():
+        _f3ho_engage_pending(weights, top_k)
     if _f3ho is not None and _f3ho.accepts(weights, num_tokens, top_k):
         _f3ho_note(num_tokens)
         x_fp4, x_sf = _quantize_tokens(weights, x)
@@ -340,7 +342,7 @@ _tuned_max_tokens = 0
 def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) -> None:
     """Tune the kernel tactics for every token bucket up to max_tokens once per process (all layers share them);
     the default tactic is far slower at prefill sizes and the K3 model has no EXTEND autotune pass."""
-    global _tuned_max_tokens, _table
+    global _tuned_max_tokens, _table, _f3ho_pending
     if max_tokens <= _tuned_max_tokens:
         return
     from flashinfer.autotuner import autotune as fi_autotune
@@ -381,7 +383,8 @@ def ensure_tuned(weights: CuteDslA4W4Weights, *, top_k: int, max_tokens: int) ->
     if _DL is not None:
         _dl_engage(weights, top_k)
     if _F3HO is not None:
-        _f3ho_engage(weights, top_k, max_tokens)
+        # Engaged at the first eligible call instead: the KV pool is sized after load, so F3ho's memory must come later.
+        _f3ho_pending = max_tokens
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1231,8 +1234,10 @@ def _dl_run(
 # K31PF_F3HO: full prefill chunks run the hybrid 2-CTA / 1-CTA form in k31_vendor/f3ho.py (Rubin, FlashInfer 0.7.2 only).
 # Word: unset, "" or "0" -> off: k31_vendor is never imported. "1" -> on for calls of >= 12288 tokens; an integer N >= 2 ->
 # on for calls of >= N tokens. Calls above f3ho.MAX_ROWS, of another top_k, or under CUDA graph capture take the code above.
-# ensure_tuned (once a process) builds the buffers, compiles the vendored kernels on one full-size call and compares it
-# with the served call (a gross-error guard; the accuracy class is reorder). Any failure: one WARNING and the served path.
+# The first call of >= N tokens after ensure_tuned (so after the KV pool is sized at load: F3ho's ~4.8 GB per rank comes
+# out of the post-pool headroom, not the pool) builds the buffers, compiles the vendored kernels on one full-size call
+# and compares it with the served call (a gross-error guard; the accuracy class is reorder). Any failure: one WARNING
+# and the served path.
 # Log lines: 'K31PF_F3HO=<word> on:' once, 'K31PF_F3HO=<word> declined:' once, 'K31PF_F3HO call' on counts 1-3 and then
 # powers of 2.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1255,7 +1260,14 @@ def _f3ho_parse():
 
 _F3HO = _f3ho_parse()
 _f3ho = None  # the engaged f3ho.F3hoRunner
+_f3ho_pending = 0  # ensure_tuned's max_tokens while the engage waits for the first eligible call
 _F3HO_STATE = {"declined": None, "calls": 0}
+
+
+def _f3ho_engage_pending(weights: CuteDslA4W4Weights, top_k: int) -> None:
+    global _f3ho_pending
+    max_tokens, _f3ho_pending = _f3ho_pending, 0  # cleared first: the self-check calls run() itself
+    _f3ho_engage(weights, top_k, max_tokens)
 
 
 def _f3ho_note(num_tokens: int) -> None:

@@ -239,6 +239,41 @@ class TestK31F3ho(CustomTestCase):
             a4w4._f3ho_selfcheck(runner, weights, 8), a4w4._F3HO_MAX_REL_ERR
         )
 
+    def test_engages_at_first_eligible_call_not_at_tuning(self):
+        """The KV pool is sized after load, so tuning at load must leave F3ho unengaged (engaging there shrank the prefill
+        pool by 23 %); the first call of >= K31PF_F3HO rows engages it and runs it."""
+        from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+        weights = a4w4.prepare_weights(*_mxfp4_experts(0), beta=4.0, lbeta=25.0)
+        table = a4w4._TacticTable(
+            max_tokens=2048,
+            tactics={b: _RUBIN_SERVED for b in get_hybrid_num_tokens_buckets(2048)},
+        )
+        gen = torch.Generator(device="cuda").manual_seed(9)
+        with (
+            mock.patch.object(a4w4, "_F3HO", 1024),
+            mock.patch.object(a4w4, "_F3HO_STATE", {"declined": None, "calls": 0}),
+            mock.patch.object(a4w4, "_f3ho", None),
+            mock.patch.object(a4w4, "_f3ho_pending", 0),
+            mock.patch.object(a4w4, "_table", None),
+            mock.patch.object(a4w4, "_workspace", None),
+            mock.patch.object(a4w4, "_tuned_max_tokens", 0),
+            mock.patch.object(a4w4, "_run_tuned"),
+            mock.patch.object(a4w4, "_resolve_tactics", return_value=table),
+        ):
+            a4w4.ensure_tuned(weights, top_k=1, max_tokens=2048)
+            self.assertIsNone(a4w4._f3ho)
+            for n, engaged in ((512, False), (1500, True)):
+                x = torch.randn(n, _H, device="cuda", generator=gen).bfloat16()
+                ids = torch.randint(
+                    0, _E, (n, 1), device="cuda", generator=gen, dtype=torch.int32
+                )
+                w = torch.rand(n, 1, device="cuda", generator=gen) + 0.5
+                out = torch.empty(n, _H, dtype=torch.bfloat16, device="cuda")
+                a4w4.run(weights, x, ids, w, output=out)
+                self.assertEqual(a4w4._f3ho is not None, engaged, n)
+            self.assertEqual(a4w4._F3HO_STATE["calls"], 1)
+
     def test_declines_on_another_flashinfer_build(self):
         """The vendored kernels are copies of FlashInfer 0.7.2 files: another build must leave the served path alone."""
         import flashinfer
