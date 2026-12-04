@@ -1,5 +1,7 @@
 source,idea,runs_on_h100,status,notes
-qwen38-fn-rubin,只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个,能（纯 Python）,porting,直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 到 main 有 8 个文件冲突，正在手工移植。
+qwen38-fn-rubin,只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个,能（纯 Python）,porting,直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。
+Qwen3.8 推荐配置（main 自带）,减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）,能（main 已有）,tested,main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。E5a：c=16 吞吐再提升 63%，代价是 decode 数值和原路径不逐位一致。
+main 自带,限制每条路径保存的状态数（--mamba-max-states-per-path）,能,planned,level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。
 qwen38-fn-rubin,GDN 前缀 radix 快照（在 prompt 边界保存递归状态）,思路可以；u-cache 内核不行（依赖 tcgen05）,tested,main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。
 qwen38-fn-rubin,mamba 状态存到主机内存（混合模型的 HiCache）,能,planned,main 上对应 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1：把缓存的状态挪出 GPU，腾出槽位。
 qwen38-fn-rubin,单条长序列的 GDN prefill 上下文并行切分,思路可以；代码依赖 sm≥100 的状态池,planned,先做 profile：H100 上一次 25k prefill 里 GDN、attention、GEMM 各占多少时间？

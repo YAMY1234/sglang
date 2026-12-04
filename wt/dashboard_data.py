@@ -26,13 +26,13 @@ EXPERIMENTS = [
      "受 prefill 限制，约 0.24 req/s；缓存命中率 0–10%，理想值是 80%。KV 池只有 8 万 token、28 个 mamba 状态槽，还有 15.8 GB 显存闲置。"),
     ("E1", "e1-ckpt-level3", "--hybrid-cache-checkpoints-level 3",
      "H2 放置问题：level 2 不会在后续请求的共享边界处保存 GDN 状态。",
-     "命中率 0% → 32–42%，req/s 提升 6–25%。说明保存位置确实是关键；但离 8192 网格的上限（约 65%）还远，原因是缓存被驱逐。"),
+     "命中率 0% → 32–42%，req/s 提升 6–25%。说明保存位置确实是关键；但仍远低于 80% 的理想值，原因是缓存被驱逐。"),
     ("E2", "e2-l2-mem090", "--mem-fraction-static 0.90",
      "H1 容量问题：KV 池和状态池太小，留不住共享前缀。",
      "KV 8 万 → 16.9 万 token，状态槽 28 → 63。c≤8 时有效（+79%），但 c=16 时命中率又跌回 15%：每个运行中的请求占 5 个状态槽，把缓存的状态挤掉了。"),
     ("E3", "e3-l3-mem090", "--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90",
      "H1 和 H2 一起修。",
-     "效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%（即 8192 网格的上限）。"
+     "效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%（c=16 时受状态槽限制，E5a 证明能到 76%）。"
      "代价：c=16 的 TPOT 从 30 ms 升到 59 ms（同时运行的请求更多，prefill 分块和 decode 交错执行）。"),
     ("E4", "e4-l3-mem090-chunk4096", "E3 + --chunked-prefill-size 4096",
      "更细的 checkpoint 网格能把命中上限从 0.65 提到 0.73。",
@@ -48,9 +48,15 @@ EXPERIMENTS = [
     ("E5a", "e5a-l3-mem090-skiplock-lazy",
      "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy",
      "用 main 自带的两个开关（来自 Qwen3.8-Flash-Next 单卡推荐配置）把每个运行中请求占的状态槽从 5 降到 3，缓存的状态不再被挤掉，c=16 的命中率和吞吐应该上升。",
-     ""),
-    ("E5b", "e5b-l3-mem090-skipins", "E3 + --radix-cache-skip-decode-insert（移植的 patch）",
-     "移植 qwen38-fn-rubin 的 prefill-only 缓存：每请求 5 → 2 个槽，比 E5a 再多释放一个；代价是 decode 输出不进缓存（多轮对话场景可能受影响）。",
+     "c=16：0.917 req/s（E3 的 1.63 倍，基线的 3.84 倍），TTFT p50 9.35 s → 0.79 s，命中率 60% → 76%。意外收获：c=1 的 TPOT 20.3 → 14.7 ms。"
+     "代价：prefill 输出与不缓存时逐位一致，但 decode 从第 2 个 token 起有 ≤0.11 的 logprob 差，8 个请求里 1 个在第 29 个 token 处贪心结果翻转。"
+     "原因是 extra_buffer_lazy 换了一条 decode 路径，不是缓存出错。正在拆分两个开关各自的贡献（E5a1/E5a2），并 profile decode。"),
+    ("E5a1", "e5a1-l3-mem090-lazy", "E3 + --mamba-radix-cache-strategy extra_buffer_lazy",
+     "拆分 E5a：只开 lazy（每请求 5 → 4 个槽，decode 路径改变）。", ""),
+    ("E5a2", "e5a2-l3-mem090-skiplock", "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1",
+     "拆分 E5a：只开 skip-lock（每请求 5 → 4 个槽，decode 路径不变）。", ""),
+    ("E5b", "e5b-l3-mem090-lazy-skiplock-skipins", "E5a + --radix-cache-skip-decode-insert（移植的 patch）",
+     "在 E5a 基础上加移植的 prefill-only 缓存：每请求 3 → 2 个槽；代价是 decode 输出不进缓存（多轮对话场景可能受影响）。",
      ""),
 ]
 
@@ -62,7 +68,7 @@ OPTIMIZATIONS = [
      "直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并"
      "（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。"),
     ("Qwen3.8 推荐配置（main 自带）", "减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）",
-     "能（main 已有）", "running", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码，对应 E5a。"),
+     "能（main 已有）", "tested", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。E5a：c=16 吞吐再提升 63%，代价是 decode 数值和原路径不逐位一致。"),
     ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "planned",
      "level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。"),
     ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
@@ -124,13 +130,12 @@ def cost_rows() -> list[dict]:
         if b["environment"] == ENV:
             per_app[b["object_id"]] = per_app.get(b["object_id"], 0.0) + float(b["cost"])
     rows, used = [], set()
-    pending = [e[1] for e in EXPERIMENTS if e[1] not in starts]
     for app_id, cost in sorted(per_app.items(), key=lambda kv: apps.get(kv[0], {}).get("created_at", "")):
         a = apps.get(app_id, {})
         desc = a.get("description", "")
-        what = {"wt-yangmin-gpu-smoke": "H100 访问测试", "wt-yangmin-download": "下载权重（CPU）"}.get(desc)
+        what = {"wt-yangmin-gpu-smoke": "H100 访问测试", "wt-yangmin-download": "下载权重（CPU）", "wt-yangmin-workloads": "真实负载构建（CPU）"}.get(desc)
         if what is None and cost < 0.05:  # CPU-only workload builds cost cents; GPU runs ~$1
-            what = "构建负载（CPU）"
+            what = "CPU 任务（构建负载或检查镜像）"
         if what is None and a.get("created_at"):
             created = dt.datetime.fromisoformat(a["created_at"])
             # the container's own start stamp comes 0-5 min after the app is created
@@ -139,10 +144,10 @@ def cost_rows() -> list[dict]:
             if cands:
                 what = cands[0][1]
                 used.add(what)
-            elif a.get("state") == "ephemeral" and pending:
-                what = pending[0]
+            elif a.get("state") == "ephemeral":
+                what = "进行中的 GPU 任务"  # its result file does not exist yet, so do not guess which one
             else:
-                what = "构建负载（CPU）"
+                what = "CPU 任务（构建负载或检查镜像）"
         exp = next((e[0] for e in EXPERIMENTS if e[1] == what), "")
         rows.append({"item": f"{exp} {what}".strip(), "app_id": app_id, "cost_usd": round(cost, 3),
                      "started": a.get("created_at", ""), "running": a.get("state") == "ephemeral"})
