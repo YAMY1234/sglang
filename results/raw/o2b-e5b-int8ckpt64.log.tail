@@ -1,0 +1,36 @@
+ge: 0.09, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 20580.55
+[2026-12-04 22:07:42 PID43] Decode batch, #running-req: 1, #full token: 15739, full token usage: 0.09, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 18.79, #queue-req: 0
+[2026-12-04 22:07:42] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:43 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.10, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 22674, cuda graph: True, input throughput (token/s): 3678.81
+[2026-12-04 22:07:44 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.15, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 14482, cuda graph: True, input throughput (token/s): 11541.57
+[2026-12-04 22:07:45 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.18, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 6290, cuda graph: True, input throughput (token/s): 11527.71
+[2026-12-04 22:07:45 PID43] Prefill batch, #new-seq: 1, #new-token: 6290, #cached-token: 0, full token usage: 0.18, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 18307.05
+[2026-12-04 22:07:45 PID43] Decode batch, #running-req: 1, #full token: 30878, full token usage: 0.18, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 11.27, #queue-req: 0
+[2026-12-04 22:07:46 PID43] Decode batch, #running-req: 1, #full token: 30918, full token usage: 0.18, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 50.69, #queue-req: 0
+[2026-12-04 22:07:46] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:47 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 8192, full token usage: 0.15, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 21404, cuda graph: True, input throughput (token/s): 3534.48
+[2026-12-04 22:07:48 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.19, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 13212, cuda graph: True, input throughput (token/s): 10839.86
+[2026-12-04 22:07:49 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.22, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 5020, cuda graph: True, input throughput (token/s): 12023.43
+[2026-12-04 22:07:49 PID43] Prefill batch, #new-seq: 1, #new-token: 5020, #cached-token: 0, full token usage: 0.22, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 17427.04
+[2026-12-04 22:07:50 PID43] Decode batch, #running-req: 1, #full token: 37817, full token usage: 0.22, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 11.13, #queue-req: 0
+[2026-12-04 22:07:50] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:51 PID43] Prefill batch, #new-seq: 1, #new-token: 8079, #cached-token: 16384, full token usage: 0.15, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 4052.78
+[2026-12-04 22:07:51 PID43] Decode batch, #running-req: 1, #full token: 24469, full token usage: 0.15, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 26.05, #queue-req: 0
+[2026-12-04 22:07:52 PID43] Decode batch, #running-req: 1, #full token: 24509, full token usage: 0.15, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 51.07, #queue-req: 0
+[2026-12-04 22:07:52] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:53 PID43] Prefill batch, #new-seq: 1, #new-token: 7442, #cached-token: 8192, full token usage: 0.09, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 3930.35
+[2026-12-04 22:07:53 PID43] Decode batch, #running-req: 1, #full token: 15657, full token usage: 0.09, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 27.83, #queue-req: 0
+[2026-12-04 22:07:54 PID43] Decode batch, #running-req: 1, #full token: 15697, full token usage: 0.09, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 51.58, #queue-req: 0
+[2026-12-04 22:07:54] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:55 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 24576, full token usage: 0.21, mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 1813, cuda graph: True, input throughput (token/s): 3888.10
+[2026-12-04 22:07:55 PID43] Prefill batch, #new-seq: 1, #new-token: 1813, #cached-token: 0, full token usage: 0.21, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 12806.16
+[2026-12-04 22:07:56 PID43] Decode batch, #running-req: 1, #full token: 34621, full token usage: 0.21, mamba num: 1, mamba usage: 0.02, cuda graph: True, gen throughput (token/s): 21.98, #queue-req: 0
+[2026-12-04 22:07:56] INFO:     127.0.0.1:61426 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 22:07:56] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-12-04 22:07:58] Gracefully exiting... Remaining number of requests 0. Remaining requests remaining_rids=[].
+[2026-12-04 22:08:00] kill_process_tree called: parent_pid=8, include_parent=False, pid=8
+[2026-12-04 22:08:00] INFO:     Shutting down
+[2026-12-04 22:08:00] INFO:     Waiting for application shutdown.
+[2026-12-04 22:08:00] INFO:     Application shutdown complete.
+[2026-12-04 22:08:00] INFO:     Finished server process [8]
+[2026-12-04 22:08:00] kill_process_tree called: parent_pid=8, include_parent=False, pid=8
