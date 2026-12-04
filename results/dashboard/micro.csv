@@ -49,6 +49,32 @@ O1,E5b + bf16 SSM 状态,o1-e5b-ssmbf16,60,decode,16,2048,,,,,,20.845,762.4,16
 O1,E5b + bf16 SSM 状态,o1-e5b-ssmbf16,60,decode,1,40000,,,,,,19.902,50.2,1
 O1,E5b + bf16 SSM 状态,o1-e5b-ssmbf16,60,decode,8,40000,,,,,,23.545,337.6,8
 O1,E5b + bf16 SSM 状态,o1-e5b-ssmbf16,60,decode,16,40000,,,,,,27.843,571.0,16
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,1024,1024,0.1232,8308.5,406.3,0.4108,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,2048,2048,0.1743,11749.9,577.0,0.5834,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,4096,4096,0.345,11872.1,587.7,0.5943,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,8192,8192,0.6758,12121.8,609.9,0.6166,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,16384,16384,1.4125,11599.2,602.2,0.6089,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,25000,25000,2.2133,11295.1,605.6,0.6123,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,32768,32768,2.9267,11196.1,617.4,0.6242,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cold,40000,40000,3.6954,10824.3,612.3,0.6191,,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cached,0,5000,0.4306,11611.0,,,0,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cached,8192,13192,0.4556,10975.1,,,8192,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cached,16384,21384,0.4852,10306.0,,,16384,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cached,24576,29576,0.5077,9848.2,,,24576,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,prefill_cached,32768,37768,0.5372,9307.1,,,32768,,,
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,1,20000,,,,,,19.345,51.7,1
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,2,20000,,,,,,19.692,101.2,2
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,4,20000,,,,,,20.519,193.8,4
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,8,20000,,,,,,22.156,358.7,8
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,12,20000,,,,,,25.676,464.2,12
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,16,20000,,,,,,25.677,464.2,12
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,24,20000,,,,,,29.055,35.1,20
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,1,2048,,,,,,18.921,52.9,1
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,8,2048,,,,,,20.437,388.8,8
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,16,2048,,,,,,21.403,556.8,12
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,1,40000,,,,,,19.793,50.5,1
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,8,40000,,,,,,23.986,331.4,8
+O10b,E5b + 状态跟踪间隔 1M,o10b-e5b-trackint1m,29,decode,16,40000,,,,,,28.219,527.9,15
 O1b,O1 + FlashInfer GDN prefill,o1b-e5b-ssmbf16-fiprefill,60,prefill_cold,1024,1024,0.0935,10948.7,535.4,0.5414,,,,
 O1b,O1 + FlashInfer GDN prefill,o1b-e5b-ssmbf16-fiprefill,60,prefill_cold,2048,2048,0.1725,11871.3,582.9,0.5894,,,,
 O1b,O1 + FlashInfer GDN prefill,o1b-e5b-ssmbf16-fiprefill,60,prefill_cold,4096,4096,0.3467,11813.9,584.8,0.5914,,,,

@@ -145,7 +145,9 @@ EXPERIMENTS = [
      "开了 skip-decode-insert 以后，decode 时跟踪的状态永远不会进 radix 树，可能白占状态槽；同时每条前缀路径最多缓存 3 个状态（配方的设置）。看能不能放松准入上限（约 15）。",
      "没跑起来：--disable-mamba-decode-tracking 在 server_info 里有这个字段，但命令行不接受（unrecognized arguments）。改用 O10b。"),
     ("O10b", "o10b-e5b-trackint1m", "E5b + --mamba-track-interval 1048576 --mamba-max-states-per-path 3",
-     "O10 的替代写法（配方原样）：跟踪间隔设成 1M token，decode 期间实际上不再保存状态；每条前缀路径最多缓存 3 个状态。", ""),
+     "O10 的替代写法（配方原样）：跟踪间隔设成 1M token，decode 期间实际上不再保存状态；每条前缀路径最多缓存 3 个状态。",
+     "变差。命中率 67% → 47%，并发 16 总吞吐 16.5k → 12.9k（−22%），TPOT P50 55 → 67 毫秒；准入上限也没放开（decode 批 16 仍只同时跑 12 个）。"
+     "最可能的原因是每条前缀路径最多 3 个状态：level 3 在一条 32k 前缀上每 8k 存一个状态，限成 3 个就丢掉了能命中的存档点。配方是给 PD 分离的 prefill 节点用的，不适合我们的单卡前缀缓存。"),
     ("O7b", "o7b-e5a-mtp-replayssm", "O7 + --enable-linear-replayssm-spec",
      "megakernel 调研的建议：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。",
      "单用户速度大涨：平均每次验证接受 3.2 个 token，并发 1 的 TPOT 20.3 → 8.0 毫秒（2.5 倍），总吞吐 3.8k → 7.7k；decode 批 8 仍只要 8.6 毫秒。"
