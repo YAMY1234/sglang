@@ -1,11 +1,11 @@
 item,app_id,cost_usd,started,running
+E3 e3-l3-mem090,ap-97uCXHeayRgEwjRFo3M5AD,0.683,,False
 CPU 任务（构建负载或检查镜像）,ap-A8WVBm3ooBCZRXU6VHQDin,0.007,,False
 CPU 任务（构建负载或检查镜像）,ap-GM6ApcJiFOaBh4Z76wHlb3,0.003,,False
 下载权重（CPU）,ap-IDqGoFVilKwuEBLJhJqrzT,0.067,,False
+E1 e1-ckpt-level3,ap-KNbVu7MK8O4EVjjpjjJyD9,0.93,,False
 E0 e0-baseline-main,ap-UBLImav0HEhGAH2v7CrQlL,1.051,,False
 CPU 任务（构建负载或检查镜像）,ap-XckrZzlMDMRkxKiiYbEAO5,0.003,,False
-E1 e1-ckpt-level3,ap-KNbVu7MK8O4EVjjpjjJyD9,0.93,2026-12-04 11:10:22-08:00,False
-E3 e3-l3-mem090,ap-97uCXHeayRgEwjRFo3M5AD,0.683,2026-12-04 11:21:28-08:00,False
 E2 e2-l2-mem090,ap-1tM8MQsy9rBm1H6cdxRK8W,0.86,2026-12-04 11:29:48-08:00,False
 E4 e4-l3-mem090-chunk4096,ap-xVRyZT01FvzJaliMVwjcuB,0.714,2026-12-04 11:40:09-08:00,False
 E0r e0r-no-radix-cache,ap-730Daqg6Us6tBYLXY3YN2J,1.03,2026-12-04 11:48:41-08:00,False
@@ -23,4 +23,8 @@ E5a2 e5a2-l3-mem090-skiplock,ap-vXt6VQSVspsssx91J8SOyX,0.719,2026-12-04 12:47:42
 E5a e5a-l3-mem090-skiplock-lazy,ap-GUAGCpZzOHZBETMfdg94z7,0.733,2026-12-04 12:56:17-08:00,False
 kernel profile e3-l3-mem090,ap-NGYpOzV4jdT4lnDqcVQubL,0.305,2026-12-04 13:05:06-08:00,False
 kernel profile e5a-l3-mem090-lazy-skiplock,ap-xDQ0JNMnKm8sUsU9n4Ajv6,0.321,2026-12-04 13:08:47-08:00,False
-进行中的 GPU 任务,ap-nS51sEQLGz0usSf6gxAYgz,0.21,2026-12-04 13:13:06-08:00,True
+C-E5b c-e5b-live,ap-nS51sEQLGz0usSf6gxAYgz,1.309,2026-12-04 13:13:06-08:00,False
+真实负载构建（CPU）,ap-u9EzUHP0nSENFUEEc2flKb,0.103,2026-12-04 13:21:10-08:00,False
+下载权重（CPU）,ap-pIZbcL7ZH0wWS06s8IIRfy,0.079,2026-12-04 13:25:32-08:00,True
+进行中的 GPU 任务,ap-TSaQIbm9pHUP5PGLPtOS0K,0.366,2026-12-04 13:30:24-08:00,True
+CPU 任务（构建负载或检查镜像）,ap-cri50DHDOrGnsgiB3dnOn7,0.001,2026-12-04 13:32:34-08:00,False

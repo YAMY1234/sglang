@@ -69,7 +69,10 @@ EXPERIMENTS = [
      "同时运行的上限从 12 提到 29，但状态池仍只有 63 个槽，c=16 时 16×2=32 个给运行中的请求，缓存只剩约 31 个，所以命中率离 80% 还有距离。"
      "下一步要扩大状态池本身（bf16 SSM 状态或调整显存分配）。"),
     ("C-E5b", "c-e5b-live", "负载 C（多轮 agentic，历史原样重发）+ E5b 的参数",
-     "当前最好的 H100 配置在更真实的多轮负载上表现如何；理论命中率（level 3）约 0.79。", ""),
+     "当前最好的 H100 配置在更真实的多轮负载上表现如何；理论命中率（level 3）约 0.79。",
+     "命中率随并发急剧下降：c=1 0.79、c=4 0.77、c=8 0.55、c=16 0.22。总吞吐在 c=8 最高（11.6k token/s），c=16 反而降到 8.8k，"
+     "TTFT p50 从 2.1 s 涨到 26.7 s。原因是 c=16 时 C 的工作集约 48 万 token，是 16.9 万 KV 池的近 3 倍，缓存被反复驱逐。"
+     "说明在多轮负载上，扩大缓存容量（FP8、bf16 状态、HiCache）比调度更关键。"),
     ("C-E5a", "c-e5a-live", "负载 C + E5a 的参数",
      "和 C-E5b 对比：多轮场景下 skip-decode-insert（decode 输出不进缓存）的真实代价，理论上只差 0.14 个百分点。", ""),
     ("C-L2", "c-e5a-l2", "负载 C + E5a 但 checkpoint 用 level 2",
@@ -80,46 +83,75 @@ EXPERIMENTS = [
      "服务器生成的 decode token 不会被下一轮复用时，命中率和吞吐差多少。", ""),
     ("C-HiCache", "c-e5a-hicache", "负载 C + E5a + HiCache（主机内存 40 GB，容器 128 GiB）",
      "c≥8 时 C 的工作集超过 KV 池；把缓存扩展到主机内存能否把命中率拉回理论值。", ""),
+    # Optimization sweep on workload A: each run is E5b plus exactly one change (queue_opt.sh).
+    ("O0", "o0-e5b-micro", "E5b + microbenchmark",
+     "重跑 E5b 作为这一轮的参照，同时测 prefill 随输入长度、decode 随 batch 和上下文长度的扩展曲线。", ""),
+    ("O1", "o1-e5b-ssmbf16", "E5b + --mamba-ssm-dtype bfloat16",
+     "SSM 状态 fp32 → bf16：每个状态槽 148 → 约 74 MB，同样显存下槽位约翻倍（63 → 约 126），直接扩大实测的瓶颈；decode 时读写状态的流量也减半。", ""),
+    ("O2", "o2-e5b-int8ckpt", "E5b + --enable-int8-mamba-checkpoint",
+     "缓存里的状态单独用 int8 存（运行中的状态不变），缓存的前缀数量约翻倍，运行中的请求不受影响。", ""),
+    ("O3", "o3-e5b-fp8", "E5b + 官方 FP8 检查点（Qwen3.8-27B-FP8，128×128 分块）",
+     "prefill 受 GEMM 算力限制（79%）：FP8 GEMM 理论算力翻倍；权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池；decode 读权重的下限 15 → 9 ms。", ""),
+    ("O4", "o4-e5b-chunk16k", "E5b + --chunked-prefill-size 16384",
+     "更大的 prefill 分块（InferenceX 配方用 16384）：每块的固定开销摊得更薄；代价是 level 3 的 checkpoint 网格变粗。", ""),
+    ("O5", "o5-e5b-kvfp8", "E5b + --kv-cache-dtype fp8_e4m3",
+     "16 层 full attention 的 KV 减半，KV 池约翻倍；attention 只占 prefill 的 11%，主要看容量收益。", ""),
+    ("O6", "o6-e5b-lpm", "E5b + --schedule-policy lpm",
+     "按最长前缀匹配排序，同一批里共享前缀的请求一起处理（来自 qwen38-fn-rubin 的调度思路，main 已有）。", ""),
+    ("O7", "o7-e5a-mtp", "E5a + MTP 投机解码（NEXTN，3 步，4 个 draft token）",
+     "模型自带 1 层 MTP：降低 TPOT、提高单用户速度；要测真实接受长度。基于 E5a，因为移植的 skip-insert patch 没考虑投机解码。", ""),
+    ("O8", "o8-e5b-qknormrope", "E5b + --enable-fused-qk-norm-rope",
+     "qwen38-fn-rubin 的 QK-norm + RoPE 融合，main 上是一个开关；只有 16 层 attention，预计收益小。", ""),
+    ("O9", "o9-e5b-gdngraph", "E5b + SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND=1",
+     "把 GDN prefill 放进可打断的 prefill CUDA graph，减少 kernel 启动开销（main 的环境变量）。", ""),
 ]
 
+# Experiments waiting on the user's choice of realistic workload (Pareto / cache-hit definition).
+DEFERRED = {"c-e5a-live", "c-e5a-l2", "b-e5b", "b-e5a-l2", "c-e5a-stub", "c-e5a-hicache"}
+
 # Ideas from the side branches, judged for one H100 (SM90).
-# status codes (the page shows them in Chinese): tested | porting | next | planned | not portable
+# status codes (the page shows them in Chinese): tested | porting | running | next | planned | investigating | not portable
 OPTIMIZATIONS = [
     ("qwen38-fn-rubin", "只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个",
      "能（纯 Python）", "tested",
      "直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并"
      "（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。"),
     ("Qwen3.8 推荐配置（main 自带）", "减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）",
-     "能（main 已有）", "running", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。第一次测量落在了 H200 上，作废，正在 H100 上重跑（E5a）。"),
+     "能（main 已有）", "tested", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。H100 上 c=16 总吞吐 +6%（E5a），增益全部来自 lazy（E5a1/E5a2）。"),
     ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "planned",
      "level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。"),
     ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
      "思路可以；u-cache 内核不行（依赖 tcgen05）", "tested", "main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。"),
     ("qwen38-fn-rubin", "mamba 状态存到主机内存（混合模型的 HiCache）",
-     "能", "running", "已确认在优化范围内。负载 C 在 c≥8 时工作集 26–48 万 token，远超 16.9 万的 KV 池；"
-     "排队中的 c-e5a-hicache 用 --enable-hierarchical-cache --hicache-size 40（容器内存 128 GiB）。main 上还有 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1。"),
+     "能", "planned", "已确认在优化范围内。负载 C 在 c≥8 时工作集 26–48 万 token，远超 16.9 万的 KV 池；"
+     "c-e5a-hicache 已写好（--enable-hierarchical-cache --hicache-size 40，容器内存 128 GiB），等负载定下来再跑。注意它和 int8 checkpoint 互斥。"),
     ("qwen38-fn-rubin", "单条长序列的 GDN prefill 上下文并行切分",
      "思路可以；代码依赖 sm≥100 的状态池", "not portable",
      "profile 显示 H100 上 25k token 的冷 prefill 里 GDN 递归只占 GPU 时间的 3.2%（GEMM 79%，attention 11%），切分 GDN 收益很小。"),
     ("qwen38-fn-rubin", "GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）",
      "大概率可以（Triton/CUDA）", "not portable",
      "不值得移植：profile 显示 GDN 前段（conv、l2norm、gating、qkv 切分）只占冷 prefill GPU 时间的 2.2%，全部融合掉也只省约 2%。"),
-    ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "大概率可以（Gluon）", "planned", "只有 16 层 attention，收益小。"),
-    ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "planned", "main 上已有：--schedule-policy lpm / shortest-prefill-first。"),
+    ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "能（main 有 --enable-fused-qk-norm-rope）", "running", "只有 16 层 attention，预计收益小；O8 直接用 main 的开关测。"),
+    ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "running", "main 上已有：--schedule-policy lpm / shortest-prefill-first。O6 测 lpm。"),
     ("qwen38-fn-rubin", "QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数", "不能", "not portable",
      "属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。"),
-    ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "不能（只支持 sm_100/103，只注册了 397B MoE 的形状）", "not portable",
-     "作用在 decode 侧；我们的负载受 prefill 限制，c=1 时 TPOT 19.5 ms，读一遍权重的下限约 16 ms。"),
+    ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "现成代码不能（只支持 sm_100/103，只注册了 397B MoE 的形状）", "investigating",
+     "作用在 decode 侧；c=1 时 TPOT 约 20 ms，读一遍 bf16 权重的下限约 15 ms。sm_100/103 是代码里的限制，原理上 Hopper 可以做（wgmma 代替 tcgen05，FP8 代替 NVFP4）："
+     "正在调研移植到 H100 的工作量和收益（notes/megakernel_sm90.md）。"),
     ("sgl-nvidia-mega", "GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）",
      "能（Triton）", "not portable", "不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。"),
-    ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "planned",
-     "InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；要在我们的数据上测真实接受长度。"),
+    ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "running",
+     "InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；O7 在我们的数据上测真实接受长度（模型带 1 层 MTP）。"),
     ("本工作", "用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）", "能", "tested", "E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。"),
-    ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能", "next",
+    ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能（main 已有）", "running",
      "状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。E5 系列表明 63 个槽的状态池是 H100 上的共同上限。"),
-    ("本工作（profile）", "FP8 权重和 GEMM（--quantization fp8 或 FP8 检查点）", "能（H100 原生支持 FP8）", "next",
+    ("本工作（profile）", "FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）", "能（H100 原生支持 FP8）", "running",
      "profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，约 614 TFLOPS，是 bf16 峰值的 62%，prefill 受算力限制。"
-     "FP8 GEMM 的理论算力翻倍，同时权重减半、腾出约 25 GB 给 KV 和状态池；需要评估精度。"),
+     "FP8 GEMM 的理论算力翻倍，同时权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池。O3；精度只在阶段节点评估一次。"),
+    ("main 自带", "FP8 KV cache（--kv-cache-dtype fp8_e4m3）", "能", "running", "O5：KV 池约翻倍。"),
+    ("InferenceX 配方", "prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）", "能", "running", "O4。"),
+    ("main 自带", "GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）", "能", "running", "O9：sgl-nvidia-mega 调研时发现的 SM90 可用开关。"),
+    ("main 自带", "调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）", "能", "planned", "等 O0 的数据看 c=16 时先满的是哪个池再定方向。"),
 ]
 
 
@@ -131,6 +163,9 @@ SHORT = {
     "E5b": "E5a + prefill-only 缓存（移植 patch）",
     "E5a-L2": "E5a 但 checkpoint 用 level 2", "E5a-stub": "E5a，历史按 stub 重发（AgentX 语义）",
     "E5a-HiC": "E5a + HiCache（主机内存 40 GB）",
+    "O0": "E5b 重跑（带 microbenchmark）", "O1": "E5b + bf16 SSM 状态", "O2": "E5b + int8 状态 checkpoint",
+    "O3": "E5b + FP8 权重", "O4": "E5b + prefill 分块 16384", "O5": "E5b + FP8 KV", "O6": "E5b + lpm 调度",
+    "O7": "E5a + MTP 投机解码", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
 }
 
 # Runs on workloads B/C/D: label -> (config id shared with workload A, so colors match across workloads).
@@ -243,11 +278,20 @@ def write_csv(name: str, rows: list[dict]) -> None:
 if __name__ == "__main__":
     runs = runs_rows()
     write_csv("runs.csv", runs)
+    import re
+
+    queue = re.findall(r"^run (\S+)", open(os.path.join(ROOT, "wt", "queue_opt.sh")).read(), re.M)
+    pending = [q for q in queue if not os.path.exists(os.path.join(ROOT, "results", "raw", f"{q}.json"))]
+
     def status(label: str) -> str:
         p = os.path.join(ROOT, "results", "raw", f"{label}.json")
-        if not os.path.exists(p):
-            return "running"
-        return "failed" if "error" in json.load(open(p)) else "done"
+        if os.path.exists(p):
+            return "failed" if "error" in json.load(open(p)) else "done"
+        if label in DEFERRED:
+            return "deferred"
+        if label in pending:
+            return "running" if label == pending[0] else "queued"
+        return "planned"
 
     write_csv("experiments.csv", [
         {"id": e[0], "config": e[1], "flags": e[2], "hypothesis": e[3],
