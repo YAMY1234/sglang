@@ -114,9 +114,19 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
 
     import bench_client
 
+    gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                         capture_output=True, text=True).stdout.strip()
+    print(f"[{label}] gpu={gpu}", flush=True)
+    if "H100" not in gpu:  # never benchmark on a substituted GPU
+        raise RuntimeError(f"expected an H100, got {gpu!r}")
     port, url = 30000, "http://127.0.0.1:30000"
     cmd = ["python3", "-m", "sglang.launch_server", "--model-path", MODEL, "--served-model-name", "m",
            "--host", "127.0.0.1", "--port", str(port), *shlex.split(server_args)]
+    if prefill_profile:  # the profiler endpoints need an admin key; a throwaway one for this container
+        import secrets
+
+        os.environ["SGLANG_PROFILE_ADMIN_KEY"] = secrets.token_hex(16)
+        cmd += ["--admin-api-key", os.environ["SGLANG_PROFILE_ADMIN_KEY"]]
     penv = dict(os.environ)
     for kv in filter(None, env.split(",")):
         k, v = kv.split("=", 1)
@@ -124,7 +134,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     log_path = f"/tmp/{label}.log"
     log = open(log_path, "w")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=penv)
-    out: dict = {"label": label, "cmd": " ".join(cmd), "env": env, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    out: dict = {"label": label, "cmd": " ".join(cmd).replace(os.environ.get("SGLANG_PROFILE_ADMIN_KEY") or "\0", "<admin-key>"), "env": env, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "gpu": gpu}
     try:
         out["startup_s"] = wait_ready(proc, url)
         out["server_info"] = get_json(f"{url}/get_server_info")
@@ -173,7 +183,9 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     return out
 
 
-GPU_KW = dict(gpu="H100", volumes={"/models": models, "/results": results}, timeout=3 * 3600, memory=65536, cpu=8)
+# "H100!" pins the GPU type: plain "H100" lets Modal upgrade the request to an H200 (141 GB, 4.8 TB/s),
+# which happened once (the first E5a run) and silently inflated its KV pool and decode speed.
+GPU_KW = dict(gpu="H100!", volumes={"/models": models, "/results": results}, timeout=3 * 3600, memory=65536, cpu=8)
 
 
 @app.function(image=sglang_image(IMAGES["main"]), **GPU_KW)

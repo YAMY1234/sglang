@@ -32,7 +32,7 @@ EXPERIMENTS = [
      "KV 8 万 → 16.9 万 token，状态槽 28 → 63。c≤8 时有效（+79%），但 c=16 时命中率又跌回 15%：每个运行中的请求占 5 个状态槽，把缓存的状态挤掉了。"),
     ("E3", "e3-l3-mem090", "--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90",
      "H1 和 H2 一起修。",
-     "效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%（c=16 时受状态槽限制，E5a 证明能到 76%）。"
+     "效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%。c=16 时受状态槽限制：每个运行中的请求占 5 个槽，63 个槽只够 12 个请求同时运行，几乎不剩槽位给缓存。"
      "代价：c=16 的 TPOT 从 30 ms 升到 59 ms（同时运行的请求更多，prefill 分块和 decode 交错执行）。"),
     ("E4", "e4-l3-mem090-chunk4096", "E3 + --chunked-prefill-size 4096",
      "更细的 checkpoint 网格能把命中上限从 0.65 提到 0.73。",
@@ -48,27 +48,33 @@ EXPERIMENTS = [
     ("E5a", "e5a-l3-mem090-skiplock-lazy",
      "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy",
      "用 main 自带的两个开关（来自 Qwen3.8-Flash-Next 单卡推荐配置）把每个运行中请求占的状态槽从 5 降到 3，缓存的状态不再被挤掉，c=16 的命中率和吞吐应该上升。",
-     "c=16：0.917 req/s（E3 的 1.63 倍，基线的 3.84 倍），TTFT p50 9.35 s → 0.79 s，命中率 60% → 76%。意外收获：c=1 的 TPOT 20.3 → 14.7 ms。"
-     "代价：prefill 输出与不缓存时逐位一致，但 decode 从第 2 个 token 起有 ≤0.11 的 logprob 差，8 个请求里 1 个在第 29 个 token 处贪心结果翻转。"
-     "原因是 extra_buffer_lazy 换了一条 decode 路径，不是缓存出错。正在拆分两个开关各自的贡献（E5a1/E5a2），并 profile decode。"),
+     "第一次运行的结果作废：Modal 把 gpu=\"H100\" 自动换成了 H200（141 GB 显存、4.8 TB/s 带宽），日志里加载前可用显存 139 GB，"
+     "状态槽 243 个、KV 64 万 token（H100 上是 63 个和 16.9 万）。之前看到的 c=1 TPOT 20.3 → 14.7 ms 正好等于两者带宽之比，decode 的 logprob 差也来自换了硬件。"
+     "现在 bench 脚本用 gpu=\"H100!\" 锁定型号，启动前用 nvidia-smi 检查，不是 H100 就直接失败；E5a 正在 H100 上重跑。"),
+    ("E5a-H200", "h200-e5a-l3-mem090-skiplock-lazy", "E5a 的参数，但 Modal 实际分配了 H200",
+     "（意外）同样的参数在 141 GB、4.8 TB/s 的 H200 上会怎样？",
+     "不和 H100 的结果比较，也不画进图里，只作为参照：c=16 总吞吐 23.6k token/s、命中率 76%。显存够大时状态槽（243 个）和 KV（64 万 token）都不再是瓶颈，"
+     "说明 H100 上剩下的差距主要是显存容量问题。"),
     ("E5a1", "e5a1-l3-mem090-lazy", "E3 + --mamba-radix-cache-strategy extra_buffer_lazy",
      "拆分 E5a：只开 lazy（每请求 5 → 4 个槽，decode 路径改变）。", ""),
     ("E5a2", "e5a2-l3-mem090-skiplock", "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1",
      "拆分 E5a：只开 skip-lock（每请求 5 → 4 个槽，decode 路径不变）。", ""),
     ("E5b", "e5b-l3-mem090-lazy-skiplock-skipins", "E5a + --radix-cache-skip-decode-insert（移植的 patch）",
      "在 E5a 基础上加移植的 prefill-only 缓存：每请求 3 → 2 个槽；代价是 decode 输出不进缓存（多轮对话场景可能受影响）。",
-     ""),
+     "c=16：总吞吐 16.2k token/s，是 E3 的 1.12 倍；命中率 60% → 67%，TTFT p50 9.35 → 7.41 s。c=1 与 E3 相同。前缀探针 8/8 逐位一致。"
+     "同时运行的上限从 12 提到 29，但状态池仍只有 63 个槽，c=16 时 16×2=32 个给运行中的请求，缓存只剩约 31 个，所以命中率离 80% 还有距离。"
+     "下一步要扩大状态池本身（bf16 SSM 状态或调整显存分配）。"),
 ]
 
 # Ideas from the side branches, judged for one H100 (SM90).
 # status codes (the page shows them in Chinese): tested | porting | next | planned | not portable
 OPTIMIZATIONS = [
     ("qwen38-fn-rubin", "只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个",
-     "能（纯 Python）", "porting",
+     "能（纯 Python）", "tested",
      "直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并"
      "（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。"),
     ("Qwen3.8 推荐配置（main 自带）", "减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）",
-     "能（main 已有）", "tested", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。E5a：c=16 吞吐再提升 63%，代价是 decode 数值和原路径不逐位一致。"),
+     "能（main 已有）", "running", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。第一次测量落在了 H200 上，作废，正在 H100 上重跑（E5a）。"),
     ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "planned",
      "level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。"),
     ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
@@ -95,21 +101,47 @@ OPTIMIZATIONS = [
 ]
 
 
+# Short legend names for the charts (Chinese, like the rest of the tracker).
+SHORT = {
+    "E0": "基线：main 默认参数", "E1": "只开 level 3 checkpoint", "E2": "只把显存比例调到 0.90",
+    "E3": "level 3 + 显存 0.90", "E4": "E3 + prefill 分块 4096", "E0r": "关掉前缀缓存（下限）",
+    "E5a": "E3 + 状态槽 5→3（lazy + skip-lock）", "E5a1": "E3 + 只开 lazy", "E5a2": "E3 + 只开 skip-lock",
+    "E5b": "E5a + prefill-only 缓存（移植 patch）",
+}
+GPUS = 1  # every run uses one H100, so per-GPU throughput equals the total
+
+
 def runs_rows() -> list[dict]:
+    """One row per (config, concurrency). Token rates are per GPU; latencies at p50/p90/p99."""
     rows = []
     order = {e[1]: i for i, e in enumerate(EXPERIMENTS)}
     for p in sorted(glob.glob(os.path.join(ROOT, "results", "raw", "*.json")), key=lambda p: order.get(os.path.basename(p)[:-5], 99)):
+        if os.path.basename(p).startswith(("h200-", "prof-")):  # not an H100 throughput sweep
+            continue
         r = json.load(open(p))
         exp = next((e for e in EXPERIMENTS if e[1] == r["label"]), None)
+        run = exp[0] if exp else r["label"]
         for lvl in r.get("levels", []):
             s = lvl["summary"]
-            rows.append({
-                "run": exp[0] if exp else r["label"], "config": r["label"], "concurrency": lvl["concurrency"],
-                "req_per_s": round(s["req_per_s"], 4), "output_tok_per_s": round(s["output_tok_per_s"], 1),
-                "ttft_p50_s": round(s["ttft_p50"], 3), "ttft_p90_s": round(s["ttft_p90"], 3),
-                "tpot_p50_ms": round(s["tpot_p50"] * 1e3, 1), "e2e_p50_s": round(s["e2e_p50"], 2),
-                "cache_hit": round(s["cache_hit_rate"], 3), "ideal_hit": round(s["ideal_cache_hit_rate"], 3),
-            })
+            row = {
+                "run": run, "name": SHORT.get(run, r["label"]), "config": r["label"], "concurrency": lvl["concurrency"],
+                "gpus": GPUS, "req_per_s": round(s["req_per_s"], 4),
+                # input = every prompt token; new = the prompt tokens not served from the prefix cache
+                # (what prefill actually computes, SGLang's #new-token); total = input + output
+                "total_tok_per_s_gpu": round((s["input_tok_per_s"] + s["output_tok_per_s"]) / GPUS, 1),
+                "input_tok_per_s_gpu": round(s["input_tok_per_s"] / GPUS, 1),
+                "new_tok_per_s_gpu": round(s["uncached_input_tok_per_s"] / GPUS, 1),
+                "output_tok_per_s_gpu": round(s["output_tok_per_s"] / GPUS, 1),
+            }
+            for q in ("p50", "p90", "p99"):
+                row[f"ttft_{q}_s"] = round(s[f"ttft_{q}"], 3)
+                row[f"tpot_{q}_ms"] = round(s[f"tpot_{q}"] * 1e3, 2)
+                # interactivity = output tokens/s seen by one user = 1/TPOT; at p99 TPOT it is the slowest 1%
+                row[f"interactivity_{q}"] = round(1.0 / s[f"tpot_{q}"], 2)
+                row[f"e2e_{q}_s"] = round(s[f"e2e_{q}"], 2)
+            row["cache_hit"] = round(s["cache_hit_rate"], 3)
+            row["ideal_hit"] = round(s["ideal_cache_hit_rate"], 3)
+            rows.append(row)
     return rows
 
 
@@ -124,7 +156,8 @@ def cost_rows() -> list[dict]:
     for p in glob.glob(os.path.join(ROOT, "results", "raw", "*.json")):
         r = json.load(open(p))
         if r.get("started"):
-            starts[r["label"]] = dt.datetime.fromisoformat(r["started"]).replace(tzinfo=dt.timezone.utc)
+            # keyed by file name: a set-aside run (h200-...) keeps its original label inside the JSON
+            starts[os.path.basename(p)[:-5]] = dt.datetime.fromisoformat(r["started"]).replace(tzinfo=dt.timezone.utc)
     per_app: dict[str, float] = {}
     for b in bill:
         if b["environment"] == ENV:
@@ -148,6 +181,10 @@ def cost_rows() -> list[dict]:
                 what = "进行中的 GPU 任务"  # its result file does not exist yet, so do not guess which one
             else:
                 what = "CPU 任务（构建负载或检查镜像）"
+        if what.startswith("prof403-"):
+            what = f"kernel profile {what[8:]}（被 403 拒绝，未采到数据）"
+        elif what.startswith("prof-"):
+            what = f"kernel profile {what[5:]}"
         exp = next((e[0] for e in EXPERIMENTS if e[1] == what), "")
         rows.append({"item": f"{exp} {what}".strip(), "app_id": app_id, "cost_usd": round(cost, 3),
                      "started": a.get("created_at", ""), "running": a.get("state") == "ephemeral"})

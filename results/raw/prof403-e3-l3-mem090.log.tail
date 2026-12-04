@@ -1,0 +1,52 @@
+(bs=12 avail_mem=5.38 GB):   0%|          | 0/5 [00:00<?, ?it/s][2026-12-04 20:38:19 PID39] Using fused GDN decode QKVZ/BA unpack + indexed Conv1D.
+
+Capturing batches (bs=12 avail_mem=5.38 GB):  20%|██        | 1/5 [00:01<00:06,  1.56s/it]
+Capturing batches (bs=8 avail_mem=5.38 GB):  20%|██        | 1/5 [00:01<00:06,  1.56s/it] 
+Capturing batches (bs=8 avail_mem=5.38 GB):  40%|████      | 2/5 [00:01<00:02,  1.20it/s]
+Capturing batches (bs=4 avail_mem=5.38 GB):  40%|████      | 2/5 [00:01<00:02,  1.20it/s]
+Capturing batches (bs=4 avail_mem=5.38 GB):  60%|██████    | 3/5 [00:02<00:01,  1.68it/s]
+Capturing batches (bs=2 avail_mem=5.37 GB):  60%|██████    | 3/5 [00:02<00:01,  1.68it/s]
+Capturing batches (bs=2 avail_mem=5.37 GB):  80%|████████  | 4/5 [00:02<00:00,  2.33it/s]
+Capturing batches (bs=1 avail_mem=5.37 GB):  80%|████████  | 4/5 [00:02<00:00,  2.33it/s]
+Capturing batches (bs=1 avail_mem=5.37 GB): 100%|██████████| 5/5 [00:02<00:00,  2.85it/s]
+Capturing batches (bs=1 avail_mem=5.37 GB): 100%|██████████| 5/5 [00:02<00:00,  1.94it/s]
+[2026-12-04 20:38:22 PID39] Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 12], elapsed=3.05 s, mem usage=0.01 GB, avail mem=5.37 GB.
+[2026-12-04 20:38:22 PID39] KV pool holds 168604 tokens, fewer than --context-length 262144. One full-length request cannot fit, so long requests will be refused or truncated at serving time. Lower --context-length, raise --mem-fraction-static, or free memory taken before the pool is sized.
+[2026-12-04 20:38:22 PID39] max_total_num_tokens=168604, chunked_prefill_size=8192, max_prefill_tokens=16384, max_running_requests=12, context_len=262144, available_gpu_mem=5.37 GB
+[2026-12-04 20:38:22 PID39] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: RustUnifiedTreeCore
+[2026-12-04 20:38:22 PID39] Tree cache initialized: source=default impl=UnifiedRadixCache hybrid_swa=False hybrid_ssm=True hicache_attached=False
+[2026-12-04 20:38:22] Engine startup timings (s): load_weight=21.67, kv_cache_allocation=1.75, scheduler_e2e=95.25, cuda_graph={prefill=42.14, decode=3.05, target_verify=0.00, draft_prefill=0.00, draft_decode=0.00, draft_extend=0.00}, tokenizer_e2e=111.13
+[2026-12-04 20:38:22] INFO:     Uvicorn running on http://127.0.0.1:30000 (Press CTRL+C to quit)
+[2026-12-04 20:38:23] INFO:     Started server process [4]
+[2026-12-04 20:38:23] INFO:     Waiting for application startup.
+[2026-12-04 20:38:23] Using default chat sampling params from model generation config: {'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}
+[2026-12-04 20:38:23] INFO:     Application startup complete.
+[2026-12-04 20:38:24] INFO:     127.0.0.1:53394 - "GET /model_info HTTP/1.1" 200 OK
+[2026-12-04 20:38:26] INFO:     127.0.0.1:23557 - "GET /health_generate HTTP/1.1" 503 Service Unavailable
+[2026-12-04 20:38:31] INFO:     127.0.0.1:51002 - "GET /health_generate HTTP/1.1" 503 Service Unavailable
+[2026-12-04 20:38:36] INFO:     127.0.0.1:31685 - "GET /health_generate HTTP/1.1" 503 Service Unavailable
+[2026-12-04 20:38:40 PID39] Prefill batch, #new-seq: 1, #new-token: 122, #cached-token: 0, full token usage: 0.00, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 6.77
+[2026-12-04 20:38:40] INFO:     127.0.0.1:27842 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 20:38:40] INFO:     127.0.0.1:22560 - "POST /freeze_gc HTTP/1.1" 200 OK
+[2026-12-04 20:38:40] The server is fired up and ready to roll!
+[2026-12-04 20:38:43 PID39] Triton kernel '_causal_conv1d_fwd_kernel' took 1.03 s to compile after serving started. Serving-time compilation can stall the engine; pre-compile it during engine init.
+[2026-12-04 20:38:43 PID39] Prefill batch, #new-seq: 1, #new-token: 1, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 0.33
+[2026-12-04 20:38:43] INFO:     127.0.0.1:24852 - "GET /health_generate HTTP/1.1" 200 OK
+[2026-12-04 20:38:43] Endpoint '/get_server_info' is deprecated and will be removed in a future version. Please use '/server_info' instead.
+[2026-12-04 20:38:44] INFO:     127.0.0.1:62221 - "GET /get_server_info HTTP/1.1" 200 OK
+[2026-12-04 20:38:44 PID39] Prefill batch, #new-seq: 1, #new-token: 512, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 453.08
+[2026-12-04 20:38:44] INFO:     127.0.0.1:65380 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 20:38:44 PID39] Reset HybridReqToTokenPool
+[2026-12-04 20:38:44 PID39] Cache flushed successfully!
+[2026-12-04 20:38:44] INFO:     127.0.0.1:34191 - "POST /flush_cache HTTP/1.1" 200 OK
+/opt/sglang/lib/python3.12/site-packages/fastapi/_body_limit.py:80: FastAPIDeprecationWarning: ORJSONResponse is deprecated, FastAPI now serializes data directly to JSON bytes via Pydantic when a return type or response model is set, which is faster and doesn't need a custom response class. Read more in the FastAPI docs: https://fastapi.tiangolo.com/advanced/custom-response/#orjson-or-response-model and https://fastapi.tiangolo.com/tutorial/response-model/
+  await self.app(scope, receive, send)
+[2026-12-04 20:38:44] INFO:     127.0.0.1:55932 - "POST /start_profile HTTP/1.1" 403 Forbidden
+[2026-12-04 20:38:44] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-12-04 20:38:49] Gracefully exiting... Remaining number of requests 0. Remaining requests remaining_rids=[].
+[2026-12-04 20:38:50] kill_process_tree called: parent_pid=4, include_parent=False, pid=4
+[2026-12-04 20:38:50] INFO:     Shutting down
+[2026-12-04 20:38:50] INFO:     Waiting for application shutdown.
+[2026-12-04 20:38:50] INFO:     Application shutdown complete.
+[2026-12-04 20:38:50] INFO:     Finished server process [4]
+[2026-12-04 20:38:50] kill_process_tree called: parent_pid=4, include_parent=False, pid=4

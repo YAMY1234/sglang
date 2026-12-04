@@ -46,7 +46,10 @@ def classify(name: str) -> str:
 
 def _post(url: str, body: dict | None = None, timeout: float = 1800) -> dict:
     data = json.dumps(body or {}).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("SGLANG_PROFILE_ADMIN_KEY"):  # /start_profile and /stop_profile are admin-only (403 without a key)
+        headers["Authorization"] = "Bearer " + os.environ["SGLANG_PROFILE_ADMIN_KEY"]
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
     try:

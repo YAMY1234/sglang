@@ -3,33 +3,44 @@
 <style>
   .qt { display: flex; flex-direction: column; gap: var(--cds-gap-xl); font-family: var(--font-anthropic-sans); color: var(--color-fg); }
   .qt h1 { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; }
-  .qt h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-sm); }
-  .qt .lede { margin: var(--cds-gap-sm) 0 0; max-width: 70ch; line-height: 1.5; }
-  .qt .sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: var(--cds-gap-xs) 0 0; }
-  .qt .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--cds-gap-md); }
+  .qt h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0; }
+  .qt .lede { margin: var(--cds-gap-sm) 0 0; max-width: 76ch; line-height: 1.6; }
+  .qt .sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: var(--cds-gap-xs) 0 0; line-height: 1.5; }
+  .qt .fix { margin: var(--cds-gap-sm) 0 0; padding: var(--cds-pad-sm) var(--cds-pad-md); border-left: 3px solid var(--color-warn); background: var(--color-panel); font-size: var(--cds-font-size-caption); line-height: 1.5; max-width: 90ch; }
+  .qt .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--cds-gap-md); }
   .qt .card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); min-width: 0; }
   .qt .tile-label { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
-  .qt .tile-value { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); font-variant-numeric: tabular-nums; margin-top: var(--cds-gap-xs); }
-  .qt .tile-note { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin-top: var(--cds-gap-xs); font-variant-numeric: tabular-nums; }
+  .qt .tile-value { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin-top: var(--cds-gap-xs); white-space: nowrap; }
+  .qt .tile-unit { font-family: var(--font-anthropic-sans); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin-left: 4px; }
+  .qt .tile-note { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin-top: var(--cds-gap-xs); line-height: 1.5; }
   .qt .good { color: var(--color-ok); }
   .qt .bad { color: var(--color-bad); }
   .qt .row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--cds-gap-sm); justify-content: space-between; }
-  .qt .chart { position: relative; min-height: 320px; }
+  .qt .controls { display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs); align-items: center; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+  .qt .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: var(--cds-gap-md); margin-top: var(--cds-gap-md); }
+  .qt .pane { border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-md); min-width: 0; }
+  .qt .pane h3 { font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
+  .qt .chart { position: relative; min-height: 340px; }
+  .qt .chart.short { min-height: 300px; }
   .qt .chart svg { display: block; width: 100%; }
   .qt .chart text { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); font-family: var(--font-anthropic-sans); }
-  .qt .tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-sm); font-size: var(--cds-font-size-caption); white-space: nowrap; font-variant-numeric: tabular-nums; z-index: 2; }
-  .qt .legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-md); font-size: var(--cds-font-size-caption); margin-top: var(--cds-gap-sm); }
-  .qt .legend span { display: inline-flex; align-items: center; gap: 6px; }
-  .qt .legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .qt .chart text.hit { fill: var(--color-fg); }
+  .qt .tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-sm); font-size: var(--cds-font-size-caption); white-space: nowrap; font-variant-numeric: tabular-nums; z-index: 2; line-height: 1.5; }
+  .qt .legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs); margin-top: var(--cds-gap-sm); }
+  .qt .legend button { display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: var(--cds-font-size-caption); color: var(--color-fg); background: none; border: 1px solid var(--color-border-line); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  .qt .legend button[aria-pressed="false"] { color: var(--color-fg-muted); opacity: 0.6; }
+  .qt .legend button[aria-pressed="false"] svg line { stroke: var(--color-fg-muted) !important; }
+  .qt .legend svg { width: 18px; height: 8px; overflow: visible; }
   .qt .tbl-wrap { overflow-x: auto; }
   .qt table { border-collapse: collapse; width: 100%; font-size: var(--cds-font-size-caption); }
   .qt th, .qt td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--color-border-line); }
   .qt th { color: var(--color-fg-muted); font-weight: var(--cds-font-weight-medium); white-space: nowrap; }
-  .qt td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .qt td.num, .qt th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .qt code { font-size: 0.95em; }
   .qt .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--color-border-line); white-space: nowrap; }
   .qt .pill.tested, .qt .pill.done { color: var(--color-ok); border-color: var(--color-ok); }
   .qt .pill.next, .qt .pill.running, .qt .pill.porting { color: var(--color-warn); border-color: var(--color-warn); }
+  .qt .pill.failed { color: var(--color-bad); border-color: var(--color-bad); }
   .qt .pill.not-portable { color: var(--color-fg-muted); }
   .qt .bar-track { background: var(--color-border-line); border-radius: 999px; height: 8px; margin-top: var(--cds-gap-sm); overflow: hidden; }
   .qt .bar-fill { height: 100%; border-radius: 999px; }
@@ -40,28 +51,31 @@
 <div class="qt">
   <header id="top">
     <h1>Qwen3.8-27B 单卡 H100：SGLang 优化追踪</h1>
-    <p class="lede" data-read lang="zh">在 16 并发下，目前最好的配置（<b data-draw="best-run" data-source="kpi" data-field="best_run" data-row="0">—</b>）每秒完成
-      <b data-draw="best-rps" data-source="kpi" data-field="best_rps_c16" data-row="0">—</b> 个请求，是 SGLang main 基线（<b data-draw="base-rps" data-source="kpi" data-field="base_rps_c16" data-row="0">—</b> 个/秒）的
-      <b data-draw="speedup" data-source="kpi" data-field="speedup_c16" data-row="0">—</b>。原因是 80% 的共享前缀终于被复用了：缓存命中率
-      <b data-draw="best-hit" data-source="kpi" data-field="best_hit_c16" data-row="0">—</b>，基线只有 <b data-draw="base-hit" data-source="kpi" data-field="base_hit_c16" data-row="0">—</b>。</p>
-    <p class="sub">负载按 work trial PDF 的要求：输入 p50 25k / p90 38k / p99 40k token，输出 p50 250 / p90 500 / p99 600，平均 80% 共享前缀（4 篇共享文档）。闭环客户端，并发 1、4、8、16。预算 $100。</p>
+    <p class="lede" data-read lang="zh" data-draw="lede">—</p>
+    <p class="fix" lang="zh"><b>更正：</b>E5a 的第一次测量被 Modal 自动换到了 H200（141 GB 显存、4.8 TB/s 带宽）上，结果作废，不画进图里。现在所有运行都用 <code>gpu="H100!"</code> 锁定型号，启动前用 nvidia-smi 检查；E5a 正在 H100 上重跑。</p>
+    <p class="sub">负载按 work trial PDF 的要求：输入 p50 25k / p90 38k / p99 40k token，输出 p50 250 / p90 500 / p99 600，平均 80% 共享前缀（4 篇共享文档）。闭环客户端，并发 1、4、8、16。所有结果都在 1 张 H100 80GB 上测得，所以“每 GPU”就是总量。预算 $100。</p>
   </header>
 
   <section id="kpis" class="tiles">
     <div class="card">
-      <div class="tile-label">16 并发吞吐</div>
-      <div class="tile-value" data-draw="t-rps" data-source="kpi" data-field="best_rps_c16" data-row="0">—</div>
-      <div class="tile-note" data-draw="t-rps-note">—</div>
+      <div class="tile-label">16 并发总吞吐（输入 + 输出）</div>
+      <div class="tile-value"><span data-draw="t-total" data-source="kpi" data-field="best_total_c16" data-row="0">—</span><span class="tile-unit">token/s/GPU</span></div>
+      <div class="tile-note" data-draw="t-total-note">—</div>
     </div>
     <div class="card">
-      <div class="tile-label">8 并发首 token 延迟 p50</div>
-      <div class="tile-value" data-draw="t-ttft" data-source="kpi" data-field="best_ttft_c8" data-row="0">—</div>
-      <div class="tile-note" data-draw="t-ttft-note">—</div>
+      <div class="tile-label">16 并发输出吞吐</div>
+      <div class="tile-value"><span data-draw="t-out" data-source="kpi" data-field="best_out_c16" data-row="0">—</span><span class="tile-unit">token/s/GPU</span></div>
+      <div class="tile-note" data-draw="t-out-note">—</div>
     </div>
     <div class="card">
-      <div class="tile-label">16 并发前缀缓存命中率（理想 80%）</div>
-      <div class="tile-value" data-draw="t-hit" data-source="kpi" data-field="best_hit_c16" data-row="0">—</div>
-      <div class="tile-note" data-draw="t-hit-note">—</div>
+      <div class="tile-label">16 并发 New token 吞吐（实际 prefill 的输入）</div>
+      <div class="tile-value"><span data-draw="t-new" data-source="kpi" data-field="best_new_c16" data-row="0">—</span><span class="tile-unit">token/s/GPU</span></div>
+      <div class="tile-note" data-draw="t-new-note">—</div>
+    </div>
+    <div class="card">
+      <div class="tile-label">16 并发 P99 端到端延迟</div>
+      <div class="tile-value"><span data-draw="t-e2e" data-source="kpi" data-field="best_e2e99_c16" data-row="0">—</span><span class="tile-unit">秒</span></div>
+      <div class="tile-note" data-draw="t-e2e-note">—</div>
     </div>
     <div class="card">
       <div class="tile-label">Modal 累计花费（本环境）</div>
@@ -71,20 +85,50 @@
     </div>
   </section>
 
-  <section id="curves" class="card">
+  <section id="frontier" class="card">
+    <h2>吞吐与延迟的取舍：每张 GPU 能出多少 token，用户要等多久</h2>
+    <p class="sub">点击图例打开或隐藏配置，两张图同步。每条线是一个配置在并发 1、4、8、16 下的结果，点越大并发越高；点旁的百分比是该点的前缀缓存命中率（理想值 80%）。</p>
+    <div class="legend" data-draw="series-legend" data-source="runs"></div>
+    <div class="pair">
+      <div class="pane">
+        <div class="row">
+          <h3>吞吐 vs 交互性</h3>
+          <div class="controls">
+            纵轴 <select class="dash-select" data-chart="a" data-axis="y" aria-label="图一纵轴"></select>
+            横轴 <select class="dash-select" data-chart="a" data-axis="x" aria-label="图一横轴"></select>
+            <select class="dash-select" data-chart="a" data-axis="q" aria-label="图一横轴分位"></select>
+          </div>
+        </div>
+        <div class="chart" data-draw="xy-a" data-source="runs"></div>
+      </div>
+      <div class="pane">
+        <div class="row">
+          <h3>吞吐 vs 端到端延迟</h3>
+          <div class="controls">
+            纵轴 <select class="dash-select" data-chart="b" data-axis="y" aria-label="图二纵轴"></select>
+            横轴 <select class="dash-select" data-chart="b" data-axis="x" aria-label="图二横轴"></select>
+            <select class="dash-select" data-chart="b" data-axis="q" aria-label="图二横轴分位"></select>
+          </div>
+        </div>
+        <div class="chart" data-draw="xy-b" data-source="runs"></div>
+      </div>
+    </div>
+    <p class="sub">交互性 = 1 / TPOT，即一个用户每秒看到的输出 token 数；P99 交互性取 P99 TPOT，对应最慢的 1% 请求。New token = 没命中前缀缓存、GPU 真正要 prefill 的输入 token（SGLang 日志里的 #new-token）。</p>
+  </section>
+
+  <section id="by-concurrency" class="card">
     <div class="row">
-      <h2>各配置随并发的变化</h2>
+      <h2>单项指标随并发的变化</h2>
       <select class="dash-select qt-metric" aria-label="指标">
-        <option value="req_per_s">每秒请求数</option>
-        <option value="ttft_p50_s">首 token 延迟 p50（秒）</option>
-        <option value="tpot_p50_ms">每个输出 token 耗时 p50（毫秒）</option>
         <option value="cache_hit">前缀缓存命中率</option>
-        <option value="output_tok_per_s">每秒输出 token 数</option>
-        <option value="e2e_p50_s">端到端延迟 p50（秒）</option>
+        <option value="new_tok_per_s_gpu">New token 吞吐（token/s/GPU）</option>
+        <option value="ttft_p50_s">首 token 延迟 P50（秒）</option>
+        <option value="ttft_p99_s">首 token 延迟 P99（秒）</option>
+        <option value="tpot_p50_ms">每个输出 token 耗时 P50（毫秒）</option>
       </select>
     </div>
-    <div class="chart" data-draw="curve" data-source="runs"></div>
-    <p class="sub">鼠标指向圆点可看具体数值。命中率视图里的虚线是 80% 的理想值。</p>
+    <div class="chart short" data-draw="curve" data-source="runs"></div>
+    <p class="sub">配置的开关与上面的图例同步。命中率视图里的虚线是 80% 的理想值。</p>
   </section>
 
   <section id="experiments" class="card">
@@ -112,20 +156,40 @@
     <h2>花费明细</h2>
     <div class="tbl-wrap">
       <table data-source="cost" data-row-key="app_id">
-        <thead><tr><th data-field="item">项目</th><th data-field="started">开始时间（太平洋时间）</th><th data-field="cost_usd">花费（美元）</th></tr></thead>
+        <thead><tr><th data-field="item">项目</th><th data-field="started">开始时间（太平洋时间）</th><th data-field="cost_usd" class="num">花费（美元）</th></tr></thead>
         <tbody data-draw="cost-rows"></tbody>
       </table>
     </div>
   </section>
 
+  <details id="table">
+    <summary>数据表：每个配置在每个并发下的全部指标</summary>
+    <div class="tbl-wrap">
+      <table data-source="runs" data-row-key="config,concurrency">
+        <thead><tr>
+          <th data-field="run">编号</th><th data-field="concurrency" class="num">并发</th>
+          <th data-field="total_tok_per_s_gpu" class="num">总吞吐</th><th data-field="input_tok_per_s_gpu" class="num">输入</th>
+          <th data-field="new_tok_per_s_gpu" class="num">New token</th><th data-field="output_tok_per_s_gpu" class="num">输出</th>
+          <th data-field="cache_hit" class="num">命中率</th>
+          <th data-field="interactivity_p50" class="num">交互性 P50</th><th data-field="interactivity_p99" class="num">交互性 P99</th>
+          <th data-field="ttft_p50_s" class="num">TTFT P50</th><th data-field="ttft_p99_s" class="num">TTFT P99</th>
+          <th data-field="e2e_p50_s" class="num">E2E P50</th><th data-field="e2e_p99_s" class="num">E2E P99</th>
+        </tr></thead>
+        <tbody data-draw="run-rows"></tbody>
+      </table>
+    </div>
+    <p class="sub">吞吐单位 token/s/GPU，交互性单位 token/s/用户，延迟单位秒。</p>
+  </details>
+
   <details id="setup">
     <summary>实验设置与指标定义</summary>
     <ul>
-      <li>模型：Qwen/Qwen3.8-27B，bf16（结构与 Qwen3.5-27B 相同：48 层 Gated DeltaNet + 16 层全注意力）。硬件：Modal 上的 1 张 H100 80GB SXM。</li>
+      <li>模型：Qwen/Qwen3.8-27B，bf16（结构与 Qwen3.5-27B 相同：48 层 Gated DeltaNet + 16 层全注意力）。硬件：Modal 上的 1 张 H100 80GB SXM（用 <code>gpu="H100!"</code> 锁定，启动前检查型号）。</li>
       <li>推理引擎：SGLang main，镜像 <code>lmsysorg/sglang:nightly-dev-20261204-9c511c63</code>。服务端和客户端在同一个容器里运行。</li>
       <li>提示词是真实的维基百科文本：每个请求 = 4 篇共享文档之一的前 80% + 一段独有的后缀；长度按 PDF 给出的分位数生成。贪心解码并设置 ignore_eos，所以每个配置生成的 token 数完全相同。</li>
       <li>测量前先把每篇共享文档 prefill 一次（模拟已经在运行的服务）。缓存命中率 = 命中缓存的 prompt token 数 / prompt token 总数，取自 SGLang 对每个请求的返回值。</li>
-      <li>吞吐 = 每秒完成的请求数；并发 1、4、8、16 下分别跑 8、16、32、64 个请求（闭环）。</li>
+      <li>吞吐按一轮测量的总时长计算：总吞吐 = (输入 + 输出 token) / 时长；输入吞吐包含命中缓存的 token；New token 吞吐只算没命中的输入；输出吞吐只算生成的 token。并发 1、4、8、16 下分别跑 8、16、32、64 个请求（闭环）。</li>
+      <li>延迟按请求统计：TTFT 是首 token 延迟，TPOT 是之后每个输出 token 的平均间隔，E2E 是从发出请求到最后一个 token；交互性 = 1 / TPOT。</li>
     </ul>
   </details>
 </div>
@@ -133,39 +197,73 @@
 <script>
   window.QT = {
     BUDGET_USD: 100,
-    num: (v) => (v === null || v === undefined || v === '' ? null : +v),
-    f2: d3.format('.2f'),
-    f3: d3.format('.3f'),
     pct: d3.format('.0%'),
     usd: (v) => '$' + d3.format(',.2f')(v),
-    METRICS: {
-      req_per_s: { label: '每秒请求数', fmt: d3.format('.3f'), higher: true },
-      ttft_p50_s: { label: 'TTFT p50（秒）', fmt: d3.format('.2f'), higher: false },
-      tpot_p50_ms: { label: 'TPOT p50（毫秒）', fmt: d3.format('.1f'), higher: false },
-      cache_hit: { label: '缓存命中率', fmt: d3.format('.0%'), higher: true },
-      output_tok_per_s: { label: '每秒输出 token', fmt: d3.format(',.0f'), higher: true },
-      e2e_p50_s: { label: '端到端延迟 p50（秒）', fmt: d3.format('.1f'), higher: false },
+    tok: (v) => (v >= 1000 ? d3.format('.3~s')(v) : d3.format('.0f')(v)),
+    int: d3.format(',.0f'),
+    s1: d3.format('.1f'),
+    Y: {
+      total_tok_per_s_gpu: { label: '总吞吐（输入 + 输出）', short: '总吞吐' },
+      input_tok_per_s_gpu: { label: '输入吞吐（含命中缓存的）', short: '输入吞吐' },
+      new_tok_per_s_gpu: { label: 'New token 吞吐（未命中缓存的输入）', short: 'New token 吞吐' },
+      output_tok_per_s_gpu: { label: '输出吞吐', short: '输出吞吐' },
     },
+    X: {
+      interactivity: { label: '交互性', unit: 'token/s/用户', col: (q) => `interactivity_${q}`, fmt: d3.format('.0f') },
+      e2e: { label: '端到端延迟', unit: '秒', col: (q) => `e2e_${q}_s`, fmt: d3.format('.0f') },
+      ttft: { label: '首 token 延迟', unit: '秒', col: (q) => `ttft_${q}_s`, fmt: d3.format('.1f') },
+    },
+    Q: { p50: 'P50', p90: 'P90', p99: 'P99' },
+    DEFAULTS: { a: { y: 'total_tok_per_s_gpu', x: 'interactivity', q: 'p50' }, b: { y: 'total_tok_per_s_gpu', x: 'e2e', q: 'p99' } },
+    METRICS: {
+      cache_hit: { label: '前缀缓存命中率', fmt: d3.format('.0%') },
+      new_tok_per_s_gpu: { label: 'New token 吞吐', fmt: (v) => (v >= 1000 ? d3.format('.2~s')(v) : d3.format('.0f')(v)) },
+      ttft_p50_s: { label: 'TTFT P50（秒）', fmt: d3.format('.1f') },
+      ttft_p99_s: { label: 'TTFT P99（秒）', fmt: d3.format('.0f') },
+      tpot_p50_ms: { label: 'TPOT P50（毫秒）', fmt: d3.format('.0f') },
+    },
+    // Color follows the experiment, never its rank: a fixed dash.colors slot per config.
+    // The two references (main defaults, cache off) are muted context; cache-off is dashed.
+    SLOT: { E3: 0, E5a: 1, E5b: 2, E1: 3, E2: 4, E4: 5, E5a1: 6, E5a2: 7 },
+    ON: new Set(['E0', 'E0r', 'E3', 'E5a', 'E5b']),
+    R: { 1: 3.5, 4: 4.5, 8: 5.5, 16: 6.5 },
     STATUS: { done: '完成', running: '进行中', failed: '失败', tested: '已验证', porting: '移植中', next: '下一步', planned: '计划中', 'not portable': '不可移植' },
   };
+  QT.color = (run) => (run in QT.SLOT && QT.SLOT[run] < dash.colors.length ? dash.colors[QT.SLOT[run]] : 'var(--cds-chart-muted)');
+  QT.dashed = (run) => run === 'E0r' || (run in QT.SLOT && QT.SLOT[run] >= dash.colors.length);
+
+  // Fill the axis pickers once; each chart keeps its own choice.
+  document.querySelectorAll('select[data-chart]').forEach((s) => {
+    const axis = s.dataset.axis;
+    const opts = axis === 'y' ? Object.entries(QT.Y).map(([k, v]) => [k, v.short])
+      : axis === 'x' ? Object.entries(QT.X).map(([k, v]) => [k, v.label])
+      : Object.entries(QT.Q).map(([k, v]) => [k, v]);
+    for (const [k, label] of opts) { const o = document.createElement('option'); o.value = k; o.textContent = label; s.appendChild(o); }
+    s.value = QT.DEFAULTS[s.dataset.chart][axis];
+    s.addEventListener('change', () => dash.draw('xy-' + s.dataset.chart));
+  });
+  document.querySelectorAll('select.qt-metric').forEach((s) => s.addEventListener('change', () => dash.draw('curve')));
 
   dash.calc('kpi', {
     inputs: ['runs'],
-    title: '核心指标：最佳配置 vs 基线',
-    description: '所有实验里 16 并发下最高的 req/s，与 E0（SGLang main 默认参数）对比；同时给出这两组在 8 并发下的 TTFT 和 16 并发下的缓存命中率。',
+    title: '核心指标：16 并发下最好的 H100 配置 vs 基线',
+    description: '在 16 并发下按总吞吐（输入 + 输出 token/s/GPU）选出最好的配置，与 E0（SGLang main 默认参数）对比输出吞吐、New token 吞吐、P99 端到端延迟和缓存命中率。',
     fn: (runs) => {
-      const R = runs.map((r) => ({ ...r, c: +r.concurrency, rps: +r.req_per_s, ttft: +r.ttft_p50_s, hit: +r.cache_hit }));
-      const base16 = R.find((r) => r.run === 'E0' && r.c === 16);
+      const R = runs.map((r) => ({
+        run: r.run, name: r.name, c: +r.concurrency, total: +r.total_tok_per_s_gpu, out: +r.output_tok_per_s_gpu,
+        nw: +r.new_tok_per_s_gpu, e2e99: +r.e2e_p99_s, hit: +r.cache_hit,
+      }));
+      const base = R.find((r) => r.run === 'E0' && r.c === 16);
       const at16 = R.filter((r) => r.c === 16);
-      if (!base16 || !at16.length) return [];
-      const best16 = at16.reduce((a, b) => (b.rps > a.rps ? b : a));
-      const base8 = R.find((r) => r.run === 'E0' && r.c === 8);
-      const best8 = R.find((r) => r.run === best16.run && r.c === 8);
+      if (!base || !at16.length) return [];
+      const best = at16.reduce((a, b) => (b.total > a.total ? b : a));
       return [{
-        best_run: best16.run, best_config: best16.config,
-        base_rps_c16: base16.rps, best_rps_c16: best16.rps, speedup_c16: best16.rps / base16.rps,
-        base_ttft_c8: base8 ? base8.ttft : null, best_ttft_c8: best8 ? best8.ttft : null,
-        base_hit_c16: base16.hit, best_hit_c16: best16.hit,
+        best_run: best.run, best_name: best.name,
+        best_total_c16: best.total, base_total_c16: base.total, total_speedup_c16: best.total / base.total,
+        best_out_c16: best.out, base_out_c16: base.out,
+        best_new_c16: best.nw, base_new_c16: base.nw,
+        best_e2e99_c16: best.e2e99, base_e2e99_c16: base.e2e99,
+        best_hit_c16: best.hit, base_hit_c16: base.hit,
       }];
     },
   });
@@ -177,9 +275,42 @@
     fn: (cost) => [{ total_usd: d3.sum(cost, (r) => +r.cost_usd), runs_billed: cost.length }],
   });
 
-  document.querySelectorAll('select.qt-metric').forEach((s) => s.addEventListener('change', () => dash.draw('curve')));
+  function span(text, attrs = {}) {
+    const s = document.createElement('span');
+    s.textContent = text;
+    for (const [a, v] of Object.entries(attrs)) s.setAttribute(a, v);
+    return s;
+  }
+  const k0 = (field, cls) => ({ 'data-source': 'kpi', 'data-field': field, 'data-row': '0', ...(cls ? { class: cls } : {}) });
+  function b(text, field) { const e = document.createElement('b'); e.textContent = text; for (const [a, v] of Object.entries(k0(field))) e.setAttribute(a, v); return e; }
+  function withKpi(build) {
+    return (el) => {
+      const k = dash.data('kpi');
+      el.classList.toggle('dash-skeleton', k.status === 'loading');
+      if (k.status === 'error') { el.textContent = '核心指标加载失败。'; return; }
+      if (k.status !== 'ok' || !k.data.length) { el.textContent = '—'; return; }
+      el.replaceChildren(...build(k.data[0]));
+    };
+  }
+  // "about the same" / "x% higher" / "x% lower", so the sentence follows the numbers
+  function compare(a, b2) {
+    const r = a / b2 - 1;
+    if (Math.abs(r) < 0.15) return '两者差不多';
+    return r > 0 ? `高了 ${QT.pct(r)}` : `低了 ${QT.pct(-r)}`;
+  }
 
-  function kpiText(field, fmt) {
+  dash.draw('lede', withKpi((k) => [
+    span('在 16 并发下，目前最好的 H100 配置（'), b(k.best_run, 'best_run'), span(`，${k.best_name}）总吞吐 `),
+    b(QT.tok(k.best_total_c16), 'best_total_c16'), span(' token/s/GPU（输入 + 输出），是 SGLang main 基线（'),
+    b(QT.tok(k.base_total_c16), 'base_total_c16'), span('）的 '), b(d3.format('.2f')(k.total_speedup_c16) + ' 倍', 'total_speedup_c16'),
+    span('；输出吞吐 '), b(QT.int(k.best_out_c16), 'best_out_c16'), span(' 对 '), b(QT.int(k.base_out_c16), 'base_out_c16'),
+    span(' token/s，P99 端到端延迟 '), b(QT.int(k.base_e2e99_c16) + ' 秒', 'base_e2e99_c16'), span(' → '), b(QT.int(k.best_e2e99_c16) + ' 秒', 'best_e2e99_c16'),
+    span('。GPU 真正 prefill 的 New token 吞吐（'), b(QT.tok(k.best_new_c16), 'best_new_c16'), span(' 对 '), b(QT.tok(k.base_new_c16), 'base_new_c16'),
+    span(`）${compare(k.best_new_c16, k.base_new_c16)}：提升主要来自前缀缓存省掉的计算，缓存命中率 `),
+    b(QT.pct(k.best_hit_c16), 'best_hit_c16'), span('，基线只有 '), b(QT.pct(k.base_hit_c16), 'base_hit_c16'), span('。'),
+  ]));
+
+  function kpiValue(field, fmt) {
     return (el) => {
       const k = dash.data('kpi');
       el.classList.toggle('dash-skeleton', k.status === 'loading');
@@ -187,42 +318,25 @@
       el.textContent = v === null || v === undefined ? '—' : fmt(v);
     };
   }
-  dash.draw('best-run', kpiText('best_run', String));
-  dash.draw('best-rps', kpiText('best_rps_c16', QT.f3));
-  dash.draw('base-rps', kpiText('base_rps_c16', QT.f3));
-  dash.draw('speedup', kpiText('speedup_c16', (v) => d3.format('.2f')(v) + ' 倍'));
-  dash.draw('best-hit', kpiText('best_hit_c16', QT.pct));
-  dash.draw('base-hit', kpiText('base_hit_c16', QT.pct));
-  dash.draw('t-rps', kpiText('best_rps_c16', (v) => QT.f3(v) + ' req/s'));
-  dash.draw('t-ttft', kpiText('best_ttft_c8', (v) => QT.f2(v) + ' s'));
-  dash.draw('t-hit', kpiText('best_hit_c16', QT.pct));
-
-  function kpiNote(build) {
-    return (el) => {
-      const k = dash.data('kpi');
-      el.classList.toggle('dash-skeleton', k.status === 'loading');
-      if (k.status !== 'ok' || !k.data.length) { el.textContent = '—'; return; }
-      el.replaceChildren(...build(k.data[0]));
-    };
-  }
-  function span(text, attrs = {}) {
-    const s = document.createElement('span');
-    s.textContent = text;
-    for (const [a, v] of Object.entries(attrs)) s.setAttribute(a, v);
-    return s;
-  }
-  dash.draw('t-rps-note', kpiNote((k) => [
-    span(d3.format('+.0%')(k.speedup_c16 - 1), { class: k.speedup_c16 >= 1 ? 'good' : 'bad' }),
-    span('，基线 '), span(QT.f3(k.base_rps_c16), { 'data-source': 'kpi', 'data-field': 'base_rps_c16', 'data-row': '0' }),
-    span(' · 配置 '), span(k.best_run, { 'data-source': 'kpi', 'data-field': 'best_run', 'data-row': '0' }),
+  dash.draw('t-total', kpiValue('best_total_c16', QT.tok));
+  dash.draw('t-out', kpiValue('best_out_c16', QT.int));
+  dash.draw('t-new', kpiValue('best_new_c16', QT.tok));
+  dash.draw('t-e2e', kpiValue('best_e2e99_c16', QT.int));
+  dash.draw('t-total-note', withKpi((k) => [
+    span(d3.format('+.0%')(k.total_speedup_c16 - 1), { class: k.total_speedup_c16 >= 1 ? 'good' : 'bad' }),
+    span('，基线 '), span(QT.tok(k.base_total_c16), k0('base_total_c16')), span(' · 配置 '), span(k.best_run, k0('best_run')),
   ]));
-  dash.draw('t-ttft-note', kpiNote((k) => [
-    span('基线 '), span(QT.f2(k.base_ttft_c8) + ' s', { 'data-source': 'kpi', 'data-field': 'base_ttft_c8', 'data-row': '0', class: 'bad' }),
-    span(' · 与吞吐卡片是同一组配置'),
+  dash.draw('t-out-note', withKpi((k) => [
+    span(d3.format('+.0%')(k.best_out_c16 / k.base_out_c16 - 1), { class: k.best_out_c16 >= k.base_out_c16 ? 'good' : 'bad' }),
+    span('，基线 '), span(QT.int(k.base_out_c16), k0('base_out_c16')), span(' · 同一配置'),
   ]));
-  dash.draw('t-hit-note', kpiNote((k) => [
-    span('基线 '), span(QT.pct(k.base_hit_c16), { 'data-source': 'kpi', 'data-field': 'base_hit_c16', 'data-row': '0', class: 'bad' }),
-    span(' · 与吞吐卡片是同一组配置'),
+  dash.draw('t-new-note', withKpi((k) => [
+    span('基线 '), span(QT.tok(k.base_new_c16), k0('base_new_c16')),
+    span(` · ${compare(k.best_new_c16, k.base_new_c16)}：GPU 每秒能 prefill 的量基本是定的，省下来的才是提升`),
+  ]));
+  dash.draw('t-e2e-note', withKpi((k) => [
+    span(d3.format('+.0%')(k.best_e2e99_c16 / k.base_e2e99_c16 - 1), { class: k.best_e2e99_c16 <= k.base_e2e99_c16 ? 'good' : 'bad' }),
+    span('，基线 '), span(QT.int(k.base_e2e99_c16) + ' 秒', k0('base_e2e99_c16')), span(' · 同一配置'),
   ]));
 
   dash.draw('t-cost', (el) => {
@@ -243,32 +357,174 @@
     el.style.background = share > 0.8 ? 'var(--color-bad)' : share > 0.5 ? 'var(--color-warn)' : 'var(--color-ok)';
   });
 
+  function seriesList(rows) {
+    const seen = new Map();
+    for (const r of rows) if (!seen.has(r.run)) seen.set(r.run, r.name || r.config);
+    return Array.from(seen, ([run, name]) => ({ run, name }));
+  }
+  function swatch(run) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg'); svg.setAttribute('aria-hidden', 'true');
+    const l = document.createElementNS(ns, 'line');
+    l.setAttribute('x1', 0); l.setAttribute('x2', 18); l.setAttribute('y1', 4); l.setAttribute('y2', 4);
+    l.style.stroke = QT.color(run); l.style.strokeWidth = 3; l.style.strokeLinecap = 'round';
+    if (QT.dashed(run)) l.style.strokeDasharray = '4 3';
+    svg.appendChild(l);
+    return svg;
+  }
+  dash.draw('series-legend', (el) => {
+    const d = dash.data('runs');
+    el.classList.toggle('dash-skeleton', d.status === 'loading');
+    if (d.status !== 'ok') { el.replaceChildren(); return; }
+    el.replaceChildren(...seriesList(d.data).map(({ run, name }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(QT.ON.has(run)));
+      btn.append(swatch(run), document.createTextNode(`${run} · ${name}`));
+      btn.addEventListener('click', () => {
+        if (QT.ON.has(run)) QT.ON.delete(run); else QT.ON.add(run);
+        ['series-legend', 'xy-a', 'xy-b', 'curve'].forEach((id) => dash.draw(id));
+      });
+      return btn;
+    }));
+  });
+
+  function showTip(el, tip, ev, lines) {
+    tip.replaceChildren(...lines.map((t, i) => { const dv = document.createElement('div'); dv.textContent = t; if (!i) dv.style.fontWeight = '600'; return dv; }));
+    tip.hidden = false;
+    const bx = el.getBoundingClientRect();
+    const px = ev.clientX - bx.left, py = ev.clientY - bx.top;
+    tip.style.left = Math.max(0, Math.min(px + 14, el.clientWidth - tip.offsetWidth)) + 'px';
+    tip.style.top = Math.max(0, py - 12 - tip.offsetHeight) + 'px';
+  }
+  function pointLines(r) {
+    return [
+      `${r.run} · ${r.name}`,
+      `并发 ${r.concurrency} · 缓存命中 ${QT.pct(+r.cache_hit)}`,
+      `总吞吐 ${QT.int(+r.total_tok_per_s_gpu)} · 输入 ${QT.int(+r.input_tok_per_s_gpu)} token/s/GPU`,
+      `New token ${QT.int(+r.new_tok_per_s_gpu)} · 输出 ${QT.int(+r.output_tok_per_s_gpu)} token/s/GPU`,
+      `交互性 P50 / P99：${QT.s1(+r.interactivity_p50)} / ${QT.s1(+r.interactivity_p99)} token/s/用户`,
+      `TTFT P50 / P99：${QT.s1(+r.ttft_p50_s)} / ${QT.s1(+r.ttft_p99_s)} 秒`,
+      `E2E P50 / P99：${QT.s1(+r.e2e_p50_s)} / ${QT.s1(+r.e2e_p99_s)} 秒`,
+    ];
+  }
+
+  // Place each hit-rate label beside its point where it covers no other label or point.
+  function placeLabels(g, pts, bounds) {
+    const boxes = pts.map((p) => ({ x0: p.px - p.rr - 1, x1: p.px + p.rr + 1, y0: p.py - p.rr - 1, y1: p.py + p.rr + 1 }));
+    const overlap = (a, c) => Math.max(0, Math.min(a.x1, c.x1) - Math.max(a.x0, c.x0)) * Math.max(0, Math.min(a.y1, c.y1) - Math.max(a.y0, c.y0));
+    for (const p of [...pts].sort((a, c) => a.py - c.py)) {
+      const t = g.append('text').attr('class', 'hit').text(QT.pct(p.hit));
+      const w = t.node().getComputedTextLength() || 24, h = 12, r = p.rr;
+      const cands = [
+        [r + 4, 4, 'start'], [-r - 4, 4, 'end'], [0, -r - 5, 'middle'], [0, r + 13, 'middle'],
+        [r + 3, -r - 2, 'start'], [-r - 3, -r - 2, 'end'], [r + 3, r + 11, 'start'], [-r - 3, r + 11, 'end'],
+        [0, -r - 18, 'middle'], [0, r + 26, 'middle'], [r + 18, 4, 'start'], [-r - 18, 4, 'end'],
+        [r + 12, -r - 14, 'start'], [-r - 12, -r - 14, 'end'], [r + 12, r + 22, 'start'], [-r - 12, r + 22, 'end'],
+      ];
+      let best = null;
+      for (const [dx, dy, anchor] of cands) {
+        const tx = p.px + dx, ty = p.py + dy;
+        const x0 = anchor === 'start' ? tx : anchor === 'end' ? tx - w : tx - w / 2;
+        const box = { x0: x0 - 3, x1: x0 + w + 3, y0: ty - h + 1, y1: ty + 3 };  // a little air so neighbours never touch
+        let score = boxes.reduce((s, c) => s + overlap(box, c), 0);
+        if (box.x0 < bounds.x0 || box.x1 > bounds.x1 || box.y0 < bounds.y0 || box.y1 > bounds.y1) score += 1e6;
+        if (!best || score < best.score) best = { score, tx, ty, anchor, box };
+        if (score === 0) break;
+      }
+      t.attr('x', best.tx).attr('y', best.ty).attr('text-anchor', best.anchor);
+      boxes.push(best.box);
+    }
+  }
+
+  function drawXY(id) {
+    return (el) => {
+      const d = dash.data('runs');
+      el.classList.toggle('dash-skeleton', d.status === 'loading');
+      if (d.status === 'error') { el.textContent = '实验结果加载失败。'; return; }
+      if (d.status !== 'ok') { el.replaceChildren(); return; }
+      const pick = (axis) => { const s = document.querySelector(`select[data-chart="${id}"][data-axis="${axis}"]`); return s ? s.value : QT.DEFAULTS[id][axis]; };
+      const yk = pick('y'), xk = pick('x'), q = pick('q');
+      const Y = QT.Y[yk], X = QT.X[xk], xcol = X.col(q);
+      const pts = d.data.filter((r) => QT.ON.has(r.run))
+        .map((r) => ({ r, run: r.run, c: +r.concurrency, x: +r[xcol], y: +r[yk], hit: +r.cache_hit }))
+        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+      el.replaceChildren();
+      if (!pts.length) { const p = document.createElement('p'); p.className = 'sub'; p.textContent = '没有打开的配置：点上方图例选择。'; el.appendChild(p); return; }
+      const W = el.clientWidth || 560, H = 340;
+      const y = d3.scaleLinear().domain([0, d3.max(pts, (p) => p.y) * 1.1]).nice();
+      const x = d3.scaleLinear().domain([0, d3.max(pts, (p) => p.x) * 1.1]).nice();
+      const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img')
+        .attr('aria-label', `${Y.short}（token/s/GPU）对 ${X.label} ${QT.Q[q]} 的图：每条线是一个配置在并发 1、4、8、16 下的结果，点旁标注缓存命中率`);
+      const yTicks = y.ticks(5);
+      const probe = svg.append('g');
+      const widest = d3.max(yTicks, (t) => { const n = probe.append('text').text(QT.tok(t)); const w = n.node().getComputedTextLength(); n.remove(); return w; }) || 30;
+      const m = { t: 26, r: 14, b: 40, l: Math.ceil(widest) + 12 };
+      y.range([H - m.b, m.t]);
+      x.range([m.l, W - m.r]);
+      const xTicks = x.ticks(Math.max(3, Math.floor((W - m.l - m.r) / 70)));
+      svg.append('g').selectAll('line').data(yTicks).join('line')
+        .attr('x1', m.l).attr('x2', W - m.r).attr('y1', y).attr('y2', y).style('stroke', 'var(--cds-chart-grid)');
+      svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', H - m.b).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-axis)');
+      svg.append('g').selectAll('text').data(yTicks).join('text')
+        .attr('x', m.l - 8).attr('y', (t) => y(t) + 4).attr('text-anchor', 'end').style('font-variant-numeric', 'tabular-nums').text(QT.tok);
+      svg.append('g').selectAll('text').data(xTicks).join('text')
+        .attr('x', x).attr('y', H - m.b + 16).attr('text-anchor', 'middle').style('font-variant-numeric', 'tabular-nums').text(x.tickFormat(xTicks.length));
+      svg.append('text').attr('x', m.l).attr('y', 12).text(`↑ ${Y.short}（token/s/GPU）`);
+      svg.append('text').attr('x', W - m.r).attr('y', H - 4).attr('text-anchor', 'end')
+        .text(`${X.label} ${QT.Q[q]}（${X.unit}）${xk === 'interactivity' ? '，越大越好' : '，越小越好'}`);
+      const line = d3.line().x((p) => x(p.x)).y((p) => y(p.y));
+      const byRun = d3.group(pts, (p) => p.run);
+      for (const [run, ps] of byRun) {
+        ps.sort((a, c) => a.c - c.c);
+        svg.append('path').attr('d', line(ps)).style('fill', 'none').style('stroke', QT.color(run)).style('stroke-width', 2)
+          .style('stroke-dasharray', QT.dashed(run) ? '5 4' : null).style('stroke-linejoin', 'round');
+      }
+      for (const p of pts) { p.px = x(p.x); p.py = y(p.y); p.rr = QT.R[p.c] || 4.5; }
+      svg.append('g').selectAll('circle').data(pts).join('circle')
+        .attr('cx', (p) => p.px).attr('cy', (p) => p.py).attr('r', (p) => p.rr)
+        .style('fill', (p) => QT.color(p.run)).style('stroke', 'var(--color-panel)').style('stroke-width', 2);
+      placeLabels(svg.append('g'), pts, { x0: m.l, x1: W - 2, y0: 16, y1: H - m.b - 1 });
+      const tip = document.createElement('div');
+      tip.className = 'tip'; tip.hidden = true;
+      el.appendChild(tip);
+      svg.append('g').selectAll('circle').data(pts).join('circle')
+        .attr('cx', (p) => p.px).attr('cy', (p) => p.py).attr('r', 12).style('fill', 'transparent')
+        .on('pointerenter pointermove', (ev, p) => showTip(el, tip, ev, [
+          ...pointLines(p.r).slice(0, 2), `${Y.short}：${QT.int(p.y)} token/s/GPU · ${X.label} ${QT.Q[q]}：${QT.s1(p.x)} ${X.unit}`, ...pointLines(p.r).slice(2),
+        ]))
+        .on('pointerleave', () => { tip.hidden = true; });
+    };
+  }
+  dash.draw('xy-a', drawXY('a'));
+  dash.draw('xy-b', drawXY('b'));
+
   dash.draw('curve', (el) => {
     const d = dash.data('runs');
     el.classList.toggle('dash-skeleton', d.status === 'loading');
     if (d.status === 'error') { el.textContent = '实验结果加载失败。'; return; }
-    if (d.status !== 'ok') { el.textContent = '—'; return; }
+    if (d.status !== 'ok') { el.replaceChildren(); return; }
     const sel = document.querySelector('select.qt-metric');
-    const key = sel ? sel.value : 'req_per_s';
+    const key = sel ? sel.value : 'cache_hit';
     const M = QT.METRICS[key];
-    const rows = d.data.map((r) => ({ run: r.run, config: r.config, c: +r.concurrency, v: +r[key], r }));
-    const runs = Array.from(new Set(rows.map((r) => r.run)));
-    const color = new Map(runs.map((r, i) => [r, dash.colors[i % dash.colors.length]]));
+    const rows = d.data.filter((r) => QT.ON.has(r.run)).map((r) => ({ run: r.run, c: +r.concurrency, v: +r[key], r }))
+      .filter((r) => Number.isFinite(r.v));
     el.replaceChildren();
-    const W = el.clientWidth || 600, H = 300;
-    const yMax = key === 'cache_hit' ? 1 : d3.max(rows, (r) => r.v) * 1.08;
-    const y = d3.scaleLinear().domain([0, yMax]).nice().range([H - 28, 10]);
+    if (!rows.length) { const p = document.createElement('p'); p.className = 'sub'; p.textContent = '没有打开的配置：点上方图例选择。'; el.appendChild(p); return; }
+    const W = el.clientWidth || 600, H = 280;
+    const y = d3.scaleLinear().domain([0, key === 'cache_hit' ? 1 : d3.max(rows, (r) => r.v) * 1.08]).nice();
     const yTicks = y.ticks(5);
     const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H)
       .attr('role', 'img').attr('aria-label', `各配置的${M.label}随并发的变化`);
     const probe = svg.append('g');
     const widest = d3.max(yTicks, (t) => { const n = probe.append('text').text(M.fmt(t)); const w = n.node().getComputedTextLength(); n.remove(); return w; }) || 30;
-    const m = { l: Math.ceil(widest) + 14, r: 16 };
+    const m = { l: Math.ceil(widest) + 12, r: 16, t: 10, b: 28 };
+    y.range([H - m.b, m.t]);
     const x = d3.scalePoint().domain([1, 4, 8, 16]).range([m.l, W - m.r]).padding(0.3);
     svg.append('g').selectAll('line').data(yTicks).join('line')
       .attr('x1', m.l).attr('x2', W - m.r).attr('y1', y).attr('y2', y).style('stroke', 'var(--cds-chart-grid)');
     svg.append('g').selectAll('text').data(yTicks).join('text')
-      .attr('x', m.l - 8).attr('y', (t) => y(t) + 4).attr('text-anchor', 'end').text(M.fmt);
+      .attr('x', m.l - 8).attr('y', (t) => y(t) + 4).attr('text-anchor', 'end').style('font-variant-numeric', 'tabular-nums').text(M.fmt);
     svg.append('g').selectAll('text').data(x.domain()).join('text')
       .attr('x', x).attr('y', H - 8).attr('text-anchor', 'middle').text((c) => `并发 ${c}`);
     if (key === 'cache_hit') {
@@ -276,43 +532,24 @@
         .style('stroke', 'var(--cds-chart-reference)').style('stroke-dasharray', '4 4');
     }
     const line = d3.line().x((r) => x(r.c)).y((r) => y(r.v));
-    for (const run of runs) {
-      const pts = rows.filter((r) => r.run === run && Number.isFinite(r.v)).sort((a, b) => a.c - b.c);
-      svg.append('path').attr('d', line(pts)).style('fill', 'none').style('stroke', color.get(run)).style('stroke-width', 2);
+    for (const [run, ps] of d3.group(rows, (r) => r.run)) {
+      ps.sort((a, c) => a.c - c.c);
+      svg.append('path').attr('d', line(ps)).style('fill', 'none').style('stroke', QT.color(run)).style('stroke-width', 2)
+        .style('stroke-dasharray', QT.dashed(run) ? '5 4' : null);
     }
+    svg.append('g').selectAll('circle').data(rows).join('circle')
+      .attr('cx', (r) => x(r.c)).attr('cy', (r) => y(r.v)).attr('r', 4.5)
+      .style('fill', (r) => QT.color(r.run)).style('stroke', 'var(--color-panel)').style('stroke-width', 2);
     const tip = document.createElement('div');
     tip.className = 'tip'; tip.hidden = true;
     el.appendChild(tip);
-    svg.append('g').selectAll('circle').data(rows.filter((r) => Number.isFinite(r.v))).join('circle')
-      .attr('cx', (r) => x(r.c)).attr('cy', (r) => y(r.v)).attr('r', 4.5)
-      .style('fill', (r) => color.get(r.run)).style('stroke', 'var(--color-bg)').style('stroke-width', 1.5)
-      .on('pointerenter', (ev, r) => {
-        tip.replaceChildren();
-        const lines = [`${r.run} · ${r.config}`, `并发 ${r.c}`, `${M.label}：${M.fmt(r.v)}`,
-          `req/s ${QT.f3(+r.r.req_per_s)} · TTFT p50 ${QT.f2(+r.r.ttft_p50_s)} s`,
-          `TPOT p50 ${(+r.r.tpot_p50_ms).toFixed(1)} ms · 命中 ${QT.pct(+r.r.cache_hit)}`];
-        lines.forEach((t, i) => { const dv = document.createElement('div'); dv.textContent = t; if (!i) dv.style.fontWeight = '600'; tip.appendChild(dv); });
-        tip.hidden = false;
-        const bx = el.getBoundingClientRect();
-        const px = ev.clientX - bx.left, py = ev.clientY - bx.top;
-        const tw = tip.offsetWidth;
-        tip.style.left = Math.max(0, Math.min(px + 12, el.clientWidth - tw)) + 'px';
-        tip.style.top = Math.max(0, py - 10 - tip.offsetHeight) + 'px';
-      })
+    svg.append('g').selectAll('circle').data(rows).join('circle')
+      .attr('cx', (r) => x(r.c)).attr('cy', (r) => y(r.v)).attr('r', 12).style('fill', 'transparent')
+      .on('pointerenter pointermove', (ev, r) => showTip(el, tip, ev, [...pointLines(r.r).slice(0, 2), `${M.label}：${M.fmt(r.v)}`]))
       .on('pointerleave', () => { tip.hidden = true; });
-    const leg = document.createElement('div');
-    leg.className = 'legend';
-    for (const run of runs) {
-      const cfg = rows.find((r) => r.run === run).config;
-      const s = document.createElement('span');
-      const i = document.createElement('i'); i.style.background = color.get(run);
-      s.append(i, document.createTextNode(`${run} ${cfg}`));
-      leg.appendChild(s);
-    }
-    el.appendChild(leg);
   });
 
-  function tableRows(sourceId, keyField, cols) {
+  function tableRows(sourceId, keyOf, cols) {
     return (tb) => {
       const d = dash.data(sourceId);
       tb.classList.toggle('dash-skeleton', d.status === 'loading');
@@ -324,7 +561,7 @@
       if (d.status !== 'ok') { tb.replaceChildren(); return; }
       tb.replaceChildren(...d.data.map((r) => {
         const tr = document.createElement('tr');
-        tr.dataset.key = encodeURIComponent(r[keyField]);
+        tr.dataset.key = keyOf(r);
         for (const c of cols) {
           const td = document.createElement('td');
           if (c.cls) td.className = c.cls;
@@ -343,10 +580,21 @@
       }));
     };
   }
-  dash.draw('exp-rows', tableRows('experiments', 'id', [
+  const enc = encodeURIComponent;
+  dash.draw('exp-rows', tableRows('experiments', (r) => enc(r.id), [
     { f: 'id' }, { f: 'flags', code: true }, { f: 'hypothesis' }, { f: 'finding' }, { f: 'status', pill: true }]));
-  dash.draw('opt-rows', tableRows('optimizations', 'idea', [
+  dash.draw('opt-rows', tableRows('optimizations', (r) => enc(r.idea), [
     { f: 'source' }, { f: 'idea' }, { f: 'runs_on_h100' }, { f: 'status', pill: true }, { f: 'notes' }]));
-  dash.draw('cost-rows', tableRows('cost', 'app_id', [
+  dash.draw('cost-rows', tableRows('cost', (r) => enc(r.app_id), [
     { f: 'item' }, { f: 'started', fmt: (v) => String(v).slice(11, 16) }, { f: 'cost_usd', cls: 'num', fmt: (v) => QT.usd(+v) }]));
+  const n0 = (v) => QT.int(+v), s1 = (v) => QT.s1(+v);
+  dash.draw('run-rows', tableRows('runs', (r) => enc(r.config) + ',' + enc(r.concurrency), [
+    { f: 'run' }, { f: 'concurrency', cls: 'num' },
+    { f: 'total_tok_per_s_gpu', cls: 'num', fmt: n0 }, { f: 'input_tok_per_s_gpu', cls: 'num', fmt: n0 },
+    { f: 'new_tok_per_s_gpu', cls: 'num', fmt: n0 }, { f: 'output_tok_per_s_gpu', cls: 'num', fmt: n0 },
+    { f: 'cache_hit', cls: 'num', fmt: (v) => QT.pct(+v) },
+    { f: 'interactivity_p50', cls: 'num', fmt: s1 }, { f: 'interactivity_p99', cls: 'num', fmt: s1 },
+    { f: 'ttft_p50_s', cls: 'num', fmt: s1 }, { f: 'ttft_p99_s', cls: 'num', fmt: s1 },
+    { f: 'e2e_p50_s', cls: 'num', fmt: s1 }, { f: 'e2e_p99_s', cls: 'num', fmt: s1 },
+  ]));
 </script>
