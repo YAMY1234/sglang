@@ -50,7 +50,7 @@ def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
             f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
             f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
         )
-    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client")
+    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client", "accuracy_client")
 
 
 prep_image = (
@@ -110,7 +110,7 @@ def get_json(url: str):
 
 def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool,
            prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live", micro: bool = False,
-           model: str = MODEL) -> dict:
+           model: str = MODEL, accuracy: bool = False) -> dict:
     """micro: run micro_client's prefill/decode sweeps on the fresh server first. model: checkpoint path.
     workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
     C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub)."""
@@ -157,6 +157,10 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
                       f"wall={p['request_wall_s']:.2f}s gpu_busy={p['gpu_busy_ms']:.0f}ms {p['by_class_share']}", flush=True)
         if correctness:
             out["correctness"] = asyncio.run(bench_client.correctness(url))
+        if accuracy:  # stage-level check (long-context NLL + GSM8K); fresh server, flushes as it goes
+            import accuracy_client
+
+            out["accuracy"] = accuracy_client.run(url, w)
         if micro:  # on the fresh server, before the warmup fills the cache; it flushes as it goes
             import micro_client
 
@@ -247,10 +251,11 @@ def prepare(n: int = 256, families: int = 4, seed: int = 0):
 @app.local_entrypoint()
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
           correctness: bool = True, probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD,
-          feed: str = "live", micro: bool = False, model: str = MODEL):
+          feed: str = "live", micro: bool = False, model: str = MODEL, accuracy: bool = False):
     fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
     out = fn.remote(label, server_args=server_args, env=env, levels=levels, correctness=correctness, probe=probe,
-                    prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro, model=model)
+                    prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro, model=model,
+                    accuracy=accuracy)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")
     with open(f"../results/raw/{label}.json", "w") as fh:
