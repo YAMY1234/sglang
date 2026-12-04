@@ -115,7 +115,7 @@ EXPERIMENTS = [
     ("O7", "o7-e5a-mtp", "E5a + MTP 投机解码（NEXTN，3 步，4 个 draft token）",
      "模型自带 1 层 MTP：降低 TPOT、提高单用户速度；要测真实接受长度。基于 E5a，因为移植的 skip-insert patch 没考虑投机解码。",
      "接受长度约 3.1（每次验证平均出 3.1 个 token）。并发 1：TPOT 20.3 → 8.5 毫秒，总吞吐 3.8k → 7.9k，翻倍；decode 批 8 也只要 9.2 毫秒。"
-     "但草稿层和投机状态吃显存：KV 13.8 万 token、状态槽 36、同时运行上限 12，并发 16 总吞吐 15.7k（E5a 15.3k），TTFT P50 15.1 秒。"
+     "但显存变少了：日志里中间状态缓存是 0 GB（main 默认已经用重放方式，只有约 0.1 GB 的环形缓冲），真正占显存的是 MTP 草稿层权重 5.5 GB；加上 E5a 每个请求占 3 个状态槽（skip-insert 补丁没适配投机解码），结果 KV 13.8 万 token、状态槽 36、同时运行上限 12，并发 16 总吞吐 15.7k（E5a 15.3k），TTFT P50 15.1 秒。"
      "和 O7b 比：ReplaySSM 没有多出状态槽（都是 36），KV 反而少 1.6 万，并发 ≥8 时 O7 更好。叠加时用 O7 的设置。"),
     ("O8", "o8-e5b-qknormrope", "E5b + --enable-fused-qk-norm-rope",
      "qwen38-fn-rubin 的 QK-norm + RoPE 融合，main 上是一个开关；只有 16 层 attention，预计收益小。",
@@ -179,10 +179,11 @@ EXPERIMENTS = [
     ("S6", "s6-s2-fp8ckpt", "S2，但用官方 FP8 检查点代替在线量化",
      "O3 比 O3b 多 1.5 万 token 的 KV、+2%：看叠加后是否仍然更好。带精度检查。", ""),
     ("O7b", "o7b-e5a-mtp-replayssm", "O7 + --enable-linear-replayssm-spec",
-     "megakernel 调研的建议：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。",
-     "单用户速度大涨：平均每次验证接受 3.2 个 token，并发 1 的 TPOT 20.3 → 8.0 毫秒（2.5 倍），总吞吐 3.8k → 7.7k；decode 批 8 仍只要 8.6 毫秒。"
-     "代价是显存：草稿层和每个请求的投机状态让 KV 降到 12.3 万 token、状态槽 36、同时运行上限 12，所以并发 8/16 反而不如 E5a（并发 16 总吞吐 15.1k 对 15.3k，TTFT P50 17.9 秒）。"
-     "并发 1 的命中率也从 67% 降到 55%，原因待查。FP8 权重腾出显存后，这是最值得叠加的一项。"),
+     "megakernel 调研的估算：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。",
+     "估算不成立：O7 的日志里中间状态缓存本来就是 0 GB（main 默认已经是重放方式），所以 ReplaySSM 省不出东西。"
+     "状态槽仍是 36、同时运行上限 12，KV 反而少 1.6 万 token（13.8 万 → 12.3 万）；这个开关还会强制状态用 fp32，和 bf16 状态冲突。"
+     "并发 1 总吞吐 7.7k（O7 7.9k），并发 16 为 15.1k（O7 15.7k）。不采用。MTP 在 bf16 权重下高并发变差的真正原因是草稿层权重 5.5 GB 和每个请求 3 个状态槽，"
+     "已由 FP8 权重（F7：状态槽 105、上限 35，并发 16 +21%）解决。"),
 ]
 
 # Experiments waiting on the user's choice of realistic workload (Pareto / cache-hit definition).

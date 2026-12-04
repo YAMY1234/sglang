@@ -15,11 +15,11 @@ E0 e0-baseline-main,ap-UBLImav0HEhGAH2v7CrQlL,1.051,,False
 CPU 任务（构建负载或检查镜像）,ap-XBzKSFpJDAofcxaun0NJFS,0.0,,False
 CPU 任务（构建负载或检查镜像）,ap-XckrZzlMDMRkxKiiYbEAO5,0.003,,False
 P3 e3p-probe-l3-mem090,ap-breRYJ4CetoybfBAldKqFk,0.334,,False
+真实负载构建（CPU）,ap-kptlBDwMXUAaABjNT1r1DS,0.159,,False
+CPU 任务（构建负载或检查镜像）,ap-qYs1vZakrSgmkrhLyJGf2n,0.001,,False
+E5a2 e5a2-l3-mem090-skiplock,ap-vXt6VQSVspsssx91J8SOyX,0.719,,False
 E4 e4-l3-mem090-chunk4096,ap-xVRyZT01FvzJaliMVwjcuB,0.714,,False
 E5b e5b-l3-mem090-lazy-skiplock-skipins,ap-ysyJN0jIIa1jJ1janzhK3s,0.677,,False
-真实负载构建（CPU）,ap-kptlBDwMXUAaABjNT1r1DS,0.159,2026-12-04 12:39:35-08:00,False
-E5a2 e5a2-l3-mem090-skiplock,ap-vXt6VQSVspsssx91J8SOyX,0.719,2026-12-04 12:47:42-08:00,False
-真实负载构建（CPU）,ap-qYs1vZakrSgmkrhLyJGf2n,0.001,2026-12-04 12:54:51-08:00,False
 E5a e5a-l3-mem090-skiplock-lazy,ap-GUAGCpZzOHZBETMfdg94z7,0.733,2026-12-04 12:56:17-08:00,False
 kernel profile e3-l3-mem090,ap-NGYpOzV4jdT4lnDqcVQubL,0.305,2026-12-04 13:05:06-08:00,False
 kernel profile e5a-l3-mem090-lazy-skiplock,ap-xDQ0JNMnKm8sUsU9n4Ajv6,0.321,2026-12-04 13:08:47-08:00,False
@@ -63,10 +63,12 @@ F6 f6-fp8-spf,ap-006dqvekgYhk9GO85bht04,0.719,2026-12-04 14:30:39-08:00,False
 F7 f7-fp8-mtp3,ap-UiSYsq5ScSC1AbWaPMUwbB,0.558,2026-12-04 14:31:00-08:00,False
 F7b f7b-fp8-mtp6,ap-4j6hT6DyNFqdAvJvYhBqfZ,0.616,2026-12-04 14:36:51-08:00,False
 CPU 任务（构建负载或检查镜像）,ap-o6gnsWBuASNi0NquF9jU38,0.634,2026-12-04 14:37:42-08:00,False
-进行中的 GPU 任务,ap-TfCurnXhmKIDQtKNLCfqiL,0.17,2026-12-04 14:46:56-08:00,True
+S0 s0-e5b-acc,ap-TfCurnXhmKIDQtKNLCfqiL,0.861,2026-12-04 14:46:56-08:00,False
 真实负载构建（CPU）,ap-jxkeFO7WbIJBWf6W0auWZD,0.002,2026-12-04 14:46:58-08:00,False
-进行中的 GPU 任务,ap-OBw33XlyTtwqYRGRr3CNsk,0.121,2026-12-04 14:47:17-08:00,True
-进行中的 GPU 任务,ap-2kDhhoRe3FPlCT7cUPSKYD,0.112,2026-12-04 14:47:37-08:00,True
-进行中的 GPU 任务,ap-BmeVDhndXfVIb56ssrUKQf,0.081,2026-12-04 14:47:58-08:00,True
-CPU 任务（构建负载或检查镜像）,ap-bolNmMiLAzY8nmNHWphA02,0.049,2026-12-04 14:48:19-08:00,True
-CPU 任务（构建负载或检查镜像）,ap-I2iI8MmSGIqO0YbJWq01tH,0.02,2026-12-04 14:48:40-08:00,True
+S1 s1-fp8-mtp3-fidec,ap-OBw33XlyTtwqYRGRr3CNsk,0.57,2026-12-04 14:47:17-08:00,False
+S2 s2-fp8-mtp3-fidec-ssmbf16,ap-2kDhhoRe3FPlCT7cUPSKYD,0.803,2026-12-04 14:47:37-08:00,False
+S3 s3-s2-spf,ap-BmeVDhndXfVIb56ssrUKQf,0.481,2026-12-04 14:47:58-08:00,False
+S4 s4-s2-mtp6,ap-bolNmMiLAzY8nmNHWphA02,0.59,2026-12-04 14:48:19-08:00,False
+进行中的 GPU 任务,ap-I2iI8MmSGIqO0YbJWq01tH,0.711,2026-12-04 14:48:40-08:00,True
+进行中的 GPU 任务,ap-DIUrH7NAyz0hdUTbgVSznw,0.605,2026-12-04 14:49:54-08:00,True
+真实负载构建（CPU）,ap-GGQ3X8zGJ0d95vf0VSy8Yl,0.004,2026-12-04 14:56:32-08:00,False
