@@ -134,7 +134,10 @@ EXPERIMENTS = [
     ("O6b", "o6b-e5b-spf", "E5b + --schedule-policy shortest-prefill-first",
      "同一配方的调度策略：最短 prefill 优先，和 O0（先来先服务）、O6（最长前缀匹配）比 TTFT P50/P90。", ""),
     ("O10", "o10-e5b-nodecodetrack", "E5b + --disable-mamba-decode-tracking --mamba-max-states-per-path 3",
-     "开了 skip-decode-insert 以后，decode 时跟踪的状态永远不会进 radix 树，可能白占状态槽；同时每条前缀路径最多缓存 3 个状态（配方的设置）。看能不能放松准入上限（约 15）。", ""),
+     "开了 skip-decode-insert 以后，decode 时跟踪的状态永远不会进 radix 树，可能白占状态槽；同时每条前缀路径最多缓存 3 个状态（配方的设置）。看能不能放松准入上限（约 15）。",
+     "没跑起来：--disable-mamba-decode-tracking 在 server_info 里有这个字段，但命令行不接受（unrecognized arguments）。改用 O10b。"),
+    ("O10b", "o10b-e5b-trackint1m", "E5b + --mamba-track-interval 1048576 --mamba-max-states-per-path 3",
+     "O10 的替代写法（配方原样）：跟踪间隔设成 1M token，decode 期间实际上不再保存状态；每条前缀路径最多缓存 3 个状态。", ""),
     ("O7b", "o7b-e5a-mtp-replayssm", "O7 + --enable-linear-replayssm-spec",
      "megakernel 调研的建议：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。",
      "单用户速度大涨：平均每次验证接受 3.2 个 token，并发 1 的 TPOT 20.3 → 8.0 毫秒（2.5 倍），总吞吐 3.8k → 7.7k；decode 批 8 仍只要 8.6 毫秒。"
@@ -203,7 +206,7 @@ SHORT = {
     "O0": "E5b 重跑（带 microbenchmark）", "O1": "E5b + bf16 SSM 状态", "O2": "E5b + int8 状态 checkpoint",
     "O3": "E5b + FP8 权重", "O3b": "E5b + 在线 FP8 量化", "O4": "E5b + prefill 分块 16384", "O5": "E5b + FP8 KV", "O6": "E5b + lpm 调度",
     "O7": "E5a + MTP 投机解码", "O1b": "O1 + FlashInfer GDN prefill", "O2b": "E5b + int8 checkpoint（64 槽）",
-    "O2c": "E5b + int8 checkpoint（显存 0.86）", "O7b": "O7 + ReplaySSM", "O4h": "E5b + prefill 分块 32768", "O6b": "E5b + 最短 prefill 优先", "O10": "E5b + 关 decode 状态跟踪", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
+    "O2c": "E5b + int8 checkpoint（显存 0.86）", "O7b": "O7 + ReplaySSM", "O4h": "E5b + prefill 分块 32768", "O6b": "E5b + 最短 prefill 优先", "O10": "E5b + 关 decode 状态跟踪", "O10b": "E5b + 状态跟踪间隔 1M", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
 }
 
 # Runs on workloads B/C/D: label -> (config id shared with workload A, so colors match across workloads).
