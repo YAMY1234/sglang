@@ -21,6 +21,8 @@ import modal
 WT_NAME = os.environ.get("WT_NAME", "wt-yangmin")
 MODEL = "/models/Qwen/Qwen3.8-27B"
 WORKLOAD = "/results/workloads/w256_f4_s0.json"
+R_WORKLOAD = "/results/workloads/wR_cc256k_s0.json"          # token pool of the trace replay
+R_TREES = "/results/workloads/wR_cc256k_s0.trees.json.gz"    # replay trees (replay.r_tree_file, uploaded)
 LEVELS = {1: 8, 4: 16, 8: 32, 16: 64}  # concurrency -> number of requests measured
 
 IMAGES = {
@@ -50,7 +52,8 @@ def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
             f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
             f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
         )
-    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client", "accuracy_client")
+    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client",
+                                       "accuracy_client", "replay")
 
 
 prep_image = (
@@ -110,11 +113,15 @@ def get_json(url: str):
 
 def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool,
            prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live", micro: bool = False,
-           model: str = MODEL, accuracy: bool = False) -> dict:
+           model: str = MODEL, accuracy: bool = False, e2e: bool = False, warm_s: float = 300.0,
+           dur_s: float = 1200.0, e2e_kw: str = "") -> dict:
     """micro: run micro_client's prefill/decode sweeps on the fresh server first. model: checkpoint path.
     workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
     C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub), D/D2 (sessions with shared
-    agent prefixes) or R (replay of real Claude Code traces; always stub)."""
+    agent prefixes) or R (replay of real Claude Code traces; always stub).
+    e2e: end-to-end trace replay (replay.run_e2e: session trees, recorded waits, warm-up set, primers,
+    dur_s measured per level); the server is restarted before every level after the first. e2e_kw: JSON
+    of extra replay.Replay arguments (idle_global, idle_tree, seed)."""
     import asyncio
 
     import bench_agentic
@@ -126,6 +133,8 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     if "H100" not in gpu:  # never benchmark on a substituted GPU
         raise RuntimeError(f"expected an H100, got {gpu!r}")
     port, url = 30000, "http://127.0.0.1:30000"
+    if e2e:  # trace replay: the R token pool plus the uploaded tree file
+        workload = R_WORKLOAD
     cmd = ["python3", "-m", "sglang.launch_server", "--model-path", model, "--served-model-name", "m",
            "--host", "127.0.0.1", "--port", str(port), *shlex.split(server_args)]
     if prefill_profile:  # the profiler endpoints need an admin key; a throwaway one for this container
@@ -140,6 +149,20 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     log_path = f"/tmp/{label}.log"
     log = open(log_path, "w")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=penv)
+
+    def restart():
+        nonlocal proc
+        proc.terminate()
+        try:
+            proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log.write("\n===== restart =====\n")
+        log.flush()
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=penv)
+        return wait_ready(proc, url)
+
     out: dict = {"label": label, "cmd": " ".join(cmd).replace(os.environ.get("SGLANG_PROFILE_ADMIN_KEY") or "\0", "<admin-key>"), "env": env, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "gpu": gpu}
     try:
         out["startup_s"] = wait_ready(proc, url)
@@ -167,6 +190,27 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
             import micro_client
 
             out["micro"] = micro_client.run(url, w, out["server_info"])
+        if e2e:  # end-to-end trace replay: a fresh server per level, warm-up and primers inside run_e2e
+            import gzip
+
+            import replay
+
+            with gzip.open(R_TREES, "rt") as fh:
+                tf = json.load(fh)
+            kw = json.loads(e2e_kw) if e2e_kw else {}
+            out["levels"] = []
+            for i, c in enumerate(int(x) for x in levels.split(",") if x):
+                if i:
+                    out.setdefault("restart_s", []).append(restart())
+                lvl = asyncio.run(replay.run_e2e(url, w, tf, c, warm_s=warm_s, dur_s=dur_s,
+                                                 log=lambda m: print(f"[{label}] {m}", flush=True), **kw))
+                out["levels"].append(lvl)
+                s = lvl["summary"]
+                print(f"[{label}] e2e c={c:>3} n={s['requests']} req/s={s['req_per_s']:.3f} "
+                      f"tok/s={s['total_tok_per_s']:.0f} ttft_p50={s['ttft_p50']:.2f}s ttft_p90={s['ttft_p90']:.2f}s "
+                      f"itl_p50={(s['itl_p50'] or 0) * 1e3:.1f}ms hit={s['cache_hit_rate']:.3f}/{s['ideal_cache_hit_rate']:.3f} "
+                      f"inflight={s['inflight_mean']:.1f} fails={s['failed']}", flush=True)
+            levels = ""
         if any(x for x in levels.split(",")):  # the throughput sweep assumes a warm server
             out["warmup"] = asyncio.run((bench_agentic if agentic else bench_client).warmup(url, w))
         reqs, off, out["levels"] = w.get("requests", []), 0, []
@@ -251,6 +295,37 @@ def check(target: str = "skipins"):
 @app.local_entrypoint()
 def prepare(n: int = 256, families: int = 4, seed: int = 0):
     print(json.dumps(prepare_workload.remote(n, families, seed), indent=1))
+
+
+@app.local_entrypoint()
+def e2e(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
+        model: str = MODEL, warm_s: float = 300.0, dur_s: float = 1200.0, e2e_kw: str = "", parallel: bool = True):
+    """End-to-end trace replay. parallel: one container (fresh server) per level, all at once; same GPU
+    time as one container restarting between levels, a quarter of the wall clock."""
+    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
+    cs = [x for x in levels.split(",") if x]
+    groups = [[c] for c in cs] if parallel else [cs]
+    calls = []
+    for g in groups:
+        lab = f"{label}-c{g[0]}" if parallel else label
+        calls.append((lab, fn.spawn(lab, server_args=server_args, env=env, levels=",".join(g), correctness=False,
+                                    probe=False, model=model, e2e=True, warm_s=warm_s, dur_s=dur_s, e2e_kw=e2e_kw)))
+    os.makedirs("../results/raw", exist_ok=True)
+    for lab, call in calls:
+        out = call.get()
+        tail = out.pop("log_tail", "")
+        with open(f"../results/raw/{lab}.json", "w") as fh:
+            json.dump(out, fh)
+        with open(f"../results/raw/{lab}.log.tail", "w") as fh:
+            fh.write(tail)
+        if "error" in out:
+            print(f"[{lab}] ERROR:", out["error"])
+            print(tail[-3000:])
+        for lvl in out.get("levels", []):
+            s = lvl["summary"]
+            print(lab, {k: round(v, 4) if isinstance(v, float) else v for k, v in s.items()
+                        if k not in ("timeseries_1s", "inflight_dist", "shape")})
+            print(lab, "shape", s["shape"])
 
 
 @app.local_entrypoint()

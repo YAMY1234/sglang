@@ -1092,17 +1092,20 @@ R_SOURCE = "semianalysisai/cc-traces-weka-062126-256k"
 
 
 def r_flatten(trace: dict) -> list[dict]:
-    """A trace's model requests (main agent and subagent inner requests) sorted by start time."""
+    """A trace's model requests (main agent and subagent inner requests) sorted by start time; i is the
+    index in that order, end the recorded finish (t + api_time), both in seconds."""
     flat = []
     for r in trace["requests"]:
         if r.get("type") == "subagent":
             for x in r["requests"]:
                 flat.append({"ch": r["agent_id"], "t": x["t"], "in": x["in"], "out": x["out"], "h": x["hash_ids"],
-                             "model": x.get("model", "")})
+                             "model": x.get("model", ""), "end": x["t"] + x.get("api_time", 0.0)})
         else:
             flat.append({"ch": "main", "t": r["t"], "in": r["in"], "out": r["out"], "h": r["hash_ids"],
-                         "model": r.get("model", "")})
+                         "model": r.get("model", ""), "end": r["t"] + r.get("api_time", 0.0)})
     flat.sort(key=lambda z: z["t"])
+    for i, z in enumerate(flat):
+        z["i"] = i
     return flat
 
 
@@ -1214,7 +1217,7 @@ def r_select(traces: list[dict], seed: int, lmin: int = 0, lmax: int = R_LMAX) -
             while n < len(h) and h[n] in holder:
                 n += 1
             k = len(reqs)
-            reqs.append({"k": k, "ch": r["ch"], "t": r["t"], "input_len": L, "in_trace": r["in"], "cuts": rc,
+            reqs.append({"k": k, "i": r["i"], "ch": r["ch"], "t": r["t"], "end": r["end"], "input_len": L, "in_trace": r["in"], "cuts": rc,
                          "trace_out": r["out"], "output_len": fout(r["out"]), "h": h, "model": r["model"],
                          "shared_len": _r_post(rc, min(n * R_BLOCK, r["in"])),
                          "prov": holder[h[n - 1]] if n else None})
