@@ -146,7 +146,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
         with open(workload) as fh:
             w = json.load(fh)
         variant = w.get("spec", {}).get("variant", "A")
-        agentic = variant in ("C", "D")  # session-chained multi-turn workloads
+        agentic = variant in ("C", "D", "D2")  # session-chained multi-turn workloads
         out.update(workload=workload, variant=variant, feed=feed if agentic else None)
         if prefill_profile:  # first, on a fresh server; it flushes the cache itself
             import profile_client

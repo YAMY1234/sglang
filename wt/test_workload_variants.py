@@ -308,5 +308,58 @@ class TestVariantD(unittest.TestCase):
         self.assertTrue(all(len(u) >= 8 for u in users.values()), {f: len(u) for f, u in users.items()})
 
 
+
+class TestVariantD2(unittest.TestCase):
+    """D2: one system prompt for every conversation (~65% of a request) + the conversation's own history;
+    request-mean total share 0.80 (the user's reading, 2026-12-04)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.w = W.build_d2("x", fake_corpus(), 32, 0, tok=FakeTok())
+
+    def test_constraints(self):
+        w = self.w
+        s = W.summarize(w)
+        st = W.d2_stats([it for sess in w["sessions"] for it in sess["items"]])
+        self.assertAlmostEqual(st["shared_request_mean"], 0.80, delta=0.01)
+        self.assertAlmostEqual(st["xshared_request_mean"], w["spec"]["sys_share"], delta=0.01)
+        self.assertGreater(st["shared_request_mean"], st["xshared_request_mean"] + 0.10)  # own history on top
+        for k, target in (("p50", 25_000), ("p90", 38_000), ("p99", 40_000)):
+            self.assertLess(abs(s["input"][k] - target) / target, 0.06, k)
+        for k, target in (("p50", 250), ("p90", 500), ("p99", 600)):
+            self.assertLess(abs(s["output"][k] - target) / target, 0.06, k)
+        for c, lanes in w["plan"].items():  # every measured level averages ~80% shared per request
+            ps = W.d2_stats(W._plan_items(w["sessions"], lanes))
+            self.assertAlmostEqual(ps["shared_request_mean"], 0.80, delta=0.03, msg=c)
+            self.assertLess(abs(ps["input_mean"] / 25_000 - 1), 0.10, c)
+
+    def test_one_system_prompt_and_chaining(self):
+        w = self.w
+        self.assertEqual(w["spec"]["num_prefixes"], 1)
+        P = w["spec"]["prefix_len"][0]
+        head = None
+        for sess in w["sessions"]:
+            for it in sess["items"]:
+                p = W.c_prompt(w, sess["sid"], it["idx"])
+                self.assertEqual(len(p), it["input_len"])
+                self.assertEqual(it["xshared_len"], P)
+                head = head or p[:P]
+                self.assertEqual(p[:P], head)  # every request of every conversation starts with the same prompt
+                if it["kind"] == "turn":
+                    prev = W.c_prompt(w, sess["sid"], it["ctx"]) + W.c_stub_output(w, sess["sid"], it["ctx"])
+                    self.assertEqual(p[: len(prev)], prev)
+                    self.assertEqual(it["shared_len"], len(prev))
+
+    def test_client_and_warmup(self):
+        try:
+            import aiohttp  # noqa: F401
+        except ImportError:
+            self.skipTest("aiohttp not installed")
+        w = self.w
+        res, seen = run_fake_server(w, 4, warm=True)
+        check_live_feed(self, w, res, seen, 4)
+        self.assertEqual(seen[0], w["sys"])
+        self.assertEqual(seen[1], W.d_prefix_ids(w, 0))  # the whole system prompt is warmed: hot in production
+
 if __name__ == "__main__":
     unittest.main()

@@ -163,7 +163,7 @@ async def warmup(url: str, w: dict) -> list[dict]:
         res = await generate(s, url, list(w["sys"]), 1)
         res.pop("output_ids", None)
         out = [res]
-        if w.get("spec", {}).get("variant") == "D":
+        if w.get("spec", {}).get("variant") in ("D", "D2"):
             from workload import d_prefix_ids
 
             for k in range(w["spec"]["num_prefixes"]):
