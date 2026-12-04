@@ -97,13 +97,18 @@ EXPERIMENTS = [
     ("O3", "o3-e5b-fp8", "E5b + 官方 FP8 检查点（Qwen3.8-27B-FP8，128×128 分块）",
      "prefill 受 GEMM 算力限制（79%）：FP8 GEMM 理论算力翻倍；权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池；decode 读权重的下限 15 → 9 ms。", ""),
     ("O3b", "o3b-e5b-fp8online", "E5b + --quantization fp8（加载时把 bf16 权重在线量化成 FP8）",
-     "不用等官方 FP8 检查点下载：权重按张量量化成 FP8、激活动态量化。和 O3 比，看分块 scale 与逐张量 scale 在速度上有没有差别。", ""),
+     "不用等官方 FP8 检查点下载：权重按张量量化成 FP8、激活动态量化。和 O3 比，看分块 scale 与逐张量 scale 在速度上有没有差别。", "目前最大的一步。权重 51 → 30 GB，腾出的显存让 KV 从 16.9 万涨到 35 万 token、状态槽从 63 涨到 132。并发 16：总吞吐 16.5k → 28.2k（+71%），输出 177 → 304 token/s，TTFT P50 7.4 → 0.6 秒，E2E P99 47 → 32 秒，命中率 67% → 76%（理想 80%）。并发 1 的 TPOT 19.6 → 12.4 毫秒（读 FP8 权重的下限 9.2）。Microbenchmark：冷 prefill 快 1.4 倍（约 880 TFLOPS 等效），decode 批 16 为 17.5 毫秒。并发 16 下 TPOT P50 仍有 45 毫秒，主要是别的请求的 prefill 块插在 decode 之间。"),
     ("O4", "o4-e5b-chunk16k", "E5b + --chunked-prefill-size 16384",
-     "更大的 prefill 分块（InferenceX 配方用 16384）：每块的固定开销摊得更薄；代价是 level 3 的 checkpoint 网格变粗。", ""),
+     "更大的 prefill 分块（InferenceX 配方用 16384）：每块的固定开销摊得更薄；代价是 level 3 的 checkpoint 网格变粗。",
+     "不划算。冷 prefill 只快约 1%（612–623 对 602–617 TFLOPS），说明 8k 分块的固定开销本来就很小。端到端并发 16 总吞吐持平（16.4k 对 16.5k），"
+     "TTFT P50 7.4 → 8.5 秒；低并发时命中率明显下降（并发 1：67% → 55%），因为 checkpoint 只落在 16k 的整数倍上，前缀能复用的部分变少。"
+     "顺带：修好的 decode 测量这次跑出了批 16（同时 16 个），每 token 24.9 毫秒。"),
     ("O5", "o5-e5b-kvfp8", "E5b + --kv-cache-dtype fp8_e4m3",
-     "16 层 full attention 的 KV 减半，KV 池约翻倍；attention 只占 prefill 的 11%，主要看容量收益。", ""),
+     "16 层 full attention 的 KV 减半，KV 池约翻倍；attention 只占 prefill 的 11%，主要看容量收益。", "不划算。KV 池确实翻倍（33.7 万 token），并发 16 的 TTFT P50 7.4 → 1.1 秒，命中率只多 1.4 个百分点；但 TPOT P50 55 → 79 毫秒、E2E P99 47 → 55 秒，总吞吐持平。和 kernel 测量一致：FA3 的 FP8 KV 路径 extend 只有约 410 TFLOPS（bf16 约 700），decode 也不更快。"),
     ("O6", "o6-e5b-lpm", "E5b + --schedule-policy lpm",
-     "按最长前缀匹配排序，同一批里共享前缀的请求一起处理（来自 qwen38-fn-rubin 的调度思路，main 已有）。", ""),
+     "按最长前缀匹配排序，同一批里共享前缀的请求一起处理（来自 qwen38-fn-rubin 的调度思路，main 已有）。",
+     "不划算。并发 16 总吞吐持平（16.4k），命中率 67% → 68%；TTFT P50 7.4 → 4.1 秒，但 P90 12.9 → 22.7 秒：前缀匹配短的请求被一直往后排，尾部变差。"
+     "我们的负载里同一家族的请求本来就共享前缀，默认的先来先服务已经能命中，lpm 的排序收益很小。"),
     ("O7", "o7-e5a-mtp", "E5a + MTP 投机解码（NEXTN，3 步，4 个 draft token）",
      "模型自带 1 层 MTP：降低 TPOT、提高单用户速度；要测真实接受长度。基于 E5a，因为移植的 skip-insert patch 没考虑投机解码。", ""),
     ("O8", "o8-e5b-qknormrope", "E5b + --enable-fused-qk-norm-rope",
