@@ -1,0 +1,294 @@
+# Workload 真实性：真实负载的前缀共享结构，以及变体 B / C
+
+> 2026-12-04。这一节只做了 CPU 分析，没有跑 GPU。
+> 文中的"理论可命中比例"一律假设**无限缓存**：不驱逐，请求按顺序一个一个处理。它是上限，不是预测。
+> 实测命中率和这个上限之间的差距，就是容量（KV 池、状态槽）造成的损失。
+
+## 0. 结论速览
+
+1. **真实负载的共享几乎都发生在同一个会话内部，而且是只追加（append-only）的前缀。**
+   - 第 N 轮的 prompt = 第 N−1 轮的完整 prompt + 回复 + 工具结果。共享边界随轮次往后推，每轮只新增约 1–3k token。
+   - 跨会话共享的只有 system prompt 和工具定义，大小从几 k 到约 28k token 不等。
+   - compaction 或截断会让前缀断开。cc-traces 里，主 agent 约 8% 的轮次属于这种情况。
+2. **"80% shared" 最站得住的解读：平均每个请求有 80% 的输入 token，是某个更早的请求已经发过的前缀。** 这也就是无限缓存下的理想前缀命中率。
+   - 在 AgentX 的 cc-traces 中，只看输入 ≤41k 的请求，理想命中率是 **80.4%**，输入 p90/p99 为 37.9k/40.6k，和 PDF 吻合。
+   - PDF 的输入分位数恰好等于 Uniform(8.75k, 41.25k)，像是"上下文线性增长到约 40k，然后 compaction"这样一个锯齿过程。
+3. **A（随机边界）对 GDN 是最不友好的结构。** "level 3 是关键"这个结论主要建立在 A 上。
+   - 在 B（固定前缀）和 C（多轮 agentic）上，level 2 ≈ level 3 ≈ 理想值。
+   - 唯一例外是 C 在 D× 模式下（定义见 §4.1），level 2 每次会少命中一整轮。
+   - 字面意义上的"8192 网格"在三个变体上都只能拿到 0.63–0.65。main 的 level 3 之所以接近理想值，靠的是 prompt 末尾、分叉点和 decode 每 256 token 各保存一个状态。
+4. **到了 C，瓶颈变成了容量。**
+   - 每个会话独占自己的上下文（各 lane 最长上下文平均约 30k），c 个会话的工作集 ≈ c × 30k token。
+   - mem 0.90 时 KV 池只有 16.9 万 token，只装得下约 5–6 个会话。C 的测量计划里，c=8 的工作集约 26 万 token，c=16 约 48 万。
+   - 所以在 C 上，c≥8 时 HiCache 或更大的 KV 池比 checkpoint 放在哪里更重要。SGLang 文档中 AgentX 的 Qwen3.x 配方普遍开启 HiCache，这一点和我们的结论一致。
+5. **`--radix-cache-skip-decode-insert` 在三个变体上的理论代价都约等于 0。**
+   - C 上的 level 3：D+ 为 0.7906，D− 为 0.7892，只差 0.14pp，详见 §6。
+   - 它省下的状态槽（每个运行中的请求从 3 个降到 2 个）是净收益。
+6. **注意不要拿 H200 的结果比较。** "E5a 在 c=16 时命中 76%"来自那次意外跑在 **H200** 上的结果（243 个状态槽），它与模拟器算出的无限缓存上限 0.756 吻合。不能拿它和 H100 上的 E5b（0.670）比较，也不能据此认为 E5b 的移植有问题。H100 上的 E5a 还没有结果。
+
+## 1. 来源对比
+
+| 来源（许可） | 共享结构 | 输入 p50/p90/p99；输出 p50/p90 | token 级数据 | 理想命中 / 8192 网格 |
+|---|---|---|---|---|
+| **cc-traces-weka-062126-256k**（HF `semianalysisai/…`，Apache-2.0）：AgentX 的数据集，393 个 Claude Code 会话，68,266 个请求 | 会话内 append-only，主 agent 和 subagent 是两棵树；subagent 首个请求和主 agent 共享 system+tools（p50 27.7k，按 token 加权 77%）；compaction 断开 | 主 agent 135k/227k/252k，subagent p50 61k；主 agent 输出 483/2,835 | 没有文本；每 64 token 一个 hash_id，**只在会话内有效**；有时间戳 | 96.2% / 92.6%（level 3 为 96.0%） |
+| 同上，只看输入 ≤41k 的请求（占 20.3%，90% 是 subagent） | 同上 | **17.0k/37.9k/40.6k；403/1,332** | 同上 | **80.4%** / 69.0%（level 3 为 77.2%，level 2 为 77.1%） |
+| agentx-harness / InferenceX 回放客户端（GitHub，Apache-2.0） | 用会话内的 hash_id 合成 prompt；强制 cache-bust `first_turn_prefix`，所以**跨会话不会复用**；回复用录制内容合成后放进下一轮，**服务器生成的 decode token 永远不会被复用**（D×） | 和 trace 一样 | — | — |
+| SGLang `docs/src/snippets/agentx/Qwen/*`（Apache-2.0） | 这是服务端配方，不是数据：普遍开启 `--enable-hierarchical-cache`、`extra_buffer_lazy`，`--mamba-track-interval` 设为 262144/1048576（等于关掉 decode 追踪）或 256，`--mamba-max-states-per-path 2/3`，以及 `--strip-thinking-cache` | — | — | — |
+| **Mooncake FAST'25**（GitHub `kvcache-ai/Mooncake`，Apache-2.0）：Kimi 的线上流量，各 1 小时 | 512 token 一个全局 hash 块。conversation 只有 1 个根块；toolagent 有 3 个根块，各覆盖 46%、39%、15% 的请求 | conversation 6.9k/27.4k/85k，350/597；toolagent 6.3k/16.8k/61.7k，30/507 | 只有 hash 和时间戳 | conversation 37.4% / 24.0%；toolagent 57.1% / 15.8%（按请求看，命中比例的中位数是 82%）；synthetic 65.1% / 54.1% |
+| **Qwen-Bailian**（GitHub `alibaba-edu/qwen-bailian-usagetraces-anon`，Apache-2.0）：阿里云百炼，2 小时 | 16 token 一块，带 parent 链接。coder trace 中 38.6% 是后续轮次，子请求**总是包含完整的父 prompt**；README Q1 说明应用会去掉 `<think>`（D×） | coder 4.5k/12.8k/14.4k，469/1,789 | 只有 hash 和时间戳 | coder 66.5% / 32.1%；traceB 53.8% / 0.4% |
+| SGLang `bench_serving --dataset-name generated-shared-prefix`（Apache-2.0） | 每组一个固定 system prompt 加一个问题，也就是 B 的结构。默认 64 组 × 16 个请求，system 2048、问题 128、输出 256；`--gsp-num-turns` 可以做多轮 | 配置决定 | 合成数据 | 默认约 94% |
+
+补充：
+
+- **到达模式**：
+  - cc-traces 两轮之间的思考时间 p50 2.4 s，p90 107 s；单次 API 时间 p50 7 s；一个会话内同时在跑的请求数 p50/p90/p99 = 2/6/16。
+  - Mooncake 按时间戳开环到达，3.4–6.7 req/s。
+  - Bailian coder 两轮间隔 p50 118 s。
+  - AgentX 的并发数等于同时存活的会话树数；思考时间按录制的结束到开始间隔重放，全局空闲上限 10 s、trace 空闲上限 300 s；从轨迹的 25–75% 位置开始，每条 lane 先预热；测 30–60 分钟，`ignore_eos`。
+- **数据下载**：所有原始数据都只放在 scratchpad 的 `datasets/` 目录，没有执行其中的任何代码。cc-traces 的 `traces.jsonl` 有 569 MB。
+- **分析脚本**：`scratchpad/scripts/analyze_{cc,cc2,mooncake,bailian}.py`。
+
+## 2. "80% shared" 怎么解读
+
+| 解读 | 对应变体 | 每个请求的共享比例 | 依据 |
+|---|---|---|---|
+| R1：每个请求 = 某个 family 文档的前 80% + 20% 独有内容，边界随机 | A | 每个请求都正好是 0.8 | 字面理解，没有真实来源支持 |
+| R2：固定前缀（system + 文档）+ 长度不一的独有后缀 | B | 每个请求不同，p10/p50/p90 = 0.72/0.80/0.87 | RAG、长文档问答、gsp |
+| **R3：多轮 append-only，"共享" = 本请求重发的、之前已经发过的上下文** | C | 多数轮次约 0.95，会话开头和独立调用为 0–0.5，平均 0.80 | cc-traces 的 ≤41k 切片正好是 80.4%；Uniform 拟合；所有真实 trace 的主要共享都来自会话内 |
+
+**推荐以 R3 为主，A/B 作为对照。** 三个变体都满足 Σshared/Σinput = 0.80，也都满足 PDF 的长度分位数（容差约 6%，见 §3）。区别在于共享边界的位置，以及共享发生在请求之间（A、B）还是会话内部（C）。
+
+## 3. 三个变体
+
+| | A（现状） | B（固定前缀） | C（多轮 agentic） |
+|---|---|---|---|
+| volume 路径 | `/results/workloads/w256_f4_s0.json`（未改动） | `/results/workloads/wB_fixedprefix_n256_k6_s0.json` | `/results/workloads/wC_agentic_s32_s0.json` |
+| 结构 | `doc_f[:0.8L] + unique`，4 个 family | 6 个 family；`docs[f] = sys(4096) + doc_f`，前缀长度 S_f 固定；请求 = docs[f] + 独有后缀（≥1024） | 32 个会话，见下文 |
+| 到达模式 | 闭环，c=1/4/8/16，按 rid 顺序，无思考时间 | 同 A，用的是同一个 `bench_client` | 闭环：每条 lane 是一个会话窗口，前一轮结束后立刻发下一轮；可选 `think_time`；并发数 = 会话数 |
+| 每档测量的请求数 | 8/16/32/64 | 8/16/32/64 | 12/32/64/96（1×12、4×8、8×8、16×6） |
+| 输入 p50/p90/p99 | 23,749 / 37,171 / 39,544 | 26,111 / 38,219 / 39,961 | 24,549 / 36,886 / 39,849 |
+| 输出 p50/p90/p99 | 241 / 521 / 628 | 252 / 506 / 598 | 257 / 493 / 597 |
+| 共享比例 | 0.800 | 0.800 | 0.800（D+）；只算 prompt 时为 0.790（D−） |
+
+**B 的构造**（`make_requests_b`、`build_b`）：
+
+- 先按 PDF 分位数抽出所有 L 和 O。
+- family 前缀长度 S_f = scale × 输入分位数区间的中点。scale 从 0.50–1.30 中扫描，选让共享比例最接近 0.80 的值。
+- 每个请求分配给满足 S_f ≤ L − 1024 的 family 中，S_f 最接近 0.8L 的那个。
+- K=4 时共享比例最高只能到 0.785，所以用 K=6。
+- 6 个 family 的前缀长度分别为 9,010 / 14,385 / 18,495 / 22,775 / 27,228 / 31,540。去掉重复的 sys 后，总共约 10.3 万个不同的 token（A 约 12.8 万）。
+- 每个请求的共享比例 p10/p50/p90 = 0.72 / 0.80 / 0.87。
+
+**C 的构造**（`make_sessions_c`、`build_c`）：
+
+- **会话**：从 `start` 开始，后面接若干 `turn`。
+  - `start` = sys（6144 token，所有会话共用）+ 任务描述或 compaction 摘要（3–6k，均匀分布）。
+  - `turn` = 上一个带上下文的请求的 prompt + 它的输出 + 工具结果。工具结果服从 lognormal 分布，中位数 900，σ=1，上限 8192。
+  - 上下文超过 cap（38.5k–41k，均匀分布）时触发 compaction，开始一个新的 `start` 段。
+  - 每个会话在第 40 项之后的第一次 compaction 处结束。
+- **`cold`** 是独立的一次性调用，没有共享前缀，长度按 PDF 分位数抽取。用二分加细扫描校准它的比例，使总共享比例 = 0.80。
+- **对话模板**：轮次之间用 Qwen3.8 chat template 的 glue 连接，例如 `<|im_end|>\n<|im_start|>user\n<tool_response>\n…`，构建时会做 tokenize。
+- **输出的处理**：
+  - workload 文件里每一项都存了一段长度等于 output_len 的 stub 输出。
+  - `bench_agentic` 默认用 `feed="live"`，把服务器**实际生成的 output_ids** 原样放进下一轮（token 完全一致，D+）。
+  - `feed="stub"` 则用 stub 输出，对应 AgentX 的回放语义（D×）。
+- **测量计划**（`w["plan"]`）：每个并发档用不同的会话，互不共享。窗口从会话中随机的一项开始。
+  - 如果窗口的第一项是一个 `turn`，会先不计时地重放它所依赖的那一轮，用来重建上下文，类似 AgentX 的预热。
+  - 每档只测 12–96 个请求，随机抽一次可能偏得很远：第一版的 c=1 切片共享比例是 0.957，c=16 是 0.740。
+  - 所以现在每档从 400 次带种子的抽样中，选共享比例和平均输入最接近 0.80 / 25k 的那一次。结果四档的共享比例都是 0.800，平均输入 24.4k–25.2k（`summary["plan_stats"]`）。
+- **结构统计**（真实 tokenizer）：
+  - 共 1,551 个请求：`start` 73 个（占 token 的 2.1%），`turn` 1,257 个（83.1%），`cold` 221 个（14.8%，p_cold = 0.184）。
+  - 每段平均 18.2 个 turn；每个 turn 新增 1,317 token（不含上一轮的输出）。
+  - glue 长度分别为 3/7/7/9 token。
+  - 每个请求的共享比例 p10/p25/p50/p90 = 0 / 0.86 / 0.95 / 0.99，和 cc-traces 的形状一致（p50 0.98，10.8% 的请求完全不命中）。
+
+## 4. 理论可命中比例
+
+### 4.1 定义
+
+用模拟器 `workload.HitSim` 按块哈希逐个回放请求。
+
+**命中策略**：
+
+- (i) **ideal**：可以在任意 token 边界命中，相当于纯 attention 模型。
+- (ii) **grid**：只能在 8192 的绝对倍数处命中，即"level 3 = 8192 网格"这种理解。
+- (iii) **l3** 和 **l2**：按 main @9c511c6361 的代码规则模拟。
+  - **l3**：
+    - 每个 prefill chunk 存一个状态，网格从本请求自己的命中点开始算。
+    - prompt 末尾存一个状态（对齐到 64）。
+    - 分叉点（KV 命中但状态没命中的位置，`branching_checkpoint_depth`）存一个状态，并**替换**它所在 chunk 的那个 checkpoint。
+    - decode 期间每 256 token 存一个状态（`mamba_track_interval`）。
+  - **l2**：prefill 时只在分叉点存状态；请求结束时插入最后一个被追踪到的状态，最多 1 个（`_select_finished_checkpoint`）。
+  - 命中长度等于 SGLang 报告的 `cached_tokens`（KV 会被截断到状态命中的位置）。
+
+**decode token 的三种模式**：
+
+- **D+**：decode token 被插入缓存，下一轮也原样重发（live 客户端，chat 模板保留 thinking，即 `preserve_thinking` 默认为 true）。
+- **D−**：开了 `--radix-cache-skip-decode-insert`。prompt 末尾的状态在 prefill 结束时发布，decode token 不进缓存。
+- **D×**：decode token 被插入缓存，但下一轮没有原样重发。对应 AgentX 回放、chat 重新渲染（tool call 由解析后的参数重新生成），以及百炼应用去掉 `<think>` 的情况。
+
+**预热**：A/B 先预热每个 family 最长的共享前缀，和 `bench_client.warmup` 一致；C 只预热 sys。"冷"表示不预热。
+
+### 4.2 结果（全部请求，无限缓存）
+
+| 变体 | ideal（D+/D−） | grid 8192 | l3 D+ / D− / D× | l2 D+ / D− / D× |
+|---|---|---|---|---|
+| A 预热 | 0.800 | 0.642 | 0.753 / 0.753 / 0.753 | 0.712 / 0.712 / 0.712 |
+| A 冷 | 0.780 | 0.625 | 0.734（三种模式相同） | 0.704（三种模式相同） |
+| B 预热 | 0.800 | 0.632 | 0.798（三种模式相同） | 0.798（三种模式相同） |
+| B 冷 | 0.785 | 0.617 | 0.779（三种模式相同） | 0.767（三种模式相同） |
+| **C 预热** | **0.800 / 0.790** | 0.655 / 0.645 | **0.791 / 0.789 / 0.789** | **0.791 / 0.789 / 0.734** |
+| C 冷 | 0.799 / 0.790 | 0.655 / 0.645 | 0.790 / 0.789 / 0.789 | 0.790 / 0.789 / 0.733 |
+
+A 和 B 是单轮请求，下一个请求不会包含上一个请求的输出，所以 D+ = D− = D×。
+
+**要点**：
+
+- **A**：l3 比 l2 高 4pp，比 grid 高 11pp。在逐档实测中，c=1 时 l2 只有 0.196，l3 是 0.668，见 §5。
+- **B**：l2 = l3 ≈ ideal。前缀边界固定，第一次遇到时就在分叉点存了状态。grid 只有 0.632。
+- **C**：在 D+ 和 D− 下，l2 = l3，都接近 ideal。
+  - D− 下只差 0.1pp，来自 64 对齐。
+  - D+ 下差 0.89pp，有两个原因：输出末尾不足 256 的那一段没有状态；§6 讲的分叉点替换问题。
+  - D− 本来就不缓存输出，所以它的 ideal 本身比 D+ 低 0.93pp。
+  - D× 时 l2 会掉到 0.734：l2 在请求结束时保存的是最后一个 decode 追踪状态，而它落在下一轮不会重发的 token 里。于是下一轮只能命中分叉点，也就是上上轮末尾，每次少命中一整轮。
+  - 把 `--mamba-track-interval` 设成很大的值（AgentX 配方里用的 262144），请求结束时保存的就是 prompt 末尾的状态，l2 D× 会回到与 l2 D− 相同的 0.789。这是从模拟器规则推出来的，需要在 GPU 上验证。
+- 字面意义上的 8192 网格在三个变体上都只有 0.63–0.65。
+- C 每个并发档切片的理论值（`summary["plan_theory_warm"]`）：
+
+| c | ideal D+ / D− | grid | l3 D+ / D− | l2 D× |
+|---|---|---|---|---|
+| 1 | 0.800 / 0.787 | 0.651 | 0.796 / 0.786 | 0.708 |
+| 4 | 0.800 / 0.790 | 0.660 | 0.789 / 0.789 | 0.727 |
+| 8 | 0.800 / 0.790 | 0.655 | 0.791 / 0.789 | 0.741 |
+| 16 | 0.800 / 0.791 | 0.642 | 0.790 / 0.790 | 0.742 |
+
+## 5. 模拟器验证（A，逐档切片，累计缓存）
+
+切片和 `modal_bench` 完全一致：先预热，然后 c=1/4/8/16 依次取 rid 0–7、8–23、24–55、56–119，缓存在各档之间保留。
+
+| c | 模拟 l3 | E3（H100，63 个状态槽） | E5b（H100） | E5a（**H200**，243 个状态槽） | 模拟 l2 | E2（l2，H100） | 模拟 l3，chunk 4096 | E4 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.668 | 0.668 | 0.668 | 0.668 | 0.196 | 0.196 | 0.728 | 0.728 |
+| 4 | 0.641 | 0.652 | 0.652 | 0.652 | 0.488 | 0.374 | 0.724 | 0.673 |
+| 8 | 0.732 | 0.619 | 0.669 | 0.737 | 0.667 | 0.433 | 0.756 | 0.596 |
+| 16 | 0.756 | 0.599 | 0.670 | 0.760 | 0.736 | 0.150 | 0.765 | 0.511 |
+
+- c=1 时，四个配置全部和模拟值**完全一致**。
+- 容量不受限的 H200 在每一档都和模拟值吻合，误差在 ±0.011 以内（c=4 时实测略高，因为并发下 chunk 的起点不同）。
+- 所以 H100 上的差距就是容量损失：c=16 时 E3 损失 0.157，E5b 损失 0.086，E4 损失 0.254。这和 E4 的结论"状态槽才是真正的瓶颈"一致。
+
+## 6. `--radix-cache-skip-decode-insert` 的权衡
+
+- **收益（实测）**：每个运行中的请求占的状态槽从 3 个降到 2 个（E3 是 5 个）。
+  - c=16 时，E5b 比 E3 的命中率高 0.599 → 0.670，吞吐高 0.562 → 0.630 req/s。
+  - H100 上 E5a 和 E5b 的直接对比还没有，E5a 正在 H100 上重跑。
+- **代价（理论，无限缓存）**：
+  - A 和 B：**0**。都是单轮请求，下一个请求从来不重发上一个请求的输出。
+  - C：ideal 下 D+ 比 D− 高 0.93pp（0.7995 vs 0.7902），这部分就是输出 token，约占 prompt token 的 1%。
+  - 但在 main 的 l3 下，D+ 和 D− 实际几乎打平（l3 D+ 0.7906 vs D− 0.7892）。原因：D+ 时上一轮的 decode token 也在 KV 里，于是分叉点落在本轮 prefill 的最后一个 chunk 里，**替换掉了本轮 prompt 末尾的 checkpoint**；如果本轮输出又没有跨过 256 的边界，下一轮就会少命中一整轮。
+  - 在真实 tokenizer 构建的 C 上逐个请求比较：D+ 在 994 个请求上多命中，在 182 个请求上少命中，合计多 56,192 token，占全部 3,831 万 prompt token 的 0.15pp。
+  - D× 时 decode token 本来就用不上，所以代价也是 0。
+- **可以改进 SGLang 的地方**：在 level 3 下，分叉点和 prompt 末尾**两个都保存**，不再互相替换。按模拟，这样 C 上 l3 D+ 能从 0.7906 提到 0.7955，ideal D+ 是 0.7995（`scratchpad/scripts/real_extra.py`）。代价是每条路径多存一个状态。
+- **结论**：在 1×H100 状态槽这么紧的情况下，skip-decode-insert 是净收益，在 C 上也是。真正需要 decode token 的情况是"输出很长（几千 token）而且下一轮原样重发"，比如 cc-traces 的主 agent（输出 p90 2,835）。PDF 的输出最多 600，不属于这种情况。
+- **需要留意**：main 的 level 2 有 `_defers_checkpoint`，prompt 末尾的状态可能根本不会被发布。所以 skip-decode-insert 只应该和 level 3 一起用；和 level 2 组合时要先验证。
+
+## 7. 对当前分析和优化的影响
+
+1. **"level 3 是关键"只对 A 成立。** 在 B 和 C 上，level 2 已经能达到理论值（C 在 D× 下除外）。所以"放置问题（H2）"的重要性取决于 workload，结论里应该写明是基于 A 得出的。
+2. **"8192 网格"这个心智模型不对。** main 的 level 3 还会在 prompt 末尾、分叉点和 decode 每 256 token 处存状态，所以 A 的 level 3 是 0.753，比 grid 的 0.642 高。E4 把 chunk 缩到 4096 的收益只在 A 上存在。
+3. **mem fraction 和容量**：
+   - A 和 B 的共享集合是常数（约 10–13 万 token）。增大 KV 池和状态池时，收益会在共享集合装下之后饱和。
+   - C 的共享集合随并发线性增长：c 个会话约 30k×c 个 token（按各 lane 最长上下文相加），还要再加 c 个"会话末尾状态"。
+     - c=4 时 13.0 万 token，装得下。
+     - c=8 时 26.2 万 token，超过 16.9 万的 KV 池。
+     - c=16 时 48.1 万 token，而且还要 16 个缓存状态 + 32–48 个运行中请求的状态，超过 63 个槽。
+   - 所以在 C 上，c≥8 的命中率会离 0.79 的上限很远，主要的杠杆会是 HiCache（主机内存）、更大或 FP8 的 KV 池，以及每个请求占更少的槽（skip-decode-insert、lazy、skip-lock）。
+   - 另外，A 在 c=16 时 16 个请求共享 4 个前缀，KV 的实际占用远小于 C，所以 **A 在 c=16 的吞吐会高估真实负载**。
+4. **skip-decode-insert**：见 §6。建议保留，并在 C 上实测验证。
+5. **`--mamba-track-interval`**：
+   - 在 D+ 下，decode 追踪能带来的收益很小（D+ 和 D− 在 l3 下打平），但每条路径要多占状态。
+   - 在 D× 下它对 l2 是有害的（见 §4.2）。
+   - AgentX 的配方把它设成 262144 或 1048576，原因很可能就是这个。值得在 C 上试一下。
+6. **E5b 在 c=16 时停在 0.670**，是因为 63 个状态槽不够用（模拟上限是 0.756），不是移植出错。见 §0 第 6 条。
+
+## 8. GPU 运行计划（交给主会话执行）
+
+### 8.1 需要的 `modal_bench.py` 改动
+
+B 只需要把 workload 路径做成参数；C 还需要换客户端。
+
+```python
+# 1) sglang_image(): .add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic")
+# 2) _bench(..., workload: str = WORKLOAD, feed: str = "live"); bench_main / bench_skipins / bench pass them through
+#    (local entrypoint: --workload /results/workloads/<name>.json --feed live|stub)
+with open(workload) as fh:
+    w = json.load(fh)
+agentic = w.get("spec", {}).get("variant") == "C"
+if any(x for x in levels.split(",")):
+    out["warmup"] = asyncio.run((bench_agentic if agentic else bench_client).warmup(url, w))
+for c in [int(x) for x in levels.split(",") if x]:
+    if agentic:   # one session window per lane, from w["plan"][str(c)]; c must be in {1, 4, 8, 16}
+        lvl = asyncio.run(bench_agentic.run_level(url, w, bench_agentic.level_requests(w, c), c, feed=feed))
+    else:
+        n = LEVELS.get(c, 4 * c)
+        lvl = asyncio.run(bench_client.run_level(url, w, reqs[off : off + n], c))
+        off += n
+    ...
+if probe and not agentic:  # prefix_probe uses prompt_ids(); B is fine, C has no flat prompts
+    ...
+```
+
+- `bench_agentic.run_level` 返回的键和 `bench_client.run_level` 相同，`summary` 也是由 `bench_client.summarize` 生成的，所以 `analyze.py` 和 dashboard 不需要改。另外多了两个键：`feed` 和 `warmup`。
+- C 的请求里 `ideal_cache_hit_rate` 的计算方式：live 模式用 `shared_len`（D+），stub 模式用 `shared_len_prompt`。按现在的计划，每档的这个值是 0.80（live）或约 0.79（stub）。
+- volume 上的 C 文件已经用 `replan` 更新过每档的计划，主会话直接用即可。
+- HiCache 那一组需要更多主机内存：`GPU_KW` 里的 `memory=65536` 要调大，例如 `--hicache-size 40` 时要调到 131072。
+
+### 8.2 建议的运行（按优先级；每次约 $1，H100 一次只跑一个）
+
+先设好 `L3="--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90 --mamba-radix-cache-strategy extra_buffer_lazy"` 和 `SK="SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"`。
+
+| # | label | workload | 命令要点 | 要回答的问题 |
+|---|---|---|---|---|
+| 1 | `c-e5b-live` | C | `--image skipins --server-args "$L3 --radix-cache-skip-decode-insert" --env "$SK"` | 当前最好的配置在真实负载上表现如何 |
+| 2 | `c-e5a-live` | C | `--server-args "$L3" --env "$SK"` | 和 #1 对比，看多轮场景下 skip-decode-insert 的真实代价 |
+| 3 | `c-e5a-l2` | C | 去掉 `$L3` 中的 `--hybrid-cache-checkpoints-level 3`（默认就是 level 2，和 E2 一样） | 在 C 上 level 2 是否 ≈ level 3（理论上是） |
+| 4 | `b-e5b` | B | 和 #1 同样的参数 | 固定前缀下的表现 |
+| 5 | `b-e5a-l2` | B | 和 #3 同样的参数 | 在 B 上 level 2 ≈ level 3 |
+| 6 | `c-e5a-hicache` | C | #2 再加 `--enable-hierarchical-cache --hicache-size 40 --hicache-write-policy write_back --hicache-io-backend kernel --hicache-mem-layout page_first`（参照 AgentX 的 qwen3.8-flash-next 配方），需要先调大容器内存 | c≥8 时容量是不是瓶颈 |
+| 7（可选） | `c-e5a-stub` | C | #2 再加 `--feed stub`，同时用和不用 `--mamba-track-interval 262144` 各跑一次 | AgentX 语义（D×），以及 §4.2 中关于 track interval 的推断 |
+| 8（可选） | `c-e0` | C | 默认参数 | C 上的 baseline |
+
+命令示例：
+
+```
+cd wt && modal run modal_bench.py::bench --label c-e5b-live --image skipins \
+  --workload /results/workloads/wC_agentic_s32_s0.json \
+  --server-args "--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90 --mamba-radix-cache-strategy extra_buffer_lazy --radix-cache-skip-decode-insert" \
+  --env "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"
+```
+
+**预期**：
+
+- C 在 c=1 和 c=4 时命中率应该接近理论值 0.79。
+- c=8/16 时会因为 KV 不够而明显下降，#6 应该能把它拉回来。
+- B 在各档都应该接近 0.80。
+
+**花费**：前 5 项约 $5–6，全部 8 项约 $8–10。
+
+## 9. 待确认的问题
+
+1. "80% shared" 指的是每个请求的前缀共享比例（R1/R2），还是缓存命中率（R3）？本文推荐 R3。
+2. 真实客户端是否 token 级原样重发历史（live，D+）？还是像 AgentX 那样重新渲染（stub，D×）？这会影响 level 2 和 track interval 的选择。
+3. 要不要模拟思考时间？cc-traces 的 p50 是 2.4 s，p90 是 107 s。有思考时间时，会话的上下文在两轮之间更容易被驱逐，HiCache 会更重要。
+4. HiCache 和主机内存在不在优化范围内？在 C 上它很可能是最大的杠杆。
+
+## 附：文件与复现
+
+- `wt/workload.py`：只**新增**了以下函数和类：`make_requests_b`、`build_b`、`make_sessions_c`、`calibrate_c`、`c_level_plan`、`c_plan_stats`、`build_c`、`c_prompt`、`c_stub_output`、`HitSim`、`theoretical_hits`、`c_level_theory`、`summarize_variant`。A 的输出没有变化，单元测试会检查它的 sha256 指纹。
+- `wt/build_workloads.py`：只用 CPU 的 Modal app `wt-yangmin-workloads`。
+  - `modal run build_workloads.py` 构建 B 和 C。
+  - `--analyze-name w256_f4_s0` 只读，对 A 计算理论值。
+  - `--replan-name wC_agentic_s32_s0` 重新计算 C 每档的计划。
+  - 拒绝覆盖 A；除非加 `--force`，也不会覆盖已有的文件。
+- `wt/bench_agentic.py`：C 用的客户端，会把多轮请求串成会话。
+- `wt/test_workload_variants.py`：`uv run --no-project --with aiohttp python -m unittest test_workload_variants`，共 11 项。

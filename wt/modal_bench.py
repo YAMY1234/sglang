@@ -50,7 +50,7 @@ def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
             f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
             f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
         )
-    return img.add_local_python_source("workload", "bench_client", "profile_client")
+    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic")
 
 
 prep_image = (
@@ -109,9 +109,12 @@ def get_json(url: str):
 
 
 def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool,
-           prefill_profile: bool = False) -> dict:
+           prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
+    """workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
+    C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub)."""
     import asyncio
 
+    import bench_agentic
     import bench_client
 
     gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -138,8 +141,11 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     try:
         out["startup_s"] = wait_ready(proc, url)
         out["server_info"] = get_json(f"{url}/get_server_info")
-        with open(WORKLOAD) as fh:
+        with open(workload) as fh:
             w = json.load(fh)
+        variant = w.get("spec", {}).get("variant", "A")
+        agentic = variant == "C"
+        out.update(workload=workload, variant=variant, feed=feed if agentic else None)
         if prefill_profile:  # first, on a fresh server; it flushes the cache itself
             import profile_client
 
@@ -150,18 +156,23 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
         if correctness:
             out["correctness"] = asyncio.run(bench_client.correctness(url))
         if any(x for x in levels.split(",")):  # the throughput sweep assumes a warm server
-            out["warmup"] = asyncio.run(bench_client.warmup(url, w))
-        reqs, off, out["levels"] = w["requests"], 0, []
+            out["warmup"] = asyncio.run((bench_agentic if agentic else bench_client).warmup(url, w))
+        reqs, off, out["levels"] = w.get("requests", []), 0, []
         for c in [int(x) for x in levels.split(",") if x]:
-            n = LEVELS.get(c, 4 * c)
-            lvl = asyncio.run(bench_client.run_level(url, w, reqs[off : off + n], c))
-            off += n
+            if agentic:  # one session window per lane, planned per level in w["plan"][str(c)]
+                lv_reqs = bench_agentic.level_requests(w, c)
+                n = len(lv_reqs)
+                lvl = asyncio.run(bench_agentic.run_level(url, w, lv_reqs, c, feed=feed))
+            else:
+                n = LEVELS.get(c, 4 * c)
+                lvl = asyncio.run(bench_client.run_level(url, w, reqs[off : off + n], c))
+                off += n
             out["levels"].append(lvl)
             s = lvl["summary"]
             print(f"[{label}] c={c:>3} n={n:>3} req/s={s['req_per_s']:.3f} out_tok/s={s['output_tok_per_s']:.1f} "
                   f"ttft_p50={s['ttft_p50']:.2f}s ttft_p90={s['ttft_p90']:.2f}s tpot_p50={s['tpot_p50'] * 1e3:.1f}ms "
                   f"hit={s['cache_hit_rate']:.3f}/{s['ideal_cache_hit_rate']:.3f}", flush=True)
-        if probe:
+        if probe and not agentic:  # the probe needs flat prompts; C's are built turn by turn
             out["prefix_probe"] = asyncio.run(bench_client.prefix_probe(url, w))
             print(f"[{label}] probe cached_tokens={[p['cached_tokens'] for p in out['prefix_probe']]}", flush=True)
     except Exception as e:  # keep the log for debugging
@@ -190,14 +201,14 @@ GPU_KW = dict(gpu="H100!", volumes={"/models": models, "/results": results}, tim
 
 @app.function(image=sglang_image(IMAGES["main"]), **GPU_KW)
 def bench_main(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
-               probe: bool = True, prefill_profile: bool = False) -> dict:
-    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile)
+               probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
+    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
 
 
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), **GPU_KW)
 def bench_skipins(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
-                  probe: bool = True, prefill_profile: bool = False) -> dict:
-    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile)
+                  probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
+    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
 
 
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), cpu=2, memory=8192, timeout=900)
@@ -225,9 +236,10 @@ def prepare(n: int = 256, families: int = 4, seed: int = 0):
 
 @app.local_entrypoint()
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
-          correctness: bool = True, probe: bool = True, prefill_profile: bool = False):
+          correctness: bool = True, probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD,
+          feed: str = "live"):
     fn = {"main": bench_main, "skipins": bench_skipins}[image]
-    out = fn.remote(label, server_args, env, levels, correctness, probe, prefill_profile)
+    out = fn.remote(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")
     with open(f"../results/raw/{label}.json", "w") as fh:

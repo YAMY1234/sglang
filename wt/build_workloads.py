@@ -1,0 +1,128 @@
+"""Build workload variants B and C on CPU (no GPU) and write them to the results volume.
+
+    cd wt
+    modal run build_workloads.py                       # builds B and C, prints summaries
+    modal run build_workloads.py --variants B          # just B
+    modal run build_workloads.py --variants "" --analyze-name w256_f4_s0  # theory for an existing file (read-only)
+    modal run build_workloads.py --variants "" --replan-name wC_agentic_s32_s0  # refresh C's level plan
+
+Outputs (never overwrites an existing file unless --force; refuses to touch the A workload):
+    /results/workloads/wB_fixedprefix_n256_k6_s0.json   (+ .summary.json)
+    /results/workloads/wC_agentic_s32_s0.json           (+ .summary.json)
+"""
+from __future__ import annotations
+
+import json
+import os
+
+import modal
+
+WT_NAME = os.environ.get("WT_NAME", "wt-yangmin")
+MODEL = "/models/Qwen/Qwen3.8-27B"
+PROTECTED = {"w256_f4_s0"}  # variant A: used by every existing experiment
+
+models = modal.Volume.from_name(f"{WT_NAME}-models")
+results = modal.Volume.from_name(f"{WT_NAME}-results")
+app = modal.App(f"{WT_NAME}-workloads")
+
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install("transformers>=4.57", "tokenizers", "pyarrow", "huggingface_hub[hf_xet]")
+    .add_local_python_source("workload")
+)
+
+
+def _corpus() -> list[str]:
+    """Same text source as modal_bench.prepare_workload (wikitext-103 train shard 0)."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    f = hf_hub_download("Salesforce/wikitext", "wikitext-103-raw-v1/train-00000-of-00002.parquet", repo_type="dataset")
+    texts = pq.read_table(f).column("text").to_pylist()
+    chunks, cur = [], []
+    for t in texts:
+        cur.append(t)
+        if len(cur) >= 40:
+            chunks.append("".join(cur))
+            cur = []
+    return chunks
+
+
+@app.function(image=image, volumes={"/models": models, "/results": results}, cpu=8, memory=32768, timeout=3600)
+def build(variant: str, name: str, seed: int = 0, n: int = 256, families: int = 6, sessions: int = 32,
+          force: bool = False) -> dict:
+    import workload
+
+    assert name not in PROTECTED, f"refusing to write {name}"
+    path = f"/results/workloads/{name}.json"
+    if os.path.exists(path) and not force:
+        raise FileExistsError(f"{path} exists; pass --force to rebuild")
+    corpus = _corpus()
+    if variant == "B":
+        w = workload.build_b(MODEL, corpus, n=n, num_families=families, seed=seed)
+    elif variant == "C":
+        w = workload.build_c(MODEL, corpus, num_sessions=sessions, seed=seed)
+    else:
+        raise ValueError(variant)
+    s = workload.summarize_variant(w)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(w, fh)
+    with open(path.replace(".json", ".summary.json"), "w") as fh:
+        json.dump(s, fh, indent=1)
+    results.commit()
+    s["path"] = path
+    s["bytes"] = os.path.getsize(path)
+    return s
+
+
+@app.function(image=image, volumes={"/results": results}, cpu=2, memory=16384, timeout=1800)
+def analyze(name: str) -> dict:
+    """Theoretical hit fractions of an existing workload file (read-only)."""
+    import workload
+
+    with open(f"/results/workloads/{name}.json") as fh:
+        w = json.load(fh)
+    return workload.summarize_variant(w)
+
+
+@app.function(image=image, volumes={"/results": results}, cpu=2, memory=16384, timeout=1800)
+def replan(name: str) -> dict:
+    """Variant C: recompute w["plan"] with the current workload.c_level_plan (deterministic in the
+    file's sessions and seed, so this equals a fresh build) and rewrite the file and its summary."""
+    import workload
+
+    assert name not in PROTECTED, f"refusing to write {name}"
+    path = f"/results/workloads/{name}.json"
+    with open(path) as fh:
+        w = json.load(fh)
+    assert w["spec"].get("variant") == "C", "only variant C has a level plan"
+    w["plan"] = workload.c_level_plan(w["sessions"], w["spec"]["seed"])
+    s = workload.summarize_variant(w)
+    with open(path, "w") as fh:
+        json.dump(w, fh)
+    with open(path.replace(".json", ".summary.json"), "w") as fh:
+        json.dump(s, fh, indent=1)
+    results.commit()
+    s["path"] = path
+    return s
+
+
+@app.local_entrypoint()
+def main(variants: str = "B,C", seed: int = 0, force: bool = False, analyze_name: str = "", out_dir: str = "",
+         replan_name: str = ""):
+    outs = {}
+    if analyze_name:
+        outs[analyze_name] = analyze.remote(analyze_name)
+    if replan_name:
+        outs[replan_name] = replan.remote(replan_name)
+    names = {"B": f"wB_fixedprefix_n256_k6_s{seed}", "C": f"wC_agentic_s32_s{seed}"}
+    calls = {v: build.spawn(v, names[v], seed=seed, force=force) for v in filter(None, variants.split(","))}
+    for v, call in calls.items():
+        outs[names[v]] = call.get()
+    print(json.dumps(outs, indent=1))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        for k, v in outs.items():
+            with open(os.path.join(out_dir, f"{k}.summary.json"), "w") as fh:
+                json.dump(v, fh, indent=1)
