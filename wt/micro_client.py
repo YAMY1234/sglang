@@ -140,9 +140,20 @@ async def _decode_case(url: str, tok: Tokens, b: int, ctx: int, max_new: int, ca
     timeout = aiohttp.ClientTimeout(total=3600)
     async with aiohttp.ClientSession(timeout=timeout) as s:
         rs = await asyncio.gather(*(_stream(s, url, p, max_new) for p in prompts))
-    # steady state: from when the last request produced its first token to when the first one finished
-    lo = max(r["stamps"][0][0] for r in rs)
-    hi = min(r["stamps"][-1][0] for r in rs)
+    # Steady state: the longest stretch with the most requests decoding at once. Normally that is all b of
+    # them, from the last first-token to the first finish; if the server admits fewer than b at a time
+    # (they run in waves), it is the widest wave, and achieved_batch says how many really ran together.
+    spans = [(r["stamps"][0][0], r["stamps"][-1][0]) for r in rs]
+    edges = sorted({t for s in spans for t in s})
+    segs = []
+    for a, z in zip(edges, edges[1:]):
+        k = sum(1 for s0, s1 in spans if s0 <= a and z <= s1)
+        if segs and segs[-1][2] == k and segs[-1][1] == a:
+            segs[-1] = (segs[-1][0], z, k)
+        else:
+            segs.append((a, z, k))
+    achieved = max(k for _, _, k in segs) if segs else 0
+    lo, hi, _ = max((s for s in segs if s[2] == achieved), key=lambda s: s[1] - s[0], default=(0, 0, 0))
     per_req, agg_tokens = [], 0
     for r in rs:
         inside = [(t, n) for t, n in r["stamps"] if lo <= t <= hi]
@@ -153,13 +164,13 @@ async def _decode_case(url: str, tok: Tokens, b: int, ctx: int, max_new: int, ca
     window = hi - lo
     tpot = st.median(per_req) if per_req else None
     full = [(r["stamps"][-1][0] - r["stamps"][0][0]) / max(1, r["stamps"][-1][1] - r["stamps"][0][1]) for r in rs]
-    res = {"batch": b, "ctx": ctx, "max_new": max_new, "steady_window_s": window,
+    res = {"batch": b, "achieved_batch": achieved, "ctx": ctx, "max_new": max_new, "steady_window_s": window,
            "tpot_steady_ms": tpot * 1e3 if tpot else None,
            "decode_tok_per_s": agg_tokens / window if window > 0 else None,
            "tpot_full_ms_median": st.median(full) * 1e3,
            "cached_tokens": [r["cached_tokens"] for r in rs][:4],
            "spec_verify_ct": [r["spec_verify_ct"] for r in rs][:4]}
-    print(f"[micro] decode b={b:>3} ctx={ctx:>6} tpot={res['tpot_steady_ms'] or float('nan'):.2f}ms "
+    print(f"[micro] decode b={b:>3} (ran {achieved:>3} at once) ctx={ctx:>6} tpot={res['tpot_steady_ms'] or float('nan'):.2f}ms "
           f"agg={res['decode_tok_per_s'] or 0:,.0f} tok/s (full-run tpot {res['tpot_full_ms_median']:.2f}ms)", flush=True)
     return res
 

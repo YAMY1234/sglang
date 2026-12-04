@@ -1,0 +1,8 @@
+{
+ "label": "o2-e5b-int8ckpt",
+ "cmd": "python3 -m sglang.launch_server --model-path /models/Qwen/Qwen3.8-27B --served-model-name m --host 127.0.0.1 --port 30000 --hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90 --mamba-radix-cache-strategy extra_buffer_lazy --radix-cache-skip-decode-insert --enable-int8-mamba-checkpoint",
+ "env": "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1",
+ "started": "2026-12-04T21:50:30",
+ "gpu": "NVIDIA H100 80GB HBM3, 81559 MiB",
+ "error": "RuntimeError('server exited with code -9')"
+}
