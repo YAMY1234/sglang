@@ -7,18 +7,18 @@ qwen38-fn-rubin,mamba 状态存到主机内存（混合模型的 HiCache）,能,
 qwen38-fn-rubin,单条长序列的 GDN prefill 上下文并行切分,思路可以；代码依赖 sm≥100 的状态池,not portable,profile 显示 H100 上 25k token 的冷 prefill 里 GDN 递归只占 GPU 时间的 3.2%（GEMM 79%，attention 11%），切分 GDN 收益很小。
 qwen38-fn-rubin,GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）,大概率可以（Triton/CUDA）,not portable,不值得移植：profile 显示 GDN 前段（conv、l2norm、gating、qkv 切分）只占冷 prefill GPU 时间的 2.2%，全部融合掉也只省约 2%。
 qwen38-fn-rubin,融合 QK-norm + RoPE + gate（按行分块）,能（main 有 --enable-fused-qk-norm-rope）,tested,O8：各档都在噪声范围内，没有可测收益。
-qwen38-fn-rubin,最短 prefill 优先 / batch 内前缀去重,能,tested,O6（lpm）：吞吐持平，P90 变差。O6b（最短 prefill 优先）：并发 16 吞吐 +5%、TTFT P50 7.4 → 2.5 秒，P90 变差。F6 在 FP8 上复测。
+qwen38-fn-rubin,最短 prefill 优先 / batch 内前缀去重,能,tested,O6（lpm）：吞吐持平，P90 变差。O6b（最短 prefill 优先）：并发 16 吞吐 +5%、首 token P50 7.4 → 2.5 秒，P90 变差。F6（FP8 上）：吞吐 +1%、首 token P90 −13%。
 qwen38-fn-rubin,QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数,不能,not portable,属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。
 sgl-nvidia-mega,Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）,原理上能，现成代码几乎用不上,planned,sm_100/103 多半是声明出来的限制：GDN、注意力前后段、low-M 投影只用 sm_90 也有的指令。只有 Blackwell 能跑的是 NVFP4 MoE、tcgen05 注意力和 FP4 量化，正好我们用不到；而我们需要的 dense MLP（权重字节的 67%）它没有，GDN 和注意力内核按 397B 在 TP8 下的形状写死。我们 decode 每步已达读权重下限的 1.28 倍（带宽利用 78%，与 Hazy 在 H100 上的 megakernel 相当），Hopper megakernel 预计 bs=1 只快 7–12%，整体移植 60 人日以上；MTP（约 2 倍）和 FP8（1.3–1.5 倍）只需改参数，先做这两个（notes/megakernel_sm90.md）。
 sgl-nvidia-mega,GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）,能（Triton）,not portable,不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。
-InferenceX / megakernel,MTP 投机解码（NEXTN）,能（main 已有）,tested,O7：真实接受长度约 3.1，单用户 TPOT 20.3 → 8.5 毫秒；但显存不够，高并发变差。F7 / F7b 在 FP8 上测 3 步和 6 步。
+InferenceX / megakernel,MTP 投机解码（NEXTN）,能（main 已有）,tested,O7（bf16 权重）：接受长度约 3.1，单用户每 token 20.3 → 8.5 毫秒，但显存不够，高并发变差。F7（FP8 上 3 步）：单用户 5.7 毫秒，并发 16 吞吐 +21%；F7b（6 步）低并发更好、高并发略差。叠加阶段采用。
 本工作,用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）,能,tested,E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。
-本工作,更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint,能（main 已有）,tested,O1 / O1b：bf16 状态槽位 63 → 125，但 bf16 权重下先满的是 KV 池，端到端持平；O2b 持平，O2c 变差。F1 在 FP8 上复测。
-本工作（profile）,FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）,能（H100 原生支持 FP8）,tested,profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，prefill 受算力限制。O3b（在线量化）：权重 51 → 30 GB，并发 16 吞吐 +71%，目前最大的一步。O3（官方分块检查点）第一次下载超时没下完，已补全并重跑。
+本工作,更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint,能（main 已有）,tested,O1 / O1b：bf16 状态槽位 63 → 125，但 bf16 权重下先满的是 KV 池，端到端持平；O2b 持平，O2c 变差。F1（FP8 上）：状态槽 132 → 261，并发 16 +3%，叠加时保留。
+本工作（profile）,FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）,能（H100 原生支持 FP8）,tested,profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，prefill 受算力限制。O3b（在线量化）：权重 51 → 30 GB，并发 16 吞吐 +71%，目前最大的一步。O3（官方分块检查点）：比在线量化再 +2%（权重少 1.7 GB，KV 多 1.5 万 token）。
 main 自带,FP8 KV cache（--kv-cache-dtype fp8_e4m3）,能,tested,O5：KV 池翻倍，但 FA3 的 FP8 KV 路径更慢，并发 16 的 TPOT 55 → 79 毫秒，吞吐持平。在 A 上不采用。
 InferenceX 配方,prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）,能,tested,O4（16k）：prefill 只快约 1%，低并发命中率下降；O4h（32k）启动 OOM。不采用。
 main 自带,GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）,能,tested,O9：各档持平，没有收益。
-main 自带,mixed chunk：decode 和 prefill 分块合批（--enable-mixed-chunk）,能,running,F2：针对并发 16 时 prefill 插在 decode 之间造成的 TPOT。
-main 自带,decode 用 torch.compile（--enable-torch-compile）,能,running,F3。
-main 自带,换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer,能,running,F4 / F5。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。
+main 自带,mixed chunk：decode 和 prefill 分块合批（--enable-mixed-chunk）,能,tested,F2：持平，不采用。
+main 自带,decode 用 torch.compile（--enable-torch-compile）,能,tested,F3：持平，不采用。
+main 自带,换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer,能,tested,F4（GDN decode 用 FlashInfer）：并发 16 吞吐 −13%，不采用。F5（注意力 decode 用 FlashInfer）：并发 16 吞吐 +10%、每 token 45 → 40 毫秒，采用。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。
 main 自带,调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）,能,planned,等 O0 的数据看 c=16 时先满的是哪个池再定方向。
