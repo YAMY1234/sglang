@@ -83,15 +83,21 @@ EXPERIMENTS = [
      "服务器生成的 decode token 不会被下一轮复用时，命中率和吞吐差多少。", ""),
     ("C-HiCache", "c-e5a-hicache", "负载 C + E5a + HiCache（主机内存 40 GB，容器 128 GiB）",
      "c≥8 时 C 的工作集超过 KV 池；把缓存扩展到主机内存能否把命中率拉回理论值。", ""),
-    # Optimization sweep on workload A: each run is E5b plus exactly one change (queue_opt.sh).
+    # Optimization sweep on workload A: each run is E5b plus exactly one change (queue_par.sh, several H100s at once).
     ("O0", "o0-e5b-micro", "E5b + microbenchmark",
-     "重跑 E5b 作为这一轮的参照，同时测 prefill 随输入长度、decode 随 batch 和上下文长度的扩展曲线。", ""),
+     "重跑 E5b 作为这一轮的参照，同时测 prefill 随输入长度、decode 随 batch 和上下文长度的扩展曲线。",
+     "端到端和 E5b 相差 2–4%（并发 16 总吞吐 16.5k 对 16.2k），这就是同一配置两次运行的噪声。冷 prefill 在 2k–40k 上稳定在约 600 TFLOPS（bf16 峰值的 61%），40k 输入首 token 3.7 秒。"
+     "前缀命中很值：32k 前缀后接 5k 新 token 只要 0.55 秒，整段冷算约 3.4 秒。Decode 单请求每 token 19.5 毫秒，是只读权重下限 15.2 毫秒的 1.28 倍；批 12 时 25.7 毫秒。"
+     "批 ≥16 测不出来：服务器同时最多只跑 15 个请求，第 16 个一直排队，而 KV 只用了 14%、状态槽只用了 24%，原因在查。"),
     ("O1", "o1-e5b-ssmbf16", "E5b + --mamba-ssm-dtype bfloat16",
      "SSM 状态 fp32 → bf16：每个状态槽 148 → 约 74 MB，同样显存下槽位约翻倍（63 → 约 126），直接扩大实测的瓶颈；decode 时读写状态的流量也减半。", ""),
     ("O2", "o2-e5b-int8ckpt", "E5b + --enable-int8-mamba-checkpoint",
-     "缓存里的状态单独用 int8 存（运行中的状态不变），缓存的前缀数量约翻倍，运行中的请求不受影响。", ""),
+     "缓存里的状态单独用 int8 存（运行中的状态不变），缓存的前缀数量约翻倍，运行中的请求不受影响。",
+     "启动时显存不够（OOM）：int8 checkpoint 池默认是状态槽数的 2 倍（约 4.7 GB），不在 --mem-fraction-static 之内。改成 O2b / O2c 重跑。"),
     ("O3", "o3-e5b-fp8", "E5b + 官方 FP8 检查点（Qwen3.8-27B-FP8，128×128 分块）",
      "prefill 受 GEMM 算力限制（79%）：FP8 GEMM 理论算力翻倍；权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池；decode 读权重的下限 15 → 9 ms。", ""),
+    ("O3b", "o3b-e5b-fp8online", "E5b + --quantization fp8（加载时把 bf16 权重在线量化成 FP8）",
+     "不用等官方 FP8 检查点下载：权重按张量量化成 FP8、激活动态量化。和 O3 比，看分块 scale 与逐张量 scale 在速度上有没有差别。", ""),
     ("O4", "o4-e5b-chunk16k", "E5b + --chunked-prefill-size 16384",
      "更大的 prefill 分块（InferenceX 配方用 16384）：每块的固定开销摊得更薄；代价是 level 3 的 checkpoint 网格变粗。", ""),
     ("O5", "o5-e5b-kvfp8", "E5b + --kv-cache-dtype fp8_e4m3",
@@ -104,6 +110,15 @@ EXPERIMENTS = [
      "qwen38-fn-rubin 的 QK-norm + RoPE 融合，main 上是一个开关；只有 16 层 attention，预计收益小。", ""),
     ("O9", "o9-e5b-gdngraph", "E5b + SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND=1",
      "把 GDN prefill 放进可打断的 prefill CUDA graph，减少 kernel 启动开销（main 的环境变量）。", ""),
+    # Follow-ups (queue_extra.sh) from the first sweep and the kernel microbenchmarks.
+    ("O1b", "o1b-e5b-ssmbf16-fiprefill", "O1 + --linear-attn-prefill-backend flashinfer",
+     "kernel 测量发现：状态是 bf16 时 SGLang 让 GDN prefill 走 Triton，比 FlashInfer 慢 2.5 倍（8k 块 45 对 18 毫秒）。强制用 FlashInfer，拿回 O1 在 prefill 上的损失。", ""),
+    ("O2b", "o2b-e5b-int8ckpt64", "E5b + --enable-int8-mamba-checkpoint --int8-mamba-ckpt-size 64",
+     "O2 的修正：int8 池限制在 64 个槽（约 2.4 GB），让它放得下。", ""),
+    ("O2c", "o2c-e5b-int8ckpt-mem086", "E5b + --enable-int8-mamba-checkpoint，--mem-fraction-static 0.86",
+     "O2 的另一种修正：int8 池保持默认大小，静态池让出 4% 显存。", ""),
+    ("O7b", "o7b-e5a-mtp-replayssm", "O7 + --enable-linear-replayssm-spec",
+     "megakernel 调研的建议：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。", ""),
 ]
 
 # Experiments waiting on the user's choice of realistic workload (Pareto / cache-hit definition).
@@ -135,9 +150,10 @@ OPTIMIZATIONS = [
     ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "running", "main 上已有：--schedule-policy lpm / shortest-prefill-first。O6 测 lpm。"),
     ("qwen38-fn-rubin", "QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数", "不能", "not portable",
      "属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。"),
-    ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "现成代码不能（只支持 sm_100/103，只注册了 397B MoE 的形状）", "investigating",
-     "作用在 decode 侧；c=1 时 TPOT 约 20 ms，读一遍 bf16 权重的下限约 15 ms。sm_100/103 是代码里的限制，原理上 Hopper 可以做（wgmma 代替 tcgen05，FP8 代替 NVFP4）："
-     "正在调研移植到 H100 的工作量和收益（notes/megakernel_sm90.md）。"),
+    ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "原理上能，现成代码几乎用不上", "planned",
+     "sm_100/103 多半是声明出来的限制：GDN、注意力前后段、low-M 投影只用 sm_90 也有的指令。只有 Blackwell 能跑的是 NVFP4 MoE、tcgen05 注意力和 FP4 量化，正好我们用不到；"
+     "而我们需要的 dense MLP（权重字节的 67%）它没有，GDN 和注意力内核按 397B 在 TP8 下的形状写死。我们 decode 每步已达读权重下限的 1.28 倍（带宽利用 78%，与 Hazy 在 H100 上的 megakernel 相当），"
+     "Hopper megakernel 预计 bs=1 只快 7–12%，整体移植 60 人日以上；MTP（约 2 倍）和 FP8（1.3–1.5 倍）只需改参数，先做这两个（notes/megakernel_sm90.md）。"),
     ("sgl-nvidia-mega", "GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）",
      "能（Triton）", "not portable", "不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。"),
     ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "running",
@@ -164,8 +180,9 @@ SHORT = {
     "E5a-L2": "E5a 但 checkpoint 用 level 2", "E5a-stub": "E5a，历史按 stub 重发（AgentX 语义）",
     "E5a-HiC": "E5a + HiCache（主机内存 40 GB）",
     "O0": "E5b 重跑（带 microbenchmark）", "O1": "E5b + bf16 SSM 状态", "O2": "E5b + int8 状态 checkpoint",
-    "O3": "E5b + FP8 权重", "O4": "E5b + prefill 分块 16384", "O5": "E5b + FP8 KV", "O6": "E5b + lpm 调度",
-    "O7": "E5a + MTP 投机解码", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
+    "O3": "E5b + FP8 权重", "O3b": "E5b + 在线 FP8 量化", "O4": "E5b + prefill 分块 16384", "O5": "E5b + FP8 KV", "O6": "E5b + lpm 调度",
+    "O7": "E5a + MTP 投机解码", "O1b": "O1 + FlashInfer GDN prefill", "O2b": "E5b + int8 checkpoint（64 槽）",
+    "O2c": "E5b + int8 checkpoint（显存 0.86）", "O7b": "O7 + ReplaySSM", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
 }
 
 # Runs on workloads B/C/D: label -> (config id shared with workload A, so colors match across workloads).
@@ -182,7 +199,7 @@ def runs_rows() -> list[dict]:
     rows = []
     order = {e[1]: i for i, e in enumerate(EXPERIMENTS)}
     for p in sorted(glob.glob(os.path.join(ROOT, "results", "raw", "*.json")), key=lambda p: order.get(os.path.basename(p)[:-5], 99)):
-        if os.path.basename(p).startswith(("h200-", "prof-")):  # not an H100 throughput sweep
+        if os.path.basename(p).startswith(("h200-", "prof-", "kernels-")):  # not an H100 throughput sweep
             continue
         r = json.load(open(p))
         exp = next((e for e in EXPERIMENTS if e[1] == r["label"]), None)
@@ -211,6 +228,72 @@ def runs_rows() -> list[dict]:
             row["ideal_hit"] = round(s["ideal_cache_hit_rate"], 3)
             rows.append(row)
     return rows
+
+
+def micro_rows() -> list[dict]:
+    """Server-level microbenchmarks (bench --micro): one row per measured point, long format."""
+    rows = []
+    for p in sorted(glob.glob(os.path.join(ROOT, "results", "raw", "*.json"))):
+        r = json.load(open(p))
+        m = r.get("micro")
+        if not m or os.path.basename(p).startswith(("h200-", "prof-", "kernels-")):
+            continue
+        exp = next((e for e in EXPERIMENTS if e[1] == r["label"]), None)
+        run = exp[0] if exp else r["label"]
+        base = {"run": run, "name": SHORT.get(run, r["label"]), "config": r["label"], "max_running": m.get("max_running")}
+        for x in m.get("prefill_cold", []):
+            rows.append({**base, "kind": "prefill_cold", "x": x["input_len"], "ctx": x["input_len"], "wall_s": round(x["wall_s"], 4),
+                         "tok_per_s": round(x["tok_per_s"], 1), "tflops": round(x["tflops"], 1), "mfu": round(x["mfu_bf16"], 4)})
+        for x in m.get("prefill_cached", []):
+            rows.append({**base, "kind": "prefill_cached", "x": x["prefix"], "ctx": x["prefix"] + x["suffix"], "wall_s": round(x["wall_s"], 4),
+                         "tok_per_s": round(x["suffix"] / x["wall_s"], 1), "cached_tokens": max(c or 0 for c in x["cached_tokens"])})
+        for x in m.get("decode", []):
+            if "error" in x or x.get("tpot_steady_ms") is None:
+                continue
+            rows.append({**base, "kind": "decode", "x": x["batch"], "ctx": x["ctx"], "tpot_ms": round(x["tpot_steady_ms"], 3),
+                         "decode_tok_per_s": round(x["decode_tok_per_s"], 1), "achieved_batch": x.get("achieved_batch", x["batch"])})
+    cols = ["run", "name", "config", "max_running", "kind", "x", "ctx", "wall_s", "tok_per_s", "tflops", "mfu",
+            "cached_tokens", "tpot_ms", "decode_tok_per_s", "achieved_batch"]
+    return [{c: r.get(c, "") for c in cols} for r in rows]
+
+
+def kernel_rows(label: str = "k1") -> tuple[list[dict], list[dict]]:
+    """Kernel microbenchmarks (modal_kernels.py): the GEMM roll-up by token count, and the headline A/B pairs."""
+    p = os.path.join(ROOT, "results", "raw", f"kernels-{label}.json")
+    if not os.path.exists(p):
+        return [], []
+    s = json.load(open(p))["sections"]
+    gemm = [{"m": r["M"], "bf16_ms": round(r["bf16_ms"], 3), "fp8_ms": round(r["fp8_ms"], 3),
+             "fp8_gemm_only_ms": round(r["fp8_gemm_only_ms"], 3), "act_quant_ms": round(r["act_quant_ms"], 3),
+             "speedup": round(r["speedup_fp8"], 3)} for r in s["gemm"]["info"]["rollup"]]
+
+    def pick(sec, **kw):
+        return next(r for r in s[sec]["records"] if all(r.get(k) == v for k, v in kw.items()))
+
+    roll = {r["M"]: r for r in s["gemm"]["info"]["rollup"]}
+    g8 = lambda impl, dt: pick("gdn", kind="prefill", T=8192, impl=impl, state_dtype=dt, ckpt_every=0)["model_ms_48_layers"]
+    gd = lambda dt: pick("gdn", kind="decode", B=16, state_dtype=dt)["model_ms_48_layers"]
+    ax = lambda kv: pick("attn", kind="extend", q_len=8192, prefix=32768, kv_dtype=kv)["model_ms_16_layers"]
+    ad = lambda kv: pick("attn", kind="decode", ctx=20480, B=16, kv_dtype=kv, pages="contig")["model_ms_16_layers"]
+    mc = lambda m: pick("mem", kind="mamba_slot_copy", state_dtype="float32", n_slots=1, method=m)["ms"]
+    cmp_ = [
+        ("线性层（整模型一次前向）", "decode，1 个 token", "bf16", roll[1]["bf16_ms"], "FP8（DeepGEMM，128×128 分块）", roll[1]["fp8_ms"],
+         "O3 的上限：decode 每步读权重的时间降到约 62%；激活量化本身占 FP8 时间的 11%。"),
+        ("线性层（整模型一次前向）", "prefill，8192 token 一块", "bf16", roll[8192]["bf16_ms"], "FP8（DeepGEMM）", roll[8192]["fp8_ms"],
+         "bf16 已到峰值的 80%（790 TFLOPS），FP8 约 1250–1380 TFLOPS；prefill 主要时间在这里。"),
+        ("GDN prefill（48 层）", "8192 token", "Triton（bf16 状态时 SGLang 的选择）", g8("triton", "bfloat16"), "FlashInfer，bf16 状态", g8("flashinfer", "bfloat16"),
+         "O1 的隐藏代价：SGLang 只在 fp32 状态时选 FlashInfer。FlashInfer 用 bf16 状态在 H100 上能跑、速度不变，改选择逻辑即可。"),
+        ("GDN decode（48 层）", "批 16", "fp32 状态", gd("float32"), "bf16 状态", gd("bfloat16"), "状态读写减半，但只占每步约 2 毫秒。"),
+        ("全注意力 extend（16 层）", "8192 个新 token 接 32k 前缀", "bf16 KV", ax("bf16"), "FP8 KV（e4m3）", ax("fp8_e4m3"),
+         "FA3 的 FP8 KV 路径只有约 410 TFLOPS（bf16 约 700）：FP8 KV 省显存，但长前缀的 prefill 变慢。"),
+        ("全注意力 decode（16 层）", "上下文 20k，批 16", "bf16 KV", ad("bf16"), "FP8 KV（e4m3）", ad("fp8_e4m3"),
+         "FP8 KV 只读一半字节，但带宽只有 1.3 TB/s（bf16 2.9 TB/s），所以并不更快。"),
+        ("Mamba 状态槽拷贝（fp32，1 个槽 151 MB）", "缓存/取回 checkpoint", "SGLang 现在的索引拷贝", mc("sglang_index"), "按槽切片直接拷贝", mc("slice_copy"),
+         "索引拷贝只有 824 GB/s；改成切片拷贝到 2.4 TB/s。每次存或取一个状态 checkpoint 都要拷一次。"),
+    ]
+    cmp_rows = [{"kernel": k, "case": c, "a": a, "a_ms": round(am, 3), "b": b, "b_ms": round(bm, 3), "speedup": round(am / bm, 2), "note": n}
+                for k, c, a, am, b, bm, n in cmp_]
+    return gemm, cmp_rows
 
 
 def modal_json(args: list[str]):
@@ -278,10 +361,20 @@ def write_csv(name: str, rows: list[dict]) -> None:
 if __name__ == "__main__":
     runs = runs_rows()
     write_csv("runs.csv", runs)
+    micro = micro_rows()
+    if micro:
+        write_csv("micro.csv", micro)
+    kgemm, kcmp = kernel_rows()
+    if kgemm:
+        write_csv("kernel_gemm.csv", kgemm)
+        write_csv("kernel_cmp.csv", kcmp)
     import re
 
-    queue = re.findall(r"^run (\S+)", open(os.path.join(ROOT, "wt", "queue_opt.sh")).read(), re.M)
-    pending = [q for q in queue if not os.path.exists(os.path.join(ROOT, "results", "raw", f"{q}.json"))]
+    queue = [q for f in ("queue_par.sh", "queue_extra.sh")
+             for q in re.findall(r"^launch (\S+)", open(os.path.join(ROOT, "wt", f)).read(), re.M)]
+    # runs in flight right now: their `modal run` CLI is alive on this machine (several H100s at once)
+    live = subprocess.run(["pgrep", "-fl", "modal run modal_bench.py::bench"], capture_output=True, text=True).stdout
+    in_flight = set(re.findall(r"--label (\S+)", live))
 
     def status(label: str) -> str:
         p = os.path.join(ROOT, "results", "raw", f"{label}.json")
@@ -289,8 +382,10 @@ if __name__ == "__main__":
             return "failed" if "error" in json.load(open(p)) else "done"
         if label in DEFERRED:
             return "deferred"
-        if label in pending:
-            return "running" if label == pending[0] else "queued"
+        if label in in_flight:
+            return "running"
+        if label in queue:
+            return "queued"
         return "planned"
 
     write_csv("experiments.csv", [

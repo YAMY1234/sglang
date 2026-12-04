@@ -1,0 +1,8 @@
+kernel,case,a,a_ms,b,b_ms,speedup,note
+线性层（整模型一次前向）,decode，1 个 token,bf16,21.543,FP8（DeepGEMM，128×128 分块）,13.372,1.61,O3 的上限：decode 每步读权重的时间降到约 62%；激活量化本身占 FP8 时间的 11%。
+线性层（整模型一次前向）,prefill，8192 token 一块,bf16,505.99,FP8（DeepGEMM）,303.196,1.67,bf16 已到峰值的 80%（790 TFLOPS），FP8 约 1250–1380 TFLOPS；prefill 主要时间在这里。
+GDN prefill（48 层）,8192 token,Triton（bf16 状态时 SGLang 的选择）,45.427,FlashInfer，bf16 状态,18.371,2.47,O1 的隐藏代价：SGLang 只在 fp32 状态时选 FlashInfer。FlashInfer 用 bf16 状态在 H100 上能跑、速度不变，改选择逻辑即可。
+GDN decode（48 层）,批 16,fp32 状态,1.987,bf16 状态,1.216,1.63,状态读写减半，但只占每步约 2 毫秒。
+全注意力 extend（16 层）,8192 个新 token 接 32k 前缀,bf16 KV,170.241,FP8 KV（e4m3）,285.656,0.6,FA3 的 FP8 KV 路径只有约 410 TFLOPS（bf16 约 700）：FP8 KV 省显存，但长前缀的 prefill 变慢。
+全注意力 decode（16 层）,上下文 20k，批 16,bf16 KV,7.361,FP8 KV（e4m3）,8.077,0.91,FP8 KV 只读一半字节，但带宽只有 1.3 TB/s（bf16 2.9 TB/s），所以并不更快。
+Mamba 状态槽拷贝（fp32，1 个槽 151 MB）,缓存/取回 checkpoint,SGLang 现在的索引拷贝,0.366,按槽切片直接拷贝,0.128,2.86,索引拷贝只有 824 GB/s；改成切片拷贝到 2.4 TB/s。每次存或取一个状态 checkpoint 都要拷一次。

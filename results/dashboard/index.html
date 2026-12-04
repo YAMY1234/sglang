@@ -32,6 +32,8 @@
   .qt .legend button[aria-pressed="false"] { color: var(--color-fg-muted); opacity: 0.6; }
   .qt .legend button[aria-pressed="false"] svg line { stroke: var(--color-fg-muted) !important; }
   .qt .legend svg { width: 18px; height: 8px; overflow: visible; }
+  .qt #kernels td { min-width: 6em; }
+  .qt #kernels td:last-child { min-width: 22em; }
   .qt .tbl-wrap { overflow-x: auto; }
   .qt table { border-collapse: collapse; width: 100%; font-size: var(--cds-font-size-caption); }
   .qt th, .qt td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--color-border-line); }
@@ -138,6 +140,61 @@
     <p class="sub">负载和配置的开关与上面同步。命中率视图里的虚线是该负载的理想命中率（无限缓存时）。</p>
   </section>
 
+  <section id="micro" class="card">
+    <h2>Microbenchmark：把端到端拆开，单独量 prefill 和 decode</h2>
+    <p class="sub">每次测量前清空缓存；输入是真实文本的 token，贪心解码、忽略 EOS，长度精确。冷启动 prefill 只发一个请求；decode 先缓存一段共享前缀，再同时发出一批请求，取它们同时在 decode 的稳态区间。点击图例打开或隐藏配置。</p>
+    <div class="legend" data-draw="micro-legend" data-source="micro"></div>
+    <div class="pair">
+      <div class="pane">
+        <h3>冷启动 prefill：单个请求能用到多少算力</h3>
+        <div class="chart short" data-draw="micro-prefill" data-source="micro"></div>
+        <p class="sub">FLOPs = 线性层 2 × 24.35B × 输入长度，加 16 层全注意力的 QKᵀ 和 PV；除以首 token 的墙钟时间（含 HTTP 和调度）。FP8 权重的峰值是 bf16 的两倍（1979）。</p>
+      </div>
+      <div class="pane">
+        <div class="row">
+          <h3>Decode：批越大，每个 token 慢多少</h3>
+          <div class="controls">
+            <select class="dash-select qt-dmetric" aria-label="decode 指标"><option value="tpot_ms">每 token 耗时</option><option value="decode_tok_per_s">合计吞吐</option></select>
+            上下文 <select class="dash-select qt-dctx" aria-label="上下文长度"><option value="20000">20k</option><option value="2048">2k</option><option value="40000">40k</option></select>
+          </div>
+        </div>
+        <div class="chart short" data-draw="micro-decode" data-source="micro"></div>
+        <p class="sub">虚线是每步把权重读一遍的耗时下限（3.35 TB/s）：bf16 的 51 GB 约 15.2 毫秒，FP8 约 9.2 毫秒。空心点表示服务器没让这么多请求同时 decode，数值按实际同时运行的那一段算，悬停可见实际批大小。</p>
+      </div>
+    </div>
+    <div class="pane" style="margin-top: var(--cds-gap-md)">
+      <h3>前缀命中省下多少：在已缓存的前缀后面接 5000 个新 token</h3>
+      <div class="chart short" data-draw="micro-cached" data-source="micro"></div>
+      <p class="sub">实线：前缀命中，只算新的 5000 个 token 时的首 token 延迟。同色虚线：不命中、整段（前缀 + 5000）冷算的耗时，由上面同一配置的冷启动曲线插值得到。</p>
+    </div>
+  </section>
+
+  <section id="kernels" class="card">
+    <h2>Kernel microbenchmark：单独量每个算子</h2>
+    <p class="sub">在和服务相同的镜像、同一种 H100 上，按本模型的真实形状单独给每个算子计时：CUDA event 计时，每次前清空 L2，取 20 次以上的中位数。孤立测量没有 kernel 之间的流水，绝对值比服务里略高；这里用来比较同一个算子的两种实现。</p>
+    <div class="pane" style="margin-top: var(--cds-gap-md)">
+      <h3>FP8 权重能让线性层快多少：随一次处理的 token 数变化</h3>
+      <div class="chart short" data-draw="kernel-gemm" data-source="kernel_gemm"></div>
+      <p class="sub">整模型一次前向里全部线性层（48 层 GDN、16 层注意力、64 层 MLP，不含 lm_head）的 bf16 耗时 ÷ FP8 耗时。FP8 走 SGLang 在 H100 上的实际路径：每 128 个元素一组量化激活，再调 DeepGEMM。上限是 2 倍：FP8 算力翻倍，权重字节减半。</p>
+    </div>
+    <h3>关键对比：现在的实现和替代实现</h3>
+    <div class="tbl-wrap">
+      <table data-source="kernel_cmp" data-row-key="kernel,case">
+        <thead><tr><th data-field="kernel">算子</th><th data-field="case">场景</th><th data-field="a">现在</th><th data-field="a_ms" class="num">毫秒</th><th data-field="b">替代</th><th data-field="b_ms" class="num">毫秒</th><th data-field="speedup" class="num">快几倍</th><th data-field="note">含义</th></tr></thead>
+        <tbody data-draw="kcmp-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="ablation" class="card">
+    <div class="row">
+      <h2>逐项优化：每次只改一处，和 O0 比</h2>
+      <select class="dash-select qt-abl" aria-label="对比指标"></select>
+    </div>
+    <div class="chart" style="min-height: 120px" data-draw="ablation" data-source="runs"></div>
+    <p class="sub">负载 A。O0 是 E5b 在这一轮的复测；O7（MTP）建在 E5a 上，所以和 E5a 比。向右 = 更好：吞吐和命中率越高越好；延迟越低越好，按“参照值 ÷ 新值 − 1”算。灰带是同一配置两次运行的差异（O0 与 E5b 相差 2–4%），落在带内的变化不算数。还没跑完的项不显示。</p>
+  </section>
+
   <section id="experiments" class="card">
     <h2>实验记录</h2>
     <div class="tbl-wrap">
@@ -240,8 +297,11 @@
     },
     // Color follows the experiment, never its rank: a fixed dash.colors slot per config.
     // The two references (main defaults, cache off) are muted context; cache-off is dashed.
-    // E1/E2/E4/E5a1/E5a2 exist only on workload A and the last three configs only on B/C, so they can share slots.
-    SLOT: { E3: 0, E5a: 1, E5b: 2, E1: 3, E2: 4, E4: 5, E5a1: 6, E5a2: 7, 'E5a-L2': 3, 'E5a-HiC': 4, 'E5a-stub': 5 },
+    // The superseded steps (E1/E2/E4/E5a1/E5a2) went muted to free slots for the O-series ablation (workload A only);
+    // the B/C-only configs share those slots. O0 is E5b re-measured, so it keeps E5b's color. Slots go to the runs
+    // that also have microbenchmarks (the micro charts); O1b/O7b borrow E3/E5a's slots (those two have no micro data).
+    // O2/O5/O6/O8/O9 show only in the ablation bars.
+    SLOT: { E3: 0, E5a: 1, E5b: 2, 'E5a-L2': 3, 'E5a-HiC': 4, 'E5a-stub': 5, O0: 2, O1: 3, O3b: 4, O3: 5, O4: 6, O7: 7, O1b: 0, O7b: 1 },
     ON: new Set(['E0', 'E0r', 'E3', 'E5a', 'E5b', 'E5a-L2', 'E5a-HiC', 'E5a-stub']),
     WL: 'A',
     R: { 1: 3.5, 4: 4.5, 8: 5.5, 16: 6.5 },
@@ -608,6 +668,235 @@
       .on('pointerleave', () => { tip.hidden = true; });
   });
 
+  // ---- Microbenchmarks (micro.csv, long format: one row per measured point) ----
+  QT.MON = null;  // configs shown in the micro charts: all of them once the data arrives, then the legend's choice
+  function microRuns(d) {
+    const seen = new Map();
+    for (const r of d.data) if (!seen.has(r.run)) seen.set(r.run, r.name || r.config);
+    if (!QT.MON) QT.MON = new Set(seen.keys());
+    return seen;
+  }
+  function notReady(el, d, what) {
+    el.classList.toggle('dash-skeleton', d.status === 'loading');
+    if (d.status === 'error') { el.textContent = `${what}加载失败。`; return true; }
+    if (d.status !== 'ok') { el.replaceChildren(); return true; }
+    return false;
+  }
+  function note(el, text) { const p = document.createElement('p'); p.className = 'sub'; p.textContent = text; el.replaceChildren(p); }
+  const kTok = (v) => (v ? `${v / 1024}k` : '0');
+  const f2 = d3.format('.2f');
+
+  // One y axis, one line per config (plus optional same-color dashed comparison lines), hover on every point.
+  function lineChart(el, o) {
+    el.replaceChildren();
+    if (!o.rows.length) { note(el, '没有打开的配置：点上方图例选择。'); return; }
+    const W = el.clientWidth || 560, H = o.H || 300;
+    const all = [...o.rows, ...(o.ghost || [])];
+    const top = d3.max([...all.map((p) => p.y), ...(o.refs || []).map((r) => r.y)]);
+    const y = d3.scaleLinear().domain([0, top * 1.08]).nice();
+    const xd = o.xLog ? d3.extent(all, (p) => p.x) : [0, d3.max(all, (p) => p.x)];
+    if (xd[0] === xd[1]) xd[1] = xd[0] * 2 || 1;
+    const x = (o.xLog ? d3.scaleLog().base(2) : d3.scaleLinear()).domain(xd);
+    const yTicks = y.ticks(5);
+    const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img').attr('aria-label', o.aria);
+    const probe = svg.append('g');
+    const widest = d3.max(yTicks, (t) => { const n = probe.append('text').text(o.yFmt(t)); const w = n.node().getComputedTextLength(); n.remove(); return w; }) || 30;
+    const m = { t: 26, r: 18, b: 40, l: Math.ceil(widest) + 12 };
+    y.range([H - m.b, m.t]);
+    x.range([m.l + 10, W - m.r - 10]);
+    const xTicks = (o.xTicks || x.ticks(5)).filter((t) => t >= xd[0] && t <= xd[1]);
+    svg.append('g').selectAll('line').data(yTicks).join('line')
+      .attr('x1', m.l).attr('x2', W - m.r).attr('y1', y).attr('y2', y).style('stroke', 'var(--cds-chart-grid)');
+    svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', H - m.b).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-axis)');
+    svg.append('g').selectAll('text').data(yTicks).join('text')
+      .attr('x', m.l - 8).attr('y', (t) => y(t) + 4).attr('text-anchor', 'end').style('font-variant-numeric', 'tabular-nums').text(o.yFmt);
+    svg.append('g').selectAll('text').data(xTicks).join('text')
+      .attr('x', x).attr('y', H - m.b + 16).attr('text-anchor', 'middle').style('font-variant-numeric', 'tabular-nums').text(o.xFmt);
+    svg.append('text').attr('x', m.l).attr('y', 12).text(`↑ ${o.yLabel}`);
+    svg.append('text').attr('x', W - m.r).attr('y', H - 4).attr('text-anchor', 'end').text(o.xLabel);
+    for (const r of o.refs || []) {
+      svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', y(r.y)).attr('y2', y(r.y))
+        .style('stroke', 'var(--cds-chart-reference)').style('stroke-dasharray', '4 4');
+      svg.append('text').attr('x', W - m.r).attr('y', y(r.y) - 5).attr('text-anchor', 'end').text(r.label);
+    }
+    const line = d3.line().x((p) => x(p.x)).y((p) => y(p.y));
+    for (const [run, ps] of d3.group(o.ghost || [], (p) => p.run)) {
+      ps.sort((a, c) => a.x - c.x);
+      svg.append('path').attr('d', line(ps)).style('fill', 'none').style('stroke', QT.color(run)).style('stroke-width', 1.5).style('stroke-dasharray', '5 4');
+    }
+    for (const [run, ps] of d3.group(o.rows, (p) => p.run)) {
+      ps.sort((a, c) => a.x - c.x);
+      svg.append('path').attr('d', line(ps)).style('fill', 'none').style('stroke', QT.color(run)).style('stroke-width', 2)
+        .style('stroke-dasharray', QT.dashed(run) ? '5 4' : null).style('stroke-linejoin', 'round');
+    }
+    svg.append('g').selectAll('circle').data(o.rows).join('circle')
+      .attr('cx', (p) => x(p.x)).attr('cy', (p) => y(p.y)).attr('r', 4)
+      .style('fill', (p) => (p.hollow ? 'var(--color-panel)' : QT.color(p.run)))
+      .style('stroke', (p) => (p.hollow ? QT.color(p.run) : 'var(--color-panel)')).style('stroke-width', 2);
+    const tip = document.createElement('div');
+    tip.className = 'tip'; tip.hidden = true;
+    el.appendChild(tip);
+    svg.append('g').selectAll('circle').data(o.rows).join('circle')
+      .attr('cx', (p) => x(p.x)).attr('cy', (p) => y(p.y)).attr('r', 12).style('fill', 'transparent')
+      .on('pointerenter pointermove', (ev, p) => showTip(el, tip, ev, o.tip(p)))
+      .on('pointerleave', () => { tip.hidden = true; });
+  }
+
+  const MICRO = ['micro-legend', 'micro-prefill', 'micro-decode', 'micro-cached'];
+  dash.draw('micro-legend', (el) => {
+    const d = dash.data('micro');
+    if (d.status !== 'ok') { el.replaceChildren(); return; }
+    el.replaceChildren(...Array.from(microRuns(d), ([run, name]) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(QT.MON.has(run)));
+      btn.append(swatch(run), document.createTextNode(`${run} · ${name}`));
+      btn.addEventListener('click', () => {
+        if (QT.MON.has(run)) QT.MON.delete(run); else QT.MON.add(run);
+        MICRO.forEach((id) => dash.draw(id));
+      });
+      return btn;
+    }));
+  });
+
+  dash.draw('micro-prefill', (el) => {
+    const d = dash.data('micro');
+    if (notReady(el, d, 'Microbenchmark 数据')) return;
+    microRuns(d);
+    const rows = d.data.filter((r) => r.kind === 'prefill_cold' && QT.MON.has(r.run)).map((r) => ({ run: r.run, x: +r.x, y: +r.tflops, r }));
+    lineChart(el, {
+      rows, xLog: true, xTicks: [1024, 2048, 4096, 8192, 16384, 32768], xFmt: kTok, yFmt: d3.format('.0f'),
+      yLabel: '实测 TFLOPS', xLabel: '输入长度（token，对数刻度）', refs: [{ y: 989, label: 'H100 bf16 稠密峰值 989' }],
+      aria: '冷启动 prefill 的实测 TFLOPS 随输入长度的变化，虚线为 bf16 稠密峰值',
+      tip: (p) => [`${p.run} · ${p.r.name}`, `输入 ${d3.format(',')(p.x)} token，首 token ${f2(+p.r.wall_s)} 秒`,
+        `${QT.int(+p.r.tok_per_s)} token/s · ${QT.int(p.y)} TFLOPS（bf16 峰值的 ${QT.pct(+p.r.mfu)}）`],
+    });
+  });
+
+  dash.draw('micro-decode', (el) => {
+    const d = dash.data('micro');
+    if (notReady(el, d, 'Microbenchmark 数据')) return;
+    microRuns(d);
+    const ctx = +(document.querySelector('select.qt-dctx')?.value || 20000);
+    const key = document.querySelector('select.qt-dmetric')?.value || 'tpot_ms';
+    const tpot = key === 'tpot_ms';
+    const rows = d.data.filter((r) => r.kind === 'decode' && +r.ctx === ctx && QT.MON.has(r.run) && r[key] !== '')
+      .map((r) => ({ run: r.run, x: +r.x, y: +r[key], hollow: r.achieved_batch !== '' && +r.achieved_batch < +r.x, r }));
+    lineChart(el, {
+      rows, xLog: true, xTicks: [1, 2, 4, 8, 16, 32, 64, 128], xFmt: String, yFmt: tpot ? d3.format('.0f') : QT.tok,
+      yLabel: tpot ? '每个输出 token 耗时（毫秒）' : '合计 decode 吞吐（token/s）', xLabel: '同时 decode 的请求数（对数刻度）',
+      refs: tpot ? [{ y: 15.2, label: 'bf16 权重读一遍 15.2' }, { y: 9.2, label: 'FP8 权重读一遍 9.2' }] : [],
+      aria: `上下文 ${ctx} token 时 decode 的${tpot ? '每 token 耗时' : '合计吞吐'}随批大小的变化`,
+      tip: (p) => [`${p.run} · ${p.r.name}`,
+        `批 ${p.x}${p.hollow ? `（实际同时运行 ${p.r.achieved_batch}）` : ''} · 上下文 ${d3.format(',')(ctx)} token`,
+        `每 token ${f2(+p.r.tpot_ms)} 毫秒 · 合计 ${QT.int(+p.r.decode_tok_per_s)} token/s`,
+        `服务器同时运行上限 ${p.r.max_running}`],
+    });
+  });
+
+  dash.draw('micro-cached', (el) => {
+    const d = dash.data('micro');
+    if (notReady(el, d, 'Microbenchmark 数据')) return;
+    microRuns(d);
+    const cold = d3.group(d.data.filter((r) => r.kind === 'prefill_cold'), (r) => r.run);
+    const coldAt = (run, L) => {  // linear interpolation on this config's cold-prefill curve
+      const c = (cold.get(run) || []).map((r) => [+r.x, +r.wall_s]).sort((a, b) => a[0] - b[0]);
+      if (c.length < 2) return null;
+      let i = c.findIndex(([len]) => len >= L);
+      if (i < 1) i = i === 0 ? 1 : c.length - 1;
+      const [x0, y0] = c[i - 1], [x1, y1] = c[i];
+      return y0 + (y1 - y0) * (L - x0) / (x1 - x0);
+    };
+    const rows = d.data.filter((r) => r.kind === 'prefill_cached' && QT.MON.has(r.run))
+      .map((r) => ({ run: r.run, x: +r.x, y: +r.wall_s, cold: coldAt(r.run, +r.ctx), r }));
+    lineChart(el, {
+      rows, ghost: rows.filter((p) => p.cold != null).map((p) => ({ run: p.run, x: p.x, y: p.cold })),
+      xTicks: [0, 8192, 16384, 24576, 32768], xFmt: kTok, yFmt: d3.format('.1f'), H: 280,
+      yLabel: '首 token 延迟（秒）', xLabel: '已缓存的前缀长度（token）',
+      aria: '在不同长度的已缓存前缀后接 5000 个新 token 的首 token 延迟，虚线为不命中时整段冷算的耗时',
+      tip: (p) => [`${p.run} · ${p.r.name}`, `前缀 ${d3.format(',')(p.x)} token 已缓存（命中 ${d3.format(',')(+p.r.cached_tokens || 0)}），再算 5000 个`,
+        `首 token ${f2(p.y)} 秒${p.cold != null && p.x ? ` · 整段冷算约 ${f2(p.cold)} 秒，快 ${d3.format('.1f')(p.cold / p.y)} 倍` : ''}`],
+    });
+  });
+
+  // ---- Ablation: each O-run against its reference, on workload A ----
+  QT.ABL = {
+    total_tok_per_s_gpu: { c: 16, label: '并发 16 · 总吞吐', up: true, unit: 'token/s/GPU', fmt: QT.int },
+    new_tok_per_s_gpu: { c: 16, label: '并发 16 · New token 吞吐', up: true, unit: 'token/s/GPU', fmt: QT.int },
+    output_tok_per_s_gpu: { c: 16, label: '并发 16 · 输出吞吐', up: true, unit: 'token/s/GPU', fmt: QT.int },
+    cache_hit: { c: 16, label: '并发 16 · 缓存命中率', up: true, pp: true, unit: '', fmt: d3.format('.1%') },
+    ttft_p50_s: { c: 16, label: '并发 16 · TTFT P50', up: false, unit: '秒', fmt: f2 },
+    e2e_p99_s: { c: 16, label: '并发 16 · E2E P99', up: false, unit: '秒', fmt: d3.format('.1f') },
+    tpot_p50_ms: { c: 1, label: '并发 1 · TPOT P50', up: false, unit: '毫秒', fmt: d3.format('.1f') },
+  };
+  QT.ABL_REF = { O7: 'E5a' };
+  document.querySelectorAll('select.qt-abl').forEach((s) => {
+    for (const [k, v] of Object.entries(QT.ABL)) { const o = document.createElement('option'); o.value = k; o.textContent = v.label; s.appendChild(o); }
+    s.addEventListener('change', () => dash.draw('ablation'));
+  });
+  document.querySelectorAll('select.qt-dctx, select.qt-dmetric').forEach((s) => s.addEventListener('change', () => dash.draw('micro-decode')));
+
+  dash.draw('ablation', (el) => {
+    const d = dash.data('runs');
+    if (notReady(el, d, '实验结果')) return;
+    const key = document.querySelector('select.qt-abl')?.value || 'total_tok_per_s_gpu';
+    const M = QT.ABL[key];
+    const at = (run) => d.data.find((r) => r.run === run && QT.wl(r) === 'A' && +r.concurrency === M.c);
+    const bars = [];
+    for (const run of new Set(d.data.map((r) => r.run))) {
+      if (!/^O[1-9]/.test(run)) continue;
+      const refRun = QT.ABL_REF[run] || 'O0';
+      const r = at(run), ref = at(refRun);
+      if (!r || !ref) continue;
+      const v = +r[key], v0 = +ref[key];
+      const gain = M.pp ? (v - v0) * 100 : M.up ? (v / v0 - 1) * 100 : (v0 / v - 1) * 100;
+      bars.push({ run, name: r.name, refRun, v, v0, gain });
+    }
+    el.replaceChildren();
+    if (!bars.length) { note(el, '还没有跑完的单项优化：O1 起会陆续出现在这里。'); return; }
+    bars.sort((a, c) => parseInt(a.run.slice(1), 10) - parseInt(c.run.slice(1), 10) || a.run.localeCompare(c.run));
+    const noise = M.pp ? 1 : 4;
+    const unit = M.pp ? ' 个百分点' : '%';
+    const sign = (g) => `${g > 0 ? '+' : g < 0 ? '−' : ''}${d3.format('.1f')(Math.abs(g))}`;
+    const W = el.clientWidth || 600, rowH = 32, H = bars.length * rowH + 52;
+    const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img')
+      .attr('aria-label', `每个单项优化相对参照配置在${M.label}上的改善幅度`);
+    const probe = svg.append('g');
+    const labelOf = (b) => `${b.run} · ${b.name}`;
+    const widest = d3.max(bars, (b) => { const n = probe.append('text').text(labelOf(b)); const w = n.node().getComputedTextLength(); n.remove(); return w; }) || 120;
+    const m = { t: 22, r: 70, b: 30, l: Math.min(Math.ceil(widest) + 14, W * 0.45) };
+    const lo = Math.min(-noise * 1.5, d3.min(bars, (b) => b.gain)), hi = Math.max(noise * 1.5, d3.max(bars, (b) => b.gain));
+    const x = d3.scaleLinear().domain([lo, hi]).nice().range([m.l + 40, W - m.r]);
+    const yb = (i) => m.t + i * rowH;
+    svg.append('rect').attr('x', x(-noise)).attr('width', x(noise) - x(-noise)).attr('y', m.t - 4).attr('height', bars.length * rowH)
+      .style('fill', 'var(--cds-chart-grid)').style('opacity', 0.7);
+    const xTicks = x.ticks(6);
+    svg.append('g').selectAll('line').data(xTicks).join('line')
+      .attr('x1', x).attr('x2', x).attr('y1', m.t - 4).attr('y2', H - m.b).style('stroke', (t) => (t === 0 ? 'var(--cds-chart-axis)' : 'transparent'));
+    svg.append('g').selectAll('text').data(xTicks).join('text')
+      .attr('x', x).attr('y', H - m.b + 16).attr('text-anchor', 'middle').style('font-variant-numeric', 'tabular-nums').text((t) => (t ? `${t > 0 ? '+' : '−'}${d3.format('~f')(Math.abs(t))}` : '0'));
+    svg.append('text').attr('x', W - m.r).attr('y', 12).attr('text-anchor', 'end').text(`相对参照的改善（${M.pp ? '百分点' : '%'}），向右 = 更好 →`);
+    svg.append('g').selectAll('text').data(bars).join('text')
+      .attr('x', m.l - 6).attr('y', (b, i) => yb(i) + rowH / 2 + 1).attr('text-anchor', 'end').style('fill', 'var(--color-fg)').text(labelOf);
+    const fill = (b) => (Math.abs(b.gain) <= noise ? 'var(--cds-chart-muted)' : b.gain > 0 ? 'var(--color-ok)' : 'var(--color-bad)');
+    svg.append('g').selectAll('rect').data(bars).join('rect')
+      .attr('x', (b) => x(Math.min(0, b.gain))).attr('width', (b) => Math.max(2, Math.abs(x(b.gain) - x(0))))
+      .attr('y', (b, i) => yb(i) + rowH / 2 - 8).attr('height', 14).attr('rx', 3).style('fill', fill);
+    svg.append('g').selectAll('text').data(bars).join('text')
+      .attr('x', (b) => x(b.gain) + (b.gain >= 0 ? 6 : -6)).attr('y', (b, i) => yb(i) + rowH / 2 + 3)
+      .attr('text-anchor', (b) => (b.gain >= 0 ? 'start' : 'end')).style('font-variant-numeric', 'tabular-nums').style('fill', 'var(--color-fg)')
+      .text((b) => `${sign(b.gain)}${M.pp ? '' : '%'}${Math.abs(b.gain) <= noise ? '（噪声内）' : ''}`);
+    const tip = document.createElement('div');
+    tip.className = 'tip'; tip.hidden = true;
+    el.appendChild(tip);
+    svg.append('g').selectAll('rect').data(bars).join('rect')
+      .attr('x', 0).attr('width', W).attr('y', (b, i) => yb(i)).attr('height', rowH).style('fill', 'transparent')
+      .on('pointerenter pointermove', (ev, b) => showTip(el, tip, ev, [labelOf(b),
+        `${M.label}：${b.refRun} ${M.fmt(b.v0)} → ${b.run} ${M.fmt(b.v)}${M.unit ? ' ' + M.unit : ''}`,
+        `改善 ${sign(b.gain)}${unit}${Math.abs(b.gain) <= noise ? '，在两次运行的差异范围内' : ''}`]))
+      .on('pointerleave', () => { tip.hidden = true; });
+  });
+
   function tableRows(sourceId, keyOf, cols) {
     return (tb) => {
       const d = dash.data(sourceId);
@@ -662,4 +951,21 @@
     { f: 'ttft_p50_s', cls: 'num', fmt: s1 }, { f: 'ttft_p99_s', cls: 'num', fmt: s1 },
     { f: 'e2e_p50_s', cls: 'num', fmt: s1 }, { f: 'e2e_p99_s', cls: 'num', fmt: s1 },
   ]));
+  // ---- Kernel microbenchmarks (modal_kernels.py) ----
+  dash.draw('kernel-gemm', (el) => {
+    const d = dash.data('kernel_gemm');
+    if (notReady(el, d, 'Kernel 数据')) return;
+    const rows = d.data.map((r) => ({ run: 'O3', x: +r.m, y: +r.speedup, r }));
+    lineChart(el, {
+      rows, xLog: true, xTicks: [1, 4, 16, 64, 256, 1024, 4096, 16384], xFmt: (v) => (v >= 1024 ? `${v / 1024}k` : String(v)),
+      yFmt: (v) => `${d3.format('.1f')(v)}×`, yLabel: 'FP8 相对 bf16 快几倍', xLabel: '一次前向处理的 token 数（对数刻度）',
+      refs: [{ y: 2, label: '上限 2×' }, { y: 1, label: '持平' }],
+      aria: '全模型线性层 FP8 相对 bf16 的加速倍数随一次处理的 token 数的变化',
+      tip: (p) => [`一次处理 ${d3.format(',')(p.x)} 个 token`, `bf16 ${f2(+p.r.bf16_ms)} 毫秒 → FP8 ${f2(+p.r.fp8_ms)} 毫秒（其中激活量化 ${f2(+p.r.act_quant_ms)}）`,
+        `快 ${d3.format('.2f')(p.y)} 倍`],
+    });
+  });
+  dash.draw('kcmp-rows', tableRows('kernel_cmp', (r) => enc(r.kernel) + ',' + enc(r.case), [
+    { f: 'kernel' }, { f: 'case' }, { f: 'a' }, { f: 'a_ms', cls: 'num', fmt: (v) => f2(+v) }, { f: 'b' }, { f: 'b_ms', cls: 'num', fmt: (v) => f2(+v) },
+    { f: 'speedup', cls: 'num', fmt: (v) => `${d3.format('.2f')(+v)}×` }, { f: 'note' }]));
 </script>
