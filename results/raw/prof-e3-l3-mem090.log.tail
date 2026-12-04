@@ -1,0 +1,53 @@
+n: 122, #cached-token: 0, full token usage: 0.00, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 7.46
+[2026-12-04 21:07:58] INFO:     127.0.0.1:21682 - "GET /health_generate HTTP/1.1" 503 Service Unavailable
+[2026-12-04 21:07:58] INFO:     127.0.0.1:30469 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 21:07:59] INFO:     127.0.0.1:16668 - "POST /freeze_gc HTTP/1.1" 200 OK
+[2026-12-04 21:07:59] The server is fired up and ready to roll!
+[2026-12-04 21:08:04 PID43] Prefill batch, #new-seq: 1, #new-token: 1, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 0.16
+[2026-12-04 21:08:05] INFO:     127.0.0.1:51970 - "GET /health_generate HTTP/1.1" 200 OK
+[2026-12-04 21:08:05] Endpoint '/get_server_info' is deprecated and will be removed in a future version. Please use '/server_info' instead.
+[2026-12-04 21:08:05] INFO:     127.0.0.1:20446 - "GET /get_server_info HTTP/1.1" 200 OK
+[2026-12-04 21:08:05 PID43] Prefill batch, #new-seq: 1, #new-token: 512, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 385.78
+[2026-12-04 21:08:05] INFO:     127.0.0.1:62652 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 21:08:05 PID43] Reset HybridReqToTokenPool
+[2026-12-04 21:08:05 PID43] Cache flushed successfully!
+[2026-12-04 21:08:05] INFO:     127.0.0.1:24504 - "POST /flush_cache HTTP/1.1" 200 OK
+[2026-12-04 21:08:05 PID43] Profiling starts. Traces will be saved to: /results/profiles/prof-e3-l3-mem090/cold (with profile id: cold)
+USDT:2026-12-04 21:08:05 43:43 SyncActivityProfilerHandler.cpp:39] profiler_start
+[2026-12-04 21:08:05] INFO:     127.0.0.1:35526 - "POST /start_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:06 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.10, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 16960, cuda graph: True, input throughput (token/s): 7381.57
+[2026-12-04 21:08:07 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.15, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 8768, cuda graph: True, input throughput (token/s): 11322.02
+[2026-12-04 21:08:08 PID43] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.15, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 576, cuda graph: True, input throughput (token/s): 17486.27
+[2026-12-04 21:08:08 PID43] Prefill batch, #new-seq: 1, #new-token: 576, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 19392.82
+[2026-12-04 21:08:08] INFO:     127.0.0.1:29843 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 21:08:08 PID43] Stop profiling...
+USDT:2026-12-04 21:08:08 43:43 SyncActivityProfilerHandler.cpp:46] profiler_stop
+[2026-12-04 21:08:14 PID43] Profiling done. Traces are saved to: /results/profiles/prof-e3-l3-mem090/cold
+[2026-12-04 21:08:14] INFO:     127.0.0.1:17210 - "POST /stop_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:18 PID43] Profiling starts. Traces will be saved to: /results/profiles/prof-e3-l3-mem090/warm (with profile id: warm)
+USDT:2026-12-04 21:08:18 43:43 SyncActivityProfilerHandler.cpp:39] profiler_start
+[2026-12-04 21:08:18] INFO:     127.0.0.1:61373 - "POST /start_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:19 PID43] Prefill batch, #new-seq: 1, #new-token: 8115, #cached-token: 16384, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 721.77
+[2026-12-04 21:08:19] INFO:     127.0.0.1:35831 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 21:08:19 PID43] Stop profiling...
+USDT:2026-12-04 21:08:19 43:43 SyncActivityProfilerHandler.cpp:46] profiler_stop
+[2026-12-04 21:08:20 PID43] Profiling done. Traces are saved to: /results/profiles/prof-e3-l3-mem090/warm
+[2026-12-04 21:08:21] INFO:     127.0.0.1:63729 - "POST /stop_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:24 PID43] Profiling starts. Traces will be saved to: /results/profiles/prof-e3-l3-mem090/decode (with profile id: decode)
+USDT:2026-12-04 21:08:24 43:43 SyncActivityProfilerHandler.cpp:39] profiler_start
+[2026-12-04 21:08:24] INFO:     127.0.0.1:22730 - "POST /start_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:24 PID43] Prefill batch, #new-seq: 1, #new-token: 4915, #cached-token: 19584, full token usage: 0.15, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 898.29
+[2026-12-04 21:08:25 PID43] Decode batch, #running-req: 1, #full token: 24540, full token usage: 0.15, mamba num: 4, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 0.91, #queue-req: 0
+[2026-12-04 21:08:26] INFO:     127.0.0.1:62873 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-04 21:08:26 PID43] Stop profiling...
+USDT:2026-12-04 21:08:26 43:43 SyncActivityProfilerHandler.cpp:46] profiler_stop
+[2026-12-04 21:08:33 PID43] Profiling done. Traces are saved to: /results/profiles/prof-e3-l3-mem090/decode
+[2026-12-04 21:08:33] INFO:     127.0.0.1:37398 - "POST /stop_profile HTTP/1.1" 200 OK
+[2026-12-04 21:08:38] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-12-04 21:08:39] Gracefully exiting... Remaining number of requests 0. Remaining requests remaining_rids=[].
+[2026-12-04 21:08:40] kill_process_tree called: parent_pid=8, include_parent=False, pid=8
+[2026-12-04 21:08:40] INFO:     Shutting down
+[2026-12-04 21:08:40] INFO:     Waiting for application shutdown.
+[2026-12-04 21:08:40] INFO:     Application shutdown complete.
+[2026-12-04 21:08:40] INFO:     Finished server process [8]
+[2026-12-04 21:08:40] kill_process_tree called: parent_pid=8, include_parent=False, pid=8

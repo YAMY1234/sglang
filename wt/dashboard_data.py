@@ -50,20 +50,36 @@ EXPERIMENTS = [
      "用 main 自带的两个开关（来自 Qwen3.8-Flash-Next 单卡推荐配置）把每个运行中请求占的状态槽从 5 降到 3，缓存的状态不再被挤掉，c=16 的命中率和吞吐应该上升。",
      "第一次运行的结果作废：Modal 把 gpu=\"H100\" 自动换成了 H200（141 GB 显存、4.8 TB/s 带宽），日志里加载前可用显存 139 GB，"
      "状态槽 243 个、KV 64 万 token（H100 上是 63 个和 16.9 万）。之前看到的 c=1 TPOT 20.3 → 14.7 ms 正好等于两者带宽之比，decode 的 logprob 差也来自换了硬件。"
-     "现在 bench 脚本用 gpu=\"H100!\" 锁定型号，启动前用 nvidia-smi 检查，不是 H100 就直接失败；E5a 正在 H100 上重跑。"),
+     "现在 bench 脚本用 gpu=\"H100!\" 锁定型号，启动前用 nvidia-smi 检查。H100 上重跑的结果：c=16 总吞吐 15.3k token/s，只比 E3 高 6%，"
+     "命中率 60% → 62%；c=1 的 TPOT 20.3 ms 与 E3 相同；前缀探针 8/8 逐位一致。拆分见 E5a1/E5a2：增益全部来自 lazy，skip-lock 单独不起作用。"),
     ("E5a-H200", "h200-e5a-l3-mem090-skiplock-lazy", "E5a 的参数，但 Modal 实际分配了 H200",
      "（意外）同样的参数在 141 GB、4.8 TB/s 的 H200 上会怎样？",
      "不和 H100 的结果比较，也不画进图里，只作为参照：c=16 总吞吐 23.6k token/s、命中率 76%。显存够大时状态槽（243 个）和 KV（64 万 token）都不再是瓶颈，"
      "说明 H100 上剩下的差距主要是显存容量问题。"),
     ("E5a1", "e5a1-l3-mem090-lazy", "E3 + --mamba-radix-cache-strategy extra_buffer_lazy",
-     "拆分 E5a：只开 lazy（每请求 5 → 4 个槽，decode 路径改变）。", ""),
+     "拆分 E5a：只开 lazy（每请求 5 → 4 个槽）。",
+     "c=16 总吞吐 15.5k token/s（E3 的 1.07 倍），命中率 62%；c=1 的 TPOT 19.5 ms，与 E3 相同，也证实之前 14.7 ms 的 decode 加速来自 H200。"),
     ("E5a2", "e5a2-l3-mem090-skiplock", "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1",
-     "拆分 E5a：只开 skip-lock（每请求 5 → 4 个槽，decode 路径不变）。", ""),
+     "拆分 E5a：只开 skip-lock（每请求 5 → 4 个槽）。",
+     "c=16 总吞吐 14.45k token/s，与 E3 完全相同，命中率 59%：单独开 skip-lock 没有效果。几个减少每请求槽位的开关都受同一个上限约束："
+     "状态池只有 63 个槽，真正的杠杆是扩大状态池。"),
     ("E5b", "e5b-l3-mem090-lazy-skiplock-skipins", "E5a + --radix-cache-skip-decode-insert（移植的 patch）",
      "在 E5a 基础上加移植的 prefill-only 缓存：每请求 3 → 2 个槽；代价是 decode 输出不进缓存（多轮对话场景可能受影响）。",
      "c=16：总吞吐 16.2k token/s，是 E3 的 1.12 倍；命中率 60% → 67%，TTFT p50 9.35 → 7.41 s。c=1 与 E3 相同。前缀探针 8/8 逐位一致。"
      "同时运行的上限从 12 提到 29，但状态池仍只有 63 个槽，c=16 时 16×2=32 个给运行中的请求，缓存只剩约 31 个，所以命中率离 80% 还有距离。"
      "下一步要扩大状态池本身（bf16 SSM 状态或调整显存分配）。"),
+    ("C-E5b", "c-e5b-live", "负载 C（多轮 agentic，历史原样重发）+ E5b 的参数",
+     "当前最好的 H100 配置在更真实的多轮负载上表现如何；理论命中率（level 3）约 0.79。", ""),
+    ("C-E5a", "c-e5a-live", "负载 C + E5a 的参数",
+     "和 C-E5b 对比：多轮场景下 skip-decode-insert（decode 输出不进缓存）的真实代价，理论上只差 0.14 个百分点。", ""),
+    ("C-L2", "c-e5a-l2", "负载 C + E5a 但 checkpoint 用 level 2",
+     "负载 A 上 level 3 是关键（E1/E3）；在会话前缀只追加的 C 上，level 2 理论上应该和 level 3 一样好。", ""),
+    ("B-E5b", "b-e5b", "负载 B（固定前缀边界）+ E5b 的参数", "共享边界固定时各档命中率应接近 0.80。", ""),
+    ("B-L2", "b-e5a-l2", "负载 B + E5a 但 checkpoint 用 level 2", "边界固定时 level 2 应该 ≈ level 3。", ""),
+    ("C-stub", "c-e5a-stub", "负载 C，历史按 stub 重发（AgentX 回放语义）+ E5a 的参数",
+     "服务器生成的 decode token 不会被下一轮复用时，命中率和吞吐差多少。", ""),
+    ("C-HiCache", "c-e5a-hicache", "负载 C + E5a + HiCache（主机内存 40 GB，容器 128 GiB）",
+     "c≥8 时 C 的工作集超过 KV 池；把缓存扩展到主机内存能否把命中率拉回理论值。", ""),
 ]
 
 # Ideas from the side branches, judged for one H100 (SM90).
@@ -80,11 +96,14 @@ OPTIMIZATIONS = [
     ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
      "思路可以；u-cache 内核不行（依赖 tcgen05）", "tested", "main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。"),
     ("qwen38-fn-rubin", "mamba 状态存到主机内存（混合模型的 HiCache）",
-     "能", "planned", "main 上对应 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1：把缓存的状态挪出 GPU，腾出槽位。"),
+     "能", "running", "已确认在优化范围内。负载 C 在 c≥8 时工作集 26–48 万 token，远超 16.9 万的 KV 池；"
+     "排队中的 c-e5a-hicache 用 --enable-hierarchical-cache --hicache-size 40（容器内存 128 GiB）。main 上还有 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1。"),
     ("qwen38-fn-rubin", "单条长序列的 GDN prefill 上下文并行切分",
-     "思路可以；代码依赖 sm≥100 的状态池", "planned", "先做 profile：H100 上一次 25k prefill 里 GDN、attention、GEMM 各占多少时间？"),
+     "思路可以；代码依赖 sm≥100 的状态池", "not portable",
+     "profile 显示 H100 上 25k token 的冷 prefill 里 GDN 递归只占 GPU 时间的 3.2%（GEMM 79%，attention 11%），切分 GDN 收益很小。"),
     ("qwen38-fn-rubin", "GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）",
-     "大概率可以（Triton/CUDA）", "planned", "作用在 prefill 侧；移植工作量中到大。先用 profile 估算收益。"),
+     "大概率可以（Triton/CUDA）", "not portable",
+     "不值得移植：profile 显示 GDN 前段（conv、l2norm、gating、qkv 切分）只占冷 prefill GPU 时间的 2.2%，全部融合掉也只省约 2%。"),
     ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "大概率可以（Gluon）", "planned", "只有 16 层 attention，收益小。"),
     ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "planned", "main 上已有：--schedule-policy lpm / shortest-prefill-first。"),
     ("qwen38-fn-rubin", "QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数", "不能", "not portable",
@@ -92,12 +111,15 @@ OPTIMIZATIONS = [
     ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "不能（只支持 sm_100/103，只注册了 397B MoE 的形状）", "not portable",
      "作用在 decode 侧；我们的负载受 prefill 限制，c=1 时 TPOT 19.5 ms，读一遍权重的下限约 16 ms。"),
     ("sgl-nvidia-mega", "GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）",
-     "能（Triton）", "planned", "估计不到 prefill 时间的 1%；先 profile 再决定是否移植。"),
+     "能（Triton）", "not portable", "不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。"),
     ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "planned",
      "InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；要在我们的数据上测真实接受长度。"),
     ("本工作", "用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）", "能", "tested", "E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。"),
     ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能", "next",
-     "状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。"),
+     "状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。E5 系列表明 63 个槽的状态池是 H100 上的共同上限。"),
+    ("本工作（profile）", "FP8 权重和 GEMM（--quantization fp8 或 FP8 检查点）", "能（H100 原生支持 FP8）", "next",
+     "profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，约 614 TFLOPS，是 bf16 峰值的 62%，prefill 受算力限制。"
+     "FP8 GEMM 的理论算力翻倍，同时权重减半、腾出约 25 GB 给 KV 和状态池；需要评估精度。"),
 ]
 
 
@@ -107,7 +129,16 @@ SHORT = {
     "E3": "level 3 + 显存 0.90", "E4": "E3 + prefill 分块 4096", "E0r": "关掉前缀缓存（下限）",
     "E5a": "E3 + 状态槽 5→3（lazy + skip-lock）", "E5a1": "E3 + 只开 lazy", "E5a2": "E3 + 只开 skip-lock",
     "E5b": "E5a + prefill-only 缓存（移植 patch）",
+    "E5a-L2": "E5a 但 checkpoint 用 level 2", "E5a-stub": "E5a，历史按 stub 重发（AgentX 语义）",
+    "E5a-HiC": "E5a + HiCache（主机内存 40 GB）",
 }
+
+# Runs on workloads B/C/D: label -> (config id shared with workload A, so colors match across workloads).
+WORKLOAD_RUNS = {
+    "c-e5b-live": "E5b", "c-e5a-live": "E5a", "c-e5a-l2": "E5a-L2", "c-e5a-stub": "E5a-stub", "c-e5a-hicache": "E5a-HiC",
+    "b-e5b": "E5b", "b-e5a-l2": "E5a-L2",
+}
+WORKLOAD_NAMES = {"A": "A：PDF 形状，4 篇共享文档", "B": "B：固定前缀边界", "C": "C：多轮 agentic 会话", "D": "D：跨用户共享前缀 + 多轮"}
 GPUS = 1  # every run uses one H100, so per-GPU throughput equals the total
 
 
@@ -120,11 +151,13 @@ def runs_rows() -> list[dict]:
             continue
         r = json.load(open(p))
         exp = next((e for e in EXPERIMENTS if e[1] == r["label"]), None)
-        run = exp[0] if exp else r["label"]
+        run = WORKLOAD_RUNS.get(r["label"]) or (exp[0] if exp else r["label"])
+        wl = r.get("variant", "A")  # runs before workloads B/C existed are all A
         for lvl in r.get("levels", []):
             s = lvl["summary"]
             row = {
-                "run": run, "name": SHORT.get(run, r["label"]), "config": r["label"], "concurrency": lvl["concurrency"],
+                "run": run, "name": SHORT.get(run, r["label"]), "config": r["label"], "workload": wl,
+                "workload_name": WORKLOAD_NAMES.get(wl, wl), "concurrency": lvl["concurrency"],
                 "gpus": GPUS, "req_per_s": round(s["req_per_s"], 4),
                 # input = every prompt token; new = the prompt tokens not served from the prefix cache
                 # (what prefill actually computes, SGLang's #new-token); total = input + output
@@ -151,13 +184,18 @@ def modal_json(args: list[str]):
 
 def cost_rows() -> list[dict]:
     bill = modal_json(["billing", "report", "--for", "today", "--show-resources"])
-    apps = {a["app_id"]: a for a in modal_json(["app", "list"])}
+    apps = {a["app_id"]: a for a in modal_json(["app", "list", "--limit", "0"])}  # default lists only the latest 20
     starts = {}
     for p in glob.glob(os.path.join(ROOT, "results", "raw", "*.json")):
         r = json.load(open(p))
         if r.get("started"):
             # keyed by file name: a set-aside run (h200-...) keeps its original label inside the JSON
             starts[os.path.basename(p)[:-5]] = dt.datetime.fromisoformat(r["started"]).replace(tzinfo=dt.timezone.utc)
+    # Old stopped apps drop out of `modal app list`; keep the label the previous table gave them.
+    prior = {}
+    if os.path.exists(os.path.join(OUT, "cost.csv")):
+        with open(os.path.join(OUT, "cost.csv"), encoding="utf-8") as fh:
+            prior = {r["app_id"]: r["item"] for r in csv.DictReader(fh) if not r["item"].startswith("未识别")}
     per_app: dict[str, float] = {}
     for b in bill:
         if b["environment"] == ENV:
@@ -181,6 +219,8 @@ def cost_rows() -> list[dict]:
                 what = "进行中的 GPU 任务"  # its result file does not exist yet, so do not guess which one
             else:
                 what = "CPU 任务（构建负载或检查镜像）"
+        if what is None:  # billed but unknown to `modal app list`
+            what = prior.get(app_id, f"未识别的 app {app_id}")
         if what.startswith("prof403-"):
             what = f"kernel profile {what[8:]}（被 403 拒绝，未采到数据）"
         elif what.startswith("prof-"):

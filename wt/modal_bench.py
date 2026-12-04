@@ -144,7 +144,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
         with open(workload) as fh:
             w = json.load(fh)
         variant = w.get("spec", {}).get("variant", "A")
-        agentic = variant == "C"
+        agentic = variant in ("C", "D")  # session-chained multi-turn workloads
         out.update(workload=workload, variant=variant, feed=feed if agentic else None)
         if prefill_profile:  # first, on a fresh server; it flushes the cache itself
             import profile_client
@@ -205,6 +205,13 @@ def bench_main(label: str, server_args: str = "", env: str = "", levels: str = "
     return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
 
 
+# HiCache keeps KV/state copies in host memory, so its container needs more RAM than the default 64 GiB.
+@app.function(image=sglang_image(IMAGES["main"]), **{**GPU_KW, "memory": 131072})
+def bench_main_bigmem(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
+                      probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
+    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
+
+
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), **GPU_KW)
 def bench_skipins(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
                   probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
@@ -238,7 +245,7 @@ def prepare(n: int = 256, families: int = 4, seed: int = 0):
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
           correctness: bool = True, probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD,
           feed: str = "live"):
-    fn = {"main": bench_main, "skipins": bench_skipins}[image]
+    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
     out = fn.remote(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")

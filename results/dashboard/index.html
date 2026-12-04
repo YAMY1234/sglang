@@ -52,7 +52,7 @@
   <header id="top">
     <h1>Qwen3.8-27B 单卡 H100：SGLang 优化追踪</h1>
     <p class="lede" data-read lang="zh" data-draw="lede">—</p>
-    <p class="fix" lang="zh"><b>更正：</b>E5a 的第一次测量被 Modal 自动换到了 H200（141 GB 显存、4.8 TB/s 带宽）上，结果作废，不画进图里。现在所有运行都用 <code>gpu="H100!"</code> 锁定型号，启动前用 nvidia-smi 检查；E5a 正在 H100 上重跑。</p>
+    <p class="fix" lang="zh"><b>更正：</b>E5a 的第一次测量被 Modal 自动换到了 H200（141 GB 显存、4.8 TB/s 带宽）上，结果作废，不画进图里。现在所有运行都用 <code>gpu="H100!"</code> 锁定型号，启动前用 nvidia-smi 检查；E5a 已在 H100 上重跑，图里是重跑的结果。</p>
     <p class="sub">负载按 work trial PDF 的要求：输入 p50 25k / p90 38k / p99 40k token，输出 p50 250 / p90 500 / p99 600，平均 80% 共享前缀（4 篇共享文档）。闭环客户端，并发 1、4、8、16。所有结果都在 1 张 H100 80GB 上测得，所以“每 GPU”就是总量。预算 $100。</p>
   </header>
 
@@ -87,7 +87,8 @@
 
   <section id="frontier" class="card">
     <h2>吞吐与延迟的取舍：每张 GPU 能出多少 token，用户要等多久</h2>
-    <p class="sub">点击图例打开或隐藏配置，两张图同步。每条线是一个配置在并发 1、4、8、16 下的结果，点越大并发越高；点旁的百分比是该点的前缀缓存命中率（理想值 80%）。</p>
+    <p class="sub">先选负载，再点击图例打开或隐藏配置，两张图同步。每条线是一个配置在并发 1、4、8、16 下的结果，点越大并发越高；点旁的百分比是该点的前缀缓存命中率（理想值 80%）。</p>
+    <div class="controls" style="margin-top: var(--cds-gap-sm)">负载 <select class="dash-select" data-draw="wl-pick" data-source="runs" aria-label="负载"></select></div>
     <div class="legend" data-draw="series-legend" data-source="runs"></div>
     <div class="pair">
       <div class="pane">
@@ -128,7 +129,7 @@
       </select>
     </div>
     <div class="chart short" data-draw="curve" data-source="runs"></div>
-    <p class="sub">配置的开关与上面的图例同步。命中率视图里的虚线是 80% 的理想值。</p>
+    <p class="sub">负载和配置的开关与上面同步。命中率视图里的虚线是该负载的理想命中率（无限缓存时）。</p>
   </section>
 
   <section id="experiments" class="card">
@@ -167,7 +168,7 @@
     <div class="tbl-wrap">
       <table data-source="runs" data-row-key="config,concurrency">
         <thead><tr>
-          <th data-field="run">编号</th><th data-field="concurrency" class="num">并发</th>
+          <th data-field="workload">负载</th><th data-field="run">编号</th><th data-field="concurrency" class="num">并发</th>
           <th data-field="total_tok_per_s_gpu" class="num">总吞吐</th><th data-field="input_tok_per_s_gpu" class="num">输入</th>
           <th data-field="new_tok_per_s_gpu" class="num">New token</th><th data-field="output_tok_per_s_gpu" class="num">输出</th>
           <th data-field="cache_hit" class="num">命中率</th>
@@ -224,11 +225,14 @@
     },
     // Color follows the experiment, never its rank: a fixed dash.colors slot per config.
     // The two references (main defaults, cache off) are muted context; cache-off is dashed.
-    SLOT: { E3: 0, E5a: 1, E5b: 2, E1: 3, E2: 4, E4: 5, E5a1: 6, E5a2: 7 },
-    ON: new Set(['E0', 'E0r', 'E3', 'E5a', 'E5b']),
+    // E1/E2/E4/E5a1/E5a2 exist only on workload A and the last three configs only on B/C, so they can share slots.
+    SLOT: { E3: 0, E5a: 1, E5b: 2, E1: 3, E2: 4, E4: 5, E5a1: 6, E5a2: 7, 'E5a-L2': 3, 'E5a-HiC': 4, 'E5a-stub': 5 },
+    ON: new Set(['E0', 'E0r', 'E3', 'E5a', 'E5b', 'E5a-L2', 'E5a-HiC', 'E5a-stub']),
+    WL: 'A',
     R: { 1: 3.5, 4: 4.5, 8: 5.5, 16: 6.5 },
     STATUS: { done: '完成', running: '进行中', failed: '失败', tested: '已验证', porting: '移植中', next: '下一步', planned: '计划中', 'not portable': '不可移植' },
   };
+  QT.wl = (r) => r.workload || 'A';
   QT.color = (run) => (run in QT.SLOT && QT.SLOT[run] < dash.colors.length ? dash.colors[QT.SLOT[run]] : 'var(--cds-chart-muted)');
   QT.dashed = (run) => run === 'E0r' || (run in QT.SLOT && QT.SLOT[run] >= dash.colors.length);
 
@@ -246,10 +250,10 @@
 
   dash.calc('kpi', {
     inputs: ['runs'],
-    title: '核心指标：16 并发下最好的 H100 配置 vs 基线',
-    description: '在 16 并发下按总吞吐（输入 + 输出 token/s/GPU）选出最好的配置，与 E0（SGLang main 默认参数）对比输出吞吐、New token 吞吐、P99 端到端延迟和缓存命中率。',
+    title: '核心指标：负载 A、16 并发下最好的 H100 配置 vs 基线',
+    description: '只看负载 A（PDF 形状）。在 16 并发下按总吞吐（输入 + 输出 token/s/GPU）选出最好的配置，与 E0（SGLang main 默认参数）对比输出吞吐、New token 吞吐、P99 端到端延迟和缓存命中率。',
     fn: (runs) => {
-      const R = runs.map((r) => ({
+      const R = runs.filter((r) => QT.wl(r) === 'A').map((r) => ({
         run: r.run, name: r.name, c: +r.concurrency, total: +r.total_tok_per_s_gpu, out: +r.output_tok_per_s_gpu,
         nw: +r.new_tok_per_s_gpu, e2e99: +r.e2e_p99_s, hit: +r.cache_hit,
       }));
@@ -300,7 +304,7 @@
   }
 
   dash.draw('lede', withKpi((k) => [
-    span('在 16 并发下，目前最好的 H100 配置（'), b(k.best_run, 'best_run'), span(`，${k.best_name}）总吞吐 `),
+    span('在负载 A（PDF 形状）、16 并发下，目前最好的 H100 配置（'), b(k.best_run, 'best_run'), span(`，${k.best_name}）总吞吐 `),
     b(QT.tok(k.best_total_c16), 'best_total_c16'), span(' token/s/GPU（输入 + 输出），是 SGLang main 基线（'),
     b(QT.tok(k.base_total_c16), 'base_total_c16'), span('）的 '), b(d3.format('.2f')(k.total_speedup_c16) + ' 倍', 'total_speedup_c16'),
     span('；输出吞吐 '), b(QT.int(k.best_out_c16), 'best_out_c16'), span(' 对 '), b(QT.int(k.base_out_c16), 'base_out_c16'),
@@ -357,6 +361,20 @@
     el.style.background = share > 0.8 ? 'var(--color-bad)' : share > 0.5 ? 'var(--color-warn)' : 'var(--color-ok)';
   });
 
+  dash.draw('wl-pick', (el) => {
+    const d = dash.data('runs');
+    if (d.status !== 'ok') return;
+    const seen = new Map();
+    for (const r of d.data) if (!seen.has(QT.wl(r))) seen.set(QT.wl(r), r.workload_name || QT.wl(r));
+    if (!seen.has(QT.WL)) QT.WL = seen.keys().next().value;
+    el.replaceChildren(...[...seen].sort().map(([k, name]) => { const o = document.createElement('option'); o.value = k; o.textContent = name; return o; }));
+    el.value = QT.WL;
+    if (!el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.addEventListener('change', () => { QT.WL = el.value; ['series-legend', 'xy-a', 'xy-b', 'curve'].forEach((id) => dash.draw(id)); });
+    }
+  });
+
   function seriesList(rows) {
     const seen = new Map();
     for (const r of rows) if (!seen.has(r.run)) seen.set(r.run, r.name || r.config);
@@ -376,7 +394,7 @@
     const d = dash.data('runs');
     el.classList.toggle('dash-skeleton', d.status === 'loading');
     if (d.status !== 'ok') { el.replaceChildren(); return; }
-    el.replaceChildren(...seriesList(d.data).map(({ run, name }) => {
+    el.replaceChildren(...seriesList(d.data.filter((r) => QT.wl(r) === QT.WL)).map(({ run, name }) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.setAttribute('aria-pressed', String(QT.ON.has(run)));
@@ -400,7 +418,7 @@
   function pointLines(r) {
     return [
       `${r.run} · ${r.name}`,
-      `并发 ${r.concurrency} · 缓存命中 ${QT.pct(+r.cache_hit)}`,
+      `负载 ${QT.wl(r)} · 并发 ${r.concurrency} · 缓存命中 ${QT.pct(+r.cache_hit)}（理想 ${QT.pct(+r.ideal_hit)}）`,
       `总吞吐 ${QT.int(+r.total_tok_per_s_gpu)} · 输入 ${QT.int(+r.input_tok_per_s_gpu)} token/s/GPU`,
       `New token ${QT.int(+r.new_tok_per_s_gpu)} · 输出 ${QT.int(+r.output_tok_per_s_gpu)} token/s/GPU`,
       `交互性 P50 / P99：${QT.s1(+r.interactivity_p50)} / ${QT.s1(+r.interactivity_p99)} token/s/用户`,
@@ -446,7 +464,7 @@
       const pick = (axis) => { const s = document.querySelector(`select[data-chart="${id}"][data-axis="${axis}"]`); return s ? s.value : QT.DEFAULTS[id][axis]; };
       const yk = pick('y'), xk = pick('x'), q = pick('q');
       const Y = QT.Y[yk], X = QT.X[xk], xcol = X.col(q);
-      const pts = d.data.filter((r) => QT.ON.has(r.run))
+      const pts = d.data.filter((r) => QT.ON.has(r.run) && QT.wl(r) === QT.WL)
         .map((r) => ({ r, run: r.run, c: +r.concurrency, x: +r[xcol], y: +r[yk], hit: +r.cache_hit }))
         .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
       el.replaceChildren();
@@ -507,7 +525,7 @@
     const sel = document.querySelector('select.qt-metric');
     const key = sel ? sel.value : 'cache_hit';
     const M = QT.METRICS[key];
-    const rows = d.data.filter((r) => QT.ON.has(r.run)).map((r) => ({ run: r.run, c: +r.concurrency, v: +r[key], r }))
+    const rows = d.data.filter((r) => QT.ON.has(r.run) && QT.wl(r) === QT.WL).map((r) => ({ run: r.run, c: +r.concurrency, v: +r[key], r }))
       .filter((r) => Number.isFinite(r.v));
     el.replaceChildren();
     if (!rows.length) { const p = document.createElement('p'); p.className = 'sub'; p.textContent = '没有打开的配置：点上方图例选择。'; el.appendChild(p); return; }
@@ -528,7 +546,8 @@
     svg.append('g').selectAll('text').data(x.domain()).join('text')
       .attr('x', x).attr('y', H - 8).attr('text-anchor', 'middle').text((c) => `并发 ${c}`);
     if (key === 'cache_hit') {
-      svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', y(0.8)).attr('y2', y(0.8))
+      const ideal = d3.mean(rows, (r) => +r.r.ideal_hit) || 0.8;
+      svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', y(ideal)).attr('y2', y(ideal))
         .style('stroke', 'var(--cds-chart-reference)').style('stroke-dasharray', '4 4');
     }
     const line = d3.line().x((r) => x(r.c)).y((r) => y(r.v));
@@ -589,7 +608,7 @@
     { f: 'item' }, { f: 'started', fmt: (v) => String(v).slice(11, 16) }, { f: 'cost_usd', cls: 'num', fmt: (v) => QT.usd(+v) }]));
   const n0 = (v) => QT.int(+v), s1 = (v) => QT.s1(+v);
   dash.draw('run-rows', tableRows('runs', (r) => enc(r.config) + ',' + enc(r.concurrency), [
-    { f: 'run' }, { f: 'concurrency', cls: 'num' },
+    { f: 'workload' }, { f: 'run' }, { f: 'concurrency', cls: 'num' },
     { f: 'total_tok_per_s_gpu', cls: 'num', fmt: n0 }, { f: 'input_tok_per_s_gpu', cls: 'num', fmt: n0 },
     { f: 'new_tok_per_s_gpu', cls: 'num', fmt: n0 }, { f: 'output_tok_per_s_gpu', cls: 'num', fmt: n0 },
     { f: 'cache_hit', cls: 'num', fmt: (v) => QT.pct(+v) },
