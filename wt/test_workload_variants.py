@@ -413,18 +413,22 @@ class TestVariantR(unittest.TestCase):
         traces = W.r_load(self.path)
         kept, p = W.r_select(traces, 0)
         self.assertTrue(all(0 < x <= 1 for x in p))
+        ncut = 0
         for tr in kept:
             seen = set()
             for r in tr["reqs"]:
                 self.assertLessEqual(r["input_len"], W.R_LMAX)
+                self.assertEqual(r["input_len"], r["in_trace"] - sum(b - a for a, b in r["cuts"]))
+                ncut += bool(r["cuts"])
                 n = 0
                 while n < len(r["h"]) and r["h"][n] in seen:
                     n += 1
-                self.assertEqual(r["shared_len"], min(n * 64, r["input_len"]))
+                self.assertEqual(r["shared_len"], W._r_post(r["cuts"], min(n * 64, r["in_trace"])))
                 if r["prov"] is not None:  # the provider really holds the whole shared prefix
                     pv = tr["reqs"][r["prov"]]
                     self.assertEqual(pv["h"][:n], r["h"][:n])
-                seen.update(r["h"][: r["input_len"] // 64])
+                seen.update(r["h"][: r["in_trace"] // 64])
+        self.assertGreater(ncut, 0)  # the fake traces' replies are longer than the mapped outputs
         self.assertEqual(W.r_select(traces, 0)[0], kept)  # deterministic
 
     def test_prompts_follow_hash_ids(self):
@@ -435,14 +439,30 @@ class TestVariantR(unittest.TestCase):
             for k in ks:
                 self.assertEqual(len(prompts[k]), reqs[k]["input_len"])
             for a, b in zip(ks, ks[1:]):
-                ha, hb = reqs[a]["h"], reqs[b]["h"]
+                ra, rb = reqs[a], reqs[b]
+                ha, hb = ra["h"], rb["h"]
                 n = 0
                 while n < min(len(ha), len(hb)) and ha[n] == hb[n]:
                     n += 1
-                m = min(n * 64, reqs[a]["input_len"], reqs[b]["input_len"])
+                pre = min(n * 64, ra["in_trace"], rb["in_trace"])
+                m = W._r_post(ra["cuts"], pre)
+                self.assertEqual(m, W._r_post(rb["cuts"], pre))  # the shared content is shortened the same way
                 self.assertEqual(prompts[a][:m], prompts[b][:m])
-                if n < min(len(ha), len(hb)) and (n + 1) * 64 <= min(reqs[a]["input_len"], reqs[b]["input_len"]):
-                    self.assertNotEqual(prompts[a][n * 64 : (n + 1) * 64], prompts[b][n * 64 : (n + 1) * 64])
+                if m < min(len(prompts[a]), len(prompts[b])):
+                    self.assertNotEqual(prompts[a][m], prompts[b][m])
+
+    def test_shortened_history(self):
+        # p: 15 full blocks + 40 tokens, reply 500 tokens; r continues right after p (its prompt holds the
+        # reply and 460 tokens of new content). With a mapped reply of 100, r loses [1100, 1500).
+        p = {"in": 15 * 64 + 40, "out": 500, "h": list(range(16))}
+        r = {"in": 1960, "out": 50, "h": list(range(15)) + list(range(100, 116))}
+        s = {"in": 3000, "out": 50, "h": r["h"][:30] + list(range(200, 217))}  # continues r
+        cuts = W.r_cuts([p, r, s], lambda o: 100)
+        self.assertEqual(cuts[r["h"][1100 // 64]], (1100, 1500))
+        self.assertEqual(W._r_req_cuts(r["h"], r["in"], cuts)[0], [1100, 1500])
+        self.assertEqual(W._r_req_cuts(s["h"], s["in"], cuts)[0], [1100, 1500])  # later prompts cut it too
+        self.assertEqual(W._r_req_cuts(p["h"], p["in"], cuts), [])
+        self.assertEqual(W._r_post([[1100, 1500]], 1960), 1560)
 
     def test_plan_reproduces_trace_sharing(self):
         w, tp = self.w, self.tp

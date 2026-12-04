@@ -1069,7 +1069,13 @@ def summarize_variant_d2(w: dict, theory: bool = True) -> dict:
 #     "average 80% shared input tokens" reads on this data (request mean is ~0.5: about half the
 #     requests are short side calls or new subagents that share nothing).
 #   * output lengths: rank-preserving map of the trace's output length onto OUTPUT_Q (the trace's own
-#     outputs are p50 ~400 / p90 ~1.3k, longer than the PDF's 250 / 500 / 600).
+#     outputs are p50 ~400 / p90 ~1.3k, longer than the PDF's 250 / 500 / 600; ranks are taken among
+#     all requests with input <= R_LMAX). The replayed history is shortened to match: when request r
+#     continues right after request p's prompt (its prompt = p's prompt + p's output + new content),
+#     the tail of p's recorded output beyond the mapped length is cut out of r's prompt, and out of
+#     every later prompt that contains the same content (cuts are keyed by the chain hash of the block
+#     where the cut starts). Input lengths, the 41k cap, the band thinning and shared_len all use the
+#     shortened prompts, i.e. what the server actually receives.
 # Arrival: closed loop like C/D: `concurrency` lanes, each replays a window of consecutive kept
 # requests of one trace in trace time order (main agent and its subagents interleaved, serialized),
 # think time 0. Before timing, each window's providers (the earlier requests its first requests would
@@ -1116,50 +1122,107 @@ def _r_band(L: int) -> int:
     return bisect.bisect_right(R_EDGES, L)
 
 
+def r_out_map(traces: list[dict], lmax: int = R_LMAX):
+    """out -> OUTPUT_Q quantile at its mid-rank among the outputs of all requests with input <= lmax."""
+    outs = sorted(r["out"] for tr in traces for r in tr["reqs"] if r["in"] <= lmax)
+    n = len(outs)
+
+    def f(o: int) -> int:
+        lo, hi = bisect.bisect_left(outs, o), bisect.bisect_right(outs, o)
+        return sample_quantiles(OUTPUT_Q, (lo + hi) / 2 / n)
+
+    return f
+
+
+def r_cuts(reqs: list[dict], fout) -> dict[int, tuple[int, int]]:
+    """Shortened history of one trace: block hash -> (start, end) token span cut from every prompt that
+    contains that block (in trace coordinates). For each request r whose prompt continues right after
+    an earlier request p's prompt (r's leading seen blocks end exactly at p's last full block), the span
+    [p.in + fout(p.out), p.in + min(p.out, r.in - p.in)) is p's recorded output beyond the mapped
+    length; it is keyed by r's block at the span start, so later prompts with that block cut it too."""
+    seen: set = set()
+    ender: dict[int, dict] = {}  # last full block hash -> latest request whose full blocks end there
+    cuts: dict[int, tuple[int, int]] = {}
+    for r in reqs:
+        h, L = r["h"], r["in"]
+        n = 0
+        while n < len(h) and h[n] in seen:
+            n += 1
+        p = ender.get(h[n - 1]) if n else None
+        if p is not None and p["in"] // R_BLOCK == n and L > p["in"]:
+            a = p["in"] + fout(p["out"])
+            b = p["in"] + min(p["out"], L - p["in"])
+            if b > a and a // R_BLOCK < len(h):
+                cuts.setdefault(h[a // R_BLOCK], (a, b))
+        full = L // R_BLOCK
+        seen.update(h[:full])
+        if full:
+            ender[h[full - 1]] = r
+    return cuts
+
+
+def _r_req_cuts(h: list[int], L: int, cuts: dict) -> list[list[int]]:
+    """The merged cut spans of a prompt with blocks h and length L, clipped to [0, L)."""
+    spans = sorted((a, min(b, L)) for x in h if (ab := cuts.get(x)) for a, b in [ab] if a < L)
+    out: list[list[int]] = []
+    for a, b in spans:
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        elif b > a:
+            out.append([a, b])
+    return out
+
+
+def _r_post(cuts: list[list[int]], x: int) -> int:
+    """Trace position x -> position in the shortened prompt (tokens before x that are not cut)."""
+    return x - sum(max(0, min(b, x) - a) for a, b in cuts if a < x)
+
+
 def r_select(traces: list[dict], seed: int, lmin: int = 0, lmax: int = R_LMAX) -> tuple[list[dict], list[float]]:
     """Kept requests per trace (see the section comment), each with k (index among the trace's kept
-    requests), shared_len (ideal prefix hit vs earlier kept requests) and prov (k of the latest earlier
-    kept request holding that prefix, None if shared_len is 0). Returns (kept traces, band keep prob)."""
-    cnt = [0] * len(R_BAND_FR)
-    for tr in traces:
+    requests), input_len (shortened prompt), in_trace (the trace's prompt length), cuts (spans removed,
+    trace coordinates), output_len (mapped), shared_len (ideal prefix hit vs earlier kept requests, in
+    the shortened prompt) and prov (k of the latest earlier kept request holding that prefix, None if
+    shared_len is 0). Returns (kept traces, band keep prob)."""
+    fout = r_out_map(traces, lmax)
+    cand = []
+    for ti, tr in enumerate(traces):
+        cuts = r_cuts(tr["reqs"], fout)
+        rows = []
         for r in tr["reqs"]:
-            if lmin <= r["in"] <= lmax:
-                cnt[_r_band(r["in"])] += 1
+            h = r["h"][: -(-r["in"] // R_BLOCK)]
+            rc = _r_req_cuts(h, r["in"], cuts)
+            L = _r_post(rc, r["in"])
+            if lmin <= L <= lmax:
+                rows.append((r, h, rc, L))
+        cand.append(rows)
+    cnt = [0] * len(R_BAND_FR)
+    for rows in cand:
+        for *_, L in rows:
+            cnt[_r_band(L)] += 1
     n_tot = min(c / f for c, f in zip(cnt, R_BAND_FR) if c)
     p = [min(1.0, f * n_tot / c) if c else 1.0 for c, f in zip(cnt, R_BAND_FR)]
     rng = random.Random(seed + 11)
     kept = []
-    for ti, tr in enumerate(traces):
+    for ti, (tr, rows) in enumerate(zip(traces, cand)):
         holder: dict[int, int] = {}  # block hash -> k of the latest kept request containing it
         reqs = []
-        for r in tr["reqs"]:
-            L = r["in"]
-            if not (lmin <= L <= lmax) or rng.random() >= p[_r_band(L)]:
+        for r, h, rc, L in rows:
+            if rng.random() >= p[_r_band(L)]:
                 continue
-            h = r["h"][: -(-L // R_BLOCK)]
             n = 0
             while n < len(h) and h[n] in holder:
                 n += 1
             k = len(reqs)
-            reqs.append({"k": k, "ch": r["ch"], "t": r["t"], "input_len": L, "trace_out": r["out"], "h": h,
-                         "model": r["model"], "shared_len": min(n * R_BLOCK, L),
+            reqs.append({"k": k, "ch": r["ch"], "t": r["t"], "input_len": L, "in_trace": r["in"], "cuts": rc,
+                         "trace_out": r["out"], "output_len": fout(r["out"]), "h": h, "model": r["model"],
+                         "shared_len": _r_post(rc, min(n * R_BLOCK, r["in"])),
                          "prov": holder[h[n - 1]] if n else None})
-            for x in h[: L // R_BLOCK]:  # full blocks only: a partial last block is not reusable
+            for x in h[: r["in"] // R_BLOCK]:  # full blocks only: a partial last block is not reusable
                 holder[x] = k
         if reqs:
             kept.append({"ti": ti, "id": tr["id"], "reqs": reqs})
-    _r_map_outputs(kept)
     return kept, p
-
-
-def _r_map_outputs(kept: list[dict]) -> None:
-    """output_len = OUTPUT_Q quantile at the request's mid-rank among all kept trace outputs."""
-    outs = sorted(r["trace_out"] for tr in kept for r in tr["reqs"])
-    n = len(outs)
-    for tr in kept:
-        for r in tr["reqs"]:
-            lo, hi = bisect.bisect_left(outs, r["trace_out"]), bisect.bisect_right(outs, r["trace_out"])
-            r["output_len"] = sample_quantiles(OUTPUT_Q, (lo + hi) / 2 / n)
 
 
 def r_window(tr: dict, start: int, n: int, max_warm: int = R_MAX_WARM) -> dict:
@@ -1174,14 +1237,14 @@ def r_window(tr: dict, start: int, n: int, max_warm: int = R_MAX_WARM) -> dict:
     warm = sorted(sorted(prov, key=lambda k: -prov[k])[:max_warm])
     seen: set = set()
     for k in warm:
-        seen.update(reqs[k]["h"][: reqs[k]["input_len"] // R_BLOCK])
+        seen.update(reqs[k]["h"][: reqs[k]["in_trace"] // R_BLOCK])
     shared = []
     for r in win:
         h, m = r["h"], 0
         while m < len(h) and h[m] in seen:
             m += 1
-        shared.append(min(m * R_BLOCK, r["input_len"]))
-        seen.update(h[: r["input_len"] // R_BLOCK])
+        shared.append(_r_post(r["cuts"], min(m * R_BLOCK, r["in_trace"])))
+        seen.update(h[: r["in_trace"] // R_BLOCK])
     return {"tr": tr["ti"], "start": start, "n": n, "warm": warm, "shared": shared}
 
 
@@ -1208,8 +1271,8 @@ def _r_loss(st: dict) -> float:
 
 def r_level_plan(kept: list[dict], seed: int, level_n: dict = R_LEVEL_N, tries: int = 2000) -> dict:
     """Per concurrency level, one window per lane from distinct traces (and traces unused by other
-    levels, so no level hits another's cache). Of `tries` seeded draws keep the one closest to the PDF
-    (token-weighted ideal share 0.80, input p50 25k / p90 38k, output p50 250 / p90 500)."""
+    levels, so no level hits another's cache). Of `tries` seeded draws (every window for c=1) keep the
+    one closest to the PDF (token-weighted ideal share 0.80, input p50 25k / p90 38k, output p50 250 / p90 500)."""
     rng = random.Random(seed + 7)
     by_ti = {tr["ti"]: tr for tr in kept}
     used: set = set()
@@ -1217,8 +1280,12 @@ def r_level_plan(kept: list[dict], seed: int, level_n: dict = R_LEVEL_N, tries: 
     for c, m in sorted(level_n.items(), key=lambda kv: -kv[0]):  # largest level first: it needs the most traces
         free = [tr["ti"] for tr in kept if len(tr["reqs"]) >= m + 1 and tr["ti"] not in used]
         best, best_l = None, None
-        for _ in range(tries):
-            lanes = [r_window(by_ti[ti], rng.randint(1, len(by_ti[ti]["reqs"]) - m), m) for ti in rng.sample(free, c)]
+        if c == 1:  # one lane: try every window
+            draws = ([r_window(by_ti[ti], st, m)] for ti in free for st in range(1, len(by_ti[ti]["reqs"]) - m + 1))
+        else:
+            draws = ([r_window(by_ti[ti], rng.randint(1, len(by_ti[ti]["reqs"]) - m), m) for ti in rng.sample(free, c)]
+                     for _ in range(tries))
+        for lanes in draws:
             l = _r_loss(r_stats(_r_rows(by_ti, lanes)))
             if best_l is None or l < best_l:
                 best, best_l = lanes, l
@@ -1266,6 +1333,7 @@ def build_r(tokenizer_path: str, corpus_texts: list[str], trace_plan: dict, tok=
                   "shared_definition": "token-weighted: sum(shared_len) / sum(input_len), shared_len = prompt "
                                        "prefix already sent by an earlier request of the same trace (own "
                                        "history, parent context, sibling subagents); hash scope = one trace",
+                  "history": "shortened: a prior reply inside a prompt has its mapped output length",
                   "selection": {k: trace_plan[k] for k in ("lmin", "lmax", "band_edges", "band_frac",
                                                            "band_keep_prob", "traces", "kept_traces", "kept_stats")},
                   "level_n": R_LEVEL_N, "max_warm": R_MAX_WARM, "pool_tokens": pool_tokens,
@@ -1278,7 +1346,8 @@ def build_r(tokenizer_path: str, corpus_texts: list[str], trace_plan: dict, tok=
 
 
 def r_prompt(w: dict, ti, k) -> list[int]:
-    """Prompt token ids of kept request k of trace ti: one 64-token pool block per hash id, cut to input_len."""
+    """Prompt token ids of kept request k of trace ti: one 64-token pool block per hash id, cut to the
+    trace's input length, minus the shortened-history spans (len == input_len)."""
     r = w["reqs"][str(ti)][str(k)]
     tid, pool, seed = w["trace_ids"][str(ti)], w["pool"], w["spec"]["seed"]
     n = len(pool) - R_BLOCK
@@ -1286,7 +1355,10 @@ def r_prompt(w: dict, ti, k) -> list[int]:
     for h in r["h"]:
         o = _r_off(seed, tid, h, n)
         ids.extend(pool[o : o + R_BLOCK])
-    return ids[: r["input_len"]]
+    ids = ids[: r["in_trace"]]
+    for a, b in reversed(r["cuts"]):  # spans are sorted and disjoint
+        del ids[a:b]
+    return ids
 
 
 def r_level_stats(w: dict) -> dict:
