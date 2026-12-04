@@ -113,11 +113,16 @@ EXPERIMENTS = [
      "不划算。并发 16 总吞吐持平（16.4k），命中率 67% → 68%；TTFT P50 7.4 → 4.1 秒，但 P90 12.9 → 22.7 秒：前缀匹配短的请求被一直往后排，尾部变差。"
      "我们的负载里同一家族的请求本来就共享前缀，默认的先来先服务已经能命中，lpm 的排序收益很小。"),
     ("O7", "o7-e5a-mtp", "E5a + MTP 投机解码（NEXTN，3 步，4 个 draft token）",
-     "模型自带 1 层 MTP：降低 TPOT、提高单用户速度；要测真实接受长度。基于 E5a，因为移植的 skip-insert patch 没考虑投机解码。", ""),
+     "模型自带 1 层 MTP：降低 TPOT、提高单用户速度；要测真实接受长度。基于 E5a，因为移植的 skip-insert patch 没考虑投机解码。",
+     "接受长度约 3.1（每次验证平均出 3.1 个 token）。并发 1：TPOT 20.3 → 8.5 毫秒，总吞吐 3.8k → 7.9k，翻倍；decode 批 8 也只要 9.2 毫秒。"
+     "但草稿层和投机状态吃显存：KV 13.8 万 token、状态槽 36、同时运行上限 12，并发 16 总吞吐 15.7k（E5a 15.3k），TTFT P50 15.1 秒。"
+     "和 O7b 比：ReplaySSM 没有多出状态槽（都是 36），KV 反而少 1.6 万，并发 ≥8 时 O7 更好。叠加时用 O7 的设置。"),
     ("O8", "o8-e5b-qknormrope", "E5b + --enable-fused-qk-norm-rope",
-     "qwen38-fn-rubin 的 QK-norm + RoPE 融合，main 上是一个开关；只有 16 层 attention，预计收益小。", ""),
+     "qwen38-fn-rubin 的 QK-norm + RoPE 融合，main 上是一个开关；只有 16 层 attention，预计收益小。",
+     "没有可测的收益：并发 16 总吞吐 16.3k（O0 16.5k），其他各档都在噪声范围内。"),
     ("O9", "o9-e5b-gdngraph", "E5b + SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND=1",
-     "把 GDN prefill 放进可打断的 prefill CUDA graph，减少 kernel 启动开销（main 的环境变量）。", ""),
+     "把 GDN prefill 放进可打断的 prefill CUDA graph，减少 kernel 启动开销（main 的环境变量）。",
+     "没有收益：各档都和 O0 持平（并发 16 总吞吐 16.1k）。8k 分块的 prefill 里 kernel 启动开销本来就很小，和 O4 的结论一致。"),
     # Follow-ups (queue_extra.sh) from the first sweep and the kernel microbenchmarks.
     ("O1b", "o1b-e5b-ssmbf16-fiprefill", "O1 + --linear-attn-prefill-backend flashinfer",
      "kernel 测量发现：状态是 bf16 时 SGLang 让 GDN prefill 走 Triton，比 FlashInfer 慢 2.5 倍（8k 块 45 对 18 毫秒）。强制用 FlashInfer，拿回 O1 在 prefill 上的损失。",
@@ -130,9 +135,12 @@ EXPERIMENTS = [
      "变差。静态池让出的 4% 让 KV 降到 14.3 万 token、状态槽降到 52：并发 16 总吞吐 13.6k（−17%），TTFT P50 14.9 秒。int8 池要放就用 O2b 的方式限制大小。"),
     # From the InferenceX low-latency recipe (PR #5233, override_2p_pp2_1d_tp8_c1b1); queue_recipe.sh.
     ("O4h", "o4h-e5b-chunk32k", "E5b + --chunked-prefill-size 32768 --max-prefill-tokens 32768 --cuda-graph-max-bs-prefill 32768",
-     "InferenceX 低延迟配方的 prefill 分块 32768，prefill CUDA graph 也抓到 32768。和 O0（8k）、O4（16k，graph 自动抬到 16384）连成一条曲线。", ""),
+     "InferenceX 低延迟配方的 prefill 分块 32768，prefill CUDA graph 也抓到 32768。和 O0（8k）、O4（16k，graph 自动抬到 16384）连成一条曲线。",
+     "没跑起来：启动时显存不够（OOM）。把 prefill CUDA graph 抓到 32768 要多占几 GB，在 --mem-fraction-static 0.90 下放不下。O4（16k）只快约 1%，就不再降显存比例重试。"),
     ("O6b", "o6b-e5b-spf", "E5b + --schedule-policy shortest-prefill-first",
-     "同一配方的调度策略：最短 prefill 优先，和 O0（先来先服务）、O6（最长前缀匹配）比 TTFT P50/P90。", ""),
+     "同一配方的调度策略：最短 prefill 优先，和 O0（先来先服务）、O6（最长前缀匹配）比 TTFT P50/P90。",
+     "有利有弊。并发 16 总吞吐 16.5k → 17.4k（+5%），TTFT P50 7.4 → 2.5 秒；但 P90 12.9 → 22.0 秒，和 lpm 一样，长 prefill 的请求一直被往后排。"
+     "如果 SLO 看 P50 而不是 P90，这是一个便宜的改进；叠加阶段要和 P90 一起权衡。"),
     ("O10", "o10-e5b-nodecodetrack", "E5b + --disable-mamba-decode-tracking --mamba-max-states-per-path 3",
      "开了 skip-decode-insert 以后，decode 时跟踪的状态永远不会进 radix 树，可能白占状态槽；同时每条前缀路径最多缓存 3 个状态（配方的设置）。看能不能放松准入上限（约 15）。",
      "没跑起来：--disable-mamba-decode-tracking 在 server_info 里有这个字段，但命令行不接受（unrecognized arguments）。改用 O10b。"),
@@ -214,7 +222,7 @@ WORKLOAD_RUNS = {
     "c-e5b-live": "E5b", "c-e5a-live": "E5a", "c-e5a-l2": "E5a-L2", "c-e5a-stub": "E5a-stub", "c-e5a-hicache": "E5a-HiC",
     "b-e5b": "E5b", "b-e5a-l2": "E5a-L2",
 }
-WORKLOAD_NAMES = {"A": "A：PDF 形状，4 篇共享文档", "B": "B：固定前缀边界", "C": "C：多轮 agentic 会话", "D": "D：跨用户共享前缀 + 多轮"}
+WORKLOAD_NAMES = {"A": "A：PDF 形状，4 篇共享文档", "B": "B：固定前缀边界", "C": "C：多轮 agentic 会话", "D": "D：跨用户共享前缀 + 多轮", "D2": "D2：一个系统提示 + 会话历史，按请求平均共享 80%"}
 GPUS = 1  # every run uses one H100, so per-GPU throughput equals the total
 
 

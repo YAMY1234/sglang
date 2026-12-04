@@ -132,6 +132,28 @@ O4,E5b + prefill 分块 16384,o4-e5b-chunk16k,29,decode,16,2048,,,,,,21.402,557.
 O4,E5b + prefill 分块 16384,o4-e5b-chunk16k,29,decode,1,40000,,,,,,19.922,50.2,1
 O4,E5b + prefill 分块 16384,o4-e5b-chunk16k,29,decode,8,40000,,,,,,24.045,330.4,8
 O4,E5b + prefill 分块 16384,o4-e5b-chunk16k,29,decode,16,40000,,,,,,28.592,555.8,16
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,1024,1024,0.0982,10428.7,510.0,0.5157,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,2048,2048,0.1789,11447.9,562.1,0.5684,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,4096,4096,0.3615,11331.3,561.0,0.5672,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,8192,8192,0.6869,11925.9,600.0,0.6067,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,16384,16384,1.4062,11651.0,604.9,0.6117,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,25000,25000,2.2605,11059.4,593.0,0.5995,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,32768,32768,2.9938,10945.2,603.5,0.6103,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cold,40000,40000,3.7943,10542.1,596.3,0.6029,,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cached,0,5000,0.4438,11266.9,,,0,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cached,8192,13192,0.4747,10533.8,,,8192,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cached,16384,21384,0.504,9920.4,,,16384,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cached,24576,29576,0.5329,9383.3,,,24576,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,prefill_cached,32768,37768,0.5599,8930.0,,,32768,,,
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,1,20000,,,,,,8.176,122.3,1
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,2,20000,,,,,,8.338,239.6,2
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,4,20000,,,,,,9.889,404.5,4
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,8,20000,,,,,,9.174,848.9,8
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,12,20000,,,,,,12.837,976.4,12
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,1,2048,,,,,,9.021,110.9,1
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,8,2048,,,,,,9.005,889.8,8
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,1,40000,,,,,,7.692,130.0,1
+O7,E5a + MTP 投机解码,o7-e5a-mtp,12,decode,8,40000,,,,,,9.336,832.9,8
 O7b,O7 + ReplaySSM,o7b-e5a-mtp-replayssm,12,prefill_cold,1024,1024,0.0955,10719.3,524.2,0.53,,,,
 O7b,O7 + ReplaySSM,o7b-e5a-mtp-replayssm,12,prefill_cold,2048,2048,0.1749,11706.7,574.8,0.5812,,,,
 O7b,O7 + ReplaySSM,o7b-e5a-mtp-replayssm,12,prefill_cold,4096,4096,0.3613,11336.0,561.2,0.5674,,,,
