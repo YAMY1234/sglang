@@ -1,0 +1,9 @@
+agent,model,calls,input_tokens,cache_write_tokens,cache_read_tokens,output_tokens,total_tokens,api_equiv_usd,first,last,plan_weekly_pct,plan_as_of
+主会话,claude-opus-5-5,426,944,1212774,91450378,486837,93150933,37.73,2026-12-04T18:15,2026-12-04T21:31,83.0,2026-12-04T13:30
+子代理：Analyze Qwen3.5 megakernel path,claude-opus-5-5,61,122,175412,8553404,33491,8762429,3.26,2026-12-04T18:42,2026-12-04T18:48,83.0,2026-12-04T13:30
+子代理：Analyze qwen38-fn-rubin optimizations,claude-opus-5-5,70,140,225881,10159852,54802,10440675,4.26,2026-12-04T18:42,2026-12-04T18:55,83.0,2026-12-04T13:30
+子代理：Build H100 kernel microbenchmarks,claude-opus-5-5,46,92,151090,5563649,24859,5739690,2.37,2026-12-04T21:27,2026-12-04T21:31,83.0,2026-12-04T13:30
+子代理：Check Modal H100 to H200 upgrade docs,claude-haiku-5-5,2,4,10231,3471,930,14636,0.0,2026-12-04T20:38,2026-12-04T20:38,83.0,2026-12-04T13:30
+子代理：Read InferenceX Qwen3.5 page,claude-haiku-5-5,9,18,122784,376841,9172,508815,0.02,2026-12-04T18:42,2026-12-04T18:43,83.0,2026-12-04T13:30
+子代理：Read-only code analysis of an SGLang checkout,claude-opus-5-5,44,90,171385,5474021,28272,5673768,2.52,2026-12-04T18:44,2026-12-04T18:48,83.0,2026-12-04T13:30
+子代理：Realistic workload analysis,claude-opus-5-5,186,378,862613,36996972,294105,38154068,17.6,2026-12-04T20:13,2026-12-04T21:31,83.0,2026-12-04T13:30

@@ -50,7 +50,7 @@ def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
             f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
             f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
         )
-    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic")
+    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client")
 
 
 prep_image = (
@@ -109,8 +109,10 @@ def get_json(url: str):
 
 
 def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool,
-           prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
-    """workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
+           prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live", micro: bool = False,
+           model: str = MODEL) -> dict:
+    """micro: run micro_client's prefill/decode sweeps on the fresh server first. model: checkpoint path.
+    workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
     C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub)."""
     import asyncio
 
@@ -123,7 +125,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
     if "H100" not in gpu:  # never benchmark on a substituted GPU
         raise RuntimeError(f"expected an H100, got {gpu!r}")
     port, url = 30000, "http://127.0.0.1:30000"
-    cmd = ["python3", "-m", "sglang.launch_server", "--model-path", MODEL, "--served-model-name", "m",
+    cmd = ["python3", "-m", "sglang.launch_server", "--model-path", model, "--served-model-name", "m",
            "--host", "127.0.0.1", "--port", str(port), *shlex.split(server_args)]
     if prefill_profile:  # the profiler endpoints need an admin key; a throwaway one for this container
         import secrets
@@ -155,6 +157,10 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
                       f"wall={p['request_wall_s']:.2f}s gpu_busy={p['gpu_busy_ms']:.0f}ms {p['by_class_share']}", flush=True)
         if correctness:
             out["correctness"] = asyncio.run(bench_client.correctness(url))
+        if micro:  # on the fresh server, before the warmup fills the cache; it flushes as it goes
+            import micro_client
+
+            out["micro"] = micro_client.run(url, w, out["server_info"])
         if any(x for x in levels.split(",")):  # the throughput sweep assumes a warm server
             out["warmup"] = asyncio.run((bench_agentic if agentic else bench_client).warmup(url, w))
         reqs, off, out["levels"] = w.get("requests", []), 0, []
@@ -200,22 +206,19 @@ GPU_KW = dict(gpu="H100!", volumes={"/models": models, "/results": results}, tim
 
 
 @app.function(image=sglang_image(IMAGES["main"]), **GPU_KW)
-def bench_main(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
-               probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
-    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
+def bench_main(label: str, **kw) -> dict:
+    return _bench(label, **kw)
 
 
 # HiCache keeps KV/state copies in host memory, so its container needs more RAM than the default 64 GiB.
 @app.function(image=sglang_image(IMAGES["main"]), **{**GPU_KW, "memory": 131072})
-def bench_main_bigmem(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
-                      probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
-    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
+def bench_main_bigmem(label: str, **kw) -> dict:
+    return _bench(label, **kw)
 
 
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), **GPU_KW)
-def bench_skipins(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
-                  probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live") -> dict:
-    return _bench(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
+def bench_skipins(label: str, **kw) -> dict:
+    return _bench(label, **kw)
 
 
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), cpu=2, memory=8192, timeout=900)
@@ -244,9 +247,10 @@ def prepare(n: int = 256, families: int = 4, seed: int = 0):
 @app.local_entrypoint()
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
           correctness: bool = True, probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD,
-          feed: str = "live"):
+          feed: str = "live", micro: bool = False, model: str = MODEL):
     fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
-    out = fn.remote(label, server_args, env, levels, correctness, probe, prefill_profile, workload, feed)
+    out = fn.remote(label, server_args=server_args, env=env, levels=levels, correctness=correctness, probe=probe,
+                    prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro, model=model)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")
     with open(f"../results/raw/{label}.json", "w") as fh:

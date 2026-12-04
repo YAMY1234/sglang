@@ -19,6 +19,7 @@
   .qt .controls { display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs); align-items: center; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
   .qt .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: var(--cds-gap-md); margin-top: var(--cds-gap-md); }
   .qt .pane { border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-md); min-width: 0; }
+  .qt #spend h3 { font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); margin: var(--cds-gap-md) 0 var(--cds-gap-xs); }
   .qt .pane h3 { font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
   .qt .chart { position: relative; min-height: 340px; }
   .qt .chart.short { min-height: 300px; }
@@ -82,6 +83,11 @@
       <div class="tile-value" data-draw="t-cost" data-source="spend" data-field="total_usd" data-row="0">—</div>
       <div class="tile-note" data-draw="t-cost-note">—</div>
       <div class="bar-track"><div class="bar-fill" data-draw="t-cost-bar"></div></div>
+    </div>
+    <div class="card">
+      <div class="tile-label">Claude token 花销（按 API 标价折算）</div>
+      <div class="tile-value" data-draw="t-claude" data-source="claude" data-field="usd" data-row="0">—</div>
+      <div class="tile-note" data-draw="t-claude-note">—</div>
     </div>
   </section>
 
@@ -155,10 +161,19 @@
 
   <section id="spend" class="card">
     <h2>花费明细</h2>
+    <h3>GPU（Modal，H100）</h3>
     <div class="tbl-wrap">
       <table data-source="cost" data-row-key="app_id">
         <thead><tr><th data-field="item">项目</th><th data-field="started">开始时间（太平洋时间）</th><th data-field="cost_usd" class="num">花费（美元）</th></tr></thead>
         <tbody data-draw="cost-rows"></tbody>
+      </table>
+    </div>
+    <h3>Claude token（本项目的 Claude Code 会话和子代理）</h3>
+    <p class="sub">每个 API 响应只算一次，按 Anthropic 官方 API 标价折算（Opus 5.5：输入 $4、输出 $20、缓存读 $0.20 / 百万 token，缓存写 1.25 倍或 2 倍输入价）。账号是订阅制，这个金额是等价参考，不是实际账单；实际约束是订阅的每周额度。</p>
+    <div class="tbl-wrap">
+      <table data-source="claude_usage" data-row-key="agent,model">
+        <thead><tr><th data-field="agent">会话 / 子代理</th><th data-field="model">模型</th><th data-field="calls" class="num">API 调用</th><th data-field="output_tokens" class="num">输出 token</th><th data-field="cache_read_tokens" class="num">缓存读 token</th><th data-field="total_tokens" class="num">合计 token</th><th data-field="api_equiv_usd" class="num">折算（美元）</th></tr></thead>
+        <tbody data-draw="claude-rows"></tbody>
       </table>
     </div>
   </section>
@@ -279,6 +294,17 @@
     fn: (cost) => [{ total_usd: d3.sum(cost, (r) => +r.cost_usd), runs_billed: cost.length }],
   });
 
+  dash.calc('claude', {
+    inputs: ['claude_usage'],
+    title: 'Claude token 花销',
+    description: '本项目所有 Claude Code 会话和子代理的 token 用量，按 API 标价折算的美元合计；附订阅每周额度的已用比例。',
+    fn: (u) => [{
+      usd: d3.sum(u, (r) => +r.api_equiv_usd), tokens: d3.sum(u, (r) => +r.total_tokens), output: d3.sum(u, (r) => +r.output_tokens),
+      calls: d3.sum(u, (r) => +r.calls), plan_weekly_pct: u.length && u[0].plan_weekly_pct !== '' ? +u[0].plan_weekly_pct : null,
+      plan_as_of: u.length ? u[0].plan_as_of : '',
+    }],
+  });
+
   function span(text, attrs = {}) {
     const s = document.createElement('span');
     s.textContent = text;
@@ -359,6 +385,20 @@
     const share = s.status === 'ok' && s.data.length ? Math.min(1, s.data[0].total_usd / QT.BUDGET_USD) : 0;
     el.style.width = (share * 100).toFixed(1) + '%';
     el.style.background = share > 0.8 ? 'var(--color-bad)' : share > 0.5 ? 'var(--color-warn)' : 'var(--color-ok)';
+  });
+
+  dash.draw('t-claude', (el) => {
+    const s = dash.data('claude');
+    el.classList.toggle('dash-skeleton', s.status === 'loading');
+    el.textContent = s.status === 'ok' && s.data.length ? QT.usd(s.data[0].usd) : '—';
+  });
+  dash.draw('t-claude-note', (el) => {
+    const s = dash.data('claude');
+    el.classList.toggle('dash-skeleton', s.status === 'loading');
+    if (s.status !== 'ok' || !s.data.length) { el.textContent = '—'; return; }
+    const c = s.data[0];
+    const plan = c.plan_weekly_pct === null ? '' : ` · 订阅本周额度已用 ${c.plan_weekly_pct}%（${String(c.plan_as_of).slice(11, 16)}）`;
+    el.textContent = `${d3.format('.1f')(c.tokens / 1e6)}M token，其中输出 ${d3.format('.2f')(c.output / 1e6)}M · ${QT.int(c.calls)} 次调用${plan}`;
   });
 
   dash.draw('wl-pick', (el) => {
@@ -607,6 +647,12 @@
   dash.draw('cost-rows', tableRows('cost', (r) => enc(r.app_id), [
     { f: 'item' }, { f: 'started', fmt: (v) => String(v).slice(11, 16) }, { f: 'cost_usd', cls: 'num', fmt: (v) => QT.usd(+v) }]));
   const n0 = (v) => QT.int(+v), s1 = (v) => QT.s1(+v);
+  const mtok = (v) => d3.format('.1f')(+v / 1e6) + 'M';
+  dash.draw('claude-rows', tableRows('claude_usage', (r) => enc(r.agent) + ',' + enc(r.model), [
+    { f: 'agent' }, { f: 'model', fmt: (v) => String(v).replace(/^claude-/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/^./, (c) => c.toUpperCase()) },
+    { f: 'calls', cls: 'num', fmt: n0 },
+    { f: 'output_tokens', cls: 'num', fmt: n0 }, { f: 'cache_read_tokens', cls: 'num', fmt: mtok },
+    { f: 'total_tokens', cls: 'num', fmt: mtok }, { f: 'api_equiv_usd', cls: 'num', fmt: (v) => QT.usd(+v) }]));
   dash.draw('run-rows', tableRows('runs', (r) => enc(r.config) + ',' + enc(r.concurrency), [
     { f: 'workload' }, { f: 'run' }, { f: 'concurrency', cls: 'num' },
     { f: 'total_tok_per_s_gpu', cls: 'num', fmt: n0 }, { f: 'input_tok_per_s_gpu', cls: 'num', fmt: n0 },
