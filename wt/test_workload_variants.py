@@ -1,6 +1,6 @@
-"""CPU-only checks for workload variants B/C, the hit simulator and the agentic client.
+"""CPU-only checks for workload variants B/C/D (A/B/C byte-identical), the hit simulator and the agentic client.
 
-    cd wt && python3 -m unittest test_workload_variants -v
+    cd wt && python3 -m unittest test_workload_variants -v   # A/B/C fingerprints, B/C/D constraints
     # the client test needs aiohttp:
     uv run --no-project --with aiohttp python -m unittest test_workload_variants -v
 """
@@ -45,10 +45,18 @@ class TestVariantA(unittest.TestCase):
         self.assertEqual(hashlib.sha256(blob).hexdigest()[:16], "791b1946e5d5be10")
 
 
+def fingerprint(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
+
+
 class TestVariantB(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.w = W.build_b("x", fake_corpus(), 256, 6, 0, tok=FakeTok())
+
+    def test_unchanged(self):
+        # whole built workload (fake tokenizer), fingerprinted before variant D was added
+        self.assertEqual(fingerprint(self.w), "6a90d4f74dcc15c2")
 
     def test_constraints(self):
         s = W.summarize(self.w)
@@ -74,6 +82,10 @@ class TestVariantC(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.w = W.build_c("x", fake_corpus(), 32, 0, tok=FakeTok())
+
+    def test_unchanged(self):
+        # whole built workload incl. the level plan (fake tokenizer), fingerprinted before variant D
+        self.assertEqual(fingerprint(self.w), "f4bde4b4b2404853")
 
     def test_constraints(self):
         s = W.summarize(self.w)
@@ -154,64 +166,146 @@ class TestHitSim(unittest.TestCase):
         self.assertEqual(sim.tot[("dplus", "grid")], 16_384)
 
 
+def run_fake_server(w: dict, concurrency: int, warm: bool = False):
+    """Run bench_agentic (optionally warmup, then run_level) against an in-process fake /generate
+    server. Returns (result, list of prompts the server saw)."""
+    from aiohttp import web
+
+    import bench_agentic
+
+    seen = []
+
+    async def generate(request):
+        body = await request.json()
+        ids, n = body["input_ids"], body["sampling_params"]["max_new_tokens"]
+        seen.append(ids)
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        out = [-(len(ids) * 7 + i) % 151_000 + 1 for i in range(n)]  # deterministic fake generation
+        for k in (1, n):
+            d = {"output_ids": out[:k], "meta_info": {"completion_tokens": k, "prompt_tokens": len(ids),
+                                                     "cached_tokens": 0}}
+            await resp.write(f"data: {json.dumps(d)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    async def main():
+        app = web.Application(client_max_size=1 << 30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        try:
+            if warm:
+                await bench_agentic.warmup(url, w)
+            reqs = bench_agentic.level_requests(w, concurrency)
+            return await bench_agentic.run_level(url, w, reqs, concurrency)
+        finally:
+            await runner.cleanup()
+
+    return asyncio.run(main()), seen
+
+
+def check_live_feed(tc: unittest.TestCase, w: dict, res: dict, seen: list, concurrency: int):
+    tc.assertEqual(res["summary"]["num_requests"], sum(l["n"] for l in w["plan"][str(concurrency)]))
+    for r in res["requests"]:
+        tc.assertEqual(r["input_len"], r["planned_input_len"])
+    # live feed: a turn's prompt must contain the previous item's *generated* ids, not its stub
+    turns = [r for r in res["requests"] if r["kind"] == "turn"]
+    tc.assertTrue(turns)
+    r = turns[-1]
+    it = w["sessions"][r["sid"]]["items"][r["idx"]]
+    o, n = it["new"]
+    tail = w["pool"][o : o + n]
+    prompt = next(x for x in seen if len(x) == r["input_len"] and x[-n:] == tail)
+    ctx = w["sessions"][r["sid"]]["items"][it["ctx"]]
+    stub = W.c_stub_output(w, r["sid"], it["ctx"])
+    start = ctx["input_len"]
+    tc.assertNotEqual(prompt[start : start + len(stub)], stub)
+    expect = [-(ctx["input_len"] * 7 + i) % 151_000 + 1 for i in range(ctx["output_len"])]
+    tc.assertEqual(prompt[start : start + len(stub)], expect)
+
+
 class TestAgenticClient(unittest.TestCase):
     def test_against_fake_server(self):
         try:
-            from aiohttp import web
+            import aiohttp  # noqa: F401
         except ImportError:
             self.skipTest("aiohttp not installed")
-        import bench_agentic
-
         w = W.build_c("x", fake_corpus(), 32, 0, tok=FakeTok())
-        seen = []
+        res, seen = run_fake_server(w, 4)
+        check_live_feed(self, w, res, seen, 4)
 
-        async def generate(request):
-            body = await request.json()
-            ids, n = body["input_ids"], body["sampling_params"]["max_new_tokens"]
-            seen.append(ids)
-            resp = web.StreamResponse()
-            await resp.prepare(request)
-            out = [-(len(ids) * 7 + i) % 151_000 + 1 for i in range(n)]  # deterministic fake generation
-            for k in (1, n):
-                d = {"output_ids": out[:k], "meta_info": {"completion_tokens": k, "prompt_tokens": len(ids),
-                                                         "cached_tokens": 0}}
-                await resp.write(f"data: {json.dumps(d)}\n\n".encode())
-            await resp.write(b"data: [DONE]\n\n")
-            return resp
-
-        async def main():
-            app = web.Application(client_max_size=1 << 30)
-            app.router.add_post("/generate", generate)
-            runner = web.AppRunner(app)
-            await runner.setup()
-            site = web.TCPSite(runner, "127.0.0.1", 0)
-            await site.start()
-            port = site._server.sockets[0].getsockname()[1]
-            url = f"http://127.0.0.1:{port}"
-            try:
-                reqs = bench_agentic.level_requests(w, 4)
-                return await bench_agentic.run_level(url, w, reqs, 4)
-            finally:
-                await runner.cleanup()
-
-        res = asyncio.run(main())
-        self.assertEqual(res["summary"]["num_requests"], sum(l["n"] for l in w["plan"]["4"]))
+    def test_variant_d_unchanged_client(self):
+        try:
+            import aiohttp  # noqa: F401
+        except ImportError:
+            self.skipTest("aiohttp not installed")
+        w = W.build_d("x", fake_corpus(), 32, 0, tok=FakeTok())
+        res, seen = run_fake_server(w, 4, warm=True)
+        check_live_feed(self, w, res, seen, 4)
+        # warm-up: sys, then every cross-user agent prefix (sys + body_k)
+        k = w["spec"]["num_prefixes"]
+        self.assertEqual(seen[0], w["sys"])
+        for f in range(k):
+            self.assertEqual(seen[1 + f], W.d_prefix_ids(w, f))
+            self.assertEqual(len(seen[1 + f]), w["spec"]["prefix_len"][f])
+        # start items: prompt = sys + agent body + task, i.e. the cross-user prefix comes first
         for r in res["requests"]:
-            self.assertEqual(r["input_len"], r["planned_input_len"])
-        # live feed: a turn's prompt must contain the previous item's *generated* ids, not its stub
-        turns = [r for r in res["requests"] if r["kind"] == "turn"]
-        self.assertTrue(turns)
-        r = turns[-1]
-        it = w["sessions"][r["sid"]]["items"][r["idx"]]
-        o, n = it["new"]
-        tail = w["pool"][o : o + n]
-        prompt = next(x for x in seen if len(x) == r["input_len"] and x[-n:] == tail)
-        ctx = w["sessions"][r["sid"]]["items"][it["ctx"]]
-        stub = W.c_stub_output(w, r["sid"], it["ctx"])
-        start = ctx["input_len"]
-        self.assertNotEqual(prompt[start : start + len(stub)], stub)
-        expect = [-(ctx["input_len"] * 7 + i) % 151_000 + 1 for i in range(ctx["output_len"])]
-        self.assertEqual(prompt[start : start + len(stub)], expect)
+            if r["kind"] == "start":
+                it = w["sessions"][r["sid"]]["items"][r["idx"]]
+                p = next(x for x in seen if len(x) == r["input_len"] and x[: len(w["sys"])] == w["sys"]
+                         and x[-it["new"][1]:] == w["pool"][it["new"][0] : it["new"][0] + it["new"][1]])
+                self.assertEqual(len(p), it["input_len"])
+
+
+class TestVariantD(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.w = W.build_d("x", fake_corpus(), 32, 0, tok=FakeTok())
+
+    def test_constraints(self):
+        w = self.w
+        s = W.summarize(w)
+        st = W.d_stats([it for sess in w["sessions"] for it in sess["items"]])
+        self.assertAlmostEqual(st["xshared"], 0.80, delta=0.01)
+        for k, target in (("p50", 25_000), ("p90", 38_000), ("p99", 40_000)):
+            self.assertLess(abs(s["input"][k] - target) / target, 0.06, k)
+        for k, target in (("p50", 250), ("p90", 500), ("p99", 600)):
+            self.assertLess(abs(s["output"][k] - target) / target, 0.06, k)
+        self.assertGreater(st["ideal_dplus"], st["xshared"] + 0.08)  # own earlier turns come on top
+        for c, lanes in w["plan"].items():  # every measured level averages 80% cross-user
+            ps = W.d_stats(W._plan_items(w["sessions"], lanes))
+            self.assertAlmostEqual(ps["xshared"], 0.80, delta=0.02, msg=c)
+            self.assertLess(abs(ps["input_mean"] / 25_000 - 1), 0.08, c)
+
+    def test_cross_user_prefixes(self):
+        w = self.w
+        pre = {}
+        for sess in w["sessions"]:
+            for it in sess["items"]:
+                p = W.c_prompt(w, sess["sid"], it["idx"])
+                self.assertEqual(len(p), it["input_len"])
+                self.assertEqual(it["xshared_len"], w["spec"]["prefix_len"][it["fam"]])
+                head = p[: it["xshared_len"]]
+                self.assertEqual(pre.setdefault(it["fam"], head), head)  # same agent -> same prefix
+                if it["kind"] == "turn":
+                    prev = W.c_prompt(w, sess["sid"], it["ctx"]) + W.c_stub_output(w, sess["sid"], it["ctx"])
+                    self.assertEqual(p[: len(prev)], prev)
+        self.assertEqual(len(pre), w["spec"]["num_prefixes"])
+        heads = list(pre.values())
+        for i in range(len(heads)):  # agents share only the global sys, then diverge
+            for j in range(i + 1, len(heads)):
+                self.assertEqual(heads[i][: W.D_SYS_LEN], heads[j][: W.D_SYS_LEN])
+                self.assertNotEqual(heads[i][W.D_SYS_LEN : W.D_SYS_LEN + 64], heads[j][W.D_SYS_LEN : W.D_SYS_LEN + 64])
+        # every cross-user prefix is shared by many sessions (users)
+        users = {}
+        for r in w["requests"]:
+            users.setdefault(r["fam"], set()).add(r["sid"])
+        self.assertTrue(all(len(u) >= 8 for u in users.values()), {f: len(u) for f, u in users.items()})
 
 
 if __name__ == "__main__":

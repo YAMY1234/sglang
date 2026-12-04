@@ -1,7 +1,8 @@
-"""Build workload variants B and C on CPU (no GPU) and write them to the results volume.
+"""Build workload variants B, C and D on CPU (no GPU) and write them to the results volume.
 
     cd wt
     modal run build_workloads.py                       # builds B and C, prints summaries
+    modal run build_workloads.py --variants D          # variant D (cross-user prefixes + sessions)
     modal run build_workloads.py --variants B          # just B
     modal run build_workloads.py --variants "" --analyze-name w256_f4_s0  # theory for an existing file (read-only)
     modal run build_workloads.py --variants "" --replan-name wC_agentic_s32_s0  # refresh C's level plan
@@ -9,6 +10,7 @@
 Outputs (never overwrites an existing file unless --force; refuses to touch the A workload):
     /results/workloads/wB_fixedprefix_n256_k6_s0.json   (+ .summary.json)
     /results/workloads/wC_agentic_s32_s0.json           (+ .summary.json)
+    /results/workloads/wD_xshared_k4_s32_s0.json        (+ .summary.json)
 """
 from __future__ import annotations
 
@@ -62,12 +64,15 @@ def build(variant: str, name: str, seed: int = 0, n: int = 256, families: int = 
         w = workload.build_b(MODEL, corpus, n=n, num_families=families, seed=seed)
     elif variant == "C":
         w = workload.build_c(MODEL, corpus, num_sessions=sessions, seed=seed)
+    elif variant == "D":
+        w = workload.build_d(MODEL, corpus, num_sessions=sessions, seed=seed)
     else:
         raise ValueError(variant)
-    s = workload.summarize_variant(w)
+    s = workload.summarize_variant_d(w) if variant == "D" else workload.summarize_variant(w)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
-        json.dump(w, fh)
+        # D copies each agent prefix into every task start (~7M pool ids): write it compactly
+        json.dump(w, fh, **({"separators": (",", ":")} if variant == "D" else {}))
     with open(path.replace(".json", ".summary.json"), "w") as fh:
         json.dump(s, fh, indent=1)
     results.commit()
@@ -83,6 +88,8 @@ def analyze(name: str) -> dict:
 
     with open(f"/results/workloads/{name}.json") as fh:
         w = json.load(fh)
+    if w.get("spec", {}).get("variant") == "D":
+        return workload.summarize_variant_d(w)
     return workload.summarize_variant(w)
 
 
@@ -116,7 +123,8 @@ def main(variants: str = "B,C", seed: int = 0, force: bool = False, analyze_name
         outs[analyze_name] = analyze.remote(analyze_name)
     if replan_name:
         outs[replan_name] = replan.remote(replan_name)
-    names = {"B": f"wB_fixedprefix_n256_k6_s{seed}", "C": f"wC_agentic_s32_s{seed}"}
+    names = {"B": f"wB_fixedprefix_n256_k6_s{seed}", "C": f"wC_agentic_s32_s{seed}",
+             "D": f"wD_xshared_k4_s32_s{seed}"}
     calls = {v: build.spawn(v, names[v], seed=seed, force=force) for v in filter(None, variants.split(","))}
     for v, call in calls.items():
         outs[names[v]] = call.get()

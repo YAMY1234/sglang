@@ -641,6 +641,270 @@ def summarize_variant(w: dict, theory: bool = True) -> dict:
     return s
 
 
+# =====================================================================================
+# Variant D: cross-user shared prefixes + append-only multi-turn sessions.
+#
+# Reading of "80% shared" (the user's): on average 80% of each request's input tokens are shared
+# with OTHER users' requests (system prompt, tool definitions, shared context); after that prefix
+# each user's agent diverges. Reuse of a user's own earlier turns comes on top, so the ideal cache
+# hit is well above 80%. Assumptions (exact meaning still open, see notes/workload_realism.md):
+#   * "shared with other users" = the request starts with one of D_K cross-user prefixes
+#     (global sys + per-agent body); xshared_len = that prefix length; token-weighted
+#     sum(xshared_len) / sum(input_len) = 0.80 over every measured level and the whole file.
+#   * A session is one user's stream of agent tasks. A task (segment) starts from sys + body_k
+#     + a short unique task message, then grows append-only (output + tool result per turn). It
+#     ends when the task is done (probability q_end per turn; the next task picks a new agent
+#     prefix) or when the context would pass the ~40k cap (compaction: same agent, unique summary).
+#   * Tension: the cross-user share of a task's input falls as it grows (S / (S + U)). With mean
+#     input 25k, 80% cross-user leaves ~5k unique tokens per request on average, so a task can only
+#     run ~3 requests (q_end ~0.3) at C's per-turn growth (~1.8k). Compaction at 40k as the only
+#     segment end would instead force either share ~0.35 (PDF quantiles kept) or p50 ~34k (share kept).
+# Same session JSON schema as C (bench_agentic works unchanged); start items carry their agent
+# body inside "new" (prompt = sys + new), so every start of agent k shares sys + body_k.
+# =====================================================================================
+
+D_SYS_LEN = 2048                 # global system prompt shared by every agent prefix
+D_K = 4                          # cross-user prefixes (agent types); Mooncake toolagent has 3 roots
+D_MIN_PREFIX = D_SYS_LEN + 512
+D_TASK = (512, 2560)             # unique user/task message at a task start (uniform)
+D_SUMMARY = (2048, 4096)         # unique compaction summary (uniform)
+D_ITEMS = 24                     # items per session (a session ends at the first fresh context after this)
+D_DELTA_GRID = range(3000, 6501, 250)              # prefix_k = Q_input((k + 0.5) / K) - delta
+D_QEND_GRID = [x / 100 for x in range(20, 41, 2)]  # task-done probability per turn
+
+
+def d_prefix_lens(k: int, delta: int) -> list[int]:
+    return [max(D_MIN_PREFIX, sample_quantiles(INPUT_Q, (i + 0.5) / k) - delta) for i in range(k)]
+
+
+def make_sessions_d(num_sessions: int, seed: int, prefix_len: list[int], q_end: float,
+                    glue_len: dict | None = None, items_per_session: int = D_ITEMS) -> list[dict]:
+    """Session skeletons (lengths only), C's item schema plus:
+      fam         index of the cross-user prefix the item's task started from
+      xshared_len tokens shared with other users' requests (= prefix_len[fam])
+      reason      start items only: "task" (new task, new agent prefix) or "compaction" (same agent)."""
+    g = glue_len or {k: 0 for k in C_GLUE}
+    rng = random.Random(seed)
+    sessions, rid = [], 0
+    for s in range(num_sessions):
+        items, ctx, ctx_len, ctx_out, cap, fam = [], -1, 0, 0, 0, 0
+        while True:
+            O = sample_quantiles(OUTPUT_Q, rng.random())
+            full = len(items) >= items_per_session
+            tool = max(16, min(C_TOOL[2], int(round(C_TOOL[0] * math.exp(C_TOOL[1] * rng.gauss(0, 1))))))
+            nxt = ctx_len + ctx_out + g["tool_open"] + tool + g["tool_close"]
+            done = ctx >= 0 and rng.random() < q_end
+            if ctx < 0 or nxt > cap or done:
+                if full:
+                    break
+                if ctx >= 0 and not done:
+                    reason, text = "compaction", rng.randint(*D_SUMMARY)
+                else:
+                    reason, fam, text = "task", rng.randrange(len(prefix_len)), rng.randint(*D_TASK)
+                cap = rng.randint(*C_CAP)
+                P = prefix_len[fam]
+                L = P + g["start_open"] + text + g["start_close"]
+                it = {"kind": "start", "reason": reason, "fam": fam, "text_len": text, "input_len": L,
+                      "output_len": O, "shared_len": P, "shared_len_prompt": P, "xshared_len": P, "ctx": -1}
+            else:
+                L = nxt
+                it = {"kind": "turn", "fam": fam, "tool_len": tool, "input_len": L, "output_len": O,
+                      "shared_len": ctx_len + ctx_out, "shared_len_prompt": ctx_len,
+                      "xshared_len": prefix_len[fam], "ctx": ctx}
+            items.append(it)
+            ctx, ctx_len, ctx_out = len(items) - 1, L, O
+        for i, it in enumerate(items):
+            it.update(rid=rid, sid=s, idx=i)
+            rid += 1
+        sessions.append({"sid": s, "items": items})
+    return sessions
+
+
+def _q(xs: list, p: float):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(p * len(xs)))]
+
+
+def d_stats(items: list[dict]) -> dict:
+    """Cross-user share (token-weighted and per-request mean), ideal shares and input quantiles."""
+    tot = sum(it["input_len"] for it in items)
+    ins = [it["input_len"] for it in items]
+    return {"requests": len(items),
+            "xshared": round(sum(it["xshared_len"] for it in items) / tot, 4),
+            "xshared_request_mean": round(sum(it["xshared_len"] / it["input_len"] for it in items) / len(items), 4),
+            "ideal_dplus": round(sum(it["shared_len"] for it in items) / tot, 4),
+            "ideal_dminus": round(sum(it["shared_len_prompt"] for it in items) / tot, 4),
+            "input_mean": round(tot / len(items)),
+            "input_p50": _q(ins, 0.5), "input_p90": _q(ins, 0.9), "input_p99": _q(ins, 0.99)}
+
+
+def _d_loss(st: dict) -> float:
+    return (10 * abs(st["xshared"] - SHARED_FRACTION) + abs(st["input_p50"] / 25_000 - 1)
+            + abs(st["input_p90"] / 38_000 - 1) + abs(st["input_p99"] / 40_000 - 1))
+
+
+def calibrate_d(num_sessions: int, seed: int, glue_len: dict | None = None, k: int = D_K) -> tuple[int, float]:
+    """(delta, q_end) on a fixed grid that best meets cross-user share 0.80 and the PDF input quantiles."""
+    best = None
+    for delta in D_DELTA_GRID:
+        pl = d_prefix_lens(k, delta)
+        for q_end in D_QEND_GRID:
+            its = [it for s in make_sessions_d(num_sessions, seed, pl, q_end, glue_len) for it in s["items"]]
+            l = _d_loss(d_stats(its))
+            if best is None or l < best[0]:
+                best = (l, delta, q_end)
+    return best[1], best[2]
+
+
+def d_level_plan(sessions: list[dict], seed: int, level_turns: dict = C_LEVEL_TURNS, tries: int = 400) -> dict:
+    """Same plan schema and window rule as c_level_plan (disjoint sessions, one window per lane), but
+    the kept draw is the one whose CROSS-USER share and mean input are closest to 0.80 / 25k."""
+    rng = random.Random(seed + 7)
+    free = list(range(len(sessions)))
+    plan = {}
+    for c, m in sorted(level_turns.items()):
+        best, best_score = None, None
+        for _ in range(tries):
+            sids = rng.sample(free, c)
+            lanes = [{"sid": s, "start": rng.randint(1, len(sessions[s]["items"]) - m), "n": m} for s in sids]
+            st = d_stats(_plan_items(sessions, lanes))
+            score = abs(st["xshared"] - SHARED_FRACTION) + 0.25 * abs(st["input_mean"] / 25_000 - 1)
+            if best_score is None or score < best_score:
+                best, best_score = lanes, score
+        plan[str(c)] = best
+        used = {l["sid"] for l in best}
+        free = [s for s in free if s not in used]
+    return plan
+
+
+def build_d(tokenizer_path: str, corpus_texts: list[str], num_sessions: int, seed: int, tok=None,
+            k: int = D_K) -> dict:
+    if tok is None:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(tokenizer_path)
+    glue = {name: tok.encode(v, add_special_tokens=False) for name, v in C_GLUE.items()}
+    glue_len = {name: len(v) for name, v in glue.items()}
+    delta, q_end = calibrate_d(num_sessions, seed, glue_len, k)
+    prefix_len = d_prefix_lens(k, delta)
+    sessions = make_sessions_d(num_sessions, seed, prefix_len, q_end, glue_len)
+    its = [it for s in sessions for it in s["items"]]
+    need = (D_SYS_LEN + sum(p - D_SYS_LEN for p in prefix_len) + sum(it["output_len"] for it in its)
+            + sum(it.get("text_len", 0) + it.get("tool_len", 0) for it in its))
+    stream = _token_stream(tokenizer_path, corpus_texts, seed + 303, need=need + 10_000, tok=tok)
+    sys_ids = stream.take(D_SYS_LEN)
+    bodies = [stream.take(p - D_SYS_LEN) for p in prefix_len]  # agent k's tools / shared context
+    pool: list[int] = []
+
+    def put(ids):
+        pool.extend(ids)
+        return [len(pool) - len(ids), len(ids)]
+
+    for it in its:
+        if it["kind"] == "start":  # the body is copied into every start: prompt = sys + new
+            it["new"] = put(bodies[it["fam"]] + glue["start_open"] + stream.take(it.pop("text_len")) + glue["start_close"])
+        else:
+            it["new"] = put(glue["tool_open"] + stream.take(it.pop("tool_len")) + glue["tool_close"])
+        it["stub"] = put(stream.take(it["output_len"]))
+    w = {
+        "spec": {"variant": "D", "input_q": INPUT_Q, "output_q": OUTPUT_Q, "shared_fraction": SHARED_FRACTION,
+                 "shared_definition": "cross-user: sum(xshared_len) / sum(input_len); xshared_len = the "
+                                      "request's agent prefix (sys + body_k) that other users' requests also start with",
+                 "num_sessions": num_sessions, "seed": seed, "sys_len": D_SYS_LEN, "num_prefixes": k,
+                 "prefix_len": prefix_len, "delta": delta, "q_end": q_end, "task": D_TASK, "summary": D_SUMMARY,
+                 "tool": C_TOOL, "cap": C_CAP, "items_per_session": D_ITEMS, "glue_len": glue_len,
+                 "level_turns": C_LEVEL_TURNS,
+                 "arrival": "closed loop over sessions, same as C: `concurrency` lanes, each replays one session "
+                            "window request by request (next request sent when the previous finishes, think "
+                            "time 0); a window starting mid-task first replays its context turn unmeasured"},
+        "sys": sys_ids,
+        "pool": pool,
+        "sessions": sessions,
+        "plan": d_level_plan(sessions, seed),
+    }
+    w["requests"] = [{key: it[key] for key in ("rid", "sid", "idx", "kind", "input_len", "output_len", "shared_len",
+                                               "shared_len_prompt", "xshared_len", "fam")} | {"family": it["sid"]}
+                     for s in sessions for it in s["items"]]
+    return w
+
+
+def d_working_set(w: dict) -> dict:
+    """Per level: KV tokens the level keeps live with a perfect cache = distinct agent prefixes its
+    windows use (sys counted once) + each lane's largest unique context (prompt + output - prefix)."""
+    out = {}
+    for c, lanes in w["plan"].items():
+        fams, uniq = set(), 0
+        for l in lanes:
+            its = w["sessions"][l["sid"]]["items"][l["start"] : l["start"] + l["n"]]
+            fams.update(it["fam"] for it in its)
+            uniq += max(it["input_len"] + it["output_len"] - it["xshared_len"] for it in its)
+        pre = D_SYS_LEN + sum(w["spec"]["prefix_len"][f] - D_SYS_LEN for f in fams)
+        out[c] = {"prefixes": len(fams), "prefix_tokens": pre, "lane_unique_tokens": uniq, "total": pre + uniq}
+    return out
+
+
+def d_prefix_ids(w: dict, k: int) -> list[int]:
+    """Variant D: token ids of cross-user prefix k (sys + agent body), as every task start of agent k
+    begins. Used by the harness warm-up: these prefixes are hot in production (shared by many users)."""
+    it = next(it for s in w["sessions"] for it in s["items"] if it["kind"] == "start" and it["fam"] == k)
+    o = it["new"][0]
+    return list(w["sys"]) + w["pool"][o : o + w["spec"]["prefix_len"][k] - len(w["sys"])]
+
+
+def bench_sequence_theory(w: dict, levels=(1, 4, 8, 16), chunk: int = CHUNK) -> dict:
+    """Variants C/D: hit fractions (infinite cache) of exactly what modal_bench + bench_agentic send:
+    warm-up (sys; for D also every agent prefix), then per level (cache kept across levels) each
+    lane's unmeasured context turn followed by its measured window. Lanes run one after another
+    here (real lanes interleave), so a shared prefix is published by whichever lane reaches it first."""
+    sim = HitSim(chunk)
+    sim.add(list(w["sys"]), _stub(10**6, 1), record=False)
+    if w["spec"].get("variant") == "D":
+        for k in range(w["spec"]["num_prefixes"]):
+            sim.add(d_prefix_ids(w, k), _stub(10**6 + 1 + k, 1), record=False)
+    out = {}
+    for c in levels:
+        before, tok0 = dict(sim.tot), sim.tok
+        for l in w["plan"][str(c)]:
+            items = w["sessions"][l["sid"]]["items"]
+            win = items[l["start"] : l["start"] + l["n"]]
+            first = next((it for it in win if it["kind"] != "cold"), None)
+            if first is not None and first["kind"] == "turn":
+                cit = items[first["ctx"]]
+                sim.add(c_prompt(w, l["sid"], cit["idx"]), c_stub_output(w, l["sid"], cit["idx"]), record=False)
+            for it in win:
+                sim.add(c_prompt(w, l["sid"], it["idx"]), c_stub_output(w, l["sid"], it["idx"]))
+        tok = sim.tok - tok0
+        out[str(c)] = {f"{p}_{m}": round((sim.tot[(m, p)] - before[(m, p)]) / tok, 4) for p in POLICIES for m in MODES}
+    return out
+
+
+def summarize_variant_d(w: dict, theory: bool = True) -> dict:
+    """summarize_variant() plus D's cross-user share, structure, per-level stats/theory and working set."""
+    s = summarize_variant(w, theory)
+    its = [it for sess in w["sessions"] for it in sess["items"]]
+    s["xshared"] = d_stats(its)
+    xs = [it["xshared_len"] / it["input_len"] for it in its]
+    s["xshared_request_quantiles"] = {p: round(_q(xs, p), 3) for p in (0.1, 0.5, 0.9)}
+    tot = sum(it["input_len"] for it in its)
+    kinds = {}
+    for it in its:
+        key = it["kind"] if it["kind"] == "turn" else f"start_{it['reason']}"
+        kinds.setdefault(key, [0, 0])
+        kinds[key][0] += 1
+        kinds[key][1] += it["input_len"]
+    s["kinds"] = {key: {"n": v[0], "token_share": round(v[1] / tot, 3)} for key, v in kinds.items()}
+    starts = sum(1 for it in its if it["kind"] == "start")
+    s["requests_per_task_segment"] = round(len(its) / starts, 2)
+    turns = [it for it in its if it["kind"] == "turn"]
+    s["new_tokens_per_turn_mean"] = round(sum(it["input_len"] - it["shared_len"] for it in turns) / max(1, len(turns)), 1)
+    s["plan_stats"] = {c: d_stats(_plan_items(w["sessions"], lanes)) for c, lanes in w["plan"].items()}
+    s["working_set"] = d_working_set(w)
+    if theory:
+        s["plan_theory_warm"] = c_level_theory(w)
+        s["bench_sequence_theory"] = bench_sequence_theory(w)
+    return s
+
+
 if __name__ == "__main__":
     reqs = make_requests(2000, 4, 0)
     import json

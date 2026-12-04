@@ -156,9 +156,18 @@ async def run_level(url: str, w: dict, reqs: list[dict], concurrency: int, feed:
 
 
 async def warmup(url: str, w: dict) -> list[dict]:
-    """Prefill the shared system prompt once (C's analogue of bench_client.warmup)."""
+    """Prefill the shared system prompt once (C's analogue of bench_client.warmup). Variant D also
+    prefills each cross-user agent prefix (sys + body_k): shared by many users, hot in production."""
     timeout = aiohttp.ClientTimeout(total=3600)
     async with aiohttp.ClientSession(timeout=timeout) as s:
         res = await generate(s, url, list(w["sys"]), 1)
-    res.pop("output_ids", None)
-    return [res]
+        res.pop("output_ids", None)
+        out = [res]
+        if w.get("spec", {}).get("variant") == "D":
+            from workload import d_prefix_ids
+
+            for k in range(w["spec"]["num_prefixes"]):
+                r = await generate(s, url, d_prefix_ids(w, k), 1)
+                r.pop("output_ids", None)
+                out.append(r)
+    return out
