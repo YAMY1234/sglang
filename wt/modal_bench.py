@@ -114,7 +114,7 @@ def get_json(url: str):
 def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool,
            prefill_profile: bool = False, workload: str = WORKLOAD, feed: str = "live", micro: bool = False,
            model: str = MODEL, accuracy: bool = False, e2e: bool = False, warm_s: float = 300.0,
-           dur_s: float = 1200.0, e2e_kw: str = "") -> dict:
+           dur_s: float = 1200.0, e2e_kw: str = "", micro_parts: str = "") -> dict:
     """micro: run micro_client's prefill/decode sweeps on the fresh server first. model: checkpoint path.
     workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
     C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub), D/D2 (sessions with shared
@@ -189,7 +189,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
         if micro:  # on the fresh server, before the warmup fills the cache; it flushes as it goes
             import micro_client
 
-            out["micro"] = micro_client.run(url, w, out["server_info"])
+            out["micro"] = micro_client.run(url, w, out["server_info"], micro_parts or micro_client.DEFAULT_PARTS)
         if e2e:  # end-to-end trace replay: a fresh server per level, warm-up and primers inside run_e2e
             import gzip
 
@@ -331,11 +331,14 @@ def e2e(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,1
 @app.local_entrypoint()
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
           correctness: bool = True, probe: bool = True, prefill_profile: bool = False, workload: str = WORKLOAD,
-          feed: str = "live", micro: bool = False, model: str = MODEL, accuracy: bool = False):
+          feed: str = "live", micro: bool = False, model: str = MODEL, accuracy: bool = False,
+          micro_parts: str = ""):
+    """micro_parts: comma list of micro_client parts (default prefill_cold,prefill_cached,decode; also
+    residency, fanout); implies --micro."""
     fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
     out = fn.remote(label, server_args=server_args, env=env, levels=levels, correctness=correctness, probe=probe,
-                    prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro, model=model,
-                    accuracy=accuracy)
+                    prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro or bool(micro_parts),
+                    model=model, accuracy=accuracy, micro_parts=micro_parts)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")
     with open(f"../results/raw/{label}.json", "w") as fh:

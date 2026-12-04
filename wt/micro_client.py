@@ -6,6 +6,11 @@ Each one isolates a single cost that the end-to-end benchmark mixes together:
                   and how much a long prefix still costs through attention)
   decode          steady-state time per output token vs batch size and context length
                   (all requests share a cached prefix so the prefill phase stays short)
+  residency       how many multi-turn sessions the cache keeps between turns: K sessions take turns
+                  round-robin (closed loop, `conc` in flight, each turn = previous prompt + 1k new
+                  tokens), K growing; hit vs K shows where KV tokens or state checkpoints run out
+  fanout          M siblings sent at once behind one uncached prefix (a subagent fan-out), then a
+                  second wave: prefill tokens actually computed vs the ideal (prefix once)
 All requests are greedy with ignore_eos, so lengths are exact. The cache is flushed between cases.
 """
 from __future__ import annotations
@@ -188,17 +193,159 @@ def decode(url: str, tok: Tokens, max_running: int, max_new: int = 256) -> list[
     return out
 
 
-def run(url: str, w: dict, server_info: dict) -> dict:
+def _header(tag: int) -> list[int]:
+    """Four token ids unique to `tag` (any ids below the vocab size are valid input): prompts with
+    different tags never share a prefix, whatever text follows."""
+    return [1000 + (tag * 7919 + i * 104729) % 140_000 for i in range(4)]
+
+
+def _server_load(url: str) -> dict:
+    """Pool occupancy from /get_server_info (best effort; field names differ across versions)."""
+    try:
+        with urllib.request.urlopen(f"{url}/get_server_info", timeout=30) as r:
+            info = json.loads(r.read())
+        st0 = (info.get("internal_states") or [{}])[0]
+        return {k: st0.get(k) for k in ("memory_usage", "token_usage", "mamba_usage", "num_running_reqs")
+                if k in st0}
+    except Exception as e:
+        return {"error": repr(e)[:200]}
+
+
+async def _closed_loop(s: aiohttp.ClientSession, url: str, jobs: list, conc: int, make, max_new: int) -> list[dict]:
+    """jobs: session ids in send order; at most `conc` in flight and one per session at a time.
+    make(sid) -> (prompt ids, info dict); called when the job starts (after its session's previous turn)."""
+    q: asyncio.Queue = asyncio.Queue()
+    for j in jobs:
+        q.put_nowait(j)
+    locks: dict = {}
+    out: list[dict] = []
+
+    async def worker():
+        while not q.empty():
+            sid = q.get_nowait()
+            lock = locks.setdefault(sid, asyncio.Lock())
+            async with lock:
+                ids, info = make(sid)
+                r = await _stream(s, url, ids, max_new)
+                t1 = r["stamps"][-1][0] if r["stamps"] else time.perf_counter()
+                out.append({**info, "prompt_tokens": r["prompt_tokens"], "cached_tokens": r["cached_tokens"],
+                            "wall_s": t1 - r["t0"],
+                            "ttft_s": (r["stamps"][0][0] - r["t0"]) if r["stamps"] else None})
+
+    await asyncio.gather(*(worker() for _ in range(conc)))
+    return out
+
+
+def residency(url: str, tok: Tokens, ks=(8, 16, 32, 48, 64), L0: int = 16_000, delta: int = 1_000,
+              rounds: int = 2, conc: int = 16, max_new: int = 250, lmax: int = 40_000) -> list[dict]:
+    """Session residency curve. Sessions keep their state across K steps (session i joins at the first
+    K > i with a cold first turn). Per K: one unmeasured round to bring every session to a turn
+    boundary, then `rounds` measured rounds; a turn's prompt = its previous prompt + `delta` tokens,
+    so the ideal hit is the previous prompt (all of it is reusable at a request-end checkpoint)."""
+    n_tok = len(tok.ids)
+    assert n_tok > lmax + 1, "token stream too short"
+    length: dict[int, int] = {}
+    gen: dict[int, int] = {}  # restarts (a session past lmax restarts cold under a new header)
+
+    def make(sid: int):
+        prev = length.get(sid)
+        L = L0 if prev is None else prev + delta
+        if L > lmax:
+            gen[sid] = gen.get(sid, 0) + 1
+            prev, L = None, L0
+        length[sid] = L
+        start = (sid * 104729 * 7 + gen.get(sid, 0) * 15485863) % (n_tok - lmax)
+        ids = _header(sid * 1000 + gen.get(sid, 0)) + tok.ids[start : start + L]
+        return ids, {"sid": sid, "len": len(ids), "prev": (prev + 4) if prev is not None else 0}
+
+    out = []
+    _flush(url)
+
+    async def main():
+        timeout = aiohttp.ClientTimeout(total=7200)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            for K in ks:
+                t0 = time.perf_counter()
+                await _closed_loop(s, url, list(range(K)), conc, make, max_new)  # bring all K to a boundary
+                t1 = time.perf_counter()
+                rs = await _closed_loop(s, url, [sid for _ in range(rounds) for sid in range(K)], conc, make, max_new)
+                t2 = time.perf_counter()
+                prompt = sum(r["prompt_tokens"] or 0 for r in rs)
+                cached = sum(r["cached_tokens"] or 0 for r in rs)
+                ideal = sum(r["prev"] for r in rs)
+                kept = sum((r["cached_tokens"] or 0) >= 0.9 * r["prev"] for r in rs if r["prev"])
+                res = {"K": K, "requests": len(rs), "hit": cached / prompt, "ideal_hit": ideal / prompt,
+                       "hit_over_ideal": cached / ideal if ideal else None,
+                       "sessions_retained": kept / max(1, sum(1 for r in rs if r["prev"])),
+                       "resident_demand_tokens": sum(length[sid] for sid in range(K)),
+                       "new_tokens": prompt - cached, "warm_s": t1 - t0, "measure_s": t2 - t1,
+                       "new_tok_per_s": (prompt - cached) / (t2 - t1),
+                       "ttft_p50_s": st.median([r["ttft_s"] for r in rs if r["ttft_s"] is not None]),
+                       "load": _server_load(url)}
+                out.append(res)
+                print(f"[micro] residency K={K:>3} demand={res['resident_demand_tokens']:>9,} hit={res['hit']:.3f} "
+                      f"(ideal {res['ideal_hit']:.3f}) retained={res['sessions_retained']:.2f} "
+                      f"measure={res['measure_s']:.0f}s warm={res['warm_s']:.0f}s", flush=True)
+
+    asyncio.run(main())
+    _flush(url)
+    return out
+
+
+def fanout(url: str, tok: Tokens, prefixes=(16_384, 17_000), m: int = 8, suffix: int = 2_000, max_new: int = 32) -> list[dict]:
+    """Subagent fan-out: wave 1 sends m siblings at once behind an uncached prefix P (distinct suffixes);
+    wave 2 sends m more after wave 1 finished. 17,000 is not a multiple of the 8,192 prefill chunk, so a
+    level-3 server has no chunk checkpoint exactly at P; level 2 checkpoints the divergence point."""
+    out = []
+    n_tok = len(tok.ids)
+    for i, P in enumerate(prefixes):
+        _flush(url)
+        start = (i + 1) * 2_750_159 % (n_tok - P - (2 * m + 1) * suffix)
+        base = _header(900_000 + i) + tok.ids[start : start + P]
+        tail = tok.ids[start + P : start + P + 2 * m * suffix]
+
+        async def wave(w):
+            timeout = aiohttp.ClientTimeout(total=3600)
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                t0 = time.perf_counter()
+                rs = await asyncio.gather(*(_stream(s, url, base + tail[(w * m + j) * suffix : (w * m + j + 1) * suffix],
+                                                    max_new) for j in range(m)))
+                return rs, time.perf_counter() - t0
+
+        res = {"prefix": P + 4, "m": m, "suffix": suffix}
+        for w in (0, 1):
+            rs, wall = asyncio.run(wave(w))
+            computed = sum((r["prompt_tokens"] or 0) - (r["cached_tokens"] or 0) for r in rs)
+            res[f"wave{w + 1}"] = {"wall_s": wall, "computed_tokens": computed,
+                                   "cached": [r["cached_tokens"] for r in rs],
+                                   "ttft_max_s": max(r["stamps"][0][0] - r["t0"] for r in rs)}
+        res["ideal_wave1"] = P + 4 + m * suffix
+        res["ideal_wave2"] = m * suffix
+        out.append(res)
+        print(f"[micro] fanout P={P:>6} m={m} wave1 computed={res['wave1']['computed_tokens']:,} "
+              f"(ideal {res['ideal_wave1']:,}, worst {m * (P + 4 + suffix):,}) {res['wave1']['wall_s']:.2f}s; "
+              f"wave2 computed={res['wave2']['computed_tokens']:,} (ideal {res['ideal_wave2']:,})", flush=True)
+    _flush(url)
+    return out
+
+
+DEFAULT_PARTS = "prefill_cold,prefill_cached,decode"
+
+
+def run(url: str, w: dict, server_info: dict, parts: str = DEFAULT_PARTS) -> dict:
     tok = Tokens(w)
     st_ = (server_info.get("internal_states") or [{}])[0]
     max_running = int(st_.get("effective_max_running_requests_per_dp") or 16)
-    out = {"max_running": max_running, "memory_usage": st_.get("memory_usage")}
-    for name, fn in (("prefill_cold", lambda: prefill_cold(url, tok)),
-                     ("prefill_cached", lambda: prefill_cached(url, tok)),
-                     ("decode", lambda: decode(url, tok, max_running))):
+    out = {"max_running": max_running, "memory_usage": st_.get("memory_usage"), "parts": parts}
+    fns = {"prefill_cold": lambda: prefill_cold(url, tok),
+           "prefill_cached": lambda: prefill_cached(url, tok),
+           "decode": lambda: decode(url, tok, max_running),
+           "residency": lambda: residency(url, tok),
+           "fanout": lambda: fanout(url, tok)}
+    for name in [x for x in parts.split(",") if x]:
         t0 = time.time()
         try:
-            out[name] = fn()
+            out[name] = fns[name]()
         except Exception as e:
             out[name + "_error"] = repr(e)
             print(f"[micro] {name} failed: {e!r}", flush=True)

@@ -21,4 +21,7 @@ main 自带,GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND�
 main 自带,mixed chunk：decode 和 prefill 分块合批（--enable-mixed-chunk）,能,tested,F2：持平，不采用。
 main 自带,decode 用 torch.compile（--enable-torch-compile）,能,tested,F3：持平，不采用。
 main 自带,换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer,能,tested,F4（GDN decode 用 FlashInfer）：并发 16 吞吐 −13%，不采用。F5（注意力 decode 用 FlashInfer）：并发 16 吞吐 +10%、每 token 45 → 40 毫秒，采用。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。
-main 自带,调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）,能,planned,等 O0 的数据看 c=16 时先满的是哪个池再定方向。
+main 自带,调整 Mamba-Ratio / KV-Ratio（--mamba-full-memory-ratio，默认 0.9）,能,analyzed,按数据集算（见“显存怎么分”）：开了 MTP 后状态池大小由 --max-mamba-cache-size 直接指定，这个比例几乎不起作用；真正的旋钮是 --max-mamba-cache-size 和 --max-running-requests。目标值：max-running 32，max-mamba-cache-size 约 160（3×32 个运行槽 + 每个驻留会话约 1 个 checkpoint）。
+main 自带,每条路径只留 1 个 checkpoint（--hybrid-cache-checkpoints-level 2，或 level 3 加 --mamba-max-states-per-path 1）,能,next,现在用的 level 3 不限数量：每个 prefill 分块（8192）和每 256 个 decode token 都存一份 SSM state，按数据集算每个会话约 3.4 份。限成 1 份后，32 棵树时 checkpoint 从约 89 个降到约 26 个，省约 4.8 GiB 给 KV。
+main 自带,extra_buffer_lazy（--mamba-radix-cache-strategy extra_buffer_lazy）,能（只限 AGG，PD 的 decode 节点不支持）,tested,每个运行中的请求少占 2 个状态槽（5 → 3）；32 个运行请求省约 4.9 GiB。所有 S 系列配置都已开启。
+main 自带,Unified Memory Pool（--enable-unified-memory，KV 和 Mamba 共用一个池、按需伸缩）,能（需 --mamba-backend triton）,next,比例变成只是启动时的目标值，运行时动态调整。代价：会关掉 Replay SSM，MTP 改用完整快照，每个运行请求多约 0.26 GiB（32 个约 8 GiB），并且不能和 HiCache 一起用。值不值要靠驻留曲线实测。

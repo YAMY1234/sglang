@@ -13,24 +13,24 @@ CPU 任务（构建负载或检查镜像）,ap-LaWItesS1uqvARDgGi6VbT,0.003,,Fal
 kernel profile e3-l3-mem090（被 403 拒绝，未采到数据）,ap-MCfVUcQyIoHesyvKF5qFDd,0.257,,False
 kernel profile e3-l3-mem090,ap-NGYpOzV4jdT4lnDqcVQubL,0.305,,False
 kernel profile e5a-l3-mem090-lazy-skiplock（被 403 拒绝，未采到数据）,ap-OQQCojdrcUBNCxokvWJ0zs,0.309,,False
+O0 o0-e5b-micro,ap-TSaQIbm9pHUP5PGLPtOS0K,0.888,,False
 E0 e0-baseline-main,ap-UBLImav0HEhGAH2v7CrQlL,1.051,,False
+CPU 任务（构建负载或检查镜像）,ap-Wc6D5Bfe1tR8dyjf73Hsb3,0.002,,False
 CPU 任务（构建负载或检查镜像）,ap-XBzKSFpJDAofcxaun0NJFS,0.0,,False
 CPU 任务（构建负载或检查镜像）,ap-XckrZzlMDMRkxKiiYbEAO5,0.003,,False
 P3 e3p-probe-l3-mem090,ap-breRYJ4CetoybfBAldKqFk,0.334,,False
+CPU 任务（构建负载或检查镜像）,ap-cri50DHDOrGnsgiB3dnOn7,0.001,,False
 真实负载构建（CPU）,ap-kptlBDwMXUAaABjNT1r1DS,0.159,,False
+C-E5b c-e5b-live,ap-nS51sEQLGz0usSf6gxAYgz,1.309,,False
+CPU 任务（构建负载或检查镜像）,ap-qHCT6F3kS70nZ6tWhP5hKV,0.003,,False
 CPU 任务（构建负载或检查镜像）,ap-qYs1vZakrSgmkrhLyJGf2n,0.001,,False
+真实负载构建（CPU）,ap-u9EzUHP0nSENFUEEc2flKb,0.103,,False
 E5a2 e5a2-l3-mem090-skiplock,ap-vXt6VQSVspsssx91J8SOyX,0.719,,False
+kernel profile e5a-l3-mem090-lazy-skiplock,ap-xDQ0JNMnKm8sUsU9n4Ajv6,0.321,,False
 E4 e4-l3-mem090-chunk4096,ap-xVRyZT01FvzJaliMVwjcuB,0.714,,False
 E5b e5b-l3-mem090-lazy-skiplock-skipins,ap-ysyJN0jIIa1jJ1janzhK3s,0.677,,False
-kernel profile e5a-l3-mem090-lazy-skiplock,ap-xDQ0JNMnKm8sUsU9n4Ajv6,0.321,2026-12-04 13:08:47-08:00,False
-C-E5b c-e5b-live,ap-nS51sEQLGz0usSf6gxAYgz,1.309,2026-12-04 13:13:06-08:00,False
-真实负载构建（CPU）,ap-u9EzUHP0nSENFUEEc2flKb,0.103,2026-12-04 13:21:10-08:00,False
 下载权重（CPU）,ap-pIZbcL7ZH0wWS06s8IIRfy,0.518,2026-12-04 13:25:32-08:00,False
-O0 o0-e5b-micro,ap-TSaQIbm9pHUP5PGLPtOS0K,0.888,2026-12-04 13:30:24-08:00,False
-CPU 任务（构建负载或检查镜像）,ap-cri50DHDOrGnsgiB3dnOn7,0.001,2026-12-04 13:32:34-08:00,False
 CPU 任务（构建负载或检查镜像）,ap-dWGtGT1UmtfGiycnKCX7Lv,0.95,2026-12-04 13:41:10-08:00,False
-CPU 任务（构建负载或检查镜像）,ap-qHCT6F3kS70nZ6tWhP5hKV,0.003,2026-12-04 13:44:00-08:00,False
-CPU 任务（构建负载或检查镜像）,ap-Wc6D5Bfe1tR8dyjf73Hsb3,0.002,2026-12-04 13:46:53-08:00,False
 O2 o2-e5b-int8ckpt,ap-8FLF2rKtJzmmeIsi9G1OiC,0.257,2026-12-04 13:50:16-08:00,False
 O4 o4-e5b-chunk16k,ap-EVXStffu3omawsCwTdxJI8,0.271,2026-12-04 13:50:19-08:00,False
 O3b o3b-e5b-fp8online,ap-TZ6ggds4Ffa42YeCHPhn4S,0.937,2026-12-04 13:50:37-08:00,False
@@ -72,3 +72,6 @@ S4 s4-s2-mtp6,ap-bolNmMiLAzY8nmNHWphA02,0.59,2026-12-04 14:48:19-08:00,False
 S5 s5-fp8-fidec-ssmbf16,ap-I2iI8MmSGIqO0YbJWq01tH,1.207,2026-12-04 14:48:40-08:00,False
 S6 s6-s2-fp8ckpt,ap-DIUrH7NAyz0hdUTbgVSznw,1.045,2026-12-04 14:49:54-08:00,False
 真实负载构建（CPU）,ap-GGQ3X8zGJ0d95vf0VSy8Yl,0.004,2026-12-04 14:56:32-08:00,False
+CPU 任务（构建负载或检查镜像）,ap-zUsketYd7oweSZe6IqJ1Bx,0.001,2026-12-04 15:23:58-08:00,False
+CPU 任务（构建负载或检查镜像）,ap-EydWoufOIxvCe6el1MCtaz,0.001,2026-12-04 15:26:05-08:00,False
+CPU 任务（构建负载或检查镜像）,ap-0Ro3RAyVv7t0p1ZfjswUaj,0.001,2026-12-04 15:34:24-08:00,False

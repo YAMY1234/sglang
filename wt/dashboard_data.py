@@ -242,7 +242,17 @@ OPTIMIZATIONS = [
      "F3：持平，不采用。"),
     ("main 自带", "换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer", "能", "tested",
      "F4（GDN decode 用 FlashInfer）：并发 16 吞吐 −13%，不采用。F5（注意力 decode 用 FlashInfer）：并发 16 吞吐 +10%、每 token 45 → 40 毫秒，采用。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。"),
-    ("main 自带", "调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）", "能", "planned", "等 O0 的数据看 c=16 时先满的是哪个池再定方向。"),
+    ("main 自带", "调整 Mamba-Ratio / KV-Ratio（--mamba-full-memory-ratio，默认 0.9）", "能", "analyzed",
+     "按数据集算（见“显存怎么分”）：开了 MTP 后状态池大小由 --max-mamba-cache-size 直接指定，这个比例几乎不起作用；真正的旋钮是 "
+     "--max-mamba-cache-size 和 --max-running-requests。目标值：max-running 32，max-mamba-cache-size 约 160（3×32 个运行槽 + 每个驻留会话约 1 个 checkpoint）。"),
+    ("main 自带", "每条路径只留 1 个 checkpoint（--hybrid-cache-checkpoints-level 2，或 level 3 加 --mamba-max-states-per-path 1）", "能", "next",
+     "现在用的 level 3 不限数量：每个 prefill 分块（8192）和每 256 个 decode token 都存一份 SSM state，按数据集算每个会话约 3.4 份。"
+     "限成 1 份后，32 棵树时 checkpoint 从约 89 个降到约 26 个，省约 4.8 GiB 给 KV。"),
+    ("main 自带", "extra_buffer_lazy（--mamba-radix-cache-strategy extra_buffer_lazy）", "能（只限 AGG，PD 的 decode 节点不支持）", "tested",
+     "每个运行中的请求少占 2 个状态槽（5 → 3）；32 个运行请求省约 4.9 GiB。所有 S 系列配置都已开启。"),
+    ("main 自带", "Unified Memory Pool（--enable-unified-memory，KV 和 Mamba 共用一个池、按需伸缩）", "能（需 --mamba-backend triton）", "next",
+     "比例变成只是启动时的目标值，运行时动态调整。代价：会关掉 Replay SSM，MTP 改用完整快照，每个运行请求多约 0.26 GiB（32 个约 8 GiB），"
+     "并且不能和 HiCache 一起用。值不值要靠驻留曲线实测。"),
 ]
 
 
@@ -425,6 +435,40 @@ def cost_rows() -> list[dict]:
     return rows
 
 
+# Mamba state vs KV memory, worked out from the dataset (wt/resident_demand.py, toy server, p90 over 20 min):
+# trees -> (resident KV tokens, checkpoints with a per-path cap of 1, checkpoints at level 3 uncapped, running).
+SIZING_DEMAND = {16: (132_000, 8, 29, 5), 32: (360_000, 26, 89, 22), 64: (972_000, 75, 230, 66)}
+SLOT_GIB = 0.0764                      # one state slot with BF16 SSM state: SSM 0.0708 + conv 0.0056 (S4 boot log)
+REPLAY_GIB = 0.757                     # Replay SSM tuple ring (fixed)
+KV_GIB_PER_TOK = {"bf16": 68 * 1024 / 2**30, "fp8": 36 * 1024 / 2**30}   # target + MTP draft per token
+POOL_GIB = {"0.90": 36.9, "0.94": 40.0}  # S4 at mem-fraction 0.90 (KV 23.6 + draft 1.5 + 144 slots 11.0 + ring 0.8); +3.2 at 0.94
+SIZING_CONFIGS = [  # name, kv dtype, checkpoint mode
+    ("bf16 KV · level 3 不限（S4 现状）", "bf16", "L3"),
+    ("FP8 KV · level 3 不限", "fp8", "L3"),
+    ("bf16 KV · 每路径 1 个 checkpoint", "bf16", "cap1"),
+    ("FP8 KV · 每路径 1 个 checkpoint", "fp8", "cap1"),
+]
+
+
+def sizing_rows(max_running: int = 32, slots_per_running: int = 3) -> list[dict]:
+    rows = []
+    for name, kv, mode in SIZING_CONFIGS:
+        for trees, (tok, c1, c3, run) in SIZING_DEMAND.items():
+            r = min(max_running, run)
+            ck = c1 if mode == "cap1" else c3
+            run_gib, ck_gib = r * slots_per_running * SLOT_GIB, ck * SLOT_GIB
+            kv_gib = tok * KV_GIB_PER_TOK[kv]
+            need = run_gib + ck_gib + REPLAY_GIB + kv_gib
+            rows.append({"config": name, "kv_dtype": kv, "ckpt_mode": mode, "trees": trees, "running": r,
+                         "ckpt": ck, "slots": r * slots_per_running + ck, "kv_tokens": tok,
+                         "state_running_gib": round(run_gib, 2), "state_ckpt_gib": round(ck_gib, 2),
+                         "replay_ssm_gib": REPLAY_GIB, "kv_gib": round(kv_gib, 2), "need_gib": round(need, 2),
+                         "pool_090_gib": POOL_GIB["0.90"], "pool_094_gib": POOL_GIB["0.94"],
+                         "fits_094": "yes" if need <= POOL_GIB["0.94"] else "no",
+                         "mamba_share": round((run_gib + ck_gib + REPLAY_GIB) / need, 3)})
+    return rows
+
+
 def write_csv(name: str, rows: list[dict]) -> None:
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, name), "w", newline="", encoding="utf-8") as fh:
@@ -466,6 +510,7 @@ if __name__ == "__main__":
     write_csv("experiments.csv", [
         {"id": e[0], "config": e[1], "flags": e[2], "hypothesis": e[3],
          "status": status(e[1]), "finding": e[4]} for e in EXPERIMENTS])
+    write_csv("mem_sizing.csv", sizing_rows())
     write_csv("optimizations.csv", [
         {"source": o[0], "idea": o[1], "runs_on_h100": o[2], "status": o[3], "notes": o[4]} for o in OPTIMIZATIONS])
     costs = cost_rows()
