@@ -25,7 +25,7 @@ kernel profile e3-l3-mem090,ap-NGYpOzV4jdT4lnDqcVQubL,0.305,2026-12-04 13:05:06-
 kernel profile e5a-l3-mem090-lazy-skiplock,ap-xDQ0JNMnKm8sUsU9n4Ajv6,0.321,2026-12-04 13:08:47-08:00,False
 C-E5b c-e5b-live,ap-nS51sEQLGz0usSf6gxAYgz,1.309,2026-12-04 13:13:06-08:00,False
 真实负载构建（CPU）,ap-u9EzUHP0nSENFUEEc2flKb,0.103,2026-12-04 13:21:10-08:00,False
-下载权重（CPU）,ap-pIZbcL7ZH0wWS06s8IIRfy,0.504,2026-12-04 13:25:32-08:00,True
+下载权重（CPU）,ap-pIZbcL7ZH0wWS06s8IIRfy,0.518,2026-12-04 13:25:32-08:00,False
 O0 o0-e5b-micro,ap-TSaQIbm9pHUP5PGLPtOS0K,0.888,2026-12-04 13:30:24-08:00,False
 CPU 任务（构建负载或检查镜像）,ap-cri50DHDOrGnsgiB3dnOn7,0.001,2026-12-04 13:32:34-08:00,False
 CPU 任务（构建负载或检查镜像）,ap-dWGtGT1UmtfGiycnKCX7Lv,0.95,2026-12-04 13:41:10-08:00,False
@@ -48,7 +48,11 @@ O4h o4h-e5b-chunk32k,ap-zFTBLoknl6kwfMPpcHlRkB,0.792,2026-12-04 14:07:10-08:00,F
 O6b o6b-e5b-spf,ap-RWZh861ElQaMIMqb5aqYFz,0.226,2026-12-04 14:10:45-08:00,False
 O10 o10-e5b-nodecodetrack,ap-AznQTi8sIvHseu1xFQsBcp,0.648,2026-12-04 14:11:06-08:00,False
 CPU 任务（构建负载或检查镜像）,ap-hawlp1Jm01s1p8IOGsHgOx,0.042,2026-12-04 14:11:26-08:00,False
-O10b o10b-e5b-trackint1m,ap-mN3mnFDAY6s8FsvS6sWv9i,0.999,2026-12-04 14:13:01-08:00,False
+O10b o10b-e5b-trackint1m,ap-mN3mnFDAY6s8FsvS6sWv9i,1.005,2026-12-04 14:13:01-08:00,False
 真实负载构建（CPU）,ap-U9IYgwUfd8MEDH0D4Ih6We,0.016,2026-12-04 14:20:04-08:00,False
 真实负载构建（CPU）,ap-1GDU29nooapsvKFne3akPx,0.017,2026-12-04 14:20:08-08:00,False
 真实负载构建（CPU）,ap-xbLe5zYyTAC2Deu3f8tmcr,0.019,2026-12-04 14:20:14-08:00,False
+CPU 任务（构建负载或检查镜像）,ap-pG5rWPIw62pkKK4LiZnM9Z,0.104,2026-12-04 14:26:02-08:00,False
+下载权重（CPU）,ap-yZDqz1qZBdVttSyhRzo1gD,0.02,2026-12-04 14:28:29-08:00,False
+进行中的 GPU 任务,ap-sToaNHOYniBw3PEdw8UdqN,0.055,2026-12-04 14:29:15-08:00,True
+CPU 任务（构建负载或检查镜像）,ap-Nm9OKuSyOX5MZwmH5QrNO9,0.026,2026-12-04 14:29:37-08:00,True

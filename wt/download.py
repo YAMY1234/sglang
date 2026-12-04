@@ -13,7 +13,7 @@ image = modal.Image.debian_slim(python_version="3.11").pip_install("huggingface_
 app = modal.App(f"{WT_NAME}-download", image=image)
 
 
-@app.function(volumes={"/models": models}, timeout=3600, cpu=8, memory=16384)
+@app.function(volumes={"/models": models}, timeout=3 * 3600, cpu=8, memory=16384)  # unauthenticated HF is slow; reruns resume
 def download(repo: str) -> str:
     from huggingface_hub import snapshot_download
 

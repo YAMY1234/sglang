@@ -148,6 +148,23 @@ EXPERIMENTS = [
      "O10 的替代写法（配方原样）：跟踪间隔设成 1M token，decode 期间实际上不再保存状态；每条前缀路径最多缓存 3 个状态。",
      "变差。命中率 67% → 47%，并发 16 总吞吐 16.5k → 12.9k（−22%），TPOT P50 55 → 67 毫秒；准入上限也没放开（decode 批 16 仍只同时跑 12 个）。"
      "最可能的原因是每条前缀路径最多 3 个状态：level 3 在一条 32k 前缀上每 8k 存一个状态，限成 3 个就丢掉了能命中的存档点。配方是给 PD 分离的 prefill 节点用的，不适合我们的单卡前缀缓存。"),
+    # Second single-change sweep, on the online-FP8 base (O3b) where the stack will be built; queue_fp8.sh.
+    ("F1", "f1-fp8-ssmbf16-fi", "O3b + --mamba-ssm-dtype bfloat16 --linear-attn-prefill-backend flashinfer",
+     "O1b 搬到 FP8 上：bf16 权重下先满的是 KV 池，掩盖了状态槽翻倍的作用；FP8 权重让 KV 池翻倍后再看。", ""),
+    ("F2", "f2-fp8-mixedchunk", "O3b + --enable-mixed-chunk",
+     "decode 步和 prefill 分块合在一个 batch 里跑，不再排在 prefill 后面；针对 O3b 并发 16 时 TPOT 45 毫秒里被 prefill 插队的部分。", ""),
+    ("F3", "f3-fp8-compile", "O3b + --enable-torch-compile",
+     "decode 的 CUDA graph 用 torch.compile 生成（批 ≤32），减少小算子开销。", ""),
+    ("F4", "f4-fp8-gdndecode-fi", "O3b + --linear-attn-decode-backend flashinfer",
+     "GDN decode 换成 FlashInfer 内核（默认 Triton）；48 层 GDN 每步都要读写状态。", ""),
+    ("F5", "f5-fp8-decattn-fi", "O3b + --decode-attention-backend flashinfer",
+     "16 层 full attention 的 decode 换成 FlashInfer（默认 FA3），上下文到 40k。", ""),
+    ("F6", "f6-fp8-spf", "O3b + --schedule-policy shortest-prefill-first",
+     "O6b 搬到 FP8 上：在 bf16 上并发 16 吞吐 +5%、TTFT P50 降到 2.5 秒，但 P90 变差。", ""),
+    ("F7", "f7-fp8-mtp3", "E5a + --quantization fp8 + MTP（NEXTN，3 步，4 个 draft token）",
+     "O7 搬到 FP8 上：bf16 上接受长度约 3.1、单用户快 2.4 倍，但显存不够导致高并发变差；FP8 腾出 20 GB 后再看。", ""),
+    ("F7b", "f7b-fp8-mtp6", "E5a + --quantization fp8 + MTP（NEXTN，6 步，7 个 draft token）",
+     "InferenceX 低延迟配方的投机步数：更长的草稿，接受长度能否再涨，验证代价是否划算。", ""),
     ("O7b", "o7b-e5a-mtp-replayssm", "O7 + --enable-linear-replayssm-spec",
      "megakernel 调研的建议：MTP 时每个运行中的请求要多存约 604 MB 的中间状态，ReplaySSM 改成从环形缓冲重放，省下状态池给更多并发。",
      "单用户速度大涨：平均每次验证接受 3.2 个 token，并发 1 的 TPOT 20.3 → 8.0 毫秒（2.5 倍），总吞吐 3.8k → 7.7k；decode 批 8 仍只要 8.6 毫秒。"
@@ -167,8 +184,8 @@ OPTIMIZATIONS = [
      "（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。"),
     ("Qwen3.8 推荐配置（main 自带）", "减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）",
      "能（main 已有）", "tested", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。H100 上 c=16 总吞吐 +6%（E5a），增益全部来自 lazy（E5a1/E5a2）。"),
-    ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "planned",
-     "level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。"),
+    ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "tested",
+     "O10b：限成每条路径 3 个状态后命中率 67% → 47%、并发 16 吞吐 −22%，丢掉了能命中的存档点。不采用。"),
     ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
      "思路可以；u-cache 内核不行（依赖 tcgen05）", "tested", "main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。"),
     ("qwen38-fn-rubin", "mamba 状态存到主机内存（混合模型的 HiCache）",
@@ -180,8 +197,10 @@ OPTIMIZATIONS = [
     ("qwen38-fn-rubin", "GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）",
      "大概率可以（Triton/CUDA）", "not portable",
      "不值得移植：profile 显示 GDN 前段（conv、l2norm、gating、qkv 切分）只占冷 prefill GPU 时间的 2.2%，全部融合掉也只省约 2%。"),
-    ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "能（main 有 --enable-fused-qk-norm-rope）", "running", "只有 16 层 attention，预计收益小；O8 直接用 main 的开关测。"),
-    ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "running", "main 上已有：--schedule-policy lpm / shortest-prefill-first。O6 测 lpm。"),
+    ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "能（main 有 --enable-fused-qk-norm-rope）", "tested",
+     "O8：各档都在噪声范围内，没有可测收益。"),
+    ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "tested",
+     "O6（lpm）：吞吐持平，P90 变差。O6b（最短 prefill 优先）：并发 16 吞吐 +5%、TTFT P50 7.4 → 2.5 秒，P90 变差。F6 在 FP8 上复测。"),
     ("qwen38-fn-rubin", "QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数", "不能", "not portable",
      "属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。"),
     ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "原理上能，现成代码几乎用不上", "planned",
@@ -190,17 +209,22 @@ OPTIMIZATIONS = [
      "Hopper megakernel 预计 bs=1 只快 7–12%，整体移植 60 人日以上；MTP（约 2 倍）和 FP8（1.3–1.5 倍）只需改参数，先做这两个（notes/megakernel_sm90.md）。"),
     ("sgl-nvidia-mega", "GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）",
      "能（Triton）", "not portable", "不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。"),
-    ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "running",
-     "InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；O7 在我们的数据上测真实接受长度（模型带 1 层 MTP）。"),
+    ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "tested",
+     "O7：真实接受长度约 3.1，单用户 TPOT 20.3 → 8.5 毫秒；但显存不够，高并发变差。F7 / F7b 在 FP8 上测 3 步和 6 步。"),
     ("本工作", "用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）", "能", "tested", "E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。"),
-    ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能（main 已有）", "running",
-     "状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。E5 系列表明 63 个槽的状态池是 H100 上的共同上限。"),
-    ("本工作（profile）", "FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）", "能（H100 原生支持 FP8）", "running",
-     "profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，约 614 TFLOPS，是 bf16 峰值的 62%，prefill 受算力限制。"
-     "FP8 GEMM 的理论算力翻倍，同时权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池。O3；精度只在阶段节点评估一次。"),
-    ("main 自带", "FP8 KV cache（--kv-cache-dtype fp8_e4m3）", "能", "running", "O5：KV 池约翻倍。"),
-    ("InferenceX 配方", "prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）", "能", "running", "O4。"),
-    ("main 自带", "GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）", "能", "running", "O9：sgl-nvidia-mega 调研时发现的 SM90 可用开关。"),
+    ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能（main 已有）", "tested",
+     "O1 / O1b：bf16 状态槽位 63 → 125，但 bf16 权重下先满的是 KV 池，端到端持平；O2b 持平，O2c 变差。F1 在 FP8 上复测。"),
+    ("本工作（profile）", "FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）", "能（H100 原生支持 FP8）", "tested",
+     "profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，prefill 受算力限制。O3b（在线量化）：权重 51 → 30 GB，并发 16 吞吐 +71%，目前最大的一步。O3（官方分块检查点）第一次下载超时没下完，已补全并重跑。"),
+    ("main 自带", "FP8 KV cache（--kv-cache-dtype fp8_e4m3）", "能", "tested",
+     "O5：KV 池翻倍，但 FA3 的 FP8 KV 路径更慢，并发 16 的 TPOT 55 → 79 毫秒，吞吐持平。在 A 上不采用。"),
+    ("InferenceX 配方", "prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）", "能", "tested",
+     "O4（16k）：prefill 只快约 1%，低并发命中率下降；O4h（32k）启动 OOM。不采用。"),
+    ("main 自带", "GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）", "能", "tested",
+     "O9：各档持平，没有收益。"),
+    ("main 自带", "mixed chunk：decode 和 prefill 分块合批（--enable-mixed-chunk）", "能", "running", "F2：针对并发 16 时 prefill 插在 decode 之间造成的 TPOT。"),
+    ("main 自带", "decode 用 torch.compile（--enable-torch-compile）", "能", "running", "F3。"),
+    ("main 自带", "换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer", "能", "running", "F4 / F5。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。"),
     ("main 自带", "调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）", "能", "planned", "等 O0 的数据看 c=16 时先满的是哪个池再定方向。"),
 ]
 
@@ -216,7 +240,7 @@ SHORT = {
     "O0": "E5b 重跑（带 microbenchmark）", "O1": "E5b + bf16 SSM 状态", "O2": "E5b + int8 状态 checkpoint",
     "O3": "E5b + FP8 权重", "O3b": "E5b + 在线 FP8 量化", "O4": "E5b + prefill 分块 16384", "O5": "E5b + FP8 KV", "O6": "E5b + lpm 调度",
     "O7": "E5a + MTP 投机解码", "O1b": "O1 + FlashInfer GDN prefill", "O2b": "E5b + int8 checkpoint（64 槽）",
-    "O2c": "E5b + int8 checkpoint（显存 0.86）", "O7b": "O7 + ReplaySSM", "O4h": "E5b + prefill 分块 32768", "O6b": "E5b + 最短 prefill 优先", "O10": "E5b + 关 decode 状态跟踪", "O10b": "E5b + 状态跟踪间隔 1M", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
+    "O2c": "E5b + int8 checkpoint（显存 0.86）", "O7b": "O7 + ReplaySSM", "O4h": "E5b + prefill 分块 32768", "O6b": "E5b + 最短 prefill 优先", "O10": "E5b + 关 decode 状态跟踪", "O10b": "E5b + 状态跟踪间隔 1M", "F1": "FP8 + bf16 状态 + FlashInfer prefill", "F2": "FP8 + mixed chunk", "F3": "FP8 + torch.compile", "F4": "FP8 + FlashInfer GDN decode", "F5": "FP8 + FlashInfer 注意力 decode", "F6": "FP8 + 最短 prefill 优先", "F7": "FP8 + MTP 3 步", "F7b": "FP8 + MTP 6 步", "O8": "E5b + 融合 QK-norm/RoPE", "O9": "E5b + GDN prefill CUDA graph",
 }
 
 # Runs on workloads B/C/D: label -> (config id shared with workload A, so colors match across workloads).
@@ -404,7 +428,7 @@ if __name__ == "__main__":
         write_csv("kernel_cmp.csv", kcmp)
     import re
 
-    queue = [q for f in ("queue_par.sh", "queue_extra.sh", "queue_recipe.sh")
+    queue = [q for f in ("queue_par.sh", "queue_extra.sh", "queue_recipe.sh", "queue_fp8.sh")
              for q in re.findall(r"^launch (\S+)", open(os.path.join(ROOT, "wt", f)).read(), re.M)]
     # runs in flight right now: their `modal run` CLI is alive on this machine (several H100s at once)
     live = subprocess.run(["pgrep", "-fl", "modal run modal_bench.py::bench"], capture_output=True, text=True).stdout

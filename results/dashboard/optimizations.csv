@@ -1,21 +1,24 @@
 source,idea,runs_on_h100,status,notes
 qwen38-fn-rubin,只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个,能（纯 Python）,tested,直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。
 Qwen3.8 推荐配置（main 自带）,减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）,能（main 已有）,tested,main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码。H100 上 c=16 总吞吐 +6%（E5a），增益全部来自 lazy（E5a1/E5a2）。
-main 自带,限制每条路径保存的状态数（--mamba-max-states-per-path）,能,planned,level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。
+main 自带,限制每条路径保存的状态数（--mamba-max-states-per-path）,能,tested,O10b：限成每条路径 3 个状态后命中率 67% → 47%、并发 16 吞吐 −22%，丢掉了能命中的存档点。不采用。
 qwen38-fn-rubin,GDN 前缀 radix 快照（在 prompt 边界保存递归状态）,思路可以；u-cache 内核不行（依赖 tcgen05）,tested,main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。
 qwen38-fn-rubin,mamba 状态存到主机内存（混合模型的 HiCache）,能,planned,已确认在优化范围内。负载 C 在 c≥8 时工作集 26–48 万 token，远超 16.9 万的 KV 池；c-e5a-hicache 已写好（--enable-hierarchical-cache --hicache-size 40，容器内存 128 GiB），等负载定下来再跑。注意它和 int8 checkpoint 互斥。
 qwen38-fn-rubin,单条长序列的 GDN prefill 上下文并行切分,思路可以；代码依赖 sm≥100 的状态池,not portable,profile 显示 H100 上 25k token 的冷 prefill 里 GDN 递归只占 GPU 时间的 3.2%（GEMM 79%，attention 11%），切分 GDN 收益很小。
 qwen38-fn-rubin,GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）,大概率可以（Triton/CUDA）,not portable,不值得移植：profile 显示 GDN 前段（conv、l2norm、gating、qkv 切分）只占冷 prefill GPU 时间的 2.2%，全部融合掉也只省约 2%。
-qwen38-fn-rubin,融合 QK-norm + RoPE + gate（按行分块）,能（main 有 --enable-fused-qk-norm-rope）,running,只有 16 层 attention，预计收益小；O8 直接用 main 的开关测。
-qwen38-fn-rubin,最短 prefill 优先 / batch 内前缀去重,能,running,main 上已有：--schedule-policy lpm / shortest-prefill-first。O6 测 lpm。
+qwen38-fn-rubin,融合 QK-norm + RoPE + gate（按行分块）,能（main 有 --enable-fused-qk-norm-rope）,tested,O8：各档都在噪声范围内，没有可测收益。
+qwen38-fn-rubin,最短 prefill 优先 / batch 内前缀去重,能,tested,O6（lpm）：吞吐持平，P90 变差。O6b（最短 prefill 优先）：并发 16 吞吐 +5%、TTFT P50 7.4 → 2.5 秒，P90 变差。F6 在 FP8 上复测。
 qwen38-fn-rubin,QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数,不能,not portable,属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。
 sgl-nvidia-mega,Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）,原理上能，现成代码几乎用不上,planned,sm_100/103 多半是声明出来的限制：GDN、注意力前后段、low-M 投影只用 sm_90 也有的指令。只有 Blackwell 能跑的是 NVFP4 MoE、tcgen05 注意力和 FP4 量化，正好我们用不到；而我们需要的 dense MLP（权重字节的 67%）它没有，GDN 和注意力内核按 397B 在 TP8 下的形状写死。我们 decode 每步已达读权重下限的 1.28 倍（带宽利用 78%，与 Hazy 在 H100 上的 megakernel 相当），Hopper megakernel 预计 bs=1 只快 7–12%，整体移植 60 人日以上；MTP（约 2 倍）和 FP8（1.3–1.5 倍）只需改参数，先做这两个（notes/megakernel_sm90.md）。
 sgl-nvidia-mega,GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）,能（Triton）,not portable,不值得移植：profile 证实它属于 GDN 前段，整个前段只占 2.2%。
-InferenceX / megakernel,MTP 投机解码（NEXTN）,能（main 已有）,running,InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；O7 在我们的数据上测真实接受长度（模型带 1 层 MTP）。
+InferenceX / megakernel,MTP 投机解码（NEXTN）,能（main 已有）,tested,O7：真实接受长度约 3.1，单用户 TPOT 20.3 → 8.5 毫秒；但显存不够，高并发变差。F7 / F7b 在 FP8 上测 3 步和 6 步。
 本工作,用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）,能,tested,E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。
-本工作,更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint,能（main 已有）,running,状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。E5 系列表明 63 个槽的状态池是 H100 上的共同上限。
-本工作（profile）,FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）,能（H100 原生支持 FP8）,running,profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，约 614 TFLOPS，是 bf16 峰值的 62%，prefill 受算力限制。FP8 GEMM 的理论算力翻倍，同时权重 51 → 31 GB，腾出约 20 GB 给 KV 和状态池。O3；精度只在阶段节点评估一次。
-main 自带,FP8 KV cache（--kv-cache-dtype fp8_e4m3）,能,running,O5：KV 池约翻倍。
-InferenceX 配方,prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）,能,running,O4。
-main 自带,GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）,能,running,O9：sgl-nvidia-mega 调研时发现的 SM90 可用开关。
+本工作,更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint,能（main 已有）,tested,O1 / O1b：bf16 状态槽位 63 → 125，但 bf16 权重下先满的是 KV 池，端到端持平；O2b 持平，O2c 变差。F1 在 FP8 上复测。
+本工作（profile）,FP8 权重和 GEMM（官方 Qwen3.8-27B-FP8 检查点，128×128 分块）,能（H100 原生支持 FP8）,tested,profile：25k 冷 prefill 中 GEMM 占 79% 的 GPU 时间，prefill 受算力限制。O3b（在线量化）：权重 51 → 30 GB，并发 16 吞吐 +71%，目前最大的一步。O3（官方分块检查点）第一次下载超时没下完，已补全并重跑。
+main 自带,FP8 KV cache（--kv-cache-dtype fp8_e4m3）,能,tested,O5：KV 池翻倍，但 FA3 的 FP8 KV 路径更慢，并发 16 的 TPOT 55 → 79 毫秒，吞吐持平。在 A 上不采用。
+InferenceX 配方,prefill 分块 16384（--chunked-prefill-size / --max-prefill-tokens）,能,tested,O4（16k）：prefill 只快约 1%，低并发命中率下降；O4h（32k）启动 OOM。不采用。
+main 自带,GDN prefill 进 CUDA graph（SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND）,能,tested,O9：各档持平，没有收益。
+main 自带,mixed chunk：decode 和 prefill 分块合批（--enable-mixed-chunk）,能,running,F2：针对并发 16 时 prefill 插在 decode 之间造成的 TPOT。
+main 自带,decode 用 torch.compile（--enable-torch-compile）,能,running,F3。
+main 自带,换内核后端：GDN decode 用 FlashInfer、注意力 decode 用 FlashInfer,能,running,F4 / F5。prefill 侧的 GDN 后端已由 kernel 测量和 O1b 定下来（FlashInfer）。
 main 自带,调整状态池和 KV 池的比例（--mamba-full-memory-ratio，默认 0.9）,能,planned,等 O0 的数据看 c=16 时先满的是哪个池再定方向。
