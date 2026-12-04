@@ -1047,6 +1047,271 @@ def summarize_variant_d2(w: dict, theory: bool = True) -> dict:
     s["calibration"] = w["spec"]["calibration"]
     return s
 
+
+
+# ---- variant R: replay of real Claude Code traces (semianalysisai/cc-traces-weka-062126-256k) ----
+# The trace gives, per model request, its input length, output length and the chained 64-token block
+# hashes of its prompt (hash_ids; equal hash at position k <=> equal prompt prefix up to block k, scoped
+# to one trace). A replayed prompt is the concatenation of one fixed 64-token block of real text per
+# hash id, cut to the request's input length (AgentX/aiperf weka semantics), so the server sees exactly
+# the trace's prefix structure: system prompt + tools, a conversation's own earlier turns, subagents
+# that fork from a shared context. Nothing about sharing is synthesized.
+#
+# Selection (CPU, deterministic in the seed):
+#   * every request with input <= R_LMAX (the served context budget) is a candidate; longer ones are
+#     dropped, so a chain stops being replayed once its context outgrows the budget;
+#   * candidates are thinned per input band so the kept requests have the PDF's p50/p90/p99
+#     (25k / 38k / 40k): band [0,25k) keeps 50% of the mass, [25k,38k) 40%, [38k,40k) 9%, [40k,41k] 1%;
+#     within a band the trace's own length shape is kept;
+#   * shared_len of a kept request = leading blocks already present in an earlier kept request of the
+#     same trace (prefix-closed chain hashes => this is exactly an infinite radix cache's hit), x64.
+#     Token-weighted over the kept set this is ~0.80 with no tuning, which is how the PDF's
+#     "average 80% shared input tokens" reads on this data (request mean is ~0.5: about half the
+#     requests are short side calls or new subagents that share nothing).
+#   * output lengths: rank-preserving map of the trace's output length onto OUTPUT_Q (the trace's own
+#     outputs are p50 ~400 / p90 ~1.3k, longer than the PDF's 250 / 500 / 600).
+# Arrival: closed loop like C/D: `concurrency` lanes, each replays a window of consecutive kept
+# requests of one trace in trace time order (main agent and its subagents interleaved, serialized),
+# think time 0. Before timing, each window's providers (the earlier requests its first requests would
+# have hit) are prefilled unmeasured (1 output token), so a window starts from the trace's real
+# history instead of a cold cache.
+R_BLOCK = 64
+R_LMAX = 41_000
+R_EDGES = [25_000, 38_000, 40_000]
+R_BAND_FR = [0.50, 0.40, 0.09, 0.01]
+R_LEVEL_N = C_LEVEL_TURNS          # measured requests per lane: {1: 12, 4: 8, 8: 8, 16: 6}
+R_MAX_WARM = 4                     # providers prefilled per window (most-covering first)
+R_POOL = 1_000_000                 # real-text token pool the per-hash blocks are cut from
+R_SOURCE = "semianalysisai/cc-traces-weka-062126-256k"
+
+
+def r_flatten(trace: dict) -> list[dict]:
+    """A trace's model requests (main agent and subagent inner requests) sorted by start time."""
+    flat = []
+    for r in trace["requests"]:
+        if r.get("type") == "subagent":
+            for x in r["requests"]:
+                flat.append({"ch": r["agent_id"], "t": x["t"], "in": x["in"], "out": x["out"], "h": x["hash_ids"],
+                             "model": x.get("model", "")})
+        else:
+            flat.append({"ch": "main", "t": r["t"], "in": r["in"], "out": r["out"], "h": r["hash_ids"],
+                         "model": r.get("model", "")})
+    flat.sort(key=lambda z: z["t"])
+    return flat
+
+
+def r_load(path: str) -> list[dict]:
+    import json
+
+    out = []
+    with open(path) as fh:
+        for line in fh:
+            d = json.loads(line)
+            assert d.get("block_size", R_BLOCK) == R_BLOCK and d.get("hash_id_scope", "local") == "local"
+            out.append({"id": d["id"], "reqs": r_flatten(d)})
+    return out
+
+
+def _r_band(L: int) -> int:
+    return bisect.bisect_right(R_EDGES, L)
+
+
+def r_select(traces: list[dict], seed: int, lmin: int = 0, lmax: int = R_LMAX) -> tuple[list[dict], list[float]]:
+    """Kept requests per trace (see the section comment), each with k (index among the trace's kept
+    requests), shared_len (ideal prefix hit vs earlier kept requests) and prov (k of the latest earlier
+    kept request holding that prefix, None if shared_len is 0). Returns (kept traces, band keep prob)."""
+    cnt = [0] * len(R_BAND_FR)
+    for tr in traces:
+        for r in tr["reqs"]:
+            if lmin <= r["in"] <= lmax:
+                cnt[_r_band(r["in"])] += 1
+    n_tot = min(c / f for c, f in zip(cnt, R_BAND_FR) if c)
+    p = [min(1.0, f * n_tot / c) if c else 1.0 for c, f in zip(cnt, R_BAND_FR)]
+    rng = random.Random(seed + 11)
+    kept = []
+    for ti, tr in enumerate(traces):
+        holder: dict[int, int] = {}  # block hash -> k of the latest kept request containing it
+        reqs = []
+        for r in tr["reqs"]:
+            L = r["in"]
+            if not (lmin <= L <= lmax) or rng.random() >= p[_r_band(L)]:
+                continue
+            h = r["h"][: -(-L // R_BLOCK)]
+            n = 0
+            while n < len(h) and h[n] in holder:
+                n += 1
+            k = len(reqs)
+            reqs.append({"k": k, "ch": r["ch"], "t": r["t"], "input_len": L, "trace_out": r["out"], "h": h,
+                         "model": r["model"], "shared_len": min(n * R_BLOCK, L),
+                         "prov": holder[h[n - 1]] if n else None})
+            for x in h[: L // R_BLOCK]:  # full blocks only: a partial last block is not reusable
+                holder[x] = k
+        if reqs:
+            kept.append({"ti": ti, "id": tr["id"], "reqs": reqs})
+    _r_map_outputs(kept)
+    return kept, p
+
+
+def _r_map_outputs(kept: list[dict]) -> None:
+    """output_len = OUTPUT_Q quantile at the request's mid-rank among all kept trace outputs."""
+    outs = sorted(r["trace_out"] for tr in kept for r in tr["reqs"])
+    n = len(outs)
+    for tr in kept:
+        for r in tr["reqs"]:
+            lo, hi = bisect.bisect_left(outs, r["trace_out"]), bisect.bisect_right(outs, r["trace_out"])
+            r["output_len"] = sample_quantiles(OUTPUT_Q, (lo + hi) / 2 / n)
+
+
+def r_window(tr: dict, start: int, n: int, max_warm: int = R_MAX_WARM) -> dict:
+    """Lane window: kept requests [start, start+n) of one trace, the unmeasured warm-up providers it
+    starts from, and each request's ideal hit given exactly those (warm + earlier window requests)."""
+    reqs = tr["reqs"]
+    win = reqs[start : start + n]
+    prov: dict[int, int] = {}  # provider k -> blocks it covers for the window
+    for r in win:
+        if r["prov"] is not None and r["prov"] < start:
+            prov[r["prov"]] = max(prov.get(r["prov"], 0), r["shared_len"] // R_BLOCK)
+    warm = sorted(sorted(prov, key=lambda k: -prov[k])[:max_warm])
+    seen: set = set()
+    for k in warm:
+        seen.update(reqs[k]["h"][: reqs[k]["input_len"] // R_BLOCK])
+    shared = []
+    for r in win:
+        h, m = r["h"], 0
+        while m < len(h) and h[m] in seen:
+            m += 1
+        shared.append(min(m * R_BLOCK, r["input_len"]))
+        seen.update(h[: r["input_len"] // R_BLOCK])
+    return {"tr": tr["ti"], "start": start, "n": n, "warm": warm, "shared": shared}
+
+
+def r_stats(rows: list[tuple[dict, int]]) -> dict:
+    """rows = (request, ideal shared_len): token-weighted and request-mean share, quantiles, new tokens."""
+    ins = [r["input_len"] for r, _ in rows]
+    outs = [r["output_len"] for r, _ in rows]
+    tot = sum(ins)
+    return {"requests": len(rows), "ideal_tokw": round(sum(s for _, s in rows) / tot, 4),
+            "ideal_request_mean": round(sum(s / r["input_len"] for r, s in rows) / len(rows), 4),
+            "zero_share": round(sum(s == 0 for _, s in rows) / len(rows), 4),
+            "new_mean": round(sum(r["input_len"] - s for r, s in rows) / len(rows)),
+            "input_mean": round(tot / len(rows)), "input_p10": _q(ins, 0.1), "input_p50": _q(ins, 0.5),
+            "input_p90": _q(ins, 0.9), "input_p99": _q(ins, 0.99),
+            "output_p50": _q(outs, 0.5), "output_p90": _q(outs, 0.9), "output_p99": _q(outs, 0.99),
+            "subagent": round(sum(r["ch"] != "main" for r, _ in rows) / len(rows), 4)}
+
+
+def _r_loss(st: dict) -> float:
+    return (4 * abs(st["ideal_tokw"] - SHARED_FRACTION) + abs(st["input_p50"] / 25_000 - 1)
+            + 0.5 * abs(st["input_p90"] / 38_000 - 1) + 0.5 * abs(st["output_p50"] / 250 - 1)
+            + 0.25 * abs(st["output_p90"] / 500 - 1))
+
+
+def r_level_plan(kept: list[dict], seed: int, level_n: dict = R_LEVEL_N, tries: int = 2000) -> dict:
+    """Per concurrency level, one window per lane from distinct traces (and traces unused by other
+    levels, so no level hits another's cache). Of `tries` seeded draws keep the one closest to the PDF
+    (token-weighted ideal share 0.80, input p50 25k / p90 38k, output p50 250 / p90 500)."""
+    rng = random.Random(seed + 7)
+    by_ti = {tr["ti"]: tr for tr in kept}
+    used: set = set()
+    plan = {}
+    for c, m in sorted(level_n.items(), key=lambda kv: -kv[0]):  # largest level first: it needs the most traces
+        free = [tr["ti"] for tr in kept if len(tr["reqs"]) >= m + 1 and tr["ti"] not in used]
+        best, best_l = None, None
+        for _ in range(tries):
+            lanes = [r_window(by_ti[ti], rng.randint(1, len(by_ti[ti]["reqs"]) - m), m) for ti in rng.sample(free, c)]
+            l = _r_loss(r_stats(_r_rows(by_ti, lanes)))
+            if best_l is None or l < best_l:
+                best, best_l = lanes, l
+        plan[str(c)] = best
+        used |= {ln["tr"] for ln in best}
+    return dict(sorted(plan.items(), key=lambda kv: int(kv[0])))
+
+
+def _r_rows(by_ti: dict, lanes: list[dict]) -> list[tuple[dict, int]]:
+    return [(by_ti[ln["tr"]]["reqs"][ln["start"] + j], s) for ln in lanes for j, s in enumerate(ln["shared"])]
+
+
+def r_trace_plan(traces_path: str, seed: int, lmin: int = 0) -> dict:
+    """Everything variant R needs from the trace file, without a tokenizer: the selection summary,
+    the level plan and only the requests the plan touches (windows + warm-ups). Small enough to keep
+    in the repo; build_r() turns it into a workload."""
+    traces = r_load(traces_path)
+    kept, p = r_select(traces, seed, lmin)
+    plan = r_level_plan(kept, seed)
+    by_ti = {tr["ti"]: tr for tr in kept}
+    need: dict[int, set] = {}
+    for lanes in plan.values():
+        for ln in lanes:
+            need.setdefault(ln["tr"], set()).update(ln["warm"], range(ln["start"], ln["start"] + ln["n"]))
+    reqs = {str(ti): {str(k): by_ti[ti]["reqs"][k] for k in sorted(ks)} for ti, ks in sorted(need.items())}
+    all_rows = [(r, r["shared_len"]) for tr in kept for r in tr["reqs"]]
+    return {"source": R_SOURCE, "seed": seed, "lmin": lmin, "lmax": R_LMAX, "band_edges": R_EDGES,
+            "band_frac": R_BAND_FR, "band_keep_prob": [round(x, 4) for x in p],
+            "traces": len(traces), "kept_traces": len(kept), "kept_stats": r_stats(all_rows),
+            "trace_ids": {str(ti): by_ti[ti]["id"] for ti in need}, "plan": plan, "reqs": reqs}
+
+
+def _r_off(seed: int, trace_id: str, h: int, n: int) -> int:
+    import hashlib
+
+    d = hashlib.blake2b(f"{seed}:{trace_id}:{h}".encode(), digest_size=8).digest()
+    return int.from_bytes(d, "big") % n
+
+
+def build_r(tokenizer_path: str, corpus_texts: list[str], trace_plan: dict, tok=None, pool_tokens: int = R_POOL) -> dict:
+    seed = trace_plan["seed"]
+    pool = _token_stream(tokenizer_path, corpus_texts, seed, pool_tokens, tok).take(pool_tokens)
+    w = {"spec": {"variant": "R", "source": trace_plan["source"], "seed": seed, "input_q": INPUT_Q,
+                  "output_q": OUTPUT_Q, "shared_fraction": SHARED_FRACTION, "block": R_BLOCK,
+                  "shared_definition": "token-weighted: sum(shared_len) / sum(input_len), shared_len = prompt "
+                                       "prefix already sent by an earlier request of the same trace (own "
+                                       "history, parent context, sibling subagents); hash scope = one trace",
+                  "selection": {k: trace_plan[k] for k in ("lmin", "lmax", "band_edges", "band_frac",
+                                                           "band_keep_prob", "traces", "kept_traces", "kept_stats")},
+                  "level_n": R_LEVEL_N, "max_warm": R_MAX_WARM, "pool_tokens": pool_tokens,
+                  "arrival": "closed loop: `concurrency` lanes, each replays one trace window request by "
+                             "request in trace order (think time 0); its warm-up providers are prefilled "
+                             "unmeasured before timing; prompts are trace blocks (stub replay: the server's "
+                             "own outputs are never fed back)"},
+         "pool": pool, "trace_ids": trace_plan["trace_ids"], "reqs": trace_plan["reqs"], "plan": trace_plan["plan"]}
+    return w
+
+
+def r_prompt(w: dict, ti, k) -> list[int]:
+    """Prompt token ids of kept request k of trace ti: one 64-token pool block per hash id, cut to input_len."""
+    r = w["reqs"][str(ti)][str(k)]
+    tid, pool, seed = w["trace_ids"][str(ti)], w["pool"], w["spec"]["seed"]
+    n = len(pool) - R_BLOCK
+    ids: list[int] = []
+    for h in r["h"]:
+        o = _r_off(seed, tid, h, n)
+        ids.extend(pool[o : o + R_BLOCK])
+    return ids[: r["input_len"]]
+
+
+def r_level_stats(w: dict) -> dict:
+    out = {}
+    for c, lanes in w["plan"].items():
+        rows = [(w["reqs"][str(ln["tr"])][str(ln["start"] + j)], s) for ln in lanes for j, s in enumerate(ln["shared"])]
+        st = r_stats(rows)
+        warm = [w["reqs"][str(ln["tr"])][str(k)]["input_len"] for ln in lanes for k in ln["warm"]]
+        st.update(warm_requests=len(warm), warm_tokens=sum(warm))
+        # working set: distinct prompt blocks the level touches (warm-ups + windows), in tokens
+        blocks = set()
+        for ln in lanes:
+            for k in list(ln["warm"]) + list(range(ln["start"], ln["start"] + ln["n"])):
+                r = w["reqs"][str(ln["tr"])][str(k)]
+                blocks.update((ln["tr"], h) for h in r["h"])
+        st["working_set_tokens"] = len(blocks) * R_BLOCK
+        out[c] = st
+    return out
+
+
+def summarize_variant_r(w: dict) -> dict:
+    return {"variant": "R", "source": w["spec"]["source"], "selection": w["spec"]["selection"],
+            "levels": r_level_stats(w), "pool_tokens": len(w["pool"])}
+
+
 if __name__ == "__main__":
     reqs = make_requests(2000, 4, 0)
     import json

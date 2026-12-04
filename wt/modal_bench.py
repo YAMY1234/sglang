@@ -113,7 +113,8 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
            model: str = MODEL, accuracy: bool = False) -> dict:
     """micro: run micro_client's prefill/decode sweeps on the fresh server first. model: checkpoint path.
     workload: A (default, PDF shape, one shared prefix per family), B (fixed-boundary prefixes) or
-    C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub)."""
+    C (multi-turn agentic sessions, replayed by bench_agentic; feed=live|stub), D/D2 (sessions with shared
+    agent prefixes) or R (replay of real Claude Code traces; always stub)."""
     import asyncio
 
     import bench_agentic
@@ -146,8 +147,9 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
         with open(workload) as fh:
             w = json.load(fh)
         variant = w.get("spec", {}).get("variant", "A")
-        agentic = variant in ("C", "D", "D2")  # session-chained multi-turn workloads
-        out.update(workload=workload, variant=variant, feed=feed if agentic else None)
+        agentic = variant in ("C", "D", "D2", "R")  # session-chained multi-turn workloads / trace replay
+        out.update(workload=workload, variant=variant,
+                   feed=("stub" if variant == "R" else feed) if agentic else None)
         if prefill_profile:  # first, on a fresh server; it flushes the cache itself
             import profile_client
 
@@ -169,7 +171,10 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
             out["warmup"] = asyncio.run((bench_agentic if agentic else bench_client).warmup(url, w))
         reqs, off, out["levels"] = w.get("requests", []), 0, []
         for c in [int(x) for x in levels.split(",") if x]:
-            if agentic:  # one session window per lane, planned per level in w["plan"][str(c)]
+            if variant == "R":  # one trace window per lane, planned per level in w["plan"][str(c)]
+                n = len(bench_agentic.level_requests_r(w, c))
+                lvl = asyncio.run(bench_agentic.run_level_r(url, w, c))
+            elif agentic:  # one session window per lane, planned per level in w["plan"][str(c)]
                 lv_reqs = bench_agentic.level_requests(w, c)
                 n = len(lv_reqs)
                 lvl = asyncio.run(bench_agentic.run_level(url, w, lv_reqs, c, feed=feed))

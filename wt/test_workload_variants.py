@@ -166,7 +166,7 @@ class TestHitSim(unittest.TestCase):
         self.assertEqual(sim.tot[("dplus", "grid")], 16_384)
 
 
-def run_fake_server(w: dict, concurrency: int, warm: bool = False):
+def run_fake_server(w: dict, concurrency: int, warm: bool = False, trace: bool = False):
     """Run bench_agentic (optionally warmup, then run_level) against an in-process fake /generate
     server. Returns (result, list of prompts the server saw)."""
     from aiohttp import web
@@ -201,6 +201,8 @@ def run_fake_server(w: dict, concurrency: int, warm: bool = False):
         try:
             if warm:
                 await bench_agentic.warmup(url, w)
+            if trace:
+                return await bench_agentic.run_level_r(url, w, concurrency)
             reqs = bench_agentic.level_requests(w, concurrency)
             return await bench_agentic.run_level(url, w, reqs, concurrency)
         finally:
@@ -360,6 +362,122 @@ class TestVariantD2(unittest.TestCase):
         check_live_feed(self, w, res, seen, 4)
         self.assertEqual(seen[0], w["sys"])
         self.assertEqual(seen[1], W.d_prefix_ids(w, 0))  # the whole system prompt is warmed: hot in production
+
+
+def fake_traces(path: str, n_traces: int = 80, seed: int = 0) -> None:
+    """Weka-format traces with chained hash ids: a main chain (system prompt, then growing turns) and
+    subagents that share their own system prompt with each other; contexts run past R_LMAX."""
+    import random
+
+    rng = random.Random(seed)
+    with open(path, "w") as fh:
+        for t in range(n_traces):
+            nxt = iter(range(10**9))
+            reqs, clock = [], 0.0
+
+            def chain(prefix, turns, start_blocks, step):
+                nonlocal clock
+                h, out = list(prefix) + [next(nxt) for _ in range(start_blocks)], []
+                for _ in range(turns):
+                    L = len(h) * 64 - rng.randrange(64)
+                    clock += 1.0
+                    out.append({"t": clock, "model": "m", "in": L, "out": rng.randrange(20, 3000), "hash_ids": list(h),
+                                "type": "s"})
+                    h = h[: L // 64] + [next(nxt) for _ in range(rng.randrange(*step) + 1)]
+                return out
+
+            sys_main = [next(nxt) for _ in range(rng.randrange(150, 300))]
+            reqs += chain(sys_main, rng.randrange(8, 30), 10, (5, 80))
+            sys_sub = [next(nxt) for _ in range(rng.randrange(40, 120))]
+            for a in range(rng.randrange(1, 5)):
+                inner = chain(sys_sub, rng.randrange(3, 25), rng.randrange(2, 60), (10, 120))
+                reqs.append({"type": "subagent", "t": inner[0]["t"], "agent_id": f"a{a}", "requests": inner})
+            fh.write(json.dumps({"id": f"tr{t:03d}", "block_size": 64, "hash_id_scope": "local", "requests": reqs}) + "\n")
+
+
+class TestVariantR(unittest.TestCase):
+    """R: replay of real traces; synthetic weka-format traces stand in for the dataset here."""
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+        import tempfile
+
+        cls.dir = tempfile.mkdtemp()
+        cls.path = os.path.join(cls.dir, "traces.jsonl")
+        fake_traces(cls.path)
+        cls.tp = W.r_trace_plan(cls.path, 0)
+        cls.w = W.build_r("x", fake_corpus(2_000), cls.tp, tok=FakeTok(), pool_tokens=200_000)
+
+    def test_selection(self):
+        traces = W.r_load(self.path)
+        kept, p = W.r_select(traces, 0)
+        self.assertTrue(all(0 < x <= 1 for x in p))
+        for tr in kept:
+            seen = set()
+            for r in tr["reqs"]:
+                self.assertLessEqual(r["input_len"], W.R_LMAX)
+                n = 0
+                while n < len(r["h"]) and r["h"][n] in seen:
+                    n += 1
+                self.assertEqual(r["shared_len"], min(n * 64, r["input_len"]))
+                if r["prov"] is not None:  # the provider really holds the whole shared prefix
+                    pv = tr["reqs"][r["prov"]]
+                    self.assertEqual(pv["h"][:n], r["h"][:n])
+                seen.update(r["h"][: r["input_len"] // 64])
+        self.assertEqual(W.r_select(traces, 0)[0], kept)  # deterministic
+
+    def test_prompts_follow_hash_ids(self):
+        w = self.w
+        for ti, reqs in w["reqs"].items():
+            ks = sorted(reqs, key=int)
+            prompts = {k: W.r_prompt(w, ti, k) for k in ks}
+            for k in ks:
+                self.assertEqual(len(prompts[k]), reqs[k]["input_len"])
+            for a, b in zip(ks, ks[1:]):
+                ha, hb = reqs[a]["h"], reqs[b]["h"]
+                n = 0
+                while n < min(len(ha), len(hb)) and ha[n] == hb[n]:
+                    n += 1
+                m = min(n * 64, reqs[a]["input_len"], reqs[b]["input_len"])
+                self.assertEqual(prompts[a][:m], prompts[b][:m])
+                if n < min(len(ha), len(hb)) and (n + 1) * 64 <= min(reqs[a]["input_len"], reqs[b]["input_len"]):
+                    self.assertNotEqual(prompts[a][n * 64 : (n + 1) * 64], prompts[b][n * 64 : (n + 1) * 64])
+
+    def test_plan_reproduces_trace_sharing(self):
+        w, tp = self.w, self.tp
+        used = []
+        for c, lanes in w["plan"].items():
+            self.assertEqual(len(lanes), int(c))
+            self.assertEqual(len({ln["tr"] for ln in lanes}), int(c))
+            used += [ln["tr"] for ln in lanes]
+            for ln in lanes:
+                for j, s in enumerate(ln["shared"]):  # warm-ups + earlier window requests give the full-history hit
+                    self.assertEqual(s, w["reqs"][str(ln["tr"])][str(ln["start"] + j)]["shared_len"])
+        self.assertEqual(len(used), len(set(used)))  # no trace in two levels
+        st = W.summarize_variant_r(w)
+        self.assertEqual(set(st["levels"]), set(w["plan"]))
+
+    def test_client(self):
+        try:
+            import aiohttp  # noqa: F401
+        except ImportError:
+            self.skipTest("aiohttp not installed")
+        w = self.w
+        lanes = w["plan"]["4"]
+        res, seen = run_fake_server(w, 4, warm=True, trace=True)
+        n_warm = sum(len(ln["warm"]) for ln in lanes)
+        n_meas = sum(ln["n"] for ln in lanes)
+        self.assertEqual(len(res["warmup"]), n_warm)
+        self.assertEqual(res["summary"]["num_requests"], n_meas)
+        self.assertEqual(len(seen), n_warm + n_meas)  # global warmup sends nothing for R
+        for r in res["requests"]:
+            self.assertEqual(r["input_len"], r["planned_input_len"])
+            self.assertIn(W.r_prompt(w, r["sid"], r["idx"]), seen)
+        for i, ln in enumerate(lanes):  # each lane replays its window in trace order
+            ks = [r["idx"] for r in res["requests"] if r["lane"] == i]
+            self.assertEqual(ks, list(range(ln["start"], ln["start"] + ln["n"])))
+
 
 if __name__ == "__main__":
     unittest.main()

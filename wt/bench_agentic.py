@@ -23,7 +23,7 @@ import time
 import aiohttp
 
 from bench_client import summarize
-from workload import c_prompt
+from workload import c_prompt, r_prompt
 
 
 async def generate(session: aiohttp.ClientSession, url: str, ids: list[int], max_new: int) -> dict:
@@ -155,9 +155,63 @@ async def run_level(url: str, w: dict, reqs: list[dict], concurrency: int, feed:
             "feed": feed, "warmup": warm}
 
 
+def level_requests_r(w: dict, concurrency: int) -> list[dict]:
+    """Variant R: the trace requests one level replays, one trace window per lane (w["plan"])."""
+    items = []
+    for lane, ln in enumerate(w["plan"][str(concurrency)]):
+        for j, shared in enumerate(ln["shared"]):
+            k = ln["start"] + j
+            r = w["reqs"][str(ln["tr"])][str(k)]
+            items.append({"tr": ln["tr"], "k": k, "ch": r["ch"], "input_len": r["input_len"],
+                          "output_len": r["output_len"], "shared_len": shared, "lane": lane})
+    return items
+
+
+async def run_level_r(url: str, w: dict, concurrency: int, think_time: float = 0.0) -> dict:
+    """Variant R (trace replay): prefill every lane's warm-up providers unmeasured (in trace order per
+    lane, lanes in parallel), then `concurrency` lanes each replay their window request by request.
+    Prompts are trace blocks (stub replay), built before timing starts. Same return keys as run_level."""
+    lanes = w["plan"][str(concurrency)]
+    items = level_requests_r(w, concurrency)
+    prompts = {(it["tr"], it["k"]): r_prompt(w, it["tr"], it["k"]) for it in items}
+    timeout = aiohttp.ClientTimeout(total=3600)
+    warm: list[dict] = []
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async def warm_lane(ln):
+            for k in ln["warm"]:
+                res = await generate(s, url, r_prompt(w, ln["tr"], k), 1)
+                res.pop("output_ids", None)
+                res.update(tr=ln["tr"], k=k)
+                warm.append(res)
+
+        await asyncio.gather(*(warm_lane(ln) for ln in lanes))
+        out: list[dict] = []
+
+        async def lane(i):
+            for it in (x for x in items if x["lane"] == i):
+                prompt = prompts[(it["tr"], it["k"])]
+                res = await generate(s, url, prompt, it["output_len"])
+                res.pop("output_ids", None)
+                res.update(rid=f'{it["tr"]}:{it["k"]}', family=it["tr"], sid=it["tr"], idx=it["k"], kind=it["ch"],
+                           input_len=len(prompt), planned_input_len=it["input_len"], shared_len=it["shared_len"],
+                           lane=i)
+                out.append(res)
+                if think_time > 0:
+                    await asyncio.sleep(think_time)
+
+        t0 = time.perf_counter()
+        await asyncio.gather(*(lane(i) for i in range(len(lanes))))
+        dur = time.perf_counter() - t0
+    return {"concurrency": concurrency, "duration": dur, "requests": out, "summary": summarize(out, dur),
+            "feed": "stub", "warmup": warm}
+
+
 async def warmup(url: str, w: dict) -> list[dict]:
     """Prefill the shared system prompt once (C's analogue of bench_client.warmup). Variant D also
-    prefills each cross-user agent prefix (sys + body_k): shared by many users, hot in production."""
+    prefills each cross-user agent prefix (sys + body_k): shared by many users, hot in production.
+    Variant R has no global prefix (hash ids are scoped to one trace): its warm-up is per level."""
+    if w.get("spec", {}).get("variant") == "R":
+        return []
     timeout = aiohttp.ClientTimeout(total=3600)
     async with aiohttp.ClientSession(timeout=timeout) as s:
         res = await generate(s, url, list(w["sys"]), 1)
