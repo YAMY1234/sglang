@@ -2,4 +2,5 @@ ext/
 __pycache__/
 *.pyc
 .venv/
-results/raw/
+results/raw/*.log
+.DS_Store

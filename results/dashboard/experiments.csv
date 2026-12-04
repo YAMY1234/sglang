@@ -1,0 +1,8 @@
+id,config,flags,hypothesis,status,finding
+E0,e0-baseline-main,（默认参数）,参照组：sglang main @9c511c63，bf16，全部默认参数。,done,受 prefill 限制，约 0.24 req/s；缓存命中率 0–10%，理想值是 80%。KV 池只有 8 万 token、28 个 mamba 状态槽，还有 15.8 GB 显存闲置。
+E1,e1-ckpt-level3,--hybrid-cache-checkpoints-level 3,H2 放置问题：level 2 不会在后续请求的共享边界处保存 GDN 状态。,done,命中率 0% → 32–42%，req/s 提升 6–25%。说明保存位置确实是关键；但离 8192 网格的上限（约 65%）还远，原因是缓存被驱逐。
+E2,e2-l2-mem090,--mem-fraction-static 0.90,H1 容量问题：KV 池和状态池太小，留不住共享前缀。,done,KV 8 万 → 16.9 万 token，状态槽 28 → 63。c≤8 时有效（+79%），但 c=16 时命中率又跌回 15%：每个运行中的请求占 5 个状态槽，把缓存的状态挤掉了。
+E3,e3-l3-mem090,--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90,H1 和 H2 一起修。,done,效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%（即 8192 网格的上限）。代价：c=16 的 TPOT 从 30 ms 升到 59 ms（同时运行的请求更多，prefill 分块和 decode 交错执行）。
+E4,e4-l3-mem090-chunk4096,E3 + --chunked-prefill-size 4096,更细的 checkpoint 网格能把命中上限从 0.65 提到 0.73。,done,c=1 更好（命中 0.73），c=16 反而更差（0.499 vs 0.562 req/s，64 个请求里 14 个完全没命中）：每条路径的状态数翻倍，63 个槽位来回挤占。状态槽才是真正的瓶颈。
+E0r,e0r-no-radix-cache,--disable-radix-cache --mem-fraction-static 0.90,完全不复用前缀时的下限；同时作为前缀探针的正确性参照。,done,c=16 时 0.291 req/s，已经高于 E0（0.239）：即使不复用，更大的池也能同时接纳更多请求。E3 是这个下限的 1.93 倍，所以 E3 的提升来自前缀复用，不只是多给了显存。默认配置下的 radix cache 反而不如在 0.90 显存下直接关掉缓存。
+P3,e3p-probe-l3-mem090,E3 的参数，只跑探针,复用缓存的 GDN 状态和 KV，贪心解码的输出应该和重新计算（E0r）一致。,done,8/8 个请求的 token 完全一致，logprob 逐位相同（最大差 0.0），包括复用了 8192–24576 个缓存 token 的请求。原因：checkpoint 网格和 8192 的 prefill 分块对齐，恢复状态后剩下的计算与不用缓存时完全相同。E3 的加速没有牺牲正确性。

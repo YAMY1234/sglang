@@ -1,0 +1,12 @@
+item,app_id,cost_usd,started,running
+H100 访问测试,ap-XckrZzlMDMRkxKiiYbEAO5,0.003,2026-12-04 10:29:39-08:00,False
+下载权重（CPU）,ap-IDqGoFVilKwuEBLJhJqrzT,0.067,2026-12-04 10:44:31-08:00,False
+构建负载（CPU）,ap-A8WVBm3ooBCZRXU6VHQDin,0.007,2026-12-04 10:48:40-08:00,False
+构建负载（CPU）,ap-GM6ApcJiFOaBh4Z76wHlb3,0.003,2026-12-04 10:56:04-08:00,False
+E0 e0-baseline-main,ap-UBLImav0HEhGAH2v7CrQlL,1.051,2026-12-04 10:57:03-08:00,False
+E1 e1-ckpt-level3,ap-KNbVu7MK8O4EVjjpjjJyD9,0.93,2026-12-04 11:10:22-08:00,False
+E3 e3-l3-mem090,ap-97uCXHeayRgEwjRFo3M5AD,0.683,2026-12-04 11:21:28-08:00,False
+E2 e2-l2-mem090,ap-1tM8MQsy9rBm1H6cdxRK8W,0.86,2026-12-04 11:29:48-08:00,False
+E4 e4-l3-mem090-chunk4096,ap-xVRyZT01FvzJaliMVwjcuB,0.714,2026-12-04 11:40:09-08:00,False
+E0r e0r-no-radix-cache,ap-730Daqg6Us6tBYLXY3YN2J,1.03,2026-12-04 11:48:41-08:00,False
+P3 e3p-probe-l3-mem090,ap-breRYJ4CetoybfBAldKqFk,0.334,2026-12-04 12:03:07-08:00,False

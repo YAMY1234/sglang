@@ -1,0 +1,33 @@
+ken usage: 0.92, mamba num: 40, mamba usage: 0.63, cuda graph: True, gen throughput (token/s): 381.62, #queue-req: 4
+[2026-12-04 19:28:56 PID40] Decode batch, #running-req: 8, #full token: 138402, full token usage: 0.82, mamba num: 28, mamba usage: 0.44, cuda graph: True, gen throughput (token/s): 337.55, #queue-req: 4
+[2026-12-04 19:28:57 PID40] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.87, mamba usage: 0.51, #running-req: 7, #queue-req: 3, #pending-token: 120651, cuda graph: True, input throughput (token/s): 1671.70
+[2026-12-04 19:28:58 PID40] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.87, mamba usage: 0.57, #running-req: 7, #queue-req: 2, #pending-token: 112459, cuda graph: True, input throughput (token/s): 11885.83
+[2026-12-04 19:28:58 PID40] Prefill batch, #new-seq: 2, #new-token: 8192, #cached-token: 27456, full token usage: 0.91, mamba usage: 0.63, #running-req: 7, #queue-req: 1, #pending-token: 76811, cuda graph: True, input throughput (token/s): 10351.56
+[2026-12-04 19:28:59 PID40] Prefill batch, #new-seq: 2, #new-token: 8192, #cached-token: 28672, full token usage: 0.94, mamba usage: 0.63, #running-req: 8, #queue-req: 1, #pending-token: 39947, cuda graph: True, input throughput (token/s): 11897.19
+[2026-12-04 19:28:59 PID40] Prefill batch, #new-seq: 1, #new-token: 3821, #cached-token: 0, full token usage: 0.94, mamba usage: 0.63, #running-req: 9, #queue-req: 1, #pending-token: 36126, cuda graph: True, input throughput (token/s): 17960.49
+[2026-12-04 19:29:00 PID40] Decode batch, #running-req: 10, #full token: 158410, full token usage: 0.94, mamba num: 40, mamba usage: 0.63, cuda graph: True, gen throughput (token/s): 88.30, #queue-req: 1
+[2026-12-04 19:29:02 PID40] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 11520, full token usage: 0.93, mamba usage: 0.57, #running-req: 8, #queue-req: 0, #pending-token: 16414, cuda graph: True, input throughput (token/s): 3367.22
+[2026-12-04 19:29:03 PID40] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.98, mamba usage: 0.57, #running-req: 8, #queue-req: 0, #pending-token: 8222, cuda graph: True, input throughput (token/s): 10424.34
+[2026-12-04 19:29:03 PID40] Prefill batch, #new-seq: 1, #new-token: 8192, #cached-token: 0, full token usage: 0.98, mamba usage: 0.57, #running-req: 8, #queue-req: 0, #pending-token: 30, cuda graph: True, input throughput (token/s): 18181.69
+[2026-12-04 19:29:03 PID40] Prefill batch, #new-seq: 1, #new-token: 30, #cached-token: 0, full token usage: 0.98, mamba usage: 0.57, #running-req: 8, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 1572.23
+[2026-12-04 19:29:04 PID40] Decode batch, #running-req: 7, #full token: 155263, full token usage: 0.92, mamba num: 28, mamba usage: 0.44, cuda graph: True, gen throughput (token/s): 102.01, #queue-req: 0
+[2026-12-04 19:29:05 PID40] Decode batch, #running-req: 6, #full token: 134160, full token usage: 0.80, mamba num: 24, mamba usage: 0.38, cuda graph: True, gen throughput (token/s): 255.57, #queue-req: 0
+[2026-12-04 19:29:06 PID40] Decode batch, #running-req: 6, #full token: 134400, full token usage: 0.80, mamba num: 24, mamba usage: 0.38, cuda graph: True, gen throughput (token/s): 244.73, #queue-req: 0
+[2026-12-04 19:29:07 PID40] Decode batch, #running-req: 6, #full token: 134640, full token usage: 0.80, mamba num: 24, mamba usage: 0.38, cuda graph: True, gen throughput (token/s): 244.91, #queue-req: 0
+[2026-12-04 19:29:08 PID40] Decode batch, #running-req: 6, #full token: 134880, full token usage: 0.80, mamba num: 24, mamba usage: 0.38, cuda graph: True, gen throughput (token/s): 245.48, #queue-req: 0
+[2026-12-04 19:29:09 PID40] Decode batch, #running-req: 6, #full token: 135120, full token usage: 0.80, mamba num: 24, mamba usage: 0.38, cuda graph: True, gen throughput (token/s): 245.18, #queue-req: 0
+[2026-12-04 19:29:10 PID40] Decode batch, #running-req: 5, #full token: 126541, full token usage: 0.75, mamba num: 20, mamba usage: 0.32, cuda graph: True, gen throughput (token/s): 239.31, #queue-req: 0
+[2026-12-04 19:29:11 PID40] Decode batch, #running-req: 4, #full token: 90303, full token usage: 0.54, mamba num: 16, mamba usage: 0.25, cuda graph: True, gen throughput (token/s): 200.46, #queue-req: 0
+[2026-12-04 19:29:12 PID40] Decode batch, #running-req: 2, #full token: 56986, full token usage: 0.34, mamba num: 8, mamba usage: 0.13, cuda graph: True, gen throughput (token/s): 168.67, #queue-req: 0
+[2026-12-04 19:29:12 PID40] Decode batch, #running-req: 2, #full token: 57066, full token usage: 0.34, mamba num: 8, mamba usage: 0.13, cuda graph: True, gen throughput (token/s): 93.97, #queue-req: 0
+[2026-12-04 19:29:13 PID40] Decode batch, #running-req: 2, #full token: 57146, full token usage: 0.34, mamba num: 8, mamba usage: 0.13, cuda graph: True, gen throughput (token/s): 93.97, #queue-req: 0
+[2026-12-04 19:29:14 PID40] Decode batch, #running-req: 1, #full token: 20727, full token usage: 0.12, mamba num: 4, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 65.58, #queue-req: 0
+[2026-12-04 19:29:15 PID40] Decode batch, #running-req: 1, #full token: 20767, full token usage: 0.12, mamba num: 4, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 49.48, #queue-req: 0
+[2026-12-04 19:29:15] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-12-04 19:29:20] Gracefully exiting... Remaining number of requests 0. Remaining requests remaining_rids=[].
+[2026-12-04 19:29:21] kill_process_tree called: parent_pid=4, include_parent=False, pid=4
+[2026-12-04 19:29:21] INFO:     Shutting down
+[2026-12-04 19:29:21] INFO:     Waiting for application shutdown.
+[2026-12-04 19:29:21] INFO:     Application shutdown complete.
+[2026-12-04 19:29:21] INFO:     Finished server process [4]
+[2026-12-04 19:29:21] kill_process_tree called: parent_pid=4, include_parent=False, pid=4

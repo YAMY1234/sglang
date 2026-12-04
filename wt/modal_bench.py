@@ -26,19 +26,31 @@ LEVELS = {1: 8, 4: 16, 8: 32, 16: 64}  # concurrency -> number of requests measu
 IMAGES = {
     "main": "lmsysorg/sglang:nightly-dev-20261204-9c511c63",  # sglang main @ 9c511c63, built 2026-12-04
 }
+PATCH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patches")
+# Ports of side-branch changes onto main; each is `git diff 9c511c6361 --relative=python` output.
+PATCHES = {
+    "skipins": "h100-skip-decode-insert.patch",  # qwen38-fn-rubin e6e8993eac (upstream PR 42660)
+}
 
 models = modal.Volume.from_name(f"{WT_NAME}-models", create_if_missing=True)
 results = modal.Volume.from_name(f"{WT_NAME}-results", create_if_missing=True)
 app = modal.App(WT_NAME)
 
+# The directory that contains the installed `sglang` package (patch paths start at sglang/).
+_SGLANG_PARENT = "$(python3 -c 'import os, sglang; print(os.path.dirname(os.path.dirname(sglang.__file__)))')"
 
-def sglang_image(tag: str) -> modal.Image:
-    return (
-        modal.Image.from_registry(tag)
-        .entrypoint([])
-        .env({"HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1"})
-        .add_local_python_source("workload", "bench_client")
-    )
+
+def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
+    img = modal.Image.from_registry(tag).entrypoint([]).env({"HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1"})
+    if patch:
+        img = img.add_local_file(os.path.join(PATCH_DIR, patch), f"/opt/{patch}", copy=True).run_commands(
+            # The image's sglang checkout is itself a git repo; inside a repo subdirectory `git apply`
+            # silently skips every path (exit 0). The ceiling stops git from finding that repo, so the
+            # patch applies relative to the current directory and fails loudly if a hunk does not fit.
+            f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
+            f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
+        )
+    return img.add_local_python_source("workload", "bench_client")
 
 
 prep_image = (
@@ -96,7 +108,7 @@ def get_json(url: str):
         return json.loads(r.read())
 
 
-def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool) -> dict:
+def _bench(label: str, server_args: str, env: str, levels: str, correctness: bool, probe: bool) -> dict:
     import asyncio
 
     import bench_client
@@ -121,7 +133,7 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
             out["correctness"] = asyncio.run(bench_client.correctness(url))
         out["warmup"] = asyncio.run(bench_client.warmup(url, w))
         reqs, off, out["levels"] = w["requests"], 0, []
-        for c in [int(x) for x in levels.split(",")]:
+        for c in [int(x) for x in levels.split(",") if x]:
             n = LEVELS.get(c, 4 * c)
             lvl = asyncio.run(bench_client.run_level(url, w, reqs[off : off + n], c))
             off += n
@@ -130,6 +142,9 @@ def _bench(label: str, server_args: str, env: str, levels: str, correctness: boo
             print(f"[{label}] c={c:>3} n={n:>3} req/s={s['req_per_s']:.3f} out_tok/s={s['output_tok_per_s']:.1f} "
                   f"ttft_p50={s['ttft_p50']:.2f}s ttft_p90={s['ttft_p90']:.2f}s tpot_p50={s['tpot_p50'] * 1e3:.1f}ms "
                   f"hit={s['cache_hit_rate']:.3f}/{s['ideal_cache_hit_rate']:.3f}", flush=True)
+        if probe:
+            out["prefix_probe"] = asyncio.run(bench_client.prefix_probe(url, w))
+            print(f"[{label}] probe cached_tokens={[p['cached_tokens'] for p in out['prefix_probe']]}", flush=True)
     except Exception as e:  # keep the log for debugging
         out["error"] = repr(e)
     finally:
@@ -153,8 +168,33 @@ GPU_KW = dict(gpu="H100", volumes={"/models": models, "/results": results}, time
 
 
 @app.function(image=sglang_image(IMAGES["main"]), **GPU_KW)
-def bench_main(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True) -> dict:
-    return _bench(label, server_args, env, levels, correctness)
+def bench_main(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
+               probe: bool = True) -> dict:
+    return _bench(label, server_args, env, levels, correctness, probe)
+
+
+@app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), **GPU_KW)
+def bench_skipins(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", correctness: bool = True,
+                  probe: bool = True) -> dict:
+    return _bench(label, server_args, env, levels, correctness, probe)
+
+
+@app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), cpu=2, memory=8192, timeout=900)
+def check_skipins() -> str:
+    """CPU-only: the patched modules import and the new flag reaches the CLI."""
+    out = subprocess.run(
+        ["python3", "-c",
+         "import sglang.srt.mem_cache.common, sglang.srt.mem_cache.kv.state_storage, "
+         "sglang.srt.mem_cache.kv_cache_configurator, sglang.srt.arg_groups.fields.memory; print('imports ok')"],
+        capture_output=True, text=True)
+    helped = subprocess.run(["python3", "-m", "sglang.launch_server", "--help"], capture_output=True, text=True)
+    flag = [l.strip() for l in helped.stdout.splitlines() if "skip-decode-insert" in l]
+    return f"{out.stdout}{out.stderr[-2000:]}\n--help rc={helped.returncode} flag={flag}\n{helped.stderr[-1500:]}"
+
+
+@app.local_entrypoint()
+def check(target: str = "skipins"):
+    print({"skipins": check_skipins}[target].remote())
 
 
 @app.local_entrypoint()
@@ -164,9 +204,9 @@ def prepare(n: int = 256, families: int = 4, seed: int = 0):
 
 @app.local_entrypoint()
 def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,16", image: str = "main",
-          correctness: bool = True):
-    fn = {"main": bench_main}[image]
-    out = fn.remote(label, server_args, env, levels, correctness)
+          correctness: bool = True, probe: bool = True):
+    fn = {"main": bench_main, "skipins": bench_skipins}[image]
+    out = fn.remote(label, server_args, env, levels, correctness, probe)
     os.makedirs("../results/raw", exist_ok=True)
     tail = out.pop("log_tail", "")
     with open(f"../results/raw/{label}.json", "w") as fh:

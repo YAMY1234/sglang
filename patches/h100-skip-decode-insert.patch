@@ -1,0 +1,353 @@
+diff --git a/sglang/srt/arg_groups/fields/memory.py b/sglang/srt/arg_groups/fields/memory.py
+index a0483725f4..cf937300bd 100644
+--- a/sglang/srt/arg_groups/fields/memory.py
++++ b/sglang/srt/arg_groups/fields/memory.py
+@@ -79,6 +79,9 @@ class Memory(msgspec.Struct):
+             resolvable=True,
+         ),
+     ] = False
++    radix_cache_skip_decode_insert: A[
++        bool, "Keep prefill prefixes only; skip decode insertion and Mamba checkpoints."
++    ] = False
+     enable_page_major_kv_layout: A[
+         bool,
+         "Store the Mamba state and full/SWA KV caches as one entry per token "
+diff --git a/sglang/srt/arg_groups/mamba_hook.py b/sglang/srt/arg_groups/mamba_hook.py
+index 0aa4d0440a..67dd1451af 100644
+--- a/sglang/srt/arg_groups/mamba_hook.py
++++ b/sglang/srt/arg_groups/mamba_hook.py
+@@ -118,7 +118,13 @@ def _platform_supports_mamba_cache_extra_buffer() -> bool:
+ 
+ 
+ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_of):
+-
++    if view.radix_cache_skip_decode_insert:
++        assert view.disaggregation_mode == "null", (
++            "skip-decode-insert supports AGG only"
++        )
++        assert not view.enable_session_radix_cache, (
++            "skip-decode-insert excludes sessions"
++        )
+     assert supports_mamba_cache_extra_buffer(view, hf_config), (
+         f"extra_buffer is not supported for {hf_config.architectures[0]}; use no_buffer."
+     )
+diff --git a/sglang/srt/managers/schedule_batch.py b/sglang/srt/managers/schedule_batch.py
+index f10b80046f..7f975f31a9 100644
+--- a/sglang/srt/managers/schedule_batch.py
++++ b/sglang/srt/managers/schedule_batch.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from sglang.srt.runtime_context import (
+     get_disagg,
+     get_exec,
++    get_memory,
+     get_parallel,
+     get_platform,
+     get_schedule,
+@@ -1692,6 +1693,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         self.forward_mode = ForwardMode.DECODE
+         self.mamba_track_seqlens_cpu = None
+         self.mamba_prefill_track_mask_cpu = None
++        if get_memory().radix_cache_skip_decode_insert:
++            self.mamba_track_indices = self.mamba_track_mask = None
++            self.mamba_track_mask_cpu = self.mamba_track_mask_next_cpu = None
+         # Decode embeds the last output token via embed_tokens; clear the stale
+         # prefill-time tensors so they don't leak into ForwardBatch.
+         self.input_embeds = None
+@@ -1747,7 +1751,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                 self.req_pool_indices_cpu,
+             )
+ 
+-        if get_exec().mamba.enable_mamba_decode_tracking:
++        if (
++            get_exec().mamba.enable_mamba_decode_tracking
++            and not get_memory().radix_cache_skip_decode_insert
++        ):
+             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
+             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
+             track_mask_cpu = track_remainders_cpu == 0
+diff --git a/sglang/srt/managers/schedule_policy.py b/sglang/srt/managers/schedule_policy.py
+index 88d7c010c3..84582cbff9 100644
+--- a/sglang/srt/managers/schedule_policy.py
++++ b/sglang/srt/managers/schedule_policy.py
+@@ -2129,6 +2129,24 @@ class PrefillAdder:
+         """whether running work must finish before another admission attempt"""
+         return bool(self.can_run_list) or not self.running_batch.is_empty()
+ 
++    def _has_mamba_prefill_headroom(self):
++        if not (
++            get_memory().radix_cache_skip_decode_insert and self.is_hybrid_ssm_cache
++        ):
++            return True
++        pool = self.tree_cache.req_to_token_pool
++        available = (
++            self.tree_cache.token_to_kv_pool_allocator.state_slots.schedulable_available_size()
++        )
++        available += self.tree_cache.mamba_evictable_size()
++        # Batch admissions also need live/track slots and a donation replacement.
++        per_req = 2 + (
++            pool.mamba_ping_pong_track_buffer_size
++            if pool.enable_mamba_extra_buffer
++            else 0
++        )
++        return available >= (len(self.can_run_list) + 1) * per_req
++
+     @capacity_decision
+     def add_one_req(
+         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
+@@ -2155,6 +2173,8 @@ class PrefillAdder:
+         # The temporary pin excludes this prefix from the evictable budget.
+         # Selection itself neither allocates slots nor materializes host hits.
+         with self._lock_node(req.last_node):
++            if not self._has_mamba_prefill_headroom():
++                return AddReqResult.NO_TOKEN
+             admission = self._select_prefill_admission(
+                 req,
+                 total_tokens=total_tokens,
+diff --git a/sglang/srt/managers/scheduler_components/batch_result_processor.py b/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 57e19fdd0a..c2a2bb9fb5 100644
+--- a/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -1749,7 +1749,8 @@ class SchedulerBatchResultProcessor:
+         post-decode cleanup to free the temporary second slot.
+         """
+         if (
+-            req.kv.mamba_ping_pong_track_buffer is None
++            get_memory().radix_cache_skip_decode_insert
++            or req.kv.mamba_ping_pong_track_buffer is None
+             or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+         ):
+             return
+diff --git a/sglang/srt/mem_cache/common.py b/sglang/srt/mem_cache/common.py
+index 13ee700dca..1f58ac34c0 100644
+--- a/sglang/srt/mem_cache/common.py
++++ b/sglang/srt/mem_cache/common.py
+@@ -27,7 +27,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+ from sglang.srt.mem_cache.radix_cache import RadixKey
+ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+-from sglang.srt.runtime_context import get_serving, get_spec
++from sglang.srt.runtime_context import get_memory, get_serving, get_spec
+ from sglang.srt.utils.common import ceil_align
+ 
+ if TYPE_CHECKING:
+@@ -257,6 +257,15 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
+     assert not req.finished(), f"checkpointing finished request {req.rid}"
+     if not req.skip_radix_cache_insert:
+         tree_cache.checkpoint(req, up_to=req.extend_end)
++        if (
++            get_memory().radix_cache_skip_decode_insert
++            and req.extend_is_final
++        ):
++            pool = tree_cache.req_to_token_pool
++            if pool.holds_state_slots:
++                kv_storage_of(
++                    pool, tree_cache.token_to_kv_pool_allocator
++                ).release_tracking_slots(req)
+     # The next extend resumes after this one, published or not.
+     req.prefix_len = req.extend_end
+ 
+@@ -425,6 +434,9 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
+ 
+     owned_kv_len = req.owned_kv_len()
+     checkpoint = checkpoint and not req.skip_radix_cache_insert
++    if get_memory().radix_cache_skip_decode_insert and len(req.output_ids) > 1:
++        # A request finishing in prefill still publishes its prompt checkpoint.
++        checkpoint = False
+     if checkpoint:
+         # A tree that takes over component state (mamba) must see the request
+         # finished, or the insert forks the state and the slot leaks.
+diff --git a/sglang/srt/mem_cache/kv/state_storage.py b/sglang/srt/mem_cache/kv/state_storage.py
+index 091aa08d1e..cae1baa382 100644
+--- a/sglang/srt/mem_cache/kv/state_storage.py
++++ b/sglang/srt/mem_cache/kv/state_storage.py
+@@ -252,6 +252,23 @@ class StateStorage:
+             req.kv.mamba_last_track_idx = last_track_idx
+         return buffers
+ 
++    def release_tracking(self, table, req: Req) -> None:
++        """Release prefill snapshots without releasing live or donated state."""
++        buf = req.kv.mamba_ping_pong_track_buffer
++        if buf is None:
++            return
++        for position, empty in enumerate(req.kv.mamba_ping_pong_empty):
++            if not empty:
++                self.slots.free(buf[position : position + 1])
++        table.req_index_to_mamba_ping_pong_track_buffer_mapping[
++            req.kv.req_pool_idx
++        ].fill_(-1)
++        req.kv.mamba_ping_pong_track_buffer = None
++        req.kv.mamba_ping_pong_empty = None
++        req.kv.mamba_next_track_idx = req.kv.mamba_last_track_idx = None
++        req.kv.mamba_last_track_seqlen = None
++        req.kv.mamba_prev_track_seqlen = None
++
+     def release(
+         self,
+         table,
+@@ -266,7 +283,10 @@ class StateStorage:
+         self.slots.free(mamba_index.unsqueeze(0), owned=True)
+         req.kv.mamba_pool_idx = None
+ 
+-        if table.enable_mamba_extra_buffer:
++        if (
++            table.enable_mamba_extra_buffer
++            and req.kv.mamba_ping_pong_track_buffer is not None
++        ):
+             size = table.mamba_ping_pong_track_buffer_size
+             keep = mamba_ping_pong_track_buffer_to_keep
+             assert keep in (None, 0, 1) and (keep != 1 or size == 2), (
+@@ -287,6 +307,7 @@ class StateStorage:
+             req.kv.mamba_next_track_idx = None
+             req.kv.mamba_last_track_idx = None
+             req.kv.mamba_last_track_seqlen = None
++        if table.enable_mamba_extra_buffer:
+             req.kv.mamba_prev_track_seqlen = None
+             req.kv.mamba_cow_src_index = None
+             req.kv.mamba_needs_clear = False
+diff --git a/sglang/srt/mem_cache/kv/storage.py b/sglang/srt/mem_cache/kv/storage.py
+index 61e22d808e..91f83f3aa0 100644
+--- a/sglang/srt/mem_cache/kv/storage.py
++++ b/sglang/srt/mem_cache/kv/storage.py
+@@ -637,6 +637,10 @@ class KVStorage:
+         )
+         self.requests.set_mamba_ping_pong_slot(req, position, -1)
+ 
++    def release_tracking_slots(self, req) -> None:
++        """Give back request-owned tracking slots, keeping its live state."""
++        self._allocator.state.release_tracking(self.requests, req)
++
+     def release_state_slot(self, req) -> None:
+         """Give back the state slot ``req`` took before its KV (a request that
+         does not run after all)."""
+diff --git a/sglang/srt/mem_cache/kv_cache_configurator.py b/sglang/srt/mem_cache/kv_cache_configurator.py
+index ea297a83f7..709482e086 100644
+--- a/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3436,6 +3436,10 @@ class KVCacheConfigurator:
+         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
+             return 1
+ 
++        if get_memory().radix_cache_skip_decode_insert:
++            # Running requests retain the live state and one protected prefix.
++            return 2
++
+         # Host-only checkpoints keep the live slot plus the ping-pong slots
+         # the extra-buffer kernel writes. They do not keep a donate slot.
+         if host_only_mamba_checkpoint():
+@@ -3520,7 +3524,16 @@ class KVCacheConfigurator:
+         capped_by_mamba = False
+         if self.mambaish_config is not None:
+             ratio = self._calculate_mamba_ratio()
+-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
++            # Keep scratch for a chunked prefill and prefix donation at the cap.
++            reserve = (
++                4
++                if (
++                    get_memory().radix_cache_skip_decode_insert
++                    and not get_memory().disable_radix_cache
++                )
++                else 0
++            )
++            mamba_cap = (get_schedule().max_mamba_cache_size - reserve) // ratio
+             if mamba_cap < max_num_reqs:
+                 capped_by_mamba = True
+                 logger.warning(
+diff --git a/sglang/srt/mem_cache/static_kv_storage.py b/sglang/srt/mem_cache/static_kv_storage.py
+index 740959b8e2..9b1d6b7876 100644
+--- a/sglang/srt/mem_cache/static_kv_storage.py
++++ b/sglang/srt/mem_cache/static_kv_storage.py
+@@ -610,6 +610,10 @@ class StaticKVStorage:
+         )
+         self.requests.set_mamba_ping_pong_slot(req, position, -1)
+ 
++    def release_tracking_slots(self, req) -> None:
++        """Give back request-owned tracking slots, keeping its live state."""
++        self._allocator.state.release_tracking(self.requests, req)
++
+     def release_state_slot(self, req) -> None:
+         """Give back the state slot ``req`` took before its KV (a request that
+         does not run after all)."""
+diff --git a/sglang/srt/mem_cache/unified_cache/components/mamba.py b/sglang/srt/mem_cache/unified_cache/components/mamba.py
+index 3deab32235..df384301aa 100644
+--- a/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
+ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+     BaseEvictionResult,
+ )
+-from sglang.srt.runtime_context import get_disagg, get_exec
++from sglang.srt.runtime_context import get_disagg, get_exec, get_memory
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.req import Req
+@@ -1005,6 +1005,13 @@ class MambaComponent(TreeComponent):
+                 storage, sub_pool = self._state()
+                 cache_len -= storage.settle_replay(sub_pool, req.kv.mamba_pool_idx)
+ 
++        if (
++            get_memory().radix_cache_skip_decode_insert
++            and cache_len is not None
++            and cache_len > len(req.origin_input_ids)
++        ):
++            # A retracted request may prefill generated tokens; don't publish them.
++            return 0
+         if is_finished:
+             if cache_len is None:
+                 cache_len = 0
+diff --git a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index dbe2300623..a1cd2a7e60 100644
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -138,7 +138,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
+ )
+ from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
+ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
+-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
++from sglang.srt.runtime_context import (
++    get_exec,
++    get_flags,
++    get_memory,
++    get_parallel,
++    get_spec,
++)
+ from sglang.srt.utils import empty_context, get_available_gpu_memory
+ from sglang.srt.utils.device_timer import device_timer_ctx
+ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+@@ -532,6 +538,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+ 
+         enable_mamba_track = (
+             get_exec().mamba.enable_mamba_decode_tracking
++            and not get_memory().radix_cache_skip_decode_insert
+             and self.model_runner.spec_algorithm.is_none()
+         )
+         # A verify's commit writes checkpoint slots that have no graph input;
+diff --git a/sglang/srt/speculative/spec_utils.py b/sglang/srt/speculative/spec_utils.py
+index 8bf77542a0..71a6454bb4 100644
+--- a/sglang/srt/speculative/spec_utils.py
++++ b/sglang/srt/speculative/spec_utils.py
+@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.kv.decl import STATE_PART
+ from sglang.srt.runtime_context import (
+     get_exec,
++    get_memory,
+     get_parallel,
+     get_spec,
+     mamba_track_grid,
+@@ -919,6 +920,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
+     Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
+     inside forward isolation, so it must not mutate req/pool state.
+     """
++    if get_memory().radix_cache_skip_decode_insert:
++        batch.mamba_track_indices = batch.mamba_track_mask = None
++        return
+     if not get_exec().mamba.enable_mamba_extra_buffer:
+         return
+     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
+@@ -1250,6 +1254,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
+     if (
+         get_exec().mamba.enable_mamba_extra_buffer_lazy
+         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
++        and not get_memory().radix_cache_skip_decode_insert
+     ):
+         # Scheduler phase (outside forward isolation).
+         batch.mamba_lazy_spec_prepare(

@@ -109,6 +109,38 @@ async def warmup(url: str, w: dict) -> list[dict]:
     return res
 
 
+PROBE_RIDS = list(range(240, 256))  # never used by the throughput sweep (it uses the first 120)
+
+
+async def prefix_probe(url: str, w: dict, n: int = 8, max_new: int = 64) -> list[dict]:
+    """Correctness of prefix reuse: flush the cache, then run `n` long requests one at a time
+    (later ones share a family prefix with earlier ones, so they hit the cache when the config
+    allows it). Greedy tokens + logprobs are compared offline against a --disable-radix-cache run."""
+    reqs = [r for r in w["requests"] if r["rid"] in PROBE_RIDS]
+    # order so every family appears early and then again (second visit can hit)
+    reqs = sorted(reqs, key=lambda r: (r["family"], r["rid"]))
+    by_fam: dict[int, list] = {}
+    for r in reqs:
+        by_fam.setdefault(r["family"], []).append(r)
+    order = [fam[i] for i in range(4) for fam in by_fam.values() if i < len(fam)][:n]
+    out = []
+    timeout = aiohttp.ClientTimeout(total=1800)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async with s.post(f"{url}/flush_cache") as resp:
+            await resp.read()
+        for r in order:
+            body = {"input_ids": prompt_ids(w, r), "return_logprob": True,
+                    "sampling_params": {"max_new_tokens": max_new, "temperature": 0.0, "ignore_eos": True}}
+            async with s.post(f"{url}/generate", json=body) as resp:
+                d = await resp.json()
+            m = d["meta_info"]
+            lps = m.get("output_token_logprobs") or []
+            out.append({"rid": r["rid"], "family": r["family"], "shared_len": r["shared_len"],
+                        "cached_tokens": m.get("cached_tokens"),
+                        "output_ids": [t[1] for t in lps], "logprobs": [t[0] for t in lps]})
+    return out
+
+
 CORRECTNESS_PROMPTS = [
     "Explain in three sentences why the sky is blue.",
     "Write a Python function that returns the n-th Fibonacci number iteratively.",

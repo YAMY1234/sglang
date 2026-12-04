@@ -1,0 +1,177 @@
+"""Build the tracker dashboard's data files from results/raw/*.json, the experiment log and Modal billing.
+
+    uv run --no-project python wt/dashboard_data.py      # needs MODAL_PROFILE / MODAL_ENVIRONMENT set
+
+Writes results/dashboard/{runs,experiments,optimizations,cost}.csv. Only this environment's
+billing rows are kept (the workspace report also lists other people's environments).
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import glob
+import json
+import os
+import subprocess
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+OUT = os.path.join(ROOT, "results", "dashboard")
+ENV = os.environ.get("MODAL_ENVIRONMENT", "worktrial-yangmin")
+
+# One row per experiment: what we changed, why, and what we learned (text in Chinese for the tracker).
+EXPERIMENTS = [
+    # id, label in results/raw, flags, hypothesis, finding
+    ("E0", "e0-baseline-main", "（默认参数）",
+     "参照组：sglang main @9c511c63，bf16，全部默认参数。",
+     "受 prefill 限制，约 0.24 req/s；缓存命中率 0–10%，理想值是 80%。KV 池只有 8 万 token、28 个 mamba 状态槽，还有 15.8 GB 显存闲置。"),
+    ("E1", "e1-ckpt-level3", "--hybrid-cache-checkpoints-level 3",
+     "H2 放置问题：level 2 不会在后续请求的共享边界处保存 GDN 状态。",
+     "命中率 0% → 32–42%，req/s 提升 6–25%。说明保存位置确实是关键；但离 8192 网格的上限（约 65%）还远，原因是缓存被驱逐。"),
+    ("E2", "e2-l2-mem090", "--mem-fraction-static 0.90",
+     "H1 容量问题：KV 池和状态池太小，留不住共享前缀。",
+     "KV 8 万 → 16.9 万 token，状态槽 28 → 63。c≤8 时有效（+79%），但 c=16 时命中率又跌回 15%：每个运行中的请求占 5 个状态槽，把缓存的状态挤掉了。"),
+    ("E3", "e3-l3-mem090", "--hybrid-cache-checkpoints-level 3 --mem-fraction-static 0.90",
+     "H1 和 H2 一起修。",
+     "效果大于两者之和：c=8/16 时 req/s 提升 124–135%，c=8 的 TTFT p50 从 21.7 s 降到 1.1 s，命中率约 60–67%（即 8192 网格的上限）。"
+     "代价：c=16 的 TPOT 从 30 ms 升到 59 ms（同时运行的请求更多，prefill 分块和 decode 交错执行）。"),
+    ("E4", "e4-l3-mem090-chunk4096", "E3 + --chunked-prefill-size 4096",
+     "更细的 checkpoint 网格能把命中上限从 0.65 提到 0.73。",
+     "c=1 更好（命中 0.73），c=16 反而更差（0.499 vs 0.562 req/s，64 个请求里 14 个完全没命中）：每条路径的状态数翻倍，63 个槽位来回挤占。状态槽才是真正的瓶颈。"),
+    ("E0r", "e0r-no-radix-cache", "--disable-radix-cache --mem-fraction-static 0.90",
+     "完全不复用前缀时的下限；同时作为前缀探针的正确性参照。",
+     "c=16 时 0.291 req/s，已经高于 E0（0.239）：即使不复用，更大的池也能同时接纳更多请求。E3 是这个下限的 1.93 倍，"
+     "所以 E3 的提升来自前缀复用，不只是多给了显存。默认配置下的 radix cache 反而不如在 0.90 显存下直接关掉缓存。"),
+    ("P3", "e3p-probe-l3-mem090", "E3 的参数，只跑探针",
+     "复用缓存的 GDN 状态和 KV，贪心解码的输出应该和重新计算（E0r）一致。",
+     "8/8 个请求的 token 完全一致，logprob 逐位相同（最大差 0.0），包括复用了 8192–24576 个缓存 token 的请求。"
+     "原因：checkpoint 网格和 8192 的 prefill 分块对齐，恢复状态后剩下的计算与不用缓存时完全相同。E3 的加速没有牺牲正确性。"),
+    ("E5a", "e5a-l3-mem090-skiplock-lazy",
+     "E3 + SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy",
+     "用 main 自带的两个开关（来自 Qwen3.8-Flash-Next 单卡推荐配置）把每个运行中请求占的状态槽从 5 降到 3，缓存的状态不再被挤掉，c=16 的命中率和吞吐应该上升。",
+     ""),
+    ("E5b", "e5b-l3-mem090-skipins", "E3 + --radix-cache-skip-decode-insert（移植的 patch）",
+     "移植 qwen38-fn-rubin 的 prefill-only 缓存：每请求 5 → 2 个槽，比 E5a 再多释放一个；代价是 decode 输出不进缓存（多轮对话场景可能受影响）。",
+     ""),
+]
+
+# Ideas from the side branches, judged for one H100 (SM90).
+# status codes (the page shows them in Chinese): tested | porting | next | planned | not portable
+OPTIMIZATIONS = [
+    ("qwen38-fn-rubin", "只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个",
+     "能（纯 Python）", "porting",
+     "直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 有 8 个文件冲突，已按 main 的语义手工合并"
+     "（修正了合并后装饰器错位；main 已删除 inflight_middle_chunks，改用 req.extend_is_final）。patch：patches/h100-skip-decode-insert.patch，对应 E5b。"),
+    ("Qwen3.8 推荐配置（main 自带）", "减少每请求状态槽：SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 + --mamba-radix-cache-strategy extra_buffer_lazy（5 → 3）",
+     "能（main 已有）", "running", "main 里 Qwen3.8-Flash-Next 单卡（RTX Pro 6000）推荐配置用了这两个开关；不用改代码，对应 E5a。"),
+    ("main 自带", "限制每条路径保存的状态数（--mamba-max-states-per-path）", "能", "planned",
+     "level 3 下默认不限，E4 的槽位挤占可能靠它缓解：保留最有用的几个 checkpoint，而不是每个分块都占一个槽。"),
+    ("qwen38-fn-rubin", "GDN 前缀 radix 快照（在 prompt 边界保存递归状态）",
+     "思路可以；u-cache 内核不行（依赖 tcgen05）", "tested", "main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。"),
+    ("qwen38-fn-rubin", "mamba 状态存到主机内存（混合模型的 HiCache）",
+     "能", "planned", "main 上对应 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1：把缓存的状态挪出 GPU，腾出槽位。"),
+    ("qwen38-fn-rubin", "单条长序列的 GDN prefill 上下文并行切分",
+     "思路可以；代码依赖 sm≥100 的状态池", "planned", "先做 profile：H100 上一次 25k prefill 里 GDN、attention、GEMM 各占多少时间？"),
+    ("qwen38-fn-rubin", "GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）",
+     "大概率可以（Triton/CUDA）", "planned", "作用在 prefill 侧；移植工作量中到大。先用 profile 估算收益。"),
+    ("qwen38-fn-rubin", "融合 QK-norm + RoPE + gate（按行分块）", "大概率可以（Gluon）", "planned", "只有 16 层 attention，收益小。"),
+    ("qwen38-fn-rubin", "最短 prefill 优先 / batch 内前缀去重", "能", "planned", "main 上已有：--schedule-policy lpm / shortest-prefill-first。"),
+    ("qwen38-fn-rubin", "QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数", "不能", "not portable",
+     "属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。"),
+    ("sgl-nvidia-mega", "Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）", "不能（只支持 sm_100/103，只注册了 397B MoE 的形状）", "not portable",
+     "作用在 decode 侧；我们的负载受 prefill 限制，c=1 时 TPOT 19.5 ms，读一遍权重的下限约 16 ms。"),
+    ("sgl-nvidia-mega", "GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）",
+     "能（Triton）", "planned", "估计不到 prefill 时间的 1%；先 profile 再决定是否移植。"),
+    ("InferenceX / megakernel", "MTP 投机解码（NEXTN）", "能（main 已有）", "planned",
+     "InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；要在我们的数据上测真实接受长度。"),
+    ("本工作", "用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）", "能", "tested", "E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。"),
+    ("本工作", "更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint", "能", "next",
+     "状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。"),
+]
+
+
+def runs_rows() -> list[dict]:
+    rows = []
+    order = {e[1]: i for i, e in enumerate(EXPERIMENTS)}
+    for p in sorted(glob.glob(os.path.join(ROOT, "results", "raw", "*.json")), key=lambda p: order.get(os.path.basename(p)[:-5], 99)):
+        r = json.load(open(p))
+        exp = next((e for e in EXPERIMENTS if e[1] == r["label"]), None)
+        for lvl in r.get("levels", []):
+            s = lvl["summary"]
+            rows.append({
+                "run": exp[0] if exp else r["label"], "config": r["label"], "concurrency": lvl["concurrency"],
+                "req_per_s": round(s["req_per_s"], 4), "output_tok_per_s": round(s["output_tok_per_s"], 1),
+                "ttft_p50_s": round(s["ttft_p50"], 3), "ttft_p90_s": round(s["ttft_p90"], 3),
+                "tpot_p50_ms": round(s["tpot_p50"] * 1e3, 1), "e2e_p50_s": round(s["e2e_p50"], 2),
+                "cache_hit": round(s["cache_hit_rate"], 3), "ideal_hit": round(s["ideal_cache_hit_rate"], 3),
+            })
+    return rows
+
+
+def modal_json(args: list[str]):
+    return json.loads(subprocess.run(["modal", *args, "--json"], capture_output=True, text=True, check=True).stdout)
+
+
+def cost_rows() -> list[dict]:
+    bill = modal_json(["billing", "report", "--for", "today", "--show-resources"])
+    apps = {a["app_id"]: a for a in modal_json(["app", "list"])}
+    starts = {}
+    for p in glob.glob(os.path.join(ROOT, "results", "raw", "*.json")):
+        r = json.load(open(p))
+        if r.get("started"):
+            starts[r["label"]] = dt.datetime.fromisoformat(r["started"]).replace(tzinfo=dt.timezone.utc)
+    per_app: dict[str, float] = {}
+    for b in bill:
+        if b["environment"] == ENV:
+            per_app[b["object_id"]] = per_app.get(b["object_id"], 0.0) + float(b["cost"])
+    rows, used = [], set()
+    pending = [e[1] for e in EXPERIMENTS if e[1] not in starts]
+    for app_id, cost in sorted(per_app.items(), key=lambda kv: apps.get(kv[0], {}).get("created_at", "")):
+        a = apps.get(app_id, {})
+        desc = a.get("description", "")
+        what = {"wt-yangmin-gpu-smoke": "H100 访问测试", "wt-yangmin-download": "下载权重（CPU）"}.get(desc)
+        if what is None and cost < 0.05:  # CPU-only workload builds cost cents; GPU runs ~$1
+            what = "构建负载（CPU）"
+        if what is None and a.get("created_at"):
+            created = dt.datetime.fromisoformat(a["created_at"])
+            # the container's own start stamp comes 0-5 min after the app is created
+            cands = sorted((dt_s, lab) for lab, t in starts.items()
+                           if lab not in used and 0 <= (dt_s := (t - created).total_seconds()) < 400)
+            if cands:
+                what = cands[0][1]
+                used.add(what)
+            elif a.get("state") == "ephemeral" and pending:
+                what = pending[0]
+            else:
+                what = "构建负载（CPU）"
+        exp = next((e[0] for e in EXPERIMENTS if e[1] == what), "")
+        rows.append({"item": f"{exp} {what}".strip(), "app_id": app_id, "cost_usd": round(cost, 3),
+                     "started": a.get("created_at", ""), "running": a.get("state") == "ephemeral"})
+    rows.sort(key=lambda r: r["started"])
+    return rows
+
+
+def write_csv(name: str, rows: list[dict]) -> None:
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, name), "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+
+if __name__ == "__main__":
+    runs = runs_rows()
+    write_csv("runs.csv", runs)
+    def status(label: str) -> str:
+        p = os.path.join(ROOT, "results", "raw", f"{label}.json")
+        if not os.path.exists(p):
+            return "running"
+        return "failed" if "error" in json.load(open(p)) else "done"
+
+    write_csv("experiments.csv", [
+        {"id": e[0], "config": e[1], "flags": e[2], "hypothesis": e[3],
+         "status": status(e[1]), "finding": e[4]} for e in EXPERIMENTS])
+    write_csv("optimizations.csv", [
+        {"source": o[0], "idea": o[1], "runs_on_h100": o[2], "status": o[3], "notes": o[4]} for o in OPTIMIZATIONS])
+    costs = cost_rows()
+    write_csv("cost.csv", costs)
+    print(f"runs={len(runs)} costs={len(costs)} total=${sum(c['cost_usd'] for c in costs):.2f}")

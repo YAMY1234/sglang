@@ -1,0 +1,14 @@
+source,idea,runs_on_h100,status,notes
+qwen38-fn-rubin,只在 prefill 阶段做 mamba radix 缓存（--radix-cache-skip-decode-insert）：每个运行中的请求占用的状态槽从 5 个降到 2 个,能（纯 Python）,porting,直接针对实测瓶颈（c≥8 时状态槽争用）。上游 PR 42660 还没合进 main；cherry-pick 到 main 有 8 个文件冲突，正在手工移植。
+qwen38-fn-rubin,GDN 前缀 radix 快照（在 prompt 边界保存递归状态）,思路可以；u-cache 内核不行（依赖 tcgen05）,tested,main 上已有同样的思路：--hybrid-cache-checkpoints-level 3（E1/E3）。
+qwen38-fn-rubin,mamba 状态存到主机内存（混合模型的 HiCache）,能,planned,main 上对应 SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1：把缓存的状态挪出 GPU，腾出槽位。
+qwen38-fn-rubin,单条长序列的 GDN prefill 上下文并行切分,思路可以；代码依赖 sm≥100 的状态池,planned,先做 profile：H100 上一次 25k prefill 里 GDN、attention、GEMM 各占多少时间？
+qwen38-fn-rubin,GDN prefill 前段融合（conv、split-qkv、l2norm、alpha）,大概率可以（Triton/CUDA）,planned,作用在 prefill 侧；移植工作量中到大。先用 profile 估算收益。
+qwen38-fn-rubin,融合 QK-norm + RoPE + gate（按行分块）,大概率可以（Gluon）,planned,只有 16 层 attention，收益小。
+qwen38-fn-rubin,最短 prefill 优先 / batch 内前缀去重,能,planned,main 上已有：--schedule-policy lpm / shortest-prefill-first。
+qwen38-fn-rubin,QSA、PLE、hyper-connections、NVFP4 MoE、VR200/GB300 GEMM 参数,不能,not portable,属于 Flash-Next（MoE）架构，或者依赖只有 Blackwell 才有的指令。
+sgl-nvidia-mega,Qwen3.5 decode megakernel（MTP 验证 + EAGLE draft）,不能（只支持 sm_100/103，只注册了 397B MoE 的形状）,not portable,作用在 decode 侧；我们的负载受 prefill 限制，c=1 时 TPOT 19.5 ms，读一遍权重的下限约 16 ms。
+sgl-nvidia-mega,GDN prefill 的 split-conv（避免 torch.split 拷贝；QKV 宽 10240 超过 8192 的融合上限）,能（Triton）,planned,估计不到 prefill 时间的 1%；先 profile 再决定是否移植。
+InferenceX / megakernel,MTP 投机解码（NEXTN）,能（main 已有）,planned,InferenceX 的低延迟点用 6 步，但接受长度是模拟的（4.8）；要在我们的数据上测真实接受长度。
+本工作,用上默认显存比例下闲置的 15.8 GB（--mem-fraction-static 0.90）,能,tested,E2/E3：KV 8 万 → 16.9 万 token，状态槽 28 → 63。
+本工作,更小的 SSM 状态：--mamba-ssm-dtype bfloat16 或 --enable-int8-mamba-checkpoint,能,next,状态大小减半，槽位约翻倍；数值要和 fp32 状态的参照对比。

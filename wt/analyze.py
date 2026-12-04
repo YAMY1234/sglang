@@ -65,8 +65,14 @@ def plot(runs: list[dict], out: str) -> None:
         for (x, y, c) in zip([s["ttft_p50"] for s in S], [s["req_per_s"] for s in S], cs):
             axes[0].annotate(f"c={c}", (x, y), fontsize=7, xytext=(3, 3), textcoords="offset points")
     axes[0].set(xlabel="TTFT p50 (s)", ylabel="requests / s", title="Throughput vs TTFT")
-    axes[1].set(xlabel="concurrency", ylabel="TPOT p50 (ms)", title="Decode speed", xscale="log", xticks=[1, 4, 8, 16])
-    axes[2].set(xlabel="concurrency", ylabel="TTFT p50 (s)", title="Time to first token", xscale="log", xticks=[1, 4, 8, 16])
+    axes[1].set(xlabel="concurrency", ylabel="TPOT p50 (ms)", title="Decode speed", xscale="log")
+    axes[2].set(xlabel="concurrency", ylabel="TTFT p50 (s)", title="Time to first token", xscale="log")
+    from matplotlib.ticker import FixedLocator, NullLocator, ScalarFormatter
+
+    for a in axes[1:]:
+        a.xaxis.set_major_locator(FixedLocator([1, 4, 8, 16]))
+        a.xaxis.set_minor_locator(NullLocator())
+        a.xaxis.set_major_formatter(ScalarFormatter())
     for a in axes:
         a.grid(alpha=0.3)
     axes[0].legend(fontsize=8)
