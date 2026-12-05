@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
     get_exec,
+    get_memory,
     get_parallel,
     get_spec,
     mamba_track_grid,
@@ -919,6 +920,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
     inside forward isolation, so it must not mutate req/pool state.
     """
+    if get_memory().radix_cache_skip_decode_insert:
+        batch.mamba_track_indices = batch.mamba_track_mask = None
+        return
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
@@ -1250,6 +1254,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     if (
         get_exec().mamba.enable_mamba_extra_buffer_lazy
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        and not get_memory().radix_cache_skip_decode_insert
     ):
         # Scheduler phase (outside forward isolation).
         batch.mamba_lazy_spec_prepare(

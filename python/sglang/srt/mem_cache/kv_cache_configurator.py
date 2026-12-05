@@ -3436,6 +3436,10 @@ class KVCacheConfigurator:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
             return 1
 
+        if get_memory().radix_cache_skip_decode_insert:
+            # Running requests retain the live state and one protected prefix.
+            return 2
+
         # Host-only checkpoints keep the live slot plus the ping-pong slots
         # the extra-buffer kernel writes. They do not keep a donate slot.
         if host_only_mamba_checkpoint():
@@ -3520,7 +3524,16 @@ class KVCacheConfigurator:
         capped_by_mamba = False
         if self.mambaish_config is not None:
             ratio = self._calculate_mamba_ratio()
-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            # Keep scratch for a chunked prefill and prefix donation at the cap.
+            reserve = (
+                4
+                if (
+                    get_memory().radix_cache_skip_decode_insert
+                    and not get_memory().disable_radix_cache
+                )
+                else 0
+            )
+            mamba_cap = (get_schedule().max_mamba_cache_size - reserve) // ratio
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(

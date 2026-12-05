@@ -138,7 +138,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_memory,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -532,6 +538,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         enable_mamba_track = (
             get_exec().mamba.enable_mamba_decode_tracking
+            and not get_memory().radix_cache_skip_decode_insert
             and self.model_runner.spec_algorithm.is_none()
         )
         # A verify's commit writes checkpoint slots that have no graph input;
