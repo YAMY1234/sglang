@@ -70,6 +70,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 # Layers - Others
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_QUANT_READOUT,
+    NORM_READOUT,
     Fp8Input,
     NormQuantReadout,
 )
@@ -245,18 +246,34 @@ def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
 
 
 def _qwen3_5_stage_facts(
-    config: Qwen3_5TextConfig, layer_id: int, *, attn_read=NORM_QUANT_READOUT
+    config: Qwen3_5TextConfig,
+    layer_id: int,
+    *,
+    attn_read=NORM_QUANT_READOUT,
+    ffn_read=NORM_READOUT,
 ):
     """The attention and FFN stages a Qwen3.5 layer of either kind declares:
     the model's shared declaration function (see make_layers), which the
-    layer declares itself with. ``attn_read`` is the layer's own attention
-    read, which declares what the plain one does and also hands on the
+    layer declares itself with. ``attn_read`` / ``ffn_read`` are the layer's
+    own reads, which declare what the plain ones do and also hand on the
     quantized input its projection takes."""
     sparse = _qwen3_5_is_moe(config)
     return (
         declare_attn(read=attn_read),
-        declare_ffn(sparse=sparse, next_layer_sparse=sparse),
+        declare_ffn(sparse=sparse, next_layer_sparse=sparse, read=ffn_read),
     )
+
+
+def _qwen3_5_ffn_read(mlp: nn.Module):
+    """With SGLANG_OPT_PREFILL_NORM_FP8_QUANT, the dense MLP's gate_up_proj takes
+    the post-attention norm's 1x128 FP8 output (prefill only, see add_norm.py)."""
+    if (
+        envs.SGLANG_OPT_PREFILL_NORM_FP8_QUANT.get()
+        and isinstance(mlp, Qwen2MoeMLP)
+        and _linear_accepts_fp8_tuple(mlp.gate_up_proj)
+    ):
+        return NormQuantReadout(fp8_input=Fp8Input.TUPLE)
+    return NORM_READOUT
 
 
 if _is_cuda:
@@ -887,12 +904,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         fused_out[:, : self._fused_in_proj_qkvz_width],
                         fused_out[:, self._fused_in_proj_qkvz_width :],
                     )
-        # AMD/aiter fused AR+RMSNorm+per-group-quant path ships a
+        # The AMD/aiter fused AR+RMSNorm+per-group-quant path and the SM90
+        # prefill norm+quant (SGLANG_OPT_PREFILL_NORM_FP8_QUANT) ship a
         # ``(bf16, fp8, scale)`` 3-tuple so the FP8 ``in_proj_qkvz`` can
         # consume ``(fp8, scale)`` (skipping its internal quant) while the
-        # bf16 ``in_proj_ba`` consumes the unquantized bf16. Non-aiter runs skip
-        # the tuple branch and keep the original control flow below unchanged.
-        if _use_aiter and isinstance(hidden_states, tuple):
+        # bf16 ``in_proj_ba`` consumes the unquantized bf16.
+        if isinstance(hidden_states, tuple):
             return self._forward_input_proj_fused_quant_amd(hidden_states)
 
         if (
@@ -1184,6 +1201,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 attn_read=NormQuantReadout(
                     fp8_input=Fp8Input.TUPLE_AND_BF16 if accepts_fp8_input else None
                 ),
+                ffn_read=_qwen3_5_ffn_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1416,6 +1434,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 attn_read=NormQuantReadout(
                     fp8_input=Fp8Input.TUPLE if accepts_fp8_input else None
                 ),
+                ffn_read=_qwen3_5_ffn_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1483,7 +1502,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
         )
-        seq_len = hidden_states.shape[0]
+        seq_len = qkv.shape[0]  # hidden_states may be an (fp8, scale) tuple
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
         gate = gate_out.view(seq_len, -1) if gate_out is not None else None

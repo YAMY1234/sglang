@@ -280,6 +280,45 @@ def _norm_quant_kernel(quant_format: str):
     return _update_and_read_residual_plain
 
 
+def _gemma_norm_fp8_group_applies(norm, hidden_states, residual, post_residual_addition):
+    """Prefill on SM90 with SGLANG_OPT_PREFILL_NORM_FP8_QUANT: the Gemma add+RMSNorm
+    also emits the consumer's 1x128 FP8 input (see gemma_add_rmsnorm_group_quant)."""
+    from sglang.kernels.ops.layernorm.gemma_add_rmsnorm_group_quant import covered
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+    from sglang.srt.runtime_context import get_forward
+
+    return (
+        envs.SGLANG_OPT_PREFILL_NORM_FP8_QUANT.get()
+        and _is_sm90_supported
+        and not _use_aiter
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and type(norm) is GemmaRMSNorm
+        and residual is not None
+        and post_residual_addition is None
+        and not torch.compiler.is_compiling()
+        # The prefill graph runner clears is_extend_in_batch around capture.
+        and (get_forward().is_extend_in_batch or is_in_prefill_graph_scope())
+        and not get_forward().sp_active
+        and covered(hidden_states, residual, norm.weight)
+    )
+
+
+def _update_and_read_residual_gemma_fp8_group(norm, hidden_states, residual, fp8_input):
+    from sglang.kernels.ops.layernorm.gemma_add_rmsnorm_group_quant import (
+        gemma_add_rmsnorm_group_quant,
+    )
+
+    keep_bf16 = fp8_input is Fp8Input.TUPLE_AND_BF16
+    q, scale = gemma_add_rmsnorm_group_quant(
+        hidden_states, residual, norm.weight, norm.variance_epsilon, keep_bf16
+    )
+    output = (hidden_states, q, scale) if keep_bf16 else (q, scale)
+    return output, residual
+
+
 class PlainAdd:
     """A plain residual: the output is added into it."""
 
@@ -376,6 +415,16 @@ class NormQuantReadout:
             return self.read(update.update(hidden_states, residual), norm, quant_format)
         if hidden_states.shape[0] == 0:
             return hidden_states, hidden_states
+        if (
+            self.fp8_input is not None
+            and not quant_format
+            and _gemma_norm_fp8_group_applies(
+                norm, hidden_states, residual, post_residual_addition
+            )
+        ):
+            return _update_and_read_residual_gemma_fp8_group(
+                norm, hidden_states, residual, self.fp8_input
+            )
         return _norm_quant_kernel(quant_format)(
             norm, hidden_states, residual, post_residual_addition
         )
