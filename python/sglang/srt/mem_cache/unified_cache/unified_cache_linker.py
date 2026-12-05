@@ -444,6 +444,9 @@ class UnifiedCacheLinkerWrapper:
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
+        if self.load_observer is not None:
+            # After the allocations, before the page-id copies the reads wait for.
+            self.load_observer([transfer for _, transfer in component_transfers])
         # Queue before PREPARE touches the request, so a refused load only has
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
@@ -467,8 +470,6 @@ class UnifiedCacheLinkerWrapper:
             component_transfers,
             prefix_len,
         )
-        if self.load_observer is not None:
-            self.load_observer([transfer for _, transfer in component_transfers])
 
         # Components omitted from the linker do not run their PREPARE hook.
         # Keep a non-restorable SWA range as tombstones instead of rebuilding
