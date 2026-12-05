@@ -1531,6 +1531,10 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self._prefill_decode_tokens_per_round = (
+            envs.SGLANG_OPT_PREFILL_DECODE_TOKENS_PER_ROUND.get()
+        )
+        self._prefill_tokens_owed = 0
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1587,6 +1591,7 @@ class Scheduler(
             nothing_decodes and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
+            self._prefill_tokens_owed = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
@@ -1629,6 +1634,23 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
+        tokens_per_round = self._prefill_decode_tokens_per_round
+        if tokens_per_round > 0:
+            # Decode is owed one round per tokens_per_round prefill tokens; the
+            # debt is capped at one full interval and paid by any decode round.
+            if is_extend:
+                self._prefill_tokens_owed = min(
+                    self._prefill_tokens_owed + batch.extend_num_tokens,
+                    self.prefill_decode_interval * tokens_per_round,
+                )
+                self._prefill_decode_interval_remaining = (
+                    self._prefill_tokens_owed // tokens_per_round
+                )
+            else:
+                self._prefill_tokens_owed = max(
+                    self._prefill_tokens_owed - tokens_per_round, 0
+                )
+            return
         if is_extend:
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 

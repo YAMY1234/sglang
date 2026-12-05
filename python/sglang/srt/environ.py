@@ -1434,6 +1434,11 @@ class Envs:
     # ===================================================================
     SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
 
+    # With --prefill-decode-interval N: owe one decode round per this many
+    # prefill tokens and run min(N, owed) rounds after a prefill batch, so small
+    # prefills are not followed by N rounds. 0 keeps N rounds after every batch.
+    SGLANG_OPT_PREFILL_DECODE_TOKENS_PER_ROUND = EnvInt(0)
+
     # ===================================================================
     # Quantization
     # ===================================================================
