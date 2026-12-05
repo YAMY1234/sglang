@@ -61,6 +61,7 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.quantization import hybrid_fp4_decode
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1467,6 +1468,9 @@ class LogitsProcessor(nn.Module):
         *,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        logits = hybrid_fp4_decode.lm_head_logits(lm_head, hidden_states)
+        if logits is not None:
+            return logits
         quant_method = getattr(lm_head, "quant_method", None)
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
             # This is a LoRA-wrapped module, use its forward method

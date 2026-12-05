@@ -93,6 +93,7 @@ from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.layers.quantization import hybrid_fp4_decode
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
@@ -1948,6 +1949,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
+        hybrid_fp4_decode.select(forward_batch, hidden_states.shape[0])
 
         aux_hidden_states = AuxHiddenStateList()
         # Pass through decoder layers

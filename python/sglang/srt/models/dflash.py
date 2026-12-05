@@ -39,6 +39,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.quantization import hybrid_fp4_decode
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -151,6 +152,10 @@ def _project_candidate_logits(
     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
+    logits = hybrid_fp4_decode.draft_head_logits(hidden)
+    if logits is not None:
+        logits[:, num_org:] = float("-inf")
+        return logits
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)

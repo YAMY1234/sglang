@@ -616,6 +616,11 @@ class Envs:
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
 
+    # FP8 prefill + NVFP4 decode (layers/quantization/hybrid_fp4_decode.py)
+    SGLANG_HYBRID_FP4_PATH = EnvStr("")
+    SGLANG_HYBRID_FP4_PARTS = EnvTuple(("lm_head",))
+    SGLANG_HYBRID_FP4_MAX_ROWS = EnvInt(32)
+
     # ===================================================================
     # DSpark speculative decoding
     # ===================================================================

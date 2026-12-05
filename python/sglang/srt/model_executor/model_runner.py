@@ -134,6 +134,7 @@ from sglang.srt.layers.offloader import (
     get_offloader,
     set_offloader,
 )
+from sglang.srt.layers.quantization import hybrid_fp4_decode
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
@@ -1558,6 +1559,8 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        if not self.is_draft_worker:
+            hybrid_fp4_decode.maybe_install(self.model)
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
