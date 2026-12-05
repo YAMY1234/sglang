@@ -1,0 +1,131 @@
+[
+ {
+  "name": "s1-int",
+  "image": "integrated",
+  "budget_min": 82,
+  "stages": [
+   {
+    "server": "best",
+    "args": "--quantization fp8 --mamba-ssm-dtype bfloat16 --linear-attn-prefill-backend flashinfer --decode-attention-backend flashinfer --mamba-radix-cache-strategy extra_buffer_lazy --chunked-prefill-size 8192 --mem-fraction-static 0.94 --enable-cache-report --speculative-algorithm NEXTN --speculative-num-steps 6 --speculative-eagle-topk 1 --speculative-num-draft-tokens 7 --hybrid-cache-checkpoints-level 3 --radix-cache-skip-decode-insert --max-running-requests 32 --max-mamba-cache-size 96 --schedule-policy shortest-prefill-first --enable-hierarchical-cache --hicache-write-policy write_back --hicache-io-backend kernel --hicache-mem-layout page_first --hicache-ratio 2",
+    "env": "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1,SGLANG_LOGPROB_CHUNK_SIZE=256",
+    "startup_est_min": 5,
+    "startup_max_min": 15,
+    "steps": [
+     {
+      "do": "e2e",
+      "lanes": 2,
+      "warm_s": 0,
+      "dur_s": 45,
+      "smoke": true,
+      "est_min": 2,
+      "max_min": 6
+     },
+     {
+      "do": "e2e",
+      "lanes": 1,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 15.5,
+      "max_min": 23
+     },
+     {
+      "do": "e2e",
+      "lanes": 8,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 15.5,
+      "max_min": 23
+     },
+     {
+      "do": "e2e",
+      "lanes": 32,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 15.5,
+      "max_min": 23
+     },
+     {
+      "do": "micro",
+      "parts": "prefill_cold,prefill_cached,decode",
+      "est_min": 2,
+      "max_min": 8
+     },
+     {
+      "do": "accuracy",
+      "est_min": 4,
+      "max_min": 12
+     }
+    ]
+   },
+   {
+    "server": "ports",
+    "args": "--quantization fp8 --mamba-ssm-dtype bfloat16 --linear-attn-prefill-backend flashinfer --decode-attention-backend flashinfer --mamba-radix-cache-strategy extra_buffer_lazy --chunked-prefill-size 8192 --mem-fraction-static 0.94 --enable-cache-report --speculative-algorithm NEXTN --speculative-num-steps 6 --speculative-eagle-topk 1 --speculative-num-draft-tokens 7 --hybrid-cache-checkpoints-level 3 --radix-cache-skip-decode-insert --max-running-requests 32 --max-mamba-cache-size 96 --schedule-policy shortest-prefill-first --enable-hierarchical-cache --hicache-write-policy write_back --hicache-io-backend kernel --hicache-mem-layout page_first --hicache-ratio 2",
+    "env": "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1,SGLANG_LOGPROB_CHUNK_SIZE=256,SGLANG_Q38C_EXTEND_FASTPATH=1,SGLANG_GDN_PREFILL_ALPHA_FUSED=1,SGLANG_OPT_LINEAR_ATTN_PREFILL_LAUNCH=1,SGLANG_FUSED_QK_NORM_ROPE_ROWS=1,SGLANG_SPEC_ROW_ARGMAX=1,SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH=1,SGLANG_PLB_STREAM_PRIORITY=-1",
+    "startup_est_min": 5,
+    "startup_max_min": 15,
+    "steps": [
+     {
+      "do": "micro",
+      "parts": "prefill_cold,prefill_cached,decode",
+      "est_min": 2,
+      "max_min": 8
+     },
+     {
+      "do": "accuracy",
+      "est_min": 4,
+      "max_min": 12
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "name": "s1-base",
+  "image": "main",
+  "budget_min": 62,
+  "stages": [
+   {
+    "server": "baseline",
+    "args": "",
+    "env": "",
+    "startup_est_min": 5,
+    "startup_max_min": 15,
+    "steps": [
+     {
+      "do": "e2e",
+      "lanes": 2,
+      "warm_s": 0,
+      "dur_s": 45,
+      "smoke": true,
+      "est_min": 2,
+      "max_min": 6
+     },
+     {
+      "do": "e2e",
+      "lanes": 1,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 16,
+      "max_min": 24
+     },
+     {
+      "do": "e2e",
+      "lanes": 8,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 16,
+      "max_min": 24
+     },
+     {
+      "do": "e2e",
+      "lanes": 32,
+      "warm_s": 180,
+      "dur_s": 600,
+      "est_min": 17,
+      "max_min": 26
+     }
+    ]
+   }
+  ]
+ }
+]

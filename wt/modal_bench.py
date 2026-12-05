@@ -44,6 +44,11 @@ app = modal.App(WT_NAME)
 _SGLANG_PARENT = "$(python3 -c 'import os, sglang; print(os.path.dirname(os.path.dirname(sglang.__file__)))')"
 
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+LOCAL_SOURCES = ["workload", "bench_client", "profile_client", "bench_agentic", "micro_client", "accuracy_client",
+                 "replay", "session_runner"] + (["kbench_inner"] if os.path.exists(os.path.join(_HERE, "kbench_inner.py")) else [])
+
+
 def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
     img = modal.Image.from_registry(tag).entrypoint([]).env({"HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1"})
     if patch:
@@ -54,8 +59,7 @@ def sglang_image(tag: str, patch: str | None = None) -> modal.Image:
             f'cd "{_SGLANG_PARENT}" && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply -p1 --verbose /opt/{patch}',
             f'cd "{_SGLANG_PARENT}" && grep -q radix_cache_skip_decode_insert sglang/srt/arg_groups/fields/memory.py',
         )
-    return img.add_local_python_source("workload", "bench_client", "profile_client", "bench_agentic", "micro_client",
-                                       "accuracy_client", "replay")
+    return img.add_local_python_source(*LOCAL_SOURCES)
 
 
 prep_image = (
@@ -293,6 +297,92 @@ def check_skipins() -> str:
     helped = subprocess.run(["python3", "-m", "sglang.launch_server", "--help"], capture_output=True, text=True)
     flag = [l.strip() for l in helped.stdout.splitlines() if "skip-decode-insert" in l]
     return f"{out.stdout}{out.stderr[-2000:]}\n--help rc={helped.returncode} flag={flag}\n{helped.stderr[-1500:]}"
+
+
+# ------------------------------------------------------------------------------------------ one-GPU session
+# Server configurations one after another in one container (session_runner.Session): no per-cell container
+# start, no idle GPU. The decorator timeouts are the hard cost cap; set them when launching, e.g.
+#   WT_SESSION_MAIN_MIN=125 modal run modal_bench.py::session --spec exp/session2_base.json
+#   WT_SESSION_INT_MIN=95 WT_INTEGRATED_PATCH=h100-integrated-v3.patch \
+#     modal run modal_bench.py::session --spec exp/session1.json
+SESSION_DIR = "/results/session"
+
+
+def _session(spec: dict) -> dict:
+    import session_runner
+
+    gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                         capture_output=True, text=True).stdout.strip()
+    if "H100" not in gpu:  # never measure on a substituted GPU
+        raise RuntimeError(f"expected an H100, got {gpu!r}")
+    out = session_runner.Session(spec, model=MODEL, a_workload=WORKLOAD, r_workload=R_WORKLOAD, r_trees=R_TREES,
+                                 out_dir=SESSION_DIR, commit=results.commit).run()
+    out["gpu"] = gpu
+    return out
+
+
+_SESSION_KW = dict(gpu="H100!", volumes={"/models": models, "/results": results}, cpu=8)
+
+
+@app.function(image=sglang_image(IMAGES["main"]), memory=65536,
+              timeout=int(os.environ.get("WT_SESSION_MAIN_MIN", "75")) * 60, **_SESSION_KW)
+def session_main(spec: dict) -> dict:
+    return _session(spec)
+
+
+@app.function(image=sglang_image(IMAGES["main"], PATCHES["integrated"]), memory=131072,
+              timeout=int(os.environ.get("WT_SESSION_INT_MIN", "100")) * 60, **_SESSION_KW)
+def session_integrated(spec: dict) -> dict:
+    return _session(spec)
+
+
+def _session_summary(out: dict) -> list[str]:
+    from session_runner import e2e_line  # stdlib-only module: importable on the local side too
+
+    lines = []
+    for stg in out.get("stages", []):
+        if stg.get("stage") == "kbench":
+            lines.append(f"  kbench rc={stg.get('rc')} {stg.get('seconds')}s {stg.get('error', stg.get('skipped', ''))}")
+            continue
+        lines.append(f"  [{stg['stage']}] startup={stg.get('startup_s')} {stg.get('skipped', '')} "
+                     f"{stg.get('start_errors', '')}")
+        for fb in stg.get("fallbacks_used", []):
+            lines.append(f"    fallback after {fb['reason']}: {fb['args']}")
+        for st in stg.get("steps", []):
+            o = st.get("out") or {}
+            extra = ""
+            if "summary" in o:
+                extra = e2e_line(o["summary"] or {})
+            elif "gsm8k" in o:
+                g = o.get("gsm8k") or {}
+                extra = f"gsm8k={g.get('accuracy')} nll={[round(x['mean_nll'], 4) for x in o.get('long_nll', [])]}"
+            elif "latency_s" in o:
+                extra = f"probe {o.get('input_tokens')} tokens in {o.get('latency_s')}s"
+            lines.append(f"    {st['step']:<14} {st.get('skipped', '')}{(st.get('error') or '')[:200]} "
+                         f"{st.get('seconds', '')}s {extra}")
+    return lines
+
+
+@app.local_entrypoint()
+def session(spec: str, only: str = ""):
+    """spec: JSON list of session specs, each {"name", "image": main|integrated, "budget_min", "stages"};
+    they run one after another (one GPU at a time). only: run just the spec with this name."""
+    specs = json.load(open(spec))
+    os.makedirs("../results/raw", exist_ok=True)
+    for s in specs:
+        if only and s["name"] != only:
+            continue
+        fn = {"main": session_main, "integrated": session_integrated}[s["image"]]
+        print(f"=== {time.strftime('%H:%M:%S')} {s['name']} on {s['image']} (budget {s['budget_min']} min)", flush=True)
+        try:
+            out = fn.remote(s)
+        except Exception as e:  # timeout or container failure: partial results are on the volume
+            print(f"=== {s['name']} REMOTE ERROR {e!r} (partial results: {SESSION_DIR}/{s['name']}/session.json)")
+            continue
+        with open(f"../results/raw/session-{s['name']}.json", "w") as fh:
+            json.dump(out, fh)
+        print(f"=== {time.strftime('%H:%M:%S')} {s['name']} done in {out.get('elapsed_min')} min", flush=True)
+        print("\n".join(_session_summary(out)), flush=True)
 
 
 @app.local_entrypoint()

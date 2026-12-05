@@ -1,0 +1,73 @@
+[
+ {
+  "name": "s2-cookbook",
+  "image": "main",
+  "budget_min": 118,
+  "_note": "SGLang Cookbook Qwen3.8-27B, H200 BF16 cell (docs/src/snippets/configs/Qwen/qwen3.8-27b.jsx:562-584 @ 9c511c6361) with every overlay at its default (spec none, tier Low-Latency = extra_buffer, SSM float32, KV fp8_e4m3, attention flashinfer) and the page calculator's --mamba-full-memory-ratio for L = 19,711 (workload mean input+output; mdx:103): 5 x 153,944,064 / (32,768 x 19,711) = 1.19. Env empty, checkpoint level default 2. Fallbacks (CUDA OOM only, in order): A caps the prefill CUDA graph at 16384 tokens (pools unchanged); B uses 16384-token chunks.",
+  "stages": [
+   {
+    "server": "cookbook",
+    "args": "--trust-remote-code --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.85 --attention-backend flashinfer --chunked-prefill-size 32768 --max-prefill-tokens 32768 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --mamba-full-memory-ratio 1.19 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype float32",
+    "fallback_args": [
+     "--trust-remote-code --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.85 --attention-backend flashinfer --chunked-prefill-size 32768 --max-prefill-tokens 32768 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --mamba-full-memory-ratio 1.19 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype float32 --cuda-graph-max-bs-prefill 16384",
+     "--trust-remote-code --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.85 --attention-backend flashinfer --chunked-prefill-size 16384 --max-prefill-tokens 16384 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --mamba-full-memory-ratio 1.19 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype float32"
+    ],
+    "env": "",
+    "startup_est_min": 6,
+    "startup_max_min": 15,
+    "steps": [
+     {
+      "do": "probe",
+      "tokens": 65536,
+      "max_new": 8,
+      "retry_after_fallback": true,
+      "est_min": 1,
+      "max_min": 4
+     },
+     {
+      "do": "e2e",
+      "lanes": 2,
+      "warm_s": 0,
+      "dur_s": 45,
+      "smoke": true,
+      "retry_after_fallback": true,
+      "est_min": 3,
+      "max_min": 8
+     },
+     {
+      "do": "e2e",
+      "lanes": 1,
+      "warm_s": 300,
+      "dur_s": 900,
+      "est_min": 21,
+      "max_min": 32
+     },
+     {
+      "do": "e2e",
+      "lanes": 8,
+      "warm_s": 300,
+      "dur_s": 900,
+      "est_min": 22,
+      "max_min": 33
+     },
+     {
+      "do": "e2e",
+      "lanes": 16,
+      "warm_s": 300,
+      "dur_s": 900,
+      "est_min": 24,
+      "max_min": 35
+     },
+     {
+      "do": "e2e",
+      "lanes": 32,
+      "warm_s": 300,
+      "dur_s": 900,
+      "est_min": 26,
+      "max_min": 38
+     }
+    ]
+   }
+  ]
+ }
+]
