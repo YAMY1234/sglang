@@ -32,6 +32,8 @@ PATCH_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "patc
 # Ports of side-branch changes onto main; each is `git diff 9c511c6361 --relative=python` output.
 PATCHES = {
     "skipins": "h100-skip-decode-insert.patch",  # qwen38-fn-rubin e6e8993eac (upstream PR 42660)
+    # Branch h100/qwen38-27b-integrated (ext/sglang): skipins + ports from qwen38-fn-rubin and qwen35-gb300-sub.
+    "integrated": os.environ.get("WT_INTEGRATED_PATCH", "h100-integrated-v1.patch"),
 }
 
 models = modal.Volume.from_name(f"{WT_NAME}-models", create_if_missing=True)
@@ -269,6 +271,12 @@ def bench_main_bigmem(label: str, **kw) -> dict:
     return _bench(label, **kw)
 
 
+# The integrated branch, with the big-memory container so HiCache presets fit.
+@app.function(image=sglang_image(IMAGES["main"], PATCHES["integrated"]), **{**GPU_KW, "memory": 131072})
+def bench_integrated(label: str, **kw) -> dict:
+    return _bench(label, **kw)
+
+
 @app.function(image=sglang_image(IMAGES["main"], PATCHES["skipins"]), **GPU_KW)
 def bench_skipins(label: str, **kw) -> dict:
     return _bench(label, **kw)
@@ -302,7 +310,7 @@ def e2e(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8,1
         model: str = MODEL, warm_s: float = 300.0, dur_s: float = 1200.0, e2e_kw: str = "", parallel: bool = True):
     """End-to-end trace replay. parallel: one container (fresh server) per level, all at once; same GPU
     time as one container restarting between levels, a quarter of the wall clock."""
-    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
+    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem, "integrated": bench_integrated}[image]
     cs = [x for x in levels.split(",") if x]
     groups = [[c] for c in cs] if parallel else [cs]
     calls = []
@@ -335,7 +343,7 @@ def bench(label: str, server_args: str = "", env: str = "", levels: str = "1,4,8
           micro_parts: str = ""):
     """micro_parts: comma list of micro_client parts (default prefill_cold,prefill_cached,decode; also
     residency, fanout); implies --micro."""
-    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem}[image]
+    fn = {"main": bench_main, "skipins": bench_skipins, "main-bigmem": bench_main_bigmem, "integrated": bench_integrated}[image]
     out = fn.remote(label, server_args=server_args, env=env, levels=levels, correctness=correctness, probe=probe,
                     prefill_profile=prefill_profile, workload=workload, feed=feed, micro=micro or bool(micro_parts),
                     model=model, accuracy=accuracy, micro_parts=micro_parts)

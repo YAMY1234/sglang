@@ -370,6 +370,8 @@ def run(url: str, w: dict, server_info: dict, parts: str = DEFAULT_PARTS) -> dic
            "residency": lambda: residency(url, tok),
            "residency_feed": lambda: residency(url, tok, ks=(16, 32, 48), feed=True),
            "residency_probe": lambda: residency(url, tok, ks=(16,), feed=False),
+           # Trace-replay semantics (outputs not fed back) across the capacity range: the official measurement.
+           "residency_replay": lambda: residency(url, tok, ks=(16, 32, 48), feed=False),
            "fanout": lambda: fanout(url, tok)}
     for name in [x for x in parts.split(",") if x]:
         t0 = time.time()
