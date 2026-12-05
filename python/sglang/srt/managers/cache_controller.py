@@ -43,6 +43,7 @@ from sglang.srt.arg_groups.kv_shard_hook import check_kv_shard_storage
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cpp_utils.native_hash import ensure_native_hash
 from sglang.srt.mem_cache.hicache_key_scheme import (
     UnifiedKVPlan,
@@ -59,6 +60,52 @@ from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
+
+# Default off: SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE (write_back policy, kernel I/O).
+# A write-back copy reads rows the radix tree got at an insert; only forwards already
+# enqueued on the forward stream at that insert can still write them. The copy waits
+# on an event recorded on the forward stream at the latest insert (note_release)
+# instead of on the whole forward stream, so it overlaps forwards launched after it.
+# Before the first insert, or when the copy also moves non-token pools (e.g. Mamba
+# state), the stock whole-stream fence is kept.
+# Ported (partial) from aa31bb4ed0 on nvidia/qwen38-fn-agentx-vr200.
+_RELEASE_FENCE_TOKEN_POOLS = (PoolName.KV, PoolName.INDEXER)
+# [copies behind a completed release event, behind a pending one, whole-stream
+#  fence, releases]
+_release_fence_stats = [0, 0, 0, 0]
+_RELEASE_FENCE_REPORT_EVERY = 64
+
+
+def _note_release_fence(kind: int) -> None:
+    stats = _release_fence_stats
+    stats[kind] += 1
+    copies = stats[0] + stats[1] + stats[2]
+    if kind < 3 and (copies == 1 or copies % _RELEASE_FENCE_REPORT_EVERY == 0):
+        logger.info(
+            "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: %d write-back copies: %d behind "
+            "a completed release event, %d behind a pending one, %d behind the forward "
+            "stream; %d releases",
+            copies,
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[3],
+        )
+
+
+def _release_fence_covers(pool_transfers) -> bool:
+    """Only token-indexed pools are safe under the release fence; any non-empty
+    transfer of another pool (Mamba state, SWA, ...) keeps the stock fence."""
+    for t in pool_transfers or ():
+        if t.name in _RELEASE_FENCE_TOKEN_POOLS:
+            continue
+        if (t.host_indices is None or t.host_indices.numel() == 0) and (
+            t.device_indices is None or t.device_indices.numel() == 0
+        ):
+            continue
+        return False
+    return True
+
 
 device_module = get_device_module()
 
@@ -469,6 +516,14 @@ class HiCacheController:
         self.load_fence_stream = None
         self.write_fence_stream = None
         self.forward_on_fence_stream = False
+        # SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: the forward stream at the latest
+        # radix-tree insert (see note_release / start_writing).
+        self.release_fence = (
+            envs.SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE.get()
+            and write_policy == "write_back"
+            and io_backend == "kernel"
+        )
+        self._release_event: Optional[torch.cuda.Event] = None
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1139,6 +1194,17 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
+    def note_release(self) -> None:
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: rows the radix tree gets now are
+        written only by forwards already enqueued on the forward stream; mark that
+        point."""
+        if not self.release_fence or self.write_fence_stream is None:
+            return
+        event = torch.cuda.Event()
+        event.record(self.write_fence_stream)
+        self._release_event = event
+        _note_release_fence(3)
+
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
             return
@@ -1152,9 +1218,20 @@ class HiCacheController:
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an
             # unfinished checkpoint. Later forwards still overlap with the copy.
-            self.l2_transfer_engine.device_to_host_stream.wait_stream(
-                self.write_fence_stream
-            )
+            release_event = self._release_event if self.release_fence else None
+            if release_event is not None and _release_fence_covers(pool_transfers):
+                # Only forwards enqueued before the latest insert can write rows
+                # the tree owns; later forwards keep running beside the copy.
+                self.l2_transfer_engine.device_to_host_stream.wait_event(
+                    release_event
+                )
+                _note_release_fence(0 if release_event.query() else 1)
+            else:
+                self.l2_transfer_engine.device_to_host_stream.wait_stream(
+                    self.write_fence_stream
+                )
+                if self.release_fence:
+                    _note_release_fence(2)
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)

@@ -865,6 +865,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.begin_insert_walk()
         # External linker offloads (BackupKV) issued by this insert carry its session.
         self.insert_session_id = params.session_id
+        self._note_release()
         # Pump the resumable insert, applying each step's actions at its barrier.
         try:
             step = self.tree_core.begin_insert(params)
@@ -883,6 +884,20 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.insert_session_id = None
             if self.buffer_pipeline is not None:
                 self.buffer_pipeline.end_insert_walk()
+
+    def _note_release(self) -> None:
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE (cache_controller.py): an insert
+        hands rows to the tree; only forwards already enqueued can still write them
+        (a finished request's last token, an in-flight chunk). Later forwards only
+        read tree rows, and a lock / unlock adds no writer, so the event at the
+        latest insert covers every write-back victim's token rows."""
+        cc = self.cache_controller
+        if (
+            cc is not None
+            and getattr(cc, "release_fence", False)
+            and self.buffer_pipeline is None
+        ):
+            cc.note_release()
 
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
