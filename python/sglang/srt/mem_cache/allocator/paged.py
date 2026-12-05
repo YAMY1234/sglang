@@ -24,6 +24,7 @@ from sglang.kernels.ops.memory.allocator import (
     alloc_extend_kernel,
 )
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.free_hold import FreeHold
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -153,6 +154,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.num_pages = size // page_size
         self.debug_mode = get_bool_env_var("SGLANG_DEBUG_MEMORY_POOL")
         self.use_triton_kernels = current_platform.capabilities.supports_triton
+        self.hold = FreeHold()
 
         # Pre-warm the torch.unique used by free(): on ROCm the first call
         # JIT-compiles rocPRIM sort/unique kernels and costs ~200ms.
@@ -166,12 +168,19 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.clear()
 
     def available_size(self):
-        return (len(self.free_pages) + self.num_staged_pages) * self.page_size
+        return (
+            len(self.free_pages) + self.num_staged_pages + self.hold.n
+        ) * self.page_size
 
     def get_all_free_pages(self):
         return torch.cat((self.free_pages, *self.staged_pages))
 
-    def merge_and_sort_free(self):
+    def merge_and_sort_free(self, need_pages: int = 0):
+        if self.hold.groups:
+            short = need_pages - len(self.free_pages) - self.num_staged_pages
+            for ids in self.hold.take(short):
+                self.staged_pages.append(ids)
+                self.num_staged_pages += ids.numel()
         if not self.staged_pages:
             return
         self.free_pages, _ = torch.sort(self.get_all_free_pages())
@@ -187,7 +196,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         num_pages = need_size // self.page_size
         if num_pages > len(self.free_pages):
-            self.merge_and_sort_free()
+            self.merge_and_sort_free(num_pages)
         if num_pages > len(self.free_pages):
             return None
 
@@ -221,7 +230,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # by less than extend_len / page_size + 1, so the sum is below this.
         max_new_pages = extend_num_tokens // self.page_size + bs + 1
         if max_new_pages > len(self.free_pages):
-            self.merge_and_sort_free()
+            self.merge_and_sort_free(max_new_pages)
 
         if max_new_pages > len(self.free_pages):
             # The bound cannot prove the pool is deep enough, and both kernels
@@ -289,7 +298,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         bs = len(seq_lens)
         if bs > len(self.free_pages):
-            self.merge_and_sort_free()
+            self.merge_and_sort_free(bs)
 
         num_new_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu,
@@ -373,6 +382,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        if self.hold.on and self.hold.put(page_ids):
+            return
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
@@ -402,6 +413,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # need_sort only: freed pages wait here, unsorted, until an alloc runs short.
         self.staged_pages: list[torch.Tensor] = []
         self.num_staged_pages = 0
+        self.hold.clear()
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(

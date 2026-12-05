@@ -26,6 +26,8 @@ from typing import Iterator, Optional
 
 import torch
 
+from sglang.srt.mem_cache.allocator.free_hold import FreeHold
+
 
 class MambaSlotAllocator:
     """Free-list of Mamba pool slot indices. Deliberately not a subclass of
@@ -36,10 +38,11 @@ class MambaSlotAllocator:
         self.device = device
         # Set by alloc_group_begin(); alloc(1) drains it until alloc_group_end().
         self._alloc_iter: Optional[Iterator] = None
+        self.hold = FreeHold()
         self.clear()
 
     def available_size(self) -> int:
-        return len(self.free_slots)
+        return len(self.free_slots) + self.hold.n
 
     def schedulable_available_size(self) -> int:
         """Planner-facing free count. Same as ``available_size`` for a static pool;
@@ -59,7 +62,8 @@ class MambaSlotAllocator:
         if self._alloc_iter is not None:
             remaining = list(self._alloc_iter)
             if remaining:
-                self.free(torch.cat(remaining))
+                # Taken this pass and never handed out: no forward can touch them.
+                self.free_slots = torch.cat((self.free_slots, *remaining))
         self._alloc_iter = None
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
@@ -70,6 +74,10 @@ class MambaSlotAllocator:
         return self._do_alloc(need_size)
 
     def _do_alloc(self, need_size: int) -> Optional[torch.Tensor]:
+        if need_size > len(self.free_slots) and self.hold.groups:
+            taken = self.hold.take(need_size - len(self.free_slots))
+            if taken:
+                self.free_slots = torch.cat((self.free_slots, *taken))
         if need_size > len(self.free_slots):
             return None
         select_index = self.free_slots[:need_size]
@@ -79,6 +87,9 @@ class MambaSlotAllocator:
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+        # Held as a copy: callers pass views of rows they rewrite (the ping-pong mapping).
+        if self.hold.on and self.hold.put((free_index,), clone=True):
+            return
         self.free_slots = torch.cat((self.free_slots, free_index))
 
     def clear(self):
@@ -86,3 +97,4 @@ class MambaSlotAllocator:
         self.free_slots = torch.arange(
             1, self.size + 1, dtype=torch.int64, device=self.device
         )
+        self.hold.clear()
