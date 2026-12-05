@@ -823,6 +823,15 @@ class SchedulerPPMixin:
         self._pp_launch_events: deque[torch.Event] = deque()
         self._pp_host_lead_file = envs.SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE.get()
         self._pp_host_lead_read_at = 0.0
+        self.f2_switch = None
+        if envs.SGLANG_PP_F2_CTL_FILE.get():
+            from sglang.srt.managers.pp_f2_switch import F2Switch
+
+            self.f2_switch = F2Switch(
+                envs.SGLANG_PP_F2_CTL_FILE.get(),
+                self,
+                check=envs.SGLANG_PP_F2_UAF_CHECK.get(),
+            )
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
         ] = defaultdict(deque)
@@ -2432,6 +2441,9 @@ class SchedulerPPMixin:
         last_rank_comm_queue: deque,
     ):
         diag = self.pp_bubble_diag
+        if self.f2_switch is not None:
+            # On the schedule stream; run_batch gives this forward forward_ct + 1.
+            self.f2_switch.begin_launch(self.forward_ct + 1)
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 if diag is not None:
@@ -2477,6 +2489,8 @@ class SchedulerPPMixin:
                 )
                 event = self.device_module.Event()
                 event.record(self.device_module.current_stream())
+                if self.f2_switch is not None:
+                    self.f2_switch.end_launch(event, self.forward_ct)
                 if pd_local_result:
                     mb_metadata[mb_id].forward_event = event
                 if diag is not None:

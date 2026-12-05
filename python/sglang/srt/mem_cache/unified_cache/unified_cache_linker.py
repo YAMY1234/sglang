@@ -265,6 +265,8 @@ class UnifiedCacheLinkerWrapper:
 
         self.cache = cache
         self.cache_linker = cache_linker
+        # SGLANG_PP_F2_UAF_CHECK: told the transfers of every queued load.
+        self.load_observer = None
         swa = cache.components.get(ComponentType.SWA)
         # A store without SWA pages tombstones restored tails instead.
         self._skip_swa = swa is not None and PoolName.SWA not in cache_linker.pools
@@ -465,6 +467,8 @@ class UnifiedCacheLinkerWrapper:
             component_transfers,
             prefix_len,
         )
+        if self.load_observer is not None:
+            self.load_observer([transfer for _, transfer in component_transfers])
 
         # Components omitted from the linker do not run their PREPARE hook.
         # Keep a non-restorable SWA range as tombstones instead of rebuilding

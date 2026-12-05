@@ -924,6 +924,11 @@ class Envs:
     # middle chunks are sent at the next build, before that forward ends), and a failed room's rows are freed
     # only once the transfer engine has no chunk of it dequeued or in flight.
     SGLANG_PP_PD_FENCE_TRANSFER_READS = EnvBool(False)
+    # PP: "A <tag>" / "B <tag>" in this file turns an external linker's load fence on / off
+    # in a running boot; B holds freed KV pages and state slots (managers/pp_f2_switch.py).
+    SGLANG_PP_F2_CTL_FILE = EnvStr("")
+    # With the file: check each load's destination ids against the forwards in flight at their free.
+    SGLANG_PP_F2_UAF_CHECK = EnvBool(False)
     # PP: leave pp_size + pp_async_batch_depth rounds of HiCache, PD bootstrap and
     # PD release relay sends un-waited, not one (a gloo send completes on the recv).
     SGLANG_PP_SYNC_WINDOW = EnvBool(False)
