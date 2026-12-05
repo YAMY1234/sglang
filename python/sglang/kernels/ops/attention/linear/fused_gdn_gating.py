@@ -8,6 +8,21 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.ops.extend_fastpath import GDN_GATING_ENABLED as _GDN_FRONT_GATING
 
+from sglang.kernels.arch import current_arch
+from sglang.srt.environ import envs
+from sglang.srt.utils import print_info_once
+
+# Heads per program of the decode-sized launch.
+_BLK_HEADS = 8
+# From this many tokens on, SM90+ gates all heads of a token in one program when
+# SGLANG_OPT_LINEAR_ATTN_PREFILL_LAUNCH is set (origin/nvidia/qwen35-gb300-sub);
+# the 2D launch below (SGLANG_Q38C_EXTEND_FASTPATH) takes precedence when both are on.
+ONE_PROGRAM_MIN_TOKENS = 1024
+_ONE_PROGRAM_ON = (
+    "GDN gating prefill launch: on (all heads of a token in one program from "
+    f"{ONE_PROGRAM_MIN_TOKENS} tokens)"
+)
+
 
 @triton.jit
 def _gdn_gating_values(
@@ -106,6 +121,21 @@ def fused_gdn_gating_2d_kernel(
     tl.store(beta_output + off, blk_beta_output.to(b.dtype.element_ty), mask=mask)
 
 
+def _heads_per_program(*, num_tokens: int, num_heads: int) -> int:
+    """Heads a program gates: all heads of a token on SM90+ from
+    ONE_PROGRAM_MIN_TOKENS tokens on when SGLANG_OPT_LINEAR_ATTN_PREFILL_LAUNCH is set
+    (logged once), else _BLK_HEADS."""
+    if (
+        torch.compiler.is_compiling()
+        or num_tokens < ONE_PROGRAM_MIN_TOKENS
+        or not envs.SGLANG_OPT_LINEAR_ATTN_PREFILL_LAUNCH.get()
+        or not current_arch().is_sm_at_least(9)
+    ):
+        return _BLK_HEADS
+    print_info_once(_ONE_PROGRAM_ON)
+    return max(triton.next_power_of_2(num_heads), _BLK_HEADS)
+
+
 def fused_gdn_gating(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -121,7 +151,6 @@ def fused_gdn_gating(
     seq_len = 1
     stride_a = a.stride(0)
     stride_b = b.stride(0)
-    grid = (batch, seq_len, triton.cdiv(num_heads, 8))
     g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(1, batch, num_heads, dtype=torch.float32, device=b.device)
     if (
@@ -150,6 +179,8 @@ def fused_gdn_gating(
             num_warps=n_warps,
         )
         return g, beta_output
+    blk_heads = _heads_per_program(num_tokens=batch, num_heads=num_heads)
+    grid = (batch, seq_len, triton.cdiv(num_heads, blk_heads))
     fused_gdn_gating_kernel[grid](
         g,
         beta_output,
@@ -163,7 +194,7 @@ def fused_gdn_gating(
         num_heads,
         beta,
         threshold,
-        8,
+        blk_heads,
         num_warps=1,
     )
     return g, beta_output
