@@ -58,7 +58,7 @@ class F2Switch:
         self.recs = deque()  # free and load records in call order, checked once copied
         self.last_free = ({}, {})  # page / slot id -> freed_fwd of its latest free
         self.frees = [0, 0]
-        self.hz = self.loads = self.uaf = self.prot = self.exp = 0
+        self.hz = self.loads = self.uaf = self.prot = self.dprot = self.exp = 0
 
     # ---- binding (the external linker is installed after the scheduler) ----
     def _bind(self) -> bool:
@@ -245,8 +245,8 @@ class F2Switch:
 
     def _counts(self) -> str:
         if not self.check:
-            return "uaf=- prot=- exp=-"
-        return f"uaf={self.uaf} prot={self.prot} exp={self.exp}"
+            return "uaf=- prot=- dprot=- exp=-"
+        return f"uaf={self.uaf} prot={self.prot} dprot={self.dprot} exp={self.exp}"
 
     def _ack(self) -> None:
         s = self.step
@@ -283,7 +283,7 @@ class F2Switch:
             f"frees={self.frees[0]}/{self.frees[1]} hz={self.hz} loads={self.loads} "
             f"{self._counts()} pend={len(self.recs)}"
             if self.check
-            else "frees=- hz=- loads=- uaf=- prot=- exp=- pend=-"
+            else "frees=- hz=- loads=- uaf=- prot=- dprot=- exp=- pend=-"
         )
         logger.info(
             "[k31-f2-stat] S=%s stage=%d utc=%.3f fwd=%d held=%d/%d rel=%d/%d "
@@ -325,7 +325,9 @@ class F2Switch:
             self.frees[k] += 1
             if freed > max(hold.passed, self.passed):
                 self.hz += 1
-            self.recs.append((k, freed, self._to_host(ids), self._copied()))
+            # Held while the latest launched forward still runs (dprot, ACK-SPEC-v2).
+            exposed = bool(hold.armed and freed and hold.event is not None and not hold.event.query())
+            self.recs.append((k, (freed, exposed), self._to_host(ids), self._copied()))
         except Exception as e:
             logger.exception("[k31-f2] check failed")
             self._latch(f"error:{type(e).__name__}")
@@ -362,16 +364,18 @@ class F2Switch:
                 continue
             free, passed, waited, post = meta
             bad = []  # (kind, id, freed_fwd)
-            near = False
+            near = delay = False
             for kind, t in zip((0, 1), host):
                 table = last[kind]
                 for i in t.tolist():
-                    f = table.get(i, 0)
+                    f, exposed = table.get(i, (0, False))
                     if f > passed:
                         if free and f > waited:
                             bad.append((kind, i, f))
                         else:
                             near = True
+                    elif exposed:
+                        delay = True
             if not free:
                 self.exp += near
             elif bad:
@@ -395,3 +399,5 @@ class F2Switch:
                 self._latch("uaf")
             elif near:
                 self.prot += 1
+            elif delay:
+                self.dprot += 1
