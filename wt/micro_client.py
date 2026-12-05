@@ -74,7 +74,7 @@ async def _stream(s: aiohttp.ClientSession, url: str, ids: list[int], max_new: i
     payload = {"input_ids": ids, "stream": True,
                "sampling_params": {"max_new_tokens": max_new, "ignore_eos": True, "temperature": 0.0}}
     t0 = time.perf_counter()
-    stamps, last_n, meta = [], 0, {}
+    stamps, last_n, meta, out_ids = [], 0, {}, []
     async with s.post(f"{url}/generate", json=payload) as resp:
         resp.raise_for_status()
         async for raw in resp.content:
@@ -83,12 +83,19 @@ async def _stream(s: aiohttp.ClientSession, url: str, ids: list[int], max_new: i
                 continue
             d = json.loads(line[5:])
             meta = d.get("meta_info", meta)
+            chunk = d.get("output_ids")
+            if chunk:
+                if len(chunk) >= len(out_ids) and chunk[: len(out_ids)] == out_ids:
+                    out_ids = list(chunk)
+                else:
+                    out_ids = out_ids + list(chunk)
             n = meta.get("completion_tokens", 0)
             if n > last_n:
                 stamps.append((time.perf_counter(), n))
                 last_n = n
     return {"t0": t0, "stamps": stamps, "prompt_tokens": meta.get("prompt_tokens"),
-            "cached_tokens": meta.get("cached_tokens"), "spec_verify_ct": meta.get("spec_verify_ct")}
+            "cached_tokens": meta.get("cached_tokens"), "spec_verify_ct": meta.get("spec_verify_ct"),
+            "output_ids": out_ids[:last_n] if last_n else out_ids}
 
 
 def _one_shot(url: str, ids: list[int], max_new: int = 1) -> dict:
@@ -211,9 +218,11 @@ def _server_load(url: str) -> dict:
         return {"error": repr(e)[:200]}
 
 
-async def _closed_loop(s: aiohttp.ClientSession, url: str, jobs: list, conc: int, make, max_new: int) -> list[dict]:
+async def _closed_loop(s: aiohttp.ClientSession, url: str, jobs: list, conc: int, make, max_new: int,
+                       done=None) -> list[dict]:
     """jobs: session ids in send order; at most `conc` in flight and one per session at a time.
-    make(sid) -> (prompt ids, info dict); called when the job starts (after its session's previous turn)."""
+    make(sid) -> (prompt ids, info dict); called when the job starts (after its session's previous turn).
+    done(sid, result) is called when it finished (result has the generated output_ids)."""
     q: asyncio.Queue = asyncio.Queue()
     for j in jobs:
         q.put_nowait(j)
@@ -227,6 +236,8 @@ async def _closed_loop(s: aiohttp.ClientSession, url: str, jobs: list, conc: int
             async with lock:
                 ids, info = make(sid)
                 r = await _stream(s, url, ids, max_new)
+                if done:
+                    done(sid, r)
                 t1 = r["stamps"][-1][0] if r["stamps"] else time.perf_counter()
                 out.append({**info, "prompt_tokens": r["prompt_tokens"], "cached_tokens": r["cached_tokens"],
                             "wall_s": t1 - r["t0"],
@@ -237,26 +248,42 @@ async def _closed_loop(s: aiohttp.ClientSession, url: str, jobs: list, conc: int
 
 
 def residency(url: str, tok: Tokens, ks=(8, 16, 32, 48, 64), L0: int = 16_000, delta: int = 1_000,
-              rounds: int = 2, conc: int = 16, max_new: int = 250, lmax: int = 40_000) -> list[dict]:
+              rounds: int = 2, conc: int = 16, max_new: int = 250, lmax: int = 40_000, feed: bool = False) -> list[dict]:
     """Session residency curve. Sessions keep their state across K steps (session i joins at the first
     K > i with a cold first turn). Per K: one unmeasured round to bring every session to a turn
-    boundary, then `rounds` measured rounds; a turn's prompt = its previous prompt + `delta` tokens,
-    so the ideal hit is the previous prompt (all of it is reusable at a request-end checkpoint)."""
+    boundary, then `rounds` measured rounds.
+      feed=False: a turn's prompt = its previous prompt + `delta` new tokens (the trace replay's
+        semantics: the generated output is not part of the next prompt). The ideal hit is the previous
+        prompt, reusable only at a checkpoint where the prompt ends (level 3 keeps one; level 2 does not).
+      feed=True: previous prompt + the server's own previous output + `delta` new tokens (a real agent
+        loop). The ideal hit is the previous prompt + output, reusable at level 2's request-end checkpoint."""
     n_tok = len(tok.ids)
     assert n_tok > lmax + 1, "token stream too short"
-    length: dict[int, int] = {}
-    gen: dict[int, int] = {}  # restarts (a session past lmax restarts cold under a new header)
+    hist: dict[int, list[int]] = {}   # sid -> last prompt (ids)
+    outs: dict[int, list[int]] = {}   # sid -> last generated ids
+    pos: dict[int, int] = {}          # sid -> next unread offset of the session's text
+    gen: dict[int, int] = {}          # restarts (a session past lmax restarts cold under a new header)
 
     def make(sid: int):
-        prev = length.get(sid)
-        L = L0 if prev is None else prev + delta
-        if L > lmax:
+        prev = hist.get(sid)
+        prev_len = 0 if prev is None else len(prev) + (len(outs.get(sid, [])) if feed else 0)
+        if prev is not None and prev_len + delta > lmax:
             gen[sid] = gen.get(sid, 0) + 1
-            prev, L = None, L0
-        length[sid] = L
-        start = (sid * 104729 * 7 + gen.get(sid, 0) * 15485863) % (n_tok - lmax)
-        ids = _header(sid * 1000 + gen.get(sid, 0)) + tok.ids[start : start + L]
-        return ids, {"sid": sid, "len": len(ids), "prev": (prev + 4) if prev is not None else 0}
+            prev, prev_len = None, 0
+        if prev is None:
+            start = (sid * 104729 * 7 + gen.get(sid, 0) * 15485863) % (n_tok - 2 * lmax)
+            ids = _header(sid * 1000 + gen.get(sid, 0)) + tok.ids[start : start + L0]
+            pos[sid] = start + L0
+        else:
+            ids = prev + (outs.get(sid, []) if feed else []) + tok.ids[pos[sid] : pos[sid] + delta]
+            pos[sid] += delta
+        hist[sid] = ids
+        # the last generated token was sampled, never fed, so its KV does not exist
+        ideal = max(0, prev_len - 1) if feed and prev is not None else prev_len
+        return ids, {"sid": sid, "len": len(ids), "prev": ideal}
+
+    def done(sid: int, r: dict):
+        outs[sid] = list(r.get("output_ids") or [])
 
     out = []
     _flush(url)
@@ -266,24 +293,24 @@ def residency(url: str, tok: Tokens, ks=(8, 16, 32, 48, 64), L0: int = 16_000, d
         async with aiohttp.ClientSession(timeout=timeout) as s:
             for K in ks:
                 t0 = time.perf_counter()
-                await _closed_loop(s, url, list(range(K)), conc, make, max_new)  # bring all K to a boundary
+                await _closed_loop(s, url, list(range(K)), conc, make, max_new, done)  # bring all K to a boundary
                 t1 = time.perf_counter()
-                rs = await _closed_loop(s, url, [sid for _ in range(rounds) for sid in range(K)], conc, make, max_new)
+                rs = await _closed_loop(s, url, [sid for _ in range(rounds) for sid in range(K)], conc, make, max_new, done)
                 t2 = time.perf_counter()
                 prompt = sum(r["prompt_tokens"] or 0 for r in rs)
                 cached = sum(r["cached_tokens"] or 0 for r in rs)
                 ideal = sum(r["prev"] for r in rs)
                 kept = sum((r["cached_tokens"] or 0) >= 0.9 * r["prev"] for r in rs if r["prev"])
-                res = {"K": K, "requests": len(rs), "hit": cached / prompt, "ideal_hit": ideal / prompt,
+                res = {"K": K, "feed": feed, "requests": len(rs), "hit": cached / prompt, "ideal_hit": ideal / prompt,
                        "hit_over_ideal": cached / ideal if ideal else None,
                        "sessions_retained": kept / max(1, sum(1 for r in rs if r["prev"])),
-                       "resident_demand_tokens": sum(length[sid] for sid in range(K)),
+                       "resident_demand_tokens": sum(len(hist[sid]) + len(outs.get(sid, [])) for sid in range(K)),
                        "new_tokens": prompt - cached, "warm_s": t1 - t0, "measure_s": t2 - t1,
                        "new_tok_per_s": (prompt - cached) / (t2 - t1),
                        "ttft_p50_s": st.median([r["ttft_s"] for r in rs if r["ttft_s"] is not None]),
                        "load": _server_load(url)}
                 out.append(res)
-                print(f"[micro] residency K={K:>3} demand={res['resident_demand_tokens']:>9,} hit={res['hit']:.3f} "
+                print(f"[micro] residency feed={int(feed)} K={K:>3} demand={res['resident_demand_tokens']:>9,} hit={res['hit']:.3f} "
                       f"(ideal {res['ideal_hit']:.3f}) retained={res['sessions_retained']:.2f} "
                       f"measure={res['measure_s']:.0f}s warm={res['warm_s']:.0f}s", flush=True)
 
@@ -341,6 +368,8 @@ def run(url: str, w: dict, server_info: dict, parts: str = DEFAULT_PARTS) -> dic
            "prefill_cached": lambda: prefill_cached(url, tok),
            "decode": lambda: decode(url, tok, max_running),
            "residency": lambda: residency(url, tok),
+           "residency_feed": lambda: residency(url, tok, ks=(16, 32, 48), feed=True),
+           "residency_probe": lambda: residency(url, tok, ks=(16,), feed=False),
            "fanout": lambda: fanout(url, tok)}
     for name in [x for x in parts.split(",") if x]:
         t0 = time.time()

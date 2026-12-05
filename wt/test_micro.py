@@ -44,8 +44,13 @@ class FakeLRUServer:
         resp = web.StreamResponse()
         await resp.prepare(request)
         await asyncio.sleep(0.002)
-        for k in (1, n):
-            d = {"meta_info": {"completion_tokens": k, "prompt_tokens": len(ids), "cached_tokens": hit}}
+        out = [(hash((len(ids), j)) % 140_000) + 1 for j in range(n)]  # deterministic per prompt
+        for k in range(1, n + 1):
+            out_keys = [hash(tuple(ids + out[: (b + 1) * 64 - len(ids)])) for b in range(len(ids) // 64, (len(ids) + k) // 64)]
+            for key in out_keys if k == n else []:   # the finished request's output joins the cache too
+                self.cache[key] = True
+            d = {"meta_info": {"completion_tokens": k, "prompt_tokens": len(ids), "cached_tokens": hit},
+                 "output_ids": out[:k]}
             await resp.write(f"data: {json.dumps(d)}\n\n".encode())
         await resp.write(b"data: [DONE]\n\n")
         return resp
@@ -105,6 +110,19 @@ class TestResidency(unittest.TestCase):
         self.assertEqual(by[16]["requests"], 32)
         for r in res:
             self.assertGreater(r["ideal_hit"], 0.8)
+
+
+class TestResidencyFeed(unittest.TestCase):
+    def test_feed_reuses_output(self):
+        srv = FakeLRUServer(capacity_blocks=10**6)
+        url = srv.start()
+        res = MC.residency(url, FakeTokens(), ks=(2, 4), L0=2_000, delta=200, rounds=2, conc=4, max_new=100,
+                           lmax=8_000, feed=True)
+        for r in res:
+            self.assertTrue(r["feed"])
+            # prompt = previous prompt + previous output + new: the fake caches prompt and output blocks
+            self.assertGreater(r["hit_over_ideal"], 0.95)
+            self.assertGreater(r["ideal_hit"], 0.85)
 
 
 class TestFanout(unittest.TestCase):
