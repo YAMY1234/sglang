@@ -80,8 +80,8 @@ def clamp_plain_budget(
 
 def mamba_host_ratio(hicache_ratio: float) -> float:
     """The Mamba host pool's host-to-device ratio: SGLANG_HICACHE_MAMBA_HOST_RATIO
-    when set on gfx950, else ``hicache_ratio``."""
-    ratio = envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() if is_gfx95_supported() else None
+    when set, else ``hicache_ratio``."""
+    ratio = envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get()
     return hicache_ratio if ratio is None else ratio
 
 
