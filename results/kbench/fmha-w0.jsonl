@@ -1,0 +1,11 @@
+{"event": "start", "clocks": "345 MHz, 1980 MHz, 72.81 W, 45.03"}
+{"P": 0, "C": 8192, "backend": "fmha_v2_fp8", "us": 885.9, "range_us": 2.7, "rounds": [885.0, 885.6, 885.9, 887.7, 886.1], "mhz": [1980, 1980, 1980, 1980, 1980], "tflops": 931.0, "pct_peak": 47.0, "pct_peak_at_clock": 43.5, "sol_us": 416.7, "page": 64}
+{"P": 0, "C": 8192, "backend": "fa3_fp8", "us": 2063.3, "range_us": 2.7, "rounds": [2063.1, 2065.1, 2062.4, 2063.3, 2063.3], "mhz": [1980, 1980, 1980, 1980, 1980], "tflops": 399.7, "pct_peak": 20.2, "pct_peak_at_clock": 18.7, "sol_us": 416.7, "page": 64}
+{"P": 0, "check": "fmha_v2 vs fa3_fp8 rel err", "v": 0.021915730088949203}
+{"P": 16384, "C": 8192, "backend": "fmha_v2_fp8", "us": 4194.8, "range_us": 129.3, "rounds": [4178.3, 4172.5, 4194.8, 4260.9, 4301.8], "mhz": [1980, 1935, 1950, 1965, 1965], "tflops": 982.9, "pct_peak": 49.7, "pct_peak_at_clock": 46.3, "sol_us": 2083.5, "page": 64}
+{"P": 16384, "C": 8192, "backend": "fa3_fp8", "us": 10206.6, "range_us": 337.9, "rounds": [10363.8, 10267.7, 10131.5, 10206.6, 10026.0], "mhz": [1935, 1935, 1950, 1965, 1965], "tflops": 404.0, "pct_peak": 20.4, "pct_peak_at_clock": 19.2, "sol_us": 2083.5, "page": 64}
+{"P": 16384, "check": "fmha_v2 vs fa3_fp8 rel err", "v": 0.03774546831846237}
+{"P": 32768, "C": 8192, "backend": "fmha_v2_fp8", "us": 7526.0, "range_us": 177.0, "rounds": [7659.8, 7498.4, 7526.0, 7493.2, 7670.1], "mhz": [1965, 1965, 1965, 1965, 1965], "tflops": 986.2, "pct_peak": 49.8, "pct_peak_at_clock": 46.4, "sol_us": 3750.3, "page": 64}
+{"P": 32768, "C": 8192, "backend": "fa3_fp8", "us": 18590.5, "range_us": 1687.3, "rounds": [18590.5, 18297.4, 19697.7, 18010.3, 19049.0], "mhz": [1950, 1965, 1830, 1965, 1860], "tflops": 399.2, "pct_peak": 20.2, "pct_peak_at_clock": 18.9, "sol_us": 3750.3, "page": 64}
+{"P": 32768, "check": "fmha_v2 vs fa3_fp8 rel err", "v": 0.03827304765582085}
+{"event": "end", "clocks": "1860 MHz, 1980 MHz, 618.08 W, 57.69"}

@@ -1,0 +1,4 @@
+# 只用于精度验证：o11 但 MAX_BS=32（让并发 64 的 GSM8K 的 verify 也都走 FA3）。
+source $S/arms/o6-x5-abcd.sh
+SRC=$W/src/skv
+ENVS+=(SGLANG_OPT_DECODE_SPLIT_KV=1 SGLANG_OPT_DECODE_SPLIT_KV_IMPL=fa3 SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS=32)

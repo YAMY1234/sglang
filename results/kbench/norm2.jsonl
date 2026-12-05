@@ -1,0 +1,28 @@
+{"event": "start", "clocks": "345 MHz, 1980 MHz, 72.32 W, 44.50"}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 0, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 20, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 16, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 79, "q_mismatch": 2, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 8, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 20, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 24, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 79, "q_mismatch": 2, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 1, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 17, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 61, "q_mismatch": 2, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 9, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 25, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 61, "q_mismatch": 2, "scale_mismatch": 0, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 2, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 373, "q_mismatch": 66, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 18, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 437, "q_mismatch": 68, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 10, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 373, "q_mismatch": 66, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 26, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 437, "q_mismatch": 68, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 4, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 371, "q_mismatch": 62, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 20, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 434, "q_mismatch": 63, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 12, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 371, "q_mismatch": 62, "scale_mismatch": 5, "numel": 41943040}
+{"check": "variant_sweep", "M": 8192, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 28, "seed": 0, "residual_mismatch": 0, "bf16_out_mismatch": 434, "q_mismatch": 63, "scale_mismatch": 5, "numel": 41943040}
+{"best_variant": 1, "score": 0}
+{"check": "bitwise", "M": 8192, "x_std": 0.3, "res_std": 20.0, "w_std": 0.5, "variant": 1, "seed": 1, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "bitwise", "M": 1524, "x_std": 5.0, "res_std": 50.0, "w_std": 1.0, "variant": 1, "seed": 2, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 7802880}
+{"check": "bitwise", "M": 3, "x_std": 1.0, "res_std": 1.0, "w_std": 0.1, "variant": 1, "seed": 3, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 15360}
+{"check": "bitwise", "M": 8192, "x_std": 0.05, "res_std": 3.0, "w_std": 0.02, "variant": 1, "seed": 4, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41943040}
+{"check": "bitwise", "M": 8191, "x_std": 2.0, "res_std": 100.0, "w_std": 0.3, "variant": 1, "seed": 5, "residual_mismatch": 0, "bf16_out_mismatch": 0, "q_mismatch": 0, "scale_mismatch": 0, "numel": 41937920}
+{"kernel": "gemma_fused_add_rmsnorm (flashinfer)", "M": 8192, "us": 117.0, "range_us": 0.4, "rounds": [117.0, 117.2, 116.9, 117.3, 117.2, 116.9, 117.0], "mhz": [1980, 1980, 1980, 1980, 1980, 1980, 1980]}
+{"kernel": "gemma_fused_add_rmsnorm -> quant (two kernels, current)", "M": 8192, "us": 162.7, "range_us": 0.5, "rounds": [162.5, 162.7, 162.4, 162.4, 162.8, 162.7, 163.0], "mhz": [1980, 1980, 1980, 1980, 1980, 1980, 1980]}
+{"kernel": "fused add+rmsnorm+quant (no bf16 out)", "M": 8192, "us": 146.6, "range_us": 0.3, "rounds": [146.6, 146.5, 146.6, 146.3, 146.6, 146.5, 146.6], "mhz": [1980, 1980, 1980, 1980, 1980, 1980, 1980]}
+{"kernel": "fused add+rmsnorm+quant (+bf16 out)", "M": 8192, "us": 164.1, "range_us": 0.6, "rounds": [164.1, 164.5, 164.1, 164.3, 163.9, 164.3, 164.0], "mhz": [1980, 1980, 1980, 1980, 1980, 1980, 1980]}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 153.58 W, 49.78"}

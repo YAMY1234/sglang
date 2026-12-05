@@ -1,0 +1,17 @@
+{"event": "start", "clocks": "345 MHz, 1980 MHz, 73.78 W, 33.22", "fi": "0.7.5.post1"}
+{"B": 1, "L": 136, "uniform_q_len": 0, "slack": 0, "fixed_split": 0, "us": 16.91, "range_us": 0.03, "plan_cpu_us": 105.1, "rel_err_vs_fp32": 0.0028150074649602175, "mhz": 1980}
+{"B": 1, "L": 136, "uniform_q_len": 0, "slack": 8, "fixed_split": 0, "us": 16.94, "range_us": 0.03, "plan_cpu_us": 95.9, "rel_err_vs_fp32": 0.0028150074649602175, "mhz": 1980}
+{"B": 1, "L": 136, "uniform_q_len": 0, "slack": 64, "fixed_split": 0, "us": 16.92, "range_us": 0.03, "plan_cpu_us": 94.4, "rel_err_vs_fp32": 0.0028150074649602175, "mhz": 1980}
+{"B": 1, "L": 136, "uniform_q_len": 0, "slack": 512, "fixed_split": 0, "us": 17.08, "range_us": 0.03, "plan_cpu_us": 93.4, "rel_err_vs_fp32": 1.1953579187393188, "mhz": 1980}
+{"B": 1, "L": 136, "uniform_q_len": 0, "slack": 4096, "fixed_split": 0, "us": 18.18, "range_us": 0.03, "plan_cpu_us": 95.2, "rel_err_vs_fp32": 0.9935935139656067, "mhz": 1980}
+{"B": 1, "L": 2056, "uniform_q_len": 0, "slack": 0, "fixed_split": 0, "us": 17.69, "range_us": 0.03, "plan_cpu_us": 96.0, "rel_err_vs_fp32": 0.0032778270542621613, "mhz": 1980}
+{"B": 1, "L": 2056, "uniform_q_len": 0, "slack": 8, "fixed_split": 0, "us": 17.32, "range_us": 0.01, "plan_cpu_us": 94.7, "rel_err_vs_fp32": 0.0032778270542621613, "mhz": 1980}
+{"B": 1, "L": 2056, "uniform_q_len": 0, "slack": 64, "fixed_split": 0, "us": 17.33, "range_us": 0.04, "plan_cpu_us": 93.7, "rel_err_vs_fp32": 0.0032778270542621613, "mhz": 1980}
+{"B": 1, "L": 2056, "uniform_q_len": 0, "slack": 512, "fixed_split": 0, "us": 17.55, "range_us": 0.04, "plan_cpu_us": 94.4, "rel_err_vs_fp32": 0.7291403412818909, "mhz": 1980}
+{"B": 1, "L": 2056, "uniform_q_len": 0, "slack": 4096, "fixed_split": 0, "us": 18.66, "range_us": 0.04, "plan_cpu_us": 96.1, "rel_err_vs_fp32": 0.8518975973129272, "mhz": 1980}
+{"B": 1, "L": 34816, "uniform_q_len": 0, "slack": 0, "fixed_split": 0, "us": 58.14, "range_us": 0.39, "plan_cpu_us": 96.3, "rel_err_vs_fp32": 0.003297522896900773, "mhz": 1980}
+{"B": 1, "L": 34816, "uniform_q_len": 0, "slack": 8, "fixed_split": 0, "us": 57.94, "range_us": 0.07, "plan_cpu_us": 97.3, "rel_err_vs_fp32": 0.003297522896900773, "mhz": 1980}
+{"B": 1, "L": 34816, "uniform_q_len": 0, "slack": 64, "fixed_split": 0, "us": 57.81, "range_us": 0.07, "plan_cpu_us": 97.5, "rel_err_vs_fp32": 0.003297522896900773, "mhz": 1980}
+{"B": 1, "L": 34816, "uniform_q_len": 0, "slack": 512, "fixed_split": 0, "us": 57.93, "range_us": 0.03, "plan_cpu_us": 96.6, "rel_err_vs_fp32": 0.22511862218379974, "mhz": 1980}
+{"B": 1, "L": 34816, "uniform_q_len": 0, "slack": 4096, "fixed_split": 0, "us": 63.06, "range_us": 0.08, "plan_cpu_us": 96.2, "rel_err_vs_fp32": 0.520550012588501, "mhz": 1980}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 527.89 W, 44.31"}

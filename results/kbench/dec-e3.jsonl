@@ -1,0 +1,6 @@
+{"event": "start", "clocks": "825 MHz, 1980 MHz, 77.39 W, 31.53", "fi": "0.7.5.post1"}
+{"B": 1, "L": 136, "maxlen": 262144, "qlen": 1, "subseq": 0, "sm": 132, "us": 5.31, "range_us": 0.04, "TBps": 0.052, "pct_hbm": 1.6, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 2056, "maxlen": 262144, "qlen": 1, "subseq": 0, "sm": 132, "us": 9.89, "range_us": 0.08, "TBps": 0.426, "pct_hbm": 12.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 34816, "maxlen": 262144, "qlen": 1, "subseq": 0, "sm": 132, "us": 36.03, "range_us": 0.1, "TBps": 1.979, "pct_hbm": 59.1, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "maxlen": 262144, "qlen": 1, "subseq": 0, "sm": 132, "us": 148.06, "range_us": 0.52, "TBps": 2.572, "pct_hbm": 76.8, "rel_err_vs_fp32": null, "mhz": 1980}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 450.07 W, 35.62"}

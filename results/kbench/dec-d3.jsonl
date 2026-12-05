@@ -1,0 +1,20 @@
+{"event": "start", "clocks": "345 MHz, 1980 MHz, 73.54 W, 33.06", "fi": "0.7.5.post1"}
+{"B": 2, "L": 34816, "subseq": 0, "sm": 132, "us": 138.48, "range_us": 0.66, "TBps": 1.03, "pct_hbm": 30.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 2, "L": 34816, "subseq": 8, "sm": 86, "us": 153.65, "range_us": 1.58, "TBps": 0.928, "pct_hbm": 27.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 2, "L": 34816, "subseq": 16, "sm": 171, "us": 137.34, "range_us": 1.08, "TBps": 1.038, "pct_hbm": 31.0, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 2, "L": 34816, "subseq": 25, "sm": 267, "us": 220.76, "range_us": 1.1, "TBps": 0.646, "pct_hbm": 19.3, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 2, "L": 34816, "subseq": 33, "sm": 352, "us": 239.7, "range_us": 1.28, "TBps": 0.595, "pct_hbm": 17.8, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 2, "L": 34816, "subseq": 50, "sm": 534, "us": 368.06, "range_us": 3.75, "TBps": 0.387, "pct_hbm": 11.6, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 0, "sm": 132, "us": 186.69, "range_us": 0.23, "TBps": 1.528, "pct_hbm": 45.6, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 8, "sm": 171, "us": 178.63, "range_us": 0.18, "TBps": 1.597, "pct_hbm": 47.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 16, "sm": 342, "us": 268.06, "range_us": 0.35, "TBps": 1.064, "pct_hbm": 31.8, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 25, "sm": 534, "us": 417.49, "range_us": 0.58, "TBps": 0.683, "pct_hbm": 20.4, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 33, "sm": 704, "us": 454.7, "range_us": 0.8, "TBps": 0.627, "pct_hbm": 18.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 4, "L": 34816, "subseq": 50, "sm": 1067, "us": 667.09, "range_us": 2.62, "TBps": 0.428, "pct_hbm": 12.8, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 0, "sm": 132, "us": 220.33, "range_us": 0.99, "TBps": 1.728, "pct_hbm": 51.6, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 8, "sm": 342, "us": 300.75, "range_us": 1.12, "TBps": 1.266, "pct_hbm": 37.8, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 16, "sm": 683, "us": 469.74, "range_us": 2.53, "TBps": 0.811, "pct_hbm": 24.2, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 25, "sm": 1067, "us": 688.68, "range_us": 4.48, "TBps": 0.553, "pct_hbm": 16.5, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 33, "sm": 1408, "us": 811.84, "range_us": 1.76, "TBps": 0.469, "pct_hbm": 14.0, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 8, "L": 23244, "subseq": 50, "sm": 2134, "us": 859.39, "range_us": 6.74, "TBps": 0.443, "pct_hbm": 13.2, "rel_err_vs_fp32": null, "mhz": 1980}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 273.41 W, 39.88"}

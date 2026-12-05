@@ -1,0 +1,7 @@
+{"event": "start", "clocks": "825 MHz, 1980 MHz, 77.32 W, 31.53", "fi": "0.7.5.post1"}
+{"B": 1, "L": 136, "maxlen": 262144, "qlen": 8, "subseq": 0, "sm": 132, "us": 40.96, "range_us": 0.17, "TBps": 0.007, "pct_hbm": 0.2, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 520, "maxlen": 262144, "qlen": 8, "subseq": 0, "sm": 132, "us": 43.92, "range_us": 0.12, "TBps": 0.024, "pct_hbm": 0.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 2056, "maxlen": 262144, "qlen": 8, "subseq": 0, "sm": 132, "us": 53.81, "range_us": 0.08, "TBps": 0.078, "pct_hbm": 2.3, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 8200, "maxlen": 262144, "qlen": 8, "subseq": 0, "sm": 132, "us": 67.36, "range_us": 0.36, "TBps": 0.249, "pct_hbm": 7.4, "rel_err_vs_fp32": null, "mhz": 1980}
+{"B": 1, "L": 34816, "maxlen": 262144, "qlen": 8, "subseq": 0, "sm": 132, "us": 119.94, "range_us": 0.35, "TBps": 0.594, "pct_hbm": 17.7, "rel_err_vs_fp32": null, "mhz": 1980}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 186.30 W, 35.31"}

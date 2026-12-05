@@ -1,0 +1,26 @@
+{"event": "start", "clocks": "345 MHz, 1980 MHz, 72.95 W, 29.59", "fi": "0.7.5.post1"}
+{"B": 1, "L": 136, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/6]  c++ -MMD -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_"}
+{"B": 1, "L": 136, "impl": "xqa8", "us": 40.83, "range_us": 0.29, "rel_err_vs_fp32": 0.027947217226028442, "mhz": 1980}
+{"B": 1, "L": 136, "impl": "xqa4x2", "us": 48.22, "range_us": 0.63, "rel_err_vs_fp32": 0.0025384104810655117, "mhz": 1980}
+{"B": 1, "L": 136, "impl": "fi_fa2", "us": 13.14, "range_us": 0.17, "rel_err_vs_fp32": 0.0028150074649602175, "mhz": 1980}
+{"B": 1, "L": 2056, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/3]  /usr/local/cuda/bin/nvcc --generate-dependencies-with-compile -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_op"}
+{"B": 1, "L": 2056, "impl": "xqa8", "us": 53.61, "range_us": 0.14, "rel_err_vs_fp32": 0.028604570776224136, "mhz": 1980}
+{"B": 1, "L": 2056, "impl": "xqa4x2", "us": 49.24, "range_us": 0.12, "rel_err_vs_fp32": 0.003188392147421837, "mhz": 1980}
+{"B": 1, "L": 2056, "impl": "fi_fa2", "us": 14.19, "range_us": 0.15, "rel_err_vs_fp32": 0.0032778270542621613, "mhz": 1980}
+{"B": 1, "L": 34816, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/3]  /usr/local/cuda/bin/nvcc --generate-dependencies-with-compile -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_op"}
+{"B": 1, "L": 34816, "impl": "xqa8", "us": 120.74, "range_us": 1.22, "rel_err_vs_fp32": 0.029796550050377846, "mhz": 1980}
+{"B": 1, "L": 34816, "impl": "xqa4x2", "us": 105.04, "range_us": 1.64, "rel_err_vs_fp32": 0.0031356588006019592, "mhz": 1980}
+{"B": 1, "L": 34816, "impl": "fi_fa2", "us": 59.42, "range_us": 1.08, "rel_err_vs_fp32": 0.003297522896900773, "mhz": 1980}
+{"B": 2, "L": 34816, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/3]  /usr/local/cuda/bin/nvcc --generate-dependencies-with-compile -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_op"}
+{"B": 2, "L": 34816, "impl": "xqa8", "us": 138.6, "range_us": 1.3, "rel_err_vs_fp32": 0.029214343056082726, "mhz": 1980}
+{"B": 2, "L": 34816, "impl": "xqa4x2", "us": 156.48, "range_us": 1.34, "rel_err_vs_fp32": 0.00300483382306993, "mhz": 1980}
+{"B": 2, "L": 34816, "impl": "fi_fa2", "us": 101.09, "range_us": 2.44, "rel_err_vs_fp32": 0.0032738165464252234, "mhz": 1980}
+{"B": 4, "L": 34816, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/3]  /usr/local/cuda/bin/nvcc --generate-dependencies-with-compile -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_op"}
+{"B": 4, "L": 34816, "impl": "xqa8", "us": 186.26, "range_us": 0.3, "rel_err_vs_fp32": 0.029687706381082535, "mhz": 1980}
+{"B": 4, "L": 34816, "impl": "xqa4x2", "us": 263.67, "range_us": 1.94, "rel_err_vs_fp32": 0.002981210593134165, "mhz": 1980}
+{"B": 4, "L": 34816, "impl": "fi_fa2", "us": 191.07, "range_us": 3.34, "rel_err_vs_fp32": 0.00329895643517375, "mhz": 1980}
+{"B": 8, "L": 23244, "impl": "fold48", "error": "RuntimeError('Ninja build failed. Ninja output:\\nninja: Entering directory `/root/.cache/flashinfer/0.7.5.post1/90a/cached_ops/xqa_input_bf16_kv_cache_e4m3_output_bf16_page_size_64_head_dim_256_head_group_ratio_48_use_sliding_window_False_use_spec_dec_False_spec_q_seq_len_1\\'\\n[1/3]  /usr/local/cuda/bin/nvcc --generate-dependencies-with-compile -MF /root/.cache/flashinfer/0.7.5.post1/90a/cached_op"}
+{"B": 8, "L": 23244, "impl": "xqa8", "us": 220.31, "range_us": 0.79, "rel_err_vs_fp32": 0.030079318210482597, "mhz": 1980}
+{"B": 8, "L": 23244, "impl": "xqa4x2", "us": 346.06, "range_us": 2.66, "rel_err_vs_fp32": 0.0029756648000329733, "mhz": 1980}
+{"B": 8, "L": 23244, "impl": "fi_fa2", "us": 254.63, "range_us": 4.29, "rel_err_vs_fp32": 0.0033405942376703024, "mhz": 1980}
+{"event": "end", "clocks": "1980 MHz, 1980 MHz, 595.41 W, 44.06"}
