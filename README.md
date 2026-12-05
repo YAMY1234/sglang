@@ -68,7 +68,7 @@ python3 -m sglang.launch_server --model-path <Qwen/Qwen3.8-27B-FP8 @ c3a462cc3d3
 - `results/wtE-json/`：端到端回放每个点的原始结果（每个请求的时间和 token 数，不含文本）。
 - `results/wtE-means.json`：各配置各档的均值。`results/wtE-acct-*.txt`：服务端指标的 GPU 时间账。`results/wtE-tail-*.txt`：首 token 长尾和缓存命中差的拆分。
 - `results/kbench/`：单个 kernel 的微基准。
-- `results/q38sim*.json`：Roofline 和调度模拟的输出。`results/wtR-workload/`：模拟用的会话树结构（只有长度和依赖关系）。
+- `results/q38sim*.json`：Roofline 和调度模拟的输出。`results/q38sim-capsweep.json` + `plots/pareto-capsweep.png`：模拟里把「服务端同时在跑的请求数上限」从 16 放到不限的扫描（128 棵时吞吐基本不动，每用户速度一路下降）。`results/wtR-workload/`：模拟用的会话树结构（只有长度和依赖关系）。
 - `analysis/`：从结果算均值、画图、跑模拟的脚本。
 - `scripts/arms/`：每个配置的启动参数定义。
 
