@@ -21,14 +21,17 @@
 
 ## 2. 依据
 
-### 2.1 checkpoint：一律 level 3，不设 per-path cap
-- 2026-12-04 驻留检查（`results/raw/v0..v2`），K=16 个会话、模型输出**不接回**下一轮，即 trace replay 的语义：
+### 2.1 checkpoint 和 per-path cap（待 i2 实测定稿）
+- 2026-12-04 驻留检查（`results/raw/v0..v2`），K=16 个会话、模型输出**不接回**下一轮（trace replay 的语义）：
   - level 3（S4）命中 0.941，理想值 0.943。
-  - level 2（K3、K3+HiCache）命中 **0.000**。level 2 只在分叉点和请求结尾（prompt+output）存 checkpoint；
-    下一轮从上一轮 prompt 结尾分叉，那里没有 state，只能整段重算。
-- 输出接回时（真实 agent 循环），level 2 和 level 3 都接近理想值。最终测量是 replay，所以选 level 3。
-- per-path cap：O10b 在 level 3 上加 cap 3，命中率 67% → 47%，因为限额删掉了能命中的 checkpoint。
-  开 HiCache 后，被挤出显存的 checkpoint 有主机备份，不再需要靠 cap 省显存。
+  - level 2 **且没开** `--radix-cache-skip-decode-insert`（K3、K3+HiCache）命中 0.000。原因是请求结束时 checkpoint 落在 prompt+output 结尾，
+    下一轮 replay 的 prompt 只和上一轮 prompt 共享前缀，那里没有 state。
+- 这不是 level 2 本身的问题。qwen38-fn-rubin 的 agg 配置会同时开 `--radix-cache-skip-decode-insert`（本分支 7766c15f96 已移植，包括 MTP 路径）：
+  - prefill 结束就在 prompt 结尾发布 checkpoint。输出超过 1 个 token 的请求结束时不再存 decode 结尾的 state，decode 也不往 radix tree 插入。
+  - 每个运行中的请求只要 2 个 state slot（我们之前是 3 个）。
+  - per-path cap 用 1：fn-rubin 的 Rust TreeCore 默认 `mamba_max_states_per_path = 1`，max-throughput 点（c120）的 HiCache 主机池也按 per-path 1 来分。
+- 正在测（`exp/v2_l2skip.tsv`）：level 2 + skip-decode-insert + cap 1，对比 level 3（i1-*），c16 和 c32 两档，各测接回和不接回两种语义。
+- O10b 的教训（level 3 加 cap 3 命中率 67% → 47%）来自随机边界的静态负载 A，和 append-only 的会话负载不同，要以 i2 的结果为准。
 
 ### 2.2 KV dtype 和 HiCache：c ≤ 16 只用显存，c ≥ 32 用 FP8 + HiCache
 
