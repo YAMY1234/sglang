@@ -513,12 +513,34 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # XQA's spec-dec kernel pays ~40 us per call before reading any KV; the
         # fa2 paged prefill splits KV itself and needs host KV lengths to plan.
         self._fa2_verify_max_bs = 0
+        self._fa3_verify_max_bs = 0
+        split_kv_impl = envs.SGLANG_OPT_DECODE_SPLIT_KV_IMPL.get()
         if (
             envs.SGLANG_OPT_DECODE_SPLIT_KV.get()
             and get_platform().is_sm90
             and self.data_type == torch.float8_e4m3fn
             and (self.speculative_num_draft_tokens or 0) > 1
             and self._swa_kv_pool is None
+            and split_kv_impl == "fa3"
+        ):
+            from sglang.kernels.ops.attention.flash_attention_v3 import (
+                flash_attn_with_kvcache,
+            )
+
+            self._fa3_verify_attn = flash_attn_with_kvcache
+            self._fa3_verify_max_bs = envs.SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS.get()
+            self._fa3_verify_cu_seqlens_q = {}
+            print_info_once(
+                "TRTLLM MHA: target-verify attention of batch <= "
+                f"{self._fa3_verify_max_bs} runs FA3 FP8 split-KV."
+            )
+        elif (
+            envs.SGLANG_OPT_DECODE_SPLIT_KV.get()
+            and get_platform().is_sm90
+            and self.data_type == torch.float8_e4m3fn
+            and (self.speculative_num_draft_tokens or 0) > 1
+            and self._swa_kv_pool is None
+            and split_kv_impl == "fa2"
         ):
             attn_tp_size = get_parallel().attn_tp_size
             self._fa2_verify_max_bs = envs.SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS.get()
@@ -1568,6 +1590,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         for b in range(bs):
             st.kv_indices.scatter_(0, starts[b] + st.cols, metadata.page_table[b])
 
+    def _run_fa3_verify(
+        self, q, k_cache, v_cache, bs, bmm1_scale, bmm2_scale
+    ) -> torch.Tensor:
+        q_len = self.forward_metadata.max_seq_len_q
+        cu_seqlens_q = self._fa3_verify_cu_seqlens_q.get((bs, q_len))
+        if cu_seqlens_q is None:
+            cu_seqlens_q = torch.arange(
+                0, (bs + 1) * q_len, q_len, dtype=torch.int32, device=self.device
+            )
+            self._fa3_verify_cu_seqlens_q[(bs, q_len)] = cu_seqlens_q
+        v_descale = None
+        if bmm2_scale != 1.0:
+            v_descale = torch.full(
+                (bs, k_cache.shape[1]), bmm2_scale, dtype=torch.float32, device=q.device
+            )
+        # FA3 FP8 takes FP8 Q, as XQA's SM90 FP8 kernel computes with internally;
+        # k_cache / v_cache are HND views of NHD pools, FA3 reads the NHD pages.
+        return self._fa3_verify_attn(
+            q=q.to(torch.float8_e4m3fn),
+            k_cache=k_cache.permute(0, 2, 1, 3),
+            v_cache=v_cache.permute(0, 2, 1, 3),
+            page_table=self.forward_metadata.page_table,
+            cache_seqlens=self.forward_metadata.cache_seqlens_int32,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=q_len,
+            softmax_scale=bmm1_scale,
+            causal=True,
+            v_descale=v_descale,
+        )
+
     def _run_fa2_verify(
         self, q, k_cache, v_cache, bmm1_scale, bmm2_scale
     ) -> torch.Tensor:
@@ -2287,6 +2339,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     max_q_len=self.forward_metadata.max_seq_len_q,
                     cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                )
+            elif (
+                forward_batch.forward_mode.is_target_verify()
+                and forward_batch.batch_size <= self._fa3_verify_max_bs
+                and layer.sliding_window_size < 0
+                and attention_sink is None
+            ):
+                o = self._run_fa3_verify(
+                    q,
+                    k_cache,
+                    v_cache,
+                    forward_batch.batch_size,
+                    bmm1_scale,
+                    bmm2_scale,
                 )
             elif (
                 self.forward_metadata.fa2_verify is not None

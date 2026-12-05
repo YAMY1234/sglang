@@ -1454,10 +1454,12 @@ class Envs:
     # with their 1x128 input quant (SM90, bitwise equal to the two kernels).
     SGLANG_OPT_PREFILL_NORM_FP8_QUANT = EnvBool(False)
     # trtllm_mha on SM90 with FP8 KV: run uniform-width target-verify attention of
-    # batches up to SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS through FlashInfer's split-KV
-    # fa2 paged prefill instead of the XQA spec-dec kernel.
+    # batches up to SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS through a split-KV kernel
+    # instead of the XQA spec-dec kernel: "fa3" (FA3 FP8, device-side splits) or
+    # "fa2" (FlashInfer fa2 paged prefill, bf16 math; needs host seq lens).
     SGLANG_OPT_DECODE_SPLIT_KV = EnvBool(False)
-    SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS = EnvInt(2)
+    SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS = EnvInt(1)
+    SGLANG_OPT_DECODE_SPLIT_KV_IMPL = EnvStr("fa3")
     # Validation only: compare the host verify KV lengths with the device ones (syncs).
     SGLANG_OPT_DECODE_SPLIT_KV_CHECK = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
