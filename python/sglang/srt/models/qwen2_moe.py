@@ -109,7 +109,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import (
     can_run_silu_fp4_quant_fusion,
+    can_run_silu_fp8_block_quant_fusion,
     silu_and_mul_fp4_quant,
+    silu_and_mul_fp8_block_quant,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -224,6 +226,9 @@ class Qwen2MoeMLP(nn.Module):
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
+        # Prefill-only fused SiLU+mul+FP8 block quant for down_proj; resolved
+        # on the first forward (see can_run_silu_fp8_block_quant_fusion).
+        self._enable_silu_fp8_block_quant_fusion = None
 
     def forward(
         self,
@@ -232,6 +237,9 @@ class Qwen2MoeMLP(nn.Module):
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
+            return x
+        if can_run_silu_fp8_block_quant_fusion(self, gate_up):
+            x, _ = self.down_proj(silu_and_mul_fp8_block_quant(gate_up))
             return x
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

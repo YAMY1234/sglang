@@ -509,6 +509,82 @@ def silu_and_mul_fp4_quant(
     return y_fp4, y_sf
 
 
+def silu_fp8_block_quant_fusion_supported(mlp: torch.nn.Module) -> bool:
+    """Whether down_proj runs DeepGEMM block-FP8 [128, 128] with fp32 activation
+    scales, so it can take the (fp8, column-major scale) tuple of the fused
+    SiLU+mul+quant kernel. Opt-in: SGLANG_OPT_PREFILL_SILU_FP8_QUANT=1."""
+    from functools import partial
+
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    if not envs.SGLANG_OPT_PREFILL_SILU_FP8_QUANT.get():
+        return False
+    down = mlp.down_proj
+    method = down.quant_method
+    if not (
+        type(method) is Fp8LinearMethod
+        and method.block_quant
+        and method.weight_block_size == [128, 128]
+        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and down.input_size_per_partition % 128 == 0
+    ):
+        return False
+    backend = method.w8a8_block_fp8_linear
+    if isinstance(backend, partial):
+        if backend.args or backend.keywords.get("act_scale_ue8m0", False):
+            return False
+        backend = backend.func
+    enabled = backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+    if enabled:
+        print_info_once("Enabled fused SiLU+mul+FP8-block-quant for prefill MLP down_proj input.")
+    return enabled
+
+
+def can_run_silu_fp8_block_quant_fusion(
+    mlp: torch.nn.Module, gate_up: torch.Tensor | tuple
+) -> bool:
+    """Whether this prefill forward can hand down_proj the fused (fp8, scale) tuple."""
+    if mlp._enable_silu_fp8_block_quant_fusion is None:
+        # Resolved on the first forward: the quant method is final after loading.
+        mlp._enable_silu_fp8_block_quant_fusion = silu_fp8_block_quant_fusion_supported(mlp)
+    return (
+        mlp._enable_silu_fp8_block_quant_fusion
+        and get_forward().is_extend_in_batch
+        and not torch.compiler.is_compiling()
+        and not isinstance(gate_up, tuple)
+        and gate_up.dim() == 2
+        and gate_up.shape[0] > 0
+        and gate_up.dtype == torch.bfloat16
+        and gate_up.is_contiguous()
+        and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
+        and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
+    )
+
+
+def silu_and_mul_fp8_block_quant(
+    gate_up: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SiLU(gate) * up quantized to FP8 with 1x128 groups and the column-major,
+    TMA-aligned fp32 scales DeepGEMM reads. Dense mode rounds like SiluAndMul,
+    so the result is bitwise equal to act_fn followed by the linear's own quant."""
+    from sglang.kernels.ops.quantization.per_token_group_quant import (
+        per_token_group_quant,
+    )
+
+    return per_token_group_quant(
+        gate_up,
+        group_size=128,
+        fuse_silu_and_mul=True,
+        silu_and_mul_mode="dense",
+        column_major_scales=True,
+    )
+
+
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
