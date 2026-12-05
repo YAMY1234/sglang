@@ -37,6 +37,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     FlashInferMultiStepDraftBackend,
+    fast_prefill_plan,
 )
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
@@ -68,6 +69,7 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
@@ -207,6 +209,22 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_table: torch.Tensor = None
     # Per-forward memoization of pre-expanded [B, 2, M] fmha_v2 block tables
     fmha_v2_block_tables: Optional[dict] = None
+    # SGLANG_OPT_DECODE_SPLIT_KV: target-verify graph runs fa2 split-KV attention.
+    fa2_verify: Optional["_Fa2VerifyState"] = None
+
+
+@dataclass
+class _Fa2VerifyState:
+    """One captured verify batch size's fa2 wrapper and the device buffers its
+    graph reads; the in-graph metadata step packs them from cache_seqlens and
+    the page table, and the host plan before each replay sizes the KV split."""
+
+    wrapper: "flashinfer.BatchPrefillWithPagedKVCacheWrapper"
+    qo_indptr: torch.Tensor
+    kv_indptr: torch.Tensor
+    kv_indices: torch.Tensor
+    last_page_len: torch.Tensor
+    cols: torch.Tensor
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -491,6 +509,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             mask = ((1 << bits) - 1).to(torch.uint16)
             self._xqa_spec_dec_mask = (
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
+            )
+        # XQA's spec-dec kernel pays ~40 us per call before reading any KV; the
+        # fa2 paged prefill splits KV itself and needs host KV lengths to plan.
+        self._fa2_verify_max_bs = 0
+        if (
+            envs.SGLANG_OPT_DECODE_SPLIT_KV.get()
+            and get_platform().is_sm90
+            and self.data_type == torch.float8_e4m3fn
+            and (self.speculative_num_draft_tokens or 0) > 1
+            and self._swa_kv_pool is None
+        ):
+            attn_tp_size = get_parallel().attn_tp_size
+            self._fa2_verify_max_bs = envs.SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS.get()
+            self._fa2_verify_heads = (
+                config.num_attention_heads // attn_tp_size,
+                config.get_num_kv_heads(attn_tp_size),
+                config.head_dim,
+            )
+            self._fa2_verify_sm_scale = config.head_dim**-0.5
+            self._fa2_verify_states = {}
+            self._fa2_verify_workspace = None
+            self.needs_cpu_seq_lens = True
+            print_info_once(
+                "TRTLLM MHA: target-verify attention of batch <= "
+                f"{self._fa2_verify_max_bs} runs FlashInfer fa2 split-KV."
             )
 
     def _init_full_attn_kv_splits(self, *, v_head_dim: int) -> None:
@@ -1185,6 +1228,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if ring:
             self._fill_ring_page_table(req_pool_indices, metadata.page_table)
+        if forward_mode.is_target_verify() and metadata.fa2_verify is not None:
+            self._fill_fa2_verify(metadata, bs)
 
         if self._needs_encoder_only_expand(forward_mode, metadata):
             # Recorded into the graph: refresh the expanded rows from the
@@ -1291,6 +1336,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     bs,
                     in_capture=in_capture,
                 )
+            elif self._fa2_verify_max_bs:
+                self._plan_fa2_verify(forward_batch, bs, in_capture)
         elif forward_mode.is_draft_extend_v2():
             self.forward_metadata = self.draft_extend_metadata[bs]
         else:
@@ -1387,6 +1434,150 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(
                     self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
                 )
+
+    def _fa2_verify_state(self, bs: int) -> _Fa2VerifyState:
+        st = self._fa2_verify_states.get(bs)
+        if st is not None:
+            return st
+        if self._fa2_verify_workspace is None:
+            self._fa2_verify_workspace = torch.empty(
+                128 * 1024 * 1024, dtype=torch.uint8, device=self.device
+            )
+        i32 = dict(dtype=torch.int32, device=self.device)
+        qo_indptr = torch.arange(bs + 1, **i32) * self.speculative_num_draft_tokens
+        kv_indptr = torch.zeros(bs + 1, **i32)
+        # Row b is scattered at kv_indptr[b] with the full page-table width, so
+        # the last row may run one width past the packed end.
+        kv_indices = torch.zeros((bs + 1) * self.max_num_pages, **i32)
+        last_page_len = torch.zeros(bs, **i32)
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._fa2_verify_workspace,
+            kv_layout="NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=qo_indptr,
+            paged_kv_indptr_buf=kv_indptr,
+            paged_kv_indices_buf=kv_indices,
+            paged_kv_last_page_len_buf=last_page_len,
+            backend="fa2",
+        )
+        st = _Fa2VerifyState(
+            wrapper=wrapper,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            last_page_len=last_page_len,
+            cols=torch.arange(self.max_num_pages, dtype=torch.int64, device=self.device),
+        )
+        self._fa2_verify_states[bs] = st
+        return st
+
+    def _plan_fa2_verify(self, forward_batch: ForwardBatch, bs: int, in_capture: bool):
+        """Host-side fa2 plan of a DFLASH target-verify graph (capture and every
+        replay). DFLASH verify batches carry seq_lens_cpu = prefix + window, the
+        device KV length; padded graph rows carry the fill value instead."""
+        metadata = self.forward_metadata
+        spec_info = forward_batch.spec_info
+        if in_capture:
+            metadata.fa2_verify = (
+                self._fa2_verify_state(bs)
+                if bs <= self._fa2_verify_max_bs
+                and self._draft_kv_ring is None
+                and spec_info is not None
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                else None
+            )
+        st = metadata.fa2_verify
+        if st is None:
+            return
+        q_len = metadata.max_seq_len_q
+        fill_kv_len = self.get_cuda_graph_seq_len_fill_value() + q_len
+        if forward_batch.seq_lens_cpu is None:
+            if not in_capture:
+                raise RuntimeError(
+                    "SGLANG_OPT_DECODE_SPLIT_KV needs seq_lens_cpu at verify replay"
+                )
+            kv_lens = torch.full((bs,), fill_kv_len, dtype=torch.int32)
+        else:
+            kv_lens = forward_batch.seq_lens_cpu[:bs].to(torch.int32).clamp_(
+                min=fill_kv_len
+            )
+        if envs.SGLANG_OPT_DECODE_SPLIT_KV_CHECK.get() and not in_capture:
+            device_lens = forward_batch.seq_lens[:bs].cpu().to(torch.int32) + q_len
+            if not torch.equal(kv_lens, device_lens.clamp(min=fill_kv_len)):
+                logger.warning(
+                    "fa2 verify host kv lens %s != device %s",
+                    kv_lens.tolist(),
+                    device_lens.tolist(),
+                )
+        pages = (kv_lens + self.page_size - 1) // self.page_size
+        kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32)
+        kv_indptr_host[1:] = torch.cumsum(pages, 0)
+        qo_indptr_host = torch.arange(bs + 1, dtype=torch.int32) * q_len
+        num_q_heads, num_kv_heads, head_dim = self._fa2_verify_heads
+        common = dict(
+            causal=True,
+            q_data_type=self.q_data_type,
+            kv_data_type=self.data_type,
+            o_data_type=self.q_data_type,
+        )
+        if in_capture:
+            # The real plan() builds the JIT module and sizes the graph's grid;
+            # it also writes the buffers, which the in-graph step rewrites.
+            st.wrapper.plan(
+                qo_indptr_host,
+                kv_indptr_host,
+                torch.zeros(int(kv_indptr_host[-1]), dtype=torch.int32),
+                kv_lens - (pages - 1) * self.page_size,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                self.page_size,
+                sm_scale=self._fa2_verify_sm_scale,
+                **common,
+            )
+            return
+        # Sync-free replay plan: the device buffers are passed as their own
+        # sources (the in-graph step fills them); only the split schedule changes.
+        fast_prefill_plan(
+            st.wrapper,
+            st.qo_indptr,
+            st.kv_indptr,
+            st.kv_indices[:0],
+            st.last_page_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            self.page_size,
+            qo_indptr_host=qo_indptr_host,
+            kv_indptr_host=kv_indptr_host,
+            kv_lens_host=kv_lens,
+            max_q_len=q_len,
+            max_kv_len=int(kv_lens.max()),
+            **common,
+        )
+
+    def _fill_fa2_verify(self, metadata: TRTLLMMHAMetadata, bs: int):
+        """Recorded into the verify graph: pack the fa2 paged-KV layout from the
+        cache_seqlens and page table the fused metadata kernel just wrote."""
+        st = metadata.fa2_verify
+        lens = metadata.cache_seqlens_int32[:bs]
+        pages = (lens + self.page_size - 1) // self.page_size
+        st.kv_indptr[1:].copy_(torch.cumsum(pages, 0))
+        st.last_page_len.copy_(lens - (pages - 1) * self.page_size)
+        starts = st.kv_indptr[:bs].to(torch.int64)
+        for b in range(bs):
+            st.kv_indices.scatter_(0, starts[b] + st.cols, metadata.page_table[b])
+
+    def _run_fa2_verify(
+        self, q, k_cache, v_cache, bmm1_scale, bmm2_scale
+    ) -> torch.Tensor:
+        # k_cache / v_cache are HND views of NHD pools; fa2 reads the NHD pages.
+        return self.forward_metadata.fa2_verify.wrapper.run(
+            q,
+            (k_cache.permute(0, 2, 1, 3), v_cache.permute(0, 2, 1, 3)),
+            k_scale=bmm1_scale / self._fa2_verify_sm_scale,
+            v_scale=bmm2_scale,
+        )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         if self.decode_split_hoist:
@@ -2096,6 +2287,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     max_q_len=self.forward_metadata.max_seq_len_q,
                     cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                )
+            elif (
+                self.forward_metadata.fa2_verify is not None
+                and forward_batch.forward_mode.is_target_verify()
+                and layer.sliding_window_size < 0
+                and attention_sink is None
+            ):
+                o = self._run_fa2_verify(
+                    q, k_cache, v_cache, bmm1_scale, bmm2_scale
                 )
             else:
                 mask = (

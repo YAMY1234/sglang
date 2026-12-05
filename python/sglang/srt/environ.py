@@ -1453,6 +1453,13 @@ class Envs:
     # Prefill: fuse the Gemma add+RMSNorm in front of block-FP8 (DeepGEMM) linears
     # with their 1x128 input quant (SM90, bitwise equal to the two kernels).
     SGLANG_OPT_PREFILL_NORM_FP8_QUANT = EnvBool(False)
+    # trtllm_mha on SM90 with FP8 KV: run uniform-width target-verify attention of
+    # batches up to SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS through FlashInfer's split-KV
+    # fa2 paged prefill instead of the XQA spec-dec kernel.
+    SGLANG_OPT_DECODE_SPLIT_KV = EnvBool(False)
+    SGLANG_OPT_DECODE_SPLIT_KV_MAX_BS = EnvInt(2)
+    # Validation only: compare the host verify KV lengths with the device ones (syncs).
+    SGLANG_OPT_DECODE_SPLIT_KV_CHECK = EnvBool(False)
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
