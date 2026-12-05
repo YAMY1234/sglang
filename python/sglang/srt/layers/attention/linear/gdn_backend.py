@@ -4,6 +4,9 @@ from typing import Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
+    ALPHA_FUSED as _GDN_ALPHA_FUSED,
+)
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
@@ -1356,6 +1359,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             **conv_kwargs,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
 
+    def _prefill_alpha_fused(self) -> bool:
+        """SGLANG_GDN_PREFILL_ALPHA_FUSED (origin/qwen38-fn-rubin e1fdb1a776): the eager
+        extend's gating kernel writes exp(g), which only the FlashInfer prefill reads."""
+        if not _GDN_ALPHA_FUSED:
+            return False
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        return isinstance(self.kernel_dispatcher.extend_kernel, FlashInferGDNKernel)
+
     @staticmethod
     def _prefill_gates(
         layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
@@ -1708,8 +1722,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     g_states_buffer=g_tuple_cache,
                 )
         else:
+            alpha_fused = False
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
                 g = beta = None
+            elif self._prefill_alpha_fused():
+                # SGLANG_GDN_PREFILL_ALPHA_FUSED: the gating kernel writes exp(g).
+                alpha_fused = True
+                g, beta = fused_gdn_gating(
+                    layer.A_log, a, b, layer.dt_bias, exp_g=True
+                )
             else:
                 g, beta = self._prefill_gates(layer, a, b)
             h_track_buf = None
@@ -1760,6 +1781,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     if h_track_buf is not None
                     else None
                 ),
+                **({"g_is_alpha": True} if alpha_fused else {}),
             )
 
             if is_npu() and last_recurrent_state is not None:

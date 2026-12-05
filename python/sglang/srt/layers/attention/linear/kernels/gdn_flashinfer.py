@@ -598,7 +598,10 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
 
         # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
-        alpha_fi = torch.exp(g[0].to(torch.float32))
+        # g_is_alpha: the gating kernel already wrote exp(g) (SGLANG_GDN_PREFILL_ALPHA_FUSED).
+        alpha_fi = (
+            g[0] if kwargs.get("g_is_alpha") else torch.exp(g[0].to(torch.float32))
+        )
         beta_fi = beta[0].to(torch.float32)
 
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
