@@ -222,7 +222,8 @@ class F2Switch:
         if self.state == "B":
             self._fence_on(reason)
         elif self.state == "ARMING":
-            # The fence never went off: no forward was admitted without it.
+            # The fence was not turned off yet: no forward was admitted without it.
+            self.core.fence = self.fence
             self.reason = reason
             self._release()
             self.step = {"hold_off_fwd": self.fwd}
