@@ -40,6 +40,9 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel, get_spec
 from sglang.srt.utils import (
@@ -554,7 +557,8 @@ def can_run_silu_fp8_block_quant_fusion(
         mlp._enable_silu_fp8_block_quant_fusion = silu_fp8_block_quant_fusion_supported(mlp)
     return (
         mlp._enable_silu_fp8_block_quant_fusion
-        and get_forward().is_extend_in_batch
+        # The prefill graph runner clears is_extend_in_batch around capture.
+        and (get_forward().is_extend_in_batch or is_in_prefill_graph_scope())
         and not torch.compiler.is_compiling()
         and not isinstance(gate_up, tuple)
         and gate_up.dim() == 2
