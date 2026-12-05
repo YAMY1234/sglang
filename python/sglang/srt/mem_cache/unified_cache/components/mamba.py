@@ -980,8 +980,13 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        # --radix-cache-skip-decode-insert never publishes at request end, so the
+        # complete prompt is published here instead, as on a PD prefill worker.
         return not (
-            get_disagg().disaggregation_mode == "prefill"
+            (
+                get_disagg().disaggregation_mode == "prefill"
+                or get_memory().radix_cache_skip_decode_insert
+            )
             and token_ids_len >= len(req.origin_input_ids)
         )
 
