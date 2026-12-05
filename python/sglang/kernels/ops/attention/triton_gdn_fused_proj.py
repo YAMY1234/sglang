@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_values
+from sglang.kernels.ops.extend_fastpath import GDN_L2NORM_ENABLED as _GDN_FRONT_L2NORM
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.custom_op import register_custom_op
@@ -926,16 +927,32 @@ def _prepare_gdn_prefill(
     token_indices: torch.Tensor | None = None,
 ):
     seq_len = mixed_qkv.shape[0]
-    q = torch.empty(
-        (1, seq_len, num_q_heads, head_q),
-        dtype=mixed_qkv.dtype,
-        device=mixed_qkv.device,
-    )
-    k = torch.empty(
-        (1, seq_len, num_k_heads, head_k),
-        dtype=mixed_qkv.dtype,
-        device=mixed_qkv.device,
-    )
+    if (
+        _GDN_FRONT_L2NORM
+        and not normalize_qk
+        and num_q_heads == num_k_heads
+        and head_q == head_k
+    ):
+        # gdn_front (origin/qwen38-fn-rubin b72221178d, adapted to main's fused
+        # split): q and k as adjacent planes of one buffer, so the FlashInfer
+        # prefill's gdn_prefill_qkv_prepare_fwd normalizes both in one launch.
+        qk = torch.empty(
+            (2, seq_len, num_q_heads, head_q),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        q, k = qk[0:1], qk[1:2]
+    else:
+        q = torch.empty(
+            (1, seq_len, num_q_heads, head_q),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        k = torch.empty(
+            (1, seq_len, num_k_heads, head_k),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
     v = torch.empty(
         (1, seq_len, num_v_heads, head_v),
         dtype=mixed_qkv.dtype,

@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.extend_fastpath import GDN_L2NORM_ENABLED as _GDN_FRONT_L2NORM
 
 BT_LIST = [8, 16, 32, 64, 128]
 
@@ -51,6 +52,14 @@ def l2norm_fwd_kernel1(
 #     ],
 #     key=["D", "NB"],
 # )
+# gdn_front (origin/qwen38-fn-rubin b72221178d): rows-per-program / warps of
+# l2norm_fwd_kernel for large row counts (extend). Each row keeps the same reduction
+# as the stock BT=16 / 8-warp launch; only the number of programs changes.
+# Opt-in: SGLANG_Q38C_EXTEND_FASTPATH=1; kill switch SGLANG_X_GDN_FRONT_L2NORM_DISABLE=1.
+L2NORM_BIG_ROWS = 16384
+L2NORM_BIG_CFG = (64, 8)  # (BT, num_warps)
+
+
 @triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
     x,
@@ -74,7 +83,10 @@ def l2norm_fwd_kernel(
 
 
 def l2norm_fwd(
-    x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
+    x: torch.Tensor,
+    eps: float = 1e-6,
+    output_dtype: Optional[torch.dtype] = None,
+    launch_cfg: Optional[tuple] = None,
 ):
     x_shape_og = x.shape
     x = x.view(-1, x.shape[-1])
@@ -93,6 +105,11 @@ def l2norm_fwd(
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
     if D <= 512:
+        bt, n_warps = 16, 8
+        if launch_cfg is not None:
+            bt, n_warps = launch_cfg
+        elif _GDN_FRONT_L2NORM and D == 128 and T >= L2NORM_BIG_ROWS:
+            bt, n_warps = L2NORM_BIG_CFG
 
         def grid(meta):
             return (triton.cdiv(T, meta["BT"]),)
@@ -104,8 +121,8 @@ def l2norm_fwd(
             T=T,
             D=D,
             BD=BD,
-            BT=16,
-            num_warps=8,
+            BT=bt,
+            num_warps=n_warps,
             num_stages=3,
         )
     else:
@@ -225,6 +242,18 @@ def gdn_prefill_qkv_prepare_fwd(
     if D > 512:
         raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
     if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        # gdn_front: q and k produced as adjacent planes of one buffer are
+        # normalized by a single launch (SGLANG_Q38C_EXTEND_FASTPATH=1).
+        if (
+            _GDN_FRONT_L2NORM
+            and q.numel() > 0
+            and k.data_ptr() == q.data_ptr() + q.numel() * q.element_size()
+            and q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()
+        ):
+            qk = torch.as_strided(q, (2 * T * H_QK, D), (D, 1))
+            y = l2norm_fwd(qk, eps)
+            n = T * H_QK * D
+            return y.view(-1)[:n].view(q.shape), y.view(-1)[n:].view(k.shape), v
         return l2norm_fwd(q, eps), l2norm_fwd(k, eps), v
 
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
