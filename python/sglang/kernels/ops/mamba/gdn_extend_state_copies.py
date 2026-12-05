@@ -99,18 +99,20 @@ def _track_state_rows_kernel(
     if r < n_h:
         src_row = tl.load(h_src + r).to(tl.int64)
         dst = tl.load(h_dst + r).to(tl.int64)
-        val = tl.load(h + src_row * stride_h + offs, mask=mask)
+        # Distinct names per branch: Triton merges names bound in both branches and
+        # requires one type, but h (fp32 checkpoints) and states (bf16 pool) differ.
+        h_val = tl.load(h + src_row * stride_h + offs, mask=mask)
         tl.store(
             states + dst * stride_slot + offs,
-            val.to(states.dtype.element_ty),
+            h_val.to(states.dtype.element_ty),
             mask=mask,
         )
     else:
         j = r - n_h
         src_slot = tl.load(final_src + j).to(tl.int64)
         dst = tl.load(final_dst + j).to(tl.int64)
-        val = tl.load(states + src_slot * stride_slot + offs, mask=mask)
-        tl.store(states + dst * stride_slot + offs, val, mask=mask)
+        s_val = tl.load(states + src_slot * stride_slot + offs, mask=mask)
+        tl.store(states + dst * stride_slot + offs, s_val, mask=mask)
 
 
 @triton.jit
