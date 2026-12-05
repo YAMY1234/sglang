@@ -2113,6 +2113,12 @@ class Envs:
     # mamba pool ratio accordingly. Frees one resident slot per running request,
     # raising max_running_requests. Off = original locking + ratio (escape hatch).
     SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK = EnvBool(False)
+    # Opt-in (SM90+ CUDA): linear-attention prefill launches from the GB300
+    # submission (76cfa683bd), adapted to Hopper: 4-warp / 16-row gated-norm tiles
+    # from 65,536 rows, one GDN-gating program per token from 1024 tokens, and one
+    # Triton copy kernel per GDN extend state-row move (pool gather / write-back with
+    # the dtype cast fused, prefix-track state rows and conv windows).
+    SGLANG_OPT_LINEAR_ATTN_PREFILL_LAUNCH = EnvBool(False)
     # Hybrid-SSM PD decode with --disaggregation-decode-enable-radix-cache: the
     # radix tree keeps FULL KV only, since prefill sends each request's final
     # recurrent state and no tree-held state is ever read. Unset: the model's
