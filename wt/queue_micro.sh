@@ -10,7 +10,7 @@ run() { local label=$1 image=$2 args=$3 env=$4 parts=$5 acc=$6
   local flag=(); [ "$acc" = 1 ] && flag=(--accuracy)
   echo "=== $(date +%H:%M:%S) start $label"
   modal run modal_bench.py::bench --label "$label" --image "$image" --server-args "$args" --env "$env" \
-    --levels "" --no-correctness --no-probe --micro-parts "$parts" "${flag[@]}" >"$LOGS/$label.log" 2>&1
+    --levels "" --no-correctness --no-probe --micro-parts "$parts" ${flag[@]+"${flag[@]}"} >"$LOGS/$label.log" 2>&1
   echo "=== $(date +%H:%M:%S) end $label (exit $?)"; grep -E "\[micro\]|\[acc|ERROR|rror:" "$LOGS/$label.log" | tail -25
 }
 while IFS=$'\t' read -r label image args env parts acc; do
