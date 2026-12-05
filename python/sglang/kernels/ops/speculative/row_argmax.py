@@ -7,6 +7,8 @@ vocabulary saturates it instead.
 Ties resolve to the lowest index, matching ``ArgMaxOps``' strict ``>``.
 """
 
+import logging
+import os
 from typing import Optional
 
 import torch
@@ -16,6 +18,7 @@ import triton.language as tl
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -125,4 +128,94 @@ def _medium_row_argmax(x, divisor=None, divisor_min=None, ignore_nan=False):
     _medium_argmax_final_kernel[(rows,)](
         values, indices, out, splits, triton.next_power_of_2(splits), num_warps=1
     )
+    return out
+
+
+# SGLANG_SPEC_ROW_ARGMAX (default off, read once; ported from qwen38-fn-rubin e1fdb1a776):
+# the EAGLE/NEXTN draft extend's top-1 (eagle_worker_v2, topk 1) on the medium split above
+# instead of torch.argmax, whose reduce runs one CTA per output row over the whole vocab.
+# The verify's target argmax already runs main's CUDA JIT sampling.argmax.
+SPEC_ROW_ARGMAX_ENV = "SGLANG_SPEC_ROW_ARGMAX"
+SPEC_ROW_ARGMAX = os.environ.get(SPEC_ROW_ARGMAX_ENV, "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+# "small_block,small_warps,large_block,large_warps" (small: rows <= 64). The source's
+# defaults (2048,4,8192,8) were measured on VR200 at a 248,320 vocab; H100 has 132 SMs
+# instead of ~160+ and a lower HBM bandwidth, so the split is left tunable for an H100 sweep.
+SPEC_ROW_ARGMAX_CONFIG_ENV = "SGLANG_SPEC_ROW_ARGMAX_CONFIG"
+_INT32_MAX = 2**31 - 1
+_noted = set()
+
+
+def _parse_config(raw: Optional[str]):
+    default = ((2048, 4), (8192, 8))
+    if not raw:
+        return default
+    try:
+        sb, sw, lb, lw = (int(t) for t in raw.split(","))
+    except ValueError:
+        logger.warning("%s=%r ignored (want 4 ints)", SPEC_ROW_ARGMAX_CONFIG_ENV, raw)
+        return default
+    for b in (sb, lb):
+        if b < 128 or b & (b - 1):
+            logger.warning("%s=%r ignored (blocks: powers of two >= 128)", SPEC_ROW_ARGMAX_CONFIG_ENV, raw)
+            return default
+    return (sb, sw), (lb, lw)
+
+
+_SPEC_ROW_ARGMAX_CONFIG = _parse_config(os.environ.get(SPEC_ROW_ARGMAX_CONFIG_ENV))
+
+
+def argmax_like_torch(x: torch.Tensor) -> Optional[torch.Tensor]:
+    """``torch.argmax(x, dim=-1)`` bit for bit on the medium split, or None where it does not apply.
+
+    ``_argmax_pair`` orders candidates as ATen's ``ArgMaxOps``: a NaN beats any number and the
+    first NaN wins; otherwise the larger value, and a value tie goes to the lower index. That is
+    a total order on (value, index), so the per-split reduction and the final merge pick the
+    index torch picks, whatever the split. FP32, 2-D, unit column stride, CUDA, int32 offsets.
+    """
+    if not (
+        x.is_cuda and x.dim() == 2 and x.dtype == torch.float32 and x.stride(1) == 1
+    ):
+        return None
+    rows, n = x.shape
+    if rows == 0 or n == 0 or (rows - 1) * x.stride(0) + n >= _INT32_MAX:
+        return None
+    (sb, sw), (lb, lw) = _SPEC_ROW_ARGMAX_CONFIG
+    block, warps = (sb, sw) if rows <= 64 else (lb, lw)
+    splits = triton.cdiv(n, block)
+    values = torch.empty((rows, splits), dtype=torch.float32, device=x.device)
+    indices = torch.empty((rows, splits), dtype=torch.int32, device=x.device)
+    out = torch.empty(rows, dtype=torch.int64, device=x.device)
+    _medium_argmax_partial_kernel[(rows, splits)](
+        x, values, indices, n, x.stride(0), splits, block, num_warps=warps
+    )
+    _medium_argmax_final_kernel[(rows,)](
+        values, indices, out, splits, triton.next_power_of_2(splits), num_warps=1
+    )
+    return out
+
+
+def spec_row_argmax(x: torch.Tensor, site: str) -> torch.Tensor:
+    """``torch.argmax(x, dim=-1)`` under SGLANG_SPEC_ROW_ARGMAX: the medium split where
+    ``argmax_like_torch`` applies, torch.argmax otherwise. One INFO line per site and outcome."""
+    out = argmax_like_torch(x)
+    key = (site, out is not None)
+    if key not in _noted:
+        _noted.add(key)
+        logger.info(
+            "%s: %s argmax %s: rows=%d vocab=%d dtype=%s stride=%s",
+            SPEC_ROW_ARGMAX_ENV,
+            site,
+            "on the row_argmax medium split" if out is not None else "kept torch.argmax",
+            x.shape[0] if x.dim() else 0,
+            x.shape[-1] if x.dim() else 0,
+            x.dtype,
+            tuple(x.stride()),
+        )
+    if out is None:
+        return torch.argmax(x, dim=-1)
     return out
