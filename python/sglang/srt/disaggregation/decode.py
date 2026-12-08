@@ -4087,10 +4087,12 @@ def commit_with_admission_id(
     commit, self: DecodeTransferQueue, decode_req: DecodeRequest
 ):
     """AROUND hook on DecodeTransferQueue._commit_transfer_to_req, the decode half of
-    set_buf_with_admission_id: the request takes column 1 of its bootstrap_room row."""
+    set_buf_with_admission_id: the request takes columns 1 and 2 of its bootstrap_room row."""
     commit(self, decode_req)
     room = self.metadata_buffers.bootstrap_room
-    decode_req.req.admission_id = int(room[decode_req.metadata_buffer_index, 1].item())
+    decode_req.req.admission_id = tuple(
+        int(x) for x in room[decode_req.metadata_buffer_index, 1:3].tolist()
+    )
 
 
 class SchedulerDisaggregationDecodeMixin:

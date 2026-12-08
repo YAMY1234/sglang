@@ -2591,12 +2591,13 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             )
 
     def test_admission_id_rides_the_bootstrap_room_row(self):
-        """With the opt-in hooks, the prefill's admission id reaches the decode request
-        through column 1 of the bootstrap_room row; 0 overwrites a reused slot. Without
-        them, set_buf and the commit leave column 1 and the field alone."""
+        """With the opt-in hooks, the prefill's admission id (a pair) reaches the decode
+        request through columns 1 and 2 of the bootstrap_room row; (0, 0) overwrites a
+        reused slot. Without them, set_buf and the commit leave the row's other columns
+        and the field alone."""
         buffers = self._make_buffers()
         plain_req = self._make_req(None)
-        plain_req.admission_id = 7
+        plain_req.admission_id = (7, 8)
         buffers.set_buf(plain_req)
         self.assertEqual(buffers.bootstrap_room[0].tolist(), [9] + [0] * 7)
         fields = dict.fromkeys(
@@ -2617,7 +2618,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
                 output_ids=[],
-                admission_id=-1,
+                admission_id=(-1, -1),
                 require_reasoning=False,
                 return_logprob=False,
                 return_sampling_mask=False,
@@ -2637,14 +2638,15 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             self.assertEqual(req.output_ids, [101])
             return req.admission_id
 
-        for aid in ((1 << 62) + 5, 0):
+        for aid in (((1 << 63) - 1, (1 << 62) + 5), (0, 0)):
             with self.subTest(admission_id=aid):
                 prefill_req = self._make_req(None)
                 prefill_req.admission_id = aid
                 set_buf_with_admission_id(MetadataBuffers.set_buf, buffers, prefill_req)
-                self.assertEqual(int(buffers.bootstrap_room[0, 0]), 9)
-                self.assertEqual(int(buffers.bootstrap_room[0, 1]), aid)
-                self.assertEqual(commit(False), -1)
+                self.assertEqual(
+                    buffers.bootstrap_room[0].tolist(), [9, *aid] + [0] * 5
+                )
+                self.assertEqual(commit(False), (-1, -1))
                 self.assertEqual(commit(True), aid)
 
     def test_decode_input_requires_valid_seed_for_every_request(self):
