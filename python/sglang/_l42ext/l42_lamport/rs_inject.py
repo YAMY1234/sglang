@@ -111,6 +111,8 @@ _INJ_LOGIT = __import__("os").environ.get("L42_RS_INJ_LOGIT", "0") == "1"
 #: L42: form the shared-gate logit in the kernel, `dot(hid[row], sgw)` in fp32 (hid / sgw ride the `fin`
 #: pointers, unused when not `fin`), instead of reading a precomputed logit. Read once at import.
 _SHARED_DOT = __import__("os").environ.get("L42_RS_SHARED_DOT", "0") == "1"
+#: pkgf: the kernel no longer reads these two flags; a launch's form is its variant
+#: `(SH, DOT, SP, SPG)` (`RsInject.run_fin`'s non-None arguments), compiled per variant.
 #: L42 arm D: the `fin` form also adds the gated shared partial `sp [W * R, H]` (bf16) to the fp32
 #: finalize accumulator before its one rounding (`moe_finalize_fuse_shared`'s order). Read once at import.
 _FIN_SP = __import__("os").environ.get("L42_RS_FIN_SP", "0") == "1"
@@ -186,7 +188,7 @@ def _valid(slot, *, loc=None, ip=None):
     )
 
 
-def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base=None):
+def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base, spg_base, SP: bool, SPG: bool):
     """The runner's finalize of gathered row `g` (Int64) at columns `[col, col + 8)` as a bf16
     vector (traced inline: loops over constants only). Every load is issued before the chain."""
     slots = [_ld_s32(e2p_base + (g * TOPK + k) * 4) for k in range(TOPK)]
@@ -195,17 +197,22 @@ def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base=Non
         _hn._ldg_v4(g2_base + (cutlass.Int64(slots[k]) * N + col) * 2, _valid(slots[k]))
         for k in range(TOPK)
     ]
-    if cutlass.const_expr(_FIN_SP):
+    if cutlass.const_expr(SP):
         spv = _hn._ldg_v4(sp_base + (g * N + col) * 2, cutlass.Int32(1))
+    if cutlass.const_expr(SPG):
+        spg = _hn._sigmoid(_ld_bf16_f32(spg_base + g * 2))
     acc = [cutlass.Float32(0.0) for _ in range(_VEC)]
     for k in range(TOPK):
         xs = _hn._vals(rows[k])
         for e in range(_VEC):
             acc[e] = _selp_valid(slots[k], _hn._fma(weights[k], xs[e], acc[e]), acc[e])
-    if cutlass.const_expr(_FIN_SP):
+    if cutlass.const_expr(SP):
         svals = _hn._vals(spv)
         for e in range(_VEC):
-            acc[e] = _hn._add(acc[e], svals[e])
+            if cutlass.const_expr(SPG):
+                acc[e] = _hn._fma(spg, svals[e], acc[e])
+            else:
+                acc[e] = _hn._add(acc[e], svals[e])
     out = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
     for e in range(_VEC):
         out[e] = _hn._round_bf16(acc[e]).to(cutlass.BFloat16)
@@ -244,6 +251,9 @@ def _rs_inject_kernel(
     e2p_base: cutlass.Int64,
     fw_base: cutlass.Int64,
     sp_base: cutlass.Int64,
+    hid_base: cutlass.Int64,
+    sgw_base: cutlass.Int64,
+    spg_base: cutlass.Int64,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
     WORLD_SIZE: cutlass.Constexpr[int],
@@ -255,6 +265,10 @@ def _rs_inject_kernel(
     FIN: cutlass.Constexpr[bool],
     TOPK: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
+    SH: cutlass.Constexpr[bool],
+    DOT: cutlass.Constexpr[bool],
+    SP: cutlass.Constexpr[bool],
+    SPG: cutlass.Constexpr[bool],
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row."""
@@ -373,6 +387,9 @@ def _rs_inject_kernel(
             N,
             TOPK,
             sp_base,
+            spg_base,
+            SP,
+            SPG,
         )
         for c in cutlass.range_constexpr(HC // SPP):
             if cta == c:
@@ -388,6 +405,9 @@ def _rs_inject_kernel(
                             N,
                             TOPK,
                             sp_base,
+                            spg_base,
+                            SP,
+                            SPG,
                         )
                         clean = _rt._sanitize(partial)
                         buffer_arrays[target_rank].store(
@@ -421,24 +441,25 @@ def _rs_inject_kernel(
             # L42: SGLang's L1B mix hands the inject gate as a bf16 logit; gate = 2 * sigmoid(logit).
             g_in = _hn._mul(cutlass.Float32(2.0), _hn._sigmoid(g_in))
         gs.append(g_in)
-    shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, one)
-    if cutlass.const_expr(_SHARED_DOT and not FIN):
-        hv = _hn._vals(_hn._ldg_v4(e2p_base + (row64 * N + col) * 2, one))
-        sv = _hn._vals(_hn._ldg_v4(fw_base + cutlass.Int64(col) * 2, one))
-        dp = cutlass.Float32(0.0)
-        for e in cutlass.range_constexpr(_VEC):
-            dp = _hn._fma(hv[e], sv[e], dp)
-        for off in cutlass.range_constexpr(5):
-            dp = _hn._add(dp, cute.arch.shuffle_sync_bfly(dp, offset=16 >> off))
-        dred = cutlass.Array(cutlass.Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=_ALIGN)
-        if tidx % 32 == 0:
-            dred[tidx // 32] = dp
-        cute.arch.sync_threads()
-        gate_v = dred[0]
-        for w_i in cutlass.range_constexpr(1, N // _VEC // 32):
-            gate_v = _hn._add(gate_v, dred[w_i])
-    else:
-        gate_v = mGate[row].to(cutlass.Float32)
+    if cutlass.const_expr(SH):
+        shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, one)
+        if cutlass.const_expr(DOT):
+            hv = _hn._vals(_hn._ldg_v4(hid_base + (row64 * N + col) * 2, one))
+            sv = _hn._vals(_hn._ldg_v4(sgw_base + cutlass.Int64(col) * 2, one))
+            dp = cutlass.Float32(0.0)
+            for e in cutlass.range_constexpr(_VEC):
+                dp = _hn._fma(hv[e], sv[e], dp)
+            for off in cutlass.range_constexpr(5):
+                dp = _hn._add(dp, cute.arch.shuffle_sync_bfly(dp, offset=16 >> off))
+            dred = cutlass.Array(cutlass.Float32, _RED_W, space=cutlass.AddressSpace.smem, alignment=_ALIGN)
+            if tidx % 32 == 0:
+                dred[tidx // 32] = dp
+            cute.arch.sync_threads()
+            gate_v = dred[0]
+            for w_i in cutlass.range_constexpr(1, N // _VEC // 32):
+                gate_v = _hn._add(gate_v, dred[w_i])
+        else:
+            gate_v = mGate[row].to(cutlass.Float32)
 
     # ---- the receive and the ring's chain: bf16 after every add (the reduce-scatter's).
     first = []
@@ -467,9 +488,14 @@ def _rs_inject_kernel(
     # ---- the combine `fma(sigmoid(gate), shared, routed)` rounded once, then per stream
     # `fma(inject, block, hc)` rounded once into `hc_out` and the lane partials of its sum of
     # squares.
-    sg = _hn._sigmoid(gate_v)
-    sh = _hn._vals(shw)
-    bv = [_hn._round_bf16(_hn._fma(sg, sh[e], routed[e])) for e in range(_VEC)]
+    if cutlass.const_expr(SH):
+        sg = _hn._sigmoid(gate_v)
+        sh = _hn._vals(shw)
+        bv = [_hn._round_bf16(_hn._fma(sg, sh[e], routed[e])) for e in range(_VEC)]
+    else:
+        # No combine: `routed + 0.0` is what `fma(sigmoid(0), +0, routed)` (pkgd's zero shared) gives,
+        # bit for bit (a -0 routed becomes +0 in both).
+        bv = [_hn._round_bf16(_hn._add(routed[e], cutlass.Float32(0.0))) for e in range(_VEC)]
     ras = []
     p0s = []
     p1s = []
@@ -584,6 +610,9 @@ def _rs_inject(
     e2p_base: cutlass.Int64,
     fw_base: cutlass.Int64,
     sp_base: cutlass.Int64,
+    hid_base: cutlass.Int64,
+    sgw_base: cutlass.Int64,
+    spg_base: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
@@ -596,6 +625,10 @@ def _rs_inject(
     FIN: cutlass.Constexpr[bool],
     TOPK: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
+    SH: cutlass.Constexpr[bool],
+    DOT: cutlass.Constexpr[bool],
+    SP: cutlass.Constexpr[bool],
+    SPG: cutlass.Constexpr[bool],
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -619,6 +652,9 @@ def _rs_inject(
         e2p_base,
         fw_base,
         sp_base,
+        hid_base,
+        sgw_base,
+        spg_base,
         N,
         LOCAL_RANK,
         WORLD_SIZE,
@@ -630,16 +666,20 @@ def _rs_inject(
         FIN,
         TOPK,
         PDL,
+        SH,
+        DOT,
+        SP,
+        SPG,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl)`.
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg)`.
 _COMPILED: dict = {}
 
 
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -686,6 +726,9 @@ def _compile(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
         make_fake_stream(),
         hidden,
         rank,
@@ -698,6 +741,10 @@ def _compile(key):
         bool(fin),
         int(topk),
         bool(pdl),
+        bool(sh),
+        bool(dot),
+        bool(sp),
+        bool(spg),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -753,10 +800,24 @@ class RsInject:
     layouts: tuple
     #: `{streams a CTA: compiled launch}` for every layout `streams_per_cta` can pick.
     fns: dict
-    #: The `fin` launches by the same keys; empty when not built.
+    #: The `fin` launches by `(streams a CTA, variant)`; empty when not built.
     fin_fns: dict
     topk: int
     pdl: bool
+    #: `(rank, world, device, hidden, hc, sum order)` and the slot protocol: the compile key's head.
+    base: tuple = ()
+    step: bool = False
+    fin: bool = False
+
+    def _fn(self, spp: int, fin: bool, var: tuple):
+        """The launch for `(spp, fin, variant)`, compiled on first use (outside graph capture)."""
+        cache = self.fin_fns if fin else self.fns
+        key = (spp, var)
+        fn = cache.get(key)
+        if fn is None:
+            assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
+            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var))
+        return fn
 
     def spp(self, rows: int) -> int:
         return streams_per_cta(rows, self.hc_count, self.layouts)
@@ -768,26 +829,30 @@ class RsInject:
             return f"hc {tuple(hc.shape)}"
         if hc.shape[0] != rows or not 1 <= rows <= min(trip.max_rows, MAX_ROWS):
             return f"{hc.shape[0]} hc rows, {rows} rows (up to {min(trip.max_rows, MAX_ROWS)})"
-        if not all(t.dtype is bf for t in (hc, inject, norm_weight, shared, gate_logits)):
+        if (shared is None) != (gate_logits is None):
+            return "shared and gate logits come together"
+        ops = [t for t in (hc, inject, norm_weight, shared, gate_logits) if t is not None]
+        if not all(t.dtype is bf for t in ops):
             return "an operand is not bf16"
         if tuple(inject.shape) != (rows, self.hc_count) or inject.stride(1) != 1:
             return f"inject {tuple(inject.shape)} strides {tuple(inject.stride())}"
-        if tuple(shared.shape) != (rows, trip.hidden) or shared.stride(1) != 1:
-            return f"shared {tuple(shared.shape)} strides {tuple(shared.stride())}"
-        if tuple(gate_logits.shape) not in ((rows,), (rows, 1)):
-            return f"gate logits {tuple(gate_logits.shape)}"
-        if rows > 1 and gate_logits.stride(0) == 0:
-            return "one gate logit for every row"
+        if shared is not None:
+            if tuple(shared.shape) != (rows, trip.hidden) or shared.stride(1) != 1:
+                return f"shared {tuple(shared.shape)} strides {tuple(shared.stride())}"
+            if tuple(gate_logits.shape) not in ((rows,), (rows, 1)):
+                return f"gate logits {tuple(gate_logits.shape)}"
+            if rows > 1 and gate_logits.stride(0) == 0:
+                return "one gate logit for every row"
         if (
             tuple(norm_weight.shape) != (self.hc_count * trip.hidden,)
             or not norm_weight.is_contiguous()
         ):
             return f"norm weight {tuple(norm_weight.shape)}"
-        if hc.stride(1) != 1 or hc.stride(0) % 8 or shared.stride(0) % 8:
-            return f"row strides hc {tuple(hc.stride())} shared {tuple(shared.stride())}"
-        if not all(_aligned(t) for t in (hc, norm_weight, shared)):
+        if hc.stride(1) != 1 or hc.stride(0) % 8 or (shared is not None and shared.stride(0) % 8):
+            return f"row strides hc {tuple(hc.stride())} shared {None if shared is None else tuple(shared.stride())}"
+        if not all(_aligned(t) for t in (hc, norm_weight, shared) if t is not None):
             return "an operand is not 16-byte aligned"
-        if len({t.device for t in (hc, inject, norm_weight, shared, gate_logits)}) != 1:
+        if len({t.device for t in ops}) != 1:
             return "operands on different devices"
         return None
 
@@ -810,10 +875,10 @@ class RsInject:
             return f"partials {tuple(partial.shape)} strides {tuple(partial.stride())}"
         return None
 
-    def refuses_fin(self, hc, inject, norm_weight, shared, gate_logits) -> str | None:
+    def refuses_fin(self, hc, inject, norm_weight, shared=None, gate_logits=None) -> str | None:
         """`refuses` of the `fin` launch, asked before the runner is entered (every operand but
         the runner's output). None: it can."""
-        if not self.fin_fns:
+        if not self.fin:
             return "no finalize launch was built"
         rows = hc.shape[0] if hc.dim() == 2 else 0
         return self._site_refuses(rows, hc, inject, norm_weight, shared, gate_logits)
@@ -836,7 +901,8 @@ class RsInject:
             return f"index map {tuple(e2p.shape)} {e2p.dtype}"
         return None
 
-    def _launch(self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, sp=None):
+    def _launch(self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, sp=None,
+                hid=None, sgw=None, spg=None):
         rows, width = hc.shape
         hc_out = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
         normed = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
@@ -844,7 +910,12 @@ class RsInject:
         stream = _raw_stream(hc.device.index)
         # The launch's index on the workspace, as a reduce-scatter would take it.
         index = None if trip.steps is None else trip.steps.next(trip, stream)
-        gate = gate_logits.reshape(rows, -1) if gate_logits.dim() == 1 else gate_logits
+        if gate_logits is None:  # SH off: the gate / shared operands are never read; any address
+            gate, s_gate = hc, 0
+        else:
+            gate = gate_logits.reshape(rows, -1) if gate_logits.dim() == 1 else gate_logits
+            s_gate = gate.stride(0)
+        sh = hc if shared is None else shared
         fn(
             src,
             trip.peer_buffers,
@@ -854,18 +925,21 @@ class RsInject:
             gate.data_ptr(),
             hc.data_ptr(),
             norm_weight.data_ptr(),
-            shared.data_ptr(),
+            sh.data_ptr(),
             hc_out.data_ptr(),
             normed.data_ptr(),
             rows,
             inject.stride(0),
-            gate.stride(0),
+            s_gate,
             hc.stride(0),
-            shared.stride(0),
+            sh.stride(0),
             float(eps),
             0 if e2p is None else e2p.data_ptr(),
             0 if w is None else w.data_ptr(),
             0 if sp is None else sp.data_ptr(),
+            0 if hid is None else hid.data_ptr(),
+            0 if sgw is None else sgw.data_ptr(),
+            0 if spg is None else spg.data_ptr(),
             stream,
         )
         if trip.steps is not None and index is None:
@@ -878,29 +952,57 @@ class RsInject:
         `qwen4_exp_hc_inject_norm(hc, routed, inject, norm_weight, eps, C, shared, gate_logits)`
         returns. The caller has asked `refuses` and joined the stream that wrote `shared` /
         `gate_logits`."""
-        fn = self.fns[self.spp(hc.shape[0])]
-        return self._launch(
-            fn, partial, hc, inject, norm_weight, eps, shared, gate_logits, None, None
-        )
+        fn = self._fn(self.spp(hc.shape[0]), False, (True, False, False, False))
+        return self._launch(fn, partial, hc, inject, norm_weight, eps, shared, gate_logits, None, None)
 
     def run_dot(self, partial, hc, inject, norm_weight, eps: float, shared, hid, sgw) -> tuple:
-        """L42 (`L42_RS_SHARED_DOT=1`): `run` with the shared-gate logit `dot(hid[row], sgw)` formed in
-        the kernel. `hid` [R, H] contiguous, `sgw` [H] contiguous, both bf16."""
-        assert _SHARED_DOT and hid.is_contiguous() and sgw.is_contiguous() and hid.shape == shared.shape
-        fn = self.fns[self.spp(hc.shape[0])]
-        return self._launch(fn, partial, hc, inject, norm_weight, eps, shared, hid[:, 0], hid, sgw)
+        """`run` with the shared-gate logit `dot(hid[row], sgw)` formed in the kernel (fp32).
+        `hid` [R, H] contiguous, `sgw` [H] contiguous, both bf16."""
+        assert hid.is_contiguous() and sgw.is_contiguous() and hid.shape == shared.shape
+        fn = self._fn(self.spp(hc.shape[0]), False, (True, True, False, False))
+        return self._launch(fn, partial, hc, inject, norm_weight, eps, shared, hid[:, 0], None, None,
+                            hid=hid, sgw=sgw)
 
-    def run_fin(self, g2, w, e2p, hc, inject, norm_weight, eps: float, shared, gate_logits, sp=None):
+    def run_fin(self, g2, w, e2p, hc, inject, norm_weight, eps: float, *, sh=None, gate=None, hid=None,
+                sgw=None, sp=None, sp_gate=None):
         """`run` over the runner's unfinalized output of the group's `W * R` gathered rows (`g2` its
         permuted FC2 rows, `w` the routing weights, `e2p` the expanded -> permuted map): the same
-        `(hc_out, normed)`. L42 `_FIN_SP`: `sp` [W * R, H] bf16, the gated shared partial added
-        before the finalize's rounding."""
-        assert (sp is not None) == _FIN_SP
-        fn = self.fin_fns[self.spp(hc.shape[0])]
-        return self._launch(fn, g2, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, sp)
+        `(hc_out, normed)`. The variant is the set of optional operands given:
+        - `sh` [R, H] with `gate` [R] logits, or with `hid` [R, H] + `sgw` [H] (the logit
+          `dot(hid[row], sgw)` in fp32): the post-RS own-row combine `fma(sigmoid(gate), sh, routed)`.
+          Without `sh` the routed sum goes on unchanged (bitwise pkgd's zero shared + zero gate).
+        - `sp` [W * R, H]: a shared partial per gathered row added to the fp32 finalize accumulator
+          before its one rounding; with `sp_gate` [W * R] logits it is added as `sigmoid(sp_gate) * sp`.
+        All bf16, contiguous."""
+        rows = hc.shape[0]
+        m = self.trip.world * rows
+        bf = torch.bfloat16
+        if sh is None:
+            assert gate is None and hid is None and sgw is None, "gate / hid / sgw need sh"
+        else:
+            assert (gate is None) != (hid is None), "sh takes gate logits or hid + sgw"
+            assert (hid is None) == (sgw is None)
+            if hid is not None:
+                assert hid.dtype is bf and sgw.dtype is bf and hid.is_contiguous() and sgw.is_contiguous()
+                assert tuple(hid.shape) == (rows, self.trip.hidden) and tuple(sgw.shape) == (self.trip.hidden,)
+        if sp is not None:
+            assert sp.dtype is bf and sp.is_contiguous() and tuple(sp.shape) == (m, self.trip.hidden), tuple(sp.shape)
+        if sp_gate is not None:
+            assert sp is not None, "sp_gate needs sp"
+            assert sp_gate.dtype is bf and sp_gate.is_contiguous() and sp_gate.numel() == m
+        var = (sh is not None, hid is not None, sp is not None, sp_gate is not None)
+        fn = self._fn(self.spp(rows), True, var)
+        g_in = hid[:, 0] if hid is not None else gate
+        return self._launch(fn, g2, hc, inject, norm_weight, eps, sh, g_in, e2p, w, sp,
+                            hid=hid, sgw=sgw, spg=sp_gate)
 
 
-def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False):
+#: The `fin` variant pkgd's environment selected: `L42_RS_FIN_SP=1` = arm D (sp only), else sh + gate.
+_ENV_FIN_VARIANT = (False, False, True, False) if _FIN_SP else (True, False, False, False)
+
+
+def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False,
+          fin_variants=None):
     """Compile this rank's fused launches over `trip` (a `dep_lamport_round_trip.DepRoundTrip`):
     one a layout `streams_per_cta` can pick, and with `fin` the finalize forms too (`pdl`: those
     launch with programmatic dependent launch). Rank-local: it allocates nothing shared and
@@ -908,21 +1010,27 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
     hidden = trip.hidden
     assert supported(hidden, hc_count), (hidden, hc_count)
     step = trip.steps is not None
-    fns, fin_fns = {}, {}
-    for spp in sorted({spp for spp, _ in layouts if hc_count % spp == 0} | {hc_count}):
-        base = (trip.rank, trip.world, trip.buffer.device.index, hidden, hc_count, trip.order, spp)
-        fns[spp] = _compile((*base, step, False, int(topk), False))
-        if fin:
-            fin_fns[spp] = _compile((*base, step, True, int(topk), bool(pdl)))
-    return RsInject(
+    base = (trip.rank, trip.world, trip.buffer.device.index, hidden, hc_count, trip.order)
+    rs = RsInject(
         trip=trip,
         hc_count=hc_count,
         layouts=tuple(layouts),
-        fns=fns,
-        fin_fns=fin_fns,
+        fns={},
+        fin_fns={},
         topk=int(topk),
         pdl=bool(pdl and fin),
+        base=base,
+        step=step,
+        fin=bool(fin),
     )
+    # Every layout's plain launch, and with `fin` the listed variants (default: the env's), up front:
+    # a variant first asked for inside graph capture fails rather than compiling there.
+    for spp in sorted({spp for spp, _ in layouts if hc_count % spp == 0} | {hc_count}):
+        rs._fn(spp, False, (True, False, False, False))
+        if fin:
+            for var in fin_variants or (_ENV_FIN_VARIANT,):
+                rs._fn(spp, True, tuple(bool(v) for v in var))
+    return rs
 
 
 def finalize_reference(g2, w, e2p) -> torch.Tensor:
@@ -988,7 +1096,7 @@ class DepLamportRsInject(OpWrapper):
         fin=None,
     ) -> tuple:
         if fin is not None:
-            return rs.run_fin(*fin, hc, inject, norm_weight, eps, shared, gate_logits)
+            return rs.run_fin(*fin, hc, inject, norm_weight, eps, sh=shared, gate=gate_logits)
         return rs.run(partial, hc, inject, norm_weight, eps, shared, gate_logits)
 
     def reference(

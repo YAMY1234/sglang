@@ -232,7 +232,7 @@ def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
         if d is not None:
             rows = hc.shape[0]
             g2, w, e2p, sp = d.routed_output, d.expert_weights, d.permuted_indices, d.gated_shared_output
-            why = (rs.refuses_fin(hc, inject_logits, norm_weight, sh, gate)
+            why = (rs.refuses_fin(hc, inject_logits, norm_weight)
                    or rs.fin_operands_refuse(rows, g2, w, e2p)
                    or (None if rsi.fin_resident(rows, 4, rs.layouts, _STATE["sms"]) else "not one resident wave")
                    or (None if sp is not None and sp.dtype is torch.bfloat16 and sp.is_contiguous()
@@ -240,7 +240,7 @@ def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
             if why is None and not rsi._SHARED_DOT:
                 _STATE["pending"] = None
                 _once(("fin", rows), f"L42_RS_FIN_ENGAGED rows={rows} w={w.dtype} P={g2.shape[0]}")
-                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh, gate, sp=sp)
+                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sp=sp)  # pkgf: sp-only variant
             _once(("finref", why), f"L42_RS_FIN_REFUSED {why}")
             _finalize_into(partial, d)
             _STATE["pending"] = (partial, _STATE["pending"][1], None)
