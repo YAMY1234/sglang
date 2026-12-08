@@ -1170,7 +1170,13 @@ class MetadataBuffers:
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
         )
-        self.bootstrap_room[req.metadata_buffer_index, 1] = req.admission_id
+
+
+def set_buf_with_admission_id(set_buf, self: MetadataBuffers, req: Req):
+    """AROUND hook on MetadataBuffers.set_buf, registered at startup by an external KV
+    coordinator: also ship req.admission_id in column 1 of the bootstrap_room row."""
+    set_buf(self, req)
+    self.bootstrap_room[req.metadata_buffer_index, 1] = req.admission_id
 
 
 #########################

@@ -165,7 +165,7 @@ def _commit_disagg_handoff(
             None,
             None,
             None,
-            torch.tensor([1] + [0] * 7, dtype=torch.long),
+            torch.tensor([1], dtype=torch.long),
         ),
         get_customized_info=lambda _: None,
     )

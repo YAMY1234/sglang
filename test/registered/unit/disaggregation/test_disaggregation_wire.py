@@ -25,7 +25,11 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     group_concurrent_contiguous,
 )
-from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.decode import (
+    DecodeRequest,
+    DecodeTransferQueue,
+    commit_with_admission_id,
+)
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
@@ -42,6 +46,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
     pp_sync_polls,
+    set_buf_with_admission_id,
     should_send_replicated_state,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -2330,7 +2335,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             output_topk_index=torch.tensor([7]),
             output_dsa_topk_indices=seed,
             bootstrap_room=9,
-            admission_id=0,
         )
 
     @staticmethod
@@ -2587,9 +2591,14 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             )
 
     def test_admission_id_rides_the_bootstrap_room_row(self):
-        """The prefill's admission id reaches the decode request through column 1 of
-        the bootstrap_room row; a request without one ships 0 over a reused slot."""
+        """With the opt-in hooks, the prefill's admission id reaches the decode request
+        through column 1 of the bootstrap_room row; 0 overwrites a reused slot. Without
+        them, set_buf and the commit leave column 1 and the field alone."""
         buffers = self._make_buffers()
+        plain_req = self._make_req(None)
+        plain_req.admission_id = 7
+        buffers.set_buf(plain_req)
+        self.assertEqual(buffers.bootstrap_room[0].tolist(), [9] + [0] * 7)
         fields = dict.fromkeys(
             f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
         )
@@ -2601,33 +2610,42 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         )
         queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
         queue.metadata_buffers = buffers
+
+        def commit(hooked):
+            req = SimpleNamespace(
+                rid="r0",
+                bootstrap_host="127.0.0.1",
+                bootstrap_room=9,
+                output_ids=[],
+                admission_id=-1,
+                require_reasoning=False,
+                return_logprob=False,
+                return_sampling_mask=False,
+                time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+            )
+            decode_req = DecodeRequest(
+                req=req,
+                kv_receiver=SimpleNamespace(clear=lambda: None),
+                metadata_buffer_index=0,
+            )
+            if hooked:
+                commit_with_admission_id(
+                    DecodeTransferQueue._commit_transfer_to_req, queue, decode_req
+                )
+            else:
+                queue._commit_transfer_to_req(decode_req)
+            self.assertEqual(req.output_ids, [101])
+            return req.admission_id
+
         for aid in ((1 << 62) + 5, 0):
             with self.subTest(admission_id=aid):
                 prefill_req = self._make_req(None)
                 prefill_req.admission_id = aid
-                buffers.set_buf(prefill_req)
+                set_buf_with_admission_id(MetadataBuffers.set_buf, buffers, prefill_req)
                 self.assertEqual(int(buffers.bootstrap_room[0, 0]), 9)
                 self.assertEqual(int(buffers.bootstrap_room[0, 1]), aid)
-                req = SimpleNamespace(
-                    rid="r0",
-                    bootstrap_host="127.0.0.1",
-                    bootstrap_room=9,
-                    output_ids=[],
-                    admission_id=-1,
-                    require_reasoning=False,
-                    return_logprob=False,
-                    return_sampling_mask=False,
-                    time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
-                )
-                queue._commit_transfer_to_req(
-                    DecodeRequest(
-                        req=req,
-                        kv_receiver=SimpleNamespace(clear=lambda: None),
-                        metadata_buffer_index=0,
-                    )
-                )
-                self.assertEqual(req.admission_id, aid)
-                self.assertEqual(req.output_ids, [101])
+                self.assertEqual(commit(False), -1)
+                self.assertEqual(commit(True), aid)
 
     def test_decode_input_requires_valid_seed_for_every_request(self):
         seeds = (

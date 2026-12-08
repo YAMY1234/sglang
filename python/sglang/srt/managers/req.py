@@ -298,6 +298,9 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    # An external KV coordinator's id for this admission; a class default, so only
+    # set_buf_with_admission_id / commit_with_admission_id (opt-in hooks) touch it.
+    admission_id: int = 0
 
     def __init__(
         self,
@@ -678,9 +681,6 @@ class Req(ReqDllmMixin):
         self.bootstrap_host: str = bootstrap_host
         self.bootstrap_port: Optional[int] = bootstrap_port
         self.bootstrap_room: Optional[int] = bootstrap_room
-        # Set on prefill by an external KV coordinator to name this admission; rides
-        # column 1 of the bootstrap_room metadata row to decode. 0 means none.
-        self.admission_id: int = 0
         # Prefix excluded from linker offload, in raw tokens before bigram/page alignment.
         self.linker_offload_skip_prefix_len = 0
         # Override embeds give KV that the token ids alone do not determine.

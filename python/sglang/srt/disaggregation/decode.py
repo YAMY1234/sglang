@@ -3500,7 +3500,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
-        decode_req.req.admission_id = int(output_bootstrap_room[1].item())
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -4082,6 +4081,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 duration_seconds=max(0.0, now - start_time),
                 outcome=outcome,
             )
+
+
+def commit_with_admission_id(
+    commit, self: DecodeTransferQueue, decode_req: DecodeRequest
+):
+    """AROUND hook on DecodeTransferQueue._commit_transfer_to_req, the decode half of
+    set_buf_with_admission_id: the request takes column 1 of its bootstrap_room row."""
+    commit(self, decode_req)
+    room = self.metadata_buffers.bootstrap_room
+    decode_req.req.admission_id = int(room[decode_req.metadata_buffer_index, 1].item())
 
 
 class SchedulerDisaggregationDecodeMixin:
