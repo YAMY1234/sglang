@@ -1731,7 +1731,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     )
 
     # Fall back to routed path when topk was already materialized (e.g. sigmoid routing).
-    if not use_routed_topk and TopKOutputChecker.format_is_standard(topk_output):
+    if not use_routed_topk and (TopKOutputChecker.format_is_standard(topk_output)
+                                or TopKOutputChecker.format_is_packed(topk_output)):  # L47: owner-routed packed ids
         use_routed_topk = True
 
     # Deferred outputs keep the padded width, so padded weights always finalize.

@@ -1831,6 +1831,11 @@ if os.environ.get("SGLANG_Q38_L42_LAMPORT", "0") == "1":  # L42 arm B: Lamport D
     _l42_lamport.install()
 _L42_RSI = os.environ.get("SGLANG_Q38_L42_RS_INJECT", "0") == "1"  # arm C (needs LAMPORT + SHARED_FOLD)
 _L42_RSD = _L42_RSI and os.environ.get("SGLANG_Q38_L42_RS_FIN", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+_L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_L47_PACK", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
+if _L47_PACK:
+    from l47_pack import sgl47 as _l47
+
+    _l47.install()
 
 
 @dataclass
@@ -2267,7 +2272,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if (_L47_PACK and self._hc_norms is not None and isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
+                and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())):
+            _l47.arm(self.mlp)  # the prepare's DP gather becomes the packed gather
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        l47 = _l47.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -2294,11 +2303,15 @@ class Qwen4ExpLayerExtensionMixin:
                     and _l42_lamport.fin_rows_ok(hidden_states.shape[0])
                     and self.mlp.supports_deferred_finalize
                 )
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize or stage,
-                )
+                if l47 is not None:
+                    hidden_states = _l47.moe(self.mlp, hidden_states, l47)
+                    stage = True
+                else:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        defer_finalize=ffn_exit.defer_moe_finalize or stage,
+                    )
                 if stage:
                     hidden_states = _l42_lamport.stage_fin(hidden_states)
             else:
