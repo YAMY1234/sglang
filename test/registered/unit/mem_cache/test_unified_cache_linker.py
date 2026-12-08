@@ -15,8 +15,14 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -316,6 +322,27 @@ class TestMooncakePrefetch(CustomTestCase):
                 assert not self._prefetch(linker).result(timeout=5)
                 assert torch.any(buffers[0])
                 assert not torch.any(buffers[1])
+
+
+class _Adder(PrefillAdder):
+    """Admits whatever the scheduler's gates let through."""
+
+    def __init__(self, *args, **kwargs):
+        self.can_run_list = []
+        self.preempt_list = []
+        self.new_chunked_req = None
+        self.rem_chunk_tokens = 0
+
+    def budget_state(self):
+        return AddReqResult.CONTINUE
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
+class _BatchBuilt(Exception):
+    pass
 
 
 class TestLinkerDevicePrefetch(CustomTestCase):
@@ -847,6 +874,85 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             assert allocator.available_size() == 32
             self._assert_balanced(cache, allocator)
             cache.sanity_check()
+
+    def _admit(self, cache, waiting):
+        """The requests one pass of the real admission loop puts in a batch."""
+        s = Scheduler.__new__(Scheduler)
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        s.waiting_queue.join(waiting)
+        s.__dict__.update(
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            enable_priority_preemption=False,
+            is_hybrid_swa=False,
+            chunked_reqs=IndexedReqList(ListKind.CHUNKED),
+            min_free_slots_delayer=None,
+            policy=SimpleNamespace(
+                calc_priority=lambda waiting, *a, **k: list(waiting)
+            ),
+            processed_tokens_counter=0,
+            chunked_prefill_size=8192,
+            dynamic_chunk_sizer=None,
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+            ),
+            get_prefill_adder_class=lambda: _Adder,
+            request_retirer=None,
+            page_size=cache.page_size,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=SimpleNamespace(state_slots=None),
+            new_token_ratio_tracker=SimpleNamespace(current=0.0),
+            max_prefill_tokens=1 << 20,
+            is_mixed_chunk=False,
+            priority_scheduling_preemption_threshold=0,
+            max_prefill_bs=0,
+            max_running_requests=4,
+            dllm_config=None,
+            enable_lora=False,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            disagg_prefill_bootstrap_queue=None,
+            disagg_prefill_transfer_queue=[],
+            enable_hicache_storage=False,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=True,
+            truncation_align_size=None,
+            model_config=None,
+            enable_overlap=False,
+            spec_algorithm=None,
+            req_to_token_pool=SimpleNamespace(available_size=lambda: 4),
+            beam_coordinator=SimpleNamespace(pending_member_rows=lambda batch: 0),
+            running_reqs=KeyedReqList(ListKind.DECODING),
+        )
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=4),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+            pytest.raises(_BatchBuilt) as built,
+        ):
+            s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None, running_batch=ScheduleBatch(reqs=[])
+            )
+        return built.value.args[0]
+
+    def test_a_request_waiting_on_publish_does_not_hold_back_later_ones(self):
+        """The queue head's read is running, or landed and waiting for the PP
+        consensus: admission skips it and admits the request behind it, which
+        has no prefetch, in the same pass."""
+        for pp_rank, landed in ((None, False), (0, False), (0, True)):
+            with self.subTest(pp=pp_rank is not None, landed=landed):
+                cache, backend, head, _ = self._fixture(pp_rank=pp_rank)
+                self._enqueue(cache, head)
+                assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                if landed:
+                    backend.prefetch_futures[-1].set_result(True)
+                    cache.check_hicache_events()
+                later = self._request("later", start=100)
+                assert list(cache.linker.prefetches) == [head.cache_request_handle]
+                assert self._admit(cache, [head, later]) == [later]
+                assert not cache.check_prefetch_progress(head.cache_request_handle)
 
     def test_pp_stages_that_diverged_fail_loudly(self):
         stages = self._pp_stages()
