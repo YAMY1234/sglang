@@ -995,12 +995,21 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return hidden_states
         return hidden_states.clone()
 
+    _l49_ungated = False  # L49 (SGLANG_Q38_L49_SPG): set by the caller for one deferred-finalize call
+    _l49_spg = None
+
     def _gate_shared_output_out_of_place(
         self,
         hidden_states: torch.Tensor,
         shared_output: torch.Tensor,
     ) -> torch.Tensor:
         if self.shared_expert_gate is None:
+            return shared_output
+        if self._l49_ungated:
+            # The fused RS applies sigmoid(logit) * shared in its fp32 finalize accumulator.
+            from sglang.kernels.ops.moe.shared_gate_logit import shared_gate_logit
+
+            self._l49_spg = shared_gate_logit(hidden_states, self.shared_expert_gate.weight.squeeze(0))
             return shared_output
         return fused_gate_sigmoid_mul(
             hidden_states,
