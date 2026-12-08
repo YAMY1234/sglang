@@ -29,5 +29,11 @@ def mid_plan(m: int, n: int, k: int):
     return None
 
 
+_engaged = set()
+
+
 def mid_gemm(x: torch.Tensor, w: torch.Tensor, mp_plan) -> torch.Tensor:
+    if w.shape not in _engaged:
+        _engaged.add(w.shape)
+        print(f"L48_MID_ENGAGED n={w.shape[0]} k={w.shape[1]} rows={x.shape[0]}", flush=True)
     return mid_mm_raw(x, w, mp_plan[1], mpad=mp_plan[0], pdl=True)
