@@ -1831,6 +1831,7 @@ if os.environ.get("SGLANG_Q38_L42_LAMPORT", "0") == "1":  # L42 arm B: Lamport D
     _l42_lamport.install()
 _L42_RSI = os.environ.get("SGLANG_Q38_L42_RS_INJECT", "0") == "1"  # arm C (needs LAMPORT + SHARED_FOLD)
 _L42_RSD = _L42_RSI and os.environ.get("SGLANG_Q38_L42_RS_FIN", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+_L48_MID = os.environ.get("SGLANG_L48_MID", "0") == "1"  # L48: mid_rows in_proj / out_proj + early release of the up kernel
 
 
 @dataclass
@@ -2078,6 +2079,8 @@ class Qwen4ExpLayerExtensionMixin:
             residual,
             normalized_input=self._hc_norms.attn_input if prepared else None,
             partials=self._hc_norms.attn_partials if prepared else None,
+            # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
+            release=_L48_MID and 17 <= residual.shape[0] <= 256,
         )
 
     def _attn_combine(self, hidden_states, residuals):
