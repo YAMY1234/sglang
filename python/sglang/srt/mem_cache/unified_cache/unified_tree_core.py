@@ -53,6 +53,8 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     ComponentAction,
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
+    FreeParkedWindow,
+    ParkPinnedWindow,
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
@@ -253,6 +255,16 @@ class JointLRU:
 
     def drop_swa(self, node: UnifiedTreeNode) -> None:
         self.swa_access_time.pop(node.id, None)
+
+
+class _ParkedWindow(NamedTuple):
+    """A window-pinned node Full eviction deleted: its window rows stay
+    allocated (counted protected) until its last pin releases."""
+
+    parent_id: NodeId
+    pins: int
+    uuid: Optional[int]
+    tokens: int
 
 
 class _JointEvictionWalk:
@@ -577,6 +589,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
         self._write_back_queued_count = 0
+        self._parked_windows: dict[NodeId, _ParkedWindow] = {}
 
         self.root_node = self._new_node()
         self.root_node.priority = -sys.maxsize
@@ -910,6 +923,85 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node=node, params=None
         )
         self._update_evictable_leaf_sets(node)
+
+    def supports_window_pin(self) -> bool:
+        """One window slot and no host tier: a pinned window's Full may then be
+        deleted while its window rows stay."""
+        windows = [c for c in self.components if c.family == TREE_WINDOW]
+        return len(windows) == 1 and not self.enable_hicache
+
+    def inc_window_pin(self, node_id: NodeId) -> IncLockRefResult:
+        """Lock only the trailing window of ``node_id`` (no Full, no root path)."""
+        assert self.supports_window_pin(), (
+            "window pins need one window slot, no HiCache"
+        )
+        node = self.node_by_id(node_id)
+        window = self.component_of(TREE_WINDOW)
+        result = IncLockRefResult(
+            node_id=node.id,
+            skipped_lock_components=tuple(
+                ct for ct in self.component_types if ct != window.component_type
+            ),
+        )
+        result = window.acquire_component_lock(
+            node=node, result=result, window_pin=True
+        )
+        self._update_evictable_leaf_sets(node)
+        return result
+
+    def dec_window_pin(
+        self, node_id: NodeId, params: DecLockRefParams
+    ) -> DecSwaLockOnlyResult:
+        """Release an `inc_window_pin` receipt; the anchor and its window may
+        have been deleted by Full eviction since (their rows parked)."""
+        result = DecSwaLockOnlyResult()
+        window = self.component_of(TREE_WINDOW)
+        uuid = params.get_lock_uuid(window.component_type)
+        cur = node_id
+        freed: list[NodeId] = []
+        while cur in self._parked_windows:
+            parked = self._parked_windows[cur]
+            if parked.pins == 1:
+                del self._parked_windows[cur]
+                if parked.tokens:
+                    self.component_protected_size_[window.component_type] -= (
+                        parked.tokens
+                    )
+                    freed.append(cur)
+            else:
+                self._parked_windows[cur] = parked._replace(pins=parked.pins - 1)
+            if uuid is not None and parked.uuid == uuid:
+                cur = None
+                break
+            cur = parked.parent_id
+        if freed:
+            result.cache_actions.append(
+                FreeParkedWindow(node_ids=freed, component_type=window.component_type)
+            )
+        if cur is not None:
+            node = self.node_by_id(cur)
+            if node is not self.root_node:
+                window.release_component_lock(node=node, params=params, window_pin=True)
+                self._update_evictable_leaf_sets(node)
+        return result
+
+    def _window_pins(self, node: UnifiedTreeNode) -> int:
+        window = self.component_of(TREE_WINDOW)
+        if window is None:
+            return 0
+        return node.component_data[window.component_type].metadata.get("window_pin", 0)
+
+    def _device_locked(self, node: UnifiedTreeNode) -> bool:
+        """Locked against Full eviction: window pins alone do not hold an
+        unbacked node (its window rows park instead, `_park_pinned_window`)."""
+        pins = self._window_pins(node)
+        if not pins or node.backuped or self.is_write_back:
+            return any(cd.lock_ref > 0 for cd in node.component_data)
+        window_ct = self.slot_id(TREE_WINDOW)
+        return any(
+            node.component_data[ct].lock_ref > (pins if ct == window_ct else 0)
+            for ct in self.component_types
+        )
 
     def dec_window_lock_only(
         self,
@@ -2214,14 +2306,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Delete a device leaf that has no host backup, freeing all layers."""
-        self._release_all_component_layers(
-            node,
-            StorageMedium.GPU,
-            tracker,
-            device_frees,
-            host_frees,
-            cache_actions=cache_actions,
-        )
+        if self._window_pins(node):
+            self._park_pinned_window(
+                node, tracker, device_frees, host_frees, cache_actions
+            )
+        else:
+            self._release_all_component_layers(
+                node,
+                StorageMedium.GPU,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions=cache_actions,
+            )
         parent = node.parent
         self._remove_leaf_from_parent(node)
         self._update_evictable_leaf_sets(parent)
@@ -2231,6 +2328,53 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             device_frees=device_frees,
             host_frees=host_frees,
             cache_actions=cache_actions,
+        )
+
+    def _park_pinned_window(
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """Free a window-pinned leaf's layers but its window rows, which stay
+        allocated and counted protected until `dec_window_pin` frees them."""
+        window = self.component_of(TREE_WINDOW)
+        wct = window.component_type
+        cd = node.component_data[wct]
+        tokens = window.reclaimable_value_len(node) if cd.value is not None else 0
+        # Its window value leaves the tree here, not through the eviction.
+        cd.value = None
+        own_frees: dict[ComponentType, list[torch.Tensor]] = defaultdict(list)
+        self._release_all_component_layers(
+            node,
+            StorageMedium.GPU,
+            tracker,
+            own_frees,
+            host_frees,
+            cache_actions=cache_actions,
+        )
+        full = own_frees.pop(BASE_COMPONENT_TYPE, [])
+        if tokens:
+            assert len(full) == 1, (
+                f"pinned node {node.id} freed {len(full)} Full values"
+            )
+            cache_actions.append(
+                ParkPinnedWindow(
+                    node_id=node.id, full_indices=full[0], component_type=wct
+                )
+            )
+        else:
+            own_frees[BASE_COMPONENT_TYPE] = full
+        for ct, frees in own_frees.items():
+            if frees:
+                device_frees.setdefault(ct, []).extend(frees)
+        self._parked_windows[node.id] = _ParkedWindow(
+            parent_id=node.parent.id,
+            pins=cd.lock_ref,
+            uuid=cd.metadata.get("uuid"),
+            tokens=tokens,
         )
 
     def drive_host_eviction(
@@ -2678,7 +2822,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         if node is self.root_node or node.evicted:
             return False
-        if any(cd.lock_ref > 0 for cd in node.component_data):
+        if self._device_locked(node):
             return False
         if any(
             child.component_data[ct].value is not None
@@ -3486,7 +3630,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     E(f"node {nid} {ct} lock_ref={cd.lock_ref}")
                 if cd.host_lock_ref < 0:
                     E(f"node {nid} {ct} host_lock_ref={cd.host_lock_ref}")
-                if ct != FCT and fl < cd.lock_ref:
+                if ct != FCT and fl < cd.lock_ref - cd.metadata.get("window_pin", 0):
                     E(f"node {nid} full_lock={fl} < {ct}_lock={cd.lock_ref}")
                 # Locked tombstones are legal: segment locks count every
                 # node in [start, boundary], data-bearing or not.
@@ -3621,6 +3765,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     f"[Size] {ct} evictable={self.component_evictable_size_[ct]} "
                     f"!= recomputed={evictable}"
                 )
+            if ct == self.slot_id(TREE_WINDOW):
+                protected += sum(p.tokens for p in self._parked_windows.values())
             if self.component_protected_size_[ct] != protected:
                 E(
                     f"[Size] {ct} protected={self.component_protected_size_[ct]} "

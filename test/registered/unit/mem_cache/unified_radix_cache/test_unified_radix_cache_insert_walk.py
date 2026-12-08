@@ -998,6 +998,163 @@ class TestSegmentLockFuzzWithMamba(TestSegmentLockFuzz):
     )
 
 
+class TestWindowPin(SegmentLockProtocolFixtures, CustomTestCase):
+    """`lock_window` pins a node's trailing window alone: Full may evict under
+    it, and its window rows stay put until `unlock_window`."""
+
+    cfg = CacheConfig(
+        components=(ComponentType.FULL, ComponentType.SWA), sliding_window_size=8
+    )
+
+    def _window_tail_tree(self, cache, allocator, seq):
+        """Insert ``seq`` as a finished prefill does: window rows only for the
+        last window, the rest tombstoned."""
+        sw = self.cfg.sliding_window_size
+        value = self._alloc(allocator, len(seq))
+        allocator.free_swa(value[: len(seq) - sw])
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", seq)),
+                value=value,
+                component_evicted_seqlens={ComponentType.SWA: len(seq) - sw},
+            )
+        )
+        leaf = self._match_leaf(cache, seq)
+        self.assertFalse(cache.tree_core.is_root(leaf))
+        return leaf
+
+    def _window_rows(self, cache, leaf):
+        return [
+            node_device_value(cache, n, ComponentType.SWA).clone()
+            for n in self._segment(cache, leaf, self.cfg.sliding_window_size)
+            if node_device_value(cache, n, ComponentType.SWA) is not None
+        ]
+
+    def _state(self, cache, allocator):
+        """What a pin must leave as it found it: sizes, free rows, matches."""
+        return (
+            cache.full_evictable_size(),
+            cache.full_protected_size(),
+            allocator.full_attn_allocator.available_size(),
+            allocator.swa_attn_allocator.available_size(),
+        )
+
+    def test_full_evicts_under_window_pin_and_stops_matching(self):
+        sw = self.cfg.sliding_window_size
+        cache, allocator, _ = build_fixture(self.cfg)
+        self.assertTrue(cache.supports_window_pin())
+        seq = self._make_seq(1, 3 * sw)
+        swa_free = allocator.swa_attn_allocator.available_size()
+        leaf = self._window_tail_tree(cache, allocator, seq)
+        rows = self._window_rows(cache, leaf)
+        self.assertEqual(sum(len(r) for r in rows), sw)
+
+        pin = cache.lock_window(leaf)
+        for n in self._full_path(cache, leaf):
+            self.assertEqual(node_device_lock_ref(cache, n, ComponentType.FULL), 0)
+        for n in self._segment(cache, leaf, sw):
+            self.assertEqual(self._swa_ref(cache, n), 1)
+        cache.sanity_check()
+
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        cache.sanity_check()
+        self.assertEqual(match_prefix(cache, seq).device_prefix_len, 0)
+        self.assertEqual(cache.full_evictable_size(), 0)
+        self.assertEqual(
+            allocator.full_attn_allocator.available_size(), self.cfg.kv_size
+        )
+        # The window rows are neither free nor reachable through Full ids.
+        self.assertEqual(allocator.swa_attn_allocator.available_size(), swa_free - sw)
+
+        cache.unlock_window(pin)
+        cache.sanity_check()
+        self.assertEqual(allocator.swa_attn_allocator.available_size(), swa_free)
+
+    def test_window_pin_keeps_window_from_eviction_and_reuse(self):
+        sw = self.cfg.sliding_window_size
+        cache, allocator, _ = build_fixture(self.cfg)
+        seq = self._make_seq(1, 3 * sw)
+        leaf = self._window_tail_tree(cache, allocator, seq)
+        rows = self._window_rows(cache, leaf)
+        pin = cache.lock_window(leaf)
+        window = allocator.sub_pool_roles()[1][0]
+
+        cache.evict(EvictParams(window_num_tokens={window: len(seq)}))
+        cache.sanity_check()
+        # The same prefix arriving again keeps the pinned rows; its own go back.
+        self._insert(cache, allocator, None, seq)
+        cache.sanity_check()
+        for kept, now in zip(rows, self._window_rows(cache, leaf)):
+            self.assertTrue(torch.equal(kept, now))
+        self.assertEqual(match_prefix(cache, seq).device_prefix_len, len(seq))
+        cache.unlock_window(pin)
+        cache.sanity_check()
+
+    def test_split_and_evicted_window_release_every_part(self):
+        sw = self.cfg.sliding_window_size
+        cache, allocator, _ = build_fixture(self.cfg)
+        swa_free = allocator.swa_attn_allocator.available_size()
+        seq = self._make_seq(1, 3 * sw)
+        leaf = self._window_tail_tree(cache, allocator, seq)
+        pin = cache.lock_window(leaf)
+        # A request diverging inside the pinned window splits its node.
+        self._insert(
+            cache, allocator, None, seq[: -sw // 2] + [10_000 + i for i in range(sw)]
+        )
+        cache.sanity_check()
+        cache.evict(EvictParams(num_tokens=4 * len(seq)))
+        cache.sanity_check()
+        cache.unlock_window(pin)
+        cache.sanity_check()
+        cache.evict(EvictParams(num_tokens=4 * len(seq)))
+        self.assertEqual(allocator.swa_attn_allocator.available_size(), swa_free)
+        self.assertEqual(
+            allocator.full_attn_allocator.available_size(), self.cfg.kv_size
+        )
+
+    def test_after_unlock_behaves_as_never_pinned(self):
+        sw = self.cfg.sliding_window_size
+        window = None
+        states = []
+        for pinned in (False, True):
+            cache, allocator, _ = build_fixture(self.cfg)
+            window = allocator.sub_pool_roles()[1][0]
+            seq = self._make_seq(1, 3 * sw)
+            leaf = self._window_tail_tree(cache, allocator, seq)
+            if pinned:
+                cache.unlock_window(cache.lock_window(leaf))
+            cache.sanity_check()
+            before = (
+                self._state(cache, allocator),
+                match_prefix(cache, seq).device_prefix_len,
+            )
+            cache.evict(EvictParams(window_num_tokens={window: sw}))
+            after_window = (
+                self._state(cache, allocator),
+                match_prefix(cache, seq).device_prefix_len,
+            )
+            cache.evict(EvictParams(num_tokens=len(seq)))
+            after_full = self._state(cache, allocator)
+            cache.sanity_check()
+            states.append((before, after_window, after_full))
+        self.assertEqual(states[0], states[1])
+
+    def test_other_locks_still_hold_full(self):
+        """Only window pins let Full go: a whole lock, or an SWA lock taken
+        through `skip_lock_components`, still holds the node."""
+        sw = self.cfg.sliding_window_size
+        cache, allocator, _ = build_fixture(self.cfg)
+        seq = self._make_seq(1, 3 * sw)
+        leaf = self._window_tail_tree(cache, allocator, seq)
+        pin = cache.lock_window(leaf)
+        swa_only = cache.inc_lock_ref(leaf, skip_lock_components=(ComponentType.FULL,))
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        self.assertEqual(match_prefix(cache, seq).device_prefix_len, len(seq))
+        cache.dec_lock_ref(leaf, swa_only.to_dec_params())
+        cache.unlock_window(pin)
+        cache.sanity_check()
+
+
 class TestStreamingSessionLockLifecycle(
     StreamingSessionLockLifecycleFixtures, CustomTestCase
 ):

@@ -102,6 +102,22 @@ class RecoverSWAWithLockedFull(ComponentAction, frozen=True):
     component_type: ComponentType = ComponentType.SWA
 
 
+class ParkPinnedWindow(ComponentAction, frozen=True):
+    """A Full eviction took a node whose window rows a window pin holds: free
+    its Full rows only and keep its window rows, unbound, until the pin goes."""
+
+    node_id: NodeId
+    full_indices: torch.Tensor
+    component_type: ComponentType = ComponentType.SWA
+
+
+class FreeParkedWindow(ComponentAction, frozen=True):
+    """The last window pin of evicted nodes went: free their parked window rows."""
+
+    node_ids: list[NodeId]
+    component_type: ComponentType = ComponentType.SWA
+
+
 class RecoverEvictedSWA(ComponentAction, frozen=True):
     """Recover evicted SWA on kept Full IDs by moving the incoming SWA mapping,
     leaving Full cleanup and tree publication to the caller."""

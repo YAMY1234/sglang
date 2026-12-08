@@ -2,7 +2,10 @@
 #![allow(unused_variables)]
 
 pub use crate::cache_action::{BackupKV, CacheAction, CacheActions};
-use crate::cache_action::{FreeDeviceKV, FreeDeviceKVFullOnly, UpdatePendingBackupOnNodeSplit};
+use crate::cache_action::{
+    FreeDeviceKV, FreeDeviceKVFullOnly, FreeParkedWindow, ParkPinnedWindow,
+    UpdatePendingBackupOnNodeSplit,
+};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -616,6 +619,16 @@ pub struct EvictionStepResult {
     pub swa_backup_num_tokens: usize,
 }
 
+/// A window-pinned leaf that Full eviction deleted: its window rows stay
+/// allocated (counted protected) until its last pin releases.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParkedWindow {
+    parent_id: NodeId,
+    pins: u32,
+    uuid: Option<i64>,
+    tokens: usize,
+}
+
 /// The radix tree mechanism: owns the tree structure, per-node values, the
 /// per-component LRUs, the size/leaf bookkeeping, and the component drivers,
 /// plus `reset()`.
@@ -694,6 +707,11 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
+    /// Window-only pins per live node (`inc_window_pin`), a subset of its
+    /// window lock_ref; Full may evict under them.
+    pub(crate) window_pins: HashMap<NodeIdx_, u32>,
+    /// Window rows of pinned nodes that Full eviction deleted, by handle.
+    pub(crate) parked_windows: HashMap<NodeId, ParkedWindow>,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1074,6 +1092,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             joint_lru: params.joint_lru.then(JointLRU::default),
             joint_walk: None,
+            window_pins: HashMap::new(),
+            parked_windows: HashMap::new(),
         };
         for component in components {
             tree_core.register_component_(component);
@@ -1104,6 +1124,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.ongoing_insert_walk_state = None;
         // Like the component walks above, a suspended joint walk ends here.
         self.joint_walk = None;
+        self.window_pins.clear();
+        self.parked_windows.clear();
     }
 
     /// Create a keyed, parented node not yet in its parent's child map;
@@ -1222,6 +1244,143 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         self.update_evictable_leaf_sets_(node_idx);
         Ok(())
+    }
+
+    /// One window slot and no host tier: a pinned window's Full may then be
+    /// deleted while its window rows stay.
+    pub fn supports_window_pin(&self) -> bool {
+        let windows = self
+            .components
+            .iter()
+            .filter(|c| c.family() == Family::Window)
+            .count();
+        windows == 1 && !self.enable_hicache
+    }
+
+    /// Lock only the trailing window of `node_id` (no Full, no root path).
+    pub fn inc_window_pin(&mut self, node_id: NodeId) -> Result<IncLockRefResult, NodeAccessError> {
+        assert!(
+            self.supports_window_pin(),
+            "window pins need one window slot, no HiCache"
+        );
+        let node_idx = self.arena.resolve(node_id)?;
+        let window_ct = self.slot_of_family(Family::Window).expect("window slot");
+        let mut skipped = ComponentSet::EMPTY;
+        for component in &self.components {
+            if component.component_type() != window_ct {
+                skipped.insert(component.component_type());
+            }
+        }
+        let result = IncLockRefResult {
+            node_id: Some(self.arena.node(node_idx).id),
+            skipped_lock_components: skipped,
+            ..Default::default()
+        };
+        let window = self.component_by_type_(window_ct);
+        let result = window.acquire_component_lock(self, node_idx, result, false);
+        let uuid = result
+            .component_lock_uuids
+            .get(&(window_ct.idx() as u8))
+            .copied()
+            .flatten();
+        self.walk_window_segment_(node_idx, uuid, |pins| *pins += 1);
+        self.update_evictable_leaf_sets_(node_idx);
+        Ok(result)
+    }
+
+    /// Release an `inc_window_pin` receipt; the anchor and its window may
+    /// have been deleted by Full eviction since (their rows parked).
+    pub fn dec_window_pin(
+        &mut self,
+        node_id: NodeId,
+        params: &DecLockRefParams,
+        cache_actions: &mut CacheActions,
+    ) -> Result<(), NodeAccessError> {
+        let window_ct = self.slot_of_family(Family::Window).expect("window slot");
+        let uuid = params.get_lock_uuid(window_ct.idx() as u8, false);
+        let mut cur = Some(node_id);
+        let mut freed = Vec::new();
+        while let Some(id) = cur {
+            let Some(parked) = self.parked_windows.get_mut(&id) else {
+                break;
+            };
+            parked.pins -= 1;
+            let parked = *parked;
+            if parked.pins == 0 {
+                self.parked_windows.remove(&id);
+                if parked.tokens > 0 {
+                    self.dec_protected_size(window_ct, parked.tokens);
+                    freed.push(id);
+                }
+            }
+            cur = if uuid.is_some() && parked.uuid == uuid {
+                None
+            } else {
+                Some(parked.parent_id)
+            };
+        }
+        if !freed.is_empty() {
+            cache_actions.push(Box::new(FreeParkedWindow { node_ids: freed }));
+        }
+        if let Some(id) = cur {
+            let node_idx = self.arena.resolve(id)?;
+            if !self.arena.node(node_idx).is_root() {
+                self.walk_window_segment_(node_idx, uuid, |pins| {
+                    assert!(*pins > 0, "window pin release hit no pin");
+                    *pins -= 1;
+                });
+                let window = self.component_by_type_(window_ct);
+                window.release_component_lock(self, node_idx, params, false);
+                self.update_evictable_leaf_sets_(node_idx);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply `f` to the window-pin count of every node in [node, uuid boundary],
+    /// the segment the window lock walk counts.
+    fn walk_window_segment_(
+        &mut self,
+        node_idx: NodeIdx_,
+        uuid: Option<i64>,
+        f: impl Fn(&mut u32),
+    ) {
+        let mut cur = node_idx;
+        loop {
+            let node = self.arena.node(cur);
+            if node.is_root() {
+                break;
+            }
+            let parent = node.parent();
+            let boundary = uuid.is_some() && node.swa_uuid == uuid;
+            let pins = self.window_pins.entry(cur).or_insert(0);
+            f(pins);
+            if *pins == 0 {
+                self.window_pins.remove(&cur);
+            }
+            if boundary {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
+    /// Locked against Full eviction: window pins alone do not hold an
+    /// unbacked node (its window rows park instead, `park_pinned_window_`).
+    pub(crate) fn device_locked_(&self, node: &Node<K>) -> bool {
+        let pins = self.window_pins.get(&node.idx).copied().unwrap_or(0);
+        if pins == 0 || node.backuped() || self.is_write_back {
+            return node.is_device_locked();
+        }
+        let window_ct = self.slot_of_family(Family::Window);
+        (0..NUM_COMPONENT_TYPES).any(|i| {
+            let held = if window_ct.is_some_and(|w| w.idx() == i) {
+                pins
+            } else {
+                0
+            };
+            node.values[i].lock_ref > held
+        })
     }
 
     /// A receipt releases only the node its acquire returned; a mispaired or
@@ -2530,6 +2689,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let component = Arc::clone(&self.components[i]);
             component.redistribute_on_node_split(self, new_node_id, child_id);
         }
+        if let Some(&pins) = self.window_pins.get(&child_id) {
+            self.window_pins.insert(new_node_id, pins);
+        }
         let replaced = self
             .arena
             .insert_child_edge(parent_id, parent_map_key, new_node_id);
@@ -3296,14 +3458,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
-        self.release_all_component_layers_(
-            node_id,
-            StorageMedium::Gpu,
-            tracker,
-            device_frees,
-            host_frees,
-            cache_actions,
-        );
+        if self.window_pins.contains_key(&node_id) {
+            self.park_pinned_window_(node_id, tracker, device_frees, host_frees, cache_actions);
+        } else {
+            self.release_all_component_layers_(
+                node_id,
+                StorageMedium::Gpu,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+        }
         let parent = self.arena.node(node_id).parent();
         self.remove_leaf_from_parent_(node_id);
         self.update_evictable_leaf_sets_(parent);
@@ -3314,6 +3480,61 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_frees,
             cache_actions,
         );
+    }
+
+    /// Free a window-pinned leaf's layers but its window rows, which stay
+    /// allocated and counted protected until `dec_window_pin` frees them.
+    fn park_pinned_window_(
+        &mut self,
+        node_id: NodeIdx_,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        let window_ct = self.slot_of_family(Family::Window).expect("window slot");
+        let tokens = self.component_reclaimable_value_len_(node_id, window_ct);
+        // Its window value leaves the tree here, not through the eviction.
+        if self.arena.node(node_id).has_device_value(window_ct) {
+            let _ = self.arena.node_mut(node_id).take_device_value(window_ct);
+        }
+        let mut own_frees = HashMap::new();
+        self.release_all_component_layers_(
+            node_id,
+            StorageMedium::Gpu,
+            tracker,
+            &mut own_frees,
+            host_frees,
+            cache_actions,
+        );
+        let mut full = own_frees.remove(&BASE_COMPONENT_TYPE).unwrap_or_default();
+        let node = self.arena.node(node_id);
+        let handle = node.id;
+        if tokens > 0 {
+            assert!(
+                full.len() == 1,
+                "pinned node {handle} freed {} Full values",
+                full.len()
+            );
+            cache_actions.push(Box::new(ParkPinnedWindow {
+                node_id: handle,
+                full_indices: full.pop().unwrap(),
+            }));
+        } else if !full.is_empty() {
+            own_frees.insert(BASE_COMPONENT_TYPE, full);
+        }
+        for (ct, frees) in own_frees {
+            if !frees.is_empty() {
+                device_frees.entry(ct).or_default().extend(frees);
+            }
+        }
+        let parked = ParkedWindow {
+            parent_id: self.arena.node(node.parent()).id,
+            pins: self.window_pins.remove(&node_id).unwrap_or(0),
+            uuid: node.swa_uuid,
+            tokens,
+        };
+        self.parked_windows.insert(handle, parked);
     }
 
     /// Evict a component's host-side resources.
@@ -3822,7 +4043,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if node.is_root() || node.evicted() {
             return false;
         }
-        if node.is_device_locked() {
+        if self.device_locked_(node) {
             return false;
         }
         if node.is_load_back_pending() {
@@ -5753,7 +5974,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             for i in 0..self.components.len() {
                 let ct = self.components[i].component_type();
                 let device_state = &node.values[ct.idx()];
-                if ct != BASE_COMPONENT_TYPE && full_lock < device_state.lock_ref {
+                let pins = self.window_pins.get(&node_id).copied().unwrap_or(0);
+                let pins = if Some(ct) == self.slot_of_family(Family::Window) {
+                    pins
+                } else {
+                    0
+                };
+                if ct != BASE_COMPONENT_TYPE && full_lock + pins < device_state.lock_ref {
                     errors.push(format!(
                         "node {node_id} full_lock={full_lock} < {ct:?}_lock={}",
                         device_state.lock_ref
@@ -5949,6 +6176,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 } else {
                     evictable += tokens;
                 }
+            }
+            if Some(ct) == self.slot_of_family(Family::Window) {
+                protected += self
+                    .parked_windows
+                    .values()
+                    .map(|p| p.tokens)
+                    .sum::<usize>();
             }
             let recorded = self.component_state(ct);
             if recorded.evictable_size != evictable {
@@ -6210,7 +6444,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn inspect_is_device_leaf(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         let node = self.arena.node(node_id);
-        if node.is_root() || node.evicted() || node.is_device_locked() {
+        if node.is_root() || node.evicted() || self.device_locked_(node) {
             return Ok(false);
         }
         Ok(!node

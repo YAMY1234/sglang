@@ -1261,6 +1261,41 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// Whether `inc_window_pin` is available on this tree.
+            fn supports_window_pin(&self, py: Python<'_>) -> bool {
+                self.core_attached(py).supports_window_pin()
+            }
+
+            /// Pin only a node's trailing window; Full may evict under it.
+            fn inc_window_pin(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<IncLockRefResultBinding> {
+                let result = py
+                    .detach(|| self.core().inc_window_pin(node_id))
+                    .map_err(node_access_error)?;
+                Ok(IncLockRefResultBinding::from_result(result))
+            }
+
+            /// Release an `inc_window_pin` receipt; returns its cache actions.
+            fn dec_window_pin(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                params: &DecLockRefParamsBinding,
+            ) -> PyResult<Py<PyList>> {
+                let params = params.to_dec_lock_ref_params()?;
+                let cache_actions = py
+                    .detach(|| {
+                        let mut cache_actions = Vec::new();
+                        self.core().dec_window_pin(node_id, &params, &mut cache_actions)?;
+                        Ok(cache_actions)
+                    })
+                    .map_err(node_access_error)?;
+                cache_actions_to_py(py, cache_actions)
+            }
+
             /// Decrease the reference count on a node's component locks.
             fn dec_lock_ref(
                 &self,
@@ -2913,6 +2948,30 @@ macro_rules! tree_core_binding {
             /// Release a FULL-only root-path pin.
             fn dec_full_pin(&self, py: Python<'_>, node_id: NodeId) -> PyResult<()> {
                 catch_native_panic(|| self.inner.dec_full_pin(py, node_id))
+            }
+
+            /// Whether `inc_window_pin` is available on this tree.
+            fn supports_window_pin(&self, py: Python<'_>) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.supports_window_pin(py)))
+            }
+
+            /// Pin only a node's trailing window; Full may evict under it.
+            fn inc_window_pin(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<IncLockRefResultBinding> {
+                catch_native_panic(|| self.inner.inc_window_pin(py, node_id))
+            }
+
+            /// Release an `inc_window_pin` receipt; returns its cache actions.
+            fn dec_window_pin(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                params: &DecLockRefParamsBinding,
+            ) -> PyResult<Py<PyList>> {
+                catch_native_panic(|| self.inner.dec_window_pin(py, node_id, params))
             }
 
             /// Decrease the reference count on a node's component locks. The

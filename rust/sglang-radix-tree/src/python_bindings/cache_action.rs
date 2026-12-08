@@ -3,8 +3,8 @@
 use super::*;
 use crate::cache_action::{
     BackupKV, FreeComponentDeviceSlot, FreeComponentHostSlot, FreeDeviceKV, FreeDeviceKVFullOnly,
-    MambaEvictExcessPathStates, RebuildFullToSwaMapping, RecoverSwaWithLockedFull, SwaRebuild,
-    UpdatePendingBackupOnNodeSplit,
+    FreeParkedWindow, MambaEvictExcessPathStates, ParkPinnedWindow, RebuildFullToSwaMapping,
+    RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
 };
 
 impl FreeDeviceKV {
@@ -93,5 +93,19 @@ impl SwaRebuild {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
         (tag, self.node_id, PyTensor(self.source_value)).into_py_any(py)
+    }
+}
+
+impl ParkPinnedWindow {
+    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tag = self.tag();
+        (tag, self.node_id, PyTensor(self.full_indices)).into_py_any(py)
+    }
+}
+
+impl FreeParkedWindow {
+    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tag = self.tag();
+        (tag, self.node_ids).into_py_any(py)
     }
 }

@@ -45,7 +45,9 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentHostSlot,
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
+    FreeParkedWindow,
     MambaEvictExcessPathStates,
+    ParkPinnedWindow,
     RebuildFullToSWAMapping,
     RecoverSWAWithLockedFull,
     SWARebuild,
@@ -248,6 +250,12 @@ def _cache_action_from_tagged(action: tuple, ids: _CoreIds) -> CacheAction:
         return SWARebuild(
             node_id=action[1], source_value=action[2], component_type=ids.window
         )
+    if tag == "park_pinned_window":
+        return ParkPinnedWindow(
+            node_id=action[1], full_indices=action[2], component_type=ids.window
+        )
+    if tag == "free_parked_window":
+        return FreeParkedWindow(node_ids=list(action[1]), component_type=ids.window)
     raise ValueError(f"unknown cache action tag: {tag}")
 
 
@@ -957,6 +965,23 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def dec_full_pin(self, node_id: NodeId) -> None:
         self._binding.dec_full_pin(node_id)
+
+    def supports_window_pin(self) -> bool:
+        return self._binding.supports_window_pin()
+
+    def inc_window_pin(self, node_id: NodeId) -> IncLockRefResult:
+        result = self._binding.inc_window_pin(node_id)
+        return _inc_lock_ref_result_from_binding(result, self._ids)
+
+    def dec_window_pin(
+        self, node_id: NodeId, params: DecLockRefParams
+    ) -> DecSwaLockOnlyResult:
+        result = DecSwaLockOnlyResult()
+        actions = self._binding.dec_window_pin(
+            node_id, _dec_lock_ref_params_to_binding(self._bindings, params, self._ids)
+        )
+        result.cache_actions.extend(self._cache_actions_from_tagged(actions))
+        return result
 
     @property
     def empty_match_result(self) -> MatchResult:

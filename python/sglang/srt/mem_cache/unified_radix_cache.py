@@ -1558,6 +1558,32 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_eviction_result(result)
         lock.swa_released = True
 
+    def supports_window_pin(self) -> bool:
+        """Whether `lock_window` can pin a window apart from its Full path."""
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+        return (
+            not self.disable
+            and self.tree_core.supports_window_pin()
+            and isinstance(self.kv_storage(), StaticKVStorage)
+        )
+
+    def lock_window(self, node_id: NodeId) -> Optional[TreeLock]:
+        """Pin the trailing window of ``node_id`` against eviction and reuse,
+        without its Full path: Full may evict under it (the node then stops
+        matching; its window rows stay until `unlock_window`)."""
+        if is_virtual_node(node_id):
+            return None
+        result = self.tree_core.inc_window_pin(node_id)
+        return TreeLock(node_id, result.to_dec_params())
+
+    def unlock_window(self, lock: Optional[TreeLock]) -> None:
+        if lock is None:
+            return
+        self._apply_eviction_result(
+            self.tree_core.dec_window_pin(lock.node, lock.receipt)
+        )
+
     def release_swa_prefix_lock(self, req: Req) -> None:
         """The request's window has moved past its prefix: leave the prefix's
         SWA evictable. A session turn releases its slot's lock, once per session."""

@@ -130,6 +130,20 @@ pub struct SwaRebuild {
     pub source_value: Tensor,
 }
 
+/// Full eviction deleted a window-pinned node: free its Full rows only and keep
+/// its window rows, unbound, until the pin goes.
+#[derive(Debug)]
+pub struct ParkPinnedWindow {
+    pub node_id: NodeId,
+    pub full_indices: Tensor,
+}
+
+/// The last window pin of evicted nodes went: free their parked window rows.
+#[derive(Debug)]
+pub struct FreeParkedWindow {
+    pub node_ids: Vec<NodeId>,
+}
+
 /// A device->host backup work item for the cache to execute.
 #[derive(Default, Debug)]
 pub struct BackupKV {
@@ -157,3 +171,5 @@ self::impl_cache_action!(FreeComponentHostSlot, "free_component_host_slot");
 self::impl_cache_action!(RebuildFullToSwaMapping, "rebuild_full_to_swa_mapping");
 self::impl_cache_action!(RecoverSwaWithLockedFull, "recover_swa_with_locked_full");
 self::impl_cache_action!(SwaRebuild, "swa_rebuild");
+self::impl_cache_action!(ParkPinnedWindow, "park_pinned_window");
+self::impl_cache_action!(FreeParkedWindow, "free_parked_window");

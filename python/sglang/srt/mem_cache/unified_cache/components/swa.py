@@ -25,6 +25,8 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
     FreeDeviceKVFullOnly,
+    FreeParkedWindow,
+    ParkPinnedWindow,
     RebuildFullToSWAMapping,
     RecoverEvictedSWA,
     RecoverSWAWithLockedFull,
@@ -111,6 +113,8 @@ class SWAComponent(TreeComponent):
         self._swa_kv_pool_host = None
         # The running device-eviction walk's leaf-collapse mode.
         self._evict_device_collapse_leaves = True
+        # Window rows of Full-evicted, window-pinned nodes, by node id (unbound).
+        self._parked_rows: dict[NodeId, torch.Tensor] = {}
 
     component_type = ComponentType.SWA
     pool_name = PoolName.SWA
@@ -172,6 +176,8 @@ class SWAComponent(TreeComponent):
     def reset_session_state(self) -> None:
         super().reset_session_state()
         self._session_leaf_covered_len = {}
+        # A cache reset drops the tree with its pins; the pool goes with it.
+        self._parked_rows = {}
 
     def _walk_session_coverage(
         self,
@@ -627,6 +633,9 @@ class SWAComponent(TreeComponent):
             self.component_type
         ].session_ref = child.component_data[self.component_type].session_ref
         assert new_parent.component_data[self.component_type].session_ids is None
+        pins = child.component_data[self.component_type].metadata.get("window_pin", 0)
+        if pins:
+            new_parent.component_data[self.component_type].metadata["window_pin"] = pins
 
         child_swa_value = child.component_data[self.component_type].value
         if child_swa_value is not None:
@@ -858,8 +867,12 @@ class SWAComponent(TreeComponent):
         node: UnifiedTreeNode,
         result: IncLockRefResult,
         lock_host: bool = False,
+        window_pin: bool = False,
     ) -> IncLockRefResult:
         """Lock the contiguous segment covering the trailing window.
+
+        ``window_pin``: the lock holds only this window (`inc_window_pin`);
+        each segment node also counts it, so Full may evict under it.
 
         Every node in [node, boundary] is counted, tombstones included, so
         the paired release decrements the same contiguous segment with no
@@ -898,6 +911,8 @@ class SWAComponent(TreeComponent):
                 comp.host_lock_ref = ref + 1
             else:
                 comp.lock_ref = ref + 1
+            if window_pin:
+                comp.metadata["window_pin"] = comp.metadata.get("window_pin", 0) + 1
             covered += len(cur.key)
             if covered >= sliding_window_size:
                 if comp.metadata.get(uuid_key) is None:
@@ -913,6 +928,7 @@ class SWAComponent(TreeComponent):
         node: UnifiedTreeNode,
         params: DecLockRefParams,
         lock_host: bool = False,
+        window_pin: bool = False,
     ) -> None:
         ct = self.component_type
         root = self.tree_core.root_node
@@ -947,6 +963,13 @@ class SWAComponent(TreeComponent):
                 comp.host_lock_ref = ref - 1
             else:
                 comp.lock_ref = ref - 1
+            if window_pin:
+                pins = comp.metadata.get("window_pin", 0)
+                assert pins > 0, f"window pin release hit no pin on node {cur.id}"
+                if pins == 1:
+                    del comp.metadata["window_pin"]
+                else:
+                    comp.metadata["window_pin"] = pins - 1
             if ref == 1:
                 # This may have been the last lock holding the node out of
                 # the evictable-leaf sets; refresh it here rather than rely
@@ -1560,6 +1583,18 @@ class SWAComponent(TreeComponent):
             return
         if isinstance(action, RecoverEvictedSWA):
             self._set_swa(action.kept_full, action.incoming_full)
+            return
+        if isinstance(action, ParkPinnedWindow):
+            # Unbind the window rows from the Full ids before those go back.
+            self._parked_rows[action.node_id] = storage.window_ids(
+                sub_pool, action.full_indices
+            )
+            storage.unbind_window(sub_pool, action.full_indices)
+            storage.free_owner_rows(action.full_indices)
+            return
+        if isinstance(action, FreeParkedWindow):
+            for node_id in action.node_ids:
+                storage.release_taken(sub_pool, self._parked_rows.pop(node_id))
             return
         if isinstance(action, RecoverSWAWithLockedFull):
             # Keep the locked full; hand the node the INCOMING ids' swa pages,
