@@ -496,6 +496,31 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert not hit_tokens or hit_tokens // 2 in leased
                 assert reduced == reduced_sizes
 
+    def test_prefetch_linker_without_linker_config_reads_hicache_extra_config(self):
+        """A prefetch linker attached without --unified-cache-external-linker-config takes its timeouts from the HiCache storage config, not from json.dumps(None)."""
+        cfg = CacheConfig(
+            page_size=2,
+            components=(ComponentType.FULL,),
+            kv_size=32,
+            num_layers=2,
+            full_attention_layer_ids=(0,),
+        )
+        for extra, base in ((None, 1), ('{"prefetch_timeout_base": 3}', 3)):
+            with self.subTest(extra=extra):
+                with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
+                    cache, _, _ = build_fixture(cfg, tree_core_backend="python")
+                backend = _FakeLinker()
+                backend.load_mode = "prefetch"
+                backend.prefetch_policy = "timeout"
+                with get_context().override_server_args(
+                    unified_cache_external_linker_config=None,
+                    hicache_storage_backend_extra_config=extra,
+                ):
+                    cache.init_cache_linker(backend)
+                self.addCleanup(cache.linker.close)
+                assert cache.prefetch_timeout_base == base
+                assert cache.prefetch_timeout_per_page == 2 / 1024 * 0.25
+
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
             with self.subTest(mamba=mamba):
