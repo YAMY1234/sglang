@@ -209,6 +209,7 @@ class HcUpGateMeanKernel:
         num_n_stage: int = 2,
         fp4: bool = False,
         wide: bool = False,
+        release_early: bool = False,
     ):
         assert block_h in (32, 64) and hidden % block_h == 0 and rank % 64 == 0
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
@@ -217,6 +218,9 @@ class HcUpGateMeanKernel:
         # `wide`: eight epilogue warps; warps w and w + 4 read the same TMEM lane quarter and
         # take the two 16-column halves of each stream's `block_h` columns.
         self.wide = wide
+        # L48: release the next launch (a mid_rows GEMM that streams its weight before its wait) at the reads'
+        # griddepcontrol.wait, TRT-LLM's `release_early`.
+        self.release_early = release_early
         self.acc_dtype = cutlass.Float32
         self.io_dtype = cutlass.BFloat16
         self.mma_tiler = (128, hc * block_h, 1)
@@ -540,6 +544,8 @@ class HcUpGateMeanKernel:
                     tma_bar_ptr=handle.barrier,
                 )
                 pre.append(handle)
+            if cutlass.const_expr(self.release_early):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = pre[kk]
@@ -593,6 +599,8 @@ class HcUpGateMeanKernel:
             ab_producer.tail()
 
         if warp_idx == self.nrm_warp_id:
+            if cutlass.const_expr(self.release_early):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.arch.griddepcontrol_wait()
             halves = self.bh // self.epi_cols
             col_blocks = self.hidden // self.epi_cols
@@ -806,15 +814,15 @@ _COMPILED: dict = {}
 
 
 def _launcher(
-    block_h: int, hc: int, hidden: int, rank: int, ptrs, fp4: bool = False, wide: bool = False
+    block_h: int, hc: int, hidden: int, rank: int, ptrs, fp4: bool = False, wide: bool = False, release_early: bool = False
 ):
     """Compile once per static configuration; later calls reuse the TVM-FFI entry,
     which launches on the caller's current stream (graph-capturable). `ptrs` is
     `(low, up, normed, mixed tensor, xq, sf, gs)`."""
-    key = (block_h, hc, hidden, rank, fp4, wide)
+    key = (block_h, hc, hidden, rank, fp4, wide, release_early)
     fn = _COMPILED.get(key)
     if fn is None:
-        kern = HcUpGateMeanKernel(block_h, hc, hidden, rank, fp4=fp4, wide=wide)
+        kern = HcUpGateMeanKernel(block_h, hc, hidden, rank, fp4=fp4, wide=wide, release_early=release_early)
         cptrs = [
             make_ptr(cutlass.BFloat16, p, cute.AddressSpace.gmem, assumed_align=16)
             for p in ptrs[:3]
@@ -846,6 +854,7 @@ def hc_up_gate_mean(
     hc_count: int,
     block_h: int,
     wide: bool = False,
+    release_early: bool = False,
 ) -> torch.Tensor:
     """Launch the fused kernel; `up` is the `[R, C*H]` transposed view of the
     `[C*H, R]` up weight, as `cublas_mm(low, up)` takes it."""
@@ -856,7 +865,7 @@ def hc_up_gate_mean(
         ptrs = (low.data_ptr(), up.data_ptr(), normed.data_ptr())
         # The NVFP4 pointers are never read without `fp4`.
         unused = (mixed.data_ptr(),) * 3
-        _launcher(block_h, hc_count, hidden, rank, (*ptrs, mixed, *unused), wide=wide)(
+        _launcher(block_h, hc_count, hidden, rank, (*ptrs, mixed, *unused), wide=wide, release_early=release_early)(
             rows, *ptrs, mixed, *unused
         )
     return mixed
@@ -893,6 +902,6 @@ _BLOCK_H = 32
 
 
 
-def up_gate_mean(low, w_up, normed, hc_count, block_h=_BLOCK_H, wide=False):
+def up_gate_mean(low, w_up, normed, hc_count, block_h=_BLOCK_H, wide=False, release_early=False):
     """low [T, R] contiguous, w_up the [C*H, R] row-major up weight, normed [T, C*H]."""
-    return hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, wide)
+    return hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, wide, release_early)

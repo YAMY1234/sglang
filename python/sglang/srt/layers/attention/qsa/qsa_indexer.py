@@ -22,6 +22,8 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
 )
 from sglang.srt.layers.attention.qsa import verify_topk
+import os as _l38_os
+_L38_TRT_TOPK = _l38_os.environ.get("SGLANG_L38_TRT_TOPK", "0") == "1"
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
     _positive_env_int,
@@ -1040,12 +1042,17 @@ class QSAIndexer(MultiPlatformOp):
                 else:
                     from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-                block_indices = fast_topk(
-                    logits,
-                    compressed_lengths.to(torch.int32),
-                    topk=self.block_topk,
-                    row_starts=None,
-                )
+                block_indices = None
+                if _L38_TRT_TOPK and not use_mk:  # L38: TRT qsa_topk_expand_cluster (same block set, 120/120 rows in mb)
+                    from l38_topk import topk as _l38_topk
+                    block_indices = _l38_topk(logits, compressed_lengths, self.block_topk)
+                if block_indices is None:
+                    block_indices = fast_topk(
+                        logits,
+                        compressed_lengths.to(torch.int32),
+                        topk=self.block_topk,
+                        row_starts=None,
+                    )
             if _qsa_env_flag("SGLANG_QSA_SHADOW_CHECK", "0"):
                 _qsa_shadow_check(
                     q,

@@ -293,6 +293,7 @@ def hc_mix_wide_gate(
     w_up_permuted_padded: torch.Tensor,
     hc_count: int,
     hidden_size: int,
+    release: bool = False,
 ):
     """hc_mix_wide whose down GEMM also emits the 4 block-inject gate logits (x @ w_inject.T / 4, bf16) in the
     columns after the low-rank ones. Returns (mixed [rows, hidden], gate_logits [rows, 4])."""
@@ -314,8 +315,9 @@ def hc_mix_wide_gate(
     run_splitk_dense_silu_mask(
         x, w_cat.T, mask, t[:, :n], True, down, 1.0 / hc_count, max_m=WIDE_MAX_ROWS
     )
+    _log_release(release, "triton", rows)
     mixed = hc_up_gate(
-        t, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True
+        t, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release
     )
     return mixed, t[:, lowrank:n]
 
@@ -390,7 +392,16 @@ _tc_tiles = None
 _L42_UP_TRT = os.environ.get("SGLANG_Q38_L42_UP", "trt") == "trt"
 
 
-def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=None):
+_release_logged = set()
+
+
+def _log_release(release, kind, rows):
+    if release and kind not in _release_logged:
+        _release_logged.add(kind)
+        print(f"L48_RELEASE_ENGAGED up={kind} rows={rows}", flush=True)
+
+
+def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=None, release=False):
     """hc_mix_wide_gate's contract via the TC first GEMM: (mixed [rows, hidden], gate logits [rows, hc]).
     With ``w_up`` (the [C*H, R] up weight, unpermuted) and SGLANG_Q38_L42_UP=trt (default) the second half is
     TRT-LLM's tcgen05 up GEMM + gated mean (logits not rounded to bf16 before the sigmoid); else our Triton one."""
@@ -407,7 +418,9 @@ def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=N
     if w_up is not None and _L42_UP_TRT:
         from l42_hc.up_gate_mean import up_gate_mean
 
-        return up_gate_mean(low, w_up, x, hc_count), gate
+        _log_release(release, "trt", rows)
+        return up_gate_mean(low, w_up, x, hc_count, release_early=release), gate
     _, up = _get_wide_tactics(min(rows, WIDE_MAX_ROWS), w_cat.shape[0], x.shape[1])
-    mixed = hc_up_gate(low, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True)
+    _log_release(release, "triton", rows)
+    mixed = hc_up_gate(low, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release)
     return mixed, gate

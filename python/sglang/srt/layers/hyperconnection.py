@@ -1054,6 +1054,7 @@ class GatedResidual(HyperConnectionBase):
         hyper_input: torch.Tensor,
         normalized_input: Optional[torch.Tensor] = None,
         partials: Optional[torch.Tensor] = None,
+        release: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """Mix the streams down for a block; return it and the write-back state.
 
@@ -1119,12 +1120,12 @@ class GatedResidual(HyperConnectionBase):
                     print(f"L42_TC_ENGAGED mix rows={hyper_input_normed.shape[0]}", flush=True)
                 mixed_input, gate = hc_mix_tc_gate(
                     hyper_input_normed, w_cat, self._mix_up_weight_padded,
-                    self.hc_count, self.hidden_size, w_up=self.input_mix_weight_up.weight,
+                    self.hc_count, self.hidden_size, w_up=self.input_mix_weight_up.weight, release=release,
                 )
             else:
                 mixed_input, gate = hc_mix_wide_gate(
                     hyper_input_normed, w_cat, mask, self._mix_up_weight_padded,
-                    self.hc_count, self.hidden_size,
+                    self.hc_count, self.hidden_size, release=release,
                 )
             return mixed_input.to(self.params_dtype), (hyper_input, hyper_input_normed, gate)
         # First/PLE/MTP-entry reads have no prepared gate from a predecessor.
