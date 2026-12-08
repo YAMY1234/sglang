@@ -25,6 +25,7 @@ Prefetch publishes complete KV before admission and recomputes failed reads.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -54,7 +55,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
-from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.mem_cache.utils import get_storage_hash_str, hash_str_to_int64
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -67,8 +68,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
-# PP prefill: key of the linker prefetch consensus riding the transfer consensus.
-PP_LINKER_PREFETCH_KEY = "__pp_linker_prefetch__"
+
+class PPPrefetchConsensus(dict):
+    """PP prefill: a transfer consensus ``{rid: failed}`` that carries the
+    linker prefetch round in ``prefetch``, outside the rid mapping."""
+
+    def __init__(self, transferred, prefetch):
+        super().__init__(transferred)
+        self.prefetch = prefetch
+
+
+# PP prefill votes: (seq, ident, kind, landed, end); kind is one of these.
+PP_VOTE_STOPPED = 0  # this rank's read stopped: landed or not, prefix end
+PP_VOTE_CANCEL = 1  # this stage ended the prefetch (released, superseded)
+
+
+def _rid_hash(rid: str) -> int:
+    digest = hashlib.blake2b(rid.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=True)
+
+
+def _prefetch_digest(hashes: list[str]) -> int:
+    """The tokens a prefetch restores: the store's chained hash of its lookup
+    key's last page covers every token id (and namespace) up to that page."""
+    return hash_str_to_int64(hashes[-1])
+
 
 _EXTERNAL_LINKER_SUPPORTED_COMPONENTS = frozenset(
     {
@@ -284,6 +308,13 @@ class _ExternalCachePrefetch:
     seq: int = 0
     declined: bool = False
     miss: bool = False
+    # PP: (rid hash, attempt, try, key digest), the same on every stage; this
+    # stage's reason to end it, voted to stage 0 (only stage 0 decides, and
+    # sets discard); this rank's stopped vote sent; creation time.
+    ident: tuple[int, int, int, int] = (0, 0, 0, 0)
+    cancel: Optional[str] = None
+    voted_stop: bool = False
+    created_t: float = 0.0
     # Stage 0 wall-clock trace: first blocked admission poll, own read stopped.
     blocked_t: float | None = None
     read_done_t: float | None = None
@@ -300,6 +331,9 @@ class _PendingOffload(NamedTuple):
 
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
+
+    # PP prefill: a prefetch still out this long after it was posted fail-stops.
+    PP_STALL_S = 300.0
 
     def __init__(
         self,
@@ -340,6 +374,18 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
         self.next_prefetch_seq = 0
+        # PP prefill (see pp_prefetch_round): prefetches a newer try of their
+        # request replaced, by seq, until freed; stage 0's votes of stages
+        # k >= 1 by seq, and those received since its last round; a stage's
+        # votes not yet sent; stage 0's round number.
+        self.pp_replaced: dict[
+            int, tuple[CacheRequestHandle, _ExternalCachePrefetch]
+        ] = {}
+        self.pp_stage_votes: dict[int, dict[int, tuple[int, int, int]]] = {}
+        self.pp_inbox: list[tuple[int, tuple]] = []
+        self.pp_outbox: list[tuple] = []
+        self.pp_round = 0
+        self.prefetch_late_votes = 0
         # Stage 0 traces each prefetch's admission wait (LINKER_PREFETCH_* lines).
         self.trace_prefetch = self.load_mode == "prefetch" and cache.pp_rank == 0
         self.prefetch_discard_after_landed = 0
@@ -424,19 +470,38 @@ class UnifiedCacheLinkerWrapper:
             ),
         )
 
-    def prefetch(self, req: Req) -> None:
-        """Stage a queued request; publish only after all ranks succeed."""
+    def prefetch(self, req: Req) -> bool:
+        """Stage a queued request; publish only after all ranks succeed.
+
+        True when this rank now has a posted, undecided read for the request
+        (this call's or an earlier one's); False when none is outstanding (a
+        miss, a declined read, or nothing to read). PP: a later call replaces
+        a decided prefetch or an undecided miss with a new try (new seq); the
+        stages make the same calls, so they replace alike.
+        """
         if self.load_mode != "prefetch":
-            return
+            return False
         request = req.cache_request_handle
         for previous in self.prefetches:
             if previous.rid == request.rid and previous != request:
                 self._cancel_prefetch(previous, "superseded")
-        if self.cache.disable or request in self.prefetches:
-            return
+        if self.cache.disable:
+            return False
+        tries = 0
+        old = self.prefetches.get(request)
+        if old is not None:
+            if self.cache.pp_size == 1 or not (
+                old.discard or (old.miss and old.future is None)
+            ):
+                return old.future is not None and not (
+                    old.declined or old.discard or old.cancel
+                )
+            self._cancel_prefetch(request, "superseded")
+            self.pp_replaced[old.seq] = (request, self.prefetches.pop(request))
+            tries = old.ident[2] + 1
         req.init_next_round_input(self.cache, cow_mamba=False)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
-            return
+            return False
         page = self.cache.page_size
         key = RadixKey(
             req.full_untruncated_fill_ids,
@@ -448,14 +513,14 @@ class UnifiedCacheLinkerWrapper:
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
-            return
+            return False
         hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
             for c in self._components
         ]
         if any(t is None for t in lookups):
-            return
+            return False
         try:
             # TODO: Run storage lookup asynchronously to avoid blocking scheduling.
             restorable = self.cache_linker.lookup(req.rid, lookups)
@@ -468,7 +533,7 @@ class UnifiedCacheLinkerWrapper:
         # PP: each stage asks its own store, so only the request and the tree
         # (the same on every stage) decide which prefetches exist.
         if not pages and self.cache.pp_size == 1:
-            return
+            return False
         end = start + pages * page
         state = _ExternalCachePrefetch(
             key[:end],
@@ -481,10 +546,18 @@ class UnifiedCacheLinkerWrapper:
             declined=not pages,
             miss=not pages,
         )
+        if self.cache.pp_size > 1:
+            state.ident = (
+                _rid_hash(request.rid),
+                request.attempt_id,
+                tries,
+                _prefetch_digest(hashes),
+            )
+            state.created_t = time.perf_counter()
         self.next_prefetch_seq += 1
         self.prefetches[request] = state
         if not pages:
-            return
+            return False
         try:
             for component in self._components:
                 transfer = component.build_external_linker_transfer(
@@ -508,9 +581,11 @@ class UnifiedCacheLinkerWrapper:
                 state.declined = True
                 if state.future is not None:
                     state.future.cancel()
-                return
+                return False
             self._cancel_prefetch(request, "declined")
             self.check_prefetch_events()
+            return False
+        return True
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
@@ -520,8 +595,9 @@ class UnifiedCacheLinkerWrapper:
         if policy == "wait_complete":
             self._trace_blocked(request, state)
             return False
-        if policy == "timeout" and self.cache.pp_size > 1:
-            # Stage 0's clock decides; pp_prefetch_votes discards on every stage.
+        if self.cache.pp_size > 1:
+            # Only stage 0's decision ends the wait, on every stage in the same
+            # round (pp_prefetch_round); its clock times it (best_effort: 0 s).
             if state.wait_started is None:
                 state.wait_started = time.perf_counter()
             self._trace_blocked(request, state)
@@ -547,12 +623,22 @@ class UnifiedCacheLinkerWrapper:
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str) -> None:
         state = self.prefetches.get(request)
-        if state is not None:
+        if state is None:
+            return
+        if self.cache.pp_size > 1 and reason != "reset":
+            # PP: a vote to stage 0, which alone decides (pp_prefetch_round).
+            if state.cancel is None and not state.discard:
+                state.cancel = reason
+                if self.cache.pp_rank > 0:
+                    self.pp_outbox.append(
+                        (state.seq, state.ident, PP_VOTE_CANCEL, 0, 0)
+                    )
+        else:
             if not state.discard:
                 self._trace_end(request, state, "discarded", reason)
             state.discard = True
-            if state.future is not None:
-                state.future.cancel()
+        if state.future is not None:
+            state.future.cancel()
 
     @staticmethod
     def _read_state(state: _ExternalCachePrefetch) -> str:
@@ -603,19 +689,21 @@ class UnifiedCacheLinkerWrapper:
             reason=reason,
             blocked_t=state.blocked_t and round(state.blocked_t, 3),
             read_done_t=state.read_done_t and round(state.read_done_t, 3),
+            prefetch_late_votes=self.prefetch_late_votes,
         )
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
+        replaced = (state for _, state in self.pp_replaced.values())
         return sum(
             len(transfer.device_indices)
-            for state in self.prefetches.values()
+            for state in (*self.prefetches.values(), *replaced)
             for _, transfer in state.component_transfers
             if transfer.name == pool and transfer.device_indices is not None
         )
 
     def check_prefetch_events(self) -> None:
-        # Under PP the stages finish prefetches together: finish_pp_prefetches.
+        # Under PP stage 0 decides for every stage: pp_prefetch_round.
         if not self.prefetches or self.cache.pp_size > 1:
             return
         pending = list(self.prefetches)
@@ -643,103 +731,223 @@ class UnifiedCacheLinkerWrapper:
         self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
         return verdicts.tolist()
 
-    def pp_prefetch_votes(self, upstream):
-        """PP prefill, every stage at the same loop point (the transfer
-        consensus): fold this stage's finished prefetches into the consensus
-        of the stages before it (``None`` on stage 0) and return it.
+    def pp_prefetch_round(self, upstream):
+        """PP prefill, every stage at the transfer consensus of the same round,
+        before that round's admission: stage 0 alone decides each prefetch, at
+        most once, and every stage applies its decisions here, in its order
+        (the forward chain is FIFO), so the gate answers alike everywhere.
 
-        Stage 0 also names the prefetches whose admission wait ends: declined
-        on stage 0 or past their timeout on its clock. Every stage discards them
-        here, before the iteration's admission, so the gate answers alike.
-        The consensus is ``(ended seqs, {seq: (rid, landed, end)})``: landed
-        only if every stage landed the same prefix end; end is -1 when the
-        stages' stores held different lengths.
+        Stage 0 (``upstream`` None) decides from its own reads and clock and the
+        votes of stages k >= 1 (``pp_take_ring_votes``). It discards as soon as
+        any stage ends the prefetch (stage 0's miss, decline or timeout; a
+        release or a newer try on any stage; a read that did not land; stores
+        that hold different lengths), and publishes once every rank's read
+        landed the same prefix; a discard wins within a round. A decided
+        prefetch never changes: votes on it that come later are only counted
+        (``prefetch_late_votes``). Its slots go back on every stage in the same
+        round, once every rank's read has stopped. A prefetch still out
+        ``PP_STALL_S`` after it was posted fail-stops ("PP prefetch stalled").
+
+        The round is ``(number, decided, freed, votes)``: decided maps seq to
+        (rid, ident, publish, reason), freed lists seqs, and votes collects the
+        (stage, vote) pairs stages k >= 1 add on the way to the last stage,
+        whose consensus the release ring brings back to stage 0.
         """
-        by_seq = {state.seq: request for request, state in self.prefetches.items()}
         if upstream is None:
-            ended, votes = self._pp0_ended_waits(), None
-        else:
-            ended, votes = upstream
-        for seq in ended:
-            if seq in by_seq:
-                state = self.prefetches[by_seq[seq]]
-                declined = "miss" if state.miss else "declined"
-                reason = declined if state.declined else "timeout"
-                self._cancel_prefetch(by_seq[seq], reason)
-        pending = list(self.prefetches)
-        local = {}
-        if pending:
-            for request, (done, landed) in zip(pending, self._rank_progress(pending)):
-                if done:
-                    end = len(self.prefetches[request].key)
-                    local[self.prefetches[request].seq] = (request.rid, landed, end)
-        if votes is None:
-            return ended, local
-        agreed = {}
-        for seq, (rid, landed, end) in votes.items():
-            if seq in local:
-                mine, mine_landed, mine_end = local[seq]
-                if mine != rid:
-                    raise RuntimeError(
-                        f"PP stages diverged: prefetch {seq} is {mine} on "
-                        f"stage {self.cache.pp_rank}, {rid} upstream"
-                    )
-                same = mine_end == end
-                landed = landed and mine_landed and same
-                agreed[seq] = (rid, landed, end if same else -1)
-        return ended, agreed
+            self.pp_round += 1
+            upstream = (self.pp_round, *self._pp0_decide(), [])
+        number, decided, freed, votes = upstream
+        states = self._pp_states()
+        for seq, (rid, ident, publish, reason) in decided.items():
+            if seq in states:
+                self._pp_apply(seq, *states[seq], rid, ident, publish, reason)
+        for seq in freed:
+            if seq in states:
+                self._pp_finish(seq, *states[seq], publish=False)
+        if self.cache.pp_rank > 0:
+            votes = votes + [(self.cache.pp_rank, v) for v in self._pp_own_votes()]
+        self._pp_check_stalled()
+        return number, decided, freed, votes
 
-    def _pp0_ended_waits(self) -> list[int]:
-        timeout = self.cache.prefetch_stop_policy == "timeout"
-        waiting = [
-            state
-            for state in self.prefetches.values()
-            if not state.discard
-            and (state.declined or (timeout and state.wait_started is not None))
-        ]
-        if not waiting:
-            return []
-        now = time.perf_counter()
-        ended = torch.tensor(
-            [
-                state.declined or now - state.wait_started > state.timeout_s
-                for state in waiting
-            ],
-            dtype=torch.int,
-        )
-        self.cache._all_reduce_attn_groups(ended, torch.distributed.ReduceOp.MAX)
-        return [state.seq for state, e in zip(waiting, ended.tolist()) if e]
+    def pp_take_ring_votes(self, prefetch_round) -> None:
+        """PP stage 0, at the release consensus: the votes stages k >= 1 added
+        to a round on its way to the last stage; its next round decides."""
+        self.pp_inbox.extend(prefetch_round[3])
 
-    def finish_pp_prefetches(self, consensus) -> None:
-        """PP prefill, every stage at the same loop point (the release
-        consensus): finish the prefetches done on every stage, publishing those
-        that landed on every stage. Slots go back only once all stages' reads
-        have stopped."""
-        if not consensus:
-            return
-        by_seq = {state.seq: request for request, state in self.prefetches.items()}
-        for seq, (_, landed, end) in consensus[1].items():
-            if seq not in by_seq:
+    def _pp_states(
+        self,
+    ) -> dict[int, tuple[CacheRequestHandle, _ExternalCachePrefetch]]:
+        states = {
+            state.seq: (request, state) for request, state in self.prefetches.items()
+        }
+        states.update(self.pp_replaced)
+        return states
+
+    def _pp0_decide(self):
+        states = self._pp_states()
+        for stage, (seq, ident, kind, landed, end) in self.pp_inbox:
+            if seq not in states:
+                self.prefetch_late_votes += 1  # freed, or dropped by a reset
                 continue
-            request = by_seq[seq]
-            if end < 0 and self.trace_prefetch:
-                # The stages' stores held different lengths: dropped everywhere.
-                self.prefetch_pp_stages_differ += 1
-                self._trace(
-                    "LINKER_PREFETCH_PP_STAGES_DIFFER",
-                    request,
-                    self.prefetches[request],
-                    prefetch_pp_stages_differ=self.prefetch_pp_stages_differ,
+            request, state = states[seq]
+            if ident != state.ident:
+                raise RuntimeError(
+                    f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, "
+                    f"try, key digest {state.ident[1:]}) on stage 0, {ident[1:]} "
+                    f"on stage {stage}"
                 )
-            reason = "stages_differ" if end < 0 else "refused"
-            self._finish_prefetch(request, publish=bool(landed), reason=reason)
+            if state.discard:
+                self.prefetch_late_votes += 1
+            vote = self.pp_stage_votes.setdefault(seq, {}).setdefault(
+                stage, [0, 0, 0, 0]
+            )
+            if kind == PP_VOTE_CANCEL:
+                vote[0] = 1
+            else:
+                vote[1:] = 1, landed, end
+        self.pp_inbox.clear()
+        if not states:
+            return {}, []
+        now = time.perf_counter()
+        policy = self.cache.prefetch_stop_policy
+        order = sorted(states)
+        rows, reasons, ends = [], [], []
+        for seq in order:
+            request, state = states[seq]
+            votes = self.pp_stage_votes.get(seq, {}).values()
+            stopped = [vote for vote in votes if vote[1]]
+            own = self._read_state(state)
+            ends.append({len(state.key), *(vote[3] for vote in stopped)})
+            waited = state.wait_started is not None and (
+                policy == "best_effort"
+                or (policy == "timeout" and now - state.wait_started > state.timeout_s)
+            )
+            reason = (
+                ("miss" if state.miss else "declined")
+                if state.declined
+                else state.cancel
+                or ("stage_cancel" if any(vote[0] for vote in votes) else None)
+                or ("stages_differ" if len(ends[-1]) > 1 else None)
+                or (
+                    "refused"
+                    if own == "refused" or not all(vote[2] for vote in stopped)
+                    else None
+                )
+                or (policy if waited else None)
+            )
+            all_stopped = (
+                own != "read_running" and len(stopped) == self.cache.pp_size - 1
+            )
+            rows.append([reason is None, all_stopped and own == "landed", all_stopped])
+            reasons.append(reason)
+        agreed = torch.tensor(rows, dtype=torch.int)
+        self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+        decided, freed = {}, []
+        for seq, reason, seq_ends, (keep, landed, stopped) in zip(
+            order, reasons, ends, agreed.tolist()
+        ):
+            request, state = states[seq]
+            if not state.discard:
+                if keep and not landed:
+                    continue
+                decided[seq] = (
+                    request.rid,
+                    state.ident,
+                    bool(keep),
+                    "landed" if keep else reason or "refused",
+                )
+            if stopped:
+                self.pp_stage_votes.pop(seq, None)
+                if len(seq_ends) > 1 and self.trace_prefetch:
+                    # The stages' stores held different lengths: dropped everywhere.
+                    self.prefetch_pp_stages_differ += 1
+                    self._trace(
+                        "LINKER_PREFETCH_PP_STAGES_DIFFER",
+                        request,
+                        state,
+                        prefetch_pp_stages_differ=self.prefetch_pp_stages_differ,
+                    )
+                if not keep:
+                    freed.append(seq)
+        return decided, freed
+
+    def _pp_apply(self, seq, request, state, rid, ident, publish, reason) -> None:
+        if ident != state.ident:
+            raise RuntimeError(
+                f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, try, "
+                f"key digest {state.ident[1:]}) on stage {self.cache.pp_rank}, "
+                f"{rid} {ident[1:]} on stage 0"
+            )
+        if publish:
+            self._pp_finish(seq, request, state, publish=True)
+            return
+        self._trace_end(request, state, "discarded", reason)
+        state.discard = True
+        if state.future is not None:
+            state.future.cancel()
+
+    def _pp_finish(self, seq, request, state, *, publish: bool) -> None:
+        if self.prefetches.get(request) is state:
+            del self.prefetches[request]
+        else:
+            del self.pp_replaced[seq]
+        self._finish_state(request, state, publish=publish)
+
+    def _pp_own_votes(self) -> list[tuple]:
+        """Stage k >= 1: its cancels, then a stopped vote per read that stopped."""
+        votes, self.pp_outbox = self.pp_outbox, []
+        for request, state in self._pp_states().values():
+            read = self._read_state(state)
+            if not state.voted_stop and read != "read_running":
+                state.voted_stop = True
+                landed = int(read == "landed")
+                votes.append(
+                    (state.seq, state.ident, PP_VOTE_STOPPED, landed, len(state.key))
+                )
+        return votes
+
+    def _pp_check_stalled(self) -> None:
+        states = self._pp_states()
+        if not states:
+            return
+        now = time.perf_counter()
+        for seq, (request, state) in states.items():
+            waited = now - state.created_t
+            if waited > self.PP_STALL_S:
+                missing = [
+                    stage
+                    for stage in range(self.cache.pp_size)
+                    if (stage == 0 and self._read_state(state) == "read_running")
+                    or (
+                        stage
+                        and not self.pp_stage_votes.get(seq, {}).get(stage, [0, 0])[1]
+                    )
+                ]
+                raise RuntimeError(
+                    f"PP prefetch stalled: prefetch {seq} of {request.rid} still "
+                    f"holds its slots {waited:.0f} s after stage "
+                    f"{self.cache.pp_rank} posted it ("
+                    + (
+                        f"no stopped vote from stages {missing}"
+                        if self.cache.pp_rank == 0
+                        else "no decision from stage 0"
+                        if not state.discard
+                        else "a read still running"
+                    )
+                    + ")"
+                )
 
     def _finish_prefetch(
         self, request: CacheRequestHandle, *, publish: bool, reason: str = "refused"
     ) -> None:
         state = self.prefetches.pop(request, None)
-        if state is None:
-            return
+        if state is not None:
+            self._finish_state(request, state, publish=publish, reason=reason)
+
+    def _finish_state(
+        self, request, state, *, publish: bool, reason: str = "refused"
+    ) -> None:
+        publish = publish and not state.discard  # a discarded read never publishes
         if not state.discard:
             # refused: some rank or stage did not land its read (False, failed
             # or declined); stages_differ: their stores held different lengths.
@@ -794,8 +1002,10 @@ class UnifiedCacheLinkerWrapper:
             )
             if mamba is not None and inserted.mamba_exist:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
-            self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
-            self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            if state.cancel is None:
+                # A released or superseded request only leaves its KV to the tree.
+                self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
+                self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 
@@ -1096,6 +1306,14 @@ class UnifiedCacheLinkerWrapper:
         for request in list(self.prefetches):
             self._cancel_prefetch(request, "reset")
             self._finish_prefetch(request, publish=False)
+        for request, state in self.pp_replaced.values():
+            if state.future is not None:
+                state.future.cancel()
+            self._finish_state(request, state, publish=False)
+        self.pp_replaced.clear()
+        self.pp_stage_votes.clear()
+        self.pp_inbox.clear()
+        self.pp_outbox.clear()
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()

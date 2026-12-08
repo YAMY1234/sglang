@@ -6,7 +6,9 @@ later stages, so the stages must agree not only on which transfers concluded
 but also on whether each one failed.
 """
 
+import copy
 import inspect
+import pickle
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -18,7 +20,7 @@ from sglang.srt.managers.scheduler_pp_mixin import (
     SchedulerPPMixin,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
-    PP_LINKER_PREFETCH_KEY,
+    PPPrefetchConsensus,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -72,40 +74,77 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         self.assertEqual(_consensus(stage), {})
 
 
-class TestPPLinkerPrefetchReleaseHook(CustomTestCase):
-    def test_release_hook_runs_before_the_transfer_release_on_a_fake_stage(self):
+class TestPPLinkerPrefetchRound(CustomTestCase):
+    def _linker_stage(self, rank, enabled, prev=None, rid="r"):
+        rounds = []
+
+        def round_(upstream):
+            rounds.append(upstream)
+            return ("round", rank)
+
+        stage = _stage(rank == 0, succeeded=[rid], failed=[], prev=prev)
+        linker = SimpleNamespace(pp_prefetch_round=round_)
+        stage._pp_prefetch_linker = lambda: linker if enabled else None
+        return stage, rounds
+
+    def test_a_request_id_never_collides_with_the_prefetch_round(self):
+        """Any rid, the old reserved key included, keeps its own outcome; the
+        prefetch round rides beside the rids, never as one of them."""
+        for enabled in (False, True):
+            for rid in ("__pp_linker_prefetch__", "r"):
+                with self.subTest(enabled=enabled, rid=rid):
+                    stage0, rounds0 = self._linker_stage(0, enabled, rid=rid)
+                    payload = _consensus(stage0)
+                    stage1, rounds1 = self._linker_stage(
+                        1, enabled, prev=pickle.loads(pickle.dumps(payload)), rid=rid
+                    )
+                    result = _consensus(stage1)
+                    self.assertEqual(result, {rid: False})
+                    self.assertIs(result.get(rid), False)
+                    if enabled:
+                        self.assertEqual((rounds0, rounds1), ([None], [("round", 0)]))
+                        self.assertEqual(result.prefetch, ("round", 1))
+                    else:
+                        # Linker off: the plain dict the base code returns.
+                        self.assertIs(type(payload), dict)
+                        self.assertIs(type(result), dict)
+
+    def test_the_round_survives_the_ring_and_the_lag_mark_copy(self):
+        consensus = PPPrefetchConsensus({"r": False}, (1, {}, [], [(1, "v")]))
+        for moved in (pickle.loads(pickle.dumps(consensus)), copy.copy(consensus)):
+            self.assertEqual(moved, {"r": False})
+            self.assertEqual(moved.prefetch, (1, {}, [], [(1, "v")]))
+
+    def test_stage0_takes_the_votes_at_the_release_before_the_transfer_release(self):
         loop = inspect.getsource(Scheduler.event_loop_pp_disagg_prefill)
-        hook = "self._pp_finish_linker_prefetches(next_release_rids)\n"
+        hook = "self._pp_take_linker_votes(next_release_rids)\n"
         release = "self.process_disagg_prefill_transfer_queue(next_release_rids)"
         self.assertEqual(loop.count(hook), 1)
         self.assertLess(loop.index(hook), loop.index(release))
-        self.assertTrue(callable(Scheduler._pp_finish_linker_prefetches))
+        self.assertFalse(hasattr(Scheduler, "_pp_finish_linker_prefetches"))
 
-        finished = []
-        for enabled, load_mode, release_rids, expected in (
-            (
-                True,
-                "prefetch",
-                {"r": False, PP_LINKER_PREFETCH_KEY: ([], {0: ("r", 1)})},
-                [([], {0: ("r", 1)})],
-            ),
-            (True, "prefetch", {"r": False}, [None]),
-            (True, "layer_wise", {PP_LINKER_PREFETCH_KEY: ([], {})}, []),
-            (False, "prefetch", {}, []),
+        prefetch = (3, {}, [], [(1, "vote")])
+        for first, enabled, load_mode, expected in (
+            (True, True, "prefetch", [prefetch]),
+            (False, True, "prefetch", []),
+            (True, True, "layer_wise", []),
+            (True, False, "prefetch", []),
         ):
-            finished.clear()
+            taken = []
             linker = SimpleNamespace(
-                load_mode=load_mode, finish_pp_prefetches=finished.append
+                load_mode=load_mode, pp_take_ring_votes=taken.append
             )
             stage = SimpleNamespace(
                 enable_unified_cache_external_linker=enabled,
                 tree_cache=SimpleNamespace(linker=linker if enabled else None),
+                pp_group=SimpleNamespace(is_first_rank=first),
             )
             stage._pp_prefetch_linker = lambda stage=stage: (
                 SchedulerPPMixin._pp_prefetch_linker(stage)
             )
-            SchedulerPPMixin._pp_finish_linker_prefetches(stage, release_rids)
-            self.assertEqual(finished, expected)
+            release = PPPrefetchConsensus({"r": False}, prefetch) if enabled else {}
+            SchedulerPPMixin._pp_take_linker_votes(stage, release)
+            self.assertEqual(taken, expected)
 
 
 class _OtherRelayObject:
