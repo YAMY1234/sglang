@@ -363,6 +363,24 @@ class Qwen2MoeMLP(nn.Module):
         return x
 
 
+_Q38_LAUNCH_ORDER = os.environ.get("SGLANG_Q38_LAUNCH_ORDER", "0") == "1"
+
+
+def _q38_launch_order_dispatcher(block):
+    """The FlashInfer A2A dispatcher whose dispatch launches the shared expert, or None."""
+    if not _Q38_LAUNCH_ORDER or block.shared_expert is None or _SGLANG_EXPERIMENTAL_LORA_OPTI:
+        return None
+    from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
+
+    dispatcher = getattr(block.experts, "dispatcher", None)
+    if not isinstance(dispatcher, FlashinferDispatcher):
+        return None
+    if not getattr(block, "_q38_launch_order_logged", False):
+        block._q38_launch_order_logged = True
+        logger.info(f"Q38 launch order: layer {block.layer_id} shared expert after A2A dispatch")
+    return dispatcher
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -1084,14 +1102,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     or _extend_fused_finalize_gate(hidden_states.shape[0])
                 )
             )
-            shared_output = (
-                self._forward_shared_experts(
-                    self._shared_expert_input(hidden_states),
-                    apply_gate=not use_fused_gate,
+            def launch_shared():
+                return (
+                    self._forward_shared_experts(
+                        self._shared_expert_input(hidden_states),
+                        apply_gate=not use_fused_gate,
+                    )
+                    if self.shared_expert is not None
+                    else None
                 )
-                if self.shared_expert is not None
-                else None
-            )
+
+            # SGLANG_Q38_LAUNCH_ORDER: launch the shared expert on this stream right after the
+            # routed path's A2A dispatch (as TRT-LLM's DP_LAUNCH_ORDER), not ahead of it.
+            late_dispatcher = _q38_launch_order_dispatcher(self)
+            shared_output = None if late_dispatcher is not None else launch_shared()
 
             # ===== TO BE REFACTORED ====
             # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA
@@ -1109,25 +1133,40 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     staged = True
             # ===== END TO BE REFACTORED ====
 
-            with torch.cuda.stream(self.alt_stream):
-                if ordered_finalize_sink is not None:
-                    from sglang.kernels.ops.moe.q38_finalize_shared import capture_finalize
+            def routed():
+                with torch.cuda.stream(self.alt_stream):
+                    if ordered_finalize_sink is not None:
+                        from sglang.kernels.ops.moe.q38_finalize_shared import capture_finalize
 
-                    with capture_finalize(ordered_finalize_sink):
-                        router_output = self._forward_router_experts(
-                            hidden_states, precomputed_router=precomputed_router
+                        with capture_finalize(ordered_finalize_sink):
+                            return self._forward_router_experts(
+                                hidden_states, precomputed_router=precomputed_router
+                            )
+                    elif self.tp_size == 1:
+                        return self._forward_router_experts(
+                            hidden_states,
+                            precomputed_router=precomputed_router,
+                            pre_quant_input=pre_quant,
+                            fused_finalize=fused_finalize,
                         )
-                elif self.tp_size == 1:
-                    router_output = self._forward_router_experts(
-                        hidden_states,
-                        precomputed_router=precomputed_router,
-                        pre_quant_input=pre_quant,
-                        fused_finalize=fused_finalize,
-                    )
-                else:
-                    router_output = self._forward_router_experts(
+                    return self._forward_router_experts(
                         hidden_states, precomputed_router=precomputed_router
                     )
+
+            if late_dispatcher is None:
+                router_output = routed()
+            else:
+                from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                    run_with_post_dispatch,
+                )
+
+                def launch_shared_here():
+                    with torch.cuda.stream(current_stream):
+                        return launch_shared()
+
+                router_output, shared_output = run_with_post_dispatch(
+                    late_dispatcher, launch_shared_here, routed
+                )
 
             current_stream.wait_stream(self.alt_stream)
 

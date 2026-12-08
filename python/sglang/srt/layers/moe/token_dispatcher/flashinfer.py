@@ -109,6 +109,33 @@ def _workspace_size_for_namespace(
     return workspace_size + int(namespace) * _WORKSPACE_NAMESPACE_ALIGNMENT
 
 
+def fire_post_dispatch(dispatcher) -> None:
+    """Run the hook armed by run_with_post_dispatch once, right after the A2A dispatch launch."""
+    hook = getattr(dispatcher, "_q38_post_dispatch", None)
+    if hook is not None:
+        dispatcher._q38_post_dispatch = None
+        hook()
+
+
+def run_with_post_dispatch(dispatcher, launch, run):
+    """SGLANG_Q38_LAUNCH_ORDER: run() with launch() fired once after its dispatch,
+    or after run() when it never dispatched. Returns (run(), launch())."""
+    box = []
+
+    def hook():
+        if not box:
+            box.append(launch())
+
+    prev = getattr(dispatcher, "_q38_post_dispatch", None)
+    dispatcher._q38_post_dispatch = hook
+    try:
+        out = run()
+    finally:
+        dispatcher._q38_post_dispatch = prev
+    hook()
+    return out, box[0]
+
+
 class FlashinferDispatchOutput(NamedTuple):
     """Flashinfer EP dispatch output."""
 
@@ -545,6 +572,7 @@ class FlashinferDispatcher(BaseDispatcher):
                 invalid_token_expert_id=self.invalid_token_expert_id,
                 expert_id_payload_index=expert_id_payload_index,
             )
+            fire_post_dispatch(self)
             if x_sf is not None:
                 x_recv, x_sf_recv, topk_ids_recv, topk_weights_recv = recv_tensors
                 x_sf = x_sf_recv.view(-1, x_sf_recv.shape[-1])
