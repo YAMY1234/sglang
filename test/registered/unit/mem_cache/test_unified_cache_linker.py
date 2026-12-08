@@ -145,7 +145,7 @@ class _FakeLinker(UnifiedCacheLinker):
         self.queued_loads[rid] = list(transfers)
         return True
 
-    def prefetch(self, transfers):
+    def prefetch(self, transfers, *, rid=None):
         return None
 
     def start_layer_wise_loading(self):
@@ -389,7 +389,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.prefetch_policy = policy
         backend.prefetch_futures = []
 
-        def submit(transfers):
+        def submit(transfers, *, rid):
             future = Future()
             backend.prefetch_futures.append(future)
             return future
@@ -763,6 +763,26 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_later_call_for_a_queued_request_stages_once_and_names_it(self):
+        """A queued request whose arrival call staged nothing (its plan was not
+        ready) is prefetched by a later call; a call while it has one is a no-op."""
+        cache, backend, req, allocator = self._fixture()
+        backend.restorable = []
+        self._enqueue(cache, req)
+        assert not cache.linker.prefetches and not backend.prefetch.called
+        assert allocator.available_size() == 32
+        backend.restorable = [1, 2, 3]
+        for _ in range(2):
+            cache.linker.prefetch(req)
+        assert backend.prefetch.call_count == 1
+        assert backend.prefetch.call_args.kwargs == {"rid": req.rid}
+        assert allocator.available_size() == 26
+        backend.prefetch_futures[-1].set_result(True)
+        cache.check_hicache_events()
+        assert self._match(cache, req).device_prefix_len == 6
+        self._assert_balanced(cache, allocator)
+        cache.sanity_check()
+
     def test_published_prefetch_is_covered_by_its_session_while_queued(self):
         cache, backend, req, allocator = self._fixture(session=True)
         req.session_id = "s"
@@ -863,7 +883,7 @@ class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):
         self.queued_loads[rid] = self._clone_transfers(transfers)
         return True
 
-    def prefetch(self, transfers):
+    def prefetch(self, transfers, *, rid=None):
         return None
 
     def start_layer_wise_loading(self):
