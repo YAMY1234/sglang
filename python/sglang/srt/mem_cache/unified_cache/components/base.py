@@ -766,6 +766,14 @@ class TreeComponent(ABC):
         UUIDs while Mamba retains its single-node semantics."""
         ...
 
+    def locked_segment(
+        self, node: UnifiedTreeNode, lock_uuid: Optional[int]
+    ) -> list[UnifiedTreeNode]:
+        """The nodes a device lock acquired at ``node`` holds for this
+        component, in acquire order; ``lock_uuid`` is the receipt's boundary.
+        Read-only. Default: the node itself (a single-node lock)."""
+        return [node]
+
     def prepare_for_caching_req(
         self,
         req: Req,

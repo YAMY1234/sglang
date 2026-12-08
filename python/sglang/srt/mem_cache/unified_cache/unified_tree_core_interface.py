@@ -503,6 +503,19 @@ class UnifiedTreeCoreInterface(ABC):
         """Protected token count for one component (0 if absent)."""
         raise NotImplementedError("This tree core does not expose per-component sizes")
 
+    def locked_segments(
+        self,
+        node_id: NodeId,
+        component_type: ComponentType,
+        lock_uuid: Optional[int] = None,
+    ) -> list[tuple[NodeId, int]]:
+        """(node id, protected tokens) of each node a device lock acquired at
+        ``node_id`` holds for one component, in acquire order: Full its root
+        path, a window component the segment its receipt's uuid
+        (``IncLockRefResult.component_lock_uuids``) bounds, Mamba the node.
+        Nodes without a device value count 0. Read-only."""
+        raise NotImplementedError("This tree core does not report lock segments")
+
     @abstractmethod
     def adjust_component_size(
         self, node_id: NodeId, component_type: ComponentType, delta: int

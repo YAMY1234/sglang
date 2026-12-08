@@ -1108,6 +1108,36 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             "Full stays locked",
         )
 
+    @requires_swa
+    def test_locked_segments_are_what_the_locks_protect(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        n = (self.cfg.sliding_window_size // self.cfg.page_size) + 4
+        seq_a = self._make_seq(1, n)
+        seq_b = seq_a[: 2 * self.cfg.page_size] + self._make_seq(5000, n)
+        self._insert(cache, allocator, req_to_token_pool, seq_a)
+        self._insert(cache, allocator, req_to_token_pool, seq_b)
+        nodes = [match_prefix(cache, s).last_device_node for s in (seq_a, seq_b)]
+        receipts = [cache.inc_lock_ref(node) for node in nodes]
+        core = cache.tree_core
+
+        def union(locks, ct):
+            seen = {}
+            for node, receipt in locks:
+                uuid = receipt.component_lock_uuids.get(ct)
+                for node_id, tokens in core.locked_segments(node, ct, uuid):
+                    seen[node_id] = tokens
+            return sum(seen.values())
+
+        locks = list(zip(nodes, receipts))
+        for ct in (ComponentType.FULL, ComponentType.SWA):
+            self.assertEqual(union(locks, ct), core.component_protected_size(ct))
+        self.assertGreater(core.component_protected_size(ComponentType.SWA), 0)
+        cache.dec_lock_ref(nodes[1], receipts[1].to_dec_params())
+        for ct in (ComponentType.FULL, ComponentType.SWA):
+            self.assertEqual(union(locks[:1], ct), core.component_protected_size(ct))
+        cache.dec_lock_ref(nodes[0], receipts[0].to_dec_params())
+        cache.sanity_check()
+
     @requires_swa_and_mamba
     def test_cascade_evict_asserts_on_locked_leaf_mamba(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)

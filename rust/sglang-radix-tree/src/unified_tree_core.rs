@@ -6532,6 +6532,30 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .map_or(0, |_| self.evictable_size_(component_type))
     }
 
+    /// The nodes a device lock acquired at `node_id` holds for `component_type`,
+    /// each with the tokens it counts toward `component_protected_size` (0 for a
+    /// node without a device value). `lock_uuid`: the receipt's boundary for that
+    /// component. Empty if the component is absent. Read-only.
+    pub fn locked_segments(
+        &self,
+        node_id: NodeId,
+        component_type: ComponentType,
+        lock_uuid: Option<i64>,
+    ) -> Result<Vec<(NodeId, usize)>, NodeAccessError> {
+        let node_idx = self.arena.resolve(node_id)?;
+        let Some(component) = self.try_component_by_type_(component_type) else {
+            return Ok(Vec::new());
+        };
+        Ok(component
+            .locked_segment(self, node_idx, lock_uuid)
+            .into_iter()
+            .map(|idx| {
+                let node = self.arena.node(idx);
+                (node.id, component.reclaimable_value_len(node))
+            })
+            .collect())
+    }
+
     /// Protected token count for one component (0 if the component is absent).
     pub fn component_protected_size(&self, component_type: ComponentType) -> usize {
         self.try_component_by_type_(component_type)

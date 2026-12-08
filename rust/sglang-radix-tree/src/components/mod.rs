@@ -406,6 +406,18 @@ pub trait TreeComponent<K: ChildKeyType> {
         lock_host: bool,
     );
 
+    /// The nodes a device lock acquired at `node_id` holds for this component, in
+    /// the order its acquire walks them; `lock_uuid` is the boundary its receipt
+    /// recorded. Read-only. Default: the node itself (a single-node lock).
+    fn locked_segment(
+        &self,
+        _tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        _lock_uuid: Option<i64>,
+    ) -> Vec<NodeIdx_> {
+        vec![node_id]
+    }
+
     /// Early-release the SWA lock along [node, swa_uuid_for_lock] while leaving
     /// the other components' locks intact; only the SWA component supports it.
     fn release_window_lock(

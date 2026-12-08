@@ -908,6 +908,24 @@ class SWAComponent(TreeComponent):
         result.set_lock_uuid(ct, swa_uuid, lock_host=lock_host)
         return result
 
+    def locked_segment(
+        self, node: UnifiedTreeNode, lock_uuid: Optional[int]
+    ) -> list[UnifiedTreeNode]:
+        # The release walk: up to the node stamped with the receipt's uuid (no
+        # uuid: the segment reached the root), so splits since acquire count.
+        root = self.tree_core.root_node
+        out = []
+        while node != root:
+            out.append(node)
+            if (
+                lock_uuid
+                and node.component_data[self.component_type].metadata.get("uuid")
+                == lock_uuid
+            ):
+                break
+            node = node.parent
+        return out
+
     def release_component_lock(
         self,
         node: UnifiedTreeNode,

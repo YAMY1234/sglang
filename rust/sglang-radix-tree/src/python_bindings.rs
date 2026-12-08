@@ -1647,6 +1647,20 @@ macro_rules! tree_core_methods {
                 Ok(self.core_attached(py).component_protected_size(ct))
             }
 
+            /// (node id, protected tokens) of each node a device lock at node_id holds
+            /// for one component; lock_uuid is the receipt's boundary for it.
+            fn locked_segments(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                lock_uuid: Option<i64>,
+            ) -> PyResult<Vec<(NodeId, usize)>> {
+                let ct = parse_component_type(component_type)?;
+                py.detach(|| self.core().locked_segments(node_id, ct, lock_uuid))
+                    .map_err(node_access_error)
+            }
+
             /// (full_tokens, aux_tokens) summed across the whole tree.
             fn total_size(&self, py: Python<'_>) -> (usize, usize) {
                 py.detach(|| self.core().total_size())
@@ -3147,6 +3161,19 @@ macro_rules! tree_core_binding {
             /// Protected token count for one component (0 if the component is absent).
             fn component_protected_size(&self, py: Python<'_>, component_type: u8) -> PyResult<usize> {
                 catch_native_panic(|| self.inner.component_protected_size(py, component_type))
+            }
+
+            /// (node id, protected tokens) of each node a device lock at node_id holds
+            /// for one component; lock_uuid is the receipt's boundary for it.
+            #[pyo3(signature = (node_id, component_type, lock_uuid=None))]
+            fn locked_segments(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                lock_uuid: Option<i64>,
+            ) -> PyResult<Vec<(NodeId, usize)>> {
+                catch_native_panic(|| self.inner.locked_segments(py, node_id, component_type, lock_uuid))
             }
 
             /// (full_tokens, aux_tokens) summed across the whole tree.

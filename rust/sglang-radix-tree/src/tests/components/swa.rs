@@ -7143,3 +7143,126 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         tc.sanity_check(&[], &[]);
     }
 }
+
+// A chain with FULL and SWA device values on every node; keys of the given lengths.
+fn valued_chain<const N: usize>(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    lens: [usize; N],
+) -> [NodeIdx_; N] {
+    let mut parent = tc.arena.root();
+    let mut nodes = [NodeIdx_(0); N];
+    let mut next = 1i64;
+    for (node, len) in nodes.iter_mut().zip(lens) {
+        let key: Vec<i64> = (next..next + len as i64).collect();
+        next += len as i64;
+        *node = tc.add_new_node_(parent, key.clone(), &Tensor::from_slice(&key), 0, None);
+        store_swa_device(tc, *node);
+        parent = *node;
+    }
+    nodes
+}
+
+// The union over the locks' segments, in protected tokens.
+fn locked_union(
+    tc: &UnifiedTreeCore<Vec<i64>>,
+    ct: ComponentType,
+    locks: &[(NodeId, Option<i64>)],
+) -> usize {
+    let mut seen = HashMap::new();
+    for &(node, uuid) in locks {
+        for (id, len) in tc.locked_segments(node, ct, uuid).unwrap() {
+            seen.insert(id, len);
+        }
+    }
+    seen.values().sum()
+}
+
+#[test]
+fn locked_segments_are_what_the_locks_protect_across_shared_prefixes_and_releases() {
+    let mut tc = swa_core(/* window = */ 2, /* page_size = */ 1);
+    let [a, b, c, d] = valued_chain(&mut tc, [1, 1, 1, 1]);
+    let id = |tc: &UnifiedTreeCore<Vec<i64>>, n| tc.arena.node(n).id;
+    let r1 = tc.inc_lock_ref(id(&tc, d), ComponentSet::EMPTY).unwrap();
+    let r2 = tc.inc_lock_ref(id(&tc, b), ComponentSet::EMPTY).unwrap();
+    let u1 = r1.component_lock_uuids[&(SWA.idx() as u8)];
+    let u2 = r2.component_lock_uuids[&(SWA.idx() as u8)];
+    assert_eq!(
+        tc.locked_segments(id(&tc, d), SWA, u1).unwrap(),
+        vec![(id(&tc, d), 1), (id(&tc, c), 1)]
+    );
+    assert_eq!(
+        tc.locked_segments(id(&tc, d), FULL, None).unwrap(),
+        vec![
+            (id(&tc, d), 1),
+            (id(&tc, c), 1),
+            (id(&tc, b), 1),
+            (id(&tc, a), 1)
+        ]
+    );
+    let both = [(id(&tc, d), u1), (id(&tc, b), u2)];
+    assert_eq!(
+        locked_union(&tc, FULL, &both),
+        tc.component_protected_size(FULL)
+    );
+    assert_eq!(
+        locked_union(&tc, SWA, &both),
+        tc.component_protected_size(SWA)
+    );
+    assert_eq!(tc.component_protected_size(SWA), 4);
+
+    // The shared FULL prefix stays protected by the other lock alone.
+    tc.dec_lock_ref(id(&tc, b), &r2.to_dec_params(), false)
+        .unwrap();
+    let one = [(id(&tc, d), u1)];
+    assert_eq!(
+        locked_union(&tc, FULL, &one),
+        tc.component_protected_size(FULL)
+    );
+    assert_eq!(
+        locked_union(&tc, SWA, &one),
+        tc.component_protected_size(SWA)
+    );
+}
+
+#[test]
+fn locked_segments_follow_the_receipt_boundary_through_a_split() {
+    let mut tc = swa_core(/* window = */ 3, /* page_size = */ 1);
+    let [_p, e] = valued_chain(&mut tc, [4, 2]);
+    let e_id = tc.arena.node(e).id;
+    let r = tc.inc_lock_ref(e_id, ComponentSet::EMPTY).unwrap();
+    let u = r.component_lock_uuids[&(SWA.idx() as u8)];
+    assert!(u.is_some());
+    let before = tc.component_protected_size(SWA);
+    assert_eq!(locked_union(&tc, SWA, &[(e_id, u)]), before);
+    // Split the boundary node: the segment is still the one release walks.
+    let parent = tc.arena.node(e).parent();
+    tc.split_node_(parent, 2);
+    assert_eq!(
+        locked_union(&tc, SWA, &[(e_id, u)]),
+        tc.component_protected_size(SWA)
+    );
+    assert_eq!(
+        locked_union(&tc, FULL, &[(e_id, None)]),
+        tc.component_protected_size(FULL)
+    );
+    tc.dec_lock_ref(e_id, &r.to_dec_params(), false).unwrap();
+    assert_eq!(tc.component_protected_size(SWA), 0);
+}
+
+#[test]
+fn locked_segments_count_a_window_tombstone_as_zero() {
+    let mut tc = swa_core(/* window = */ 2, /* page_size = */ 1);
+    let [_a, b, c] = chain(&mut tc);
+    store_swa_device(&mut tc, c);
+    let c_id = tc.arena.node(c).id;
+    let r = tc.inc_lock_ref(c_id, ComponentSet::EMPTY).unwrap();
+    let u = r.component_lock_uuids[&(SWA.idx() as u8)];
+    assert_eq!(
+        tc.locked_segments(c_id, SWA, u).unwrap(),
+        vec![(c_id, 1), (tc.arena.node(b).id, 0)]
+    );
+    assert_eq!(
+        locked_union(&tc, SWA, &[(c_id, u)]),
+        tc.component_protected_size(SWA)
+    );
+}

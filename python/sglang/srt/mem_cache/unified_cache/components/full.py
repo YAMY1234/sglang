@@ -341,6 +341,17 @@ class FullComponent(TreeComponent):
         result.delta = delta
         return result
 
+    def locked_segment(
+        self, node: UnifiedTreeNode, lock_uuid: Optional[int]
+    ) -> list[UnifiedTreeNode]:
+        # The whole root path; only its device-on part counts toward protected.
+        root = self.tree_core.root_node
+        out = []
+        while node != root:
+            out.append(node)
+            node = node.parent
+        return out
+
     def release_component_lock(
         self,
         node: UnifiedTreeNode,

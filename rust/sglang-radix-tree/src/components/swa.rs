@@ -325,6 +325,27 @@ impl SwaComponent {
 }
 
 impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
+    fn locked_segment(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        lock_uuid: Option<i64>,
+    ) -> Vec<NodeIdx_> {
+        // The release walk: up to the node stamped with the receipt's uuid (no
+        // uuid: the segment reached the root), so splits since acquire count.
+        let mut out = Vec::new();
+        let mut cur = node_id;
+        while !tree_core.arena.node(cur).is_root() {
+            out.push(cur);
+            if lock_uuid.is_some() && Self::swa_uuid(tree_core.arena.node(cur), false) == lock_uuid
+            {
+                break;
+            }
+            cur = tree_core.arena.node(cur).parent();
+        }
+        out
+    }
+
     fn needs_incremental_backup(&self, tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_) -> bool {
         !self
             .collect_unbacked_swa_nodes_(tree_core, node_id)

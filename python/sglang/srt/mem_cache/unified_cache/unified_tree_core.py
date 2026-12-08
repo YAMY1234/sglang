@@ -3744,6 +3744,27 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def component_protected_size(self, component_type: ComponentType) -> int:
         return self.component_protected_size_.get(component_type, 0)
 
+    def locked_segments(
+        self,
+        node_id: NodeId,
+        component_type: ComponentType,
+        lock_uuid: Optional[int] = None,
+    ) -> list[tuple[NodeId, int]]:
+        component = self.components_by_type.get(component_type)
+        if component is None:
+            return []
+        return [
+            (
+                node.id,
+                (
+                    component.reclaimable_value_len(node)
+                    if node.component_data[component_type].value is not None
+                    else 0
+                ),
+            )
+            for node in component.locked_segment(self.node_by_id(node_id), lock_uuid)
+        ]
+
     def full_evictable_size(self) -> int:
         return self.evictable_size()
 

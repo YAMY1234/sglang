@@ -27,6 +27,22 @@ impl FullComponent {
 }
 
 impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
+    fn locked_segment(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        _lock_uuid: Option<i64>,
+    ) -> Vec<NodeIdx_> {
+        // The whole root path; only its device-on part counts toward protected.
+        let mut out = Vec::new();
+        let mut cur = node_id;
+        while !tree_core.arena.node(cur).is_root() {
+            out.push(cur);
+            cur = tree_core.arena.node(cur).parent();
+        }
+        out
+    }
+
     fn component_type(&self) -> ComponentType {
         FULL
     }
