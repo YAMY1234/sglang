@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     TreeComponent,
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
@@ -64,6 +65,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+# PP prefill: key of the linker prefetch consensus riding the transfer consensus.
+PP_LINKER_PREFETCH_KEY = "__pp_linker_prefetch__"
 
 _EXTERNAL_LINKER_SUPPORTED_COMPONENTS = frozenset(
     {
@@ -273,6 +277,10 @@ class _ExternalCachePrefetch:
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
+    # PP: creation order (the same on every stage), and a local refusal that
+    # stage 0 turns into the end of the wait on every stage.
+    seq: int = 0
+    declined: bool = False
 
 
 class _PendingOffload(NamedTuple):
@@ -302,8 +310,15 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
-        if self.load_mode == "prefetch" and cache.pp_size > 1:
-            raise ValueError("External linker prefetch currently requires PP=1.")
+        if (
+            self.load_mode == "prefetch"
+            and cache.pp_size > 1
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            raise ValueError(
+                "External linker prefetch with PP>1 requires a PD server: the "
+                "stages finish prefetches through the PD prefill loop's consensus."
+            )
         swa = cache.components.get(ComponentType.SWA)
         # A store without SWA pages tombstones restored tails instead.
         self._skip_swa = swa is not None and PoolName.SWA not in cache_linker.pools
@@ -315,6 +330,7 @@ class UnifiedCacheLinkerWrapper:
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
+        self.next_prefetch_seq = 0
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -446,7 +462,9 @@ class UnifiedCacheLinkerWrapper:
             [],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
+            seq=self.next_prefetch_seq,
         )
+        self.next_prefetch_seq += 1
         self.prefetches[request] = state
         try:
             for component in self._components:
@@ -465,6 +483,11 @@ class UnifiedCacheLinkerWrapper:
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         if not accepted.item():
+            if self.cache.pp_size > 1:
+                state.declined = True
+                if state.future is not None:
+                    state.future.cancel()
+                return
             self._cancel_prefetch(request)
             self.check_prefetch_events()
 
@@ -474,6 +497,11 @@ class UnifiedCacheLinkerWrapper:
             return True
         policy = self.cache.prefetch_stop_policy
         if policy == "wait_complete":
+            return False
+        if policy == "timeout" and self.cache.pp_size > 1:
+            # Stage 0's clock decides; pp_prefetch_votes discards on every stage.
+            if state.wait_started is None:
+                state.wait_started = time.perf_counter()
             return False
         if policy == "timeout":
             now = time.perf_counter()
@@ -510,11 +538,19 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def check_prefetch_events(self) -> None:
-        if not self.prefetches:
+        # Under PP the stages finish prefetches together: finish_pp_prefetches.
+        if not self.prefetches or self.cache.pp_size > 1:
             return
-        pending = list(self.prefetches.items())
+        pending = list(self.prefetches)
+        for request, (done, landed) in zip(pending, self._rank_progress(pending)):
+            if done:
+                self._finish_prefetch(request, publish=bool(landed))
+
+    def _rank_progress(self, requests: list[CacheRequestHandle]) -> list[list[int]]:
+        """[done, landed] per prefetch, MIN over the attention group."""
         progress = []
-        for _, state in pending:
+        for request in requests:
+            state = self.prefetches[request]
             future = state.future
             done = future is None or future.done()
             landed = False
@@ -528,9 +564,77 @@ class UnifiedCacheLinkerWrapper:
         # reads. Local cancellation must not change collective participation.
         verdicts = torch.tensor(progress, dtype=torch.int)
         self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-        for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
-            if done:
-                self._finish_prefetch(request, publish=bool(landed))
+        return verdicts.tolist()
+
+    def pp_prefetch_votes(self, upstream):
+        """PP prefill, every stage at the same loop point (the transfer
+        consensus): fold this stage's finished prefetches into the consensus
+        of the stages before it (``None`` on stage 0) and return it.
+
+        Stage 0 also names the prefetches whose admission wait ends: declined
+        on stage 0 or past their timeout on its clock. Every stage discards them
+        here, before the iteration's admission, so the gate answers alike.
+        The consensus is ``(ended seqs, {seq: (rid, landed)})``.
+        """
+        by_seq = {state.seq: request for request, state in self.prefetches.items()}
+        if upstream is None:
+            ended, votes = self._pp0_ended_waits(), None
+        else:
+            ended, votes = upstream
+        for seq in ended:
+            if seq in by_seq:
+                self._cancel_prefetch(by_seq[seq])
+        pending = list(self.prefetches)
+        local = {}
+        if pending:
+            for request, (done, landed) in zip(pending, self._rank_progress(pending)):
+                if done:
+                    local[self.prefetches[request].seq] = (request.rid, landed)
+        if votes is None:
+            return ended, local
+        agreed = {}
+        for seq, (rid, landed) in votes.items():
+            if seq in local:
+                if local[seq][0] != rid:
+                    raise RuntimeError(
+                        f"PP stages diverged: prefetch {seq} is {local[seq][0]} on "
+                        f"stage {self.cache.pp_rank}, {rid} upstream"
+                    )
+                agreed[seq] = (rid, landed and local[seq][1])
+        return ended, agreed
+
+    def _pp0_ended_waits(self) -> list[int]:
+        timeout = self.cache.prefetch_stop_policy == "timeout"
+        waiting = [
+            state
+            for state in self.prefetches.values()
+            if not state.discard
+            and (state.declined or (timeout and state.wait_started is not None))
+        ]
+        if not waiting:
+            return []
+        now = time.perf_counter()
+        ended = torch.tensor(
+            [
+                state.declined or now - state.wait_started > state.timeout_s
+                for state in waiting
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(ended, torch.distributed.ReduceOp.MAX)
+        return [state.seq for state, e in zip(waiting, ended.tolist()) if e]
+
+    def finish_pp_prefetches(self, consensus) -> None:
+        """PP prefill, every stage at the same loop point (the release
+        consensus): finish the prefetches done on every stage, publishing those
+        that landed on every stage. Slots go back only once all stages' reads
+        have stopped."""
+        if not consensus:
+            return
+        by_seq = {state.seq: request for request, state in self.prefetches.items()}
+        for seq, (_, landed) in consensus[1].items():
+            if seq in by_seq:
+                self._finish_prefetch(by_seq[seq], publish=bool(landed))
 
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)

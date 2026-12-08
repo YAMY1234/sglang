@@ -7,9 +7,14 @@ but also on whether each one failed.
 """
 
 import unittest
+from collections import deque
 from types import SimpleNamespace
 
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler_pp_mixin import (
+    PPHiCacheCounts,
+    PPPrefetchVerdicts,
+    SchedulerPPMixin,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +28,7 @@ def _stage(first_rank: bool, succeeded, failed, prev=None):
         disagg_prefill_transfer_queue=[],
         get_rids=lambda queue, is_send, *groups: (list(succeeded), list(failed)),
         _pp_recv_pyobj_from_prev_stage=lambda: prev,
+        _pp_prefetch_linker=lambda: None,
     )
 
 
@@ -59,6 +65,23 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         # The previous stages concluded "a", this stage's sender is still transferring.
         stage = _stage(first_rank=False, succeeded=[], failed=[], prev={"a": True})
         self.assertEqual(_consensus(stage), {})
+
+
+class _OtherRelayObject:
+    """An object another layer appends to the request relay (atrium's Verdicts)."""
+
+
+class TestPPRelayExtras(CustomTestCase):
+    def test_relay_extras_leave_other_relay_objects_in_place(self):
+        cache = SimpleNamespace(pp_counts_in=[], pp_verdicts_in=deque())
+        stage = SimpleNamespace(tree_cache=cache)
+        other = _OtherRelayObject()
+        received = ["r0", other, PPHiCacheCounts([[1, 2]]), PPPrefetchVerdicts([1, 0])]
+        kept = SchedulerPPMixin._pp_take_relay_extras(stage, received + ["r1"])
+        self.assertEqual(kept, ["r0", other, "r1"])
+        self.assertEqual(
+            (cache.pp_counts_in, list(cache.pp_verdicts_in)), ([[1, 2]], [1, 0])
+        )
 
 
 if __name__ == "__main__":

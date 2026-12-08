@@ -17,6 +17,7 @@ import torch
 
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 )
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    PP_LINKER_PREFETCH_KEY,
     ExternalCacheHitMarker,
     LayerWiseLoadCounter,
     TransferReady,
@@ -317,7 +319,7 @@ class TestMooncakePrefetch(CustomTestCase):
 
 
 class TestLinkerDevicePrefetch(CustomTestCase):
-    def _fixture(self, *, swa=False, mamba=False, policy="wait_complete"):
+    def _fixture(self, *, swa=False, mamba=False, policy="wait_complete", pp_rank=None):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
             components=(ComponentType.FULL,)
@@ -345,7 +347,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.prefetch = MagicMock(side_effect=submit)
         backend.lookup = MagicMock(wraps=backend.lookup)
         backend.restorable = list(range(1, 6 // cfg.page_size + 1))
+        if pp_rank is not None:
+            cache.pp_rank, cache.pp_size = pp_rank, 2
         with get_context().override_server_args(
+            disaggregation_mode="null" if pp_rank is None else "prefill",
             hicache_storage_prefetch_policy="best_effort",
             unified_cache_external_linker_config={
                 "load_mode": "prefetch",
@@ -704,6 +709,154 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
+    def _pp_stages(self, **kwargs):
+        stages = [self._fixture(pp_rank=rank, **kwargs) for rank in (0, 1)]
+        for stage in stages:
+            cache = stage[0]
+            stage[0].scheduler = scheduler = SimpleNamespace(
+                enable_unified_cache_external_linker=True,
+                tree_cache=cache,
+                disagg_prefill_transfer_queue=[],
+                get_rids=lambda *args: ([], []),
+                pp_group=SimpleNamespace(is_first_rank=cache.pp_rank == 0),
+            )
+            scheduler._pp_prefetch_linker = (
+                lambda scheduler=scheduler: SchedulerPPMixin._pp_prefetch_linker(
+                    scheduler
+                )
+            )
+        return stages
+
+    def _pp_transfer_consensus(self, stages):
+        """The transfer consensus of one iteration, down the stages in order."""
+        consensus = None
+        for cache, *_ in stages:
+            cache.scheduler._pp_recv_pyobj_from_prev_stage = lambda c=consensus: c
+            consensus = SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(
+                cache.scheduler
+            )
+        return consensus
+
+    def _pp_release(self, stages, consensus):
+        """The last stage's consensus, back from stage 0 to every stage."""
+        for cache, *_ in stages:
+            SchedulerPPMixin._pp_finish_linker_prefetches(
+                cache.scheduler, dict(consensus)
+            )
+
+    def test_pp_stages_publish_together_once_every_stage_landed(self):
+        """Every stage stages its own read of the same request. A stage's own
+        result changes nothing there; the release consensus finishes the read
+        on every stage at once, once every stage's read has stopped, published
+        only if every stage's future said True."""
+        # (stage, future result) in completion order; stage 0 posts nothing
+        # when it declines.
+        for outcome, completions in {
+            "landed": [(0, True), (1, True)],
+            "stage1-refused": [(0, True), (1, False)],
+            "stage1-refused-while-stage0-lands": [(1, False), (0, True)],
+            "stage0-declined": [(1, True)],
+        }.items():
+            with self.subTest(outcome=outcome):
+                declined = outcome == "stage0-declined"
+                stages = self._pp_stages()
+                if declined:
+                    stages[0][1].prefetch.side_effect = lambda transfers, *, rid: None
+                for cache, backend, req, allocator in stages:
+                    self._enqueue(cache, req)
+                    state = cache.linker.prefetches[req.cache_request_handle]
+                    assert state.seq == 0 and allocator.available_size() == 26
+                futures = [backend.prefetch_futures for _, backend, _, _ in stages]
+                assert [len(f) for f in futures] == [int(not declined), 1]
+                # The reads are posted: a discard cannot cancel them.
+                for future in (*futures[0], *futures[1]):
+                    assert future.set_running_or_notify_cancel()
+                for rank, result in completions[:-1]:
+                    futures[rank][-1].set_result(result)
+                for cache, _, req, _ in stages:
+                    cache.check_hicache_events()
+                    # A stage-local result or refusal does not end the wait.
+                    assert not cache.check_prefetch_progress(req.cache_request_handle)
+                # A read is still running: nothing is agreed and no slot is
+                # freed; stage 0 ends the wait of the read it refused.
+                assert self._pp_transfer_consensus(stages)[PP_LINKER_PREFETCH_KEY] == (
+                    [0] if declined else [],
+                    {},
+                )
+                rank, result = completions[-1]
+                futures[rank][-1].set_result(result)
+                consensus = self._pp_transfer_consensus(stages)
+                landed = int(outcome == "landed")
+                assert consensus[PP_LINKER_PREFETCH_KEY] == (
+                    [],
+                    {0: ("prefetch", landed)},
+                )
+                for cache, backend, req, allocator in stages:
+                    handle = req.cache_request_handle
+                    assert cache.check_prefetch_progress(handle) == declined
+                    assert self._match(cache, req).device_prefix_len == 0
+                    assert allocator.available_size() == 26
+                self._pp_release(stages, consensus)
+                for cache, backend, req, allocator in stages:
+                    assert cache.check_prefetch_progress(req.cache_request_handle)
+                    assert self._match(cache, req).device_prefix_len == 6 * landed
+                    assert allocator.available_size() == 32 - 6 * landed
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+                # A later release carrying the same read finds nothing to finish.
+                self._pp_release(stages, consensus)
+
+    def test_pp_stage0_clock_ends_the_wait_and_slots_wait_for_every_stage(self):
+        stages = self._pp_stages(policy="timeout")
+        for cache, backend, req, _ in stages:
+            self._enqueue(cache, req)
+            assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+        clock = SimpleNamespace(now=1000.0)
+        with patch(
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker.time",
+            SimpleNamespace(perf_counter=lambda: clock.now),
+        ):
+            for cache, _, req, _ in stages:
+                assert not cache.check_prefetch_progress(req.cache_request_handle)
+            # Stage 1's own wait looks long, but stage 0's clock decides.
+            stage1_state = next(iter(stages[1][0].linker.prefetches.values()))
+            stage1_state.wait_started = 0.0
+            assert self._pp_transfer_consensus(stages)[PP_LINKER_PREFETCH_KEY] == (
+                [],
+                {},
+            )
+            for cache, _, req, _ in stages:
+                assert not cache.check_prefetch_progress(req.cache_request_handle)
+            clock.now = 1004.1
+            consensus = self._pp_transfer_consensus(stages)
+        assert consensus[PP_LINKER_PREFETCH_KEY] == ([0], {})
+        for cache, _, req, allocator in stages:
+            assert cache.check_prefetch_progress(req.cache_request_handle)
+            assert allocator.available_size() == 26
+        stages[0][1].prefetch_futures[-1].set_result(True)
+        self._pp_release(stages, self._pp_transfer_consensus(stages))
+        # Stage 1 is still writing into its slots: no stage frees yet.
+        for cache, _, req, allocator in stages:
+            assert allocator.available_size() == 26
+        stages[1][1].prefetch_futures[-1].set_result(True)
+        consensus = self._pp_transfer_consensus(stages)
+        assert consensus[PP_LINKER_PREFETCH_KEY] == ([], {0: ("prefetch", 0)})
+        self._pp_release(stages, consensus)
+        for cache, _, req, allocator in stages:
+            assert self._match(cache, req).device_prefix_len == 0
+            assert allocator.available_size() == 32
+            self._assert_balanced(cache, allocator)
+            cache.sanity_check()
+
+    def test_pp_stages_that_diverged_fail_loudly(self):
+        stages = self._pp_stages()
+        stages[1] = (stages[1][0], stages[1][1], self._request("other"), stages[1][3])
+        for cache, backend, req, _ in stages:
+            self._enqueue(cache, req)
+            backend.prefetch_futures[-1].set_result(True)
+        with pytest.raises(RuntimeError, match="PP stages diverged"):
+            self._pp_transfer_consensus(stages)
+
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()
         cache.linker.load_mode = backend.load_mode = "layer_wise"
@@ -765,17 +918,22 @@ def test_cache_linker_rejects_unsupported_tree_components(component_type, load_m
     assert not cache.tree_core.enable_external_cache_linker
 
 
-def test_pipeline_parallelism_rejects_only_prefetch_mode():
+def test_pipeline_parallel_prefetch_needs_a_pd_server():
     cache = _cache_for_wrapper(pp_size=2)
     UnifiedCacheLinkerWrapper(cache, _FakeLinker())
     assert cache.tree_core.enable_external_cache_linker
 
-    cache = _cache_for_wrapper(pp_size=2)
     backend = _FakeLinker()
     backend.load_mode = "prefetch"
-    with pytest.raises(ValueError, match="prefetch currently requires PP=1"):
-        UnifiedCacheLinkerWrapper(cache, backend)
-    assert not cache.tree_core.enable_external_cache_linker
+    for mode in ("prefill", "null"):
+        cache = _cache_for_wrapper(pp_size=2)
+        with get_context().override_server_args(disaggregation_mode=mode):
+            if mode == "prefill":
+                UnifiedCacheLinkerWrapper(cache, backend)
+            else:
+                with pytest.raises(ValueError, match="PP>1 requires a PD server"):
+                    UnifiedCacheLinkerWrapper(cache, backend)
+        assert cache.tree_core.enable_external_cache_linker == (mode == "prefill")
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):

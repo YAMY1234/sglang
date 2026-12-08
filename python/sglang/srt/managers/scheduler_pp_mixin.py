@@ -31,6 +31,9 @@ from sglang.srt.managers.utils import (
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
 )
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    PP_LINKER_PREFETCH_KEY,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
@@ -492,6 +495,7 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if tmbs[next_mb_id] is not None:
+                    self._pp_finish_linker_prefetches(next_release_rids)
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if stream_early_finish:
                     self.stream_pp_transferred_finish()
@@ -1040,15 +1044,36 @@ class SchedulerPPMixin:
         )
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
+        linker = self._pp_prefetch_linker()
         if self.pp_group.is_first_rank:
+            if linker is not None:
+                votes = linker.pp_prefetch_votes(None)
+                curr_transferred[PP_LINKER_PREFETCH_KEY] = votes
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
+        prev_prefetch = prev_transferred.pop(PP_LINKER_PREFETCH_KEY, None)
+        consensus = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if linker is not None:
+            consensus[PP_LINKER_PREFETCH_KEY] = linker.pp_prefetch_votes(prev_prefetch)
+        return consensus
+
+    def _pp_prefetch_linker(self: Scheduler):
+        if not self.enable_unified_cache_external_linker:
+            return None
+        linker = self.tree_cache.linker
+        return linker if linker.load_mode == "prefetch" else None
+
+    def _pp_finish_linker_prefetches(self: Scheduler, release_rids) -> None:
+        """Every stage, at the release consensus: finish the linker prefetches
+        the transfer consensus found done on all stages."""
+        linker = self._pp_prefetch_linker()
+        if linker is not None:
+            linker.finish_pp_prefetches(release_rids.get(PP_LINKER_PREFETCH_KEY))
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
