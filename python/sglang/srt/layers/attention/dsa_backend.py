@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import functools
 import logging
-from dataclasses import dataclass
+import os
+import weakref
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -17,6 +20,7 @@ import torch
 
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
+    dsa_layer_skips_topk,
     get_dsa_index_topk,
     is_deepseek_dsa,
     is_kimi_k31,
@@ -32,6 +36,10 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+# NVFP4 prefill: build the distinct-slot compaction on the device (no nonzero() host sync per own-top-k layer).
+_NVFP4_DEVICE_COMPACTION = os.environ.get("SGLANG_NVFP4_DEVICE_COMPACTION", "0") == "1"
+# NVFP4 prefill: Q through the FP8 path's fused RoPE + FP8 quantize (forward_mla passes cos_sin_cache; K stays BF16).
+_NVFP4_FUSED_Q_ROPE = os.environ.get("SGLANG_NVFP4_FUSED_Q_ROPE", "0") == "1"
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     dequantize_k_cache_paged_dsa,
@@ -76,6 +84,10 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_localize_compact,
     init_dcp_candidate_all_gather,
     init_dcp_topk_merge,
+)
+from sglang.srt.layers.attention.dsa.dsa_draft_metadata import (
+    draft_decode_metadata_writable,
+    write_draft_decode_metadata,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
@@ -123,6 +135,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
     is_cuda,
+    is_float4_e2m1fn_x2,
     is_gfx95_supported,
     is_hip,
     is_xpu,
@@ -131,6 +144,13 @@ from sglang.srt.utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
+# SGLANG_DSA_P_RECORDS_FUSED_Q: Q RoPE + FP8 and the record write in one K2 launch (P on records).
+_P_RECORDS_FUSED_Q = envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECORDS_FUSED_Q.get()
+# SGLANG_DSA_P_LOGICAL_GATHER: NVFP4 prefill converts each request's whole context in logical order
+# instead of compacting the picked slots, while the batch's context is <= ..._MAX_ROWS.
+_P_LOGICAL_GATHER = envs.SGLANG_DSA_P_LOGICAL_GATHER.get()
+_P_LOGICAL_GATHER_MAX_ROWS = envs.SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS.get()
+_P_LOG_STATE = {"engaged": False, "compaction_logs_left": 20}
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -661,6 +681,17 @@ class DeepseekSparseAttnBackend(
         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
+        if is_float4_e2m1fn_x2(model_runner.kv_cache_dtype):
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+                preload_nvfp4_mla_gather,
+            )
+
+            # The pool's kv_cache_dim is its packed row width; attention reads the
+            # dequantized FP8 rows of the full MLA width.
+            self.kv_cache_dim = self.kv_lora_rank + self.qk_rope_head_dim
+            # Build the gather at startup: prefill runs it eagerly from the first
+            # request, decode inside graph capture.
+            preload_nvfp4_mla_gather(device=self.device, head_dim=self.kv_cache_dim)
         # FlashMLA cannot tell the 528 B/token zero-RoPE cache from V4.1 by shape.
         self.flashmla_kv_format = "V32_NO_ROPE" if self.qk_rope_head_dim == 0 else "V32"
 
@@ -860,6 +891,35 @@ class DeepseekSparseAttnBackend(
         self._q8kv8_born_q_stash: Optional[Tuple[int, int]] = None
         self._q8kv8_born_q_sentinel: Optional[torch.Tensor] = None
         self._q8kv8_born_q_tbo = get_exec().overlap.enable_two_batch_overlap
+
+        # Per-stream, grow-only compact FP8 outputs for the NVFP4 generation
+        # gather. Every attention layer reuses the same storage in stream order;
+        # keying by stream keeps TBO and CUDA Graph capture streams independent.
+        self._nvfp4_generation_scratch: dict[
+            int, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._nvfp4_cuda_graph_scratch: Optional[tuple[torch.Tensor, torch.Tensor]] = (
+            None
+        )
+        # Without two-batch overlap every forward runs on the stream the graphs
+        # replay on, so eager forwards can borrow the graph scratch.
+        self._nvfp4_eager_borrows_graph_scratch = (
+            not get_exec().overlap.enable_two_batch_overlap
+        )
+        # (weakref to forward_batch, layer_id, compaction) of the last prefill
+        # gather; a shared-top-k layer reuses its predecessor's compaction.
+        self._nvfp4_context_compaction: Optional[tuple] = None
+        # (metadata, plan) of the last SGLANG_DSA_P_LOGICAL_GATHER plan; one per forward.
+        self._nvfp4_logical_plan_cache: Optional[tuple] = None
+        # (metadata, copy with page_table_1 = the plan's logical table) for the fused top-k.
+        self._nvfp4_logical_indexer_metadata: Optional[tuple] = None
+        # metadata of the last forward whose compaction count was logged.
+        self._nvfp4_compaction_logged_for: Optional[object] = None
+        self._nvfp4_layer_skips_topk = (
+            functools.partial(dsa_layer_skips_topk, hf_config)
+            if is_float4_e2m1fn_x2(model_runner.kv_cache_dtype)
+            else None
+        )
 
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
             _validate_flashinfer_sparse_mla_backend,
@@ -1071,8 +1131,17 @@ class DeepseekSparseAttnBackend(
         # TODO: SM90 supports DG-native next_n in {1,2} too — enable once
         # validated; for now DG-native is SM100+ only.
         next_n = self.speculative_num_draft_tokens
+        # Draft extend v2 extends every request by exactly next_n tokens; the row
+        # count check keeps this layout in step with the indexer's (B, next_n) gate.
+        # DCP-sharded index-K keeps its per-token draft-extend lens.
+        native_mode = forward_mode.is_target_verify() or (
+            forward_mode.is_draft_extend_v2()
+            and envs.SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS.get()
+            and not self.dsa_shards_index_k
+            and seqlens_expanded.numel() == batch_size * next_n
+        )
         dg_native_verify = (
-            forward_mode.is_target_verify()
+            native_mode
             and next_n
             and next_n >= 2
             and get_platform().is_sm100
@@ -1687,15 +1756,30 @@ class DeepseekSparseAttnBackend(
             token_to_batch_idx = split_per_token(token_to_batch_idx)
         return (ks, ke), token_to_batch_idx
 
-    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+    def init_cuda_graph_state(
+        self,
+        max_bs: int,
+        max_num_tokens: int,
+        *,
+        nvfp4_graph_scratch: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ):
         """Initialize CUDA graph state for the attention backend.
 
         Args:
             max_bs (int): Maximum batch size to support in CUDA graphs
+            nvfp4_graph_scratch: NVFP4 gather scratch of a backend that replays
+                strictly before or after this one in the same graph.
 
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        if is_float4_e2m1fn_x2(self.kv_cache_dtype):
+            self._nvfp4_cuda_graph_scratch = (
+                nvfp4_graph_scratch
+                if nvfp4_graph_scratch is not None
+                else self._alloc_nvfp4_graph_scratch(max_num_tokens)
+            )
+
         # Whether we can skip the wide [max_num_tokens, max_ctx_len] page_size=1
         # page table in the decode CUDA graph. It is dead weight there only when the
         # decode top-k routes to the fused v2 kernel: attention reads topk_indices
@@ -2156,19 +2240,25 @@ class DeepseekSparseAttnBackend(
             # selection, not by reshaping the page table here.
             max_seqlen_k = self._graph_page_table_width(metadata)
             total_extend_len = self.speculative_num_draft_tokens * bs
+            use_fused_metadata = (
+                (is_cuda() or _is_hip) and self.dsa_index_kpool <= 1
+            ) or self.experimental_kpool_metadata_fusion
 
             # See target-verify note: fill on-device to avoid the blocking
-            # pageable H2D from torch.tensor(list, device=cuda).
-            extend_seq_lens = torch.full(
-                (bs,),
-                self.speculative_num_draft_tokens,
-                dtype=torch.int32,
-                device=self.device,
+            # pageable H2D from torch.tensor(list, device=cuda). The bounded
+            # kernel takes the static length (max_extend_len) as a scalar.
+            extend_seq_lens = (
+                None
+                if use_fused_metadata and self.dsa_meta_bounded
+                else torch.full(
+                    (bs,),
+                    self.speculative_num_draft_tokens,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             )
 
-            if (
-                (is_cuda() or _is_hip) and self.dsa_index_kpool <= 1
-            ) or self.experimental_kpool_metadata_fusion:
+            if use_fused_metadata:
                 self._fused_draft_extend_metadata(
                     seq_lens=seq_lens,
                     extend_seq_lens=extend_seq_lens,
@@ -4139,6 +4229,288 @@ class DeepseekSparseAttnBackend(
 
         return o
 
+    def _alloc_nvfp4_graph_scratch(
+        self, max_num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+            preload_nvfp4_mla_gather,
+        )
+
+        # Compile before capture: neither the SGLang JIT nor a cold Triton
+        # fallback may run while a CUDA graph is being recorded.
+        preload_nvfp4_mla_gather(device=self.device, head_dim=self.kv_cache_dim)
+        num_pairs = max_num_tokens * self.dsa_index_topk
+        padded_pairs = (
+            (num_pairs + self.physical_page_size - 1) // self.physical_page_size
+        ) * self.physical_page_size
+        current = self._nvfp4_cuda_graph_scratch
+        # Graphs captured earlier keep pointers into the current scratch.
+        if current is not None and current[0].shape[0] >= padded_pairs:
+            return current
+        return (
+            torch.empty(
+                (padded_pairs, 1, self.kv_cache_dim),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            ),
+            torch.empty(padded_pairs, dtype=torch.int32, device=self.device),
+        )
+
+    def _nvfp4_logical_plan(
+        self, forward_batch: ForwardBatch, metadata
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The forward's SGLANG_DSA_P_LOGICAL_GATHER plan (logical page table, row slots), or None.
+
+        None (the compaction runs) unless the knob is on, the batch is a plain
+        extend with one page-table row per request and no DCP / prefill CP /
+        kpool / NoPE-only rows, and its context (sum of seq_lens) is at most
+        SGLANG_DSA_P_LOGICAL_GATHER_MAX_ROWS.
+        """
+        if not _P_LOGICAL_GATHER:
+            return None
+        cached = self._nvfp4_logical_plan_cache
+        if cached is not None and cached[0] is metadata:
+            return cached[1]
+        plan = None
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        page_table = metadata.page_table_1
+        if (
+            forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and seq_lens_cpu is not None
+            and seq_lens_cpu.numel() > 0
+            and page_table is not None
+            and page_table.shape[0] == seq_lens_cpu.numel()
+            and page_table.shape[1] >= int(seq_lens_cpu.max())
+            and self.attn_dcp_size == 1
+            and not dsa_use_prefill_cp(forward_batch)
+            and self.qk_rope_head_dim > 0
+            and self.dsa_index_kpool <= 1
+        ):
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+                logical_context_plan,
+            )
+
+            rows = int(seq_lens_cpu.sum())
+            if 0 < rows <= _P_LOGICAL_GATHER_MAX_ROWS:
+                plan = logical_context_plan(page_table, forward_batch.seq_lens, rows)
+                if not _P_LOG_STATE["engaged"]:
+                    _P_LOG_STATE["engaged"] = True
+                    logger.info(
+                        "DSA_P_LOGICAL_GATHER engaged rows=%d max_rows=%d fused_topk=%d",
+                        rows,
+                        _P_LOGICAL_GATHER_MAX_ROWS,
+                        int(self.use_fused_topk),
+                    )
+        self._nvfp4_logical_plan_cache = (metadata, plan)
+        return plan
+
+    def _nvfp4_prefill_logical_plan(
+        self, forward_batch: ForwardBatch, metadata
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The logical plan when this forward's top-k reaches the NVFP4 context gather as plan rows.
+
+        Unfused top-k: the attention transform takes the plan's logical table.
+        Fused top-k: the indexer's PAGED transform reads page_table_1 (see
+        get_indexer_metadata), so the plan engages only where that holds: TRTLLM
+        prefill, SGL / FlashInfer top-k, no packed extend, no hisparse, and not
+        one query row per request (that shape goes to the v2 kernel, which reads
+        real_page_table). The indexer and attention ask the same question per
+        forward, so they agree.
+        """
+        if (
+            not _P_LOGICAL_GATHER
+            or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or not is_float4_e2m1fn_x2(self.kv_cache_dtype)
+        ):
+            return None
+        if self.use_fused_topk:
+            extend_lens = metadata.dsa_extend_seq_lens_list
+            if not (
+                self.dsa_prefill_impl == "trtllm"
+                and not self.use_mha
+                and self.hisparse_coordinator is None
+                and not self.dsa_packed_extend_topk
+                and (
+                    self.dsa_topk_backend.is_sgl_kernel()
+                    or self.dsa_topk_backend.is_flashinfer()
+                )
+                and self.get_topk_transform_method(forward_batch.forward_mode)
+                == TopkTransformMethod.PAGED
+                and extend_lens
+                and sum(extend_lens) != len(extend_lens)
+            ):
+                return None
+        return self._nvfp4_logical_plan(forward_batch, metadata)
+
+    def _nvfp4_context_gather(
+        self,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        page_table_1: torch.Tensor,
+        nvfp4_cache: torch.Tensor,
+        global_scale: torch.Tensor,
+        logical_plan: Optional[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prefill NVFP4 gather into FP8 scratch: (paged scratch, per-pick scratch rows).
+
+        With a logical plan, ``page_table_1`` already holds scratch rows and the
+        scratch is every context row (same converter, so picked rows are
+        byte-identical); otherwise the picked slots are compacted first.
+        """
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+            compact_selected_slots,
+            compact_selected_slots_device,
+            device_compaction_available,
+            gather_dequant_nvfp4_mla_cache,
+        )
+
+        if logical_plan is not None:
+            self._nvfp4_context_compaction = None
+            return gather_dequant_nvfp4_mla_cache(
+                nvfp4_cache,
+                page_table_1,
+                global_scale,
+                head_dim=self.kv_cache_dim,
+                page_size=self.physical_page_size,
+                compaction=(logical_plan[1], page_table_1),
+            )
+        compaction = self._nvfp4_reusable_compaction(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            page_table_1=page_table_1,
+        )
+        if compaction is None:
+            capacity = (
+                self._nvfp4_context_capacity(
+                    forward_batch, page_table_1, nvfp4_cache.shape[0]
+                )
+                if _NVFP4_DEVICE_COMPACTION
+                and device_compaction_available(self.kv_cache_dim)
+                else None
+            )
+            compaction = (
+                compact_selected_slots(
+                    page_table_1, num_slots=nvfp4_cache.shape[0]
+                )
+                if capacity is None
+                else compact_selected_slots_device(
+                    page_table_1,
+                    num_slots=nvfp4_cache.shape[0],
+                    capacity=capacity,
+                )
+            )
+        self._log_nvfp4_compaction(forward_batch, compaction)
+        self._nvfp4_context_compaction = (
+            weakref.ref(forward_batch),
+            layer_id,
+            compaction,
+        )
+        return gather_dequant_nvfp4_mla_cache(
+            nvfp4_cache,
+            page_table_1,
+            global_scale,
+            head_dim=self.kv_cache_dim,
+            page_size=self.physical_page_size,
+            compaction=compaction,
+            seq_lens_cpu=forward_batch.seq_lens_cpu,
+        )
+
+    def _log_nvfp4_compaction(self, forward_batch: ForwardBatch, compaction) -> None:
+        """Record union/ctx of the first compaction of each of the first 20 forwards (one sync each)."""
+        metadata = self.forward_metadata
+        if (
+            _P_LOG_STATE["compaction_logs_left"] <= 0
+            or self._nvfp4_compaction_logged_for is metadata
+            or forward_batch.seq_lens_cpu is None
+        ):
+            return
+        self._nvfp4_compaction_logged_for = metadata
+        _P_LOG_STATE["compaction_logs_left"] -= 1
+        union = (
+            int(compaction[2].item()) if len(compaction) == 3 else compaction[0].numel()
+        )
+        ctx = int(forward_batch.seq_lens_cpu.sum())
+        logger.info(
+            "DSA_P_COMPACTION union=%d ctx=%d union/ctx=%.3f picks=%d",
+            union,
+            ctx,
+            union / max(ctx, 1),
+            compaction[1].numel(),
+        )
+
+    def _nvfp4_reusable_compaction(
+        self, *, forward_batch: ForwardBatch, layer_id: int, page_table_1: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The previous layer's prefill compaction, if this layer shares its top-k.
+
+        A shared-top-k layer gets the same index tensor, so its page table and
+        compaction are identical; reusing it skips the dedup and its host sync.
+        """
+        cached = self._nvfp4_context_compaction
+        if (
+            cached is None
+            or cached[0]() is not forward_batch
+            or cached[1] != layer_id - 1
+            or not self._nvfp4_layer_skips_topk(layer_id)
+            or cached[2][1].shape != page_table_1.shape
+        ):
+            return None
+        return cached[2]
+
+    def _nvfp4_context_capacity(
+        self, forward_batch: ForwardBatch, page_table_1: torch.Tensor, num_slots: int
+    ) -> Optional[int]:
+        """Host-known bound on the distinct slots of a prefill batch, or None.
+
+        Each query selects only its own request's tokens, so the distinct slots
+        are at most the batch's context + new tokens (seq_lens), plus slot 0,
+        which padding marks; never more than the pool or the index count.
+        """
+        seq_lens = forward_batch.seq_lens_cpu
+        if seq_lens is None or self.attn_dcp_size > 1:
+            return None
+        return min(num_slots, int(seq_lens.sum()) + 1, page_table_1.numel() + 1)
+
+    def _acquire_nvfp4_generation_scratch(
+        self, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return stable, grow-only FP8 and index scratch for this CUDA stream."""
+        padded_rows = (
+            (num_rows + self.physical_page_size - 1) // self.physical_page_size
+        ) * self.physical_page_size
+        if torch.cuda.is_current_stream_capturing():
+            buffers = self._nvfp4_cuda_graph_scratch
+            if buffers is None or buffers[0].shape[0] < padded_rows:
+                capacity = 0 if buffers is None else buffers[0].shape[0]
+                raise RuntimeError(
+                    "NVFP4 DSA CUDA Graph scratch is undersized: "
+                    f"required={padded_rows}, capacity={capacity}."
+                )
+            return buffers[0][:padded_rows], buffers[1][:num_rows]
+
+        buffers = self._nvfp4_cuda_graph_scratch
+        if (
+            self._nvfp4_eager_borrows_graph_scratch
+            and buffers is not None
+            and buffers[0].shape[0] >= padded_rows
+        ):
+            return buffers[0][:padded_rows], buffers[1][:num_rows]
+
+        stream_key = torch.cuda.current_stream().cuda_stream
+        buffers = self._nvfp4_generation_scratch.get(stream_key)
+        if buffers is None or buffers[0].shape[0] < padded_rows:
+            fp8_scratch = torch.empty(
+                (padded_rows, 1, self.kv_cache_dim),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
+            index_scratch = torch.empty(
+                padded_rows, dtype=torch.int32, device=self.device
+            )
+            buffers = (fp8_scratch, index_scratch)
+            self._nvfp4_generation_scratch[stream_key] = buffers
+        return buffers[0][:padded_rows], buffers[1][:num_rows]
+
     def _forward_trtllm(
         self,
         q: torch.Tensor,
@@ -4162,6 +4534,9 @@ class DeepseekSparseAttnBackend(
         import flashinfer.decode
 
         metadata = self.forward_metadata
+
+        is_nvfp4_cache = is_float4_e2m1fn_x2(self.kv_cache_dtype)
+        kv_written = False
 
         # The BF16 no-RoPE path passes a zero-width q_rope tensor.
         merge_query = q_rope is not None and self.qk_rope_head_dim > 0
@@ -4235,9 +4610,49 @@ class DeepseekSparseAttnBackend(
                     k_rope = k_rope[:n_store]
                     cp_store_cache_loc = forward_batch.out_cache_loc[:n_store]
             merge_query = False
+        elif is_nvfp4_cache:
+            # The basic NVFP4 path lets forward_absorb_prepare apply RoPE in
+            # BF16.  Keep the persistent KV in BF16 until the pool quantizes it,
+            # while converting only Q to the FP8 format TRTLLM-GEN consumes.
+            assert q_rope is not None and k_rope is not None
+            if cos_sin_cache is None:
+                q = concat_mla_absorb_q_general(q, q_rope).to(torch.float8_e4m3fn)
+            elif _P_RECORDS_FUSED_Q:
+                # SGLANG_DSA_P_RECORDS_FUSED_Q=1: q_rope and k_rope arrive un-RoPE'd; one K2 launch writes
+                # the RoPE'd FP8 Q and the layer's 352 B records (no global scale; latent scale is in the weights).
+                assert (
+                    save_kv_cache
+                    and not is_neox
+                    and llama_4_scaling is None
+                    and not layer.is_cross_attention
+                    and not dsa_use_prefill_cp(forward_batch)
+                ), "SGLANG_DSA_P_RECORDS_FUSED_Q: GPT-J RoPE, saved KV, no prefill CP"
+                q = self._p_records_fused_q_write(
+                    q, q_rope, k, k_rope, layer, forward_batch, cos_sin_cache
+                )
+                kv_written = True
+            else:
+                # SGLANG_NVFP4_FUSED_Q_ROPE=1: forward_absorb_prepare RoPE'd only k_rope (BF16, for the
+                # pool writer); Q takes the FP8 path's fused RoPE + quantize. Its FP8 K outputs are unused.
+                assert _NVFP4_FUSED_Q_ROPE and not dsa_use_prefill_cp(forward_batch), (
+                    "NVFP4 DSA expects RoPE before the backend unless SGLANG_NVFP4_FUSED_Q_ROPE=1 (no prefill CP)."
+                )
+                q, _, _ = mla_quantize_and_rope_for_fp8(
+                    q,
+                    q_rope,
+                    k.squeeze(1),
+                    k_rope.squeeze(1),
+                    forward_batch.positions,
+                    cos_sin_cache,
+                    is_neox,
+                    self.kv_lora_rank,
+                    self.qk_rope_head_dim,
+                )
+            merge_query = False
 
-            # Save KV cache if requested
-        if save_kv_cache:
+        # Save the new main-attention cache row.  The NVFP4 pool packs K here;
+        # the FP8 pool simply scatters the already-quantized tensors.
+        if save_kv_cache and not kv_written:
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
@@ -4250,10 +4665,11 @@ class DeepseekSparseAttnBackend(
                 cache_loc = cp_store_cache_loc
             self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
 
-        k_cache = self.kv_layers.read(layer.layer_id).key()
-        kv_cache = k_cache.view(
-            -1, self.physical_page_size, self.kv_cache_dim
-        ).unsqueeze(1)
+        if not is_nvfp4_cache:
+            k_cache = self.kv_layers.read(layer.layer_id).key()
+            kv_cache = k_cache.view(
+                -1, self.physical_page_size, self.kv_cache_dim
+            ).unsqueeze(1)
 
         if merge_query:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -4288,11 +4704,22 @@ class DeepseekSparseAttnBackend(
             # output is zero-filled back to the physical batch below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
+        logical_plan = (
+            self._nvfp4_prefill_logical_plan(forward_batch, metadata)
+            if is_prefill and is_nvfp4_cache
+            else None
+        )
         if self.use_fused_topk:
+            # With a logical plan the indexer's fused transform read the plan's
+            # logical table, so these are already scratch rows.
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         elif is_prefill:
+            # With a logical plan the transform's page table is request offset +
+            # position, so its output is already the compact (scratch row) index.
             page_table_1 = transform_index_page_table_prefill(
-                page_table=metadata.page_table_1,
+                page_table=(
+                    metadata.page_table_1 if logical_plan is None else logical_plan[0]
+                ),
                 topk_indices=topk_indices,
                 extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
                 page_size=1,
@@ -4327,10 +4754,16 @@ class DeepseekSparseAttnBackend(
             sparse_mla_top_k_lens = prepare_trtllm_nope_sparse_metadata(page_table_1)
 
         q_scale = 1.0
+        # NVFP4 gather applies the cache's global dequantization scale before
+        # casting to compact FP8, so no additional K descale belongs in BMM1.
         k_scale = (
-            layer.k_scale_float
-            if getattr(layer, "k_scale_float", None) is not None
-            else 1.0
+            1.0
+            if is_nvfp4_cache
+            else (
+                layer.k_scale_float
+                if getattr(layer, "k_scale_float", None) is not None
+                else 1.0
+            )
         )
         bmm1_scale = q_scale * k_scale * layer.scaling
 
@@ -4344,7 +4777,43 @@ class DeepseekSparseAttnBackend(
             padded_q[:, :num_heads].copy_(q_all)
             q_all = padded_q
         q = q_all.view(batch_size, 1, kernel_heads, head_dim)
-        kv = kv_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
+        if is_nvfp4_cache:
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+                gather_dequant_nvfp4_mla_cache_generation,
+            )
+
+            nvfp4_cache, global_scale = self.token_to_kv_pool.get_nvfp4_mla_buffers(
+                layer.layer_id
+            )
+            use_context_gather = is_prefill and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            if use_context_gather:
+                kv, page_table_1 = self._nvfp4_context_gather(
+                    forward_batch,
+                    layer.layer_id,
+                    page_table_1,
+                    nvfp4_cache,
+                    global_scale,
+                    logical_plan,
+                )
+            else:
+                output_scratch, index_scratch = self._acquire_nvfp4_generation_scratch(
+                    page_table_1.numel()
+                )
+                kv, page_table_1 = gather_dequant_nvfp4_mla_cache_generation(
+                    nvfp4_cache,
+                    page_table_1,
+                    global_scale,
+                    head_dim=self.kv_cache_dim,
+                    page_size=self.physical_page_size,
+                    output=output_scratch,
+                    compact_indices=index_scratch,
+                    seq_lens_cpu=forward_batch.seq_lens_cpu,
+                )
+        else:
+            kv = kv_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
         block_tables = page_table_1.unsqueeze(1)
         if row_plan.meta_pad_rows:
             # CP graph metadata includes the physical shard's padding; its
@@ -4398,6 +4867,36 @@ class DeepseekSparseAttnBackend(
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
+
+    def _p_records_fused_q_write(
+        self,
+        q: torch.Tensor,
+        q_rope: torch.Tensor,
+        k: torch.Tensor,
+        k_rope: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        cos_sin_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        """RoPE'd FP8 Q [T, H, 576]; the same launch writes K into the layer's records, at the
+        ids and layer that store_mla would use."""
+        q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        q_pe = q_rope.view(-1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim)
+        q_out = q_pe.new_empty(
+            (q_pe.shape[0], q_pe.shape[1], self.kv_cache_dim), dtype=torch.float8_e4m3fn
+        )
+        kv_layer = self.kv_layers.layer(layer.layer_id)
+        cache_loc = forward_batch.out_cache_loc
+        if kv_layer.plain:
+            kv_layer.view.set_mla_kv_buffer_fused_q(
+                layer, cache_loc, q_nope, q_pe, k, k_rope, cos_sin_cache, forward_batch.positions, q_out
+            )
+        else:
+            kv_layer.view.set_mla_kv_buffer_fused_q(
+                layer, kv_layer._write_loc(layer, cache_loc), q_nope, q_pe, k, k_rope, cos_sin_cache,
+                forward_batch.positions, q_out, layer_id_override=kv_layer.view_layer_id,
+            )
+        return q_out
 
     def _pad_topk_indices(
         self, topk_indices: torch.Tensor, num_tokens: int
@@ -4524,8 +5023,13 @@ class DeepseekSparseAttnBackend(
                 or forward_batch.forward_mode.is_target_verify()
             )
         )
+        attn_metadata = self.forward_metadata
+        if _P_LOGICAL_GATHER and not force_unfused:
+            attn_metadata = self._nvfp4_fused_indexer_metadata(
+                forward_batch, attn_metadata
+            )
         return DSAIndexerMetadata(
-            attn_metadata=self.forward_metadata,
+            attn_metadata=attn_metadata,
             topk_transform_method=self.get_topk_transform_method(
                 forward_batch.forward_mode
             ),
@@ -4536,6 +5040,17 @@ class DeepseekSparseAttnBackend(
             packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
+
+    def _nvfp4_fused_indexer_metadata(self, forward_batch: ForwardBatch, metadata):
+        """SGLANG_DSA_P_LOGICAL_GATHER, fused top-k: the metadata whose page_table_1 is the
+        plan's logical table (fused transform output = scratch rows), else ``metadata``."""
+        cached = self._nvfp4_logical_indexer_metadata
+        if cached is not None and cached[0] is metadata:
+            return cached[1]
+        plan = self._nvfp4_prefill_logical_plan(forward_batch, metadata)
+        out = metadata if plan is None else replace(metadata, page_table_1=plan[0])
+        self._nvfp4_logical_indexer_metadata = (metadata, out)
+        return out
 
     def _compute_flashmla_metadata(
         self,
@@ -4564,6 +5079,7 @@ class DeepseekSparseAttnBackend(
 
 
 class DeepseekSparseAttnMultiStepBackend:
+    _draft_decode_logged = False  # one log line per process
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False
@@ -4589,14 +5105,37 @@ class DeepseekSparseAttnMultiStepBackend:
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
                 )
             )
+        self.draft_schedule_refresh_steps = self._draft_schedule_refresh_steps(
+            seed_dsa_topk_from_draft_extend
+        )
+        # bs -> draft_decode_metadata_writable; reset when that bs is captured.
+        self._draft_decode_writable: dict[int, bool] = {}
+
+    def _draft_schedule_refresh_steps(
+        self, seed_dsa_topk_from_draft_extend: bool
+    ) -> range:
+        # Steps that reuse the draft-extend indexer top-k never run the indexer,
+        # so their DeepGEMM paged-MQA schedule is never read.
+        if seed_dsa_topk_from_draft_extend:
+            return range(0)
+        # The precompute replay refreshes every step but the 3-way-copy ones.
+        first = 3 if self.speculative_num_steps > 3 else 0
+        return range(first, len(self.attn_backends))
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        # The draft steps replay in order within one graph, so they share one
+        # NVFP4 gather scratch.
+        nvfp4_graph_scratch = None
         for i in range(self.speculative_num_steps - 1):
-            self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
+            backend = self.attn_backends[i]
+            backend.init_cuda_graph_state(
+                max_bs, max_num_tokens, nvfp4_graph_scratch=nvfp4_graph_scratch
+            )
+            nvfp4_graph_scratch = backend._nvfp4_cuda_graph_scratch
 
     def init_forward_metadata_out_graph(
         self,
@@ -4619,6 +5158,7 @@ class DeepseekSparseAttnMultiStepBackend:
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=True
                 )
+            self._draft_decode_writable.pop(forward_batch.batch_size, None)
             return
 
         self._init_forward_metadata_replay(forward_batch)
@@ -4629,6 +5169,29 @@ class DeepseekSparseAttnMultiStepBackend:
 
     def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
         bs = forward_batch.batch_size
+        writable = self._draft_decode_writable.get(bs)
+        if writable is None:
+            writable = draft_decode_metadata_writable(self.attn_backends, bs)
+            self._draft_decode_writable[bs] = writable
+            if not type(self)._draft_decode_logged:
+                type(self)._draft_decode_logged = True
+                logger.info(
+                    "DSA draft-decode replay metadata: %s (first decision at bs %d, "
+                    "%d step backends)",
+                    "one bounded launch" if writable else "precompute + copies",
+                    bs,
+                    len(self.attn_backends),
+                )
+        if writable:
+            write_draft_decode_metadata(
+                backends=self.attn_backends,
+                seq_lens=forward_batch.seq_lens,
+                req_pool_indices=forward_batch.req_pool_indices,
+                bs=bs,
+                schedule_refresh_steps=self.draft_schedule_refresh_steps,
+            )
+            return
+
         # Precompute metadata once (shared across all backends)
         precomputed = self.attn_backends[0]._precompute_replay_metadata(
             bs=bs,
