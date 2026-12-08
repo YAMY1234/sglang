@@ -3500,6 +3500,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        decode_req.req.admission_id = int(output_bootstrap_room[1].item())
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the

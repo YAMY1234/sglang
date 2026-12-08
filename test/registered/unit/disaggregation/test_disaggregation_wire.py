@@ -2330,6 +2330,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             output_topk_index=torch.tensor([7]),
             output_dsa_topk_indices=seed,
             bootstrap_room=9,
+            admission_id=0,
         )
 
     @staticmethod
@@ -2584,6 +2585,49 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 req.sampling_mask_rows.take().to_lists(support_logprobs=True),
                 ([[5, 1], [6, 2]], [[-0.5, -2.25], [-0.25, -1.75]]),
             )
+
+    def test_admission_id_rides_the_bootstrap_room_row(self):
+        """The prefill's admission id reaches the decode request through column 1 of
+        the bootstrap_room row; a request without one ships 0 over a reused slot."""
+        buffers = self._make_buffers()
+        fields = dict.fromkeys(
+            f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
+        )
+        fields["model_config"] = SimpleNamespace(self_opened_think_start_ids=None)
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.scheduler = SimpleNamespace(
+            kv_checksum_computer=None,
+            batch_result_processor=SchedulerBatchResultProcessor(**fields),
+        )
+        queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        queue.metadata_buffers = buffers
+        for aid in ((1 << 62) + 5, 0):
+            with self.subTest(admission_id=aid):
+                prefill_req = self._make_req(None)
+                prefill_req.admission_id = aid
+                buffers.set_buf(prefill_req)
+                self.assertEqual(int(buffers.bootstrap_room[0, 0]), 9)
+                self.assertEqual(int(buffers.bootstrap_room[0, 1]), aid)
+                req = SimpleNamespace(
+                    rid="r0",
+                    bootstrap_host="127.0.0.1",
+                    bootstrap_room=9,
+                    output_ids=[],
+                    admission_id=-1,
+                    require_reasoning=False,
+                    return_logprob=False,
+                    return_sampling_mask=False,
+                    time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+                )
+                queue._commit_transfer_to_req(
+                    DecodeRequest(
+                        req=req,
+                        kv_receiver=SimpleNamespace(clear=lambda: None),
+                        metadata_buffer_index=0,
+                    )
+                )
+                self.assertEqual(req.admission_id, aid)
+                self.assertEqual(req.output_ids, [101])
 
     def test_decode_input_requires_valid_seed_for_every_request(self):
         seeds = (

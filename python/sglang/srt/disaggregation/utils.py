@@ -1170,6 +1170,7 @@ class MetadataBuffers:
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
         )
+        self.bootstrap_room[req.metadata_buffer_index, 1] = req.admission_id
 
 
 #########################
