@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import functools
 import logging
 from typing import Optional, Tuple
@@ -24,6 +25,8 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa import verify_topk
 import os as _l38_os
 _L38_TRT_TOPK = _l38_os.environ.get("SGLANG_L38_TRT_TOPK", "0") == "1"
+# L38 dense16: TRT's flat index scorer on the BF16 cache for grouped (4-row) decode scoring (l38_dense16.py).
+_L38_DENSE16 = _l38_os.environ.get("SGLANG_L38_DENSE16", "0") == "1"
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
     _positive_env_int,
@@ -1002,6 +1005,20 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len, score_q4_requests, min_scored_len=self.block_topk,
             )
         else:
+            logits = None
+            if _L38_DENSE16 and use_fast_topk and max_model_len > 0:
+                import l38_dense16 as _l38_d16
+
+                _d16_out = torch.empty(
+                    (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+                )
+                if _l38_d16.applies(q, compressed_cache, compressed_page_table, _d16_out,
+                                    rows_per_group, self.index_n_heads):
+                    logits = _l38_d16.score(
+                        q, compressed_cache, compressed_page_table, compressed_lengths,
+                        _d16_out, math.sqrt(q.shape[-1]),
+                    )
+        if logits is None:
             logits = qsa_mqa_decode(
                 q,
                 compressed_cache,
