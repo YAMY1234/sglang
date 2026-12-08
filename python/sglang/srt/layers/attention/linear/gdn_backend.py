@@ -90,6 +90,7 @@ _GDN_FUSED_VERIFY_GLUE = (
 # The kernel's grid is one program per (request, value head), so B only sets the grid.
 _GDN_FUSED_VERIFY_GLUE_DEFAULT_MAX_BS = 4
 _GDN_FUSED_VERIFY_GLUE_MAX_BS = envs.SGLANG_GDN_FUSED_VERIFY_GLUE_MAX_BS.get()
+_PREFILL_LAYER_META_CACHE = envs.SGLANG_PREFILL_LAYER_META_CACHE.get()
 _GDN_FUSED_VERIFY_GLUE_ABOVE_MAX_BS = (
     "inactive (unsupported layer/batch shape)"
     if _GDN_FUSED_VERIFY_GLUE_MAX_BS == _GDN_FUSED_VERIFY_GLUE_DEFAULT_MAX_BS
@@ -643,6 +644,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
     _sparse_ckpt_enabled: bool = False
     _sparse_ckpt_args: Optional[tuple] = None
     _sparse_ckpt_passes: int = 0
+    # SGLANG_PREFILL_LAYER_META_CACHE: (forward metadata, extend_prefix_lens, the conv's
+    # has_initial_state), so the forward's GDN layers share one compare.
+    _has_initial_state_args: Optional[tuple] = None
 
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
@@ -1830,6 +1834,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             v.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        if not _PREFILL_LAYER_META_CACHE:
+            return forward_batch.extend_prefix_lens > 0
+        args = self._has_initial_state_args
+        prefix_lens = forward_batch.extend_prefix_lens
+        if args is None or args[0] is not self.forward_metadata or args[1] is not prefix_lens:
+            args = (self.forward_metadata, prefix_lens, prefix_lens > 0)
+            self._has_initial_state_args = args
+        return args[2]
+
     def _convolve_prefill_split(
         self,
         layer: RadixLinearAttention,
@@ -1852,7 +1866,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             q_dim=layer.q_dim,
             k_dim=layer.k_dim,
             activation=layer.activation,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             **conv_kwargs,
         )
@@ -1874,7 +1888,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,

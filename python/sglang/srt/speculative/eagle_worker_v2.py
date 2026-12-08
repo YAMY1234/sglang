@@ -7,8 +7,10 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.speculative.row_argmax import SPEC_ROW_ARGMAX, spec_row_argmax
+from sglang.srt.layers.logits_processor import _HEAD_SHARD, _HEAD_SHARD_K
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_from_ids,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
@@ -1006,6 +1008,37 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
+                elif (
+                    self.topk == 1
+                    and logits_output.next_token_topk_ids is not None
+                    and fold_slots is not None
+                    and i < len(fold_slots)
+                ):
+                    from sglang.kernels.ops.speculative.draft_step_fold import (
+                        finalize_next_input,
+                    )
+
+                    slot = fold_slots[i]
+                    topk_p, topk_index = finalize_next_input(
+                        logits_output.next_token_logits,
+                        forward_batch.positions,
+                        draft_tokens_topk1,
+                        i + 1,
+                        slot,
+                        mrope_positions=mrope,
+                        topk_ids=logits_output.next_token_topk_ids,
+                    )
+                    forward_batch._q38_step_fold_embedding = slot.embedding
+                elif self.topk == 1 and logits_output.next_token_topk_ids is not None:
+                    # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
+                    topk_p, topk_index = draft_topk1_from_ids(
+                        logits_output.next_token_logits,
+                        logits_output.next_token_topk_ids,
+                        forward_batch.positions,
+                        draft_tokens_topk1,
+                        i + 1,
+                        mrope_positions=mrope,
+                    )
                 elif self.topk == 1:
                     if _is_cuda or _is_hip:
                         if fold_slots is not None and i < len(fold_slots):
@@ -1047,12 +1080,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
-                maybe_detect_oob(
-                    topk_index,
-                    0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
-                )
+                if logits_output.next_token_topk_ids is None:
+                    maybe_detect_oob(
+                        topk_index,
+                        0,
+                        logits_output.next_token_logits.shape[-1],
+                        f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
@@ -1441,6 +1475,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_logits_output.next_token_logits = (
                 draft_logits_output.next_token_logits[select_index]
             )
+            if draft_logits_output.next_token_topk_ids is not None:
+                draft_logits_output.next_token_topk_ids = (
+                    draft_logits_output.next_token_topk_ids[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1465,6 +1503,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ret_draft_probs = None
         elif draft_logits_output.q38c_draft_top1 is not None:
             ret_topk_p, ret_topk_index = draft_logits_output.q38c_draft_top1
+            ret_draft_probs = None
+        elif draft_logits_output.next_token_topk_ids is not None:
+            # SGLANG_Q38_HEAD_SHARD: the draft extend's argmax is already reduced
+            ret_topk_index = draft_logits_output.next_token_topk_ids[:, :1]
+            ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             ret_draft_probs = None
         elif get_spec().speculative_use_rejection_sampling:
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
@@ -2424,6 +2467,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
+        if _HEAD_SHARD:
+            # the verify logits keep only the top-K of each row
+            assert batch.forward_mode.is_idle() or (
+                batch.sampling_info.is_all_greedy
+                or (max_top_k is not None and max_top_k <= _HEAD_SHARD_K)
+            ), "SGLANG_Q38_HEAD_SHARD needs all-greedy or 1 < top_k <= SGLANG_Q38_HEAD_SHARD_K"
         if self._late_join and self._post_verify_graphs is not None:
             # the verify reads the GDN checkpoint / ring / cursors the pending commit writes
             self._post_verify_graphs.join()

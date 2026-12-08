@@ -583,6 +583,47 @@ def _launch_ws(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, m_buf, l_
     )
 
 
+# L38: SGLANG_L38_TRT_VERIFY=1 serves the verify with TRT-LLM's grouped e4m3 kernel (qsa_paged_sparse_gqa_fp8_verify,
+# vendored as l38_trtllm on PYTHONPATH): the token union built in shared memory from per-row bitmaps, so kernel U and
+# the merge (one-wave plans) go away; kernel 1 (new K/V write) stays. Our pool is viewed as [pages, kv heads, page, dim].
+_TRT_VERIFY = _env_flag("SGLANG_L38_TRT_VERIFY")
+_TRT_PAGE = _env_num("SGLANG_L38_TRT_VERIFY_PAGE", 64, int)
+# TRT's wide plan holds 4 rows' bitmaps only up to 262016 tokens a table row (its engine's max_seq_len); our
+# req_to_token rows are wider (>= 262144), so the table is cut there: a request past it would lose its tail.
+_TRT_MAX_TOKENS = _env_num("SGLANG_L38_TRT_VERIFY_MAX_TOKENS", 262016, int)
+_TRT_COLS: dict = {}
+_TRT_LOGGED: set = set()
+if _TRT_VERIFY:
+    from l38_trtllm._torch.modeling_v2.models.qwen4_exp.ops.attention import qsa_paged_sparse_gqa_fp8_verify as _trt_v
+    from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices as _trt_expand
+
+
+def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions, width,
+                scale, ratio, out):
+    rows, (kv_heads, dim), page = q3.shape[0], k_cache.shape[1:], _TRT_PAGE
+    npages = k_cache.shape[0] // page
+    kc = k_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
+    vc = v_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
+    key = (q3.device, req_to_token.shape[1])
+    cols = _TRT_COLS.get(key)
+    if cols is None:
+        cols = _TRT_COLS[key] = torch.arange(0, min(req_to_token.shape[1], _TRT_MAX_TOKENS), page, device=q3.device)
+    reqs = row_requests[::width].long()
+    table = (req_to_token[reqs[:, None], cols[None, :]] // page).contiguous()
+    ridx = torch.arange(rows // width, device=q3.device, dtype=torch.int32).repeat_interleave(width)
+    sel = _trt_expand(block_indices, query_positions.long(), sequence_lens.long(), compress_ratio=ratio,
+                      token_topk=block_indices.shape[1] * ratio).to(torch.int32).contiguous()
+    if not _trt_v.takes_grouped(q3, kc, table, sel, page, width):
+        return None
+    if rows not in _TRT_LOGGED:
+        _TRT_LOGGED.add(rows)
+        logger.info("L38 TRT grouped verify engaged rows=%d width=%d requests=%d plan=%s", rows, width, rows // width,
+                    _trt_v.plan_launch(rows // width, kv_heads, sel.shape[1], _num_sms(q3.device)))
+    res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, sel, ridx, page, scale, width)
+    out.copy_(res.view(rows, -1))
+    return out
+
+
 def qsa_pool_union_decode_ws(
     q,
     k_cache,
@@ -646,6 +687,11 @@ def qsa_pool_union_decode_ws(
             _qsa_write_new_kv[(rows, kv_heads)](
                 k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0), kv_heads, dim, pdl, num_warps=1, **pdl_kw
             )
+    if _TRT_VERIFY:
+        res = _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
+                          query_positions, width, scale, ratio, out)
+        if res is not None:
+            return res
     union._qsa_union_tokens[(requests,)](
         block_indices,
         block_indices.stride(0),

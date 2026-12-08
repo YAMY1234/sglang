@@ -175,6 +175,70 @@ def _build_sparse_target_support_tensors(
     )
 
 
+@torch.compile(dynamic=True)
+def _sparse_support_from_topk_tensors(
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    batch_size: int,
+    forward_width: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """_build_sparse_target_support_tensors for a top-K already merged across the vocabulary
+    shards (SGLANG_Q38_HEAD_SHARD): rows past a request's top_k are masked as there."""
+    rows, width = topk_logits.shape
+    expanded_temperatures = torch.repeat_interleave(
+        temperatures, forward_width, dim=0
+    ).reshape(rows, -1)
+    expanded_top_ks = torch.repeat_interleave(top_ks, forward_width, dim=0).reshape(
+        rows, 1
+    )
+    expanded_top_ps = torch.repeat_interleave(top_ps, forward_width, dim=0).reshape(
+        rows, 1
+    )
+    ranks = torch.arange(width, dtype=expanded_top_ks.dtype, device=topk_logits.device)[
+        None, :
+    ]
+    probs = _normalize_sparse_topk_probs(
+        topk_logits,
+        expanded_temperatures,
+        ranks < expanded_top_ks,
+        expanded_top_ps,
+    )
+    return (
+        topk_ids.view(batch_size, forward_width, width),
+        probs.view(batch_size, forward_width, width),
+    )
+
+
+def sample_uno_tree_target_tokens_from_topk(
+    *,
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    sampling_info: Any,
+    batch_size: int,
+    verify_width: int,
+) -> torch.Tensor:
+    """sample_uno_tree_target_tokens from a merged top-K (values descending)."""
+    if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+        top_ps = sampling_info.top_ps
+    else:
+        top_ps = torch.ones(
+            (batch_size,), dtype=torch.float32, device=topk_logits.device
+        )
+    support_ids, support_probs = _sparse_support_from_topk_tensors(
+        topk_logits,
+        topk_ids,
+        sampling_info.temperatures,
+        sampling_info.top_ks,
+        top_ps,
+        batch_size,
+        verify_width,
+    )
+    return _sample_from_support(support_ids, support_probs)
+
+
 def _build_sparse_target_support(
     *,
     next_token_logits: torch.Tensor,
