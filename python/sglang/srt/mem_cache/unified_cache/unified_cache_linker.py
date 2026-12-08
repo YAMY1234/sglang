@@ -392,6 +392,8 @@ class UnifiedCacheLinkerWrapper:
         self.pp_outbox: list[tuple] = []
         self.pp_round = 0
         self.prefetch_late_votes = 0
+        # PP last stage: votes of rounds the release ring did not take yet.
+        self.pp_held_votes: list[tuple[int, tuple]] = []
         # PP prefill: what the stall supervisor reads (see _pp_supervise): the
         # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag.
         self.pp_oldest: Optional[tuple[float, int, str]] = None
@@ -790,6 +792,20 @@ class UnifiedCacheLinkerWrapper:
             votes = votes + [(self.cache.pp_rank, v) for v in self._pp_own_votes()]
         self._pp_check_stalled(shutting_down)
         return number, decided, freed, votes
+
+    def pp_carry_votes(self, consensus: PPPrefetchConsensus, released: bool):
+        """PP last stage, at its release step: the loop does not release its
+        first pp_async_batch_depth rounds (tmbs not yet full). Their votes are
+        held and go with the next round it releases, so each vote enters the
+        release ring exactly once."""
+        number, decided, freed, votes = consensus.prefetch
+        if not released:
+            self.pp_held_votes += votes
+            return consensus
+        if not self.pp_held_votes:
+            return consensus
+        votes, self.pp_held_votes = self.pp_held_votes + votes, []
+        return PPPrefetchConsensus(consensus, (number, decided, freed, votes))
 
     def pp_take_ring_votes(self, prefetch_round) -> None:
         """PP stage 0, at the release consensus: the votes stages k >= 1 added
@@ -1373,6 +1389,7 @@ class UnifiedCacheLinkerWrapper:
         self.pp_stage_votes.clear()
         self.pp_inbox.clear()
         self.pp_outbox.clear()
+        self.pp_held_votes.clear()
         self.pp_oldest = None
         self.hit_markers.clear()
         self.inflight_load_rids.clear()

@@ -833,7 +833,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 disagg_prefill_transfer_queue=[],
                 get_rids=lambda *args: ([], []),
                 gracefully_exit=False,
-                pp_group=SimpleNamespace(is_first_rank=cache.pp_rank == 0),
+                pp_group=SimpleNamespace(
+                    is_first_rank=cache.pp_rank == 0,
+                    is_last_rank=cache.pp_rank == pp_size - 1,
+                ),
+                _pp_lagged_drain=False,
             )
             scheduler._pp_prefetch_linker = lambda scheduler=scheduler: (
                 SchedulerPPMixin._pp_prefetch_linker(scheduler)
@@ -1675,14 +1679,21 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             self._assert_balanced(cache, allocator)
             cache.sanity_check()
 
-    def _pp_staggered(self, stages, ticks, before_tick=None, after_tick=None):
-        """The PD prefill PP loop's cadence: at tick t stage k runs its
-        iteration t - k: its transfer consensus, then its admission. The last
-        stage's consensus of iteration t - (L - 1), made at tick t, is the
-        release stage 0 receives in its iteration t, after its admission.
-        Returns the first tick at which stage 0's admission sees no pending
-        prefetch."""
-        last_rank = len(stages) - 1
+    def _pp_staggered(self, stages, ticks, before_tick=None, after_tick=None, depth=0):
+        """The PD prefill PP loop's cadence, with pp_async_batch_depth = depth:
+        at tick t stage k runs its iteration t - k: its transfer consensus, then
+        its admission. The last stage hands each consensus to the real release
+        step (_pp_pd_send_consensus_release_ids, with the loop's tmbs and
+        index), which sends nothing in its first depth iterations; what it
+        sends at tick t stage 0 receives in its iteration t, after its
+        admission. Returns the first tick at which stage 0's admission sees no
+        pending prefetch."""
+        pp_size, loop = len(stages), len(stages) + depth
+        last = stages[-1][0].scheduler
+        sent, tmbs = [], [None] * loop
+        last._pp_send_pyobj_to_next_stage = lambda payload, async_send: (
+            sent.append(payload) or []
+        )
         out, published = {}, None
         for tick in range(ticks):
             if before_tick is not None:
@@ -1693,32 +1704,37 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     continue
                 prev = out.get((rank - 1, iteration))
                 cache.scheduler._pp_recv_pyobj_from_prev_stage = lambda p=prev: p
-                out[rank, iteration] = (
+                out[rank, iteration] = consensus = (
                     SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(cache.scheduler)
                 )
+                if rank == pp_size - 1:
+                    mb = iteration % loop
+                    tmbs[mb] = consensus
+                    SchedulerPPMixin._pp_pd_send_consensus_release_ids(
+                        last, tmbs, (mb + pp_size) % loop, None, consensus
+                    )
                 if rank == 0 and published is None and not cache.linker.prefetches:
                     published = tick
-            release = out.get((last_rank, tick - last_rank))
-            if release is not None:
-                self._pp_release(stages, release)
+            while sent:
+                self._pp_release(stages, sent.pop(0))
             if after_tick is not None:
                 after_tick(tick)
         return published
 
     def test_pp_publish_waits_at_most_l_minus_k_iterations_after_the_last_read(self):
-        """Four stages, as on the GLM P (PP4), on the real loop's cadence.
-        Counted in stage 0's iterations, from the read that lands last (on
-        stage k) to the first admission on stage 0 that sees the prefetch
-        published: stage k's next consensus sends its vote down the stages
-        (3 - k iterations to the last stage), the release reaches stage 0 at
-        that iteration, and stage 0's next consensus publishes before its
-        admission: 4 - k, or 0 when stage 0's own read lands last (the others'
-        votes are already there); one more when the read lands after that
-        stage's consensus point. The old head (decided in the forward fold,
-        applied at stage 0's release after admission) took 4 - k for every k,
-        4 for k = 0."""
-        for last, landed_before in product(range(4), (True, False)):
-            with self.subTest(last=last, landed_before=landed_before):
+        """Four stages, as on the GLM P (PP4), on the real loop's cadence and
+        release step, async depth 0 and 2. Counted in stage 0's iterations,
+        from the read that lands last (on stage k) to the first admission on
+        stage 0 that sees the prefetch published: stage k's next consensus
+        sends its vote down the stages (3 - k iterations to the last stage),
+        the release reaches stage 0 at that iteration, and stage 0's next
+        consensus publishes before its admission: 4 - k, or 0 when stage 0's
+        own read lands last (the others' votes are already there); one more
+        when the read lands after that stage's consensus point. The old head
+        (decided in the forward fold, applied at stage 0's release after
+        admission) took 4 - k for every k, 4 for k = 0."""
+        for last, landed_before, depth in product(range(4), (True, False), (0, 2)):
+            with self.subTest(last=last, landed_before=landed_before, depth=depth):
                 stages = self._pp_stages(pp_size=4)
                 for cache, backend, req, _ in stages:
                     self._enqueue(cache, req)
@@ -1737,12 +1753,37 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     16,
                     before_tick=lambda tick: land(tick, True),
                     after_tick=lambda tick: land(tick, False),
+                    depth=depth,
                 )
                 waited = (4 - last if last else 0) + (0 if landed_before else 1)
                 assert published - landing == waited
                 for cache, _, req, allocator in stages:
                     assert self._match(cache, req).device_prefix_len == 6
                     assert allocator.available_size() == 26
+
+    def test_review_a_stopped_vote_survives_the_real_release_rings_async_warmup(
+        self,
+    ):
+        """Reviewer's F3: with pp_async_batch_depth = d > 0 the loop's release
+        step sends nothing in the last stage's first d iterations (tmbs not yet
+        full). Reads that already stopped vote in those rounds; the last stage
+        holds those votes and sends them with the first round it releases, so
+        each vote enters the ring once and the prefetch publishes on every
+        stage, at tick 2 + d (PP2). On 91c0cdfe5d the votes were spent in the
+        unreleased rounds and it never published."""
+        for depth in (0, 1, 2, 4):
+            with self.subTest(depth=depth):
+                stages = self._pp_stages()
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    backend.prefetch_futures[-1].set_result(True)
+                assert self._pp_staggered(stages, 8, depth=depth) == 2 + depth
+                assert stages[0][0].linker.prefetch_late_votes == 0
+                assert not stages[-1][0].linker.pp_held_votes
+                for cache, _, req, allocator in stages:
+                    assert self._match(cache, req).device_prefix_len == 6
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator)
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()

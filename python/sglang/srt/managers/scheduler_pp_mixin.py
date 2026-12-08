@@ -1111,7 +1111,12 @@ class SchedulerPPMixin:
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
-            if tmbs[next_first_rank_mb_id] is not None:
+            released = tmbs[next_first_rank_mb_id] is not None
+            # PD prefill prefetch: a skipped round's votes go with the next release.
+            if isinstance(transferred_rids, PPPrefetchConsensus):
+                linker = self.tree_cache.linker
+                transferred_rids = linker.pp_carry_votes(transferred_rids, released)
+            if released:
                 release_rids = transferred_rids
                 payload = release_rids
                 if self._pp_lagged_drain:
