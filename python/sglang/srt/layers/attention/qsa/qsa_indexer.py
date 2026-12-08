@@ -131,6 +131,10 @@ def _qsa_env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off", "")
 
 
+# Decode top-k through the cluster top-k kernel (same block sets as fast_topk; trt_topk.py).
+_QSA_TOPK_CLUSTER = _qsa_env_flag("SGLANG_QSA_TOPK_CLUSTER", "0")
+
+
 def _qpf_enabled() -> bool:
     from sglang.srt.layers.attention.qsa.prologue_fold import QPF_ENABLED
 
@@ -995,12 +999,20 @@ class QSAIndexer(MultiPlatformOp):
                 else:
                     from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-                block_indices = fast_topk(
-                    logits,
-                    compressed_lengths.to(torch.int32),
-                    topk=self.block_topk,
-                    row_starts=None,
-                )
+                block_indices = None
+                if _QSA_TOPK_CLUSTER and not use_mk:
+                    from sglang.srt.layers.attention.qsa.trt_topk import topk as cluster_topk
+
+                    block_indices = cluster_topk(
+                        logits, compressed_lengths, self.block_topk
+                    )
+                if block_indices is None:
+                    block_indices = fast_topk(
+                        logits,
+                        compressed_lengths.to(torch.int32),
+                        topk=self.block_topk,
+                        row_starts=None,
+                    )
             if _qsa_env_flag("SGLANG_QSA_SHADOW_CHECK", "0"):
                 _qsa_shadow_check(
                     q,
