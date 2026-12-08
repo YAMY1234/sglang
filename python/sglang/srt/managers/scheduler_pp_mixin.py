@@ -214,6 +214,8 @@ class SchedulerPPMixin:
     _pp_hicache_piggyback: bool = False
     _pp_prefetch_verdict_relay: bool = False
     _pp_prefill_relay_before_d2h: bool = False
+    # SGLANG_HICACHE_PP_LAGGED_DRAIN: the ring min rides the release consensus to PP0.
+    _pp_lagged_drain: bool = False
     _pp_prefill_host_output_copy: bool = False
 
     @DynamicGradMode()
@@ -468,6 +470,8 @@ class SchedulerPPMixin:
 
                 if tmbs[next_mb_id] is not None:
                     next_release_rids = self._pp_recv_pyobj_from_prev_stage()
+                    if self._pp_lagged_drain and self.pp_group.is_first_rank:
+                        next_release_rids = self._pp_take_lag_mark(next_release_rids)
                 self._pp_commit_comm_work(send_release_work)
                 # The current forward is already submitted. Publish its inputs
                 # after the release protocol, before waiting on the OLD result.
@@ -895,6 +899,32 @@ class SchedulerPPMixin:
         )
         if self._pp_hicache_piggyback:
             tree_cache.pp_counts_piggyback = True
+        lag_mode = os.environ.get("SGLANG_HICACHE_PP_LAGGED_DRAIN", "0")
+        self._pp_lagged_drain = lag_mode not in ("", "0")
+        if self._pp_lagged_drain:
+            unmet = [
+                name
+                for name, ok in (
+                    ("mode 1|all|backup", lag_mode in ("1", "all", "backup")),
+                    ("PP>1", parallel.pp_size > 1),
+                    ("TP1", parallel.tp_size == 1),
+                    ("no attention DP", not parallel.attn_dp_enabled),
+                    ("UnifiedRadixCache", isinstance(tree_cache, UnifiedRadixCache)),
+                    ("no cache linker", getattr(tree_cache, "linker", None) is None),
+                    ("host cache mode", getattr(tree_cache, "host_memory_mode", None) != "buffer_only"),
+                )
+                if not ok
+            ]
+            if unmet:
+                raise ValueError(f"SGLANG_HICACHE_PP_LAGGED_DRAIN={lag_mode} needs: {unmet}")
+            from sglang.srt.mem_cache.unified_radix_cache import PP_LAG_RELEASE_KEY
+
+            self._pp_lag_key = PP_LAG_RELEASE_KEY
+            tree_cache.enable_pp_lagged_drain("backup" if lag_mode == "backup" else "all")
+            logger.info(
+                "HICACHE_PP_LAGGED_DRAIN enabled mode=%s pp_rank=%d (engages at the first storage drain)",
+                lag_mode, parallel.pp_rank,
+            )
         self._pp_prefetch_verdict_relay = (
             envs.SGLANG_PREFETCH_VERDICT_RELAY.get()
             and parallel.pp_size > 1
@@ -1054,8 +1084,14 @@ class SchedulerPPMixin:
         if self.pp_group.is_last_rank:
             if tmbs[next_first_rank_mb_id] is not None:
                 release_rids = transferred_rids
+                payload = release_rids
+                if self._pp_lagged_drain:
+                    mark = self.tree_cache.pp_lag_mark()
+                    if mark is not None:
+                        payload = dict(release_rids)
+                        payload[self._pp_lag_key] = mark
                 send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
+                    payload, async_send=True
                 )
         # 4 (Release): send the release rids from non last rank to the next rank
         else:
@@ -1064,6 +1100,12 @@ class SchedulerPPMixin:
                     release_rids, async_send=True
                 )
         return send_release_work, release_rids
+
+    def _pp_take_lag_mark(self: Scheduler, rids):
+        """PP0: pop the ring min off the release consensus before anything reads it."""
+        if isinstance(rids, dict) and self._pp_lag_key in rids:
+            self.tree_cache.pp_lag_note_mark(rids.pop(self._pp_lag_key))
+        return rids
 
     def _pp_record_comm_event(self: Scheduler) -> Optional[torch.Event]:
         """Mark the tail of the PP comm stream; None when not overlapping."""

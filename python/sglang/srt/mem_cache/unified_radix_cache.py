@@ -6,12 +6,13 @@ import logging
 import os
 import threading
 import time
+import zlib
 from array import array
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
 from http import HTTPStatus
-from queue import Queue
+from queue import Empty, Queue
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -179,6 +180,203 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 
+
+# SGLANG_HICACHE_PP_LAGGED_DRAIN (default off): see PPLaggedDrain.
+PP_LAG_RELEASE_KEY = "__pp_lagged_drain_mark__"
+_PP_LAG_INF = 1 << 62
+_PP_LAG_MOD = (1 << 61) - 1
+
+
+class PPLaggedDrain:
+    """Lagged-MIN drain of the storage queues filled by per-rank IO under PP.
+
+    Each PP rank drains exactly PP0's count of every storage-control queue at the same
+    loop point. ack_backup_queue (and the host release queues) are filled by this rank's
+    own IO, so a rank whose L3 write acks later than PP0's blocks in q.get() and stalls
+    the ring. Here PP0 drains, of these queues, target = min(its produced, the ring min
+    of the other ranks' produced), produced = consumed + qsize (monotone). The min rides
+    the ready-count vector downstream (each stage folds its own produced in) and returns
+    to PP0 inside the last stage's release consensus. Every rank still drains the same n
+    at the same loop point, and never an item it has not produced. Commits on these
+    queues come about one ring trip later.
+    Checks: I1 each stage's consumed count and digest equal PP0's (one drain behind);
+    I2 PP0 drains no item beyond the ring min; I3 a lagged get finds its item (else
+    counted, and the blocking get keeps the old behaviour)."""
+
+    def __init__(self, pp_rank: int, pp_size: int, mode: str):
+        self.pp_rank, self.pp_size, self.mode = pp_rank, pp_size, mode
+        self.names: list[str] = []
+        self.ids: list[int] = []
+        self.positions: list[int] = []  # index in the storage-count tuple
+        self.index: dict[int, int] = {}  # id(queue) -> lagged slot
+        self.qs: list = []
+        self.write_back = None
+        self.epoch = 0
+        self.consumed_n: list[int] = []
+        self.digest: list[int] = []
+        self.prev = None  # (consumed, digest) after this rank's previous drain
+        self.last_produced: list[int] = []
+        self.m_latest: Optional[list[int]] = None  # PP0: newest ring min
+        self.mark: Optional[list[int]] = None  # last stage: [epoch, *ring min]
+        self.agreed: list[int] = []
+        self.drain_base: list[int] = []
+        self.stats = dict(drains=0, consumed=0, empty_gets=0, i1_checks=0, i1_skipped=0, marks=0, held=0)
+        self.engaged = False
+        self.last_log = 0.0
+        self.last_mark_t = time.monotonic()
+
+    def _reset(self, cc, extra_pool_names, write_back) -> None:
+        named = [("ack_backup_queue", cc.ack_backup_queue, 2)]
+        if self.mode == "all":
+            named.append(("host_mem_release_queue", cc.host_mem_release_queue, 3))
+            extra = getattr(cc, "extra_host_mem_release_queues", {})
+            for j, name in enumerate(extra_pool_names):
+                named.append((f"extra_release.{name}", extra[name], 4 + j))
+        self.names = [n for n, _, _ in named]
+        self.qs = [q for _, q, _ in named]
+        self.positions = [p for _, _, p in named]
+        self.ids = [id(q) for q in self.qs]
+        self.index = {id(q): i for i, q in enumerate(self.qs)}
+        self.write_back = write_back
+        k = len(self.qs)
+        self.consumed_n, self.digest = [0] * k, [0] * k
+        self.prev = ([0] * k, [0] * k)
+        self.m_latest, self.mark = None, None
+        self.last_produced = [q.qsize() for q in self.qs]
+
+    def _total(self, i: int) -> int:
+        # Every scheduler-thread take goes through _drain_queue, write-back _wait's too
+        # (it calls _drain_storage_control_queues_impl), so consumed_n is the whole count.
+        return self.consumed_n[i]
+
+    def produced(self, i: int) -> int:
+        return self._total(i) + self.qs[i].qsize()
+
+    def begin(self, cc, extra_pool_names, write_back) -> None:
+        """Bind the queues; a swapped or cleared queue starts a new epoch on every rank."""
+        want = [id(cc.ack_backup_queue)]
+        if self.mode == "all":
+            extra = getattr(cc, "extra_host_mem_release_queues", {})
+            want += [id(cc.host_mem_release_queue)] + [id(extra[n]) for n in extra_pool_names]
+        if want != self.ids or write_back is not self.write_back:
+            # Swaps come from replicated actions (reset, attach), so every rank re-binds at the same point.
+            if self.ids:
+                self.epoch += 1
+                logger.warning("HICACHE_PP_LAGGED_DRAIN new epoch %d (queues re-bound)", self.epoch)
+            self._reset(cc, extra_pool_names, write_back)
+            return
+        now = [self.produced(i) for i in range(len(self.qs))]
+        if any(a < b for a, b in zip(now, self.last_produced)) and not self.stats.get("non_monotone"):
+            self.stats["non_monotone"] = 1
+            logger.warning("HICACHE_PP_LAGGED_DRAIN produced count went down: %s -> %s", self.last_produced, now)
+        self.last_produced = now
+
+    def request_reset(self) -> None:
+        """Cache reset (replicated on every rank): the queues are cleared, start a new epoch."""
+        self.ids = []
+        if self.qs:
+            self.epoch += 1
+        self.qs, self.index = [], {}
+
+    def slot_len(self) -> int:
+        return 3 * len(self.qs) + 1
+
+    def pp0_counts(self, sizes: tuple) -> tuple[tuple, list[int]]:
+        """PP0: lagged counts = min(own produced, ring min) - consumed; plus the slots."""
+        sizes = list(sizes)
+        held = 0
+        self.drain_base = [self.consumed_n[i] for i in range(len(self.qs))]
+        for i, pos in enumerate(self.positions):
+            total = self._total(i)
+            ring = self.m_latest[i] if self.m_latest is not None else total
+            target = min(self.produced(i), ring)
+            n = max(0, target - total)
+            # I2: PP0 never drains past what every other stage had produced.
+            assert total + n <= max(ring, total), "HICACHE_PP_LAGGED_DRAIN I2: PP0 ahead of the ring"
+            held += self.produced(i) - total - n
+            sizes[pos] = n
+        self.stats["held"] = held
+        consumed, digest = self.prev
+        slots = [_PP_LAG_INF] * len(self.qs) + list(consumed) + list(digest) + [self.epoch]
+        return tuple(sizes), slots
+
+    def placeholder(self) -> list[int]:
+        self.drain_base = [self.consumed_n[i] for i in range(len(self.qs))]
+        return [0] * self.slot_len()
+
+    def fold_values(self, values: list, offset: int) -> list:
+        """Stages after PP0: fold this rank's produced into the ring min before forwarding."""
+        for i in range(len(self.qs)):
+            values[offset + i] = min(int(values[offset + i]), self.produced(i))
+        return values
+
+    def after_sync(self, slots: list, sizes: tuple) -> None:
+        k = len(self.qs)
+        self.agreed = [int(sizes[p]) for p in self.positions]
+        if self.pp_rank == 0:
+            return
+        ring, consumed, digest, epoch = slots[:k], slots[k : 2 * k], slots[2 * k : 3 * k], slots[3 * k]
+        if epoch == self.epoch:
+            self.stats["i1_checks"] += 1
+            mine = self.prev
+            if list(consumed) != mine[0] or list(digest) != mine[1]:
+                raise RuntimeError(
+                    "HICACHE_PP_LAGGED_DRAIN I1: stage %d drained %s digest %s, PP0 %s digest %s (queues %s)"
+                    % (self.pp_rank, mine[0], mine[1], list(consumed), list(digest), self.names)
+                )
+        else:
+            self.stats["i1_skipped"] += 1
+        if self.pp_rank == self.pp_size - 1:
+            self.mark = [self.epoch] + [int(x) for x in ring]
+
+    def take(self, i: int, item) -> None:
+        self.consumed_n[i] += 1
+        if i == 0:
+            hv = getattr(item, "hash_value", None) or ()
+            key = (len(hv) << 32) | (zlib.crc32(str(hv[-1]).encode()) if hv else 0)
+        else:
+            key = int(item.numel())
+        self.digest[i] = (self.digest[i] + key + 1) % _PP_LAG_MOD
+
+    def empty_get(self, i: int) -> None:
+        self.stats["empty_gets"] += 1
+        if self.stats["empty_gets"] == 1:
+            logger.warning("HICACHE_PP_LAGGED_DRAIN I3: %s was empty at its lagged count", self.names[i])
+
+    def after_drain(self) -> None:
+        for i in range(len(self.qs)):
+            # The drain takes at most the agreed n; a write-back wait inside it may take fewer.
+            assert self.consumed_n[i] - self.drain_base[i] <= self.agreed[i], "HICACHE_PP_LAGGED_DRAIN over-drain"
+        self.stats["consumed"] += sum(c - b for c, b in zip(self.consumed_n, self.drain_base))
+        self.prev = (list(self.consumed_n), list(self.digest))
+        self.stats["drains"] += 1
+        now = time.monotonic()
+        if not self.engaged:
+            self.engaged = True
+            self.last_log = now
+            logger.info(
+                "HICACHE_PP_LAGGED_DRAIN_ENGAGED %s",
+                json.dumps(dict(pp_rank=self.pp_rank, pp_size=self.pp_size, mode=self.mode, queues=self.names, epoch=self.epoch)),
+            )
+        elif now - self.last_log >= 60.0:
+            self.last_log = now
+            stats = dict(self.stats, pp_rank=self.pp_rank, epoch=self.epoch, consumed_total=self.consumed_n,
+                         pending=[q.qsize() for q in self.qs], since_mark_s=round(now - self.last_mark_t, 1))
+            logger.info("HICACHE_PP_LAGGED_DRAIN_STATS %s", json.dumps(stats))
+            if self.pp_rank == 0 and stats["since_mark_s"] > 30.0 and self.stats["held"] > 0:
+                logger.warning("HICACHE_PP_LAGGED_DRAIN no ring mark for %.0f s, %d items held", now - self.last_mark_t, self.stats["held"])
+
+    def note_mark(self, mark: list) -> None:
+        """PP0: the ring min the last stage returned with its release consensus."""
+        if not mark or mark[0] != self.epoch or len(mark) != len(self.qs) + 1:
+            return
+        ring = [int(x) for x in mark[1:]]
+        self.m_latest = ring if self.m_latest is None else [max(a, b) for a, b in zip(self.m_latest, ring)]
+        self.stats["marks"] += 1
+        self.last_mark_t = time.monotonic()
+        if self.stats["marks"] == 1:
+            logger.info("HICACHE_PP_LAGGED_DRAIN_FIRST_MARK %s", json.dumps(dict(pp_rank=self.pp_rank, epoch=self.epoch, ring_min=ring)))
+
 # PP0's prefetch stop verdict under the timeout policy (MAX-reduced: a miss is final).
 _STOP_WAIT, _STOP_DEADLINE, _STOP_LOCAL_MISS = 0, 1, 2
 device_module = get_device_module()
@@ -222,6 +420,8 @@ class UnifiedRadixCache(BasePrefixCache):
     uocr_doc_reuse: Optional[DocReuse] = None
     # L2->L3 write-back (SGLANG_OPT_HICACHE_STORAGE_WRITE_BACK); set in init_hicache.
     _storage_write_back: Optional[StorageWriteBack] = None
+    # SGLANG_HICACHE_PP_LAGGED_DRAIN state, set by the PP prefill scheduler.
+    _pp_lag: Optional[PPLaggedDrain] = None
     # check_hicache_events reads this on stubs built with object.__new__ in unit tests;
     # init_hicache sets the real value.
     _l3_write_on_host_evict: bool = False
@@ -491,7 +691,7 @@ class UnifiedRadixCache(BasePrefixCache):
             work.wait()
         self.work_list.clear()
 
-    def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
+    def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp, fold=None):
         """
         Synchronize data across all TP and PP ranks.
 
@@ -502,7 +702,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.pp_rank == 0:
             self._all_reduce_attn_groups(data, tp_reduce_op)
-        self._pp_sync(data)
+        self._pp_sync(data, fold)
 
     def agree_on_all_ranks(self, flags: list[bool]) -> list[bool]:
         """AND of per-rank flags with the same reduction as the drained counts
@@ -511,9 +711,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self._all_reduce(data, torch.distributed.ReduceOp.MIN)
         return [bool(flag) for flag in data.tolist()]
 
-    def _pp_sync(self, data: torch.Tensor) -> None:
+    def _pp_sync(self, data: torch.Tensor, fold=None) -> None:
         """
         Synchronize data across the PP pipeline, where PPn (n>0) will receive PP0's data.
+        fold (lagged drain) edits the received data in place before it is forwarded.
         """
         if self.pp_size <= 1 or self.pp_group is None:
             return
@@ -524,6 +725,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 group=self.pp_group,
                 tag=P2PTag.HICACHE_PP_SYNC,
             )
+            if fold is not None:
+                fold(data)
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
             send_work = torch.distributed.isend(
@@ -565,6 +768,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        if self._pp_lag is not None:
+            self._pp_lag.request_reset()
         if self._async_wb_ack:
             self._drain_deferred_wb_acks()
         self.tree_core.reset()
@@ -3721,6 +3926,7 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         write_back = self._storage_write_back
         acks_taken_at_entry = 0 if write_back is None else write_back.acks_taken
+        lag = self._pp_lag if self._pp_lag is not None and self._pp_lag.index else None
 
         def _drain_queue(q: Queue[T], n: Optional[int]) -> Iterator[T]:
             """If n is None, consume all items from the queue.
@@ -3736,10 +3942,20 @@ class UnifiedRadixCache(BasePrefixCache):
                     item = q.get()
                     yield item
             else:
+                slot = None if lag is None else lag.index.get(id(q))
                 for _ in range(n):
                     # Block when there are not enough elements.
                     # All TP/PP ranks must consume the same number of elements.
-                    item = q.get()
+                    if slot is None:
+                        item = q.get()
+                    else:
+                        # Lagged count: this rank reported the item as produced (I3).
+                        try:
+                            item = q.get_nowait()
+                        except Empty:
+                            lag.empty_get(slot)
+                            item = q.get()
+                        lag.take(slot, item)
                     yield item
 
         buffer_mode = self.host_memory_mode == "buffer_only"
@@ -4074,6 +4290,17 @@ class UnifiedRadixCache(BasePrefixCache):
             log_metrics=True,
         )
 
+    def enable_pp_lagged_drain(self, mode: str) -> None:
+        self._pp_lag = PPLaggedDrain(self.pp_rank, self.pp_size, mode)
+
+    def pp_lag_mark(self) -> Optional[list[int]]:
+        """Last stage: [epoch, *ring min] for the release consensus to PP0."""
+        return None if self._pp_lag is None else self._pp_lag.mark
+
+    def pp_lag_note_mark(self, mark: list) -> None:
+        if self._pp_lag is not None and self._pp_lag.index:
+            self._pp_lag.note_mark(mark)
+
     def drain_storage_control_queues_local(self) -> None:
         """Drain the storage control queues without cross-rank synchronization.
 
@@ -4194,10 +4421,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        lag = self._pp_lag
+        lag_slots: list[int] = []
+        if lag is not None and self.enable_storage and cc is not None and cc.ack_backup_queue is not None:
+            lag.begin(cc, extra_pool_names, self._storage_write_back)
+            if self.pp_rank == 0:
+                storage_queue_sizes, lag_slots = lag.pp0_counts(storage_queue_sizes)
+            else:
+                lag_slots = lag.placeholder()
+        else:
+            lag = None
+
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
-        exchange = self._shm_count_exchange()
+        exchange = self._shm_count_exchange() if lag is None else None
         if exchange is not None:
             values = [write_acks, load_acks, *storage_queue_sizes, *fold_u64(digest)]
             # Storage adds a count per extra host pool; a row wider than the table
@@ -4214,31 +4452,42 @@ class UnifiedRadixCache(BasePrefixCache):
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
+                *lag_slots,
                 digest,
                 -digest,
             ],
             dtype=torch.int64,
             device="cpu",
         )
+        fold = None
+        if lag is not None and self.pp_rank > 0:
+            offset = 2 + len(storage_queue_sizes)
+            fold = lambda data: data.copy_(
+                torch.tensor(lag.fold_values(data.tolist(), offset), dtype=torch.int64)
+            )
         if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
             self._all_reduce_attn_groups(ready_counts, torch.distributed.ReduceOp.MIN)
         elif self.pp_counts_piggyback:
-            ready_counts = self._piggyback_ready_counts(ready_counts)
+            ready_counts = self._piggyback_ready_counts(ready_counts, fold)
         else:
-            self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
+            self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN, fold)
 
         count_values = list(map(int, ready_counts.tolist()))
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims diverged across PP/TP ranks"
         )
+        n_sizes = len(storage_queue_sizes)
+        sizes = tuple(count_values[2 : 2 + n_sizes])
+        if lag is not None:
+            lag.after_sync(count_values[2 + n_sizes : -2], sizes)
         return (
             count_values[0],
             count_values[1],
-            tuple(count_values[2:-2]),
+            sizes,
             extra_pool_names,
         )
 
-    def _piggyback_ready_counts(self, ready_counts: torch.Tensor) -> torch.Tensor:
+    def _piggyback_ready_counts(self, ready_counts: torch.Tensor, fold=None) -> torch.Tensor:
         """Same values as _all_reduce: PP0 reduces over its attention TP/CP ranks
         and every later stage adopts PP0's result, here taken from the request
         relay received earlier in the same loop iteration."""
@@ -4249,6 +4498,9 @@ class UnifiedRadixCache(BasePrefixCache):
             assert self.pp_counts_in, "HiCache ready counts missing from the PP relay"
             counts = self.pp_counts_in.popleft()
             ready_counts = torch.tensor(counts, dtype=torch.int64, device="cpu")
+            if fold is not None:
+                fold(ready_counts)
+                counts = ready_counts.tolist()
         if self.pp_rank + 1 < self.pp_size:
             self.pp_counts_out.append(counts)
         return ready_counts
@@ -4687,6 +4939,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
+            if self._pp_lag is not None and self._pp_lag.index:
+                self._pp_lag.after_drain()
         if self._l3_write_on_host_evict:
             self._write_behind_host_tail()
         if self.buffer_pipeline is not None:
