@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import json
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +16,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     PrefillServerInfo,
+    prefill_complete_unsupported_states,
 )
 from sglang.srt.disaggregation.utils import (
     align_window_tails,
@@ -24,6 +26,7 @@ from sglang.srt.disaggregation.utils import (
     state_indices_per_entry,
     state_wire,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -378,6 +381,57 @@ class TestStateEntryAgreement(CustomTestCase):
                     )
                 )
                 self.assertLessEqual(set(json.loads(response.text)), older)
+
+
+class TestPrefillCompleteWindows(CustomTestCase):
+    def test_every_window_entry_defers_with_the_kv(self):
+        _, kv_args = _registered(_WINDOWS)
+        self.assertEqual(prefill_complete_unsupported_states(kv_args.state_types), [])
+        # Ring and request-row state keep the early layout only.
+        self.assertEqual(
+            prefill_complete_unsupported_states(
+                [StateType.SWA, StateType.DSA, StateType.SWA_RING, StateType.MAMBA]
+            ),
+            [StateType.SWA_RING, StateType.MAMBA],
+        )
+
+    def test_chunk_retirement_keeps_the_tail_a_parked_prefill_sends(self):
+        """Under prefill_complete the last send waits on prefill for decode's
+        admission. The chunk checkpoints' out-of-window retirement before it
+        must leave every row of each window tail that send carries."""
+        for seq_len, chunk in product((5, 23, 37, 61), (4, 8, 16)):
+            with self.subTest(seq_len=seq_len, chunk=chunk):
+                storage = _storage(_WINDOWS)
+                storage.bind_window_retention(_WINDOWS[0], None)
+                allocator = storage.allocator
+                req = SimpleNamespace(kv=ReqKvInfo())
+                row = storage.acquire([req])[0]
+                tokens = allocator.alloc(-(-seq_len // 4) * 4)
+                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
+                    torch.int32
+                )
+                checkpoints = [*range(chunk, seq_len, chunk), seq_len]
+                for name, window in storage.retained_window_lengths().items():
+                    for pre_len in checkpoints:
+                        storage.advance(
+                            req,
+                            pre_len,
+                            window=window,
+                            window_sub_pool=name,
+                            shares_prefixes=True,
+                        )
+                    # decode_prefix_len is 0 under prefill_complete.
+                    sent = storage.resume_units(
+                        name, req, token_start=0, token_boundary=seq_len
+                    )
+                    self.assertLessEqual(sent.token_start, max(0, seq_len - window))
+                    rows = allocator.id_spaces()[name].ids(
+                        tokens[sent.token_start : seq_len].to(torch.int64)
+                    )
+                    self.assertTrue(bool(torch.all(rows > 0)), name)
+                    if seq_len > 2 * window:
+                        # The checkpoints did retire rows below the tail.
+                        self.assertGreater(req.kv.get_evicted_seqlen(name), 0)
 
 
 if __name__ == "__main__":
