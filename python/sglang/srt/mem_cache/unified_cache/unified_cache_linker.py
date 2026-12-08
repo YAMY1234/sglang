@@ -183,8 +183,11 @@ class UnifiedCacheLinker(ABC):
             events.append(forward_done)
         return TransferReady(events)
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        """Read all layers; the future completes after all device writes stop."""
+    def prefetch(
+        self, transfers: list[PoolTransfer], *, rid: Optional[str] = None
+    ) -> Future[bool] | None:
+        """Read all layers for request ``rid``; the future completes after all
+        device writes stop."""
         return None
 
     @abstractmethod
@@ -455,7 +458,7 @@ class UnifiedCacheLinkerWrapper:
                 state.component_transfers.append((component, transfer))
             if len(state.component_transfers) == len(self._components):
                 state.future = self.cache_linker.prefetch(
-                    [t for _, t in state.component_transfers]
+                    [t for _, t in state.component_transfers], rid=req.rid
                 )
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)

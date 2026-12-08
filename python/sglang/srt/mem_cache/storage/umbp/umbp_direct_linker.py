@@ -477,7 +477,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
         return valid_pages
 
-    def prefetch(self, transfers: list[PoolTransfer]) -> None:
+    def prefetch(
+        self, transfers: list[PoolTransfer], *, rid: str | None = None
+    ) -> None:
         return None
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
