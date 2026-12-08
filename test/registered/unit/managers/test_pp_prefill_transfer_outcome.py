@@ -6,14 +6,19 @@ later stages, so the stages must agree not only on which transfers concluded
 but also on whether each one failed.
 """
 
+import inspect
 import unittest
 from collections import deque
 from types import SimpleNamespace
 
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import (
     PPHiCacheCounts,
     PPPrefetchVerdicts,
     SchedulerPPMixin,
+)
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    PP_LINKER_PREFETCH_KEY,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -65,6 +70,42 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         # The previous stages concluded "a", this stage's sender is still transferring.
         stage = _stage(first_rank=False, succeeded=[], failed=[], prev={"a": True})
         self.assertEqual(_consensus(stage), {})
+
+
+class TestPPLinkerPrefetchReleaseHook(CustomTestCase):
+    def test_release_hook_runs_before_the_transfer_release_on_a_fake_stage(self):
+        loop = inspect.getsource(Scheduler.event_loop_pp_disagg_prefill)
+        hook = "self._pp_finish_linker_prefetches(next_release_rids)\n"
+        release = "self.process_disagg_prefill_transfer_queue(next_release_rids)"
+        self.assertEqual(loop.count(hook), 1)
+        self.assertLess(loop.index(hook), loop.index(release))
+        self.assertTrue(callable(Scheduler._pp_finish_linker_prefetches))
+
+        finished = []
+        for enabled, load_mode, release_rids, expected in (
+            (
+                True,
+                "prefetch",
+                {"r": False, PP_LINKER_PREFETCH_KEY: ([], {0: ("r", 1)})},
+                [([], {0: ("r", 1)})],
+            ),
+            (True, "prefetch", {"r": False}, [None]),
+            (True, "layer_wise", {PP_LINKER_PREFETCH_KEY: ([], {})}, []),
+            (False, "prefetch", {}, []),
+        ):
+            finished.clear()
+            linker = SimpleNamespace(
+                load_mode=load_mode, finish_pp_prefetches=finished.append
+            )
+            stage = SimpleNamespace(
+                enable_unified_cache_external_linker=enabled,
+                tree_cache=SimpleNamespace(linker=linker if enabled else None),
+            )
+            stage._pp_prefetch_linker = lambda stage=stage: (
+                SchedulerPPMixin._pp_prefetch_linker(stage)
+            )
+            SchedulerPPMixin._pp_finish_linker_prefetches(stage, release_rids)
+            self.assertEqual(finished, expected)
 
 
 class _OtherRelayObject:
