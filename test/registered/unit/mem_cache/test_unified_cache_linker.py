@@ -1,4 +1,5 @@
 import ctypes
+import json
 import queue
 import sys
 import threading
@@ -188,6 +189,7 @@ def _cache_for_wrapper(**kwargs):
         "tree_core": SimpleNamespace(enable_external_cache_linker=False),
         "tree_components": (ComponentType.FULL,),
         "write_through_threshold": 256,
+        "pp_rank": 0,
         "pp_size": 1,
         "pp_group": None,
     }
@@ -607,7 +609,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 cache._all_reduce_attn_groups = reduce
                 with patch(
                     "sglang.srt.mem_cache.unified_cache.unified_cache_linker.time",
-                    SimpleNamespace(perf_counter=lambda clock=clock: clock.now),
+                    SimpleNamespace(
+                        perf_counter=lambda clock=clock: clock.now,
+                        time=lambda clock=clock: clock.now,
+                    ),
                 ):
                     assert cache.check_prefetch_progress(handle) == (
                         policy == "best_effort"
@@ -841,7 +846,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         clock = SimpleNamespace(now=1000.0)
         with patch(
             "sglang.srt.mem_cache.unified_cache.unified_cache_linker.time",
-            SimpleNamespace(perf_counter=lambda: clock.now),
+            SimpleNamespace(perf_counter=lambda: clock.now, time=lambda: clock.now),
         ):
             for cache, _, req, _ in stages:
                 assert not cache.check_prefetch_progress(req.cache_request_handle)
@@ -953,6 +958,111 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert list(cache.linker.prefetches) == [head.cache_request_handle]
                 assert self._admit(cache, [head, later]) == [later]
                 assert not cache.check_prefetch_progress(head.cache_request_handle)
+
+    def test_stage0_traces_each_wait_its_end_and_landed_reads_given_up(self):
+        """Stage 0 alone logs, per prefetch, its first blocked admission poll
+        with its own read's state, and the end of the wait: published, or
+        discarded with the reason. A gate that gives up on a read that already
+        landed on stage 0 also bumps prefetch_discard_after_landed."""
+        for outcome, (blocked, reason) in {
+            "landed": ("read_running", "landed"),
+            "stage1-refused": ("read_running", "refused"),
+            "stage0-declined": ("declined", "declined"),
+            "timeout-after-stage0-landed": ("landed", "timeout"),
+            "released": ("read_running", "released"),
+        }.items():
+            with self.subTest(outcome=outcome):
+                timeout = outcome.startswith("timeout")
+                stages = self._pp_stages(
+                    policy="timeout" if timeout else "wait_complete"
+                )
+                (cache, backend, req, _), (_, backend1, _, _) = stages
+                if outcome == "stage0-declined":
+                    backend.prefetch.side_effect = lambda transfers, *, rid: None
+                clock = SimpleNamespace(now=1000.0)
+                with (
+                    patch(
+                        "sglang.srt.mem_cache.unified_cache.unified_cache_linker.time",
+                        SimpleNamespace(
+                            perf_counter=lambda: clock.now, time=lambda: clock.now
+                        ),
+                    ),
+                    self.assertLogs(
+                        "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
+                        level="INFO",
+                    ) as logs,
+                ):
+                    for stage_cache, stage_backend, stage_req, _ in stages:
+                        self._enqueue(stage_cache, stage_req)
+                        for future in stage_backend.prefetch_futures:
+                            assert future.set_running_or_notify_cancel()
+                    clock.now = 1000.5
+                    if timeout:
+                        backend.prefetch_futures[-1].set_result(True)
+                    # Polled twice on each stage; only stage 0's first poll logs.
+                    for _ in range(2):
+                        for stage_cache, _, stage_req, _ in stages:
+                            handle = stage_req.cache_request_handle
+                            assert not stage_cache.check_prefetch_progress(handle)
+                    clock.now = 1001.0
+                    if outcome == "released":
+                        for stage_cache, _, stage_req, _ in stages:
+                            stage_cache.linker.release_request(
+                                stage_req.cache_request_handle
+                            )
+                    elif timeout:
+                        clock.now = 1005.0
+                        self._pp_transfer_consensus(stages)
+                    else:
+                        if outcome != "stage0-declined":
+                            backend.prefetch_futures[-1].set_result(True)
+                        backend1.prefetch_futures[-1].set_result(outcome == "landed")
+                        self._pp_release(stages, self._pp_transfer_consensus(stages))
+                    for _, stage_backend, _, _ in stages:
+                        for future in stage_backend.prefetch_futures:
+                            if not future.done():
+                                future.set_result(True)
+                    self._pp_release(stages, self._pp_transfer_consensus(stages))
+                lines = [
+                    record.getMessage().split(" ", 1)
+                    for record in logs.records
+                    if record.getMessage().startswith("LINKER_PREFETCH_")
+                ]
+                ids = dict(rid="prefetch", attempt=0, seq=0)
+                read_done_t = {
+                    "timeout-after-stage0-landed": 1000.5,
+                    "stage0-declined": None,
+                    "released": None,
+                }.get(outcome, 1001.0)
+                expected = [
+                    ("LINKER_PREFETCH_BLOCKED", dict(ids, state=blocked, t=1000.5)),
+                    (
+                        "LINKER_PREFETCH_END",
+                        dict(
+                            ids,
+                            outcome="published" if reason == "landed" else "discarded",
+                            reason=reason,
+                            t=1005.0 if timeout else 1001.0,
+                            blocked_t=1000.5,
+                            read_done_t=read_done_t,
+                        ),
+                    ),
+                ]
+                if timeout:
+                    expected.insert(
+                        1,
+                        (
+                            "LINKER_PREFETCH_DISCARD_AFTER_LANDED",
+                            dict(
+                                ids,
+                                reason="timeout",
+                                prefetch_discard_after_landed=1,
+                                t=1005.0,
+                            ),
+                        ),
+                    )
+                assert [(e, json.loads(f)) for e, f in lines] == expected
+                assert cache.linker.prefetch_discard_after_landed == int(timeout)
 
     def test_pp_stages_that_diverged_fail_loudly(self):
         stages = self._pp_stages()

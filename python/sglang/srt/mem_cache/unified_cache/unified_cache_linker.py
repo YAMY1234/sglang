@@ -25,6 +25,7 @@ Prefetch publishes complete KV before admission and recomputes failed reads.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -281,6 +282,12 @@ class _ExternalCachePrefetch:
     # stage 0 turns into the end of the wait on every stage.
     seq: int = 0
     declined: bool = False
+    # Stage 0 wall-clock trace: first blocked admission poll, own read stopped.
+    blocked_t: float | None = None
+    read_done_t: float | None = None
+
+    def mark_read_done(self, _future: Future) -> None:
+        self.read_done_t = time.time()
 
 
 class _PendingOffload(NamedTuple):
@@ -331,6 +338,9 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
         self.next_prefetch_seq = 0
+        # Stage 0 traces each prefetch's admission wait (LINKER_PREFETCH_* lines).
+        self.trace_prefetch = self.load_mode == "prefetch" and cache.pp_rank == 0
+        self.prefetch_discard_after_landed = 0
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -418,7 +428,7 @@ class UnifiedCacheLinkerWrapper:
         request = req.cache_request_handle
         for previous in self.prefetches:
             if previous.rid == request.rid and previous != request:
-                self._cancel_prefetch(previous)
+                self._cancel_prefetch(previous, "superseded")
         if self.cache.disable or request in self.prefetches:
             return
         req.init_next_round_input(self.cache, cow_mamba=False)
@@ -478,6 +488,8 @@ class UnifiedCacheLinkerWrapper:
                 state.future = self.cache_linker.prefetch(
                     [t for _, t in state.component_transfers], rid=req.rid
                 )
+                if state.future is not None and self.trace_prefetch:
+                    state.future.add_done_callback(state.mark_read_done)
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
@@ -488,7 +500,7 @@ class UnifiedCacheLinkerWrapper:
                 if state.future is not None:
                     state.future.cancel()
                 return
-            self._cancel_prefetch(request)
+            self._cancel_prefetch(request, "declined")
             self.check_prefetch_events()
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
@@ -497,11 +509,13 @@ class UnifiedCacheLinkerWrapper:
             return True
         policy = self.cache.prefetch_stop_policy
         if policy == "wait_complete":
+            self._trace_blocked(request, state)
             return False
         if policy == "timeout" and self.cache.pp_size > 1:
             # Stage 0's clock decides; pp_prefetch_votes discards on every stage.
             if state.wait_started is None:
                 state.wait_started = time.perf_counter()
+            self._trace_blocked(request, state)
             return False
         if policy == "timeout":
             now = time.perf_counter()
@@ -514,19 +528,71 @@ class UnifiedCacheLinkerWrapper:
             if not expired.item():
                 if state.wait_started is None:
                     state.wait_started = now
+                self._trace_blocked(request, state)
                 return False
         # Consume any fully completed read before stopping. Running reads keep
         # their private slots until every rank has stopped writing to them.
         self.check_prefetch_events()
-        self._cancel_prefetch(request)
+        self._cancel_prefetch(request, policy)
         return True
 
-    def _cancel_prefetch(self, request: CacheRequestHandle) -> None:
+    def _cancel_prefetch(self, request: CacheRequestHandle, reason: str) -> None:
         state = self.prefetches.get(request)
         if state is not None:
+            if not state.discard:
+                self._trace_end(request, state, "discarded", reason)
             state.discard = True
             if state.future is not None:
                 state.future.cancel()
+
+    @staticmethod
+    def _read_state(state: _ExternalCachePrefetch) -> str:
+        future = state.future
+        if future is None or state.declined:
+            return "declined"
+        if not future.done():
+            return "read_running"
+        if future.cancelled() or future.exception() is not None:
+            return "refused"
+        return "landed" if future.result() is True else "refused"
+
+    def _trace(self, event: str, request: CacheRequestHandle, prefetch, **fields):
+        fields = dict(
+            rid=request.rid, attempt=request.attempt_id, seq=prefetch.seq, **fields
+        )
+        logger.info("%s %s", event, json.dumps(dict(fields, t=round(time.time(), 3))))
+
+    def _trace_blocked(self, request: CacheRequestHandle, state) -> None:
+        if self.trace_prefetch and state.blocked_t is None:
+            state.blocked_t = time.time()
+            self._trace(
+                "LINKER_PREFETCH_BLOCKED", request, state, state=self._read_state(state)
+            )
+
+    def _trace_end(
+        self, request: CacheRequestHandle, state, outcome: str, reason: str
+    ) -> None:
+        if not self.trace_prefetch:
+            return
+        if reason in ("timeout", "best_effort") and self._read_state(state) == "landed":
+            # The gate gave up on a read that had already landed here.
+            self.prefetch_discard_after_landed += 1
+            self._trace(
+                "LINKER_PREFETCH_DISCARD_AFTER_LANDED",
+                request,
+                state,
+                reason=reason,
+                prefetch_discard_after_landed=self.prefetch_discard_after_landed,
+            )
+        self._trace(
+            "LINKER_PREFETCH_END",
+            request,
+            state,
+            outcome=outcome,
+            reason=reason,
+            blocked_t=state.blocked_t and round(state.blocked_t, 3),
+            read_done_t=state.read_done_t and round(state.read_done_t, 3),
+        )
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
@@ -583,7 +649,9 @@ class UnifiedCacheLinkerWrapper:
             ended, votes = upstream
         for seq in ended:
             if seq in by_seq:
-                self._cancel_prefetch(by_seq[seq])
+                state = self.prefetches[by_seq[seq]]
+                reason = "declined" if state.declined else "timeout"
+                self._cancel_prefetch(by_seq[seq], reason)
         pending = list(self.prefetches)
         local = {}
         if pending:
@@ -640,6 +708,10 @@ class UnifiedCacheLinkerWrapper:
         state = self.prefetches.pop(request, None)
         if state is None:
             return
+        if not state.discard:
+            # Some rank or stage did not land its read: refused, failed or declined.
+            outcome = ("published", "landed") if publish else ("discarded", "refused")
+            self._trace_end(request, state, *outcome)
         # Event polling or reset/close has already quiesced every device writer.
         if state.future is not None:
             assert state.future.done()
@@ -989,6 +1061,7 @@ class UnifiedCacheLinkerWrapper:
 
     def _clear_state(self) -> None:
         for request in list(self.prefetches):
+            self._cancel_prefetch(request, "reset")
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
@@ -1004,7 +1077,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
-        self._cancel_prefetch(request)
+        self._cancel_prefetch(request, "released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
