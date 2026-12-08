@@ -2359,20 +2359,23 @@ class SchedulerDisaggregationPrefillMixin:
         req.reset_for_retract()
         req.output_ids = array("q")
         req.customized_info = None
-        req.start_send_idx = 0
+        if req.pending_bootstrap:
+            # finalize_bootstrap set these from decode's reply, whose prefix it
+            # popped: a bootstrapped request keeps them, and its sender's size.
+            req.start_send_idx = 0
+            req.disagg_decode_prefix_len = 0
         req.end_send_idx = -1
-        req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
-        req.pending_bootstrap = True
         req.time_stats.reset_prefill_retry_time()
         req.advance_cache_request_handle()
         # A fresh lookup budget for the new attempt, as after a retraction.
         req.storage_prefetch_retry_attempts = 0
         req.storage_prefetch_last_match_len = yielded_prefix_len or None
         if (
-            req.prefill_attempt_count >= max_attempts
+            req.pending_bootstrap
+            and req.prefill_attempt_count >= max_attempts
             and get_disagg().disaggregation_decode_allocation_policy
             != "prefill_complete"
         ):
