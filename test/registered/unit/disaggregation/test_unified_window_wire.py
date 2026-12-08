@@ -387,8 +387,13 @@ class TestPrefillCompleteWindows(CustomTestCase):
     def test_every_window_entry_defers_with_the_kv(self):
         _, kv_args = _registered(_WINDOWS)
         check_deferred_allocation_state_types(kv_args.state_types)
-        # Ring and request-row state keep the early layout only.
-        for rejected in (StateType.SWA_RING, StateType.MAMBA):
+        # Ring and per-request state keep the early layout only.
+        for rejected in (
+            StateType.SWA_RING,
+            StateType.MAMBA,
+            StateType.REQUEST_ROW,
+            StateType.DSV4_REQUEST_STATE,
+        ):
             with self.subTest(rejected=rejected):
                 with self.assertRaisesRegex(ValueError, rejected.value):
                     check_deferred_allocation_state_types(

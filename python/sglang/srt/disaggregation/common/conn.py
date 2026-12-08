@@ -258,7 +258,7 @@ class SendRecord:
 
 # States a decode worker can place after prefill finishes: each is addressed
 # through the request's own KV rows, so reserving those rows late reserves the
-# state too. For SWA these are the window-tail rows, kept until the transfer ends.
+# state too. A pool that also registers per-request state stays rejected by it.
 _DEFERRED_ALLOCATION_STATE_TYPES = frozenset({StateType.DSA, StateType.SWA})
 
 
