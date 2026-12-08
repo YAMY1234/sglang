@@ -418,6 +418,7 @@ class TestAllocationIntegration(CustomTestCase):
             rid="retry",
             cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
             prefill_attempt_count=1,
+            pending_bootstrap=True,
             output_ids=[42],
             grammar=None,
             return_logprob=False,
@@ -480,6 +481,27 @@ class TestAllocationIntegration(CustomTestCase):
                 0
             )
 
+            # A bootstrapped request keeps its handshake: finalize_bootstrap
+            # popped decode's prefix, so a second one would read 0.
+            req.pending_bootstrap = False
+            req.metadata_buffer_index = 1
+            req.start_send_idx = req.disagg_decode_prefix_len = 8
+            with get_context().override_server_args(
+                disaggregation_decode_allocation_policy="early"
+            ):
+                move([req], launched)
+                SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
+                    scheduler, req
+                )
+            self.assertEqual(list(scheduler.waiting_queue), [req])
+            self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
+            self.assertFalse(req.pending_bootstrap)
+            self.assertEqual(req.metadata_buffer_index, 1)
+            self.assertEqual(req.start_send_idx, 8)
+            self.assertEqual(req.disagg_decode_prefix_len, 8)
+            self.assertEqual(req.prefill_attempt_count, 3)
+            scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once()
+
     def test_requeued_optimistic_request_keeps_multimodal_inputs(self):
         """A yielded optimistic prefill is retried, so it must keep its media.
 
@@ -503,6 +525,7 @@ class TestAllocationIntegration(CustomTestCase):
         req.session = None
         req.multimodal_inputs = Mock()
         req.prefill_attempt_count = 0
+        req.pending_bootstrap = True
         req.output_ids = [42]
         req.grammar = None
         req.return_logprob = False

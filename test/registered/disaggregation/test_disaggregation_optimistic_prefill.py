@@ -478,6 +478,7 @@ class TestOptimisticPrefillMambaRetryRelease(CustomTestCase):
         req.kv.kv_allocated_len = len(self.PROMPT)
         req.kv.mamba_last_track_seqlen = self.TRACK_SEQLEN
         req.last_node = tree.root_node_handle()
+        req.pending_bootstrap = True
 
         scheduler = SimpleNamespace(
             tree_cache=tree,
