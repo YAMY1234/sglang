@@ -376,6 +376,11 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
         self._pp_init_pd_async_options()
+        linker = self._pp_prefetch_linker()
+        if linker is not None:
+            # Before the first request is taken in: from here on the stall
+            # supervisor reads this scheduler's own gracefully_exit.
+            linker.pp_scheduler = self
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
@@ -1037,6 +1042,10 @@ class SchedulerPPMixin:
         releases the request through the same path and keeps its prefix cache in
         step with the others.
         """
+        linker = self._pp_prefetch_linker()
+        if linker is not None:
+            # Also here, before get_rids or the receive can block.
+            linker.pp_scheduler = self
         succeeded, failed = self.get_rids(
             self.disagg_prefill_transfer_queue,
             True,
@@ -1046,7 +1055,6 @@ class SchedulerPPMixin:
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
         # The linker's prefetch round rides alongside the rids, never as one.
-        linker = self._pp_prefetch_linker()
         if self.pp_group.is_first_rank:
             if linker is None:
                 return curr_transferred

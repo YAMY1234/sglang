@@ -120,6 +120,16 @@ class TestPPLinkerPrefetchRound(CustomTestCase):
             self.assertEqual(moved, {"r": False})
             self.assertEqual(moved.prefetch, (1, {}, [], [(1, "v")]))
 
+    def test_the_loop_hands_the_linker_its_scheduler_before_any_request(self):
+        """The PD prefill PP loop gives the linker's stall supervisor this
+        scheduler (whose gracefully_exit it reads) before it takes in the
+        first request, which can post the first prefetch."""
+        loop = inspect.getsource(Scheduler.event_loop_pp_disagg_prefill)
+        handover = "linker.pp_scheduler = self\n"
+        self.assertEqual(loop.count(handover), 1)
+        self.assertLess(loop.index(handover), loop.index("while True:"))
+        self.assertLess(loop.index(handover), loop.index("self._pp_ingest_requests()"))
+
     def test_stage0_takes_the_votes_at_the_release_before_the_transfer_release(self):
         loop = inspect.getsource(Scheduler.event_loop_pp_disagg_prefill)
         hook = "self._pp_take_linker_votes(next_release_rids)\n"

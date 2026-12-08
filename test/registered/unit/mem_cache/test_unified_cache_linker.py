@@ -1585,10 +1585,121 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     for cache, *_ in stages:
                         cache.scheduler.gracefully_exit = True
                     self._pp_round(stages)
-                    assert all(c.linker.pp_shutting_down for c, *_ in stages)
+                    for cache, *_ in stages:
+                        assert cache.linker.pp_shutting_down
+                        assert cache.linker.pp_scheduler is cache.scheduler
                 assert not parent.signalled.wait(1.5)
                 if case == "shutting-down":
                     self._pp_round(stages)  # nor the round's own check
+
+    def test_review_the_supervisor_sees_a_shutdown_set_before_a_blocking_receive(
+        self,
+    ):
+        """Reviewer's F4-R1 probe: stage 1 holds a read; gracefully_exit is
+        already True when its scheduler thread enters the real transfer
+        consensus and blocks in the receive, before any round runs. The
+        supervisor reads the scheduler's own flag, handed over before the
+        receive, so it spares a shutting-down stage (graceful) and still
+        fail-stops one that is not. On 74cfa12e61 the flag reached the linker
+        only through the round after the receive: SIGQUIT during shutdown."""
+        for graceful in (False, True):
+            with self.subTest(graceful=graceful), _pp_stall_bound(0.25):
+                parent = _Parent()
+                entered, deliver, errors = (
+                    threading.Event(),
+                    threading.Event(),
+                    [],
+                )
+                cache, backend, req, allocator = self._fixture(
+                    pp_rank=1, pp_size=4, parent=parent
+                )
+                self.addCleanup(deliver.set)
+                self._enqueue(cache, req)
+                backend.prefetch_futures[-1].set_running_or_notify_cancel()
+
+                def receive():
+                    entered.set()
+                    assert deliver.wait(5)
+                    return PPPrefetchConsensus({}, (1, {}, [], []))
+
+                scheduler = SimpleNamespace(
+                    disagg_prefill_transfer_queue=[],
+                    get_rids=lambda *args: ([], []),
+                    gracefully_exit=graceful,
+                    pp_group=SimpleNamespace(is_first_rank=False),
+                    _pp_prefetch_linker=lambda: cache.linker,
+                    _pp_recv_pyobj_from_prev_stage=receive,
+                )
+
+                def run():
+                    try:
+                        SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(scheduler)
+                    except BaseException as error:
+                        errors.append(error)
+
+                worker = threading.Thread(target=run, daemon=True)
+                worker.start()
+                assert entered.wait(2)
+                signalled = parent.signalled.wait(0.65 if graceful else 2)
+                blocked = worker.is_alive()
+                deliver.set()
+                worker.join(2)
+                if graceful:
+                    assert not signalled and not errors
+                else:
+                    assert signalled and blocked
+                    assert parent.signals[0][0] == signal.SIGQUIT
+                    assert allocator.available_size() == 26
+
+    def test_pp_stall_supervisor_sees_a_shutdown_set_while_no_round_runs(self):
+        """gracefully_exit set by the real ShutdownReq handler after stage 1's
+        last round, while its scheduler thread then blocks anywhere else (no
+        round runs): the supervisor spares it from that moment. On 74cfa12e61
+        it kept the False of the last round and sent SIGQUIT."""
+        with _pp_stall_bound(0.25):
+            parent = _Parent()
+            stages = self._pp_stages(parent=parent)
+            for cache, backend, req, _ in stages:
+                self._enqueue(cache, req)
+                assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+            assert self._pp_round(stages) == ({}, [])
+            for cache, *_ in stages:
+                Scheduler.handle_shutdown(cache.scheduler, None)
+                assert cache.scheduler.gracefully_exit
+            assert not parent.signalled.wait(1.0)
+
+    def test_review_a_diagnostic_that_never_returns_cannot_hold_back_sigquit(self):
+        """Reviewer's F4-R2 probe: the stall dump (py-spy via subprocess.run,
+        no timeout) does not return. SIGQUIT still goes PP_STALL_EXIT_DELAY_S
+        after the stall line, the dump still blocked. On 74cfa12e61 the signal
+        waited for the dump, here forever."""
+        with _pp_stall_bound(0.25):
+            parent, dump_entered, dump_return = (
+                _Parent(),
+                threading.Event(),
+                threading.Event(),
+            )
+            self.addCleanup(dump_return.set)
+
+            def dump():
+                dump_entered.set()
+                dump_return.wait(10)
+
+            with (
+                patch.object(UnifiedCacheLinkerWrapper, "PP_STALL_EXIT_DELAY_S", 0.2),
+                patch.object(unified_cache_linker, "pyspy_dump_schedulers", dump),
+            ):
+                cache, backend, req, allocator = self._fixture(pp_rank=1, parent=parent)
+                self._enqueue(cache, req)
+                backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                assert dump_entered.wait(2)
+                entered_t = time.perf_counter()
+                assert parent.signalled.wait(1.0)
+                assert not dump_return.is_set()
+                sig, sent_t = parent.signals[0]
+                assert sig == signal.SIGQUIT
+                assert 0.1 < sent_t - entered_t < 0.6
+                assert allocator.available_size() == 26
 
     def test_pp_a_later_offer_replaces_an_arrival_miss_with_a_new_try(self):
         """The read_at_acquire seam: the arrival lookup finds nothing (the plan

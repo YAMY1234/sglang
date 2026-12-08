@@ -337,9 +337,15 @@ class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
 
     # PP prefill: a prefetch still out this long after it was posted fail-stops.
+    # A total since it was posted, not time without progress: a wait_complete
+    # read that is still making progress at 300 s is stopped as well.
     PP_STALL_S = 300.0
-    # As the native watchdog: time for the parent to print before SIGQUIT.
-    PP_STALL_EXIT_DELAY_S = 5.0
+    # The supervisor's SIGQUIT goes this long after its stall line, fixed: the
+    # py-spy dump runs meanwhile and gets no more (the native watchdog: 5 s).
+    PP_STALL_EXIT_DELAY_S = 10.0
+    # PP prefill: the scheduler whose gracefully_exit the supervisor reads,
+    # handed over by the PD prefill PP loop.
+    pp_scheduler = None
 
     def __init__(
         self,
@@ -395,7 +401,8 @@ class UnifiedCacheLinkerWrapper:
         # PP last stage: votes of rounds the release ring did not take yet.
         self.pp_held_votes: list[tuple[int, tuple]] = []
         # PP prefill: what the stall supervisor reads (see _pp_supervise): the
-        # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag.
+        # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag
+        # of the last round (pp_scheduler gives the live one).
         self.pp_oldest: Optional[tuple[float, int, str]] = None
         self.pp_shutting_down = False
         self.pp_supervisor_stop = threading.Event()
@@ -774,7 +781,8 @@ class UnifiedCacheLinkerWrapper:
         whose consensus the release ring brings back to stage 0.
 
         ``shutting_down`` is the scheduler's ``gracefully_exit``: no stall
-        fail-stops while it is set, here or in the supervisor thread.
+        fail-stops while it is set, here or in the supervisor thread (which
+        also reads the live flag, through ``pp_scheduler``).
         """
         self.pp_shutting_down = shutting_down
         if upstream is None:
@@ -986,15 +994,21 @@ class UnifiedCacheLinkerWrapper:
         gets to _pp_check_stalled (blocked receiving from a silent stage, where
         the native watchdog, which watches only a running batch, is off). It
         reads pp_oldest and pp_shutting_down, which the scheduler thread sets,
-        and takes no lock on the scheduler's path. The exit is the native
-        watchdog's: py-spy dump, a pause for the parent to print, SIGQUIT to
-        the parent, which takes the server down."""
+        and the scheduler's own gracefully_exit (pp_scheduler), so a shutdown
+        counts from the moment it is set, whatever the scheduler thread blocks
+        in next. It takes no lock on the scheduler's path. The exit is the native
+        watchdog's, with a bounded dump: SIGQUIT to the parent, which takes the
+        server down, PP_STALL_EXIT_DELAY_S after the stall line whether or not
+        the py-spy dump returned."""
         interval = min(10.0, self.PP_STALL_S / 10)
         while True:
             if self.pp_supervisor_stop.wait(interval):
                 return  # closed
-            oldest = self.pp_oldest
-            if oldest is not None and not self.pp_shutting_down:
+            oldest, scheduler = self.pp_oldest, self.pp_scheduler
+            exiting = self.pp_shutting_down or (
+                scheduler is not None and scheduler.gracefully_exit
+            )
+            if oldest is not None and not exiting:
                 created_t, seq, rid = oldest
                 waited = time.perf_counter() - created_t
                 if waited > self.PP_STALL_S:
@@ -1008,7 +1022,11 @@ class UnifiedCacheLinkerWrapper:
             waited,
             self.cache.pp_rank,
         )
-        pyspy_dump_schedulers()
+        # py-spy runs subprocess.run without a timeout: on its own thread, so a
+        # dump that never returns cannot hold back the signal.
+        threading.Thread(
+            target=pyspy_dump_schedulers, name="pp-prefetch-stall-dump", daemon=True
+        ).start()
         time.sleep(self.PP_STALL_EXIT_DELAY_S)
         self.pp_parent.send_signal(signal.SIGQUIT)
 
