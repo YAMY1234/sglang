@@ -1,5 +1,6 @@
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
@@ -7,7 +8,7 @@ from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -214,6 +215,68 @@ class TestShortestPrefillFirst(CustomTestCase):
                         continuation, waiting, budget, 256
                     )
                 )
+
+    def make_diag(self):
+        maybe_stub_sgl_kernel()
+        from sglang.srt.managers.scheduler import _ChunkReserveDiag
+
+        return _ChunkReserveDiag()
+
+    def test_chunk_reserve_diag_walk_and_fates(self):
+        continuation = self.make_req("continuation", 16384)
+        a, b, c, d = (
+            self.make_req(r, n) for r, n in zip("abcd", (512, 1024, 256, 256))
+        )
+        # The walk stops at the first request not shorter than the chunk, as the limit does.
+        queue = [a, b, c, d, self.make_req("long", 16384), self.make_req("e", 256)]
+        limit = self.policy.shortest_prefill_chunk_limit(continuation, queue, 4096, 256)
+        self.assertEqual(limit, 2048)
+        diag = self.make_diag()
+        diag.begin(continuation, queue, 4096, 256, limit)
+        self.assertEqual([row[0] for row in diag.cur[5].values()], list("abcd"))
+        diag.skip(b, "prefetch_running")
+        adder = SimpleNamespace(
+            ceil_paged_tokens=lambda n: -(-n // 256) * 256, rem_chunk_tokens=0
+        )
+        diag.skip(c, "short_reserve_whole", adder)
+        diag.skip(queue[-1], "prefetch_running")  # not reserved: ignored
+        continuation.extend_end = 2048
+        diag.window_start -= diag.SUMMARY_S
+        with self.assertLogs("sglang.srt.managers.scheduler", "INFO") as logs:
+            diag.finish([continuation, a], None)
+        detail, summary = logs.output
+        self.assertIn("remaining=16384 budget=4096 limit=2048 chunk_len=2048", detail)
+        self.assertIn(
+            "reqs=a:512:admitted b:1024:prefetch_running "
+            "c:256:short_reserve_whole(need=256>rem=0) d:256:loop_break_before",
+            detail,
+        )
+        self.assertIn("limited_batches=1 chunk_only_batches=0", summary)
+        self.assertIn("reserved=2048/4 admitted=512/1", summary)
+        self.assertIn(
+            "prefetch_running=1024/1 short_reserve_whole=256/1 loop_break_before=256/1",
+            summary,
+        )
+        self.assertIn("walk_mismatch=0", summary)
+
+    def test_chunk_reserve_diag_caps_detail_lines(self):
+        continuation = self.make_req("continuation", 16384)
+        continuation.extend_end = 3584
+        queue = [self.make_req("short", 512)]
+        diag = self.make_diag()
+        with self.assertLogs("sglang.srt.managers.scheduler", "INFO") as logs:
+            for _ in range(diag.DETAILS_PER_MIN + 5):
+                diag.begin(continuation, queue, 4096, 256, 3584)
+                diag.finish([continuation], None)
+            diag.window_start -= diag.SUMMARY_S
+            diag.begin(continuation, queue, 4096, 256, 3584)
+            diag.finish([continuation], None)
+        details = [line for line in logs.output if "] detail " in line]
+        self.assertEqual(len(details), diag.DETAILS_PER_MIN)
+        self.assertIn("short:512:loop_break_before", details[0])
+        (summary,) = [line for line in logs.output if "] summary " in line]
+        self.assertIn("limited_batches=26 chunk_only_batches=26", summary)
+        self.assertIn("reserved=13312/26 admitted=0/0", summary)
 
     def test_other_policy_keeps_normal_chunk_limit(self):
         self.policy.policy = CacheAwarePolicy.HRRN
