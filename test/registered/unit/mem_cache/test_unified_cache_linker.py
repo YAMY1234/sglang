@@ -403,6 +403,44 @@ def _pp_stall_bound(stall_s=1.0):
         yield
 
 
+class _AttnPair:
+    """Two attention ranks (TP2) of one PP stage, each on its own thread:
+    every all-reduce meets the other rank's and both get the reduced tensor,
+    so a rank that skips a collective or reduces another list fails."""
+
+    def __init__(self, caches):
+        self.barrier = threading.Barrier(2, timeout=5)
+        self.calls = [None, None]
+        for rank, cache in enumerate(caches):
+            cache._all_reduce_attn_groups = lambda tensor, op, rank=rank: (
+                self._all_reduce(rank, tensor, op)
+            )
+
+    def _all_reduce(self, rank, tensor, op):
+        self.calls[rank] = (tensor.clone(), op)
+        self.barrier.wait()
+        (mine, my_op), (other, other_op) = self.calls[rank], self.calls[1 - rank]
+        assert my_op == other_op and mine.shape == other.shape
+        fold = torch.minimum if op == torch.distributed.ReduceOp.MIN else torch.maximum
+        reduced = fold(mine, other)
+        self.barrier.wait()
+        tensor.copy_(reduced)
+
+    def run(self, fn, *per_rank):
+        """fn on both ranks at once (one argument each); both results."""
+
+        def guarded(arg):
+            try:
+                return fn(arg)
+            except BaseException:
+                self.barrier.abort()
+                raise
+
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(guarded, arg) for arg in per_rank]
+            return [future.result() for future in futures]
+
+
 class TestLinkerDevicePrefetch(CustomTestCase):
     def _fixture(
         self,
@@ -827,22 +865,26 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             for rank in range(pp_size)
         ]
         for cache, *_ in stages:
-            cache.scheduler = scheduler = SimpleNamespace(
-                enable_unified_cache_external_linker=True,
-                tree_cache=cache,
-                disagg_prefill_transfer_queue=[],
-                get_rids=lambda *args: ([], []),
-                gracefully_exit=False,
-                pp_group=SimpleNamespace(
-                    is_first_rank=cache.pp_rank == 0,
-                    is_last_rank=cache.pp_rank == pp_size - 1,
-                ),
-                _pp_lagged_drain=False,
-            )
-            scheduler._pp_prefetch_linker = lambda scheduler=scheduler: (
-                SchedulerPPMixin._pp_prefetch_linker(scheduler)
-            )
+            self._pp_scheduler(cache)
         return stages
+
+    @staticmethod
+    def _pp_scheduler(cache):
+        cache.scheduler = scheduler = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            tree_cache=cache,
+            disagg_prefill_transfer_queue=[],
+            get_rids=lambda *args: ([], []),
+            gracefully_exit=False,
+            pp_group=SimpleNamespace(
+                is_first_rank=cache.pp_rank == 0,
+                is_last_rank=cache.pp_rank == cache.pp_size - 1,
+            ),
+            _pp_lagged_drain=False,
+        )
+        scheduler._pp_prefetch_linker = lambda: SchedulerPPMixin._pp_prefetch_linker(
+            scheduler
+        )
 
     def _pp_transfer_consensus(self, stages):
         """One round's transfer consensus, down the stages in order. The last
@@ -1895,6 +1937,189 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert self._match(cache, req).device_prefix_len == 6
                     assert allocator.available_size() == 26
                     self._assert_balanced(cache, allocator)
+
+    def test_review_a_pp_stopped_vote_waits_for_all_attention_ranks_not_only_the_sender(
+        self,
+    ):
+        """Reviewer's F1 probe: only attention rank 0 of a stage sends its
+        votes, but each rank has its own read. PP1's sender has landed, its TP
+        peer still reads; the attention-group MIN of [stopped, landed] is 0, so
+        PP1 does not vote and no stage publishes while the peer's read runs.
+        On 91c0cdfe5d the sender voted from its own read alone and the peer
+        published a running read."""
+        stages = self._pp_stages()
+        shadow = self._fixture(pp_rank=1)
+        for cache, backend, req, _ in [*stages, shadow]:
+            self._enqueue(cache, req)
+            backend.prefetch_futures[-1].set_running_or_notify_cancel()
+        # Every post was accepted; only the non-sending rank at PP1 still reads.
+        for cache, backend, req, _ in stages:
+            backend.prefetch_futures[-1].set_result(True)
+        peer, backend, req, allocator = shadow
+        future = backend.prefetch_futures[-1]
+        assert not peer.linker.prefetches[req.cache_request_handle].declined
+
+        def attention_min(tensor, op):
+            # The group's MIN while the peer is still reading: [[0, 0]].
+            if tensor.ndim == 2 and tensor.shape[-1] == 2:
+                assert op == torch.distributed.ReduceOp.MIN
+                tensor.zero_()
+
+        stages[1][0]._all_reduce_attn_groups = attention_min
+        first = self._pp_transfer_consensus(stages)
+        assert first.prefetch[3] == []
+        # PP1's receiving rank hands every attention rank the same round.
+        peer.linker.pp_prefetch_round(first.prefetch, False)
+        self._pp_release(stages, first)
+        second = self._pp_transfer_consensus(stages)
+        assert second.prefetch[1] == {}
+        peer.linker.pp_prefetch_round(second.prefetch, False)
+        assert self._match(peer, req).device_prefix_len == 0
+        assert allocator.available_size() == 26 and future.running()
+        future.set_result(True)
+
+    def test_review_a_partly_submitted_attention_group_keeps_slots_until_its_real_read_stops(
+        self,
+    ):
+        """Reviewer's F2 probe: a TP peer refuses the post after this rank's
+        read started, so the group declines it but this rank's read still
+        writes its private slots. Declined is not stopped: no stage frees the
+        slots until that read stops; then every stage frees them. On
+        91c0cdfe5d the decline counted as stopped and the slots were freed
+        under a running read."""
+        for declined_stage in (0, 1):
+            with self.subTest(declined_stage=declined_stage):
+                stages = self._pp_stages()
+                for rank, (cache, backend, req, _) in enumerate(stages):
+                    if rank == declined_stage:
+                        submit = backend.prefetch.side_effect
+
+                        def start(*args, _submit=submit, **kwargs):
+                            future = _submit(*args, **kwargs)
+                            assert future.set_running_or_notify_cancel()
+                            return future
+
+                        backend.prefetch.side_effect = start
+                        reduce = cache._all_reduce_attn_groups
+
+                        def a_peer_refused(tensor, op, _reduce=reduce):
+                            _reduce(tensor, op)
+                            if (
+                                tensor.numel() == 1
+                                and tensor.item() == 1
+                                and op == torch.distributed.ReduceOp.MIN
+                            ):
+                                tensor.fill_(0)
+
+                        cache._all_reduce_attn_groups = a_peer_refused
+                    self._enqueue(cache, req)
+                    if rank != declined_stage:
+                        backend.prefetch_futures[-1].set_result(True)
+                cache, backend, req, allocator = stages[declined_stage]
+                state = cache.linker.prefetches[req.cache_request_handle]
+                assert state.declined and state.future.running()
+                assert allocator.available_size() == 26
+                for _ in range(3):
+                    self._pp_round(stages)
+                assert allocator.available_size() == 26 and not state.future.done()
+                for cache, _, req, _ in stages:
+                    assert self._match(cache, req).device_prefix_len == 0
+                state.future.set_result(True)
+                for _ in range(3):
+                    self._pp_round(stages)
+                for cache, _, req, allocator in stages:
+                    assert allocator.available_size() == 32
+                    assert not cache.linker.prefetches and not cache.linker.pp_replaced
+                    self._assert_balanced(cache, allocator)
+
+    def _pp_tp2_round(self, stages, pair, peer):
+        """A PP2 round whose stage 1 runs two attention ranks (_AttnPair): the
+        sender (stages[1]) and its peer both run the real transfer consensus on
+        the round stage 0 sent (the receiving rank broadcasts it to the group),
+        at once; the release ring carries the sender's. Stage 0's decisions
+        and frees in the round."""
+        upstream = self._pp_transfer_consensus(stages[:1])
+        for cache in (stages[1][0], peer):
+            cache.scheduler._pp_recv_pyobj_from_prev_stage = lambda: upstream
+        sent, _ = pair.run(
+            lambda cache: SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(
+                cache.scheduler
+            ),
+            stages[1][0],
+            peer,
+        )
+        self._pp_release(stages, sent)
+        return self._pp_decided(sent)
+
+    def test_pp_tp2_stage_votes_for_its_whole_attention_group(self):
+        """PP2 with TP2 on stage 1, as SGLang runs it: one rank sends the
+        stage's votes, every rank reads its own share, and the two ranks meet
+        in each collective (_AttnPair, real lockstep). Stage 1 votes stopped
+        only once both reads stopped, and landed only if both landed:
+        - peer_running: the peer still reads; no decision, every rank keeps
+          its slots, until the peer lands; then all three ranks publish.
+        - peer_refused: the peer's read fails; discarded and freed everywhere.
+        - peer_declined: the peer cannot post, so the group declines while the
+          sender's read already runs; slots stay until that read stops, then
+          discarded and freed everywhere."""
+        for outcome in ("peer_running", "peer_refused", "peer_declined"):
+            with self.subTest(outcome=outcome):
+                stages = self._pp_stages()
+                peer = self._fixture(pp_rank=1)
+                self._pp_scheduler(peer[0])
+                ranks = [*stages, peer]
+                for _, backend, _, _ in ranks:
+                    submit = backend.prefetch.side_effect
+
+                    def start(*args, _submit=submit, **kwargs):
+                        future = _submit(*args, **kwargs)
+                        assert future.set_running_or_notify_cancel()
+                        return future
+
+                    backend.prefetch.side_effect = start
+                if outcome == "peer_declined":
+                    peer[1].prefetch.side_effect = lambda transfers, *, rid: None
+                pair = _AttnPair([stages[1][0], peer[0]])
+                self._enqueue(stages[0][0], stages[0][2])
+                pair.run(lambda rank: self._enqueue(rank[0], rank[2]), stages[1], peer)
+                for cache, backend, req, allocator in ranks:
+                    state = cache.linker.prefetches[req.cache_request_handle]
+                    assert state.declined == (
+                        outcome == "peer_declined" and cache.pp_rank == 1
+                    )
+                    assert allocator.available_size() == 26
+                stages[0][1].prefetch_futures[-1].set_result(True)
+                sender = stages[1][1].prefetch_futures[-1]
+                if outcome != "peer_declined":
+                    sender.set_result(True)
+                if outcome == "peer_refused":
+                    peer[1].prefetch_futures[-1].set_result(False)
+                else:
+                    # One read of stage 1 still runs: nothing decided or freed.
+                    for _ in range(3):
+                        assert self._pp_tp2_round(stages, pair, peer[0]) == ({}, [])
+                    for cache, backend, req, allocator in ranks:
+                        assert self._match(cache, req).device_prefix_len == 0
+                        assert allocator.available_size() == 26
+                    if outcome == "peer_running":
+                        peer[1].prefetch_futures[-1].set_result(True)
+                    else:
+                        sender.set_result(True)
+                landed = int(outcome == "peer_running")
+                decided = (
+                    ({0: ("prefetch", True, "landed")}, [])
+                    if landed
+                    else ({0: ("prefetch", False, "refused")}, [0])
+                )
+                assert self._pp_tp2_round(stages, pair, peer[0]) == ({}, [])
+                assert self._pp_tp2_round(stages, pair, peer[0]) == decided
+                assert self._pp_tp2_round(stages, pair, peer[0]) == ({}, [])
+                for cache, backend, req, allocator in ranks:
+                    assert self._match(cache, req).device_prefix_len == 6 * landed
+                    assert allocator.available_size() == 32 - 6 * landed
+                    assert not cache.linker.prefetches and not cache.linker.pp_replaced
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
 
     def test_layer_wise_still_uses_queued_loads_without_prefetch(self):
         cache, backend, req, allocator = self._fixture()

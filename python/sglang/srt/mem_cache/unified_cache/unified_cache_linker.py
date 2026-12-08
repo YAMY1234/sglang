@@ -672,10 +672,12 @@ class UnifiedCacheLinkerWrapper:
         future = state.future
         if state.miss:
             return "miss"
-        if future is None or state.declined:
+        if future is None:
             return "declined"
         if not future.done():
-            return "read_running"
+            return "read_running"  # declined too: the read still writes its slots
+        if state.declined:
+            return "declined"
         if future.cancelled() or future.exception() is not None:
             return "refused"
         return "landed" if future.result() is True else "refused"
@@ -940,13 +942,24 @@ class UnifiedCacheLinkerWrapper:
         self._finish_state(request, state, publish=publish)
 
     def _pp_own_votes(self) -> list[tuple]:
-        """Stage k >= 1: its cancels, then a stopped vote per read that stopped."""
+        """Stage k >= 1: its cancels, then a stopped vote per read that stopped
+        on every rank of the attention group (only one of them sends)."""
         votes, self.pp_outbox = self.pp_outbox, []
-        for request, state in self._pp_states().values():
-            read = self._read_state(state)
-            if not state.voted_stop and read != "read_running":
+        states = self._pp_states()
+        pending = [states[seq][1] for seq in sorted(states)]
+        pending = [state for state in pending if not state.voted_stop]
+        if not pending:
+            return votes
+        reads = [self._read_state(state) for state in pending]
+        progress = torch.tensor(
+            [[read != "read_running", read == "landed"] for read in reads],
+            dtype=torch.int,
+        )
+        # Every rank holds the same pending list: voted_stop follows the MIN.
+        self.cache._all_reduce_attn_groups(progress, torch.distributed.ReduceOp.MIN)
+        for state, (stopped, landed) in zip(pending, progress.tolist()):
+            if stopped:
                 state.voted_stop = True
-                landed = int(read == "landed")
                 votes.append(
                     (state.seq, state.ident, PP_VOTE_STOPPED, landed, len(state.key))
                 )
