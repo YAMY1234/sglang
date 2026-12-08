@@ -143,8 +143,9 @@ def _fused_combine(orig):
                 _once(("fin", rows), f"L47_FIN_ENGAGED rows={rows} w={w.dtype}")
                 return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh=sh, hid=x, sgw=sgw)
             _once(("finref", why), f"L47_FIN_REFUSED {why}")
+        _once(("late", hc.shape[0], torch.cuda.is_current_stream_capturing()), f"L47_SHARED_UNFUSED rows={hc.shape[0]} block={tuple(block.shape)} pend={_l42.pending_for(block)} "
+              f"fin={p is not None and p[2] is not None} cap={torch.cuda.is_current_stream_capturing()}")
         _l42.flush()
-        _once("late", "L47_SHARED_UNFUSED shared combined by inject_norm")
         from sglang.kernels.ops.gemm.hc_mix_splitk import hc_inject_norm
 
         return hc_inject_norm(hc, block, inject_logits, norm_weight, eps, 4, shared=(x, sgw, sh))
