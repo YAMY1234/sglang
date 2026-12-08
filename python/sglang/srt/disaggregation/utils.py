@@ -1174,9 +1174,11 @@ class MetadataBuffers:
 
 def set_buf_with_admission_id(set_buf, self: MetadataBuffers, req: Req):
     """AROUND hook on MetadataBuffers.set_buf, registered at startup by an external KV
-    coordinator: also ship req.admission_id in column 1 of the bootstrap_room row."""
+    coordinator: also ship req.admission_id, a pair of words below 2**63 (so an int64
+    row holds them too), in columns 1 and 2 of the bootstrap_room row."""
     set_buf(self, req)
-    self.bootstrap_room[req.metadata_buffer_index, 1] = req.admission_id
+    row = self.bootstrap_room[req.metadata_buffer_index]
+    row[1], row[2] = req.admission_id
 
 
 #########################

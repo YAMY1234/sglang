@@ -300,7 +300,7 @@ class Req(ReqDllmMixin):
     owner_list: Optional[ReqList] = None
     # An external KV coordinator's id for this admission; a class default, so only
     # set_buf_with_admission_id / commit_with_admission_id (opt-in hooks) touch it.
-    admission_id: int = 0
+    admission_id: Tuple[int, int] = (0, 0)
 
     def __init__(
         self,
