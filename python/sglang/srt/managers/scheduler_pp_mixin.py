@@ -1050,7 +1050,7 @@ class SchedulerPPMixin:
         if self.pp_group.is_first_rank:
             if linker is None:
                 return curr_transferred
-            prefetch = linker.pp_prefetch_round(None)
+            prefetch = linker.pp_prefetch_round(None, self.gracefully_exit)
             return PPPrefetchConsensus(curr_transferred, prefetch)
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
@@ -1061,7 +1061,9 @@ class SchedulerPPMixin:
         }
         if linker is None:
             return consensus
-        prefetch = linker.pp_prefetch_round(prev_transferred.prefetch)
+        prefetch = linker.pp_prefetch_round(
+            prev_transferred.prefetch, self.gracefully_exit
+        )
         return PPPrefetchConsensus(consensus, prefetch)
 
     def _pp_prefetch_linker(self: Scheduler):

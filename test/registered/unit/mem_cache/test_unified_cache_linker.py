@@ -1,8 +1,14 @@
 import ctypes
 import json
+import logging
+import os
 import queue
+import re
+import signal
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from array import array
 from collections import defaultdict
@@ -20,6 +26,10 @@ import torch
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import invariant_checker
+from sglang.srt.managers.scheduler_components.invariant_checker import (
+    create_scheduler_watchdog,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -64,6 +74,7 @@ from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.srt.mem_cache.unified_cache import unified_cache_linker
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     ExternalCacheHitMarker,
+    PPPrefetchConsensus,
     LayerWiseLoadCounter,
     TransferReady,
     UnifiedCacheLinker,
@@ -358,10 +369,53 @@ def _trace_lines(logs):
     return lines
 
 
+class _Parent:
+    """The scheduler's parent process, as the PP stall supervisor sees it: it
+    records the signal the supervisor sends, and when."""
+
+    def __init__(self, on_signal=None):
+        self.signals = []
+        self.signalled = threading.Event()
+        self.on_signal = on_signal
+
+    def send_signal(self, sig):
+        self.signals.append((sig, time.perf_counter()))
+        self.signalled.set()
+        if self.on_signal is not None:
+            self.on_signal(sig)
+
+
+_PP_SUPERVISOR_STALL = re.compile(
+    r"PP prefetch stalled: prefetch 0 of prefetch still holds its slots \d+ s "
+    r"after stage 1 posted it \(no round checked it: the scheduler thread is "
+    r"blocked\)"
+)
+
+
+@contextmanager
+def _pp_stall_bound(stall_s=1.0):
+    """A short PP_STALL_S, no pause before SIGQUIT and no py-spy dump."""
+    with (
+        patch.object(UnifiedCacheLinkerWrapper, "PP_STALL_S", stall_s),
+        patch.object(UnifiedCacheLinkerWrapper, "PP_STALL_EXIT_DELAY_S", 0.0),
+        patch.object(unified_cache_linker, "pyspy_dump_schedulers"),
+    ):
+        yield
+
+
 class TestLinkerDevicePrefetch(CustomTestCase):
     def _fixture(
-        self, *, swa=False, mamba=False, policy="wait_complete", pp_rank=None, pp_size=2
+        self,
+        *,
+        swa=False,
+        mamba=False,
+        policy="wait_complete",
+        pp_rank=None,
+        pp_size=2,
+        parent=None,
     ):
+        """parent: run the PP stall supervisor, signalling this _Parent; by
+        default it does not run."""
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
             components=(ComponentType.FULL,)
@@ -391,15 +445,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.restorable = list(range(1, 6 // cfg.page_size + 1))
         if pp_rank is not None:
             cache.pp_rank, cache.pp_size = pp_rank, pp_size
-        with get_context().override_server_args(
-            disaggregation_mode="null" if pp_rank is None else "prefill",
-            hicache_storage_prefetch_policy="best_effort",
-            unified_cache_external_linker_config={
-                "load_mode": "prefetch",
-                "prefetch_policy": policy,
-                "prefetch_timeout_base": 1,
-                "prefetch_timeout_per_ki_token": 512,
-            },
+        if parent is None:
+            supervisor = patch.object(
+                UnifiedCacheLinkerWrapper, "_pp_supervise", lambda linker: None
+            )
+        else:
+            supervisor = patch.object(
+                unified_cache_linker.psutil,
+                "Process",
+                return_value=SimpleNamespace(parent=lambda: parent),
+            )
+        with (
+            get_context().override_server_args(
+                disaggregation_mode="null" if pp_rank is None else "prefill",
+                hicache_storage_prefetch_policy="best_effort",
+                unified_cache_external_linker_config={
+                    "load_mode": "prefetch",
+                    "prefetch_policy": policy,
+                    "prefetch_timeout_base": 1,
+                    "prefetch_timeout_per_ki_token": 512,
+                },
+            ),
+            supervisor,
         ):
             cache.init_cache_linker(backend)
         self.addCleanup(cache.linker.close)
@@ -765,6 +832,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 tree_cache=cache,
                 disagg_prefill_transfer_queue=[],
                 get_rids=lambda *args: ([], []),
+                gracefully_exit=False,
                 pp_group=SimpleNamespace(is_first_rank=cache.pp_rank == 0),
             )
             scheduler._pp_prefetch_linker = lambda scheduler=scheduler: (
@@ -812,8 +880,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         stage 0's round number, [(seq, publish)] in the order applied)."""
         applied, real = [], UnifiedCacheLinkerWrapper.pp_prefetch_round
 
-        def round_(linker, upstream):
-            out = real(linker, upstream)
+        def round_(linker, upstream, shutting_down):
+            out = real(linker, upstream, shutting_down)
             number, decided, _, _ = out
             if decided:
                 decisions = [(seq, d[2]) for seq, d in decided.items()]
@@ -1395,14 +1463,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     if case == "stage0-silent":
                         cache1 = stages[1][0]
                         silent = (0, {}, [], [])
-                        cache1.linker.pp_prefetch_round(silent)
+                        cache1.linker.pp_prefetch_round(silent, False)
                         clock.now = 1000.0 + cache1.linker.PP_STALL_S + 1
                         with pytest.raises(
                             RuntimeError,
                             match=r"PP prefetch stalled: prefetch 0 of prefetch .* "
                             r"\(no decision from stage 0\)",
                         ):
-                            cache1.linker.pp_prefetch_round(silent)
+                            cache1.linker.pp_prefetch_round(silent, False)
                         continue
                     consensus = self._pp_transfer_consensus(stages)
                     if case != "votes-lost":
@@ -1422,6 +1490,101 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                         r"stopped vote from stages \[1\]\)",
                     ):
                         self._pp_transfer_consensus(stages)
+
+    def test_pp_stall_supervisor_fail_stops_a_stage_blocked_without_a_batch(self):
+        """Stage 1 holds a posted read and runs no batch; its scheduler thread
+        is in the real transfer consensus, blocked receiving from stage 0,
+        which sends nothing. It never reaches its round's stall check, and the
+        native watchdog, which watches only a running batch, is off. The
+        supervisor thread fail-stops the stage once the read has held its
+        slots PP_STALL_S (shortened here), the native watchdog's way: the
+        "PP prefetch stalled" line, then SIGQUIT to the parent. The round that
+        runs once the receive returns fails the same way."""
+        parent = _Parent()
+        entered, resume, errors = threading.Event(), threading.Event(), []
+
+        def receive():
+            entered.set()
+            resume.wait(30)
+            return PPPrefetchConsensus({}, (1, {}, [], []))
+
+        def consensus():
+            try:
+                SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(scheduler)
+            except Exception as e:
+                errors.append(e)
+
+        with (
+            _pp_stall_bound(1.0),
+            self.assertLogs(unified_cache_linker.logger, "ERROR") as logs,
+        ):
+            cache, backend, req, allocator = self._fixture(
+                pp_rank=1, pp_size=4, parent=parent
+            )
+            self._enqueue(cache, req)
+            assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+            posted = time.perf_counter()
+            # The native watchdog is off without a current batch.
+            with patch.object(invariant_checker, "WatchdogRaw") as raw:
+                idle = SimpleNamespace(
+                    is_initializing=False,
+                    cur_batch_for_debug=None,
+                    forward_ct=0,
+                    dump_requests_before_crash=lambda: None,
+                )
+                create_scheduler_watchdog(idle, 300)
+            assert not raw.call_args.kwargs["is_active"]()
+            scheduler = SimpleNamespace(
+                disagg_prefill_transfer_queue=[],
+                get_rids=lambda *args: ([], []),
+                gracefully_exit=False,
+                pp_group=SimpleNamespace(is_first_rank=False),
+                _pp_prefetch_linker=lambda: cache.linker,
+                _pp_recv_pyobj_from_prev_stage=receive,
+            )
+            thread = threading.Thread(target=consensus, daemon=True)
+            thread.start()
+            assert entered.wait(5)
+            assert parent.signalled.wait(10)
+            [(sig, when)] = parent.signals
+            assert sig == signal.SIGQUIT and when - posted > 1.0
+            assert thread.is_alive()  # still in the receive: no round ran
+            assert allocator.available_size() == 26
+            resume.set()
+            thread.join(5)
+        assert _PP_SUPERVISOR_STALL.search(logs.output[0]), logs.output
+        assert errors and str(errors[0]).startswith("PP prefetch stalled")
+
+    def test_pp_stall_supervisor_spares_long_waits_and_shutdown(self):
+        """Controls: reads out for most of PP_STALL_S (shortened), then
+        published, never trip the supervisor, also long past the bound; nor
+        does a read past the bound while the scheduler is shutting down
+        (gracefully_exit)."""
+        for case in ("long-wait-then-published", "shutting-down"):
+            with self.subTest(case=case), _pp_stall_bound(1.0):
+                parent = _Parent()
+                stages = self._pp_stages(parent=parent)
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                if case == "long-wait-then-published":
+                    time.sleep(0.7)
+                    for _, backend, _, _ in stages:
+                        backend.prefetch_futures[-1].set_result(True)
+                    self._pp_round(stages)
+                    assert self._pp_round(stages) == (
+                        {0: ("prefetch", True, "landed")},
+                        [],
+                    )
+                    assert all(c.linker.pp_oldest is None for c, *_ in stages)
+                else:
+                    for cache, *_ in stages:
+                        cache.scheduler.gracefully_exit = True
+                    self._pp_round(stages)
+                    assert all(c.linker.pp_shutting_down for c, *_ in stages)
+                assert not parent.signalled.wait(1.5)
+                if case == "shutting-down":
+                    self._pp_round(stages)  # nor the round's own check
 
     def test_pp_a_later_offer_replaces_an_arrival_miss_with_a_new_try(self):
         """The read_at_acquire seam: the arrival lookup finds nothing (the plan
@@ -1658,6 +1821,77 @@ def test_pipeline_parallel_prefetch_needs_a_pd_server():
                 with pytest.raises(ValueError, match="PP>1 requires a PD server"):
                     UnifiedCacheLinkerWrapper(cache, backend)
         assert cache.tree_core.enable_external_cache_linker == (mode == "prefill")
+
+
+def _pp_stage_blocked_on_gloo(rank, init_file, out):
+    """Stage 1 holds a posted read and blocks in a real gloo receive from stage
+    0, which never sends. Its supervisor fail-stops it within the shortened
+    PP_STALL_S; the stand-in parent writes what happened and ends both."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    done = out + ".done"
+    if rank == 0:
+        deadline = time.monotonic() + 60
+        while not os.path.exists(done) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os._exit(0)
+    threading.Timer(30, os._exit, (3,)).start()  # no fail-stop: fail, not hang
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    unified_cache_linker.logger.addHandler(handler)
+
+    def report(sig):
+        with open(out, "w") as f:
+            json.dump(
+                dict(
+                    signal=int(sig),
+                    waited=time.perf_counter() - posted,
+                    private=allocator.available_size() == 26,
+                    lines=[record.getMessage() for record in records],
+                ),
+                f,
+            )
+        open(done, "w").close()
+        os._exit(0)
+
+    with _pp_stall_bound(1.0):
+        test = TestLinkerDevicePrefetch()
+        cache, backend, req, allocator = test._fixture(
+            pp_rank=1, parent=_Parent(on_signal=report)
+        )
+        test._enqueue(cache, req)
+        assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+        posted = time.perf_counter()
+        scheduler = SimpleNamespace(
+            disagg_prefill_transfer_queue=[],
+            get_rids=lambda *args: ([], []),
+            gracefully_exit=False,
+            pp_group=SimpleNamespace(is_first_rank=False),
+            _pp_prefetch_linker=lambda: cache.linker,
+            _pp_recv_pyobj_from_prev_stage=lambda: torch.distributed.recv(
+                torch.zeros(1), src=0
+            ),
+        )
+        SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(scheduler)
+    os._exit(1)  # the receive returned: stage 0 sent nothing
+
+
+class TestPPStallSupervisor(CustomTestCase):
+    def test_a_stage_blocked_in_a_gloo_receive_fail_stops_at_the_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.json")
+            torch.multiprocessing.spawn(
+                _pp_stage_blocked_on_gloo,
+                args=(os.path.join(tmp, "init"), out),
+                nprocs=2,
+            )
+            with open(out) as f:
+                result = json.load(f)
+        assert result["signal"] == signal.SIGQUIT
+        assert 1.0 < result["waited"] < 10 and result["private"]
+        assert any(_PP_SUPERVISOR_STALL.search(line) for line in result["lines"])
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):

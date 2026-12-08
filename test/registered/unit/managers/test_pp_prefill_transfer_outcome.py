@@ -78,11 +78,12 @@ class TestPPLinkerPrefetchRound(CustomTestCase):
     def _linker_stage(self, rank, enabled, prev=None, rid="r"):
         rounds = []
 
-        def round_(upstream):
-            rounds.append(upstream)
+        def round_(upstream, shutting_down):
+            rounds.append((upstream, shutting_down))
             return ("round", rank)
 
         stage = _stage(rank == 0, succeeded=[rid], failed=[], prev=prev)
+        stage.gracefully_exit = rank == 1
         linker = SimpleNamespace(pp_prefetch_round=round_)
         stage._pp_prefetch_linker = lambda: linker if enabled else None
         return stage, rounds
@@ -102,7 +103,11 @@ class TestPPLinkerPrefetchRound(CustomTestCase):
                     self.assertEqual(result, {rid: False})
                     self.assertIs(result.get(rid), False)
                     if enabled:
-                        self.assertEqual((rounds0, rounds1), ([None], [("round", 0)]))
+                        # Each stage tells the round whether it is shutting down.
+                        self.assertEqual(
+                            (rounds0, rounds1),
+                            ([(None, False)], [(("round", 0), True)]),
+                        )
                         self.assertEqual(result.prefetch, ("round", 1))
                     else:
                         # Linker off: the plain dict the base code returns.

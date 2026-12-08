@@ -28,6 +28,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import signal
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -36,6 +38,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
+import psutil
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -59,6 +62,7 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str, hash_str_to_int64
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
+from sglang.srt.utils.cudacore_pyspy_dump_utils import pyspy_dump_schedulers
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -334,6 +338,8 @@ class UnifiedCacheLinkerWrapper:
 
     # PP prefill: a prefetch still out this long after it was posted fail-stops.
     PP_STALL_S = 300.0
+    # As the native watchdog: time for the parent to print before SIGQUIT.
+    PP_STALL_EXIT_DELAY_S = 5.0
 
     def __init__(
         self,
@@ -386,6 +392,16 @@ class UnifiedCacheLinkerWrapper:
         self.pp_outbox: list[tuple] = []
         self.pp_round = 0
         self.prefetch_late_votes = 0
+        # PP prefill: what the stall supervisor reads (see _pp_supervise): the
+        # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag.
+        self.pp_oldest: Optional[tuple[float, int, str]] = None
+        self.pp_shutting_down = False
+        self.pp_supervisor_stop = threading.Event()
+        if self.load_mode == "prefetch" and cache.pp_size > 1:
+            self.pp_parent = psutil.Process().parent()
+            threading.Thread(
+                target=self._pp_supervise, name="pp-prefetch-supervisor", daemon=True
+            ).start()
         # Stage 0 traces each prefetch's admission wait (LINKER_PREFETCH_* lines).
         self.trace_prefetch = self.load_mode == "prefetch" and cache.pp_rank == 0
         self.prefetch_discard_after_landed = 0
@@ -554,6 +570,8 @@ class UnifiedCacheLinkerWrapper:
                 _prefetch_digest(hashes),
             )
             state.created_t = time.perf_counter()
+            if self.pp_oldest is None:
+                self.pp_oldest = (state.created_t, state.seq, request.rid)
         self.next_prefetch_seq += 1
         self.prefetches[request] = state
         if not pages:
@@ -731,7 +749,7 @@ class UnifiedCacheLinkerWrapper:
         self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
         return verdicts.tolist()
 
-    def pp_prefetch_round(self, upstream):
+    def pp_prefetch_round(self, upstream, shutting_down: bool):
         """PP prefill, every stage at the transfer consensus of the same round,
         before that round's admission: stage 0 alone decides each prefetch, at
         most once, and every stage applies its decisions here, in its order
@@ -752,7 +770,11 @@ class UnifiedCacheLinkerWrapper:
         (rid, ident, publish, reason), freed lists seqs, and votes collects the
         (stage, vote) pairs stages k >= 1 add on the way to the last stage,
         whose consensus the release ring brings back to stage 0.
+
+        ``shutting_down`` is the scheduler's ``gracefully_exit``: no stall
+        fail-stops while it is set, here or in the supervisor thread.
         """
+        self.pp_shutting_down = shutting_down
         if upstream is None:
             self.pp_round += 1
             upstream = (self.pp_round, *self._pp0_decide(), [])
@@ -766,7 +788,7 @@ class UnifiedCacheLinkerWrapper:
                 self._pp_finish(seq, *states[seq], publish=False)
         if self.cache.pp_rank > 0:
             votes = votes + [(self.cache.pp_rank, v) for v in self._pp_own_votes()]
-        self._pp_check_stalled()
+        self._pp_check_stalled(shutting_down)
         return number, decided, freed, votes
 
     def pp_take_ring_votes(self, prefetch_round) -> None:
@@ -906,9 +928,14 @@ class UnifiedCacheLinkerWrapper:
                 )
         return votes
 
-    def _pp_check_stalled(self) -> None:
+    def _pp_check_stalled(self, shutting_down: bool) -> None:
         states = self._pp_states()
-        if not states:
+        oldest = None
+        if states:
+            seq = min(states)  # seqs grow in creation order
+            oldest = (states[seq][1].created_t, seq, states[seq][0].rid)
+        self.pp_oldest = oldest
+        if not states or shutting_down:
             return
         now = time.perf_counter()
         for seq, (request, state) in states.items():
@@ -936,6 +963,38 @@ class UnifiedCacheLinkerWrapper:
                     )
                     + ")"
                 )
+
+    def _pp_supervise(self) -> None:
+        """PP prefill, a daemon thread: fail-stops this rank once a prefetch
+        has held its slots PP_STALL_S, also when the scheduler thread never
+        gets to _pp_check_stalled (blocked receiving from a silent stage, where
+        the native watchdog, which watches only a running batch, is off). It
+        reads pp_oldest and pp_shutting_down, which the scheduler thread sets,
+        and takes no lock on the scheduler's path. The exit is the native
+        watchdog's: py-spy dump, a pause for the parent to print, SIGQUIT to
+        the parent, which takes the server down."""
+        interval = min(10.0, self.PP_STALL_S / 10)
+        while True:
+            if self.pp_supervisor_stop.wait(interval):
+                return  # closed
+            oldest = self.pp_oldest
+            if oldest is not None and not self.pp_shutting_down:
+                created_t, seq, rid = oldest
+                waited = time.perf_counter() - created_t
+                if waited > self.PP_STALL_S:
+                    break
+        logger.error(
+            "PP prefetch stalled: prefetch %d of %s still holds its slots %.0f s "
+            "after stage %d posted it (no round checked it: the scheduler thread "
+            "is blocked)",
+            seq,
+            rid,
+            waited,
+            self.cache.pp_rank,
+        )
+        pyspy_dump_schedulers()
+        time.sleep(self.PP_STALL_EXIT_DELAY_S)
+        self.pp_parent.send_signal(signal.SIGQUIT)
 
     def _finish_prefetch(
         self, request: CacheRequestHandle, *, publish: bool, reason: str = "refused"
@@ -1314,6 +1373,7 @@ class UnifiedCacheLinkerWrapper:
         self.pp_stage_votes.clear()
         self.pp_inbox.clear()
         self.pp_outbox.clear()
+        self.pp_oldest = None
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
@@ -1336,5 +1396,6 @@ class UnifiedCacheLinkerWrapper:
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:
+        self.pp_supervisor_stop.set()
         self.cache_linker.close()
         self._clear_state()
