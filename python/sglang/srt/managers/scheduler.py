@@ -104,6 +104,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.late_binding import LateBindingHandoff
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
@@ -1927,6 +1928,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (LateBindingHandoff, self.handle_late_binding_handoff),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -2292,8 +2294,25 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+        late_binding = (
+            self.disagg_decode_prealloc_queue.late_binding
+            if self.disagg_decode_prealloc_queue is not None
+            else None
+        )
+        if late_binding is not None:
+            # Handoffs from other DP ranks ride the attn-TP work broadcast; kept
+            # buffered until a receive pass (not skipped) has carried them.
+            late_binding.arrivals.extend(late_binding.poll())
+            local_reqs = local_reqs + late_binding.arrivals
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if late_binding is not None and late_binding.arrivals:
+            carried = {
+                r.recv_req.rid for r in received_reqs if isinstance(r, LateBindingHandoff)
+            }
+            late_binding.arrivals = [
+                r for r in late_binding.arrivals if r.recv_req.rid not in carried
+            ]
         self._deferred_input_requests.extend(received_reqs)
 
         num_requests_to_process = len(self._deferred_input_requests)
@@ -2698,6 +2717,44 @@ class Scheduler(
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
             **self._dp_drain_column_callbacks(),
+            **self._late_binding_column_callbacks(),
+        )
+
+    def _late_binding_column_callbacks(self) -> dict:
+        """Decode late binding: gather each DP rank's load row with the MLP sync.
+        Present on every rank of a late-binding decode server, so widths agree
+        (init_disaggregation runs before this)."""
+        queue = getattr(self, "disagg_decode_prealloc_queue", None)
+        if queue is None or queue.late_binding is None:
+            return {}
+
+        def get_row():
+            return queue.late_binding.local_row(
+                queue.late_binding_committed(),
+                self.pool_stats_observer.get_pool_stats().full_token_usage,
+            )
+
+        return dict(
+            get_late_binding_row=get_row,
+            on_late_binding_rows=queue.late_binding.on_rows,
+        )
+
+    def handle_late_binding_handoff(self, handoff: LateBindingHandoff) -> None:
+        """Target side of a late-binding handoff: enqueue through the normal
+        generate path; the receiver then sends REBIND (see _create_receiver_and_enqueue)."""
+        queue = self.disagg_decode_prealloc_queue
+        if queue is None or queue.late_binding is None:
+            logger.error("Late binding: handoff %s on a rank without it", handoff.handoff_id)
+            return
+        queue.late_binding.admit(
+            handoff,
+            rid_present=lambda rid: any(
+                req.rid == rid
+                for request_list in self.request_lists().values()
+                for req in request_list
+            ),
+            enqueue=self.handle_generate_request,
+            abort=queue.queue.abort,
         )
 
     def _dp_drain_column_callbacks(self) -> dict:
@@ -3299,6 +3356,12 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            if (
+                self.disagg_decode_prealloc_queue is not None
+                and self.disagg_decode_prealloc_queue.late_binding is not None
+            ):
+                # Late binding re-sends the original request to another DP rank.
+                req.late_binding_recv_req = recv_req
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -6145,6 +6208,12 @@ class Scheduler(
                 self._pending_chunked_abort_req = chunked_req
 
     def abort_request(self, recv_req: AbortReq):
+        if (
+            self.disagg_decode_prealloc_queue is not None
+            and self.disagg_decode_prealloc_queue.late_binding is not None
+        ):
+            # A request handed off right now is in no queue on either rank.
+            self.disagg_decode_prealloc_queue.late_binding.note_abort(recv_req)
         # Abort requests still waiting for encoder embeddings (EPD language-only)
         if self.mm_receiver is not None:
             self.mm_receiver.abort_waiting_requests(recv_req)

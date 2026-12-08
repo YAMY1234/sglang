@@ -464,6 +464,8 @@ class Envs:
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)
     SGLANG_PROFILE_RECORD_SHAPES = EnvBool(True)
     SGLANG_PROFILE_V2 = EnvBool(False)
+    # Capture-only: start/stop CUDA profiler in every scheduler process.
+    SGLANG_PROFILE_CUDA_ALL_RANKS = EnvBool(False)
     # profile_by_stage: do not start the decode-stage capture until a decode batch
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.
@@ -1696,6 +1698,13 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Deterministic top-p renorm through the multi-CTA JIT kernel
+    # (kernels/ops/sampling/air_top_p_parallel.py), bitwise equal to flashinfer's
+    # deterministic AIR kernel; off until its bitwise GPU test passes on the target.
+    SGLANG_OPT_AIR_TOP_P_PARALLEL = EnvBool(False)
+    # If set (e.g. "10.0f"), the JIT build of that kernel must target exactly this; checked before
+    # the first build, so a worker never runs a build that was not validated.
+    SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
@@ -1839,6 +1848,9 @@ class Envs:
     # decode node: the draft's LM head runs vocab-parallel over the DP ranks (their
     # rows all-gathered, a row slice of the full weight per rank). Target untouched.
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
+    # With it, gather those rows with the custom all-reduce's NVLink one-shot push
+    # (multicast plane) instead of NCCL; rows past its push slot keep NCCL.
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD_PUSH_GATHER = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -2248,6 +2260,11 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # PD decode: store target/draft MLA KV as TensorRT-LLM's NVFP4 row (368 B stride, indexer
+    # stays FP8); attention reads it through a per-request dedup gather into FP8 scratch.
+    SGLANG_DSA_D_NVFP4_TRTROW = EnvBool(False)
+    # Experimental decode-shaped eight-query paged selector.
+    SGLANG_DSA_DECODE_GVR_TOPK = EnvBool(False)
     # Bound the per-replay DSA metadata kernels (decode, target verify, draft
     # extend) by a program budget that strides over each row's live kv blocks,
     # instead of one program per 128 columns of the --context-length-wide table
@@ -2259,6 +2276,8 @@ class Envs:
     # (q = [bs, next_n, H, D]), as target verify does, instead of one request per
     # row, which rereads the index-K cache next_n times (SM100, DeepGEMM backend).
     SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS = EnvBool(False)
+    # Experimental fixed-eight FP8 indexer score; other routes retain DeepGEMM.
+    SGLANG_DSA_DECODE_CAP8_LOGITS = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

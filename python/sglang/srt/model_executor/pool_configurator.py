@@ -37,6 +37,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
@@ -429,6 +430,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
             if kvc.modelslim_cache_layout is not None:
                 per_layer_bytes = kvc.modelslim_cache_layout.bytes_per_token
+            elif dsa_trtrow_d.enabled():
+                from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360_layout import (
+                    row_stride,
+                )
+
+                # DSATRTRowNVFP4TokenToKVPool: one padded TRT NVFP4 row per layer.
+                per_layer_bytes = row_stride()
             else:
                 per_layer_bytes = (
                     calculate_mla_kv_cache_dim(

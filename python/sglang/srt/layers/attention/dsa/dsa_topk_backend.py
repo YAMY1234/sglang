@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -7,6 +9,12 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
+
+if (
+    envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+    and envs.SGLANG_TOPK_V2_MODE.get() == 2
+):
+    logging.getLogger(__name__).info("GVR top-k disabled: deterministic mode 2")
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -105,6 +113,16 @@ class DSATopKBackend(Enum):
         packed_extend_topk: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
+            return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+
+        if envs.SGLANG_DSA_D_NVFP4_TRTROW.get():
+            # The TRT-row dedup gather maps request-local picks to slots itself.
+            if row_starts is None and _gvr_decode_eligible(logits, topk, attn_metadata):
+                from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+                    gvr_decode_topk_logical,
+                )
+
+                return gvr_decode_topk_logical(logits, attn_metadata.cache_seqlens_int32)
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
@@ -374,9 +392,47 @@ def _topk_transform_v2_paged(
     )
 
     page_size = attn_metadata.page_size
+    if (
+        envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+        and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        and logits.device.type == "cuda"
+        and topk == 2048
+        and page_size == 64
+        and 0 < num_rows <= 256
+        # Full-graph tables include 79 speculative headroom slots at F3
+        # fixed-eight/page64, then round up to 128 extra score columns.
+        # These physical columns are distinct from each row's live KV length.
+        and logits.shape[1] <= 1048576 + 128
+        and attn_metadata.cache_seqlens_int32.dim() == 1
+        and num_rows == 8 * attn_metadata.cache_seqlens_int32.shape[0]
+    ):
+        from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+            gvr_decode_topk,
+        )
+
+        return gvr_decode_topk(
+            logits, lengths, page_table,
+            attn_metadata.cache_seqlens_int32,
+        )
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
     return out
+
+
+def _gvr_decode_eligible(logits: torch.Tensor, topk: int, attn_metadata) -> bool:
+    """The GVR gate of _topk_transform_v2_paged, for the TRT-row decode path."""
+    num_rows = logits.shape[0]
+    return (
+        envs.SGLANG_DSA_DECODE_GVR_TOPK.get()
+        and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        and logits.device.type == "cuda"
+        and topk == 2048
+        and attn_metadata.page_size == 64
+        and 0 < num_rows <= 256
+        and logits.shape[1] <= 1048576 + 128
+        and attn_metadata.cache_seqlens_int32.dim() == 1
+        and num_rows == 8 * attn_metadata.cache_seqlens_int32.shape[0]
+    )
 
 
 def _topk_transform_v2_packed(

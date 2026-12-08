@@ -366,6 +366,12 @@ class DSAMetadata:
     # 2D context_lens used to build the schedule above; the indexer reuses it
     # as DG's `context_lens` arg so the broadcast doesn't rebuild per layer.
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
+    # Separate one-query schedule for cap8: DG's [B,8] schedule is not its ABI.
+    cap8_paged_mqa_context_lens: Optional[torch.Tensor] = None
+    cap8_paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    # Capture stores one length per token row; this records its request grouping.
+    # Eager metadata keeps per-request lengths and leaves this unset.
+    cap8_graph_query_group_size: Optional[int] = None
     # Precomputed once per forward batch and reused across layers: the
     # DeepSeek-V4 top-k v2 plan (cluster-threshold metadata) for the folded
     # decode top-k transform. None unless the SGL top-k v2 path is enabled.
@@ -665,6 +671,14 @@ class DeepseekSparseAttnBackend(
         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
+        from sglang.srt.mem_cache.memory_pool import DSATRTRowNVFP4TokenToKVPool
+
+        self.d_nvfp4_trtrow = isinstance(
+            model_runner.token_to_kv_pool, DSATRTRowNVFP4TokenToKVPool
+        )
+        if self.d_nvfp4_trtrow:
+            # Attention reads the gathered FP8 scratch at the full MLA width.
+            self.kv_cache_dim = self.kv_lora_rank + self.qk_rope_head_dim
         # FlashMLA cannot tell the 528 B/token zero-RoPE cache from V4.1 by shape.
         self.flashmla_kv_format = "V32_NO_ROPE" if self.qk_rope_head_dim == 0 else "V32"
 
@@ -1111,6 +1125,24 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
+    def _build_cap8_paged_mqa_metadata(self, context_lens):
+        if (
+            not envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get()
+            or context_lens is None
+            or context_lens.dim() != 2
+            or context_lens.shape[1] != 8
+            or self.dsa_shards_index_k
+            or self.dsa_index_kpool != 1
+        ):
+            return None, None
+        # Build once per forward, shared by all indexer layers. Per-query
+        # causal masking stays in the unchanged downstream expanded lengths.
+        lengths = context_lens[:, -1].contiguous()
+        schedule = resolve_paged_mqa_logits_metadata_fn()(
+            lengths[:, None], 64, resolve_num_sms()
+        )
+        return lengths, schedule
+
     def _refresh_paged_mqa_schedule_metadata(
         self,
         metadata: DSAMetadata,
@@ -1123,6 +1155,18 @@ class DeepseekSparseAttnBackend(
             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
+        if envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get():
+            lengths, schedule = self._build_cap8_paged_mqa_metadata(seqlens_32_2d)
+            for name, value in (
+                ("cap8_paged_mqa_context_lens", lengths),
+                ("cap8_paged_mqa_schedule_metadata", schedule),
+            ):
+                if value is not None:
+                    current = getattr(metadata, name)
+                    if current is None:
+                        object.__setattr__(metadata, name, value)
+                    else:
+                        current.copy_(value)
 
     def _build_topk_v2_plan(
         self, seqlens_expanded: torch.Tensor
@@ -1564,6 +1608,9 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -1589,6 +1636,8 @@ class DeepseekSparseAttnBackend(
             ),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
@@ -1709,6 +1758,15 @@ class DeepseekSparseAttnBackend(
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        if self.d_nvfp4_trtrow:
+            from sglang.srt.mem_cache import dsa_trtrow_d
+
+            dsa_trtrow_d.reserve_graph_buffers(
+                self.device,
+                max_num_tokens,
+                self.dsa_index_topk,
+                self.physical_page_size,
+            )
         # Whether we can skip the wide [max_num_tokens, max_ctx_len] page_size=1
         # page table in the decode CUDA graph. It is dead weight there only when the
         # decode top-k routes to the fused v2 kernel: attention reads topk_indices
@@ -1969,6 +2027,9 @@ class DeepseekSparseAttnBackend(
                 paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
             )
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -1980,12 +2041,19 @@ class DeepseekSparseAttnBackend(
             flashmla_metadata=flashmla_metadata,
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
             dsa_seqlens_expanded=seqlens_expanded,
             real_page_table=real_page_table,
             dsa_extend_seq_lens_list=dsa_extend_seq_lens_list,
+            cap8_graph_query_group_size=(
+                self.speculative_num_draft_tokens
+                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+                else None
+            ),
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
@@ -4184,7 +4252,14 @@ class DeepseekSparseAttnBackend(
 
         # The BF16 no-RoPE path passes a zero-width q_rope tensor.
         merge_query = q_rope is not None and self.qk_rope_head_dim > 0
-        if self.kv_cache_dtype == torch.float8_e4m3fn:
+        if self.d_nvfp4_trtrow:
+            # q_rope is None when the verify q-prep side stream already wrote Q and K.
+            if q_rope is not None:
+                q = self._d_nvfp4_rope_quant_write(
+                    q, q_rope, k, k_rope, layer, forward_batch, cos_sin_cache, save_kv_cache
+                )
+            merge_query = False
+        elif self.kv_cache_dtype == torch.float8_e4m3fn:
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
             assert k_rope is not None, "For FP8 path k_rope should not be None."
@@ -4256,7 +4331,7 @@ class DeepseekSparseAttnBackend(
             merge_query = False
 
             # Save KV cache if requested
-        if save_kv_cache:
+        if save_kv_cache and not self.d_nvfp4_trtrow:
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
@@ -4269,10 +4344,11 @@ class DeepseekSparseAttnBackend(
                 cache_loc = cp_store_cache_loc
             self.kv_layers.layer(layer.layer_id).store_mla(layer, cache_loc, k, k_rope)
 
-        k_cache = self.kv_layers.read(layer.layer_id).key()
-        kv_cache = k_cache.view(
-            -1, self.physical_page_size, self.kv_cache_dim
-        ).unsqueeze(1)
+        if not self.d_nvfp4_trtrow:
+            k_cache = self.kv_layers.read(layer.layer_id).key()
+            kv_cache = k_cache.view(
+                -1, self.physical_page_size, self.kv_cache_dim
+            ).unsqueeze(1)
 
         if merge_query:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -4307,7 +4383,11 @@ class DeepseekSparseAttnBackend(
             # output is zero-filled back to the physical batch below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
-        if self.use_fused_topk:
+        if self.d_nvfp4_trtrow:
+            kv_cache, page_table_1 = self._d_nvfp4_dedup_gather(
+                layer, forward_batch, topk_indices
+            )
+        elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         elif is_prefill:
             page_table_1 = transform_index_page_table_prefill(
@@ -4417,6 +4497,93 @@ class DeepseekSparseAttnBackend(
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
+
+    def _d_nvfp4_rope_quant_write(
+        self,
+        q: torch.Tensor,
+        q_rope: torch.Tensor,
+        k: torch.Tensor,
+        k_rope: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        cos_sin_cache: torch.Tensor,
+        save_kv_cache: bool,
+    ) -> torch.Tensor:
+        """RoPE'd FP8 Q [T, H, 576]; the same launch writes K into the layer's TRT rows."""
+        from sglang.kernels.ops.attention.dsa.nvfp4_trtrow_d import rope_quantize_write
+        from sglang.srt.mem_cache import dsa_trtrow_d
+
+        # The writer replaces mla_quantize_and_rope_for_fp8 + set_mla_kv_buffer.
+        assert save_kv_cache and cos_sin_cache is not None
+        dsa_trtrow_d.note_capture(forward_batch.forward_mode, "writer")
+        kv_rows, _ = self.token_to_kv_pool.get_nvfp4_mla_buffers(layer.layer_id)
+        q_out = q_rope.new_empty(
+            (q_rope.shape[0], q_rope.shape[1], self.kv_cache_dim),
+            dtype=torch.float8_e4m3fn,
+        )
+        rope_quantize_write(
+            q,
+            q_rope,
+            k,
+            k_rope,
+            cos_sin_cache,
+            forward_batch.positions,
+            forward_batch.out_cache_loc,
+            q_out,
+            kv_rows,
+            self.token_to_kv_pool.kv_global_quant_scale,
+        )
+        return q_out
+
+    def _d_nvfp4_dedup_gather(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        topk_indices: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """FP8 rows of each request's unique top-k picks as a paged KV cache, and the
+        picks remapped to those rows (the sparse block table)."""
+        from sglang.kernels.ops.attention.dsa.nvfp4_trtrow_d import dedup_gather
+        from sglang.srt.mem_cache import dsa_trtrow_d
+
+        kv_rows, global_scale = self.token_to_kv_pool.get_nvfp4_mla_buffers(
+            layer.layer_id
+        )
+        scratch, ulist, remap, counters, stats = dsa_trtrow_d.buffers(
+            self.device,
+            topk_indices.shape[0],
+            self.dsa_index_topk,
+            self.physical_page_size,
+        )
+        dsa_trtrow_d.note_capture(forward_batch.forward_mode, "dedup")
+        local_layer = layer.layer_id - self.token_to_kv_pool.start_layer
+        if local_layer == 0:
+            # Every forward starts both counters at zero; the layers then alternate them.
+            counters.zero_()
+        # Per-row KV lengths: a verify row never reads past its own causal position.
+        seq_lens = self.forward_metadata.dsa_seqlens_expanded
+        dedup_gather(
+            kv_rows,
+            topk_indices,
+            seq_lens,
+            self.req_to_token,
+            forward_batch.req_pool_indices,
+            ulist,
+            remap,
+            counters,
+            scratch,
+            global_scale,
+            1
+            if forward_batch.forward_mode.is_decode_or_idle()
+            else self.speculative_num_draft_tokens,
+            self.req_to_token.shape[1],
+            local_layer & 1,
+            stats=stats,
+        )
+        return (
+            scratch.view(-1, self.physical_page_size, self.kv_cache_dim).unsqueeze(1),
+            remap,
+        )
 
     def _pad_topk_indices(
         self, topk_indices: torch.Tensor, num_tokens: int
