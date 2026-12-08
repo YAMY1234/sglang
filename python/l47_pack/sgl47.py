@@ -32,7 +32,8 @@ def _once(tag, msg):
 
 
 def arm(mlp):
-    _S["armed"] = mlp
+    if hasattr(mlp.experts, "w13_input_scale_quant"):  # NVFP4 trunk experts only (not the bf16 draft MoE)
+        _S["armed"] = mlp
 
 
 def take():
