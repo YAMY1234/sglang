@@ -347,6 +347,16 @@ class _BatchBuilt(Exception):
     pass
 
 
+def _trace_lines(logs):
+    """The LINKER_PREFETCH_* lines an assertLogs block captured."""
+    lines = []
+    for record in logs.records:
+        event, _, fields = record.getMessage().partition(" ")
+        if event.startswith("LINKER_PREFETCH_"):
+            lines.append((event, json.loads(fields)))
+    return lines
+
+
 class TestLinkerDevicePrefetch(CustomTestCase):
     def _fixture(self, *, swa=False, mamba=False, policy="wait_complete", pp_rank=None):
         cfg = CacheConfig(
@@ -821,7 +831,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 landed = int(outcome == "landed")
                 assert consensus[PP_LINKER_PREFETCH_KEY] == (
                     [],
-                    {0: ("prefetch", landed)},
+                    {0: ("prefetch", landed, 6)},
                 )
                 for cache, backend, req, allocator in stages:
                     handle = req.cache_request_handle
@@ -872,7 +882,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             assert allocator.available_size() == 26
         stages[1][1].prefetch_futures[-1].set_result(True)
         consensus = self._pp_transfer_consensus(stages)
-        assert consensus[PP_LINKER_PREFETCH_KEY] == ([], {0: ("prefetch", 0)})
+        assert consensus[PP_LINKER_PREFETCH_KEY] == ([], {0: ("prefetch", 0, 6)})
         self._pp_release(stages, consensus)
         for cache, _, req, allocator in stages:
             assert self._match(cache, req).device_prefix_len == 0
@@ -1023,11 +1033,6 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                             if not future.done():
                                 future.set_result(True)
                     self._pp_release(stages, self._pp_transfer_consensus(stages))
-                lines = [
-                    record.getMessage().split(" ", 1)
-                    for record in logs.records
-                    if record.getMessage().startswith("LINKER_PREFETCH_")
-                ]
                 ids = dict(rid="prefetch", attempt=0, seq=0)
                 read_done_t = {
                     "timeout-after-stage0-landed": 1000.5,
@@ -1061,8 +1066,71 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                             ),
                         ),
                     )
-                assert [(e, json.loads(f)) for e, f in lines] == expected
+                assert _trace_lines(logs) == expected
                 assert cache.linker.prefetch_discard_after_landed == int(timeout)
+
+    def test_pp_stores_that_disagree_drop_the_prefetch_and_keep_seqs_aligned(self):
+        """Each stage asks its own store. A stage that finds fewer pages, none,
+        or whose lookup raises still keeps the prefetch under the same seq; every
+        stage drops it, stage 0 counts it, and the next prefetch lines up."""
+        for case, rank in product(("lengths-differ", "miss", "lookup-raises"), (0, 1)):
+            with self.subTest(case=case, rank=rank):
+                stages = self._pp_stages()
+                backend = stages[rank][1]
+                if case == "lengths-differ":
+                    backend.restorable = [1, 2]
+                elif case == "miss":
+                    backend.restorable = []
+                else:
+                    backend.lookup.side_effect = RuntimeError("store unavailable")
+                with self.assertLogs(
+                    "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
+                    level="INFO",
+                ) as logs:
+                    for cache, _, req, _ in stages:
+                        self._enqueue(cache, req)
+                    backend.restorable = [1, 2, 3]
+                    backend.lookup.side_effect = None
+                    later = [self._request("next", start=100) for _ in stages]
+                    for (cache, *_), req in zip(stages, later):
+                        self._enqueue(cache, req)
+                    for cache, stage_backend, _, _ in stages:
+                        assert [p.seq for p in cache.linker.prefetches.values()] == [
+                            0,
+                            1,
+                        ]
+                        for future in stage_backend.prefetch_futures:
+                            assert future.set_running_or_notify_cancel()
+                            future.set_result(True)
+                    consensus = self._pp_transfer_consensus(stages)
+                    stage0_missed = rank == 0 and case != "lengths-differ"
+                    assert consensus[PP_LINKER_PREFETCH_KEY] == (
+                        [0] if stage0_missed else [],
+                        {0: ("prefetch", 0, -1), 1: ("next", 1, 6)},
+                    )
+                    self._pp_release(stages, consensus)
+                for cache, _, req, allocator in stages:
+                    assert self._match(cache, req).device_prefix_len == 0
+                    next_req = self._request("next", start=100)
+                    assert self._match(cache, next_req).device_prefix_len == 6
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+                assert stages[0][0].linker.prefetch_pp_stages_differ == 1
+                events = [
+                    (event, fields["rid"], fields.get("reason"))
+                    for event, fields in _trace_lines(logs)
+                ]
+                assert events == [
+                    *([("LINKER_PREFETCH_END", "prefetch", "miss")] * stage0_missed),
+                    ("LINKER_PREFETCH_PP_STAGES_DIFFER", "prefetch", None),
+                    *(
+                        []
+                        if stage0_missed
+                        else [("LINKER_PREFETCH_END", "prefetch", "stages_differ")]
+                    ),
+                    ("LINKER_PREFETCH_END", "next", "landed"),
+                ]
 
     def test_pp_stages_that_diverged_fail_loudly(self):
         stages = self._pp_stages()
