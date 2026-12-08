@@ -7,12 +7,20 @@ but also on whether each one failed.
 """
 
 import copy
+import datetime
 import inspect
+import os
 import pickle
+import tempfile
+import traceback
 import unittest
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+
+from sglang.srt.distributed import communication_op
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import (
     PPHiCacheCounts,
@@ -23,9 +31,9 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     PPPrefetchConsensus,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
@@ -160,6 +168,137 @@ class TestPPLinkerPrefetchRound(CustomTestCase):
             release = PPPrefetchConsensus({"r": False}, prefetch) if enabled else {}
             SchedulerPPMixin._pp_take_linker_votes(stage, release)
             self.assertEqual(taken, expected)
+
+
+class _RoundStage(SchedulerPPMixin):
+    """A PD prefill PP stage with only what the consensus, release and their
+    transport read; its linker records the rounds and votes it gets."""
+
+    def __init__(self, stage, rids):
+        self.world_group = SimpleNamespace(cpu_group=torch.distributed.group.WORLD)
+        self.pp_group = SimpleNamespace(
+            is_first_rank=stage == 0, is_last_rank=stage == 1
+        )
+        self.enable_unified_cache_external_linker = True
+        self.disagg_prefill_transfer_queue = []
+        self.gracefully_exit = False
+        self._pp_lagged_drain = False
+        self.rids, self.upstream, self.taken = rids, [], []
+        self.tree_cache = SimpleNamespace(
+            linker=SimpleNamespace(
+                load_mode="prefetch",
+                pp_prefetch_round=self._round,
+                pp_carry_votes=lambda consensus, released: consensus,
+                pp_take_ring_votes=self.taken.append,
+            )
+        )
+
+    def get_rids(self, queue, is_send, *groups):
+        return list(self.rids), []
+
+    def _round(self, upstream, shutting_down):
+        self.upstream.append(upstream)
+        return (
+            (len(self.upstream), {}, [], [(0, "vote")])
+            if upstream is None
+            else upstream
+        )
+
+
+def _pp2_attn_tp2_rounds(rank, init_file):
+    """Rank of PP2 x attention TP2 on CPU gloo: the transfer consensus to stage
+    1 and the release consensus back to stage 0, with no rid concluded and
+    with one, over the real point_to_point_pyobj and the real broadcast_pyobj
+    under attn_cp_tp_broadcast_pyobj (its two group lookups stand in for the
+    parallel state, over real gloo subgroups)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=4,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    try:
+        groups = [torch.distributed.new_group(ranks) for ranks in ([0, 1], [2, 3])]
+        stage, tp = divmod(rank, 2)
+        attn_tp = SimpleNamespace(
+            world_size=2,
+            rank_in_group=tp,
+            rank=rank,
+            ranks=[2 * stage, 2 * stage + 1],
+            cpu_group=groups[stage],
+        )
+        attn_cp = SimpleNamespace(
+            world_size=1, rank_in_group=0, rank=rank, ranks=[rank]
+        )
+        with (
+            published_topology(
+                role="scheduler",
+                ranks={"world_rank": rank, "dp_rank": 0},
+                tp_size=2,
+                pp_size=2,
+            ),
+            patch.object(communication_op, "get_attn_tp_group", return_value=attn_tp),
+            patch.object(communication_op, "get_attn_cp_group", return_value=attn_cp),
+        ):
+            for number, rids in enumerate(([], ["r"], []), start=1):
+                node = _RoundStage(stage, rids)
+                node.upstream = [None] * (number - 1)  # this round's number
+                expected = dict.fromkeys(rids, False)
+                prefetch = (number, {}, [], [(0, "vote")])
+                consensus = SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(node)
+                assert type(consensus) is PPPrefetchConsensus, (rank, consensus)
+                assert consensus == expected and consensus.prefetch == prefetch
+                if stage == 0:
+                    for work in node._pp_send_pyobj_to_next_stage(
+                        consensus, async_send=True
+                    ):
+                        work.work.wait()
+                    release = node._pp_recv_pyobj_from_prev_stage()
+                    SchedulerPPMixin._pp_take_linker_votes(node, release)
+                    assert type(release) is PPPrefetchConsensus, (rank, release)
+                    assert release == expected and node.taken == [prefetch]
+                else:
+                    assert node.upstream[-1] == prefetch, (rank, node.upstream)
+                    works, _ = SchedulerPPMixin._pp_pd_send_consensus_release_ids(
+                        node, [object()], 0, None, consensus
+                    )
+                    for work in works:
+                        work.work.wait()
+                # A plain empty list still travels as size 0 and arrives as [].
+                if stage == 0:
+                    for work in node._pp_send_pyobj_to_next_stage([], async_send=True):
+                        work.work.wait()
+                else:
+                    assert node._pp_recv_pyobj_from_prev_stage() == []
+    except BaseException:
+        # The first rank to fail takes its peers down; keep its own error.
+        with open(f"{init_file}.rank{rank}", "w") as error:
+            error.write(traceback.format_exc())
+        raise
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class TestPPConsensusOverRealTransport(CustomTestCase):
+    def test_every_round_reaches_every_stage_and_attention_rank(self):
+        """The prefetch round rides every transfer and release consensus, also
+        one with no rid (an empty PPPrefetchConsensus, which the transport's
+        size-0 shortcut for an empty list used to turn into []), to both
+        attention TP ranks of the receiving stage."""
+        with tempfile.TemporaryDirectory() as tmp:
+            init = os.path.join(tmp, "init")
+            try:
+                torch.multiprocessing.spawn(
+                    _pp2_attn_tp2_rounds, args=(init,), nprocs=4
+                )
+            except torch.multiprocessing.ProcessRaisedException:
+                errors = {
+                    rank: open(f"{init}.rank{rank}").read().splitlines()[-1]
+                    for rank in range(4)
+                    if os.path.exists(f"{init}.rank{rank}")
+                }
+                raise AssertionError(f"ranks failed: {errors}")
 
 
 class _OtherRelayObject:
