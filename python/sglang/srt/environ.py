@@ -686,6 +686,9 @@ class Envs:
     # Shortest-prefill-first: reserve chunk room only for waiting requests
     # whose prefetch lets this pass admit them (one verdict per pass).
     SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY = EnvBool(False)
+    # Unified cache linker: the timeout / best_effort stop policy never cuts an
+    # issued prefetch read; it ends when it lands (published) or fails.
+    SGLANG_PREFETCH_NO_CUT = EnvBool(False)
     # Window for the token-weighted recent cache-hit rate used to estimate
     # waiting-queue prefill load.
     SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS = EnvFloat(15.0)
