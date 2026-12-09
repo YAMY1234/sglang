@@ -1891,6 +1891,11 @@ class Envs:
     # rank folds its keys per row and multicasts them as epoch-tagged 64-bit words into three rotating
     # slots of a symmetric buffer, then polls its own copy until every rank's words carry the epoch.
     SGLANG_PERFLL_VERIFY_LL_KEYS = EnvBool(False)
+    # SGLANG_Q35MF_SHARDED_VERIFY rows with top_k <= 20 (top_p / temperature too): each rank's exact
+    # top-20 of its shard, one exchange of the top-20 keys, then the top-k / top-p / T Gumbel race on
+    # every rank with one device seed, in place of the full-logit gather, the compact sampler and the
+    # verify broadcast.
+    SGLANG_L41_RACE_TOP20 = EnvBool(False)
     # The TRT-LLM MHA multi-step draft graph's attention metadata: one page table for every
     # step, written once at the last step's length, and the other steps' sequence lengths in
     # one launch (the steps read the same values). No SWA, no unified pool.
