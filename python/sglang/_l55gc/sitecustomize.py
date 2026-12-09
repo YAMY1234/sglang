@@ -126,6 +126,81 @@ if float(_os.environ.get("FP_METRICS_TTL_S", "0") or 0) > 0:
                 spec.loader.exec_module = exec_module
                 return spec
         _sys.meta_path.insert(0, _FPFinder())
+# MP_STREAM_FASTPATH=1: Dynamo's CancellationMixin._stream_until_cancelled reads the engine stream in a helper task and
+# hands every chunk over with a request/reply future pair: three task steps per chunk on the decode main loop. This version
+# awaits the stream in the consumer's own task (one step per chunk). Abort semantics are kept: after the cancellation
+# monitor finishes, chunks still drain for _CANCELLATION_DRAIN_TIMEOUT_S, then the pending read is cancelled; a monitor
+# failure interrupts at once and is re-raised.
+_CANCEL_MOD = "dynamo.sglang.request_handlers.cancellation"
+def _mp_patch_stream(mod):
+    cls = getattr(mod, "CancellationMixin", None)
+    if cls is None or getattr(cls._stream_until_cancelled, "_mp", False):
+        _sys.stderr.write("MPSTREAM patch skipped\n"); return
+    import asyncio, logging
+    END, DRAIN = mod._STREAM_END, mod._CANCELLATION_DRAIN_TIMEOUT_S
+    async def _stream_until_cancelled(self, stream_source, cancellation_task):
+        iterator = aiter(stream_source)
+        loop = asyncio.get_running_loop()
+        st = {"stop": False, "reader": None, "ours": False, "timer": None}
+        def interrupt():
+            st["stop"] = True
+            if st["reader"] is not None and not st["ours"]:
+                st["ours"] = True
+                st["reader"].cancel()
+        def on_cancellation(task):
+            if task.cancelled() or task.exception() is not None:
+                interrupt()
+            else:
+                st["timer"] = loop.call_later(DRAIN, interrupt)
+        cancellation_task.add_done_callback(on_cancellation)
+        try:
+            while not st["stop"]:
+                me = st["reader"] = asyncio.current_task()
+                try:
+                    item = await anext(iterator, END)
+                except asyncio.CancelledError:
+                    if not st["ours"]:
+                        raise
+                    item = None
+                finally:
+                    st["reader"] = None
+                if st["ours"]:
+                    st["ours"] = False
+                    if me.uncancel() > 0:  # cancelled from outside as well
+                        raise asyncio.CancelledError()
+                    break
+                if item is END:
+                    return
+                if st["stop"]:
+                    break
+                yield item
+            cancellation_task.result()  # re-raise a monitor failure
+            logging.warning("Timed out draining SGLang stream after cancellation")
+        finally:
+            cancellation_task.remove_done_callback(on_cancellation)
+            if st["timer"] is not None:
+                st["timer"].cancel()
+    _stream_until_cancelled._mp = True
+    cls._stream_until_cancelled = _stream_until_cancelled
+    _sys.stderr.write("MPSTREAM patched %s.CancellationMixin._stream_until_cancelled pid=%d\n" % (_CANCEL_MOD, _os.getpid())); _sys.stderr.flush()
+if _os.environ.get("MP_STREAM_FASTPATH") == "1":
+    if _CANCEL_MOD in _sys.modules:
+        _mp_patch_stream(_sys.modules[_CANCEL_MOD])
+    else:
+        import importlib.abc as _iabc, importlib.machinery as _imach
+        class _MPFinder(_iabc.MetaPathFinder):
+            def find_spec(self, name, path, target=None):
+                if name != _CANCEL_MOD:
+                    return None
+                spec = _imach.PathFinder.find_spec(name, path)
+                if spec is None or spec.loader is None:
+                    return None
+                _exec = spec.loader.exec_module
+                def exec_module(module, _exec=_exec):
+                    _exec(module); _mp_patch_stream(module)
+                spec.loader.exec_module = exec_module
+                return spec
+        _sys.meta_path.insert(0, _MPFinder())
 # chain to the next sitecustomize on sys.path (e.g. the distro one), if any; only when loaded as the real sitecustomize
 # (L42 12-08: the harness /aria-source-control/sitecustomize.py comes first, so sglang/__init__.py imports this module instead)
 try:
