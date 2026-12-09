@@ -13,7 +13,7 @@ import unittest
 from array import array
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from itertools import product
 from queue import Queue
@@ -1820,6 +1820,39 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert allocator.available_size() == free - 4
                 else:
                     assert allocator.available_size() == free + 2
+
+    def test_every_exit_before_the_receipt_gives_the_linker_s_slots_back_once(
+        self,
+    ):
+        """Between an adopt and its registered receipt the adopted slots are
+        the wrapper's to give back: a LOAD whose eviction or take raises, or
+        whose take finds no room, returns them once. A registered receipt's
+        ABORT stays their only return (the own-slots test's declined case)."""
+        for case in ("evict-raises", "take-raises", "take-none"):
+            with self.subTest(case=case):
+                cache, backend, req, allocator = self._fixture()
+                comps = cache.linker._components
+                full = next(c for c in comps if getattr(c, "adopts_linker_slots", 0))
+                storage = type(full.storage_and_sub_pool()[0])  # (one per call)
+                own = allocator.alloc(2)  # (one page the linker holds)
+                backend.adopt_slots = lambda rid, pages: {
+                    "kv": own.tolist() + [-1] * (2 * pages - 2)
+                }
+                free = allocator.available_size()
+                with ExitStack() as stack:
+                    on = lambda obj, name, **kw: stack.enter_context(
+                        patch.object(obj, name, **kw)
+                    )
+                    if case == "evict-raises":
+                        on(storage, "available_units", return_value=0)
+                        on(cache, "evict", side_effect=RuntimeError("evict failed"))
+                    elif case == "take-raises":
+                        on(storage, "take_units", side_effect=MemoryError("take"))
+                    else:
+                        on(storage, "take_units", return_value=None)
+                    assert self._enqueue(cache, req) is False
+                assert allocator.available_size() == free + 2
+                assert not cache.linker.prefetches
 
     def test_review_abort_then_same_rid_new_attempt_does_not_free_a_running_reads_slots(
         self,

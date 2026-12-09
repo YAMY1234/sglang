@@ -651,6 +651,15 @@ class FullComponent(TreeComponent):
     #: -1 to take} (the caller's ``adopt_slots``); this component reads its KV entry
     adopts_linker_slots = True
 
+    def release_linker_slots(self, adopted: Dict[str, Sequence[int]]) -> None:
+        """``adopted`` (as LOAD takes it) that no registered transfer holds: its
+        slots back to the pool, once (the caller's: LOAD raised or declined)."""
+        mine = adopted.get(PoolName.KV)
+        if mine is not None:
+            cpu = torch.as_tensor(mine, dtype=torch.int64)
+            storage, sub_pool = self.storage_and_sub_pool()
+            storage.release_taken(sub_pool, cpu[cpu >= 0].to(self.tree_core.device))
+
     def build_external_linker_transfer(
         self,
         phase: LinkerTransferPhase,
@@ -691,9 +700,7 @@ class FullComponent(TreeComponent):
                 self.cache.evict(EvictParams(num_tokens=shortfall))
             slots = storage.take_units(sub_pool, num_tokens) if num_tokens else own
             if slots is None:
-                if own is not None:  # (the adopted slots are the request's now: back to the pool)
-                    storage.release_taken(sub_pool, cpu[cpu >= 0].to(own.device))
-                return None
+                return None  # (adopted slots: the caller gives them back, as on a raise)
             if own is not None and num_tokens:
                 own[take_at.to(own.device)] = slots.to(torch.int64)
                 slots = own

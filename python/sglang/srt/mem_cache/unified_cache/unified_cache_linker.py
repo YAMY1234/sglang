@@ -585,15 +585,21 @@ class UnifiedCacheLinkerWrapper:
         self.prefetches[request] = state
         if not pages:
             return False
+        adopter = next(
+            (c for c in self._components if getattr(c, "adopts_linker_slots", False)),
+            None,
+        )
+        adopted = None
         try:
             # A linker that owns slots for some of these pages (a tier of the
             # same pool) hands them over here, before any slot is taken:
-            # {pool name: per-token slots, -1 where the pool takes one}.
-            adopt = getattr(self.cache_linker, "adopt_slots", None)
+            # {pool name: per-token slots, -1 where the pool takes one}. They
+            # are this call's to give back until a registered receipt holds them.
+            adopt = getattr(self.cache_linker, "adopt_slots", None) if adopter else None
             adopted = adopt(req.rid, pages) if adopt is not None else None
             for component in self._components:
                 kw = {}
-                if adopted is not None and getattr(component, "adopts_linker_slots", False):
+                if adopted is not None and component is adopter:
                     kw["adopted"] = adopted
                 transfer = component.build_external_linker_transfer(
                     LinkerTransferPhase.LOAD, None, hashes[:pages], **kw
@@ -601,6 +607,8 @@ class UnifiedCacheLinkerWrapper:
                 if transfer is None:
                     break
                 state.component_transfers.append((component, transfer))
+                if kw:
+                    adopted = None  # (its receipt's ABORT gives them back now)
             if len(state.component_transfers) == len(self._components):
                 state.future = self.cache_linker.prefetch(
                     [t for _, t in state.component_transfers], rid=req.rid
@@ -609,6 +617,8 @@ class UnifiedCacheLinkerWrapper:
                     state.future.add_done_callback(state.mark_read_done)
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
+        if adopted is not None:  # (a LOAD at or before the adopter raised or declined)
+            adopter.release_linker_slots(adopted)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         if not accepted.item():
