@@ -536,7 +536,7 @@ class PleSharedTable:
                     creator_pid, self.path, "OK" if ok else "MISMATCH", time.monotonic() - t0,
                 )
                 if not ok:
-                    raise SystemExit("L73_PLE_CREATOR_GONE: shared PLE table checksum mismatch")
+                    os._exit(70)  # a daemon thread cannot raise into the server; bad reads must not go on
             missing = self.remap()
             if missing:
                 logger.warning(
