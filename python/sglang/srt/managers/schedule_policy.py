@@ -200,6 +200,7 @@ class SchedulePolicy:
         self._spf_match_every = envs.SGLANG_PERFPF_SPF_MATCH_EVERY.get()
         self._spf_age_cap = envs.SGLANG_PERFPF_SPF_AGE_CAP.get()
         self._spf_chunk_min_pct = envs.SGLANG_PERFPF_SPF_CHUNK_MIN_PCT.get()
+        self._spf_late_rounds = envs.SGLANG_CL_SPF_LATE_ROUNDS.get()
         self._spf_match_round = 0
         # rid -> round of its last prefix match in calc_priority
         self._spf_matched: Dict[str, int] = {}
@@ -465,11 +466,17 @@ class SchedulePolicy:
             # the requests that fit in a batch, before younger long ones (oldest
             # first), so it becomes the next chunked request without blocking
             # the short requests ahead of it.
+            late_limit = self._spf_late_rounds
+
             def key(r):
                 work = SchedulePolicy._shortest_prefill_work(r)
                 aged = rounds[r.rid] > limit
+                # Past the late limit the cap is lifted: oldest first, ahead of all shorter work.
+                late = 0 < late_limit < rounds[r.rid]
                 return (
                     r.rid in temporary_deprioritized,
+                    not late,
+                    -rounds[r.rid] if late else 0,
                     min(work, cap) if aged else work,
                     not aged,
                     -rounds[r.rid] if aged else 0,

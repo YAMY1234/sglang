@@ -959,6 +959,9 @@ class Envs:
     # instead of jumping the queue), and the in-progress chunk keeps at least this percent of the budget (0 = off)
     SGLANG_PERFPF_SPF_AGE_CAP = EnvBool(False)
     SGLANG_PERFPF_SPF_CHUNK_MIN_PCT = EnvInt(0)
+    # q38fn CL: with SPF_AGE_CAP, a request that waited more than N batch formations is not capped: it goes first,
+    # oldest first, so no prompt waits unboundedly behind a stream of shorter ones (0 = off)
+    SGLANG_CL_SPF_LATE_ROUNDS = EnvInt(0)
     # PERF-PF: spread prefill KV transfers over the transfer queues by room instead of by destination sessions
     SGLANG_PERFPF_TRANSFER_SHARD_BY_ROOM = EnvBool(False)
     # PERF-PF: scheduler processes run gc.collect() + gc.freeze() right before their event loop
