@@ -23,6 +23,11 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
+# SGLANG_TRACE_LOAD_PINS (default off): the pages a host load left fixed past its
+# init_load_back, per sub-pool and physical page: (rid, time.monotonic_ns()) at the
+# load. Only pages still fixed are kept.
+_TRACE_LOAD_PINS = get_bool_env_var("SGLANG_TRACE_LOAD_PINS")
+LOAD_PINS: dict = {}
 logger = logging.getLogger(__name__)
 
 # Copyright 2023-2024 SGLang Team
@@ -42,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -127,6 +133,25 @@ IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD = int(
 IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
+
+
+def _fixed_pages_by_band(allocator) -> Dict[str, Set[int]]:
+    return {
+        band.sub_pool_name: band.fixed_pages()
+        for band in getattr(allocator, "bands", ())
+    }
+
+
+def _record_load_pins(before: Dict[str, Set[int]], allocator, rid) -> None:
+    """SGLANG_TRACE_LOAD_PINS: the pages ``rid``'s load left fixed, at this time;
+    pages no longer fixed are dropped."""
+    now = time.monotonic_ns()
+    for name, fixed in _fixed_pages_by_band(allocator).items():
+        pins = LOAD_PINS.setdefault(name, {})
+        for page in [page for page in pins if page not in fixed]:
+            del pins[page]
+        for page in fixed - before.get(name, set()):
+            pins[page] = (rid, now)
 
 
 IGNORE_EOS_RESERVE_TOKENS = 1
@@ -2246,6 +2271,11 @@ class PrefillAdder:
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
+                        pins_before = (
+                            _fixed_pages_by_band(self.memory_budget.allocator)
+                            if _TRACE_LOAD_PINS
+                            else None
+                        )
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
                                 best_match_node=req.best_match_node,
@@ -2253,6 +2283,10 @@ class PrefillAdder:
                                 req=req,
                             )
                         )
+                        if pins_before is not None:
+                            _record_load_pins(
+                                pins_before, self.memory_budget.allocator, req.rid
+                            )
                 if loaded is None:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
