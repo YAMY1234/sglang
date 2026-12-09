@@ -1239,6 +1239,155 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         self.assertEqual(list(q._deferred_releases.items()), [])
 
 
+class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
+    """The EVERY injector must fail a room only once its destination is sent to
+    prefill. Failed earlier, no prefill write can be in flight, so the pages are
+    freed at once and the deferred release and its quarantine never run."""
+
+    ROOM = 700
+
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+        self.injector = disagg_utils._RequestFailureInjector()
+        for patcher in (
+            patch.object(disagg_utils, "_request_failure_injector", self.injector),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_TEST_DISAGG_FAILURE_EVERY": "1",
+                    "SGLANG_TEST_DISAGG_FAILURE_MAX": "1",
+                    "SGLANG_TEST_DISAGG_FAILURE_GATE_FILE": "",
+                    "SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S": "15",
+                },
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _queue(self, quarantine):
+        mgr = _make_manager()
+        q = _make_pop_queue(mgr)
+        del q._poll_with_metadata_gate  # the real poll, through the injector
+        # Shorter than the 15 s ack hold, so the hold outlives the deadline.
+        q.deferred_kv_release_timeout = 5.0
+        q.enable_deferred_kv_quarantine = quarantine
+        q.scheduler.metrics_reporter.enable_metrics = True
+        q.scheduler.metrics_collector = MagicMock()
+        self.released = []
+        q.scheduler.request_retirer.release = lambda req, *, checkpoint: (
+            self.released.append(req.rid)
+        )
+        return mgr, q
+
+    def _entry(self, mgr, published):
+        entry = _make_failed_req(mgr, room=self.ROOM, idx=3, abort_notified=False)
+        entry.kv_receiver.poll = lambda: KVPoll.WaitingForInput
+        entry.kv_receiver.send_metadata = MagicMock()
+        entry.kv_receiver.bootstrap_addr = PREFILL_ADDR
+        if not published:
+            ready = SimpleNamespace(query=lambda: True)
+            entry.pending_metadata = (ready, ("dst",), {})
+        return entry
+
+    def _pop_at(self, q, now):
+        with (
+            patch.object(decode_mod.time, "monotonic", return_value=now),
+            patch.object(decode_mod, "prepare_abort"),
+        ):
+            q.pop_transferred()
+
+    def _resolve_at(self, q, now):
+        with patch.object(decode_mod.time, "monotonic", return_value=now):
+            q.resolve_deferred_releases()
+
+    def _fail_after_publish(self, quarantine):
+        mgr, q = self._queue(quarantine)
+        entry = self._entry(mgr, published=False)
+        receiver = entry.kv_receiver
+        q.queue.join([entry])
+
+        with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
+            self._pop_at(q, 100.0)
+            # Decided, but its destination was not sent yet: the real poll
+            # stands and the destination goes out.
+            self.assertEqual(self.released, [])
+            self.assertEqual(list(q.queue.items()), [entry])
+            receiver.send_metadata.assert_called_once_with("dst")
+            self.assertEqual(self.injector.failed_at, {})
+
+            self._pop_at(q, 101.0)
+        self.assertEqual(self.injector.failed_at, {self.ROOM: 101.0})
+        self.assertEqual(receiver.force_arm_calls, [True])
+        self.assertEqual(len(q._deferred_releases), 1)
+        self.assertEqual(self.released, [])
+        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
+        decided, injected = [line for line in logs.output if "room=700 " in line]
+        self.assertIn("SGLANG_TEST_DISAGG_FAILURE_EVERY decided room=700 ", decided)
+        self.assertRegex(
+            injected,
+            r"injected KVPoll.Failed room=700 pid=\d+ n=1/1 seen=1 published=1$",
+        )
+
+        # Prefill drains and acks at once (the receiver armed the room when it
+        # sent the ABORT); the injected ack hold keeps it unseen for 15 s.
+        generation = mgr.register_deferred_abort_room(self.ROOM)
+        for prefill_rank in (0, 1):
+            mgr.note_abort_ack(self.ROOM, prefill_rank, generation)
+        self._resolve_at(q, 103.0)
+        self.assertEqual(len(q._deferred_releases), 1)
+        self.assertEqual(q._quarantined_rooms, set())
+        return q
+
+    def test_quarantine_holds_the_injected_failure_until_the_ack_counts(self):
+        q = self._fail_after_publish(quarantine=True)
+
+        with self.assertLogs(decode_mod.logger, level="WARNING") as logs:
+            self._resolve_at(q, 107.0)  # past the deadline, ack still held
+        self.assertEqual(q._quarantined_rooms, {self.ROOM})
+        self.assertIn("quarantined until the ack arrives", logs.output[-1])
+        self.assertEqual(len(q._deferred_releases), 1)
+        self.assertEqual(self.released, [])
+
+        self._resolve_at(q, 116.0)  # 15 s after the failure
+        self.assertEqual(self.released, ["r700"])
+        self.assertEqual(q._quarantined_rooms, set())
+        self.assertEqual(list(q._deferred_releases.items()), [])
+        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [3])
+        q.scheduler.metrics_collector.observe_decode_deferred_kv_release.assert_called_once_with(
+            duration_seconds=15.0, outcome="drained"
+        )
+
+    def test_without_quarantine_the_injected_failure_times_out(self):
+        q = self._fail_after_publish(quarantine=False)
+
+        with self.assertLogs(decode_mod.logger, level="WARNING") as logs:
+            self._resolve_at(q, 107.0)  # past the deadline, ack still held
+        self.assertIn("releasing anyway", logs.output[-1])
+        self.assertEqual(self.released, ["r700"])
+        self.assertEqual(list(q._deferred_releases.items()), [])
+        q.scheduler.metrics_collector.observe_decode_deferred_kv_release.assert_called_once_with(
+            duration_seconds=6.0, outcome="timeout"
+        )
+
+    def test_inline_published_room_fails_at_its_first_poll(self):
+        mgr, q = self._queue(quarantine=True)
+        entry = self._entry(mgr, published=True)
+        q.queue.join([entry])
+
+        with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
+            self._pop_at(q, 100.0)
+
+        self.assertEqual(self.injector.failed_at, {self.ROOM: 100.0})
+        self.assertEqual(len(q._deferred_releases), 1)
+        self.assertEqual(self.released, [])
+        entry.kv_receiver.send_metadata.assert_not_called()
+        self.assertRegex(
+            logs.output[-1],
+            r"injected KVPoll.Failed room=(\S+) pid=(\d+)( n=\d+/\d+ seen=(\d+))?",
+        )
+
+
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
     """Under HiSparse the transfer writes into the coordinator's host pages."""
 
