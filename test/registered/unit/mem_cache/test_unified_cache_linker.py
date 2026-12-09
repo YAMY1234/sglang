@@ -2216,10 +2216,12 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         with patch.object(UnifiedCacheLinkerWrapper, "pp_prefetch_round", round_):
             yield seen
 
-    def _pp_leader_stages(self, pp_size, failstop=True, lands_at=None, clock=None):
+    def _pp_leader_stages(
+        self, pp_size, failstop=True, lands_at=None, clock=None, **kwargs
+    ):
         """Stages with pp_leader_admit on, each with its request's read posted;
         the last stage's read is a _LandsAt(clock, lands_at) if given."""
-        stages = self._pp_stages(pp_size=pp_size)
+        stages = self._pp_stages(pp_size=pp_size, **kwargs)
         for rank, (cache, backend, req, _) in enumerate(stages):
             cache.linker.pp_leader_admit = True
             cache.linker.pp_admit_failstop = failstop
@@ -2452,6 +2454,51 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert not linker.pp_replaced and not linker.prefetches
                     assert not req.kv.holds_kv or not taken
                     assert allocator.available_size() == 32
+                    self._assert_balanced(cache, allocator)
+
+    def test_pp_leader_admit_no_cut_waits_for_stage_0_s_own_running_read(self):
+        """L17 design section 9, SGLANG_PREFETCH_NO_CUT with pp_leader_admit:
+        stage 0 decides in _pp0_lead from its own read alone. Its clock (past
+        timeout_s, or best_effort) no longer cuts that read while it runs: the
+        read is admitted once it lands, then confirmed; a refused read still
+        ends, with its slots back on every stage. Off, the clock discards the
+        running read, as before."""
+        for policy, no_cut, outcome in product(
+            ("timeout", "best_effort"), (False, True), ("landed", "refused")
+        ):
+            if not no_cut and outcome != "landed":
+                continue
+            with (
+                self.subTest(policy=policy, no_cut=no_cut, outcome=outcome),
+                envs.SGLANG_PREFETCH_NO_CUT.override(no_cut),
+                self._clock() as clock,
+            ):
+                stages = self._pp_leader_stages(2, failstop=False, policy=policy)
+                own = stages[0][1].prefetch_futures[-1]
+                own.pp_answer_relayed = lambda: True
+                stages[1][1].prefetch_futures[-1].set_result(True)
+                assert self._pp_gates(stages) == [(False, 0)] * 2
+                clock.now = 1004.1  # past the 4 s timeout_s
+                decided = [self._pp_round(stages) for _ in range(3)]
+                clock.now = 1100.0
+                decided += [self._pp_round(stages) for _ in range(3)]
+                own.set_result(outcome == "landed")
+                stages[0][0].check_hicache_events()
+                decided += [self._pp_round(stages) for _ in range(4)]
+                reasons = [d[2] for round_, _ in decided for d in round_.values()]
+                admitted = no_cut and outcome == "landed"
+                assert reasons == (
+                    ["landed", "confirmed"]
+                    if admitted
+                    else [outcome if no_cut else policy]
+                ), reasons
+                assert sum(len(freed) for _, freed in decided) == (not admitted)
+                for cache, _, req, allocator in stages:
+                    linker = cache.linker
+                    assert not linker.prefetches and not linker.pp_replaced
+                    assert not linker.pp_provisional
+                    assert self._match(cache, req).device_prefix_len == 6 * admitted
+                    assert allocator.available_size() == 32 - 6 * admitted
                     self._assert_balanced(cache, allocator)
 
     def test_pp_leader_admit_discard_frees_slots_only_after_every_stage_stopped(self):

@@ -1007,6 +1007,7 @@ class UnifiedCacheLinkerWrapper:
             return decided, []
         now = time.perf_counter()
         policy = self.cache.prefetch_stop_policy
+        no_cut = envs.SGLANG_PREFETCH_NO_CUT.get()
         order = sorted(states)
         rows, reasons = [], []
         for seq in order:
@@ -1022,7 +1023,8 @@ class UnifiedCacheLinkerWrapper:
                 if state.declined
                 else state.cancel
                 or ("refused" if own == "refused" else None)
-                or (policy if waited else None)
+                # SGLANG_PREFETCH_NO_CUT, as in _pp0_decide: no reason from the clock.
+                or (policy if waited and not no_cut else None)
             )
             landed = own == "landed" and state.future.pp_answer_relayed()
             all_stopped = (
