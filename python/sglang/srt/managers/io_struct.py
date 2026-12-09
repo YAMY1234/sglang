@@ -2695,6 +2695,7 @@ _msgpack_decoder = msgspec.msgpack.Decoder(
     Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
 )
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
+_ZMQ_DIRECT_RECV = envs.SGLANG_ZMQ_DIRECT_RECV.get()
 
 
 def hook_custom_types(*new_types: Type):
@@ -2760,6 +2761,8 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) 
 
 async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
     if _USE_PICKLE_IPC:
+        if _ZMQ_DIRECT_RECV:
+            return pickle.loads(await socket.recv(flags=flags))
         return await socket.recv_pyobj(flags=flags)
 
     data = await socket.recv(flags=flags)

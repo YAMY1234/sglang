@@ -417,6 +417,9 @@ class Envs:
     # IPC, broadcasters, and ports
     # ===================================================================
     SGLANG_USE_PICKLE_IPC = EnvBool(True)
+    # Async ZMQ receive with pickle IPC: await the raw frame and unpickle it in place. recv_pyobj on a zmq.asyncio
+    # socket chains the result through add_done_callback, which costs two more event-loop turns per message.
+    SGLANG_ZMQ_DIRECT_RECV = EnvBool(False)
     # Log top-level PickleWrapper frames unwrapped on msgpack IPC decode.
     SGLANG_LOG_PICKLE_IPC_OBJECTS = EnvBool(False)
     # Comma-separated peer IPs admitted by TCP-bound IPC sockets; empty admits all.
