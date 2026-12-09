@@ -31,6 +31,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.l58 import dfront as _l58_dfront
+
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
@@ -946,6 +948,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 ksplit=self._q38_router_hybrid_splits.get(hidden_states.shape[0], 2),
             )
             pre_quant_input = Nvfp4RouterInput(packed, scales)
+        elif (
+            defer_finalize
+            and _l58_dfront.ENABLED
+            and _l58_dfront.wants(hidden_states, self.gate.weight, self.experts)
+        ):
+            router_logits = _l58_dfront.defer_router(hidden_states, self.gate.weight)
         else:
             router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)

@@ -23,11 +23,15 @@ _L1B_MIN_ROWS = int(os.environ.get("SGLANG_Q38_L1B_MIN_ROWS", "129"))  # above t
 # L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
 _L42_TC = os.environ.get("SGLANG_Q38_L42_TC_FIRST", "0") == "1"
 _L42_SHARED_FOLD = os.environ.get("SGLANG_Q38_L42_SHARED_FOLD", "0") == "1"
+# L1d: with attention not data-parallel and TP=EP the HC rows are replicated and block outputs arrive all-reduced, so the TP-1 HC paths apply.
+_L1D_HC_TP1 = os.environ.get("SGLANG_Q38_L1D_HC_TP1", "0") == "1"
 
 
 def _hc_tp_size() -> int:
     # Under attention-DP the HC rows are rank-local, so the TP-1 HC paths apply when attn_tp_size is 1.
     p = get_parallel()
+    if _L1D_HC_TP1 and p.attn_dp_size == 1 and p.attn_cp_size == 1 and p.moe_ep_size == p.tp_size > 1:
+        return 1
     return p.attn_tp_size if _HC_ATTN_TP else p.tp_size
 
 logger = logging.getLogger(__name__)

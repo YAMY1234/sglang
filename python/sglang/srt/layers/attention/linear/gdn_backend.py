@@ -143,14 +143,15 @@ def _log_split_conv_once(path: str, num_tokens: int) -> None:
 
 # Verify front variants ("conv", "conv+norm") of SGLANG_Q38C_MK_GDN that have logged their
 # first use (at graph capture); log only.
-_mk_gdn_logged: set[str] = set()
+_mk_gdn_logged: set[tuple] = set()
 
 
 def _log_mk_gdn_once(rows: int, fused_norm: bool) -> None:
     variant = "conv+norm" if fused_norm else "conv"
-    if variant in _mk_gdn_logged:
+    # once per (variant, rows), so each captured batch size shows whether it takes MK_GDN
+    if (variant, rows) in _mk_gdn_logged:
         return
-    _mk_gdn_logged.add(variant)
+    _mk_gdn_logged.add((variant, rows))
     logger.info("GDN verify path engaged: SGLANG_Q38C_MK_GDN in-proj front (%s), rows=%d", variant, rows)
 
 

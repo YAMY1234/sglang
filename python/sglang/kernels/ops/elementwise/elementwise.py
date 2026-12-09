@@ -12,6 +12,11 @@ from sglang.srt.environ import envs
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 
+import os as _os
+
+# L58: trigger the dependent (o_proj) at the gate's start so its weight prefetch overlaps the gate; it still waits for us.
+_L58_GATE_EARLY = _os.environ.get("SGLANG_L58_GATE_EARLY", "0") == "1"
+
 _is_hip = is_hip()
 
 _FINALIZE_GATE_COLUMN_CHUNKS = (128, 256, 512, 1024)
@@ -42,10 +47,13 @@ def _fused_sigmoid_mul_kernel(
     s_ptr=None,
     QUANT: tl.constexpr = False,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     """Fuse sigmoid(gate) * attn_output into a single kernel."""
+    if EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
-    if PDL_SMALL:
+    if PDL_SMALL or EARLY:
         tl.extra.cuda.gdc_wait()
     pid_row = tl.program_id(0).to(tl.int64)
     pid_block = tl.program_id(1)
@@ -70,7 +78,7 @@ def _fused_sigmoid_mul_kernel(
         tl.store(s_ptr + pid_row, y_s)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
-    if PDL_SMALL:
+    if PDL_SMALL and not EARLY:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -132,8 +140,9 @@ def fused_sigmoid_mul(
         BLOCK_H=block_h,
         num_warps=4,
         **kwargs,
-        launch_pdl=_PDL_SMALL,
+        launch_pdl=_PDL_SMALL or _L58_GATE_EARLY,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_L58_GATE_EARLY,
     )
     return (q, s) if quant else out
 

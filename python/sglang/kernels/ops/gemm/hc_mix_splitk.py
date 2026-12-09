@@ -54,6 +54,9 @@ _TUNED_TACTICS = os.environ.get("SGLANG_HC_MACRO", "1").strip().lower() not in (
     "no",
     "off",
 )
+# L58: under TEP use the row-tuned down tactic (split-K 8 from 10 rows: 3.65 vs 5.52 us at 16 rows); the tuned
+# 64-wide up tactic is slower than the default 128-wide one at 16-32 rows, so up keeps the default.
+_L58_HC_TUNED_TEP = os.environ.get("SGLANG_L58_HC_TUNED_TEP", "0") == "1"
 
 
 def _tuned_tactic(m: int, n: int, k: int, SplitKTactic, validate_tactic):
@@ -83,7 +86,7 @@ def _get_tactic(m: int, n: int, k: int):
             validate_tactic,
         )
 
-        if _TUNED_TACTICS and get_parallel().tp_size == 1:
+        if _TUNED_TACTICS and (get_parallel().tp_size == 1 or (_L58_HC_TUNED_TEP and n <= 512)):
             tactic = _tuned_tactic(m, n, k, SplitKTactic, validate_tactic)
             if tactic is not None:
                 _tactic_cache[key] = tactic

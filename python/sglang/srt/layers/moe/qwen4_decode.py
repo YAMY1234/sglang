@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
     from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 
 
+_SEEN_ROWS: set = set()
+
+
 @lru_cache(None)
 def _get_decode_comm(tp_comm: CustomAllReduceV2) -> CustomAllReduceV2 | None:
     comm = CustomAllReduceV2(
@@ -39,6 +43,16 @@ def _get_decode_comm(tp_comm: CustomAllReduceV2) -> CustomAllReduceV2 | None:
     return comm
 
 
+def _decomm_ep_ok(parallel) -> bool:
+    # TEP4: EP group == TP group (moe_tp 1); partial routed (local experts, idx -1 elsewhere)
+    # plus TP-sharded shared expert are summed by the one fused all-reduce.
+    return (
+        os.environ.get("Q38_DECOMM_EP", "0") == "1"
+        and parallel.moe_ep_size == parallel.tp_size
+        and parallel.moe_tp_size == 1
+    )
+
+
 def prepare_qwen4_decode_comm(
     mlp: Qwen2MoeSparseMoeBlock,
 ) -> CustomAllReduceV2 | None:
@@ -46,14 +60,12 @@ def prepare_qwen4_decode_comm(
     if (
         parallel.tp_size != 4
         or parallel.attn_dp_size != 1
-        or parallel.moe_ep_size != 1
+        or (parallel.moe_ep_size != 1 and not _decomm_ep_ok(parallel))
         or get_lora().enable_lora
-        or get_spec().speculative_algorithm is not None
         or get_exec().overlap.enable_two_batch_overlap
         or is_enable_moe_cp_allgather()
         or not mlp.supports_deferred_finalize
         or mlp.num_experts != 512
-        or mlp.experts.w13_weight.dtype != torch.bfloat16
         or mlp.shared_expert_gate is None
         or mlp.enable_shared_expert_fusion
         or not torch.cuda.is_available()
@@ -69,6 +81,8 @@ def prepare_qwen4_decode_comm(
 def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: CustomAllReduceV2
 ) -> torch.Tensor:
+    if hidden.shape[0] not in _SEEN_ROWS:
+        _SEEN_ROWS.add(hidden.shape[0]); print(f"TEP4B decode-comm engaged rows={hidden.shape[0]} experts={mlp.experts.w13_weight.dtype}", flush=True)
     if mlp.alt_stream is not None and get_is_capture_mode():
         current = torch.cuda.current_stream()
         mlp.alt_stream.wait_stream(current)

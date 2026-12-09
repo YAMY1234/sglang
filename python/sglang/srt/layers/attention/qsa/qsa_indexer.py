@@ -149,6 +149,30 @@ _PREFILL_LAYER_META_CACHE = envs.SGLANG_PREFILL_LAYER_META_CACHE.get()
 _PREFILL_ROW_SEQLENS: list = [None]
 _PREFILL_GROUP_LOCS: list = [None]
 _QSA_SPLIT_TOPK_MAX_ROWS = 64
+# L38 T2: decode top-k through TRT's cluster top-k (l38_topk.py on PYTHONPATH); fast_topk outside its range.
+_L38_TRT_TOPK = os.environ.get("SGLANG_L38_TRT_TOPK", "0") == "1"
+# L41: the grouped scorer also at TP attention with attn-dp 1 and TP == EP (TEP4). The indexer is a
+# ReplicatedLinear with every head on every rank, and each rank holds every row of the batch.
+_L41_QSA_GROUP_TEP = os.environ.get("SGLANG_L41_QSA_GROUP_TEP", "0") == "1"
+
+
+@functools.lru_cache(maxsize=None)
+def _log_l41_grouped_once(rows: int, rows_per_group: int, grouped4_only: bool) -> None:
+    logger.info("L41 QSA grouped scorer engaged at TP>1: rows=%s rows_per_group=%s grouped4_only=%s", rows, rows_per_group, grouped4_only)
+
+
+@functools.lru_cache(maxsize=None)
+def _qsa_group_tp_ok() -> bool:
+    p = get_parallel()
+    ok = p.tp_size == 1 or (
+        _L41_QSA_GROUP_TEP
+        and p.attn_dp_size == 1
+        and p.attn_cp_size == 1
+        and p.moe_ep_size == p.tp_size > 1
+    )
+    if p.tp_size != 1:
+        logger.info("L41 QSA grouped-scorer TP gate: open=%s tp=%s attn_dp=%s ep=%s", ok, p.tp_size, p.attn_dp_size, p.moe_ep_size)
+    return ok
 
 
 @functools.lru_cache(maxsize=None)
@@ -978,7 +1002,7 @@ class QSAIndexer(MultiPlatformOp):
         )
         _log_l29_once(get_parallel().tp_size, rows_per_group, q.shape[0], _QSA_GROUPED_SCORE_MAX_REQUESTS)
         if not (
-            _qsa_group_tp1()
+            (_qsa_group_tp1() or _qsa_group_tp_ok())
             and is_sm100_supported()
             and rows_per_group > 1
             and q.shape[0] % rows_per_group == 0
@@ -991,6 +1015,8 @@ class QSAIndexer(MultiPlatformOp):
         elif q.shape[0] // rows_per_group > 16:
             _log_grouped_cap_once(q.shape[0] // rows_per_group)
         _log_l33_gate_once(rows_per_group, q.shape[0])
+        if rows_per_group > 1 and get_parallel().tp_size != 1:
+            _log_l41_grouped_once(q.shape[0], rows_per_group, grouped4_only)
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
         if score_q4_requests is not None and not is_batch_invariant_mode_enabled():
             if use_mk:
@@ -1038,7 +1064,15 @@ class QSAIndexer(MultiPlatformOp):
                 split_topk_supported,
             )
 
-            if (
+            block_indices = None
+            if _L38_TRT_TOPK and not use_mk:
+                # L38 T2 first, ahead of split / sampled verify top-k: same top-512 set as fast_topk (L41 check)
+                from l38_topk import topk as _l38_topk
+
+                block_indices = _l38_topk(logits, compressed_lengths, self.block_topk)
+            if block_indices is not None:
+                pass
+            elif (
                 get_parallel().tp_size == 1
                 and is_sm100_supported()
                 and logits.shape[0] <= _QSA_SPLIT_TOPK_MAX_ROWS
@@ -1321,7 +1355,7 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
             rows_per_group = 1
-            if is_target_verify and _qsa_group_tp1():
+            if is_target_verify and (_qsa_group_tp1() or _qsa_group_tp_ok()):
                 width = int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
                 if width > 1 and num_valid_tokens % width == 0:
                     rows_per_group = width
@@ -1329,7 +1363,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 _QSA_GROUPED4_DRAFT_EXTEND
                 and is_draft_extend
-                and _qsa_group_tp1()
+                and (_qsa_group_tp1() or _qsa_group_tp_ok())
                 and forward_batch.req_pool_indices.numel() > 0
                 and num_valid_tokens == 4 * forward_batch.req_pool_indices.numel()
             ):

@@ -122,6 +122,7 @@ _Q38_QSA_EARLY_INDEXER = get_bool_env_var("Q38_QSA_EARLY_INDEXER", "False")
 _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
+_L57_KV_FOLD = get_bool_env_var("SGLANG_L57_KV_FOLD", "False")
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
 # In the MTP draft extend, only each request's last accepted row (select_index) feeds the
 # lm_head and the next draft step; the rows after attention run on those rows only.
@@ -1839,6 +1840,9 @@ if _L47_PACK:
 _L48_MID = os.environ.get("SGLANG_L48_MID", "0") == "1"  # L48: mid_rows in_proj / out_proj + early release of the up kernel
 if _L48_MID:
     from sglang.kernels.ops.gemm.mid_rows import INPROJ_MAX_ROWS as _L48_INPROJ_MAX_ROWS
+# L1d: TP=EP all-reduce MoE (TEP4, attention not data-parallel): HC rows are replicated, so the prepared-norm hand-off is as safe as at TP4.
+_L1D_HC_EP = os.environ.get("SGLANG_Q38_L1D_HC_EP", "0") == "1"
+_L1D_LOGGED = set()
 
 
 @dataclass
@@ -2052,9 +2056,20 @@ class Qwen4ExpLayerExtensionMixin:
                  # L42 A/B: a2a none (DP gather + RS) also returns this rank's rows in order.
                  or os.environ.get("SGLANG_Q38_L42_L1B_ANY_A2A", "0") == "1")
         )
+        l1d_ok = (
+            _L1D_HC_EP
+            and get_parallel().attn_dp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().moe_ep_size == get_parallel().tp_size > 1
+            and not get_attn_tp_context().input_scattered
+            and get_moe_a2a_backend().is_none()
+        )
+        if l1d_ok and rows not in _L1D_LOGGED:
+            _L1D_LOGGED.add(rows)
+            logger.info("L1d hc_norms gate open on TP=EP (rows=%s l1b=%s)", rows, _L1B_HC)
         self._hc_norms = (
             norms
-            if l1b_ok
+            if l1b_ok or l1d_ok
             or get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
             and get_parallel().moe_ep_size == 1
@@ -2284,7 +2299,7 @@ class Qwen4ExpLayerExtensionMixin:
         l47 = _l47.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
-            and hidden_states.shape[0] == 1
+            and 1 <= hidden_states.shape[0] <= 16
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered
             and not torch.compiler.is_compiling()
@@ -2650,10 +2665,20 @@ class Qwen4ExpAttentionDecoderLayer(
                         projected_qk=projected_qk,
                     )
 
+        kv_fold = None
+        if _L57_KV_FOLD and self.is_qsa and self.attn_output_gate:
+            from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+            kv_fold = resolve_qsa_sparse_backend(get_attn_backend()).l57_kv_fold_target(
+                self.attn, forward_batch, hidden_states.shape[0]
+            )
+            if kv_fold is not None:
+                attention_kwargs["q38_kv_prestored"] = True
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            kv_fold=kv_fold,
         )
 
         if _Q38_QSA_KV_PRESTORE and self.is_qsa:
