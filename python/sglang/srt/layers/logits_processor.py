@@ -118,8 +118,8 @@ _HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") =
 # for the draft head and the verify head). Unset: both.
 _HEAD_SHARD_ONLY = os.environ.get("SGLANG_Q38_HEAD_SHARD_ONLY", "")
 _head_shard_peer = None
-# Set once an LM head shards the verify logits; a batch whose verify needs the full logits then
-# votes every dp rank eager (dp_attn) and sets LogitsMetadata.head_shard_full_logits.
+# Set once an LM head shards the verify logits; a verify batch that needs the full logits then
+# gets them from full_verify_logits on its own rank (eagle_worker_common.run_eagle_verify).
 _head_shard_verify = False
 
 
@@ -452,9 +452,6 @@ class LogitsMetadata:
     # The FN native top-1 consumer widens BF16 logits to FP32 at each load.
     # Keeping the head's unchanged BF16 output avoids a separate full-vocab copy.
     q38c_native_top1: bool = False
-    # SGLANG_Q38_HEAD_SHARD: this rank's verify needs the full logits (eagle_prepare_for_verify);
-    # it still joins the shard exchange the other ranks run.
-    head_shard_full_logits: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -498,7 +495,6 @@ class LogitsMetadata:
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
             q38c_native_top1=getattr(forward_batch, "_q38c_native_top1", False),
-            head_shard_full_logits=forward_batch.head_shard_full_logits,
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -787,23 +783,12 @@ class LogitsProcessor(nn.Module):
                         head_shard_k,
                         get_parallel().tp_group,
                     )
-                if not logits_metadata.head_shard_full_logits:
-                    return LogitsProcessorOutput(
-                        next_token_logits=values,
-                        next_token_topk_ids=ids,
-                        hidden_states=hidden_states_to_store,
-                        last_hidden_states=last_hidden_states_to_store,
-                        mm_input_embeds=logits_metadata.mm_input_embeds,
-                    )
-            if (
-                logits_metadata.head_shard_full_logits
-                and "full" not in _head_shard_seen
-            ):
-                _head_shard_seen.add("full")
-                logger.info(
-                    "HEAD_SHARD fallback: full verify logits rows=%d k=%d",
-                    pruned_states.shape[0],
-                    head_shard_k,
+                return LogitsProcessorOutput(
+                    next_token_logits=values,
+                    next_token_topk_ids=ids,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             # Compute logits for both input and sampled tokens.
             logits = self._get_logits(pruned_states, lm_head, logits_metadata)
@@ -838,6 +823,28 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+
+    def full_verify_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """SGLANG_Q38_HEAD_SHARD: the full logits of a verify whose head kept only the top-K,
+        from the hidden states it stored (the head's input). Rank-local: the head shard needs
+        attention TP 1 under --enable-dp-lm-head, so _get_logits gathers nothing."""
+        if "full" not in _head_shard_seen:
+            _head_shard_seen.add("full")
+            logger.info(
+                "HEAD_SHARD fallback: full verify logits rows=%d",
+                hidden_states.shape[0],
+            )
+        return self._get_logits(
+            hidden_states,
+            lm_head,
+            LogitsMetadata.from_forward_batch(forward_batch),
+            use_logits_buffer=False,
+        )
 
     def _head_shard_k(
         self,

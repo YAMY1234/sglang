@@ -22,6 +22,7 @@ import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
+from sglang.srt.layers import logits_processor
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
@@ -41,7 +42,12 @@ from sglang.srt.speculative.perfll_step2 import (
     DraftExtendInputs,
     make_draft_extend_inputs,
 )
-from sglang.srt.speculative.eagle_utils import compact_verify_max_top_k, eagle_sample
+from sglang.srt.speculative.eagle_utils import (
+    compact_verify_max_top_k,
+    eagle_sample,
+    head_shard_verify_fallback,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -187,6 +193,101 @@ def _eager(batch, verify_input, logits, sim_rng):
         predict, accept_index, accept_lens, batch.seq_lens, num_draft_tokens=TOKENS
     )
     return predict, accept_lens, accept_index, new_seq_lens, bonus_tokens
+
+
+class TestHeadShardVerifyFallback(CustomTestCase):
+    """With SGLANG_Q38_HEAD_SHARD sharding the verify LM head (only the merged top-K of
+    the verify logits leaves it), a verify batch that reads or edits the full logits, or
+    samples beyond the merged top-K, takes the full logits from the hidden states the
+    verify stored; every other batch keeps the top-K. The verify reads the forward copy
+    of the sampling info, which keeps only the accumulated penalties."""
+
+    def _batch(self, top_ks=(20, 20), **overrides):
+        info = dict(
+            penalizer_orchestrator=None,
+            acc_additive_penalties=None,
+            acc_scaling_penalties=None,
+            logit_bias=None,
+            has_watermark_candidates=False,
+            is_all_greedy=all(k <= 1 for k in top_ks),
+            sampling_seed=None,
+            need_min_p_sampling=False,
+        )
+        batch = dict(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+            return_logprob=False,
+            has_grammar=False,
+            reqs=[
+                SimpleNamespace(sampling_params=SimpleNamespace(top_k=k))
+                for k in top_ks
+            ],
+        )
+        for key, value in overrides.items():
+            (info if key in info else batch)[key] = value
+        return SimpleNamespace(sampling_info=SimpleNamespace(**info), **batch)
+
+    def _needs_full(self, batch, *, sharded=True, watermark_state=None):
+        with (
+            patch.object(logits_processor, "_head_shard_verify", sharded),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", True),
+            patch.object(
+                eagle_utils,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_use_rejection_sampling=False),
+            ),
+            patch.dict(
+                "sys.modules",
+                {
+                    "sglang.srt.speculative.uno_utils": SimpleNamespace(
+                        _SPARSE_TOP_K_LIMIT=128
+                    )
+                },
+            ),
+        ):
+            return head_shard_verify_fallback(
+                batch, SimpleNamespace(watermark_state=watermark_state)
+            )
+
+    def test_batches_the_shard_serves_keep_the_top_k(self):
+        self.assertFalse(self._needs_full(self._batch()))
+        self.assertFalse(self._needs_full(self._batch(top_ks=(1, 1))))
+        self.assertFalse(self._needs_full(self._batch(top_ks=(2, 20))))
+        self.assertFalse(self._needs_full(self._batch(forward_mode=ForwardMode.IDLE)))
+
+    def test_a_batch_that_needs_the_full_verify_logits_takes_them(self):
+        needs_full = {
+            "return_logprob": self._batch(return_logprob=True),
+            "grammar": self._batch(has_grammar=True),
+            "logit_bias": self._batch(logit_bias=torch.zeros(2, 8)),
+            "penalties": self._batch(acc_scaling_penalties=torch.ones(2, 8)),
+            "penalties (scheduler batch)": self._batch(
+                penalizer_orchestrator=SimpleNamespace(is_required=True)
+            ),
+            "top_k above K": self._batch(top_ks=(20, 21)),
+            "top_k unset (top_p alone)": self._batch(top_ks=(20, 1 << 30)),
+            "greedy beside top_k": self._batch(top_ks=(1, 20)),
+            "min_p": self._batch(need_min_p_sampling=True),
+            "sampling seed": self._batch(sampling_seed=torch.zeros(2)),
+        }
+        for name, batch in needs_full.items():
+            with self.subTest(name):
+                self.assertTrue(self._needs_full(batch))
+        watermarked = self._batch(has_watermark_candidates=True)
+        self.assertTrue(self._needs_full(watermarked, watermark_state=object()))
+        self.assertFalse(self._needs_full(watermarked))
+
+    def test_nothing_changes_without_a_sharded_verify_head(self):
+        self.assertFalse(
+            self._needs_full(self._batch(return_logprob=True), sharded=False)
+        )
+        self.assertFalse(
+            self._needs_full(
+                self._batch(
+                    return_logprob=True, spec_algorithm=SpeculativeAlgorithm.NONE
+                )
+            )
+        )
 
 
 class TestPostVerifyGraphs(CustomTestCase):

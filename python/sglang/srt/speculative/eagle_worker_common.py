@@ -32,6 +32,7 @@ from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
     eagle_sample,
+    head_shard_verify_fallback,
 )
 from sglang.srt.speculative.spec_utils import (
     GrammarTree,
@@ -731,6 +732,16 @@ def run_eagle_verify(
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VF1)
     logits_output = forward_batch_output.logits_output
+    # SGLANG_Q38_HEAD_SHARD: the verify head kept only the top-K; a batch that needs the
+    # full logits gets them here, on its own rank, from the hidden states the verify stored
+    if logits_output.next_token_topk_ids is not None and head_shard_verify_fallback(
+        batch, target_worker.model_runner
+    ):
+        model = target_worker.model_runner.model
+        logits_output.next_token_logits = model.logits_processor.full_verify_logits(
+            logits_output.hidden_states, model.lm_head, verify_forward_batch
+        )
+        logits_output.next_token_topk_ids = None
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)

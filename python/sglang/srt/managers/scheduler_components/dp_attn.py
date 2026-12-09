@@ -10,7 +10,6 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
-from sglang.srt.layers import logits_processor
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import dp_gather_width, world_dp_gather_enabled
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -371,19 +370,10 @@ def _local_decode_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
     disable_cuda_graph: bool,
-    model_runner: ModelRunner,
 ) -> bool:
     """This rank's vote for the decode graph (min-reduced across dp ranks)."""
     if disable_cuda_graph:
         return False
-    if logits_processor._head_shard_verify and local_batch is not None:
-        from sglang.srt.speculative.eagle_utils import head_shard_verify_fallback
-
-        # SGLANG_Q38_HEAD_SHARD: a verify needing the full logits runs eager on all ranks
-        if local_batch.forward_mode.is_decode() and head_shard_verify_fallback(
-            local_batch, model_runner
-        ):
-            return False
     return (
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
@@ -573,9 +563,7 @@ def prepare_mlp_sync_batch_raw(
         )
 
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
-        local_batch=local_batch,
-        disable_cuda_graph=disable_cuda_graph,
-        model_runner=model_runner,
+        local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
     )
     can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)

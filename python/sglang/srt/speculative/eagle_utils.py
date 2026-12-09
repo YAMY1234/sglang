@@ -440,12 +440,6 @@ def eagle_prepare_for_verify(
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
     )
-    # SGLANG_Q38_HEAD_SHARD: a batch whose verify needs the full logits voted every dp
-    # rank eager (dp_attn); this rank's LM head then returns the full logits
-    if not batch.can_run_decode_cuda_graph and head_shard_verify_fallback(
-        batch, target_worker.model_runner
-    ):
-        verify_forward_batch.head_shard_full_logits = True
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VPB)
 
@@ -644,8 +638,8 @@ def _sharded_sampling_applies(
 def head_shard_verify_fallback(batch: ScheduleBatch, model_runner: ModelRunner) -> bool:
     """Whether this batch's verify needs the full logits while the target LM head keeps
     only their top-K (SGLANG_Q38_HEAD_SHARD): a request reads or edits the full logits,
-    or samples beyond the merged top-K. Host state only: the dp decode-graph vote reads
-    it on the scheduler's batch, the verify on the forward copy of its sampling info."""
+    or samples beyond the merged top-K. Host state only (the verify reads the forward copy
+    of the sampling info, which keeps only the accumulated penalties)."""
     from sglang.srt.layers import logits_processor
 
     if (

@@ -772,7 +772,6 @@ class TboForwardBatchPreparer:
             "can_run_dp_draft_cuda_graph",
             "can_run_dp_prefill_cuda_graph",
             "dp_prefill_cuda_graph_max_prefix_len",
-            "head_shard_full_logits",  # forward-level flag, inherited by both child batches
             "dp_padding_mode",
             "global_forward_mode",
             "is_prefill_only",
