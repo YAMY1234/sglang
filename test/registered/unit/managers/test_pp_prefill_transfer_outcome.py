@@ -30,7 +30,7 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.distributed import communication_op
 from sglang.srt.managers import scheduler_pp_mixin
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -338,6 +338,9 @@ class _LoadSender:
     def clear(self):
         pass
 
+    def failure_exception(self):
+        raise RuntimeError("KV transfer failed")
+
 
 class _LayerWiseLinker:
     """A layer-wise external linker whose load batch lands on this stage
@@ -584,49 +587,53 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             )
         return reqs, releases, queued
 
-    def test_quiet_failed_read_on_one_stage_leaves_the_request_held_on_the_other_stages(
+    def test_quiet_failed_read_on_one_stage_ends_the_request_with_503_on_every_stage(
         self,
     ):
-        """Stage 1 aborts r with 503 and retires it in its result step; r never
-        enters stage 1's transfer queue, so the transfer consensus (the
-        intersection of the stages' queues) never holds r and the release never
-        frees it: on stages 0 and 2 r keeps its KV, its metadata buffer and its
-        queue entry, and the scheduler never becomes idle."""
+        """Stage 1 queues r with its sender aborted instead of retiring it, so
+        the transfer consensus (the intersection of the stages' queues) holds r,
+        failed, with stage 1's 503: the next release frees r on every stage, each
+        ending it with that 503 and streaming it once (stage 0's stream is the
+        one the client gets), and every scheduler is idle again."""
+        load_failed = ("External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE)
         for name, local_result in self.LOCAL_RESULT.items():
             with self.subTest(local_result=name):
                 reqs, releases, queued = self._run(False, local_result)
-                failed = reqs[self.FAILED_STAGE]
-                self.assertIsInstance(failed.finished_reason, FINISH_ABORT)
+                # Queued on every stage after the failure round, released one round on.
+                self.assertEqual(queued, [[0, 1, 2]] + [[]] * self.ROUNDS)
+                freed = [release["r"] for release in releases[1]]
                 self.assertEqual(
-                    failed.finished_reason.status_code,
-                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    [(f.message, f.status_code) for f in freed], [load_failed] * 3
                 )
-                self.assertFalse(failed.kv.holds_kv)
-                self.assertEqual(failed.metadata_buffer_index, -1)
-                self.assertEqual(failed.disagg_kv_sender.state, KVPoll.Failed)
-                stage = self.stages[self.FAILED_STAGE]
-                self.assertEqual(stage.output_streamer.streamed, ["r"])
-                self.assertTrue(stage.is_fully_idle())
-
-                held = [0, 2]
-                self.assertEqual(queued, [held] * (self.ROUNDS + 1))
-                self.assertEqual([reqs[s].kv.holds_kv for s in held], [True, True])
-                self.assertEqual(
-                    [reqs[s].metadata_buffer_index >= 0 for s in held], [True, True]
-                )
-                self.assertEqual(
-                    [reqs[s].disagg_kv_sender.state for s in held],
-                    [KVPoll.Success] * 2,
-                )
-                self.assertEqual([reqs[s].finished_reason for s in held], [None] * 2)
                 self.assertFalse(
-                    any("r" in release for round_ in releases for release in round_)
+                    any("r" in release for round_ in releases[2:] for release in round_)
                 )
                 self.assertEqual(
-                    [self.stages[s].is_fully_idle() for s in held], [False, False]
+                    [
+                        (req.finished_reason.message, req.finished_reason.status_code)
+                        for req in reqs
+                    ],
+                    [load_failed] * 3,
                 )
                 self.assertEqual(
-                    [self.stages[s].output_streamer.streamed for s in held], [[], []]
+                    [stage.output_streamer.streamed for stage in self.stages],
+                    [["r"]] * 3,
+                )
+                self.assertEqual([req.kv.holds_kv for req in reqs], [False] * 3)
+                self.assertEqual([req.metadata_buffer_index for req in reqs], [-1] * 3)
+                self.assertEqual(
+                    [
+                        stage.req_to_metadata_buffer_idx_allocator.available_size()
+                        for stage in self.stages
+                    ],
+                    [4] * 3,
+                )
+                self.assertEqual(
+                    [len(stage.prefill_launched_reqs) for stage in self.stages],
+                    [0] * 3,
+                )
+                self.assertEqual(
+                    [stage.is_fully_idle() for stage in self.stages], [True] * 3
                 )
 
     def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
