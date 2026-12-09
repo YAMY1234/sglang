@@ -157,6 +157,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.observability.req_time_stats import (
+    convert_time_to_realtime,
     set_schedule_time_batch,
     set_time_batch,
 )
@@ -172,12 +173,33 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
+from sglang.srt.utils import (
+    ceil_align,
+    get_bool_env_var,
+    is_npu,
+    rank_consensus_checker,
+)
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
+
+_LOG_PREALLOC = get_bool_env_var("SGLANG_DISAGG_LOG_PREALLOC")
+
+
+def _log_prealloc_taken(req) -> None:
+    # One line per request when the prealloc queue gives it decode KV (off by default).
+    ts = req.time_stats
+    logger.info(
+        "[native-prealloc] taken rid=%s room=%s prompt=%d entry=%.3f taken=%.3f wait_s=%.3f",
+        req.rid,
+        req.bootstrap_room,
+        len(req.origin_input_ids),
+        convert_time_to_realtime(ts.decode_prealloc_queue_entry_time),
+        convert_time_to_realtime(ts.decode_transfer_queue_entry_time),
+        ts.decode_transfer_queue_entry_time - ts.decode_prealloc_queue_entry_time,
+    )
 
 _is_npu = is_npu()
 
@@ -2008,6 +2030,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 assert decode_req.metadata_buffer_index is not None
                 decode_req.awaiting_publish = True
                 decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+                if _LOG_PREALLOC:
+                    _log_prealloc_taken(decode_req.req)
                 # Counted as published until moved to the transfer queue.
                 self._num_published_destinations += 1
                 # A take of pages a forward may still use (freed while it ran)
@@ -2487,6 +2511,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if not metadata_buffer_preassigned:
             # Deferred publishes record this when the transfer queue takes the request.
             decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+            if _LOG_PREALLOC:
+                _log_prealloc_taken(decode_req.req)
 
     def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
         seq_len = len(decode_req.req.origin_input_ids)
