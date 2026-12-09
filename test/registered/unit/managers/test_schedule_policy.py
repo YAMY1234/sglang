@@ -186,6 +186,26 @@ class TestShortestPrefillFirst(CustomTestCase):
             2560,
         )
 
+    def test_chunk_limit_reserves_only_for_admissible_requests(self):
+        continuation = self.make_req("continuation", 16384)
+        held, short = self.make_req("held", 512), self.make_req("short", 1024)
+        too_large = self.make_req("too-large", 4096)
+        asked = []
+
+        def may_admit(req):
+            asked.append(req.rid)
+            return req is not held
+
+        def limit(waiting):
+            return self.policy.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, may_admit=may_admit
+            )
+
+        self.assertEqual(limit([held, short, too_large]), 3072)
+        # Asked only for requests the reservation would otherwise take.
+        self.assertEqual(asked, ["held", "short"])
+        self.assertIsNone(limit([held]))
+
     def test_reservation_rounds_to_pages_and_keeps_continuation_progress(self):
         continuation = self.make_req("continuation", 16384)
         self.assertEqual(
@@ -258,6 +278,25 @@ class TestShortestPrefillFirst(CustomTestCase):
             summary,
         )
         self.assertIn("walk_mismatch=0", summary)
+
+    def test_chunk_reserve_diag_walk_follows_may_admit(self):
+        continuation = self.make_req("continuation", 16384)
+        continuation.extend_end = 2048
+        held, short = self.make_req("held", 512), self.make_req("short", 1024)
+        queue = [held, short, self.make_req("long", 16384)]
+        for may_admit, rows in (
+            (None, ["held", "short"]),
+            (lambda r: r is not held, ["short"]),
+        ):
+            with self.subTest(rows=rows):
+                limit = self.policy.shortest_prefill_chunk_limit(
+                    continuation, queue, 4096, 256, may_admit=may_admit
+                )
+                diag = self.make_diag()
+                diag.begin(continuation, queue, 4096, 256, limit, may_admit=may_admit)
+                self.assertEqual([row[0] for row in diag.cur[5].values()], rows)
+                diag.finish([continuation], None)
+                self.assertEqual(diag.walk_mismatch, 0)
 
     def test_chunk_reserve_diag_caps_detail_lines(self):
         continuation = self.make_req("continuation", 16384)

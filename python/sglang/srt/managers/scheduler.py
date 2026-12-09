@@ -537,8 +537,11 @@ class _ChunkReserveDiag:
         self.batches = self.chunk_only = self.walk_mismatch = 0
         self.fates = {}  # fate -> [paged tokens, reqs]
 
-    def begin(self, chunked_req, waiting_queue, budget, page_size, limit):
-        # The exact walk of SchedulePolicy.shortest_prefill_chunk_limit.
+    def begin(
+        self, chunked_req, waiting_queue, budget, page_size, limit, may_admit=None
+    ):
+        # The exact walk of SchedulePolicy.shortest_prefill_chunk_limit (with
+        # SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, its may_admit skip as well).
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         rows, total = {}, 0
         for req in waiting_queue:
@@ -546,6 +549,8 @@ class _ChunkReserveDiag:
             charge = -(-work // page_size) * page_size
             if work >= remaining or total + charge > budget - page_size:
                 break
+            if may_admit is not None and not may_admit(req):
+                continue
             total += charge
             rows[id(req)] = [req.rid, work, charge, "loop_break_before", ""]
         walk_ok = total > 0 and (budget - total) // page_size * page_size == limit
@@ -4703,6 +4708,28 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        # With SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, the chunk reservation and the
+        # admission loop share one prefetch verdict per request in this pass.
+        prefetch_verdicts: Optional[Dict[str, bool]] = (
+            {}
+            if envs.SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY.get()
+            and (
+                self.enable_hicache_storage
+                or self.enable_lmcache
+                or self.enable_unified_cache_external_linker
+            )
+            else None
+        )
+
+        def prefetch_done_now(req: Req) -> bool:
+            if prefetch_verdicts is None:
+                return self.tree_cache.check_prefetch_progress(req.cache_request_handle)
+            if req.rid not in prefetch_verdicts:
+                prefetch_verdicts[req.rid] = self.tree_cache.check_prefetch_progress(
+                    req.cache_request_handle
+                )
+            return prefetch_verdicts[req.rid]
+
         diag = None
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
@@ -4731,6 +4758,7 @@ class Scheduler(
                     self.waiting_queue,
                     adder.rem_chunk_tokens or 0,
                     self.page_size,
+                    may_admit=None if prefetch_verdicts is None else prefetch_done_now,
                 )
                 if (
                     _CHUNK_RESERVE_DIAG is not None
@@ -4746,6 +4774,12 @@ class Scheduler(
                         adder.rem_chunk_tokens or 0,
                         self.page_size,
                         adder.chunked_req_limit,
+                        # (the verdicts the limit just took; no new prefetch check)
+                        may_admit=(
+                            None
+                            if prefetch_verdicts is None
+                            else lambda r: prefetch_verdicts.get(r.rid, True)
+                        ),
                     )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
             if _SHORT_RESERVE > 0 and self.chunked_req is not None:
@@ -4834,9 +4868,7 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
+                prefetch_done = prefetch_done_now(req)
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     if diag is not None:
