@@ -261,11 +261,13 @@ class _RequestFailureInjector:
     """Test only: fail every EVERY-th decode transfer-queue request seen after the gate file exists,
     at most MAX per process.
 
-    Decided once per bootstrap room, so a request's later polls keep its decision."""
+    Decided once per bootstrap room, so a request's later polls keep its decision, and
+    applied from its first poll after its destination is published to prefill."""
 
     def __init__(self):
         self.seen = set()
-        self.failed = set()
+        # room -> (n, seen) at the decision; failed_at marks it applied.
+        self.failed = {}
         self.failed_at = {}
         self.gate_open = False
         self.next_gate_check = 0.0
@@ -284,7 +286,7 @@ class _RequestFailureInjector:
             self.gate_open = True
         return True
 
-    def poll(self, pollers, rooms, every: int) -> List[int]:
+    def poll(self, pollers, decode_reqs, every: int) -> List[int]:
         if not self.announced:
             self.announced = True
             logger.warning(
@@ -299,14 +301,14 @@ class _RequestFailureInjector:
             return [int(poller.poll()) for poller in pollers]
         limit = envs.SGLANG_TEST_DISAGG_FAILURE_MAX.get()
         polls = []
-        for poller, room in zip(pollers, rooms):
+        for poller, decode_req in zip(pollers, decode_reqs):
+            room = decode_req.req.bootstrap_room
             if room not in self.seen:
                 self.seen.add(room)
                 if len(self.seen) % every == 0 and len(self.failed) < limit:
-                    self.failed.add(room)
-                    self.failed_at[room] = time.monotonic()
+                    self.failed[room] = (len(self.failed) + 1, len(self.seen))
                     logger.warning(
-                        "SGLANG_TEST_DISAGG_FAILURE_EVERY injected KVPoll.Failed room=%s pid=%d n=%d/%d seen=%d",
+                        "SGLANG_TEST_DISAGG_FAILURE_EVERY decided room=%s pid=%d n=%d/%d seen=%d",
                         room,
                         os.getpid(),
                         len(self.failed),
@@ -320,8 +322,27 @@ class _RequestFailureInjector:
                         len(self.seen),
                         os.getpid(),
                     )
+            # Before the destination is sent no prefill write can be in flight, so a
+            # failure there frees the pages at once, skipping the deferred release.
+            if (
+                room in self.failed
+                and room not in self.failed_at
+                and decode_req.pending_metadata is None
+                and not decode_req.awaiting_publish
+            ):
+                self.failed_at[room] = time.monotonic()
+                n, seen = self.failed[room]
+                logger.warning(
+                    "SGLANG_TEST_DISAGG_FAILURE_EVERY injected KVPoll.Failed room=%s pid=%d n=%d/%d seen=%d "
+                    "published=1",
+                    room,
+                    os.getpid(),
+                    n,
+                    limit,
+                    seen,
+                )
             polls.append(
-                int(KVPoll.Failed) if room in self.failed else int(poller.poll())
+                int(KVPoll.Failed) if room in self.failed_at else int(poller.poll())
             )
         return polls
 
@@ -341,12 +362,11 @@ def injected_abort_ack_held(room: int) -> bool:
 
 def _poll_with_failure_injection(pollers, decode_reqs=None) -> List[int]:
     if (every := envs.SGLANG_TEST_DISAGG_FAILURE_EVERY.get()) > 0:
-        # Only decode transfer-queue polls (they pass decode_reqs): those requests already
-        # hold KV pages published to prefill, so a failure there exercises the deferred release.
+        # Only decode transfer-queue polls (they pass decode_reqs): a room failed there
+        # once its destination is published exercises the deferred release.
         if decode_reqs is None:
             return [int(poller.poll()) for poller in pollers]
-        rooms = [decode_req.req.bootstrap_room for decode_req in decode_reqs]
-        return _request_failure_injector.poll(pollers, rooms, every)
+        return _request_failure_injector.poll(pollers, decode_reqs, every)
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
             (

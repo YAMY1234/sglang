@@ -1151,7 +1151,14 @@ class TestPollCollectives(CustomTestCase):
         """EVERY / MAX fail whole requests by bootstrap room, only on decode transfer-queue
         polls and only once the gate file exists."""
         pollers = [Mock(poll=Mock(return_value=KVPoll.Transferring)) for _ in range(7)]
-        decode_reqs = [Mock(req=Mock(bootstrap_room=room)) for room in range(1, 8)]
+        decode_reqs = [
+            Mock(
+                req=Mock(bootstrap_room=room),
+                pending_metadata=None,
+                awaiting_publish=False,
+            )
+            for room in range(1, 8)
+        ]
         injector = disagg_utils._RequestFailureInjector()
         with tempfile.TemporaryDirectory() as tmp:
             gate = os.path.join(tmp, "arm")
@@ -1183,11 +1190,12 @@ class TestPollCollectives(CustomTestCase):
                             if s == int(KVPoll.Failed)
                         ]
                         self.assertEqual(failed, [2, 4])
-                self.assertEqual(injector.failed, {2, 4})
-                # Every EVERY-th room logs the count, past MAX too.
+                self.assertEqual(set(injector.failed), {2, 4})
+                # Every EVERY-th room logs the count, past MAX too; a failed room
+                # logs its decision and its (here immediate) published failure.
                 self.assertEqual(
                     [line.split("seen=")[1].split()[0] for line in logs.output],
-                    ["2", "4", "6"],
+                    ["2", "2", "4", "4", "6"],
                 )
         for dr, poller in zip(decode_reqs, pollers):
             if dr.req.bootstrap_room in (2, 4):
