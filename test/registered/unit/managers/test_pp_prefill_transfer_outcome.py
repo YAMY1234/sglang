@@ -39,7 +39,7 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.distributed import communication_op
 from sglang.srt.managers import scheduler_pp_mixin
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -112,6 +112,25 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         # The previous stages concluded "a", this stage's sender is still transferring.
         stage = _stage(first_rank=False, succeeded=[], failed=[], prev={"a": True})
         self.assertEqual(_consensus(stage), {})
+
+    def test_a_load_failure_reason_outlives_a_plain_failure_on_either_side(self):
+        # Every stage ends r with the load's 503, whichever stage failed first.
+        load_failed = FINISH_ABORT(
+            "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        queued = [SimpleNamespace(rid="r", discard_output_reason=load_failed)]
+        stage = _stage(first_rank=False, succeeded=[], failed=["r"], prev={"r": True})
+        stage.disagg_prefill_transfer_queue = queued
+        self.assertIs(_consensus(stage)["r"], load_failed)
+        stage = _stage(
+            first_rank=False, succeeded=[], failed=["r"], prev={"r": load_failed}
+        )
+        self.assertIs(_consensus(stage)["r"], load_failed)
+        # Between two reasons the earlier stage's is kept.
+        earlier = FINISH_ABORT("earlier", HTTPStatus.SERVICE_UNAVAILABLE)
+        stage = _stage(first_rank=False, succeeded=[], failed=["r"], prev={"r": earlier})
+        stage.disagg_prefill_transfer_queue = queued
+        self.assertIs(_consensus(stage)["r"], earlier)
 
 
 class TestPPLinkerPrefetchRound(CustomTestCase):
@@ -839,6 +858,51 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                     [len(stage.prefill_launched_reqs) for stage in self.stages],
                     [0] * 3,
                 )
+                self.assertEqual(
+                    [stage.is_fully_idle() for stage in self.stages], [True] * 3
+                )
+
+    def test_an_earlier_stage_transfer_failure_keeps_the_load_503_on_every_stage(
+        self,
+    ):
+        """Stage 0's own transfer of r to decode fails in the round stage 1's
+        load fails (decode may cancel the room once stage 1 failed it): the
+        transfer consensus reaches stage 1 already failed, and every stage still
+        ends r with stage 1's 503, not the generic transfer failure."""
+        load_failed = ("External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE)
+        send = _LoadStage._send_kv_chunk
+
+        def fail_on_stage0(stage, req, last_chunk=False, end_idx=None):
+            if stage.rank == 0 and last_chunk:
+                stage.kv_mgr.conclude_transfer(
+                    bootstrap_room=req.disagg_kv_sender.bootstrap_room,
+                    status=KVPoll.Failed,
+                    failure_reason="Transfer to decode failed",
+                )
+            else:
+                send(stage, req, last_chunk, end_idx)
+
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name), patch.object(
+                _LoadStage, "_send_kv_chunk", fail_on_stage0
+            ):
+                reqs, releases, queued, _ = self._run(False, local_result)
+                self.assertEqual(queued, [[0, 1, 2]] + [[]] * self.ROUNDS)
+                self.assertEqual(
+                    [
+                        (f.message, f.status_code) if f is not True else f
+                        for f in (release["r"] for release in releases[1])
+                    ],
+                    [load_failed] * 3,
+                )
+                self.assertEqual(
+                    [
+                        (req.finished_reason.message, req.finished_reason.status_code)
+                        for req in reqs
+                    ],
+                    [load_failed] * 3,
+                )
+                self.assertEqual([req.kv.holds_kv for req in reqs], [False] * 3)
                 self.assertEqual(
                     [stage.is_fully_idle() for stage in self.stages], [True] * 3
                 )
