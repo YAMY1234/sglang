@@ -26,6 +26,8 @@ Prefetch publishes complete KV before admission and recomputes failed reads.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -66,6 +68,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+# A directory; when set, every rank logs each prefetch call and its linker
+# collectives there, so the attention-TP members' sequences can be diffed.
+PARTICIPATION_PROBE_ENV = "SGLANG_LINKER_PARTICIPATION_PROBE"
 
 # The token and state components the linker stores, besides the tree's window
 # slots (which it finds by family, whatever ids the tree gives them).
@@ -333,8 +339,35 @@ class _PendingOffload(NamedTuple):
     queued_at: float
 
 
+class _ParticipationProbe:
+    """One line per prefetch call: this rank's ``start``, page count and the
+    linker's collective sequence numbers on the attention-TP group."""
+
+    def __init__(self, directory: str):
+        os.makedirs(directory, exist_ok=True)
+        rank = (
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+        )
+        name = f"linker-probe-rank{rank}-pid{os.getpid()}.txt"
+        self.file = open(os.path.join(directory, name), "a", buffering=1)
+        self.calls = 0
+        self.seq = 0
+        self.start = -1
+        self.num_pages = -1
+
+    def log(self, rid: str, caller: str, seq0: int) -> None:
+        self.file.write(
+            f"call={self.calls} rid={rid} by={caller} start={self.start} "
+            f"num_pages={self.num_pages} seq0={seq0} seq1={self.seq} "
+            f"t={time.time():.6f}\n"
+        )
+        self.calls += 1
+
+
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
+
+    _probe: Optional[_ParticipationProbe] = None
 
     def __init__(
         self,
@@ -378,6 +411,9 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        probe_dir = os.environ.get(PARTICIPATION_PROBE_ENV)
+        if probe_dir:
+            self._probe = _ParticipationProbe(probe_dir)
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
@@ -469,6 +505,17 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
+        probe = self._probe
+        if probe is None:
+            return self._prefetch(req)
+        probe.start = probe.num_pages = -1
+        seq0 = probe.seq
+        try:
+            self._prefetch(req)
+        finally:
+            probe.log(req.rid, sys._getframe(1).f_code.co_name, seq0)
+
+    def _prefetch(self, req: Req) -> None:
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
@@ -488,10 +535,14 @@ class UnifiedCacheLinkerWrapper:
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
         start = req.prefix_len
+        if self._probe is not None:
+            self._probe.start = start
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
             return
         hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
+        if self._probe is not None:
+            self._probe.num_pages = len(hashes)
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
             for c in self._components
@@ -541,7 +592,7 @@ class UnifiedCacheLinkerWrapper:
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+        self._all_reduce(accepted, torch.distributed.ReduceOp.MIN)
         if not accepted.item():
             state.stop_reason = "rejected"
             self._cancel_prefetch(request)
@@ -561,7 +612,7 @@ class UnifiedCacheLinkerWrapper:
                 and now - state.wait_started > state.timeout_s,
                 dtype=torch.int,
             )
-            self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
+            self._all_reduce(expired, torch.distributed.ReduceOp.MAX)
             if not expired.item():
                 if state.wait_started is None:
                     state.wait_started = now
@@ -611,7 +662,7 @@ class UnifiedCacheLinkerWrapper:
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
         verdicts = torch.tensor(progress, dtype=torch.int)
-        self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
+        self._all_reduce(verdicts, torch.distributed.ReduceOp.MIN)
         for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
             if done:
                 self._finish_prefetch(request, publish=bool(landed))
@@ -687,6 +738,11 @@ class UnifiedCacheLinkerWrapper:
         if self.metrics is not None:
             self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
 
+    def _all_reduce(self, tensor: torch.Tensor, op) -> None:
+        if self._probe is not None:
+            self._probe.seq += 1
+        self.cache._all_reduce_attn_groups(tensor, op)
+
     def _sync_restorable_prefix(
         self, restorable: list[int], *, num_pages: int, device_hit_pages: int
     ) -> tuple[int, int]:
@@ -706,7 +762,7 @@ class UnifiedCacheLinkerWrapper:
             mask[torch.tensor(valid, dtype=torch.long)] = 1
         # The trailing slot carries num_pages minus this rank's longest prefix.
         mask[-1] = num_pages - max(valid, default=0)
-        self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
+        self._all_reduce(mask, torch.distributed.ReduceOp.MIN)
         longest_pages = num_pages - int(mask[-1].item())
         common = mask[:-1].nonzero()
         if common.numel() == 0:
@@ -723,7 +779,7 @@ class UnifiedCacheLinkerWrapper:
             ),
             dtype=torch.int,
         )
-        self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
+        self._all_reduce(leased, torch.distributed.ReduceOp.MIN)
         return pages if leased.item() else 0
 
     def _lease_agreed_prefix(
@@ -1078,7 +1134,7 @@ class UnifiedCacheLinkerWrapper:
         )
         if self.metrics is not None:
             self.metrics.observe_linker_load_waits(forward_wait, finish_wait)
-        self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
+        self._all_reduce(landed, torch.distributed.ReduceOp.MIN)
         loaded_tokens = 0
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)

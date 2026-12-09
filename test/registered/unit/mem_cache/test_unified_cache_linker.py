@@ -1,5 +1,7 @@
 import ctypes
+import os
 import sys
+import tempfile
 import threading
 import unittest
 from array import array
@@ -51,6 +53,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     ExternalCacheHitMarker,
     LayerWiseLoadCounter,
     TransferReady,
+    PARTICIPATION_PROBE_ENV,
     UnifiedCacheLinker,
     UnifiedCacheLinkerWrapper,
 )
@@ -458,6 +461,44 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+
+    def _probe_run(self, probe_dir):
+        env = {PARTICIPATION_PROBE_ENV: probe_dir} if probe_dir else {}
+        with patch.dict(os.environ, env):
+            if not probe_dir:
+                os.environ.pop(PARTICIPATION_PROBE_ENV, None)
+            cache, backend, req, _ = self._fixture(swa=True)
+        reduced = []
+        cache._all_reduce_attn_groups = lambda value, op: reduced.append(
+            (value.tolist(), op)
+        )
+
+        def hashes(key, last_hash, page_size):
+            return [str(i) for i in range(len(key) // page_size)]
+
+        module = UnifiedCacheLinkerWrapper.__module__
+        with patch(f"{module}.get_storage_hash_str", hashes):
+            self._enqueue(cache, req)
+            self._enqueue(cache, req)  # already staged: returns before any collective
+        return reduced, backend.prefetch.call_count, cache.linker.prefetches
+
+    def test_participation_probe_logs_each_call_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as probe_dir:
+            on = self._probe_run(probe_dir)
+            (name,) = os.listdir(probe_dir)
+            with open(os.path.join(probe_dir, name)) as f:
+                lines = [dict(kv.split("=", 1) for kv in ln.split()) for ln in f]
+        off = self._probe_run(None)
+        assert on[:2] == off[:2]
+        assert list(on[2]) == list(off[2])
+        assert [ln["call"] for ln in lines] == ["0", "1"]
+        assert {ln["by"] for ln in lines} == {"_prefetch_kvcache"}
+        first, second = lines
+        assert (first["rid"], first["start"], first["seq0"]) == ("prefetch", "0", "0")
+        assert int(first["num_pages"]) == len(on[0][0][0]) - 2
+        assert int(first["seq1"]) == len(on[0]) > 0
+        assert (second["start"], second["num_pages"]) == ("-1", "-1")
+        assert second["seq0"] == second["seq1"] == first["seq1"]
 
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
