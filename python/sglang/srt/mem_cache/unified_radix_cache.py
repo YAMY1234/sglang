@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import atexit
+import itertools
 import json
 import logging
+import os
+import sys
 import threading
 import time
 import zlib
@@ -185,6 +188,13 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+
+# ATRIUM_SGL_W1_TRACE=1: one line per cache all-reduce called from these functions (entry/exit, monotonic us, per-rank
+# seq); log-only, read once at import.
+_W1_TRACE = os.environ.get("ATRIUM_SGL_W1_TRACE", "0") == "1"
+_W1_TRACE_SITES = frozenset({"_sync_restorable_prefix", "_sync_leased_prefix", "prefetch"})
+_w1_trace_seq = itertools.count(1)
+
 device_module = get_device_module()
 
 
@@ -431,6 +441,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
+        if _W1_TRACE:
+            return self._all_reduce_attn_groups_traced(tensor, op)
         reduced = False
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
@@ -438,6 +450,28 @@ class UnifiedRadixCache(BasePrefixCache):
                 reduced = True
         if not reduced and self.tp_world_size > 1:
             torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+
+    def _all_reduce_attn_groups_traced(self, tensor: torch.Tensor, op):
+        caller = sys._getframe(2)
+        t_in = time.monotonic_ns()
+        reduced = False
+        for group in (self.attn_cp_group, self.attn_tp_group):
+            if group is not None and torch.distributed.get_world_size(group=group) > 1:
+                torch.distributed.all_reduce(tensor, op=op, group=group)
+                reduced = True
+        if not reduced and self.tp_world_size > 1:
+            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        t_out = time.monotonic_ns()
+        if caller.f_code.co_name in _W1_TRACE_SITES:
+            logger.info(
+                "ATRIUM_SGL w1t reduce rank=%d seq=%d site=%s via=%s t_in_us=%d t_out_us=%d",
+                torch.distributed.get_rank(),
+                next(_w1_trace_seq),
+                caller.f_code.co_name,
+                caller.f_back.f_code.co_name if caller.f_back else "-",
+                t_in // 1000,
+                t_out // 1000,
+            )
 
     def _bound_async_work(self) -> None:
         self.work_rounds.append([])
