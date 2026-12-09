@@ -1239,6 +1239,13 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         self.assertEqual(list(q._deferred_releases.items()), [])
 
 
+class _WaitingReceiver(CommonKVReceiver):
+    """Real failure and ABORT paths; the transport itself reports no failure."""
+
+    def poll(self):
+        return KVPoll.WaitingForInput
+
+
 class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
     """The EVERY injector must fail a room only once its destination is sent to
     prefill. Failed earlier, no prefill write can be in flight, so the pages are
@@ -1386,6 +1393,99 @@ class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
             logs.output[-1],
             r"injected KVPoll.Failed room=(\S+) pid=(\d+)( n=\d+/\d+ seen=(\d+))?",
         )
+
+    def _real_receiver(self, mgr):
+        mgr.defer_decode_allocation = True  # prefill_complete
+        mgr.request_status = {self.ROOM: KVPoll.WaitingForInput}
+        mgr.required_prefill_response_num_table = {}
+        mgr.prefill_response_tracker = {}
+        mgr.addr_to_rooms_tracker = {PREFILL_ADDR: {self.ROOM}}
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {}
+        mgr.local_ip, mgr.rank_port = "10.0.0.1", 5000
+        receiver = _WaitingReceiver.__new__(_WaitingReceiver)
+        receiver.kv_mgr = mgr
+        receiver.bootstrap_room = self.ROOM
+        receiver.bootstrap_addr = PREFILL_ADDR
+        receiver.bootstrap_infos = [
+            {"rank_ip": "10.0.0.2", "rank_port": 6000 + rank} for rank in range(2)
+        ]
+        receiver.init_time = None  # send_metadata sets it
+        receiver.abort_notified = False
+        receiver.conclude_state = None
+        receiver._abort_generation = None
+        receiver._owns_bootstrap_room = True
+        receiver.handed_off = False
+        receiver._lifecycle_lock = threading.Lock()
+        receiver.sent = []
+        sock = SimpleNamespace(
+            send_multipart=lambda frames: receiver.sent.append(
+                (
+                    self.ROOM in mgr._deferred_abort_ack_tracker,
+                    AbortNotification.from_zmq(frames),
+                )
+            )
+        )
+        receiver._connect_to_bootstrap_server = lambda info: (sock, threading.Lock())
+        return receiver
+
+    def test_deferred_publish_room_fails_only_after_its_publish(self):
+        # A deferred publish queues the room with awaiting_publish set and no
+        # pending_metadata, so awaiting_publish alone must hold the injection back.
+        mgr, q = self._queue(quarantine=True)
+        entry = _make_failed_req(mgr, room=self.ROOM, idx=3, abort_notified=False)
+        receiver = entry.kv_receiver = self._real_receiver(mgr)
+        entry.awaiting_publish = True
+        q.queue.join([entry])
+
+        with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
+            self._pop_at(q, 100.0)
+        self.assertEqual(list(self.injector.failed), [self.ROOM])
+        self.assertEqual(self.injector.failed_at, {})
+        self.assertFalse([line for line in logs.output if "injected" in line])
+        self.assertEqual(list(q.queue.items()), [entry])
+        self.assertEqual(self.released, [])
+        self.assertEqual(receiver.sent, [])
+
+        # What publish_pending_destinations leaves behind.
+        entry.awaiting_publish = False
+        receiver.init_time = 100.5
+        with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
+            self._pop_at(q, 101.0)
+        self.assertEqual(self.injector.failed_at, {self.ROOM: 101.0})
+        self.assertRegex(
+            logs.output[-1], r"injected KVPoll.Failed room=700 .* published=1$"
+        )
+        self.assertEqual(list(q.queue.items()), [])
+        self.assertEqual(self.released, [])
+        [(held, _, _, _, required_acks)] = q._deferred_releases.items()
+        self.assertIs(held, entry)
+        self.assertEqual(required_acks, 2)
+        # Both prefill ranks got the ABORT, each sent after the ack tracker armed.
+        self.assertEqual([armed for armed, _ in receiver.sent], [True, True])
+
+
+class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
+    """With decode HiCache the transfer queue polls HiCacheRestoreGatedKVReceiver
+    wrappers, which have no bootstrap_room. A PROB injection must still fail the
+    poll and log the request's room."""
+
+    def test_injection_logs_the_room_of_a_restore_gated_poll(self):
+        _run_as_single_rank(self)
+        q = _make_queue()
+        q.scheduler.enable_decode_hicache = True
+        entry = _make_decode_req(room=801, idx=2, mgr=_make_manager())
+        entry.kv_receiver.poll = lambda: KVPoll.Transferring
+        q.queue.join([entry])
+
+        with (
+            patch.object(envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=1.0),
+            self.assertLogs(disagg_utils.logger, level="WARNING") as logs,
+        ):
+            polls = q._poll_with_metadata_gate()
+
+        self.assertEqual(polls, [int(KVPoll.Failed)])
+        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=801 pid=\d+$")
 
 
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):

@@ -248,10 +248,10 @@ def disagg_transfers_in_flight(scheduler):
 #########################
 
 
-def _log_injected_failure(poller) -> bool:
+def _log_injected_failure(room) -> bool:
     logger.warning(
         "SGLANG_TEST_DISAGG_FAILURE_PROB injected KVPoll.Failed room=%s pid=%d",
-        poller.bootstrap_room,
+        room,
         os.getpid(),
     )
     return True
@@ -368,13 +368,20 @@ def _poll_with_failure_injection(pollers, decode_reqs=None) -> List[int]:
             return [int(poller.poll()) for poller in pollers]
         return _request_failure_injector.poll(pollers, decode_reqs, every)
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
+        # With decode HiCache the transfer queue polls restore-gated wrappers,
+        # which carry no bootstrap_room; its request does.
         return [
             (
                 int(KVPoll.Failed)
-                if random.random() < failure_prob and _log_injected_failure(poller)
+                if random.random() < failure_prob
+                and _log_injected_failure(
+                    poller.bootstrap_room
+                    if decode_reqs is None
+                    else decode_reqs[i].req.bootstrap_room
+                )
                 else int(poller.poll())
             )
-            for poller in pollers
+            for i, poller in enumerate(pollers)
         ]
     return [int(poller.poll()) for poller in pollers]
 
