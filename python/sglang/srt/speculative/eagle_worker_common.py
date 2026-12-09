@@ -733,23 +733,26 @@ def run_eagle_verify(
         host_trace.mark(host_trace.VF1)
     logits_output = forward_batch_output.logits_output
     # SGLANG_Q38_HEAD_SHARD: the verify head kept only the top-K; a batch that needs the
-    # full logits gets them here, on its own rank, from the hidden states the verify stored
-    if logits_output.next_token_topk_ids is not None and head_shard_verify_fallback(
-        batch, target_worker.model_runner
-    ):
+    # full logits gets them here, on its own rank, from the head's input rows
+    head_shard_full = logits_output.next_token_topk_ids is not None and (
+        head_shard_verify_fallback(batch, target_worker.model_runner)
+    )
+    if head_shard_full:
         model = target_worker.model_runner.model
+        rows = logits_output.next_token_topk_ids.shape[0]
         logits_output.next_token_logits = model.logits_processor.full_verify_logits(
-            logits_output.hidden_states, model.lm_head, verify_forward_batch
+            logits_output.head_shard_states[:rows], model.lm_head, verify_forward_batch
         )
         logits_output.next_token_topk_ids = None
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
-    # they skip the c128 cleanup below, so not for a KV pool that needs it.
+    # they skip the c128 cleanup below, so not for a KV pool that needs it, and they
+    # read the logits from the verify graph's buffer, which a head-shard fallback replaced.
     post = (
         None
-        if post_verify_graphs is None or clears_c128
+        if post_verify_graphs is None or clears_c128 or head_shard_full
         else post_verify_graphs.run(
             batch=batch,
             verify_input=verify_input,

@@ -320,6 +320,9 @@ class LogitsProcessorOutput:
     # SGLANG_Q38_HEAD_SHARD: next_token_logits is then the exact merged top-K values
     # [#seq, K] (descending) and this holds their token ids [#seq, K].
     next_token_topk_ids: Optional[torch.Tensor] = None
+    # and this the head's input rows (a graph replay leaves them padded), from which a
+    # verify that needs the full logits recomputes them.
+    head_shard_states: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -786,6 +789,7 @@ class LogitsProcessor(nn.Module):
                 return LogitsProcessorOutput(
                     next_token_logits=values,
                     next_token_topk_ids=ids,
+                    head_shard_states=pruned_states,
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -831,7 +835,7 @@ class LogitsProcessor(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """SGLANG_Q38_HEAD_SHARD: the full logits of a verify whose head kept only the top-K,
-        from the hidden states it stored (the head's input). Rank-local: the head shard needs
+        from the head's input rows (head_shard_states). Rank-local: the head shard needs
         attention TP 1 under --enable-dp-lm-head, so _get_logits gathers nothing."""
         if "full" not in _head_shard_seen:
             _head_shard_seen.add("full")
