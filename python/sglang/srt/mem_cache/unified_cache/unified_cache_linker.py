@@ -204,6 +204,9 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    # True: prefetch lookups and loads read only how many keys they carry, so
+    # the queue-time prefetch passes placeholders instead of storage hashes.
+    prefetch_keys_counted_only = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -488,10 +491,15 @@ class UnifiedCacheLinkerWrapper:
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
         start = req.prefix_len
-        last_hash = self.cache.get_last_hash_value(req.last_node)
-        if len(key) <= start or (start and last_hash is None):
-            return
-        hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
+        if self.cache_linker.prefetch_keys_counted_only:
+            if len(key) <= start:
+                return
+            hashes = [""] * ((len(key) - start) // page)
+        else:
+            last_hash = self.cache.get_last_hash_value(req.last_node)
+            if len(key) <= start or (start and last_hash is None):
+                return
+            hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
         lookups = [
             c.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, hashes)
             for c in self._components

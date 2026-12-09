@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.srt.mem_cache.unified_cache import unified_cache_linker
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import (
     ExternalLinkerLoadPhase,
@@ -807,6 +808,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert self._match(cache, req).device_prefix_len == 6
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+    def test_counted_keys_prefetch_skips_storage_hashes(self):
+        """A linker that reads only the key count gets placeholders of the hashed count; the read is the same."""
+        for counted in (False, True):
+            with self.subTest(counted=counted):
+                cache, backend, req, allocator = self._fixture(swa=True)
+                backend.prefetch_keys_counted_only = counted
+                with patch(
+                    "sglang.srt.mem_cache.unified_cache.unified_cache_linker.get_storage_hash_str",
+                    wraps=unified_cache_linker.get_storage_hash_str,
+                ) as hashed:
+                    cache.linker.prefetch(req)
+                keys = {t.name: t.keys for t in backend.lookup.call_args.args[1]}
+                assert hashed.call_count == (0 if counted else 1)
+                assert len(keys[PoolName.KV]) == 3
+                assert (keys[PoolName.KV] == [""] * 3) == counted
+                loaded = {t.name: t for t in backend.prefetch.call_args.args[0]}
+                assert len(loaded[PoolName.KV].device_indices) == 6
+                backend.prefetch_futures[-1].set_result(True)
+                cache.check_hicache_events()
+                assert self._match(cache, req).device_prefix_len == 6
+                self._assert_balanced(cache, allocator)
 
     def test_published_prefetch_is_covered_by_its_session_while_queued(self):
         cache, backend, req, allocator = self._fixture(session=True)
