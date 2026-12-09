@@ -300,6 +300,31 @@ class TestShardedFullPoolInvariant(CustomTestCase):
         )
         self.assertTrue(leak, messages)
 
+    def test_idle_check_counts_held_requests_instead_of_skipping(self):
+        # A failed decode transfer held for its drain ack, or quarantined past
+        # the timeout, keeps a request slot and private pages while idle.
+        checker = self._make_checker()
+        req = self._active_partial_page(checker)
+        self.last_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
+        self.running_batch = self.last_batch
+        checker.req_to_token_pool.alloc_rows(1)
+        checker.get_idle_held_reqs = lambda: [req]
+        with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):
+            checker.run(CheckPhase.FLUSH)
+            leak, messages = checker._check_all_pools(
+                checker.pool_stats_observer.get_pool_stats(), held=[req]
+            )
+            self.assertFalse(leak, messages)
+            self.assertEqual(
+                messages[-1],
+                f"[held] reqs=1, full_tokens={self.PAGE_SIZE}, swa_tokens=0, "
+                "mamba_slots=0",
+            )
+
+            checker.get_idle_held_reqs = lambda: ()
+            with self.assertRaisesRegex(StateCheckError, "memory leak"):
+                checker.run(CheckPhase.FLUSH)
+
     def test_flush_check_catches_a_leak(self):
         checker = self._make_checker()
         with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):

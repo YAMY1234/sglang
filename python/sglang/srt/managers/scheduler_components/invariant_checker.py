@@ -23,6 +23,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     PoolStats,
     SchedulerPoolStatsObserver,
+    kv_mamba_slots,
     kv_private_swa_tokens,
     kv_private_tokens,
 )
@@ -78,6 +79,10 @@ class SchedulerInvariantChecker:
     get_pp_mbs: Callable = field(default=lambda: ())
     # Whether the idle pool checks skip this idle iteration.
     get_skip_idle_pool_checks: Callable[[], bool] = field(default=lambda: False)
+    # Requests that keep their pool memory while the scheduler is idle by design
+    # (decode: failed transfers held for the drain ack, quarantined ones too).
+    # The idle checks count them as their own term instead of skipping.
+    get_idle_held_reqs: Callable[[], Iterable[Req]] = field(default=lambda: ())
     reporter: FailureReporter = field(default_factory=FailureReporter)
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
@@ -268,10 +273,10 @@ class SchedulerInvariantChecker:
             uncached,
         )
 
-    def _check_mamba_pool(self, ps: PoolStats) -> Tuple[bool, str]:
+    def _check_mamba_pool(self, ps: PoolStats, held: int = 0) -> Tuple[bool, str]:
         ckpt_pool = self.token_to_kv_pool_allocator.state.ckpt_pool
         if ckpt_pool is not None:
-            return self._check_mamba_pool_with_int8(ps, ckpt_pool)
+            return self._check_mamba_pool_with_int8(ps, ckpt_pool, held)
         leak, msg = self._check_pool_invariant(
             "mamba",
             ps.mamba_available_size,
@@ -279,6 +284,7 @@ class SchedulerInvariantChecker:
             self.tree_cache.mamba_protected_size(),
             self.pool_stats_observer.session_held_mamba_slots(),
             ps.mamba_capacity,
+            held,
         )
         if leak:
             # Pools without a page free list return None; skip the census rather
@@ -315,7 +321,9 @@ class SchedulerInvariantChecker:
             msg += f", leaked_mamba_pages={leaked_mamba_pages or None}"
         return leak, msg
 
-    def _check_mamba_pool_with_int8(self, ps: PoolStats, ckpt_pool) -> Tuple[bool, str]:
+    def _check_mamba_pool_with_int8(
+        self, ps: PoolStats, ckpt_pool, held: int = 0
+    ) -> Tuple[bool, str]:
         """Two-pool invariant for int8 mamba checkpoints.
 
         The radix-cached states live in the int8 checkpoint pool, NOT the active
@@ -335,6 +343,7 @@ class SchedulerInvariantChecker:
             0,
             self.pool_stats_observer.session_held_mamba_slots(),
             ps.mamba_capacity,
+            held,
         )
         int8_leak, int8_msg = self._check_pool_invariant(
             "mamba-int8",
@@ -505,14 +514,15 @@ class SchedulerInvariantChecker:
             )
 
     def _check_idle_pools(self):
+        held = [req for req in self.get_idle_held_reqs() if req.kv.holds_kv]
         has_leak, messages = self._check_all_pools(
-            self.pool_stats_observer.get_pool_stats(),
+            self.pool_stats_observer.get_pool_stats(), held=held
         )
         if has_leak:
             self.reporter.report(
                 Severity.LEAK, "pool memory leak detected! " + "\n".join(messages)
             )
-        self._check_req_pool()
+        self._check_req_pool(held_slots=len(held))
         # Byte-conservation diagnostic (static pools return [] -- the token
         # identity above can't see byte leaks).
         byte_violations = self.pool_stats_observer.storage.accounting_violations()
@@ -522,7 +532,7 @@ class SchedulerInvariantChecker:
                 "pool-bytes memory leak detected! " + "\n".join(byte_violations),
             )
 
-    def _check_req_pool(self):
+    def _check_req_pool(self, held_slots: int = 0):
         # Account for pre-alloc headroom whenever the pool has it. The decode
         # pool always does; with runtime P<->D role switching a prefill instance
         # may also hold a decode-flavored (pre-alloc) pool, so key off the pool
@@ -532,7 +542,10 @@ class SchedulerInvariantChecker:
         )
 
         session_req_count = self.pool_stats_observer.session_held_req_count()
-        if len(self.req_to_token_pool.free_slots) + session_req_count != req_total_size:
+        if (
+            len(self.req_to_token_pool.free_slots) + session_req_count + held_slots
+            != req_total_size
+        ):
             msg = (
                 "req_to_token_pool memory leak detected!"
                 f"available_size={len(self.req_to_token_pool.free_slots)}, "
@@ -542,26 +555,38 @@ class SchedulerInvariantChecker:
             self.reporter.report(Severity.LEAK, msg)
 
     def _check_all_pools(
-        self, ps: PoolStats, uncached: int = 0
+        self, ps: PoolStats, uncached: int = 0, held: Iterable[Req] = ()
     ) -> Tuple[bool, List[str]]:
-        """Check memory invariant across all pools. Returns (has_leak, messages)."""
+        """Check memory invariant across all pools. Returns (has_leak, messages).
+        `held` requests' private rows count as their own term (idle checks)."""
         has_leak = False
         messages = []
+        held = list(held)
+        held_full = sum(kv_private_tokens(req.kv, self.page_size) for req in held)
 
-        full_leak, full_msg = self._check_full_pool(ps, uncached=uncached)
+        full_leak, full_msg = self._check_full_pool(ps, uncached=uncached + held_full)
         has_leak |= full_leak
         messages.append(full_msg)
 
+        held_swa = 0
         if ps.is_hybrid_swa:
-            swa_leak, swa_msg = self._check_swa_pool(ps)
+            held_swa = sum(kv_private_swa_tokens(req.kv, self.page_size) for req in held)
+            swa_leak, swa_msg = self._check_swa_pool(ps, uncached=held_swa)
             has_leak |= swa_leak
             messages.append(swa_msg)
 
+        held_mamba = 0
         if ps.is_hybrid_ssm and self.tree_cache.supports_mamba():
-            mamba_leak, mamba_msg = self._check_mamba_pool(ps)
+            held_mamba = sum(kv_mamba_slots(req.kv) for req in held)
+            mamba_leak, mamba_msg = self._check_mamba_pool(ps, held=held_mamba)
             has_leak |= mamba_leak
             messages.append(mamba_msg)
 
+        if held:
+            messages.append(
+                f"[held] reqs={len(held)}, full_tokens={held_full}, "
+                f"swa_tokens={held_swa}, mamba_slots={held_mamba}"
+            )
         return has_leak, messages
 
     def _check_request_lists(self, batch: ScheduleBatch) -> None:

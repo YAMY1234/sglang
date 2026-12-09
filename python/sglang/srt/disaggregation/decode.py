@@ -93,6 +93,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+    kv_private_tokens,
+)
+from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_swa_tokens,
     kv_private_tokens,
 )
@@ -3621,6 +3624,27 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def num_pending_deferred_releases(self) -> int:
         return len(self._deferred_releases)
+
+    def idle_held_reqs(self) -> List[Req]:
+        return [decode_req.req for decode_req, *_ in self._deferred_releases.items()]
+
+    def skips_idle_pool_checks(self) -> bool:
+        """Without the quarantine a hold ends by the timeout and the idle pool
+        checks skip it; with it a hold can last, so they count its pages."""
+        return (
+            self.has_pending_deferred_releases()
+            and not self.enable_deferred_kv_quarantine
+        )
+
+    def num_quarantined_kv_pages(self, page_size: int) -> int:
+        if not self._quarantined_rooms:
+            return 0
+        return sum(
+            -(-kv_private_tokens(decode_req.req.kv, page_size) // page_size)
+            for decode_req, *_ in self._deferred_releases.items()
+            if decode_req.req.bootstrap_room in self._quarantined_rooms
+            and decode_req.req.kv.holds_kv
+        )
 
     def _observe_deferred_kv_release(
         self, duration_seconds: float, outcome: str

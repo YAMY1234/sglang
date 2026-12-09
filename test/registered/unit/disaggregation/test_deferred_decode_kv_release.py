@@ -861,6 +861,23 @@ class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
             q.resolve_deferred_releases()
         self.assertEqual(free, [8])
 
+    def test_idle_checks_count_quarantined_pages_instead_of_skipping(self):
+        mgr = _make_manager()
+        q = self._quarantining_queue()
+        dreq, _ = self._hold(q, mgr, room=950, idx=3)
+        dreq.req.kv = SimpleNamespace(
+            holds_kv=True, kv_allocated_len=40, cache_protected_len=16
+        )
+        self.assertFalse(q.skips_idle_pool_checks())
+        self.assertEqual(q.idle_held_reqs(), [dreq.req])
+        self.assertEqual(q.num_quarantined_kv_pages(16), 0)  # within the timeout
+        with patch.object(decode_mod.time, "monotonic", return_value=41.0):
+            q.resolve_deferred_releases()
+        self.assertEqual(q.num_quarantined_kv_pages(16), 2)
+        # Without the quarantine a hold ends by the timeout: skipped as before.
+        q.enable_deferred_kv_quarantine = False
+        self.assertTrue(q.skips_idle_pool_checks())
+
     def test_receiver_records_the_failure_count_when_it_connects(self):
         mgr = self._lossy_manager()
         mgr.defer_decode_allocation = False

@@ -275,11 +275,13 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
         queue.queue = []
         queue._deferred_releases = [object(), object(), object()]
+        queue._quarantined_rooms = set()
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
         reporter.scheduler = SimpleNamespace(
             enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
             disagg_decode_transfer_queue=queue,
+            page_size=1,
             disagg_decode_prealloc_queue=SimpleNamespace(
                 queue=[], pre_allocated_token_counts=lambda: (0, 0)
             ),
@@ -348,6 +350,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
         queue.queue = []
         queue._deferred_releases = [object(), object()]
+        queue._quarantined_rooms = set()
         batch = SimpleNamespace(
             reqs=[],
             seq_lens_cpu=None,
@@ -359,6 +362,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
             enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
             disagg_decode_transfer_queue=queue,
+            page_size=1,
             disagg_decode_prealloc_queue=SimpleNamespace(
                 queue=[],
                 retracted_queue=[],
