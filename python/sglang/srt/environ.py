@@ -850,6 +850,9 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Quarantine instead of the timeout for device destinations: an unacked hold
+    # is freed only by its drain ack, however long that takes.
+    SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_QUARANTINE = EnvBool(False)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)

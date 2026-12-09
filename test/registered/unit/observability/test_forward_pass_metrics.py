@@ -1022,6 +1022,7 @@ class TestIdleMetrics(CustomTestCase):
         self.scheduler = types.SimpleNamespace(
             running_batch=types.SimpleNamespace(reqs=[]),
             request_lists=lambda: {kind: [] for kind in ListKind},
+            page_size=1,
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
             pool_stats_observer=types.SimpleNamespace(
@@ -1049,7 +1050,9 @@ class TestIdleMetrics(CustomTestCase):
             queue=[], pre_allocated_token_counts=lambda: (0, 0)
         )
         self.scheduler.disagg_decode_transfer_queue = types.SimpleNamespace(
-            queue=[], num_pending_deferred_releases=lambda: 0
+            queue=[],
+            num_pending_deferred_releases=lambda: 0,
+            num_quarantined_kv_pages=lambda page_size: 0,
         )
         published = []
         self.scheduler.kv_events_publisher.emit_kv_metrics.side_effect = lambda: (
@@ -1142,6 +1145,7 @@ class TestIdleMetrics(CustomTestCase):
         self.scheduler.disagg_decode_transfer_queue = types.SimpleNamespace(
             queue=decode_queue(ListKind.PD_RECEIVING, [*host_reqs, device_req]),
             num_pending_deferred_releases=lambda: 0,
+            num_quarantined_kv_pages=lambda page_size: 0,
         )
         for _ in host_reqs:
             collector.increment_decode_host_receive_reqs()

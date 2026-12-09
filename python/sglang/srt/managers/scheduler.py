@@ -2822,14 +2822,20 @@ class Scheduler(
             ),
             get_pp_mbs=lambda: self.mbs if get_parallel().pp_size > 1 else (),
             # Hisparse pool counters diverge during host backup (see the
-            # _get_swa_token_info clamp), and pending deferred KV releases hold
-            # pages out of the allocator by design.
+            # _get_swa_token_info clamp). Pending deferred KV releases hold
+            # pages out of the allocator by design: skipped until their timeout,
+            # counted as held when the quarantine can keep them longer.
             get_skip_idle_pool_checks=lambda: (
                 self.enable_hisparse
                 or (
                     self.disaggregation_mode == DisaggregationMode.DECODE
-                    and self.disagg_decode_transfer_queue.has_pending_deferred_releases()
+                    and self.disagg_decode_transfer_queue.skips_idle_pool_checks()
                 )
+            ),
+            get_idle_held_reqs=lambda: (
+                self.disagg_decode_transfer_queue.idle_held_reqs()
+                if self.disaggregation_mode == DisaggregationMode.DECODE
+                else ()
             ),
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )

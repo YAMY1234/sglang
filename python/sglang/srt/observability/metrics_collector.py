@@ -141,6 +141,7 @@ class SchedulerStats:
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_deferred_kv_release_reqs: int = 0
+    num_decode_quarantined_kv_pages: int = 0
     kv_transfer_speed_gb_s: float = 0.0
     kv_transfer_latency_ms: float = 0.0
     pending_prealloc_token_usage: float = 0.0
@@ -624,6 +625,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation=(
                 "The number of failed decode requests whose KV allocations are "
                 "held pending transfer drain acknowledgement or timeout."
+            ),
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.num_decode_quarantined_kv_pages = Gauge(
+            name="sglang:num_decode_quarantined_kv_pages",
+            documentation=(
+                "KV pages of failed decode requests still held past the release "
+                "timeout, until the drain acknowledgement arrives."
             ),
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
@@ -1711,6 +1721,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self._log_gauge(
             self.num_decode_deferred_kv_release_reqs,
             stats.num_decode_deferred_kv_release_reqs,
+        )
+        self._log_gauge(
+            self.num_decode_quarantined_kv_pages,
+            stats.num_decode_quarantined_kv_pages,
         )
         self._log_gauge(
             self.pending_prealloc_token_usage, stats.pending_prealloc_token_usage
