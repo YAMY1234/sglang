@@ -1428,6 +1428,10 @@ class SchedulerMetricsReporter:
             self.stats.num_prefill_inflight_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_SENDING], priority_enabled
             )
+            linker = self.scheduler.pp_admit_linker
+            self.stats.num_prefill_quarantined_kv_pages = (
+                0 if linker is None else linker.pp_quarantined_pages()
+            )
 
     def _update_decode_queue_stats(self, priority_enabled: bool) -> None:
         transfer_queue = self.scheduler.disagg_decode_transfer_queue.queue

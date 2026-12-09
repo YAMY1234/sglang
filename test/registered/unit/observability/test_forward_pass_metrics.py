@@ -1054,6 +1054,7 @@ class TestIdleMetrics(CustomTestCase):
             num_pending_deferred_releases=lambda: 0,
             num_quarantined_kv_pages=lambda page_size: 0,
         )
+        self.scheduler.pp_admit_linker = None  # prefill: no PP leader admit
         published = []
         self.scheduler.kv_events_publisher.emit_kv_metrics.side_effect = lambda: (
             published.append(

@@ -1701,6 +1701,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         if not (
             self.arrivals
             or self.chunked_req is not None
+            or len(self.waiting_queue)
             or any(mb is not None for mb in self.mbs)
         ):
             raise _StopLoop
@@ -1714,13 +1715,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             SamplingParams(max_new_tokens=1),
             bootstrap_host="10.0.0.1",
         )
-        self.req_to_token_pool.alloc([req])
-        req.init_next_round_input(tree_cache=self.tree_cache)
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(0, req.prefix_len)),
-            self.tree_cache.path_device_indices(req.last_node),
-        )
-        req.lock = self.tree_cache.lock(req.last_node)
+        self._place(req)
         req.metadata_buffer_index = 0
         req.pending_bootstrap = rid in self.bootstrapped_at
         sender = req.disagg_kv_sender = object.__new__(CommonKVSender)
@@ -1737,6 +1732,16 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         sender._record_transfer_indices = Mock()
         return req
 
+    def _place(self, req):
+        """A row holding the request's match against the real tree, and a lock."""
+        self.req_to_token_pool.alloc([req])
+        req.init_next_round_input(tree_cache=self.tree_cache)
+        self.req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, req.prefix_len)),
+            self.tree_cache.path_device_indices(req.last_node),
+        )
+        req.lock = self.tree_cache.lock(req.last_node)
+
     def finalize_bootstrap(self, req):
         req.pending_bootstrap = False
         return True
@@ -1747,6 +1752,11 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         req = self.chunked_req
         if req is not None:
             req.init_next_round_input()
+        elif len(self.waiting_queue):
+            # A requeued request goes first, matched again.
+            req = next(iter(self.waiting_queue))
+            self.waiting_queue.leave([req])
+            self._place(req)
         elif self.arrivals and min(self.arrivals) <= self.iteration:
             req = self._admit(*self.arrivals.pop(min(self.arrivals)))
         else:
@@ -1827,7 +1837,15 @@ class _ProvisionalPPPrefillStage(_PPPrefillStage):
             pp_confirmed_sends=[],
             pp_admit_deferred_sends=0,
             private_load_indices={},
+            pp_retracts=[],
+            pp_retracting=lambda req: False,
         )
+
+        def take_retracts():
+            reqs, linker.pp_retracts = linker.pp_retracts, []
+            return reqs
+
+        linker.pp_take_retracts = take_retracts
         for name in ("pp_defer_send", "pp_take_confirmed_sends", "_pp_drop_handoff"):
             method = getattr(UnifiedCacheLinkerWrapper, name)
             setattr(linker, name, MethodType(method, linker))
@@ -1858,6 +1876,51 @@ class _ProvisionalPPPrefillStage(_PPPrefillStage):
     def add_transfer_request(self, room, kv_indices, *args, **kwargs):
         self.sent_in += [(room, slot, self.iteration) for slot in kv_indices.tolist()]
         super().add_transfer_request(room, kv_indices, *args, **kwargs)
+
+
+class _RetractingPPPrefillStage(_ProvisionalPPPrefillStage):
+    """_ProvisionalPPPrefillStage where stage 0 retracts the read of each rid
+    in ``retract_at`` in that iteration's decision step (round E) instead of
+    confirming it. The real pp_admit_requeue_retracted requeues the request;
+    admitted again from the waiting queue it holds no read."""
+
+    def __init__(self, arrivals, retract_at, **kwargs):
+        super().__init__(arrivals, dict.fromkeys(retract_at, 10**9), **kwargs)
+        self.retract_at = dict(retract_at)
+        self.processed_tokens_counter = 0
+        self.admitted = {}
+        self.held = {}  # handle -> request: retracted, not yet requeued
+        self.requeued_in = {}
+        self.linker.pp_retracting = lambda req: req.cache_request_handle in self.held
+
+    def ingest_requests(self, stop_at_pause=False, take_relay_extras=None):
+        if self.iteration >= 100:
+            raise _StopLoop  # a retracted request never requeued: the asserts say so
+        return super().ingest_requests(stop_at_pause, take_relay_extras)
+
+    def _admit(self, rid, input_ids):
+        req = self.admitted[rid] = super()._admit(rid, input_ids)
+        return req
+
+    def _pp_pd_get_prefill_transferred_ids(self):
+        for handle, rid in list(self.linker.pp_handoffs.items()):
+            if handle not in self.held and self.retract_at[rid] <= self.iteration:
+                # As the linker's _pp_retract: its deferred send is dropped.
+                self.held[handle] = req = self.admitted[rid]
+                self.linker.pp_deferred_sends.pop(handle, None)
+                self.linker.pp_retracts.append(req)
+        return {}
+
+    def pp_admit_requeue_retracted(self):
+        super().pp_admit_requeue_retracted()
+        for handle, req in list(self.held.items()):
+            if req.cache_request_handle != handle:
+                # Requeued: its row release gave the read back (on_release).
+                del self.held[handle], self.linker.pp_handoffs[handle]
+                self.requeued_in[req.rid] = (
+                    self.iteration,
+                    self.chunked_req is req or req in self.prefill_launched_reqs,
+                )
 
 
 class TestPPResultSend(CustomTestCase):
@@ -1961,6 +2024,57 @@ class TestPPResultSend(CustomTestCase):
                 # A confirm before the request's first send defers nothing.
                 if confirm > min(it for _, _, it in before.sent_in):
                     assert after.linker.pp_admit_deferred_sends > 0
+                assert not after.linker.pp_deferred_sends
+                assert [
+                    (rid, writer, ordered_after)
+                    for rid, _, writer, ordered_after, _ in after.reads
+                    if writer > ordered_after
+                ] == []
+
+    def test_retracted_request_is_requeued_once_its_steps_are_in_and_sent_only_after(
+        self,
+    ):
+        """L17 F3 (frev's retract probe): stage 0 retracts a provisional
+        request's read in round E. The real loop drops the results of its steps
+        still in flight, a chunked one gives up its slot at once, and it is
+        requeued, keeping its bootstrap, in the first iteration with no step of
+        it in flight; nothing of it was sent before. Admitted again with no
+        read, it sends as many slots as without leader admit, each once, behind
+        the forwards that wrote them. A chunked request and a whole one, PP2-4,
+        retracted in iteration 1, 3 or 6."""
+        topology = dict(
+            pp_size=0,
+            page_size=1,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_decode_allocation_policy="prefill_complete",
+        )
+        arrivals = {
+            0: ("chunked", list(range(1, 29))),
+            1: ("whole", list(range(40, 48))),
+        }
+        for pp_size, at in itertools.product((2, 3, 4), (1, 3, 6)):
+            with self.subTest(pp_size=pp_size, retract=at):
+                topology["pp_size"] = pp_size
+                kwargs = dict(chunk_tokens=12, read_done_fastpath=False)
+                with published_topology(**topology):
+                    before = _ProvisionalPPPrefillStage(arrivals, {}, **kwargs)
+                    before.run()
+                with published_topology(**topology):
+                    after = _RetractingPPPrefillStage(
+                        arrivals, {"chunked": at, "whole": at}, **kwargs
+                    )
+                    after.run()
+                assert set(after.requeued_in) == {"chunked", "whole"}
+                for rid, (it, still_listed) in after.requeued_in.items():
+                    assert it >= at and not still_listed, (rid, it, still_listed)
+                    sent = [i for r, _, i in after.sent_in if r == rid]
+                    assert sent and min(sent) > it, (rid, it, sent)
+                count = Counter(rid for rid, _, _ in after.sent_in)
+                assert count == Counter(rid for rid, _, _ in before.sent_in)
+                sent = Counter((rid, slot) for rid, slot, _ in after.sent_in)
+                assert max(sent.values()) == 1, sent
+                assert not after.held and not after.linker.pp_handoffs
                 assert not after.linker.pp_deferred_sends
                 assert [
                     (rid, writer, ordered_after)

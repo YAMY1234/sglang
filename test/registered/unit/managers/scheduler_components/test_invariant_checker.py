@@ -325,6 +325,25 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             with self.assertRaisesRegex(StateCheckError, "memory leak"):
                 checker.run(CheckPhase.FLUSH)
 
+    def test_full_pool_check_counts_held_kv_slots_as_their_own_term(self):
+        # L17 F3: a PP leader-admit read discarded before its confirm keeps its
+        # KV slots outside any request and the tree until every stage's read
+        # is quiet, with no time bound: the idle and busy checks count them.
+        checker = self._make_checker()
+        self._allocate(self.PAGE_SIZE)  # The read's slots: no request or tree.
+        checker.get_held_kv_slots = lambda: self.PAGE_SIZE
+        leak, msg = checker._check_full_pool(
+            checker.pool_stats_observer.get_pool_stats()
+        )
+        self.assertFalse(leak, msg)
+        self.assertIn(f"[held] kv_slots={self.PAGE_SIZE}", msg)
+        with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):
+            checker.run(CheckPhase.FLUSH)
+
+            checker.get_held_kv_slots = lambda: 0
+            with self.assertRaisesRegex(StateCheckError, "memory leak"):
+                checker.run(CheckPhase.FLUSH)
+
     def test_flush_check_catches_a_leak(self):
         checker = self._make_checker()
         with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):

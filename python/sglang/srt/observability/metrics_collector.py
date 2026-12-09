@@ -137,6 +137,7 @@ class SchedulerStats:
     # PD disaggregation
     num_prefill_bootstrap_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_prefill_inflight_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    num_prefill_quarantined_kv_pages: int = 0
     num_decode_prealloc_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
@@ -589,6 +590,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_prefill_inflight_queue_reqs = Gauge(
             name="sglang:num_prefill_inflight_queue_reqs",
             documentation="The number of requests in the prefill inflight queue.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.num_prefill_quarantined_kv_pages = Gauge(
+            name="sglang:num_prefill_quarantined_kv_pages",
+            documentation=(
+                "KV pages of retracted or released PP leader-admit reads held past "
+                "their deadline, until every stage's read is quiet."
+            ),
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
@@ -1707,6 +1717,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self._log_gauge_queue_count(
             self.num_prefill_inflight_queue_reqs, stats.num_prefill_inflight_queue_reqs
+        )
+        self._log_gauge(
+            self.num_prefill_quarantined_kv_pages,
+            stats.num_prefill_quarantined_kv_pages,
         )
         self._log_gauge_queue_count(
             self.num_decode_prealloc_queue_reqs, stats.num_decode_prealloc_queue_reqs

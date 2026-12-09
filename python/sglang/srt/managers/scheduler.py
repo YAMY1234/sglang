@@ -2837,6 +2837,11 @@ class Scheduler(
                 if self.disaggregation_mode == DisaggregationMode.DECODE
                 else ()
             ),
+            get_held_kv_slots=lambda: (
+                0
+                if self.pp_admit_linker is None
+                else self.pp_admit_linker.pp_held_kv_slots()
+            ),
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
 

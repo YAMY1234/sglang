@@ -436,6 +436,8 @@ class SchedulerPPMixin:
                     # Confirmed in this round: the last KV sends they deferred.
                     for req in self.pp_admit_linker.pp_take_confirmed_sends():
                         self.send_kv_chunk(req, last_chunk=True)
+                    # Retracted in this round, or still with a step in flight.
+                    self.pp_admit_requeue_retracted()
                 self._pp_commit_comm_work(send_transfer_work)
                 tmbs[mb_id] = transferred_rids
 

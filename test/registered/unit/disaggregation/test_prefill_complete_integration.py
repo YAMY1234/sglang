@@ -536,6 +536,7 @@ class TestAllocationIntegration(CustomTestCase):
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
             metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
             maybe_send_health_check_signal=Mock(),
+            pp_admit_linker=None,
         )
 
         SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill(

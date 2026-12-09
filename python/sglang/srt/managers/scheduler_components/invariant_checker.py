@@ -83,6 +83,10 @@ class SchedulerInvariantChecker:
     # (decode: failed transfers held for the drain ack, quarantined ones too).
     # The idle checks count them as their own term instead of skipping.
     get_idle_held_reqs: Callable[[], Iterable[Req]] = field(default=lambda: ())
+    # KV slots held outside any request and the tree by design (prefill: PP
+    # leader-admit reads discarded until every stage's read is quiet), counted
+    # as their own term by every full-pool check.
+    get_held_kv_slots: Callable[[], int] = field(default=lambda: 0)
     reporter: FailureReporter = field(default_factory=FailureReporter)
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
@@ -215,6 +219,7 @@ class SchedulerInvariantChecker:
             # Preserve the existing DCP-only accounting adjustment. DCP widens
             # allocator pages; its scheduler counters still use per-rank units.
             full_evictable_size = ceil_align(full_evictable_size, allocator.page_size)
+        held = self.get_held_kv_slots()
         leak, msg = self._check_pool_invariant(
             "full",
             full_available,
@@ -222,8 +227,10 @@ class SchedulerInvariantChecker:
             protected,
             session_held,
             total,
-            uncached,
+            uncached + held,
         )
+        if held:
+            msg += f", [held] kv_slots={held}"
         msg += class_watermark_msg
         if kv_shard_size > 1:
             # Partial active pages are already rounded in

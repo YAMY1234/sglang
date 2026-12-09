@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    CacheRequestOutcome,
     EvictParams,
     InitLoadBackParams,
     InsertParams,
@@ -545,10 +546,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]))
         )
 
-    def _assert_balanced(self, cache, allocator):
+    def _assert_balanced(self, cache, allocator, held=0):
         full = getattr(allocator, "full_attn_allocator", allocator)
         free = full.available_size()
-        assert free + cache.full_evictable_size() + cache.full_protected_size() == 32
+        evictable, protected = cache.full_evictable_size(), cache.full_protected_size()
+        assert free + evictable + protected + held == 32
         if ComponentType.SWA in cache.components:
             free = allocator.swa_attn_allocator.available_size()
             assert free + cache.swa_evictable_size() + cache.swa_protected_size() == 32
@@ -2038,7 +2040,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
                     with self._pp_rounds_seen() as seen:
                         published = self._pp_staggered(
-                            stages, 16, before_tick=before, after_tick=after, depth=depth
+                            stages,
+                            16,
+                            before_tick=before,
+                            after_tick=after,
+                            depth=depth,
                         )
                 assert published == admit, (case, published)
                 applied = [
@@ -2070,8 +2076,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         (ATRIUM_SGL_PP_ADMIT_FAILSTOP, never merged): a stage whose read is
         refused, or still running at its cap, when D's publish reaches it stops
         with a named error and counts it; stage 0 already published. Without
-        that switch leader admit refuses to run, since the retract and requeue
-        path is not in this build."""
+        that switch stage 0 retracts the admission instead (F3, the next
+        test)."""
         for outcome in ("refused", "running"):
             with self.subTest(outcome=outcome), self._clock(0.0) as clock:
                 stages = self._pp_leader_stages(2)
@@ -2088,9 +2094,124 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     self._pp_staggered(stages, 4, before_tick=before)
                 assert stages[0][0].linker.pp_leader_admits == 1
                 assert stages[1][0].linker.pp_admit_failstops == 1
-        stages = self._pp_leader_stages(2, failstop=False)
-        with self.assertRaisesRegex(RuntimeError, "pp_admit_failstop"):
-            self._pp_round(stages)
+
+    def test_pp_leader_admit_retracts_a_read_a_stage_did_not_land_and_frees_it_only_once_quiet(
+        self,
+    ):
+        """L17 F3: without the fail-stop, a stage whose read is refused, or
+        still running at its fence in D, sends stage 0 a notice with D's votes,
+        and stage 0 retracts the admission in E (where it would confirm it),
+        applied on every stage in the same round. Nothing entered any tree. A
+        request that took the read's pages goes to the scheduler to requeue
+        (pp_take_retracts), and its release frees only past them. A request
+        released in D, before the notice reaches stage 0, leaves nothing to
+        retract: the notice is not a stopped vote for its discard. The pages
+        stay held, with no time bound, until every stage's read is quiet: the
+        stall check skips them even 10 stall limits later, warns once past the
+        deadline and reports them (pp_quarantined_pages); they are the [held]
+        term of the pool balance, not protected (pp_held_kv_slots). Then every
+        stage frees them in one common round. PP2 and PP4, async depth 0 and 1."""
+
+        def in_tree(cache, req):
+            key = RadixKey(array("q", req.origin_input_ids[:6]))
+            return cache.match_prefix(MatchPrefixParams(key=key)).device_prefix_len
+
+        horizon, quiet = 10 * UnifiedCacheLinkerWrapper.PP_STALL_S, 20
+        for outcome, hold, pp_size, depth in product(
+            ("refused", "running"), ("waiting", "taken", "released"), (2, 4), (0, 1)
+        ):
+            taken = hold != "waiting"
+            with self.subTest(
+                outcome=outcome, hold=hold, pp_size=pp_size, depth=depth
+            ), self._clock(0.0) as clock:
+                stages = self._pp_leader_stages(pp_size, failstop=False)
+                for rank, (_, backend, _, _) in enumerate(stages):
+                    if rank < pp_size - 1:
+                        backend.prefetch_futures[-1].set_result(True)
+                    elif outcome == "refused":
+                        backend.prefetch_futures[-1].set_result(False)
+                stages[0][1].prefetch_futures[-1].pp_answer_relayed = lambda: True
+                late = stages[-1][1].prefetch_futures[-1]
+                admitted, requeued, free_at, held, as_held = set(), {}, {}, {}, {}
+
+                def before(tick):
+                    clock.now = tick * 0.1 if tick < quiet - 2 else horizon
+                    if tick == quiet and outcome == "running":
+                        late.set_result(True)
+
+                def after(tick):
+                    for rank, (cache, _, req, allocator) in enumerate(stages):
+                        if tick < rank:
+                            continue
+                        linker = cache.linker
+                        if taken and linker.pp_handoffs and rank not in admitted:
+                            admitted.add(rank)
+                            self._pp_admit_request(cache, req)
+                            if hold == "released":  # An abort, in D.
+                                cache.finish(
+                                    req.cache_request_handle, CacheRequestOutcome.ABORT
+                                )
+                                release_kv_cache(req, cache, checkpoint=False)
+                        for retracted in linker.pp_take_retracts():
+                            # As the scheduler requeues it (no step in flight).
+                            assert retracted is req
+                            requeued[rank] = tick - rank
+                            cache.finish(
+                                req.cache_request_handle, CacheRequestOutcome.ABORT
+                            )
+                            release_kv_cache(req, cache, checkpoint=False)
+                        if linker.pp_quarantined_pages():
+                            held.setdefault(rank, linker.pp_quarantined_pages())
+                        if linker.pp_held_kv_slots() and not req.kv.holds_kv:
+                            # The [held] term: out of protected, in balance.
+                            self._assert_balanced(
+                                cache, allocator, held=linker.pp_held_kv_slots()
+                            )
+                            as_held[rank] = linker.pp_held_kv_slots()
+                        if allocator.available_size() == 32:
+                            free_at.setdefault(rank, tick)
+                        assert in_tree(cache, req) == 0
+
+                with self._pp_rounds_seen() as seen:
+                    self._pp_staggered(
+                        stages, quiet + 12, before, after_tick=after, depth=depth
+                    )
+                reasons = [
+                    d[3]
+                    for stage, _, decided, _ in seen
+                    if stage == 0
+                    for d in decided.values()
+                ]
+                retracts = hold != "released"
+                assert reasons == ["landed", "retract"][: 1 + retracts], reasons
+                assert admitted == (set(range(pp_size)) if taken else set())
+                if hold == "taken":
+                    assert len(requeued) == pp_size, requeued
+                    assert len(set(requeued.values())) == 1, requeued
+                else:
+                    assert requeued == {}
+                # Freed in one common round: tick t frees stage k in its t - k.
+                assert len(free_at) == pp_size, free_at
+                assert len({t - k for k, t in free_at.items()}) == 1, free_at
+                if outcome == "running":
+                    assert min(free_at.values()) >= quiet, free_at
+                    assert held == dict.fromkeys(range(pp_size), 3), held
+                    slots = 3 * stages[0][0].page_size
+                    assert as_held == dict.fromkeys(range(pp_size), slots), as_held
+                else:
+                    assert max(free_at.values()) < quiet - 2, free_at
+                    assert held == {}
+                for rank, (cache, _, req, allocator) in enumerate(stages):
+                    linker = cache.linker
+                    assert linker.pp_admit_retracts == retracts
+                    assert linker.pp_admit_confirms == 0
+                    assert linker.pp_admit_failstops == 0
+                    assert linker.pp_admit_fence_fails == (rank == pp_size - 1)
+                    assert not linker.pp_provisional and not linker.pp_handoffs
+                    assert not linker.pp_replaced and not linker.prefetches
+                    assert not req.kv.holds_kv or not taken
+                    assert allocator.available_size() == 32
+                    self._assert_balanced(cache, allocator)
 
     def test_pp_leader_admit_discard_frees_slots_only_after_every_stage_stopped(self):
         """L17 F3 precondition, pp_leader_admit on: a discard still goes out at
@@ -2243,7 +2364,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                             if released:
                                 release_kv_cache(req, cache, checkpoint=True)
                                 assert in_tree(cache, req) == 0
-                                assert linker.prefetch_size(PoolName.KV) == 6
+                                # Discarded and held (F3), not protected.
+                                assert linker.prefetch_size(PoolName.KV) == 0
+                                assert linker.pp_held_kv_slots() == 6
                         if allocator.available_size() == 32:
                             free_at.setdefault(rank, tick - rank)
 

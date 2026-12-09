@@ -560,6 +560,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         send_kv_chunk=Mock(),
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),
+        pp_admit_linker=None,
     )
 
     scheduler.prefill_launched_reqs.join([req])

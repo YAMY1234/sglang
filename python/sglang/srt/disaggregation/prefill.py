@@ -697,8 +697,10 @@ class SchedulerDisaggregationPrefillMixin:
 
     # PP only: the newest forward launched when the loop round began.
     disagg_prefill_send_wait_event: Optional[object] = None
-    # PP only: the prefetch linker when leader admit is on (provisional sends).
+    # PP only: the prefetch linker when leader admit is on (provisional sends),
+    # and the requests whose read it retracted, until they are requeued.
     pp_admit_linker: Optional[object] = None
+    pp_admit_retracting: tuple = ()
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1201,6 +1203,13 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            if self.pp_admit_linker is not None and self.pp_admit_linker.pp_retracting(
+                req
+            ):
+                # Its read was retracted: the step is dropped, and the request is
+                # requeued once its last step is in (pp_admit_requeue_retracted).
+                advance_logprob_pt(i, req)
+                continue
             if req is not batch.chunked_req:
                 req.time_stats.set_prefill_finished_time()
 
@@ -2187,6 +2196,47 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
+
+    def pp_admit_requeue_retracted(self: Scheduler) -> None:
+        """PP leader admit, every stage in the same iteration: stage 0 retracted
+        the read these requests took (a stage's fence found it not landed).
+        Nothing of them left P: their KV sends were deferred and their
+        checkpoints held. A chunked one yields its slot now; each is requeued
+        once no step of it is in flight, keeping its bootstrap. Its release
+        frees only past the read's pages, which go back to the read."""
+        retracting = [
+            *self.pp_admit_retracting,
+            *self.pp_admit_linker.pp_take_retracts(),
+        ]
+        self.pp_admit_retracting = []
+        for req in retracting:
+            if self.chunked_req is req:
+                self.chunked_req = None
+                self.prefill_launched_reqs.join([req])
+            if req.inflight_steps:
+                self.pp_admit_retracting.append(req)
+                continue
+            self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+            req.reset_for_retract()
+            req.output_ids = array("q")
+            req.customized_info = None
+            req.start_send_idx = 0
+            self.clear_pending_chunk_send(req)
+            req.tmp_end_idx = -1
+            req.disagg_decode_prefix_len = 0
+            req.early_send_prefix_end = None
+            req.hidden_states_tensor = None
+            req.output_dsa_topk_indices = None
+            req.advance_cache_request_handle()
+            # A fresh lookup for the new attempt: it reads the prefix again.
+            req.storage_prefetch_retry_attempts = 0
+            req.storage_prefetch_last_match_len = None
+            req.time_stats.set_wait_queue_entry_time()
+            req.arrival_processed_tokens = self.processed_tokens_counter
+            self.prefill_launched_reqs.leave([req])
+            self.disagg_prefill_transfer_queue.leave([req])
+            self.waiting_queue.prepend([req])
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req, src: ReqList) -> None:
         """Release KV cache and requeue an optimistic prefill request out of `src`."""
