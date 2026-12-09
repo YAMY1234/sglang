@@ -1630,8 +1630,18 @@ class SchedulerDisaggregationPrefillMixin:
         concluded failed through the transfer consensus, so every stage releases
         it at the same release consensus (another stage's load may have landed
         and its KV gone out); its failed sender polls Failed until then."""
-        if get_parallel().pp_size == 1 or req.pending_bootstrap:
+        if get_parallel().pp_size == 1:
             return False
+        if not req.pending_bootstrap:
+            self._pp_fail_load_sender(req)
+        elif get_disagg().disaggregation_decode_allocation_policy == "prefill_complete":
+            # Parked like on the other stages, so the bootstrap poll stays
+            # aligned; its sender fails once decode has bootstrapped.
+            req.disagg_kv_sender.mark_prefill_complete()
+        move([req], self.prefill_launched_reqs, self.disagg_prefill_transfer_queue)
+        return True
+
+    def _pp_fail_load_sender(self: Scheduler, req: Req) -> None:
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
         self.clear_pending_chunk_send(req)
@@ -1645,8 +1655,6 @@ class SchedulerDisaggregationPrefillMixin:
             )
         else:
             sender.abort()
-        move([req], self.prefill_launched_reqs, self.disagg_prefill_transfer_queue)
-        return True
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
@@ -1792,7 +1800,11 @@ class SchedulerDisaggregationPrefillMixin:
         failed_rids = set()
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                self.send_kv_chunk(req, last_chunk=True)
+                if req.discard_output_reason is None:
+                    self.send_kv_chunk(req, last_chunk=True)
+                else:
+                    # Its KV load failed on this stage: fail it to decode now.
+                    self._pp_fail_load_sender(req)
             elif poll == KVPoll.Failed:
                 failed_rids.add(req.rid)
         if failed_rids:
