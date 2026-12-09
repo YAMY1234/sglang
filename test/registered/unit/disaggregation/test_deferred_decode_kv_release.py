@@ -866,6 +866,11 @@ class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
         mgr.defer_decode_allocation = False
         mgr.prefill_response_tracker = {}
         mgr.addr_to_rooms_tracker = defaultdict(set)
+        mgr._deferred_ack_targets = {}
+        mgr._deferred_ack_poisoned_rooms = set()
+        mgr._staging_outstanding = {}
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {}
         self.assertEqual(
             _BareReceiver(mgr, PREFILL_ADDR, 902).prefill_failure_epoch, 0
         )

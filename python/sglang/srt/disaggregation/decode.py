@@ -36,6 +36,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
 )
 
@@ -3061,6 +3062,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.deferred_kv_release_timeout = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
         )
+        self.enable_deferred_kv_quarantine = (
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_QUARANTINE.get()
+        )
+        # Rooms held past the timeout under the quarantine, logged once each.
+        self._quarantined_rooms: Set[int] = set()
         # Aborted-mid-transfer requests whose KV pages/slot are held until drained
         # or timed out. Entries:
         # (decode_req, start_time, deadline, metadata_idx, required_acks).
@@ -3625,35 +3631,55 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome=outcome,
             )
 
+    @staticmethod
+    def _prefill_lost(receiver) -> bool:
+        return (
+            receiver.kv_mgr.prefill_failure_count(receiver.bootstrap_addr)
+            > receiver.prefill_failure_epoch
+        )
+
     def resolve_deferred_releases(self) -> None:
-        """Release drained transfers; device destinations may also time out."""
+        """Release drained transfers. Device destinations may also time out or,
+        under the quarantine, wait for the ack or for their prefill to die."""
         if not self._deferred_releases:
             return
         now = time.monotonic()
-        drained = []
-        ready = []
+        outcomes = []
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
+            room = decode_req.req.bootstrap_room
+            receiver = decode_req.kv_receiver
             if self._is_host_destination(decode_req):
                 # A timeout cannot prove that a remote write has stopped.
-                is_drained = decode_req.kv_receiver.is_abort_release_safe()
-                is_ready = is_drained
+                outcome = "drained" if receiver.is_abort_release_safe() else None
+            elif receiver.kv_mgr.is_abort_release_safe(room, required_acks):
+                outcome = "drained"
+            elif not self.enable_deferred_kv_quarantine:
+                outcome = "timeout" if now >= deadline else None
+            elif self._prefill_lost(receiver):
+                outcome = "prefill_lost"
             else:
-                is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
-                    decode_req.req.bootstrap_room, required_acks
-                )
-                is_ready = is_drained or now >= deadline
-            drained.append(is_drained)
-            ready.append(is_ready)
-        # Acks and deadlines are rank-local. Releasing only on some ranks would
-        # diverge admission and the sizes of subsequent polling collectives.
-        # Entries are appended from agreed holds, so every rank reduces the same
-        # list in the same order.
+                outcome = None
+                if now >= deadline and room not in self._quarantined_rooms:
+                    self._quarantined_rooms.add(room)
+                    logger.warning(
+                        f"Deferred KV release for room {room} timed out after "
+                        f"{self.deferred_kv_release_timeout}s without a full drain "
+                        f"ack from prefill; quarantined until the ack arrives or "
+                        f"prefill {receiver.bootstrap_addr} is judged dead."
+                    )
+            outcomes.append(outcome)
+        # Acks, deadlines and failures are rank-local. Releasing only on some
+        # ranks would diverge admission and the sizes of subsequent polling
+        # collectives. Entries are appended from agreed holds, so every rank
+        # reduces the same list in the same order.
         ready = all_reduce_flags(
-            flags=ready, group=self.gloo_group, op=torch.distributed.ReduceOp.MIN
+            flags=[outcome is not None for outcome in outcomes],
+            group=self.gloo_group,
+            op=torch.distributed.ReduceOp.MIN,
         )
         to_release = []
-        for entry, is_ready, is_drained in zip(releases, ready, drained):
+        for entry, is_ready, outcome in zip(releases, ready, outcomes):
             decode_req, start_time, _, idx, _ = entry
             if is_ready:
                 to_release.append(
@@ -3662,20 +3688,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         start_time,
                         idx,
                         decode_req.req.bootstrap_room,
-                        is_drained,
+                        outcome,
                     )
                 )
         # Drop the released entries before releasing so a _do_release exception
         # can't leave one in the list (double-free / None receiver on retry).
         self._deferred_releases.leave([decode_req.req for decode_req, *_ in to_release])
-        for decode_req, start_time, idx, room, drained in to_release:
-            if not drained:
+        for decode_req, start_time, idx, room, outcome in to_release:
+            if outcome == "timeout":
                 logger.warning(
                     f"Deferred KV release for room {room} timed out after "
                     f"{self.deferred_kv_release_timeout}s without a full drain "
                     f"ack from prefill; releasing anyway."
                 )
-            outcome = "drained" if drained else "timeout"
+            elif outcome == "prefill_lost":
+                logger.warning(
+                    f"Deferred KV release for room {room}: prefill "
+                    f"{decode_req.kv_receiver.bootstrap_addr} was judged dead; "
+                    f"releasing."
+                )
+            self._quarantined_rooms.discard(room)
             try:
                 self._do_release(decode_req, idx)
             except Exception:
@@ -3692,6 +3724,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.queue.clear()
         # Pool is being torn down; drop held entries without per-request release.
         self._deferred_releases.clear()
+        self._quarantined_rooms.clear()
 
     def resume_memory_occupation(self):
         """Queues are already cleared on release; new transfers can be accepted."""
