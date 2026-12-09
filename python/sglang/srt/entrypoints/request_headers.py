@@ -19,6 +19,20 @@ _HEADER_OVERRIDES = {
 }
 
 
+# Dynamo frontend session headers (as aiperf sends them) -> GenerateReqInput fields
+_DYNAMO_SESSION_HEADERS = {
+    "x-dynamo-session-id": "session_id",
+    "x-dynamo-parent-session-id": "parent_session_id",
+}
+
+
+def apply_dynamo_session_headers(obj, headers) -> None:
+    for header, attr in _DYNAMO_SESSION_HEADERS.items():
+        value = headers.get(header)
+        if value and getattr(obj, attr, None) is None:
+            setattr(obj, attr, value)
+
+
 def apply_header_overrides(obj, headers) -> None:
     """Override request based on header values. Fail the request when any override has issues."""
     for header, (attr, cast) in _HEADER_OVERRIDES.items():

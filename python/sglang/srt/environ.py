@@ -386,6 +386,11 @@ class Envs:
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
+    # ctx-only benchmark (prefill + fake KV transfer, client straight at the HTTP server):
+    # let fake-bootstrap requests enter the prefix tree, and map the Dynamo session
+    # headers to session_id / parent_session_id as the Dynamo frontend does.
+    SGLANG_CTXONLY_FAKE_BOOTSTRAP_CACHE = EnvBool(False)
+    SGLANG_CTXONLY_DYNAMO_SESSION_HEADERS = EnvBool(False)
     DISABLE_OPENAPI_DOC = EnvBool(False)
     SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is

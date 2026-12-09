@@ -1417,10 +1417,11 @@ class Req(ReqDllmMixin):
         # and consumed in the decode transfer commit; never plumbed to prefill.
         self.pd_rebootstrap_forced_output_id: Optional[int] = None
         # Override embeds give KV that the token ids alone do not determine.
+        # Fake-bootstrap requests stay out of the tree unless a ctx-only bench needs their reuse.
         self.skip_radix_cache_insert = (
             bootstrap_host == FAKE_BOOTSTRAP_HOST
-            or positional_embed_overrides is not None
-        )
+            and not envs.SGLANG_CTXONLY_FAKE_BOOTSTRAP_CACHE.get()
+        ) or positional_embed_overrides is not None
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
