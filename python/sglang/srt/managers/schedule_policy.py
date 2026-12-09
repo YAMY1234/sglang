@@ -24,6 +24,7 @@ from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
 logger = logging.getLogger(__name__)
+_LBT = __import__("os").environ.get("ATRIUM_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -2245,6 +2246,7 @@ class PrefillAdder:
                         )
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
+                    _lbt_t0 = __import__("time").perf_counter() if _LBT else 0.0
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -2253,6 +2255,9 @@ class PrefillAdder:
                                 req=req,
                             )
                         )
+                    if _LBT:
+                        logger.info("[LBT] req rid=%s promised=%d loaded=%s call_ms=%.3f", req.rid, promised_host_hit,
+                                    None if loaded is None else loaded[0], (__import__("time").perf_counter() - _lbt_t0) * 1e3)
                 if loaded is None:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded

@@ -57,6 +57,7 @@ from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
+_LBT = __import__("os").environ.get("ATRIUM_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
 
 device_module = get_device_module()
 
@@ -1263,6 +1264,9 @@ class HiCacheController:
         self.load_queue.clear()
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
+        if _LBT:
+            lbt_launch = device_module.Event(enable_timing=True)
+            lbt_launch.record()
 
         if self.load_fence_stream is not None:
             # in overlap scheduling, reclaimed pages might still be written by the forward thread
@@ -1289,6 +1293,9 @@ class HiCacheController:
             # The submitted copy now orders moves of the rows it loads into.
             self.kv_storage.end_load_reservations()
 
+        if _LBT:
+            self.lbt_pending = (lbt_launch, completion.start_event, completion.finish_event,
+                                completion.timing_enabled, len(op.device_indices), self._transfer_num_bytes(op))
         self.ack_load_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,

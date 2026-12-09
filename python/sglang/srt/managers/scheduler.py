@@ -458,6 +458,25 @@ else:
 
 
 logger = logging.getLogger(__name__)
+_LBT = __import__("os").environ.get("ATRIUM_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
+_lbt_q = deque()
+
+
+def _lbt_poll():
+    """Log finished [LBT] batch records in order; query() only, no host sync."""
+    while _lbt_q:
+        meta, ev0, ev1, load = _lbt_q[0]
+        if not ev1.query() or (load is not None and not load[2].query()):
+            return
+        _lbt_q.popleft()
+        line = "[LBT] batch fwd_ms=%.3f %s" % (ev0.elapsed_time(ev1), meta)
+        if load is not None:
+            launch, a0, a1, timed, ntok, nbytes = load
+            line += " lb_tok=%d lb_bytes=%d lb_wall_ms=%.3f lb_fin_after_fwd0_ms=%.3f" % (
+                ntok, nbytes, launch.elapsed_time(a1), ev0.elapsed_time(a1))
+            if timed:
+                line += " lb_copy_ms=%.3f" % a0.elapsed_time(a1)
+        logger.info(line)
 
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
@@ -5205,6 +5224,14 @@ class Scheduler(
             new_batch.hicache_consumer_index = (
                 self.tree_cache.ready_to_load_host_cache()
             )
+            if _LBT:
+                _cc = getattr(self.tree_cache, "cache_controller", None)
+                new_batch._lbt_load = getattr(_cc, "lbt_pending", None) if new_batch.hicache_consumer_index >= 0 else None
+                if _cc is not None:
+                    _cc.lbt_pending = None
+                new_batch._lbt_meta = "n_req=%d host_loaded=%d prefix=%d rids=%s" % (
+                    len(can_run_list), sum(r.host_loaded_length for r in can_run_list),
+                    sum(r.prefix_len for r in can_run_list), ",".join(r.rid for r in can_run_list))
 
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
@@ -5685,6 +5712,11 @@ class Scheduler(
 
                 with self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
+                    _lbt_ev0 = None
+                    if _LBT and getattr(batch, "_lbt_meta", None) is not None:
+                        _lbt_poll()
+                        _lbt_ev0 = self.device_module.Event(enable_timing=True)
+                        _lbt_ev0.record()
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
                         # fences the gather, no host sync / event wait needed.
@@ -5716,6 +5748,11 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        if _lbt_ev0 is not None:
+                            _lbt_ev1 = self.device_module.Event(enable_timing=True)
+                            _lbt_ev1.record()
+                            _lbt_q.append(("new_tok=%d %s" % (batch.extend_num_tokens, batch._lbt_meta), _lbt_ev0, _lbt_ev1, batch._lbt_load))
+                            batch._lbt_meta = None
                         # Deferred decode graph I/O owns this step's relay.
                         if batch.spec_algorithm.is_none() and not input_ids_from_graph:
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
