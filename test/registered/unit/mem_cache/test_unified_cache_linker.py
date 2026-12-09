@@ -2045,7 +2045,12 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     [(n, decided) for s, n, decided, _ in seen if s == rank and decided]
                     for rank in range(pp_size)
                 ]
-                assert len(applied[0]) == 1 and applied == [applied[0]] * pp_size
+                # Its publish in D, then stage 0's confirm (F2), alike everywhere.
+                assert [
+                    [reason for _, _, _, reason, *_ in decided.values()]
+                    for _, decided in applied[0]
+                ] == [["landed"], ["confirmed"]]
+                assert applied == [applied[0]] * pp_size
                 assert [votes for *_, votes in seen if votes] == []
                 linkers = [cache.linker for cache, *_ in stages]
                 assert [linker.pp_admit_fence_waits for linker in linkers] == [
@@ -2105,6 +2110,171 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             assert allocator.available_size() == 32
             assert not cache.linker.prefetches
             self._assert_balanced(cache, allocator)
+
+    @staticmethod
+    def _pp_admit_request(cache, req):
+        """As admission does, for the request of a provisional read: match with
+        the request (the linker reports the read's pages as its tail), a row
+        holding the matched prefix (allocation takes the tail), a lock on the
+        match."""
+        tokens = array("q", req.origin_input_ids[:6])
+        result = cache.match_prefix(MatchPrefixParams(key=RadixKey(tokens), req=req))
+        req.prefix_len = result.device_prefix_len
+        req.last_node = result.last_device_node
+        req.kv.protect_prefix(result.cache_protected_len)
+        cache.req_to_token_pool.alloc([req])
+        prefix = cache.prefix_device_indices(req)
+        cache.req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, len(prefix))), prefix
+        )
+        req.origin_input_ids, req.output_ids = tokens, array("q")
+        req.full_untruncated_fill_ids = array("q", tokens)
+        req.extend_end = len(tokens)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = len(prefix)
+        req.lock = cache.lock(req.last_node)
+        return result
+
+    def _pp_landed_leader_stages(self, pp_size):
+        """Leader-admit stages whose reads all landed, with the pin answer
+        relayed: stage 0 admits in its first round."""
+        stages = self._pp_leader_stages(pp_size)
+        for _, backend, _, _ in stages:
+            backend.prefetch_futures[-1].set_result(True)
+        stages[0][1].prefetch_futures[-1].pp_answer_relayed = lambda: True
+        return stages
+
+    def test_pp_leader_admit_keeps_a_read_out_of_the_tree_until_stage_0_confirms_it(
+        self,
+    ):
+        """L17 F2: under leader admit an admission of round D is provisional on
+        every stage until stage 0 confirms it in round E = D + pp_size + depth,
+        the first round after the release ring brought back round D (every
+        stage's notice for D is in by then). Until E the read's pages are in no
+        stage's tree (another request matches nothing there) and only its own
+        request matches them, as a tail it owns past the tree's prefix; from E
+        on they are in the tree. Every stage applies the confirm in the same
+        round. PP2-4, async depth 0 and 1, on the real loop's cadence and
+        release step."""
+        for pp_size, depth in product((2, 3, 4), (0, 1)):
+            with self.subTest(pp_size=pp_size, depth=depth):
+                stages = self._pp_landed_leader_stages(pp_size)
+                seen_by = {}
+
+                def after(tick):
+                    for rank, (cache, _, req, _) in enumerate(stages):
+                        if tick < rank:
+                            continue
+                        own = cache.match_prefix(
+                            MatchPrefixParams(
+                                key=RadixKey(array("q", req.origin_input_ids[:6])),
+                                req=req,
+                            )
+                        )
+                        seen_by[rank, tick - rank] = (
+                            self._match(cache, req).device_prefix_len,
+                            own.device_prefix_len,
+                            own.cache_protected_len,
+                        )
+
+                with self._pp_rounds_seen() as seen:
+                    self._pp_staggered(stages, 14, after_tick=after, depth=depth)
+                rounds = [
+                    [
+                        (number, [d[3] for d in decided.values()])
+                        for stage, number, decided, _ in seen
+                        if stage == rank and decided
+                    ]
+                    for rank in range(pp_size)
+                ]
+                (admit, first), (confirm, second) = rounds[0]
+                assert (first, second) == (["landed"], ["confirmed"])
+                assert rounds == [rounds[0]] * pp_size
+                assert confirm - admit == pp_size + depth, (admit, confirm)
+                for (rank, iteration), got in seen_by.items():
+                    number = iteration + 1  # stage 0's round in that iteration
+                    want = (
+                        (0, 0, None)
+                        if number < admit
+                        else (0, 6, 0)
+                        if number < confirm
+                        else (6, 6, None)
+                    )
+                    assert got == want, (rank, iteration, got, want)
+                for cache, _, req, allocator in stages:
+                    assert cache.linker.pp_admit_confirms == 1
+                    assert not cache.linker.pp_provisional
+                    assert not cache.linker.pp_handoffs
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator)
+
+    def test_pp_leader_admit_request_owns_the_read_and_inserts_it_after_the_confirm(
+        self,
+    ):
+        """L17 F2: a request admitted while its read is provisional takes the
+        read's pages into its row (the prefetch no longer counts them) and its
+        checkpoints insert nothing before E; after E its own checkpoint inserts
+        them. Released before E (an abort, a requeue), it frees only past the
+        read's pages and inserts nothing; no confirm goes out, the read is
+        discarded on every stage, and its pages are freed in one common round
+        once every stage's read stopped."""
+
+        def in_tree(cache, req):
+            # Another request's match of the read's 6 tokens.
+            key = RadixKey(array("q", req.origin_input_ids[:6]))
+            return cache.match_prefix(MatchPrefixParams(key=key)).device_prefix_len
+
+        for released, pp_size, depth in product((False, True), (2, 4), (0, 1)):
+            with self.subTest(released=released, pp_size=pp_size, depth=depth):
+                stages = self._pp_landed_leader_stages(pp_size)
+                admitted, free_at = set(), {}
+
+                def after(tick):
+                    for rank, (cache, _, req, allocator) in enumerate(stages):
+                        if tick < rank:
+                            continue
+                        linker = cache.linker
+                        if linker.pp_handoffs and rank not in admitted:
+                            admitted.add(rank)
+                            result = self._pp_admit_request(cache, req)
+                            assert result.device_prefix_len == 6
+                            assert linker.prefetch_size(PoolName.KV) == 0
+                            cache.checkpoint(req, up_to=req.extend_end)
+                            assert in_tree(cache, req) == 0
+                            if released:
+                                release_kv_cache(req, cache, checkpoint=True)
+                                assert in_tree(cache, req) == 0
+                                assert linker.prefetch_size(PoolName.KV) == 6
+                        if allocator.available_size() == 32:
+                            free_at.setdefault(rank, tick - rank)
+
+                with self._pp_rounds_seen() as seen:
+                    self._pp_staggered(stages, 16, after_tick=after, depth=depth)
+                reasons = [
+                    d[3]
+                    for stage, _, decided, _ in seen
+                    if stage == 0
+                    for d in decided.values()
+                ]
+                assert admitted == set(range(pp_size))
+                for cache, _, req, allocator in stages:
+                    linker = cache.linker
+                    assert not linker.pp_provisional and not linker.pp_handoffs
+                    if released:
+                        assert not req.kv.holds_kv
+                        assert allocator.available_size() == 32
+                    else:
+                        assert in_tree(cache, req) == 0
+                        assert allocator.available_size() == 26
+                        cache.checkpoint(req, up_to=req.extend_end)
+                        assert in_tree(cache, req) == 6
+                        release_kv_cache(req, cache, checkpoint=False)
+                    self._assert_balanced(cache, allocator)
+                if released:
+                    assert reasons == ["landed"]
+                    assert len(set(free_at.values())) == 1, free_at
+                else:
+                    assert reasons == ["landed", "confirmed"]
+                    assert free_at == {}
 
     def test_review_a_pp_stopped_vote_waits_for_all_attention_ranks_not_only_the_sender(
         self,
@@ -3441,7 +3611,7 @@ def test_prefix_device_indices_includes_private_linker_tail(device_len, tail_len
         collect_full_device_indices=lambda node, root: path,
     )
     cache.linker = SimpleNamespace(
-        private_load_indices={"rid": tail} if tail_len else {}
+        private_load_indices={"rid": tail} if tail_len else {}, pp_handoffs={}
     )
     req = SimpleNamespace(
         rid="rid", extra_key=None, last_node=1, prefix_len=device_len + tail_len

@@ -9,7 +9,7 @@ from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
@@ -50,6 +50,9 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -1807,6 +1810,56 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             )
 
 
+class _ProvisionalPPPrefillStage(_PPPrefillStage):
+    """_PPPrefillStage under PP leader admit: ``confirm_at`` maps a rid to the
+    iteration whose decision step confirms its read; from its admission until
+    then the request is provisional. The send gate and the confirm are the
+    linker's own (pp_defer_send, _pp_drop_handoff, pp_take_confirmed_sends)."""
+
+    def __init__(self, arrivals, confirm_at, **kwargs):
+        super().__init__(arrivals, **kwargs)
+        self.confirm_at = dict(confirm_at)
+        self.sent_in = []  # (rid, slot, iteration of the send)
+        self.linker = linker = SimpleNamespace(
+            pp_leader_admit=True,
+            pp_handoffs={},
+            pp_deferred_sends={},
+            pp_confirmed_sends=[],
+            pp_admit_deferred_sends=0,
+            private_load_indices={},
+        )
+        for name in ("pp_defer_send", "pp_take_confirmed_sends", "_pp_drop_handoff"):
+            method = getattr(UnifiedCacheLinkerWrapper, name)
+            setattr(linker, name, MethodType(method, linker))
+
+    def _pp_prefetch_linker(self):
+        return self.linker
+
+    def ingest_requests(self, stop_at_pause=False, take_relay_extras=None):
+        if not self.linker.pp_handoffs:
+            return super().ingest_requests(stop_at_pause, take_relay_extras)
+        # A request waits for its confirm: the loop goes on.
+        self.iteration += 1
+        self.launched_earlier = self.forward_ct
+        return []
+
+    def _admit(self, rid, input_ids):
+        req = super()._admit(rid, input_ids)
+        if rid in self.confirm_at:
+            self.linker.pp_handoffs[req.cache_request_handle] = rid
+        return req
+
+    def _pp_pd_get_prefill_transferred_ids(self):
+        for request, rid in list(self.linker.pp_handoffs.items()):
+            if self.confirm_at[rid] <= self.iteration:
+                self.linker._pp_drop_handoff(request, send=True)
+        return {}
+
+    def add_transfer_request(self, room, kv_indices, *args, **kwargs):
+        self.sent_in += [(room, slot, self.iteration) for slot in kv_indices.tolist()]
+        super().add_transfer_request(room, kv_indices, *args, **kwargs)
+
+
 class TestPPResultSend(CustomTestCase):
     def _check_shared_prefix_sends(self, pp_size, read_done_fastpath, parked=False):
         """Run `whole` and `chunked`, which compute the same uncached prefix in
@@ -1864,6 +1917,56 @@ class TestPPResultSend(CustomTestCase):
         for pp_size, read_done_fastpath in itertools.product((2, 3, 4), (True, False)):
             with self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath):
                 self._check_shared_prefix_sends(pp_size, read_done_fastpath)
+
+    def test_provisional_request_sends_no_kv_before_its_confirm(self):
+        """L17 F2 (frev's early-send probe): under PP leader admit a request
+        admitted while its read is provisional sends no KV before the round
+        that confirms it, from any send its chunks reach (the result step's
+        intermediate and last sends). From the confirm on it sends the same
+        slots as without leader admit, each once, behind the forwards that
+        wrote them: a later chunk's send covers the deferred ranges, and a
+        deferred last send goes out once at the confirm. A chunked and a whole
+        request; confirmed in iteration 1 (before any send), 4 or 9."""
+        topology = dict(
+            pp_size=0,
+            page_size=1,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_decode_allocation_policy="prefill_complete",
+        )
+        arrivals = {
+            0: ("chunked", list(range(1, 29))),
+            1: ("whole", list(range(40, 48))),
+        }
+        for pp_size, confirm in itertools.product((2, 3, 4), (1, 4, 9)):
+            with self.subTest(pp_size=pp_size, confirm=confirm):
+                topology["pp_size"] = pp_size
+                runs = {}
+                for confirm_at in ({}, {"chunked": confirm, "whole": confirm}):
+                    with published_topology(**topology):
+                        stage = _ProvisionalPPPrefillStage(
+                            arrivals,
+                            confirm_at,
+                            chunk_tokens=12,
+                            read_done_fastpath=False,
+                        )
+                        stage.run()
+                    runs[bool(confirm_at)] = stage
+                before, after = runs[False], runs[True]
+                early = [(rid, it) for rid, _, it in after.sent_in if it < confirm]
+                assert early == [], early
+                sent = Counter((rid, slot) for rid, slot, _ in after.sent_in)
+                assert set(sent) == {(rid, slot) for rid, slot, _ in before.sent_in}
+                assert max(sent.values()) == 1, sent
+                # A confirm before the request's first send defers nothing.
+                if confirm > min(it for _, _, it in before.sent_in):
+                    assert after.linker.pp_admit_deferred_sends > 0
+                assert not after.linker.pp_deferred_sends
+                assert [
+                    (rid, writer, ordered_after)
+                    for rid, _, writer, ordered_after, _ in after.reads
+                    if writer > ordered_after
+                ] == []
 
     def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
         """A parked request is sent when its bootstrap completes, at the start of

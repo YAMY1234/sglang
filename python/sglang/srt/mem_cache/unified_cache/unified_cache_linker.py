@@ -322,6 +322,9 @@ class _ExternalCachePrefetch:
     # Stage 0 wall-clock trace: first blocked admission poll, own read stopped.
     blocked_t: float | None = None
     read_done_t: float | None = None
+    # Leader admit: a provisional read's pages are in its request's row (the
+    # request frees them), not owned by this state.
+    taken: bool = False
 
     def mark_read_done(self, _future: Future) -> None:
         self.read_done_t = time.time()
@@ -419,6 +422,22 @@ class UnifiedCacheLinkerWrapper:
         # This stage's last round start and period (the fence's cap).
         self.pp_round_t: Optional[float] = None
         self.pp_round_s = 0.0
+        # Leader admit: an admitted read is provisional until stage 0 confirms
+        # it in round E, once the release ring brought back a round >= its admit
+        # round D (every stage's notice for D is in by then). Its pages go to
+        # the request as a private tail and enter the tree only after E; the
+        # request sends no KV before E. Seq -> (request, state, D); request ->
+        # seq; requests whose last KV send waits for E; stage 0's newest ring
+        # round.
+        self.pp_provisional: dict[
+            int, tuple[CacheRequestHandle, _ExternalCachePrefetch, int]
+        ] = {}
+        self.pp_handoffs: dict[CacheRequestHandle, int] = {}
+        self.pp_deferred_sends: dict[CacheRequestHandle, Req] = {}
+        self.pp_ring_round = 0
+        self.pp_confirmed_sends: list[Req] = []
+        self.pp_admit_confirms = 0
+        self.pp_admit_deferred_sends = 0
         # PP prefill: what the stall supervisor reads (see _pp_supervise): the
         # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag
         # of the last round (pp_scheduler gives the live one).
@@ -464,6 +483,8 @@ class UnifiedCacheLinkerWrapper:
         device_hit_len = result.device_prefix_len
         if self.load_mode == "prefetch":
             # Prefetch is issued on enqueue; only completed GPU KV is matchable.
+            if self.pp_handoffs:
+                return self._pp_handoff_match(key, req, result)
             return result
         if device_hit_len >= len(key):
             return result
@@ -745,9 +766,12 @@ class UnifiedCacheLinkerWrapper:
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
         replaced = (state for _, state in self.pp_replaced.values())
+        handed = (
+            state for _, state, _ in self.pp_provisional.values() if not state.taken
+        )
         return sum(
             len(transfer.device_indices)
-            for state in (*self.prefetches.values(), *replaced)
+            for state in (*self.prefetches.values(), *replaced, *handed)
             for _, transfer in state.component_transfers
             if transfer.name == pool and transfer.device_indices is not None
         )
@@ -821,7 +845,9 @@ class UnifiedCacheLinkerWrapper:
         for seq, (rid, ident, publish, reason, *_) in decided.items():
             if seq in states:
                 self.pp_leader_admits += publish and self.pp_leader_admit
-                self._pp_apply(seq, *states[seq], rid, ident, publish, reason)
+                self._pp_apply(seq, *states[seq], rid, ident, publish, reason, number)
+            elif seq in self.pp_provisional:
+                self._pp_settle(seq, rid, ident, publish)
         for seq in freed:
             if seq in states:
                 self._pp_finish(seq, *states[seq], publish=False)
@@ -848,6 +874,7 @@ class UnifiedCacheLinkerWrapper:
         """PP stage 0, at the release consensus: the votes stages k >= 1 added
         to a round on its way to the last stage; its next round decides."""
         self.pp_inbox.extend(prefetch_round[3])
+        self.pp_ring_round = max(self.pp_ring_round, prefetch_round[0])
 
     def _pp_states(
         self,
@@ -935,11 +962,17 @@ class UnifiedCacheLinkerWrapper:
         end, which each stage checks at its fence. It discards for its own
         reasons, as _pp0_decide does. Stages k >= 1 vote only on a discard,
         once their read stopped: the slots go back once every stage's read
-        stopped."""
+        stopped. It confirms an admission of round D once the release ring
+        brought back a round >= D, first in the round (E)."""
         states = self._pp_states()
         self._pp_take_inbox(states)
+        decided = {
+            seq: (request.rid, state.ident, True, "confirmed", len(state.key))
+            for seq, (request, state, admitted) in sorted(self.pp_provisional.items())
+            if admitted <= self.pp_ring_round
+        }
         if not states:
-            return {}, []
+            return decided, []
         now = time.perf_counter()
         policy = self.cache.prefetch_stop_policy
         order = sorted(states)
@@ -968,7 +1001,7 @@ class UnifiedCacheLinkerWrapper:
             reasons.append(reason)
         agreed = torch.tensor(rows, dtype=torch.int)
         self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
-        decided, freed = {}, []
+        freed = []
         for seq, reason, (keep, landed, stopped) in zip(
             order, reasons, agreed.tolist()
         ):
@@ -994,6 +1027,11 @@ class UnifiedCacheLinkerWrapper:
                 "pp_leader_admit runs only with pp_admit_failstop in this build: "
                 "the retract and requeue path for a read that has not landed on a "
                 "stage at the admit round is not in it"
+            )
+        if set(self.cache.components) != {ComponentType.FULL}:
+            # The hand-off of a read's pages to its request moves KV only.
+            raise RuntimeError(
+                "pp_leader_admit supports a KV-only cache (no SWA, mamba)"
             )
         now = time.perf_counter()
         if self.pp_round_t is not None:
@@ -1068,15 +1106,15 @@ class UnifiedCacheLinkerWrapper:
                 vote[1:] = 1, landed, end
         self.pp_inbox.clear()
 
-    def _pp_apply(self, seq, request, state, rid, ident, publish, reason) -> None:
-        if ident != state.ident:
-            raise RuntimeError(
-                f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, try, "
-                f"key digest {state.ident[1:]}) on stage {self.cache.pp_rank}, "
-                f"{rid} {ident[1:]} on stage 0"
-            )
+    def _pp_apply(
+        self, seq, request, state, rid, ident, publish, reason, number=0
+    ) -> None:
+        self._pp_same_ident(seq, request, state, rid, ident)
         if publish:
-            self._pp_finish(seq, request, state, publish=True)
+            if self.pp_leader_admit:
+                self._pp_handoff(seq, request, state, number)
+            else:
+                self._pp_finish(seq, request, state, publish=True)
             return
         self._trace_end(request, state, "discarded", reason)
         state.discard = True
@@ -1089,6 +1127,125 @@ class UnifiedCacheLinkerWrapper:
         else:
             del self.pp_replaced[seq]
         self._finish_state(request, state, publish=publish)
+
+    def _pp_same_ident(self, seq, request, state, rid, ident) -> None:
+        if ident != state.ident:
+            raise RuntimeError(
+                f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, try, "
+                f"key digest {state.ident[1:]}) on stage {self.cache.pp_rank}, "
+                f"{rid} {ident[1:]} on stage 0"
+            )
+
+    def _pp_handoff(self, seq, request, state, number) -> None:
+        """Leader admit, every stage in the admit round D: the read's pages go to
+        its request as a private tail (match reports them, allocation writes
+        them into the row, pp_take_handoff), outside the tree until stage 0
+        confirms the admission in round E. Stage 0 publishes only a read that
+        no stage cancelled, so the state is the request's current one."""
+        del self.prefetches[request]
+        self._trace_end(request, state, "published", "landed")
+        full = {t.name: t for _, t in state.component_transfers}[PoolName.KV]
+        end = len(state.key)
+        self.private_load_indices[request.rid] = full.device_indices
+        self.pp_provisional[seq] = (request, state, number)
+        self.pp_handoffs[request] = seq
+        self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full.device_indices)
+        self.cache.prefetch_loaded_storage_start_by_reqid[request] = end - len(
+            full.device_indices
+        )
+
+    def _pp_settle(self, seq, rid, ident, confirmed: bool) -> None:
+        """Leader admit, every stage in round E: stage 0's confirm of an
+        admission of round D. A request that took the pages keeps them, and its
+        next checkpoint inserts them; otherwise they enter the tree now, as a
+        publish does without leader admit."""
+        request, state, _ = self.pp_provisional[seq]
+        self._pp_same_ident(seq, request, state, rid, ident)
+        assert confirmed, "PP leader admit: retract is not in this build"
+        del self.pp_provisional[seq]
+        self._pp_drop_handoff(request, send=True)
+        self.pp_admit_confirms += 1
+        if state.taken:
+            self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+        else:
+            self._finish_state(request, state, publish=True, trace=False)
+
+    def _pp_drop_handoff(self, request, *, send: bool) -> None:
+        del self.pp_handoffs[request]
+        self.private_load_indices.pop(request.rid, None)
+        req = self.pp_deferred_sends.pop(request, None)
+        if send and req is not None:
+            self.pp_confirmed_sends.append(req)
+
+    def _pp_handoff_match(self, key, req, result: MatchResult) -> MatchResult:
+        """Leader admit: a provisional read's request matches the read's pages
+        past the tree's prefix (the anchor) as a tail it owns from allocation
+        on; the anchor stays the tree's."""
+        seq = self.pp_handoffs.get(req.cache_request_handle)
+        if seq is None:
+            return result
+        _, state, _ = self.pp_provisional[seq]
+        tail = self.private_load_indices.get(req.rid)
+        end = len(state.key)
+        if (
+            tail is None
+            or len(key) < end
+            or result.device_prefix_len != end - len(tail)
+        ):
+            return result
+        return result._replace(
+            device_prefix_len=end, cache_protected_len=end - len(tail)
+        )
+
+    def pp_take_handoff(self, req: Req) -> None:
+        """Allocation wrote a provisional read's pages into the request's row:
+        the request frees them from now on (pp_release_row protects them)."""
+        seq = self.pp_handoffs.get(req.cache_request_handle)
+        if seq is not None:
+            self.pp_provisional[seq][1].taken = True
+            self.private_load_indices.pop(req.rid, None)
+
+    def pp_holds(self, req: Req) -> bool:
+        """Leader admit: the request is provisional; it inserts nothing into
+        the tree and sends no KV (pp_defer_send) before round E."""
+        return req.cache_request_handle in self.pp_handoffs
+
+    def pp_defer_send(self, req: Req, last_chunk: bool) -> bool:
+        """A provisional request's KV send waits for E: a skipped range is
+        covered by its next send (start_send_idx does not move), and a skipped
+        last send goes out once in E (pp_take_confirmed_sends)."""
+        if req.cache_request_handle not in self.pp_handoffs:
+            return False
+        if last_chunk:
+            self.pp_deferred_sends[req.cache_request_handle] = req
+        self.pp_admit_deferred_sends += 1
+        return True
+
+    def pp_take_confirmed_sends(self) -> list[Req]:
+        sends, self.pp_confirmed_sends = self.pp_confirmed_sends, []
+        return sends
+
+    def pp_release_row(self, req: Req) -> None:
+        """A provisional request gives its row back before E (an abort, a
+        requeue): it frees only past the read's pages, and inserts nothing
+        (pp_holds until on_release); the pages go back to their state there."""
+        seq = self.pp_handoffs.get(req.cache_request_handle)
+        if seq is not None and self.pp_provisional[seq][1].taken:
+            req.kv.protect_prefix(len(self.pp_provisional[seq][1].key))
+
+    def pp_row_released(self, request: CacheRequestHandle, *, row: bool) -> None:
+        """A provisional request is released before E, without a row (release)
+        or once its row is freed (on_release): its read is discarded on every
+        stage (the same call in the same iteration), and its pages are freed
+        once every stage's read stopped, as any discard."""
+        seq = self.pp_handoffs.get(request)
+        if seq is None or self.pp_provisional[seq][1].taken != row:
+            return
+        _, state, _ = self.pp_provisional.pop(seq)
+        state.taken = False
+        self._pp_drop_handoff(request, send=False)
+        state.discard = True
+        self.pp_replaced[seq] = (request, state)
 
     def _pp_own_votes(self) -> list[tuple]:
         """Stage k >= 1: its cancels, then a stopped vote per read that stopped
@@ -1206,10 +1363,10 @@ class UnifiedCacheLinkerWrapper:
             self._finish_state(request, state, publish=publish, reason=reason)
 
     def _finish_state(
-        self, request, state, *, publish: bool, reason: str = "refused"
+        self, request, state, *, publish: bool, reason: str = "refused", trace=True
     ) -> None:
         publish = publish and not state.discard  # a discarded read never publishes
-        if not state.discard:
+        if not state.discard and trace:
             # refused: some rank or stage did not land its read (False, failed
             # or declined); stages_differ: their stores held different lengths.
             outcome = ("published", "landed") if publish else ("discarded", reason)
@@ -1572,6 +1729,15 @@ class UnifiedCacheLinkerWrapper:
                 state.future.cancel()
             self._finish_state(request, state, publish=False)
         self.pp_replaced.clear()
+        for request, state, _ in self.pp_provisional.values():
+            if state.taken:
+                self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+            else:
+                self._finish_state(request, state, publish=False)
+        self.pp_provisional.clear()
+        self.pp_handoffs.clear()
+        self.pp_deferred_sends.clear()
+        self.pp_confirmed_sends.clear()
         self.pp_stage_votes.clear()
         self.pp_inbox.clear()
         self.pp_outbox.clear()
@@ -1592,6 +1758,8 @@ class UnifiedCacheLinkerWrapper:
         rid = request.rid
         self.hit_markers.pop(rid, None)
         self._cancel_prefetch(request, "released")
+        if self.pp_handoffs:
+            self.pp_row_released(request, row=False)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):

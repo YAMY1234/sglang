@@ -1773,6 +1773,8 @@ class UnifiedRadixCache(BasePrefixCache):
             super().free_kv_row(kv, ranges)
 
     def claim_kv_row(self, req: Req) -> bool:
+        if self.linker is not None and self.linker.pp_handoffs:
+            self.linker.pp_release_row(req)
         if (
             self.linker is not None
             and self.linker.load_mode == "prefetch"
@@ -1790,6 +1792,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "checkpointed"])
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        if self.linker is not None and self.linker.pp_handoffs:
+            self.linker.pp_row_released(req.cache_request_handle, row=True)
         if checkpointed:
             return
         for comp in self._components_tuple:
@@ -1797,6 +1801,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        # PP leader admit: a provisional request's KV enters the tree only
+        # after stage 0 confirms its read.
+        if self.linker is not None and self.linker.pp_handoffs:
+            if self.linker.pp_holds(req):
+                return
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -5287,6 +5296,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             tail = self.linker.private_load_indices.get(req.rid)
             if tail is not None:
+                if self.linker.pp_handoffs and len(path) < req.prefix_len:
+                    self.linker.pp_take_handoff(req)
                 path = torch.cat([path, tail])
         assert len(path) >= req.prefix_len, (req.rid, len(path), req.prefix_len)
         return path[: req.prefix_len]

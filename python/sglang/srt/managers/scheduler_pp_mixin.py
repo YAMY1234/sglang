@@ -383,6 +383,9 @@ class SchedulerPPMixin:
             # Before the first request is taken in: from here on the stall
             # supervisor reads this scheduler's own gracefully_exit.
             linker.pp_scheduler = self
+            if linker.pp_leader_admit:
+                # A provisional request's KV sends wait for its confirm.
+                self.pp_admit_linker = linker
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
@@ -429,6 +432,10 @@ class SchedulerPPMixin:
                 self.process_bootstrapped_queue()
 
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
+                if self.pp_admit_linker is not None:
+                    # Confirmed in this round: the last KV sends they deferred.
+                    for req in self.pp_admit_linker.pp_take_confirmed_sends():
+                        self.send_kv_chunk(req, last_chunk=True)
                 self._pp_commit_comm_work(send_transfer_work)
                 tmbs[mb_id] = transferred_rids
 

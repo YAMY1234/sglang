@@ -697,6 +697,8 @@ class SchedulerDisaggregationPrefillMixin:
 
     # PP only: the newest forward launched when the loop round began.
     disagg_prefill_send_wait_event: Optional[object] = None
+    # PP only: the prefetch linker when leader admit is on (provisional sends).
+    pp_admit_linker: Optional[object] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1864,6 +1866,11 @@ class SchedulerDisaggregationPrefillMixin:
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
     ) -> None:
+        # PP leader admit: a provisional request sends no KV before its confirm.
+        if self.pp_admit_linker is not None and self.pp_admit_linker.pp_defer_send(
+            req, last_chunk
+        ):
+            return
         # PP: a checkpoint may have re-pointed the row onto tree pages that a later,
         # still running forward writes; the transfer reads them after it.
         if (wait_event := self.disagg_prefill_send_wait_event) is not None:
