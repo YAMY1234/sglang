@@ -233,9 +233,14 @@ class UnifiedCacheLinker(ABC):
 
     def prefetch(
         self, transfers: list[PoolTransfer], *, rid: Optional[str] = None
-    ) -> Future[bool] | None:
+    ) -> Future[bool | int] | None:
         """Read all layers for request ``rid``; the future completes after all
-        device writes stop."""
+        device writes stop.
+
+        It resolves True when every page landed, False when none may be used,
+        or ``k`` when only the first ``k`` KV pages may be published. A window
+        pool then holds the window that ends at page ``k`` in its first slots.
+        """
         return None
 
     @abstractmethod
@@ -318,7 +323,7 @@ class _ExternalCachePrefetch:
     anchor_lock: DecLockRefParams
     req: Req
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
-    future: Future[bool] | None = None
+    future: Future[bool | int] | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
@@ -601,22 +606,41 @@ class UnifiedCacheLinkerWrapper:
         for _, state in pending:
             future = state.future
             done = future is None or future.done()
-            landed = False
+            pages = 0
             try:
                 if done and future is not None and not future.cancelled():
-                    landed = future.result() is True
+                    pages = self._authorized_pages(state, future.result())
             except Exception:
                 logger.warning("External linker prefetch failed", exc_info=True)
-            progress.append([done, landed and not state.discard])
+            progress.append([done, 0 if state.discard else pages])
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
+        # MIN over page counts makes every rank publish the same prefix.
         verdicts = torch.tensor(progress, dtype=torch.int)
         self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-        for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
+        for (request, _), (done, pages) in zip(pending, verdicts.tolist()):
             if done:
-                self._finish_prefetch(request, publish=bool(landed))
+                self._finish_prefetch(request, pages=pages)
 
-    def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
+    def _authorized_pages(self, state: _ExternalCachePrefetch, result: object) -> int:
+        """Fetched pages a read result lets this rank publish: all for True, the
+        first ``k`` for an int ``k``, none otherwise."""
+        kv = next(t for _, t in state.component_transfers if t.name == PoolName.KV)
+        fetched = len(kv.device_indices) // self.cache.page_size
+        if result is True:
+            return fetched
+        if isinstance(result, bool) or not isinstance(result, int):
+            return 0
+        if not 0 <= result <= fetched:
+            logger.warning(
+                "External linker prefetch authorized %d of %d pages", result, fetched
+            )
+            return 0
+        return result
+
+    def _finish_prefetch(self, request: CacheRequestHandle, *, pages: int) -> None:
+        """Publish the first ``pages`` fetched pages, the same on every rank, and
+        give back the slots of the rest."""
         state = self.prefetches.pop(request, None)
         if state is None:
             return
@@ -624,28 +648,58 @@ class UnifiedCacheLinkerWrapper:
         if state.future is not None:
             assert state.future.done()
         end = len(state.key)
+        by_pool = {t.name: t for _, t in state.component_transfers}
+        page = self.cache.page_size
+        fetched = len(by_pool[PoolName.KV].device_indices) // page if pages else 0
+        # The fetched Mamba checkpoint is the state at the fetched end only.
+        if pages < fetched and PoolName.MAMBA in by_pool:
+            pages = 0
         if self.metrics is not None:
-            outcome = "published" if publish else (state.stop_reason or "failed")
+            if pages:
+                outcome = "published" if pages == fetched else "partial"
+            else:
+                outcome = state.stop_reason or "failed"
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
-            if not publish:
+            if not pages:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
                 return
-            by_pool = {t.name: t for _, t in state.component_transfers}
             storage = self.cache.kv_storage()
             full = by_pool[PoolName.KV].device_indices
             start = end - len(full)
-            evicted = {}
-            page = self.cache.page_size
+            # A window keeps the pages of the window that ends at the published
+            # end; the reader wrote them to the front of its slots.
+            kept_pages = {PoolName.KV: pages}
             for window in self._windows:
                 transfer = by_pool.get(window.pool_name)
                 if transfer is not None:
+                    kept_pages[transfer.name] = min(
+                        pages, len(transfer.device_indices) // page
+                    )
+            unpublished = []
+            for component, transfer in state.component_transfers:
+                # A Mamba state is published whole whenever any page is.
+                if transfer.name not in kept_pages:
+                    continue
+                slots = transfer.device_indices[kept_pages[transfer.name] * page :]
+                if len(slots):
+                    unpublished.append(
+                        (component, replace(transfer, device_indices=slots))
+                    )
+            self._update_load(ExternalLinkerLoadPhase.ABORT, None, unpublished, end)
+            full = full[: pages * page]
+            end = start + len(full)
+            evicted = {}
+            for window in self._windows:
+                transfer = by_pool.get(window.pool_name)
+                if transfer is not None:
+                    bound = kept_pages[transfer.name] * page
                     storage.bind_window(
                         window.window_sub_pool,
-                        full[-len(transfer.device_indices) :],
-                        transfer.device_indices,
+                        full[len(full) - bound :],
+                        transfer.device_indices[:bound],
                     )
                 skipped = any(window is w for w in self._skipped_windows)
                 kept = (window.sliding_window_size + page - 1) // page * page
@@ -661,7 +715,7 @@ class UnifiedCacheLinkerWrapper:
                 storage.restart_replay(sub_pool, mamba.device_indices)
             inserted = self.cache.insert(
                 InsertParams(
-                    key=state.key,
+                    key=state.key if end == len(state.key) else state.key[:end],
                     value=torch.cat([prefix, full]),
                     mamba_value=mamba.device_indices if mamba is not None else None,
                     prev_prefix_len=start,
@@ -1104,7 +1158,7 @@ class UnifiedCacheLinkerWrapper:
     def _clear_state(self) -> None:
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
-            self._finish_prefetch(request, publish=False)
+            self._finish_prefetch(request, pages=0)
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()

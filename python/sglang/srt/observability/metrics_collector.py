@@ -2891,12 +2891,20 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.linker_prefetch_requests = Counter(
             name="sglang:linker_prefetch_requests_total",
             documentation="Prefetch-mode reads that ended, by outcome: published "
-            "(joined the cache), stopped (the prefetch stop policy ended the wait), "
+            "(joined the cache), partial (only an authorized prefix joined the "
+            "cache), stopped (the prefetch stop policy ended the wait), "
             "rejected (a rank could not submit the read), released (the request "
             "left the queue or the cache reset), failed (the read did not land).",
             labelnames=list(labels.keys()) + ["outcome"],
         )
-        for outcome in ("published", "stopped", "rejected", "released", "failed"):
+        for outcome in (
+            "published",
+            "partial",
+            "stopped",
+            "rejected",
+            "released",
+            "failed",
+        ):
             self.linker_prefetch_requests.labels(**labels, outcome=outcome)
 
         # Same coarse boundaries as the backup histogram: downstream metrics

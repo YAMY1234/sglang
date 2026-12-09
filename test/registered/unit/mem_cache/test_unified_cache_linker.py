@@ -366,13 +366,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         session=False,
         metrics=None,
         load_mode="prefetch",
+        window=2,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
             components=(ComponentType.FULL,)
             + ((ComponentType.SWA,) if swa else ())
             + ((ComponentType.MAMBA,) if mamba else ()),
-            sliding_window_size=2 if swa else None,
+            sliding_window_size=window if swa else None,
             kv_size=32,
             num_layers=2,
             full_attention_layer_ids=(0,),
@@ -641,6 +642,90 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert self._match(cache, req).device_prefix_len == 6
                 else:
                     assert cache.linker.load_back(req) == (0, req.last_node)
+                cache.sanity_check()
+
+    def test_partial_authorization_publishes_only_the_smallest_agreed_prefix(self):
+        """A read resolving to k publishes its first k pages and frees the rest.
+        A window binds the window ending at page k, which the reader wrote to
+        the front of its slots; ranks publish their smallest k; a Mamba
+        checkpoint holds only at the fetched end, so a shorter k publishes none."""
+        for window, mamba, local, peer in (
+            (None, False, 3, None),
+            (None, False, 1, None),
+            (None, False, 2, True),
+            (2, False, 1, None),
+            (4, False, 1, None),
+            (4, False, 2, None),
+            (4, False, 3, None),
+            (4, False, True, 2),
+            (2, True, 6, None),
+            (2, True, True, 3),
+        ):
+            with self.subTest(window=window, mamba=mamba, local=local, peer=peer):
+                metrics = _RecordingRadixCacheMetrics()
+                cache, backend, req, allocator = self._fixture(
+                    swa=window is not None,
+                    mamba=mamba,
+                    metrics=metrics,
+                    window=window or 2,
+                )
+                page = cache.page_size
+                fetched = 6 // page
+                self._enqueue(cache, req)
+                transfers = {t.name: t for t in backend.prefetch.call_args.args[0]}
+                loaded = transfers[PoolName.KV].device_indices.clone()
+                backend.prefetch_futures[-1].set_result(local)
+
+                def reduce(verdict, op, peer=peer, fetched=fetched):
+                    if peer is not None:
+                        peer_pages = fetched if peer is True else peer
+                        verdict[..., 1] = verdict[..., 1].clamp(max=peer_pages)
+
+                cache._all_reduce_attn_groups = reduce
+                cache.linker.check_prefetch_events()
+                agreed = min(
+                    fetched if k is True else k for k in (local, peer) if k is not None
+                )
+                published = 0 if mamba and agreed < fetched else agreed
+                tokens = published * page
+                handle = req.cache_request_handle
+                assert self._match(cache, req).device_prefix_len == tokens
+                assert cache.prefetch_loaded_tokens_by_reqid.get(handle, 0) == tokens
+                if tokens:
+                    result = self._match(cache, req)
+                    assert torch.equal(
+                        cache.path_device_indices(result.last_device_node),
+                        loaded[:tokens],
+                    )
+                full = getattr(allocator, "full_attn_allocator", allocator)
+                assert full.available_size() == 32 - tokens
+                if window is not None:
+                    swa = transfers[PoolName.SWA].device_indices.clone()
+                    bound = min(published, len(swa) // page) * page
+                    assert allocator.swa_attn_allocator.available_size() == 32 - bound
+                    assert torch.equal(
+                        allocator.translate_loc_from_full_to_swa(
+                            loaded[tokens - bound : tokens]
+                        ),
+                        swa[:bound],
+                    )
+                if mamba:
+                    assert allocator.state_slots.available_size() == (
+                        19 if published else 20
+                    )
+                if not published:
+                    outcome = "failed"
+                else:
+                    outcome = "published" if published == fetched else "partial"
+                assert (
+                    metrics.value(metrics.linker_prefetch_requests, outcome=outcome)
+                    == 1
+                )
+                assert metrics.value(metrics.linker_load_tokens, mode="prefetch") == (
+                    tokens
+                )
+                assert not cache.linker.prefetches
+                self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
     def test_admission_policy_and_timeout_begin_at_first_blocked_poll(self):
