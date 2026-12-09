@@ -10,7 +10,6 @@ Every rank runs the same operations, so every rank takes the same ids. Off,
 the allocator hands out exactly what the parent did.
 """
 
-import os
 import random
 import unittest
 from types import SimpleNamespace
@@ -19,6 +18,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.disaggregation.decode import alloc_for_decode_prealloc
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -27,11 +27,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 PAGE = 4
-SWITCH = "SGLANG_LANDING_EXTENTS"
 
 
 def _allocator(num_pages, *, on=True) -> PagedTokenToKVPoolAllocator:
-    with patch.dict(os.environ, {SWITCH: "1" if on else "0"}):
+    with envs.SGLANG_LANDING_EXTENTS.override(on):
         return PagedTokenToKVPoolAllocator(
             size=num_pages * PAGE,
             page_size=PAGE,
