@@ -45,7 +45,7 @@ def _trip(group):
 
             st["rs"] = rsi.build(st["trip"], 4, rsi.LAYOUTS.get(group.world_size, rsi.LAYOUTS[8]), fin=_FIN, topk=10)
             st["sms"] = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-            logger.warning(f"L42_RS_INJECT_BUILT layouts={st['rs'].layouts} inj_logit={rsi._INJ_LOGIT} fin={_FIN} fin_sp={rsi._FIN_SP}")
+            logger.warning(f"L42_RS_INJECT_BUILT layouts={st['rs'].layouts} inj_logit={rsi._INJ_LOGIT} fin={_FIN} fin_sp={rsi._FIN_SP} fin_cap={rsi._FIN_CAP}")
         logger.warning(f"L42_LAMPORT_ENGAGED world={group.world_size} max_rows={st['trip'].max_rows} step={_STEPS is not None}")
     except Exception as e:  # noqa: BLE001
         st["failed"] = True
@@ -239,7 +239,7 @@ def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
                        and tuple(sp.shape) == (rs.trip.world * rows, _H) else f"shared partial {None if sp is None else (tuple(sp.shape), sp.dtype)}"))
             if why is None and not rsi._SHARED_DOT:
                 _STATE["pending"] = None
-                _once(("fin", rows), f"L42_RS_FIN_ENGAGED rows={rows} w={w.dtype} P={g2.shape[0]}")
+                _once(("fin", rows), f"L42_RS_FIN_ENGAGED rows={rows} w={w.dtype} P={g2.shape[0]} spp={rsi.fin_spp(rows, 4, rs.layouts, _STATE['sms'])}")
                 return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh, gate, sp=sp)
             _once(("finref", why), f"L42_RS_FIN_REFUSED {why}")
             _finalize_into(partial, d)

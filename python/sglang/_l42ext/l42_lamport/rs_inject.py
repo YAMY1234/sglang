@@ -629,6 +629,7 @@ def _rs_inject(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    MIN_CTAS: cutlass.Constexpr[int],
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -671,15 +672,26 @@ def _rs_inject(
         SP,
         SPG,
     )
-    kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
+    if cutlass.const_expr(MIN_CTAS > 0):
+        # CK: ptxas holds the registers to what MIN_CTAS CTAs an SM leave (96 at 2 x 320 threads).
+        kernel.launch(
+            grid=(rows, HC // SPP, 1),
+            block=(N // _VEC, 1, 1),
+            stream=stream,
+            use_pdl=PDL,
+            min_blocks_per_mp=MIN_CTAS,
+        )
+    else:
+        kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg)`.
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl, sh, dot, sp, spg,
+#: min CTAs an SM)`; the last is 0 except for CK's capped `fin` forms.
 _COMPILED: dict = {}
 
 
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg, min_ctas = key
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -745,6 +757,7 @@ def _compile(key):
         bool(dot),
         bool(sp),
         bool(spg),
+        int(min_ctas),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -773,7 +786,10 @@ def streams_per_cta(rows: int, hc_count: int, layouts) -> int:
 
 #: CTAs of a `fin` launch one SM holds: 320 threads at up to 96 registers (79 / 91 / 96 at 1 / 2 /
 #: 4 streams a CTA, sm_103a, CuTe DSL 4.8.0), two of them in the 64K register file.
+#: CK: with L42_RS_FIN_SP / L42_RS_INJ_LOGIT the forms take 79 / 77 / 114 registers, so the 4-stream
+#: form holds one CTA an SM; `SGLANG_Q38_RS_FIN_CAP=1` compiles it for two (<= 96 registers).
 FIN_CTAS_PER_SM = 2
+_FIN_CAP = __import__("os").environ.get("SGLANG_Q38_RS_FIN_CAP", "0") == "1"
 
 
 def fin_resident(rows: int, hc_count: int, layouts, sm_count: int) -> bool:
@@ -829,7 +845,8 @@ class RsInject:
         fn = cache.get(key)
         if fn is None:
             assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
-            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var))
+            cap = FIN_CTAS_PER_SM if fin and _FIN_CAP and spp == self.hc_count else 0
+            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var, cap))
         return fn
 
     def spp(self, rows: int) -> int:
