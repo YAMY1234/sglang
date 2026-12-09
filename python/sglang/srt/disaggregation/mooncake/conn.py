@@ -3383,18 +3383,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             port_sum = sum(int(session.rsplit(":", 1)[1]) for session in infos)
             executor = self.executors[port_sum % len(self.transfer_queues)]
             delay = envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get()
+            limit = envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.get()
+            dst_pages = sum(len(info.dst_kv_indices) for info, _ in dsts)
             self._late_write_pending.add(room)
             # A thread, not an executor task: send_kvcache submits to it and waits.
             threading.Thread(
-                target=run_on_device,
-                args=(
-                    self.kv_args.gpu_id,
-                    self._late_write,
-                    room,
-                    dsts,
-                    executor,
-                    delay,
-                ),
+                target=self._late_write,
+                args=(room, dsts, executor, delay),
                 daemon=True,
             ).start()
         except Exception as e:
@@ -3407,19 +3402,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 e,
             )
             return False
+        # The write has started: nothing below may raise into the ABORT handler.
         late_write_injector.armed += 1
         logger.warning(
             "SGLANG_TEST_DISAGG_LATE_WRITE armed room=%s pid=%d n=%d/%d dst_pages=%d delay=%.3f",
             room,
             os.getpid(),
             late_write_injector.armed,
-            envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.get(),
-            sum(len(info.dst_kv_indices) for info, _ in dsts),
+            limit,
+            dst_pages,
             delay,
         )
         return True
 
     def _late_write(self, room: int, dsts, executor, delay: float) -> None:
+        try:
+            # Here, not via run_on_device, so a binding error still releases the room.
+            bind_thread_to_device(self.kv_args.gpu_id)
+        except Exception as e:
+            # Nothing was submitted, so the room's ack follows its own drain as usual.
+            logger.warning(
+                "SGLANG_TEST_DISAGG_LATE_WRITE skipped room=%s pid=%d reason=error error=%r",
+                room,
+                os.getpid(),
+                e,
+            )
+            self._release_late_write(room)
+            return
         start = time.monotonic()
         rc = -1
         # try/finally only so a raising write is still poisoned, logged and released.
@@ -3462,18 +3471,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 rc,
                 time.monotonic() - start,
             )
-            with self._late_write_lock:
-                for target in self._late_write_held.pop(room, {}).values():
-                    self.register_deferred_ack_target(room, target)
-                self._late_write_pending.discard(room)
-            acked = self._maybe_ack_drained_abort(room)
-            logger.warning(
-                "SGLANG_TEST_DISAGG_LATE_WRITE acked room=%s pid=%d targets=%d t=%.6f",
-                room,
-                os.getpid(),
-                acked,
-                time.time(),
-            )
+            self._release_late_write(room)
+
+    def _release_late_write(self, room: int) -> None:
+        """Test only: hand the room's held ack targets to its drain once the late
+        write is over, and log how many that drain acked."""
+        with self._late_write_lock:
+            for target in self._late_write_held.pop(room, {}).values():
+                self.register_deferred_ack_target(room, target)
+            self._late_write_pending.discard(room)
+        acked = self._maybe_ack_drained_abort(room)
+        logger.warning(
+            "SGLANG_TEST_DISAGG_LATE_WRITE acked room=%s pid=%d targets=%d t=%.6f",
+            room,
+            os.getpid(),
+            acked,
+            time.time(),
+        )
 
     def _handle_legacy_abort_notification(
         self, notification: AbortNotification, room_active: bool

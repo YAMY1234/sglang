@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake import conn as mooncake_conn
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.environ import envs
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -530,6 +531,62 @@ class TestMooncakeAbortNotification(
         self.assertEqual(_trace(manager.events), ["armed", "write", "done", "ack"])
         self.assertIn(" targets=1 ", _late_write_line(manager.events, "acked"))
 
+    def test_late_write_acks_an_abort_racing_its_release(self):
+        """Another decode rank's ABORT that runs after the late-write thread popped
+        the held targets but before it discarded pending must not be held where
+        nothing moves it again: the lock makes it wait, then register and ack."""
+        self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        lock, stopped = manager._late_write_lock, threading.Event()
+        second = AbortNotification(
+            ROOM, DECODE_IP, DECODE_PORT + 1, ABORT_GENERATION
+        ).to_zmq()
+
+        def abort_second():
+            try:
+                manager._handle_abort_notification(second)
+            finally:
+                stopped.set()
+
+        racer = threading.Thread(target=abort_second, daemon=True)
+
+        class LockThatSeesTheRacerWait:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    if threading.current_thread() is racer:
+                        stopped.set()
+                    lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        class AbortAfterPop(dict):
+            def pop(self, room, default=None):
+                targets = super().pop(room, default)
+                # Run the second ABORT to its end, or until it waits for the lock.
+                racer.start()
+                stopped.wait(5)
+                return targets
+
+        manager._late_write_lock = LockThatSeesTheRacerWait()
+        manager._late_write_held = AbortAfterPop()
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.late_write_finished.wait(5))
+        racer.join(5)
+        self.assertFalse(racer.is_alive())
+
+        self.assertEqual(
+            sorted(event[1] for event in manager.events if event[0] == "ack"),
+            [
+                f"tcp://{DECODE_IP}:{DECODE_PORT}",
+                f"tcp://{DECODE_IP}:{DECODE_PORT + 1}",
+            ],
+        )
+        self.assertEqual(manager._late_write_held, {})
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+
     def test_failed_late_write_poisons_the_room_and_never_acks(self):
         """A late write that returns non-zero may still be writing, so like a failed
         production send it poisons the room instead of acking."""
@@ -636,6 +693,65 @@ class TestMooncakeAbortNotification(
         self.assertEqual(injector.armed, 0)
         self.assertEqual(manager._late_write_pending, set())
         self.assertEqual(manager._late_write_held, {})
+
+    def test_late_write_thread_start_error_is_skipped_and_acks_as_usual(self):
+        """An arming error after the room was marked pending (the thread cannot
+        start) must take it out of pending again, so its ack follows the drain."""
+        injector = self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        error = RuntimeError("can't start new thread")
+
+        with patch.object(threading, "Thread") as thread:
+            thread.return_value.start.side_effect = error
+            self._dispatch_abort(manager)
+
+        thread.return_value.start.assert_called_once()
+        self.assertEqual(_trace(manager.events), ["skipped", "ack"])
+        self.assertEqual(
+            _late_write_line(manager.events, "skipped"),
+            f"SGLANG_TEST_DISAGG_LATE_WRITE skipped room={ROOM} pid={os.getpid()} "
+            f"reason=error error={error!r}",
+        )
+        self.assertEqual(injector.armed, 0)
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._late_write_held, {})
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+
+    def test_late_write_device_binding_error_is_skipped_and_acks(self):
+        """A device-binding error in the late-write thread submits nothing: the
+        room leaves pending and its held target is acked as usual."""
+        injector = self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        self.enterContext(
+            patch.object(current_platform, "get_device", return_value="cuda:0")
+        )
+        self.enterContext(
+            patch.object(
+                current_platform,
+                "set_device",
+                side_effect=RuntimeError("CUDA error: invalid device ordinal"),
+            )
+        )
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertTrue(manager.late_write_finished.wait(5))
+
+        # The thread may log its skip before the handler logs the arm.
+        self.assertIn(
+            _trace(manager.events),
+            (["armed", "skipped", "ack"], ["skipped", "armed", "ack"]),
+        )
+        self.assertEqual(
+            _late_write_line(manager.events, "skipped"),
+            f"SGLANG_TEST_DISAGG_LATE_WRITE skipped room={ROOM} pid={os.getpid()} "
+            "reason=error error=RuntimeError('CUDA error: invalid device ordinal')",
+        )
+        self.assertIn(" targets=1 ", _late_write_line(manager.events, "acked"))
+        self.assertEqual(injector.armed, 1)
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._late_write_held, {})
+        self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
 
     def test_late_write_skips_an_elided_kv_entry(self):
         """A 0-length (elided) KV entry has no pages to count, and moves nothing."""
