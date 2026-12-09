@@ -1307,6 +1307,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         else:
             polls = poll_and_all_reduce(
                 [decode_req.kv_receiver for decode_req in self.queue.items()],
+                self.queue,
                 self.gloo_group,
             )
 
@@ -3298,6 +3299,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def _poll_with_metadata_gate(self) -> List[int]:
         return poll_and_all_reduce(
             self._pollers(),
+            self.queue,
             self.gloo_group,
             decode_reqs=list(self.queue.items()),
             metadata_buffers=self.metadata_buffers,

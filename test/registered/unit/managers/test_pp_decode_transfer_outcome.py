@@ -134,7 +134,7 @@ class TestPopTransferredFollowsConsensusOutcome(CustomTestCase):
             (
                 "sglang.srt.disaggregation.decode.poll_and_all_reduce",
                 {
-                    "side_effect": lambda pollers, group, **kw: [
+                    "side_effect": lambda pollers, reqs, group, **kw: [
                         p.poll() for p in pollers
                     ]
                 },

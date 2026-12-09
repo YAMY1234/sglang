@@ -360,7 +360,9 @@ def injected_abort_ack_held(room: int) -> bool:
     return failed_at is not None and time.monotonic() < failed_at + delay
 
 
-def _poll_with_failure_injection(pollers, decode_reqs=None) -> List[int]:
+def _poll_with_failure_injection(
+    pollers, reqs: Iterable[Req], decode_reqs=None
+) -> List[int]:
     if (every := envs.SGLANG_TEST_DISAGG_FAILURE_EVERY.get()) > 0:
         # Only decode transfer-queue polls (they pass decode_reqs): a room failed there
         # once its destination is published exercises the deferred release.
@@ -368,20 +370,16 @@ def _poll_with_failure_injection(pollers, decode_reqs=None) -> List[int]:
             return [int(poller.poll()) for poller in pollers]
         return _request_failure_injector.poll(pollers, decode_reqs, every)
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
-        # With decode HiCache the transfer queue polls restore-gated wrappers,
-        # which carry no bootstrap_room; its request does.
+        # The room is read from reqs, each poller's request: a poller (a fake
+        # receiver, a HiCache restore-gated wrapper) need not carry one.
         return [
             (
                 int(KVPoll.Failed)
                 if random.random() < failure_prob
-                and _log_injected_failure(
-                    poller.bootstrap_room
-                    if decode_reqs is None
-                    else decode_reqs[i].req.bootstrap_room
-                )
+                and _log_injected_failure(req.bootstrap_room)
                 else int(poller.poll())
             )
-            for i, poller in enumerate(pollers)
+            for poller, req in zip(pollers, reqs)
         ]
     return [int(poller.poll()) for poller in pollers]
 
@@ -471,12 +469,13 @@ def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
 
 def poll_and_all_reduce(
     pollers,
+    reqs: Iterable[Req],
     gloo_group: dist.ProcessGroup,
     decode_reqs=None,
     metadata_buffers: Optional[MetadataBuffers] = None,
 ):
     # at a certain prob, the poll is failed to simulate failure
-    polls = _poll_with_failure_injection(pollers, decode_reqs)
+    polls = _poll_with_failure_injection(pollers, reqs, decode_reqs)
 
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
@@ -486,12 +485,13 @@ def poll_and_all_reduce(
 
 def poll_and_all_reduce_attn_cp_tp_group(
     pollers,
+    reqs: Iterable[Req],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
 ):
     # First sync across attn-tp ranks so all TP participants for a given (dp, cp)
     # shard observe the same status transitions.
-    polls = poll_and_all_reduce(pollers, attn_tp_cpu_group)
+    polls = poll_and_all_reduce(pollers, reqs, attn_tp_cpu_group)
 
     # Then sync across attn-cp ranks, so all TPxCP participants in one DP shard
     # converge to the same global status.
@@ -515,7 +515,9 @@ def poll_and_all_reduce_with_staging(
     # allow test injection of failure probability at runtime
     if pollers is None:
         pollers = [dr.kv_receiver for dr in decode_reqs]
-    raw_polls = _poll_with_failure_injection(pollers, decode_reqs)
+    raw_polls = _poll_with_failure_injection(
+        pollers, (decode_req.req for decode_req in decode_reqs), decode_reqs
+    )
     for i, decode_req in enumerate(decode_reqs):
         if decode_req.kv_receiver.require_staging and staging_handler.is_failed(
             decode_req

@@ -312,7 +312,7 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=0))
         with patch(
             "sglang.srt.disaggregation.decode.poll_and_all_reduce",
-            side_effect=lambda receivers, group: [r.poll() for r in receivers],
+            side_effect=lambda receivers, reqs, group: [r.poll() for r in receivers],
         ):
             self.assertEqual(queue.pop_preallocated(), ([], []))
             self.flush()

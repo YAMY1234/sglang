@@ -1057,6 +1057,7 @@ class TestPollCollectives(CustomTestCase):
                 sizes = {tp: tp_size, cp: cp_size}
                 peers = {tp: tp_peers, cp: cp_peers}
                 pollers = [Mock(poll=Mock(return_value=state)) for state in local]
+                reqs = [Mock() for _ in local]
 
                 def reduce(tensor, op, group):
                     self.assertEqual(op, dist.ReduceOp.MIN)
@@ -1079,7 +1080,7 @@ class TestPollCollectives(CustomTestCase):
                     patch.object(dist, "get_world_size", side_effect=sizes.__getitem__),
                     patch.object(dist, "all_reduce", side_effect=reduce) as all_reduce,
                 ):
-                    result = poll_and_all_reduce_attn_cp_tp_group(pollers, cp, tp)
+                    result = poll_and_all_reduce_attn_cp_tp_group(pollers, reqs, cp, tp)
 
                 self.assertEqual(result, expected)
                 self.assertEqual(all_reduce.call_args_list, expected_calls)
@@ -1097,7 +1098,10 @@ class TestPollCollectives(CustomTestCase):
                 torch, "tensor", side_effect=AssertionError("No tensor needed")
             ),
         ):
-            self.assertEqual(poll_and_all_reduce(pollers, object()), states)
+            self.assertEqual(
+                poll_and_all_reduce(pollers, [Mock() for _ in states], object()),
+                states,
+            )
         all_reduce.assert_not_called()
 
     def test_singleton_still_waits_for_decode_metadata(self):
@@ -1114,7 +1118,9 @@ class TestPollCollectives(CustomTestCase):
             patch.object(dist, "get_world_size", return_value=1),
             patch.object(dist, "all_reduce") as all_reduce,
         ):
-            result = poll_and_all_reduce(pollers, object(), requests, metadata)
+            result = poll_and_all_reduce(
+                pollers, [r.req for r in requests], object(), requests, metadata
+            )
         self.assertEqual(result, [KVPoll.Transferring, KVPoll.Success])
         all_reduce.assert_not_called()
 
@@ -1143,7 +1149,7 @@ class TestPollCollectives(CustomTestCase):
             patch.object(dist, "get_world_size", return_value=1),
             patch.object(dist, "all_reduce") as all_reduce,
         ):
-            result = poll_and_all_reduce([poller], object())
+            result = poll_and_all_reduce([poller], [Mock(bootstrap_room=1)], object())
         self.assertEqual(result, [KVPoll.Failed])
         all_reduce.assert_not_called()
 
@@ -1159,6 +1165,7 @@ class TestPollCollectives(CustomTestCase):
             )
             for room in range(1, 8)
         ]
+        reqs = [dr.req for dr in decode_reqs]
         injector = disagg_utils._RequestFailureInjector()
         with tempfile.TemporaryDirectory() as tmp:
             gate = os.path.join(tmp, "arm")
@@ -1170,19 +1177,21 @@ class TestPollCollectives(CustomTestCase):
                 ),
                 patch.object(disagg_utils, "_request_failure_injector", injector),
             ):
-                closed = disagg_utils._poll_with_failure_injection(pollers, decode_reqs)
+                closed = disagg_utils._poll_with_failure_injection(
+                    pollers, reqs, decode_reqs
+                )
                 self.assertNotIn(int(KVPoll.Failed), closed)
                 self.assertEqual(injector.seen, set())
 
                 open(gate, "w").close()
                 injector.next_gate_check = 0.0
-                prealloc = disagg_utils._poll_with_failure_injection(pollers)
+                prealloc = disagg_utils._poll_with_failure_injection(pollers, reqs)
                 self.assertNotIn(int(KVPoll.Failed), prealloc)
                 self.assertEqual(injector.seen, set())
                 with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
                     for _ in range(3):
                         polls = disagg_utils._poll_with_failure_injection(
-                            pollers, decode_reqs
+                            pollers, reqs, decode_reqs
                         )
                         failed = [
                             dr.req.bootstrap_room
@@ -1209,7 +1218,9 @@ class TestPollCollectives(CustomTestCase):
         injector = disagg_utils._RequestFailureInjector()
         with patch.object(disagg_utils, "_request_failure_injector", injector):
             self.assertEqual(
-                disagg_utils._poll_with_failure_injection([poller], [decode_req]),
+                disagg_utils._poll_with_failure_injection(
+                    [poller], [decode_req.req], [decode_req]
+                ),
                 [int(KVPoll.Success)],
             )
         self.assertEqual(injector.seen, set())

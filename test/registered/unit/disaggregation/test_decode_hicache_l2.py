@@ -350,13 +350,17 @@ def _tp_restore_worker(rank, store):
                 ),
             )
             polls = poll_and_all_reduce(
-                [HiCacheRestoreGatedKVReceiver(dr) for dr in requests], dist.group.WORLD
+                [HiCacheRestoreGatedKVReceiver(dr) for dr in requests],
+                [dr.req for dr in requests],
+                dist.group.WORLD,
             )
             case.assertTrue(all(p == KVPoll.Transferring for p in polls))
         case._complete()
         case.queue._process_hicache_local_restores(requests)
         polls = poll_and_all_reduce(
-            [HiCacheRestoreGatedKVReceiver(dr) for dr in requests], dist.group.WORLD
+            [HiCacheRestoreGatedKVReceiver(dr) for dr in requests],
+            [dr.req for dr in requests],
+            dist.group.WORLD,
         )
         case.assertTrue(all(p == KVPoll.Success for p in polls))
         for dr in requests:

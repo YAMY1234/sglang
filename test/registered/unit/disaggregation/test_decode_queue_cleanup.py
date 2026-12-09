@@ -269,7 +269,7 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             queue.scheduler = scheduler
 
             def reduce_with_peer(
-                pollers, group, decode_reqs=None, metadata_buffers=None
+                pollers, reqs, group, decode_reqs=None, metadata_buffers=None
             ):
                 return [min(int(p.poll()), int(peer_poll)) for p in pollers]
 

@@ -33,8 +33,9 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.disaggregation.fake.conn import FakeKVReceiver
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components import request_retirer as retirer_mod
@@ -42,6 +43,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -1486,6 +1488,68 @@ class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
 
         self.assertEqual(polls, [int(KVPoll.Failed)])
         self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=801 pid=\d+$")
+
+
+class TestProbInjectionUnderFakeTransfer(CustomTestCase):
+    """A fake-transfer request polls a FakeKVReceiver, which has no
+    bootstrap_room. A PROB injection on the polls that pass raw receivers must
+    still fail the request and log the request's room."""
+
+    ROOM = 802
+
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+        failure_prob = patch.object(
+            envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=1.0
+        )
+        failure_prob.start()
+        self.addCleanup(failure_prob.stop)
+        q = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        q.queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda x: x.req)
+        q.transfer_backend = disagg_utils.TransferBackend.FAKE
+        q.kv_manager = None
+        q.pp_size = 1
+        q.gloo_group = dist.group.WORLD
+        q.tp_rank = 0
+        q.scheduler = SimpleNamespace(
+            metrics_reporter=SimpleNamespace(enable_metrics=False)
+        )
+        self.req = FakeReq(
+            bootstrap_room=self.ROOM,
+            rid=str(self.ROOM),
+            bootstrap_host="10.0.0.2",
+            bootstrap_port=8998,
+        )
+        decode_req = q._create_receiver_and_enqueue(self.req)
+        self.assertIsInstance(decode_req.kv_receiver, FakeKVReceiver)
+        self.q = q
+
+    def test_prealloc_handshake_poll_logs_the_request_room(self):
+        with (
+            patch.object(decode_mod, "prepare_abort") as prepare_abort,
+            self.assertLogs(disagg_utils.logger, level="WARNING") as logs,
+        ):
+            self.q._update_handshake_waiters()
+
+        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=802 pid=\d+$")
+        self.assertIs(prepare_abort.call_args.args[0], self.req)
+
+    def test_pp_decode_consensus_poll_logs_the_request_room(self):
+        scheduler = SimpleNamespace(
+            attn_cp_cpu_group=dist.group.WORLD, attn_tp_cpu_group=dist.group.WORLD
+        )
+        with self.assertLogs(disagg_utils.logger, level="WARNING") as logs:
+            rids = SchedulerPPMixin.get_rids(
+                scheduler,
+                list(self.q.queue.items()),
+                False,
+                [KVPoll.WaitingForInput],
+                [KVPoll.Failed],
+            )
+
+        self.assertEqual(rids, ([], [self.req.rid]))
+        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=802 pid=\d+$")
 
 
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):

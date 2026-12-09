@@ -641,6 +641,7 @@ class PrefillBootstrapQueue:
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
                 [req.disagg_kv_sender for req in queue],
+                queue,
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
             )
@@ -754,6 +755,7 @@ class SchedulerDisaggregationPrefillMixin:
             return
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in candidates],
+            candidates,
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
@@ -1400,6 +1402,7 @@ class SchedulerDisaggregationPrefillMixin:
         transfer_queue = list(self.disagg_prefill_transfer_queue)
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in transfer_queue],
+            transfer_queue,
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
@@ -1680,6 +1683,7 @@ class SchedulerDisaggregationPrefillMixin:
             return False
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender],
+            [req],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
