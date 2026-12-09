@@ -585,12 +585,23 @@ class UnifiedCacheLinkerWrapper:
         self.prefetches[request] = state
         if not pages:
             return False
+        # Head-sliced members: the leader's tier verdict (page ids, -1: take a
+        # slot) reaches every member through the attention group's MIN; the
+        # others propose the int64 max. None (alike on every member): no MIN.
+        vote = getattr(self.cache_linker, "adopt_vote", None)
+        proposal = vote(req.rid, pages) if vote is not None else None
+        if proposal is not None:
+            agreed = torch.from_numpy(proposal)
+            self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
         try:
             # A linker that owns slots for some of these pages (a tier of the
             # same pool) hands them over here, before any slot is taken:
             # {pool name: per-token slots, -1 where the pool takes one}.
-            adopt = getattr(self.cache_linker, "adopt_slots", None)
-            adopted = adopt(req.rid, pages) if adopt is not None else None
+            if proposal is not None:
+                adopted = self.cache_linker.adopt_commit(req.rid, agreed.numpy())
+            else:
+                adopt = getattr(self.cache_linker, "adopt_slots", None)
+                adopted = adopt(req.rid, pages) if adopt is not None else None
             for component in self._components:
                 kw = {}
                 if adopted is not None and getattr(component, "adopts_linker_slots", False):

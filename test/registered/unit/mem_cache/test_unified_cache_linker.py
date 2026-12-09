@@ -20,6 +20,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -1820,6 +1821,40 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert allocator.available_size() == free - 4
                 else:
                     assert allocator.available_size() == free + 2
+
+    def test_head_sliced_members_load_the_slots_their_group_agreed_on(self):
+        """A linker that votes on its own slots (adopt_vote: a head-sliced
+        member server's tier) gets them through the attention group's MIN of
+        the members' proposals, per page, before any slot is taken; LOAD then
+        uses what adopt_commit answers for that MIN, and adopt_slots is not
+        asked."""
+        cache, backend, req, allocator = self._fixture()
+        own = allocator.alloc(2)  # (one page the linker holds)
+        page = int(own[0]) // 2
+        backend.adopt_vote = MagicMock(
+            side_effect=lambda rid, pages: np.array(
+                [page] + [-1] * (pages - 1), dtype=np.int64
+            )
+        )
+        backend.adopt_commit = MagicMock(
+            side_effect=lambda rid, agreed: {
+                "kv": own.tolist() + [-1] * (2 * len(agreed) - 2)
+            }
+        )
+        backend.adopt_slots = MagicMock()
+        reduced = []
+        cache._all_reduce_attn_groups = lambda t, op: reduced.append(
+            (t.dtype, tuple(t.shape), op)
+        )
+        free = allocator.available_size()
+        assert self._enqueue(cache, req) is True
+        ((_, pages),) = [c.args for c in backend.adopt_vote.call_args_list]
+        assert (torch.int64, (pages,), torch.distributed.ReduceOp.MIN) in reduced
+        assert backend.adopt_commit.call_args.args[1].tolist()[0] == page
+        backend.adopt_slots.assert_not_called()
+        (transfer,) = backend.prefetch.call_args.args[0]
+        assert transfer.device_indices[:2].tolist() == own.tolist()
+        assert allocator.available_size() == free - 2 * (pages - 1)
 
     def test_review_abort_then_same_rid_new_attempt_does_not_free_a_running_reads_slots(
         self,
