@@ -97,7 +97,15 @@ struct Params {
   int64_t x_stride;
   int32_t num_tokens;
   int32_t tile_tokens;
+  // EP window (SGLANG_Q38_FUSED_ROUTING_EP): experts [start, start + num) are local. Selection stays over all 512;
+  // only local experts get rows, tiles and token-map entries, other picks map to -1 (FlashInfer's isLocalExpert).
+  int32_t local_expert_start = 0;
+  int32_t num_local_experts = kNumExperts;
 };
+
+SGL_DEVICE bool is_local(const Params& p, int expert) {
+  return static_cast<unsigned>(expert - p.local_expert_start) < static_cast<unsigned>(p.num_local_experts);
+}
 
 // cub::Traits<__nv_bfloat16>::TwiddleIn / TwiddleOut.
 SGL_DEVICE uint32_t twiddle_in(uint32_t bits) {
@@ -352,8 +360,9 @@ __global__ __launch_bounds__(q38_fused_routing::kThreads)  //
     if (lane < kTopK) {
       params.weights[t * kTopK + lane] = weight;
       params.ids[t * kTopK + lane] = expert;
-      atomicOr(&s_mask[expert], 1u << t);
-      my_expert[j] = expert;
+      const bool local = is_local(params, expert);
+      if (local) atomicOr(&s_mask[expert], 1u << t);
+      my_expert[j] = local ? expert : -1;
     }
   }
   __syncthreads();
@@ -383,7 +392,7 @@ __global__ __launch_bounds__(q38_fused_routing::kThreads)  //
     const int cta = cta_off + c;
     const int tile_end = (cta + 1) * tile;
     const int mn_limit = min(tile_end, limit);
-    params.cta_idx_xy_to_batch_idx[cta] = tid;
+    params.cta_idx_xy_to_batch_idx[cta] = tid - params.local_expert_start;
     params.cta_idx_xy_to_mn_limit[cta] = mn_limit;
     for (int p = mn_limit; p < tile_end; ++p) params.permuted_idx_to_token_idx[p] = -1;
   }
@@ -400,6 +409,10 @@ __global__ __launch_bounds__(q38_fused_routing::kThreads)  //
     const int t = warp_id + j * kWarps;
     if (t >= M || lane >= kTopK) continue;
     const int e = my_expert[j];
+    if (e < 0) {
+      params.expanded_idx_to_permuted_idx[t * kTopK + lane] = -1;
+      continue;
+    }
     const int permuted = s_padded_off[e] + __popc(s_mask[e] & ((1u << t) - 1u));
     params.expanded_idx_to_permuted_idx[t * kTopK + lane] = permuted;
     params.permuted_idx_to_token_idx[permuted] = t;
@@ -468,13 +481,13 @@ SGL_DEVICE int select_row(const Params& p, Warp const& warp, int t, int lane) {
 
 // 33-512 rows. CTAs 0..kCtas-1 are one cluster that routes and builds the metadata; the CTAs after it quantize.
 // The grid is a whole number of clusters; the quant CTAs never touch a cluster barrier.
-template <bool kUsePDL, int kCtas, int kThreads>
+template <bool kUsePDL, int kCtas, int kThreads, int kMaxRows = q38_fused_routing::kClusterMaxTokens>
 __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
     q38_fused_routing_cluster_kernel(const __grid_constant__ q38_fused_routing::Params params) {
   using namespace q38_fused_routing;
   namespace cg = cooperative_groups;
   constexpr int kWarpsC = kThreads / 32;
-  constexpr int kRowsPerCta = kClusterMaxTokens / kCtas;
+  constexpr int kRowsPerCta = kMaxRows / kCtas;
   constexpr int kRowsPerWarp = kRowsPerCta / kWarpsC;
   static_assert(kRowsPerCta <= 64, "one u64 mask bit per row");
   static_assert(kRowsPerWarp >= 1 && kRowsPerCta % kWarpsC == 0);
@@ -516,8 +529,9 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
     if (r >= rows) continue;
     const int expert = select_row(params, warp, row0 + r, lane);
     if (lane < kTopK) {
-      atomicOr(&s_mask[expert], 1ull << r);
-      my_expert[j] = expert;
+      const bool local = is_local(params, expert);
+      if (local) atomicOr(&s_mask[expert], 1ull << r);
+      my_expert[j] = local ? expert : -1;
     }
   }
   __syncthreads();
@@ -565,7 +579,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
         const int cta = cta_off + c;
         const int tile_end = (cta + 1) * tile;
         const int mn_limit = min(tile_end, limit);
-        params.cta_idx_xy_to_batch_idx[cta] = tid;
+        params.cta_idx_xy_to_batch_idx[cta] = tid - params.local_expert_start;
         params.cta_idx_xy_to_mn_limit[cta] = mn_limit;
         for (int p = mn_limit; p < tile_end; ++p) params.permuted_idx_to_token_idx[p] = -1;
       }
@@ -584,6 +598,10 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
     if (r >= rows || lane >= kTopK) continue;
     const int e = my_expert[j];
     const int t = row0 + r;
+    if (e < 0) {
+      params.expanded_idx_to_permuted_idx[t * kTopK + lane] = -1;
+      continue;
+    }
     const int permuted = s_offset[e] + __popcll(s_mask[e] & ((1ull << r) - 1ull));
     params.expanded_idx_to_permuted_idx[t * kTopK + lane] = permuted;
     params.permuted_idx_to_token_idx[permuted] = t;
@@ -596,15 +614,23 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
 // cluster is non-portable, so a device that cannot run one gets the portable 8 x 1024 shape (same outputs).
 template <bool kUsePDL, int kCtas = 16, int kThreads = 512>
 struct Q38FusedRoutingKernel {
+  // 513-1024 rows (SGLANG_Q38_FUSED_ROUTING_EP): 16 CTAs x 64 rows, a warp per two rows.
+  static constexpr int kBigCtas = 16, kBigThreads = 1024, kBigRows = 1024;
+
   static bool shape_supported() {
-    if constexpr (kCtas <= 8) {
+    return shape_supported_for<kCtas, kThreads, q38_fused_routing::kClusterMaxTokens>();
+  }
+
+  template <int C, int T, int R>
+  static bool shape_supported_for() {
+    if constexpr (C <= 8) {
       return true;
     } else {
       static const bool ok = [] {
-        const auto kernel = q38_fused_routing_cluster_kernel<kUsePDL, kCtas, kThreads>;
+        const auto kernel = q38_fused_routing_cluster_kernel<kUsePDL, C, T, R>;
         cudaLaunchConfig_t config = {};
-        config.gridDim = dim3(kCtas);
-        config.blockDim = dim3(kThreads);
+        config.gridDim = dim3(C);
+        config.blockDim = dim3(T);
         int clusters = 0;
         const bool fits =
             cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) == cudaSuccess &&
@@ -621,12 +647,17 @@ struct Q38FusedRoutingKernel {
     return shape_supported() ? kCtas : 8;
   }
 
-  template <int C, int T>
+  template <int C, int T, int R = q38_fused_routing::kClusterMaxTokens>
   static void launch_cluster(int64_t M, DLDevice device, const q38_fused_routing::Params& params) {
     // One routing cluster, then the quant CTAs rounded up to whole clusters (__cluster_dims__ is compiled in).
     const int64_t quant_ctas = host::div_ceil(M * q38_fused_routing::kBlocksPerRow, int64_t{T});
     const auto grid = static_cast<uint32_t>(C + host::div_ceil(quant_ctas, int64_t{C}) * C);
-    host::LaunchKernel(grid, T, device).enable_pdl(kUsePDL)(q38_fused_routing_cluster_kernel<kUsePDL, C, T>, params);
+    host::LaunchKernel(grid, T, device).enable_pdl(kUsePDL)(q38_fused_routing_cluster_kernel<kUsePDL, C, T, R>, params);
+  }
+
+  // 1 if this device runs the 513-1024 row cluster.
+  static int64_t big_rows_supported() {
+    return shape_supported_for<kBigCtas, kBigThreads, kBigRows>() ? 1 : 0;
   }
 
   static int64_t max_num_ctas(int64_t num_tokens, int64_t tile) {
@@ -652,7 +683,9 @@ struct Q38FusedRoutingKernel {
       const tvm::ffi::TensorView num_non_exiting_ctas,
       const tvm::ffi::TensorView total_num_padded_tokens,
       const tvm::ffi::TensorView num_tokens_per_expert,
-      int64_t tile_tokens) {
+      int64_t tile_tokens,
+      int64_t local_expert_start,
+      int64_t num_local_experts) {
     using namespace host;
     namespace R = q38_fused_routing;
 
@@ -684,7 +717,12 @@ struct Q38FusedRoutingKernel {
     }
 
     const int64_t M = M_.unwrap();
-    RuntimeCheck(M >= 1 && M <= R::kClusterMaxTokens, "q38_fused_routing: 1-512 rows");
+    RuntimeCheck(
+        M >= 1 && (M <= R::kClusterMaxTokens || (M <= kBigRows && big_rows_supported())),
+        "q38_fused_routing: 1-512 rows (1-1024 with a 16-CTA cluster)");
+    RuntimeCheck(
+        local_expert_start >= 0 && num_local_experts >= 1 && local_expert_start + num_local_experts <= R::kNumExperts,
+        "q38_fused_routing: local expert window");
     RuntimeCheck(tile_tokens >= 1 && tile_tokens <= 256, "q38_fused_routing: tile_tokens must be in [1, 256]");
     const int64_t max_ctas = max_num_ctas(M, tile_tokens);
     RuntimeCheck(expanded_idx_to_permuted_idx.size(0) >= M * R::kTopK, "q38_fused_routing: expanded map too small");
@@ -721,10 +759,14 @@ struct Q38FusedRoutingKernel {
         .x_stride = x.stride(0),
         .num_tokens = static_cast<int32_t>(M),
         .tile_tokens = static_cast<int32_t>(tile_tokens),
+        .local_expert_start = static_cast<int32_t>(local_expert_start),
+        .num_local_experts = static_cast<int32_t>(num_local_experts),
     };
     if (M <= R::kMaxTokens) {
       const auto grid = static_cast<uint32_t>(1 + div_ceil(M * R::kBlocksPerRow, int64_t{R::kThreads}));
       LaunchKernel(grid, R::kThreads, device.unwrap()).enable_pdl(kUsePDL)(q38_fused_routing_kernel<kUsePDL>, params);
+    } else if (M > R::kClusterMaxTokens) {
+      launch_cluster<kBigCtas, kBigThreads, kBigRows>(M, device.unwrap(), params);
     } else {
       if (shape_supported()) {
         launch_cluster<kCtas, kThreads>(M, device.unwrap(), params);

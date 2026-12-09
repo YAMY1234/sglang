@@ -34,6 +34,10 @@ TOP_K = 10
 HIDDEN_SIZE = 2560
 MAX_TOKENS = 32  # single-CTA kernel; the cluster kernel takes the rest
 MAX_ROWS = 512  # cluster kernel: 16 CTAs x 32 rows (8 x 64 where 16-CTA clusters cannot run)
+# SGLANG_Q38_FUSED_ROUTING_EP: an EP window of local experts, and 513-1024 rows on a 16 x 1024 cluster
+# (attention-DP gathered decode rows, e.g. DEP4 at 44 requests x 4 tokens x 4 ranks = 704).
+EP_ENABLED = os.environ.get("SGLANG_Q38_FUSED_ROUTING_EP", "0") == "1"
+BIG_MAX_ROWS = 1024
 _SF_VEC = 16
 
 
@@ -59,6 +63,7 @@ def _jit_module() -> Module:
         cuda_wrappers=[
             ("run", f"Q38FusedRoutingKernel<{args}>::run"),
             ("cluster_ctas", f"Q38FusedRoutingKernel<{args}>::cluster_ctas"),
+            ("big_rows_supported", f"Q38FusedRoutingKernel<{args}>::big_rows_supported"),
         ],
         # FlashInfer builds its routing kernels with fast math; the softmax must
         # lower identically. The quant half is inline PTX and unaffected.
@@ -81,6 +86,7 @@ def _jit_module_wide() -> Module:
         cuda_wrappers=[
             ("run", f"Q38FusedRoutingKernel<{args}, 16, 1024>::run"),
             ("cluster_ctas", f"Q38FusedRoutingKernel<{args}, 16, 1024>::cluster_ctas"),
+            ("big_rows_supported", f"Q38FusedRoutingKernel<{args}, 16, 1024>::big_rows_supported"),
         ],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
     )
@@ -111,10 +117,14 @@ def _rows_aligned(t: torch.Tensor) -> bool:
     return t.stride(1) == 1 and t.stride(0) % 8 == 0 and t.data_ptr() % 16 == 0
 
 
+def max_rows() -> int:
+    return BIG_MAX_ROWS if EP_ENABLED and int(_jit_module().big_rows_supported()) else MAX_ROWS
+
+
 def covered(router_logits: torch.Tensor, x: torch.Tensor, global_scale: torch.Tensor) -> bool:
     return (
         x.dim() == 2
-        and 1 <= x.shape[0] <= MAX_ROWS
+        and 1 <= x.shape[0] <= max_rows()
         and x.shape[1] == HIDDEN_SIZE
         and x.dtype == torch.bfloat16
         and _rows_aligned(x)
@@ -147,6 +157,8 @@ def fused_routing(
     ids: torch.Tensor,
     weights: torch.Tensor,
     tile_tokens: int,
+    local_expert_start: int = 0,
+    num_local_experts: int = NUM_EXPERTS,
 ) -> FusedRouting:
     """Writes x_fp4, x_sf, ids [M, 10] int32 and weights [M, 10] bf16 in place.
     Caller must have checked covered(). The metadata is sized as FlashInfer's
@@ -193,6 +205,8 @@ def fused_routing(
         metadata.total_num_padded_tokens,
         metadata.num_tokens_per_expert,
         int(tile_tokens),
+        int(local_expert_start),
+        int(num_local_experts),
     )
     return FusedRouting(ids, metadata)
 
