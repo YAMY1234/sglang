@@ -314,6 +314,21 @@ def layer_norm_gated_fwd(
     return y, mean, rstd, residual_out if residual_out is not None else x
 
 
+@triton.jit
+def _sigmoid_ex2ftz(g):
+    # tl.sigmoid with ex2.approx.ftz: drops the subnormal fix-up of ex2.approx, bit-identical for
+    # every fp32 g (2^32 sweep); the -log2e multiply and div.full stay.
+    e = tl.inline_asm_elementwise(
+        "ex2.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [g * -1.4426950408889634],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    return 1 / (1 + e)
+
+
 # K31PF_NORMQ (kimi_k3.py): layer_norm_gated_fwd_kernel's RMS + sigmoid-gate arithmetic, line for line,
 # with the MXFP8 quantization of its bf16 output fused (FlashInfer mxfp8_quantize numerics: bf16 group
 # amax, UE8M0 scale rounded up, x * 2^-e clamped to +-448, RN e4m3; 128x4-swizzled scales). Rows are
@@ -349,17 +364,8 @@ def rms_norm_sigmoid_gated_mxfp8_fwd_kernel(
 
     p_x = tl.make_block_ptr(x, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
     b_x = tl.load(p_x, boundary_check=(0, 1)).to(tl.float32)
-    b_xbar = tl.where(m_d[None, :], b_x, 0.0)
-    b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
-    b_rstd = 1 / tl.sqrt(b_var + eps)
-
-    p_rstd = tl.make_block_ptr(rstd, (T,), (1,), (i_t * BT,), (BT,), (0,))
-    tl.store(p_rstd, b_rstd.to(p_rstd.dtype.element_ty), boundary_check=(0,))
-
-    b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
-    b_x_hat = b_x * b_rstd[:, None]
-    b_y = b_x_hat * b_w[None, :]
-
+    # w and the gate right after x: one DRAM round trip per program; w as a [1, BD] tile.
+    b_w = tl.load(w + o_d[None, :], mask=m_d[None, :]).to(tl.float32)
     if G_STRIDED:
         o_r = i_t * BT + tl.arange(0, BT)
         m_r = o_r < T
@@ -374,7 +380,17 @@ def rms_norm_sigmoid_gated_mxfp8_fwd_kernel(
     else:
         p_g = tl.make_block_ptr(g, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
         b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
-    b_y = b_y * tl.sigmoid(b_g)
+    b_xbar = tl.where(m_d[None, :], b_x, 0.0)
+    b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
+    b_rstd = 1 / tl.sqrt(b_var + eps)
+
+    # rstd stored from its reduction layout (row pointers, no block pointer).
+    o_rs = i_t * BT + tl.arange(0, BT)
+    tl.store(rstd + o_rs, b_rstd.to(rstd.dtype.element_ty), mask=o_rs < T)
+
+    b_x_hat = b_x * b_rstd[:, None]
+    b_y = b_x_hat * b_w
+    b_y = b_y * _sigmoid_ex2ftz(b_g)
 
     # The stock kernel's bf16 store rounding, then FlashInfer's MXFP8 quantization.
     b_y3 = tl.reshape(b_y.to(tl.bfloat16).to(tl.float32), (BT, BD // 32, 32))

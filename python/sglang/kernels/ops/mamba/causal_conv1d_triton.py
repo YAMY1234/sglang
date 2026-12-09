@@ -16,6 +16,21 @@ from sglang.srt.environ import envs
 PAD_SLOT_ID = -1
 
 
+@triton.jit
+def _silu_ex2ftz(acc):
+    # x / (1 + exp(-x)) with ex2.approx.ftz: drops the subnormal fix-up of ex2.approx,
+    # bit-identical for every fp32 x (2^32 sweep); the -log2e multiply and div.full stay.
+    e = tl.inline_asm_elementwise(
+        "ex2.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [acc * -1.4426950408889634],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    return acc / (1 + e)
+
+
 # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
 # (sequence, chunk) pairs in these units.
 CAUSAL_CONV1D_FWD_BLOCK_M = 8
@@ -383,7 +398,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             acc += col2 * w_col2
             acc += x0 * w_col3
             if SILU_ACTIVATION:
-                acc = acc / (1 + tl.exp(-acc))
+                acc = _silu_ex2ftz(acc)
             tl.store(o_ptrs_1d + 0 * stride_o_tok_eff, acc, mask=m0)
             acc = acc_preload
             acc += col1 * w_col0
@@ -391,7 +406,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             acc += x0 * w_col2
             acc += x1 * w_col3
             if SILU_ACTIVATION:
-                acc = acc / (1 + tl.exp(-acc))
+                acc = _silu_ex2ftz(acc)
             tl.store(o_ptrs_1d + 1 * stride_o_tok_eff, acc, mask=m1)
             acc = acc_preload
             acc += col2 * w_col0
@@ -399,7 +414,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             acc += x1 * w_col2
             acc += x2 * w_col3
             if SILU_ACTIVATION:
-                acc = acc / (1 + tl.exp(-acc))
+                acc = _silu_ex2ftz(acc)
             tl.store(o_ptrs_1d + 2 * stride_o_tok_eff, acc, mask=m2)
             acc = acc_preload
             acc += x0 * w_col0
@@ -407,7 +422,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             acc += x2 * w_col2
             acc += x3 * w_col3
             if SILU_ACTIVATION:
-                acc = acc / (1 + tl.exp(-acc))
+                acc = _silu_ex2ftz(acc)
             tl.store(o_ptrs_1d + 3 * stride_o_tok_eff, acc, mask=m3)
             col0 = x1
             col1 = x2
@@ -457,7 +472,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             col2 = matrix_x
 
         if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
+            acc = _silu_ex2ftz(acc)
         mask_1d = (idx_token < segment_len) & (
             idx_feats < dim
         )  # token-index  # feature-index
