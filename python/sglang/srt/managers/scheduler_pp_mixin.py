@@ -205,6 +205,17 @@ class PPPrefetchVerdicts:
     verdicts: List[int]
 
 
+
+def _merge_transfer_outcome(prev, curr):
+    """Failed on either stage is failed; a load failure's reason (its 503) is
+    kept over a plain failure, and the earlier stage's reason over a later one."""
+    if not isinstance(prev, bool):
+        return prev
+    if not isinstance(curr, bool):
+        return curr
+    return prev or curr
+
+
 class SchedulerPPMixin:
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
@@ -1068,7 +1079,7 @@ class SchedulerPPMixin:
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
         consensus = {
-            rid: prev_transferred[rid] or rid_failed
+            rid: _merge_transfer_outcome(prev_transferred[rid], rid_failed)
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
