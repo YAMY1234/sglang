@@ -1114,6 +1114,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def enable_external_cache_linker(self, value: bool) -> None:
         self._binding.set_enable_external_cache_linker(value)
 
+    @property
+    def external_linker_write_through(self) -> bool:
+        return self._binding.external_linker_write_through()
+
+    @external_linker_write_through.setter
+    def external_linker_write_through(self, value: bool) -> None:
+        self._binding.set_external_linker_write_through(value)
+
     def insert_host(
         self,
         node_id: NodeId,

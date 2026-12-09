@@ -2166,6 +2166,15 @@ macro_rules! tree_core_methods {
                 self.core_attached(py).enable_external_cache_linker()
             }
 
+            /// Whether the external linker takes write-through offloads.
+            fn set_external_linker_write_through(&self, py: Python<'_>, value: bool) {
+                py.detach(|| self.core().set_external_linker_write_through(value));
+            }
+
+            fn external_linker_write_through(&self, py: Python<'_>) -> bool {
+                self.core_attached(py).external_linker_write_through()
+            }
+
             /// Queue the all-cleared placement event.
             fn record_all_cleared_event(&self, py: Python<'_>) {
                 py.detach(|| self.core().record_all_cleared_event());
@@ -3556,6 +3565,18 @@ macro_rules! tree_core_binding {
             /// Whether the direct external-cache linker is wired.
             fn enable_external_cache_linker(&self, py: Python<'_>) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.enable_external_cache_linker(py)))
+            }
+
+            /// Whether the external linker takes write-through offloads.
+            fn set_external_linker_write_through(&self, py: Python<'_>, value: bool) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_external_linker_write_through(py, value);
+                    Ok(())
+                })
+            }
+
+            fn external_linker_write_through(&self, py: Python<'_>) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.external_linker_write_through(py)))
             }
 
             /// Queue the all-cleared placement event.

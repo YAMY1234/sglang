@@ -91,6 +91,7 @@ class LinkerAttachment:
                 cache_linker.close()
             self._cache.linker = None
             self._cache.tree_core.enable_external_cache_linker = False
+            self._cache.tree_core.external_linker_write_through = True
             self._cache.write_through_threshold = threshold
             self._publish_linker(None)
         except Exception as e:

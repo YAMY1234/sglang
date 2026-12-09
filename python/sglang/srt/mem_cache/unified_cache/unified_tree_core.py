@@ -503,6 +503,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
         self._enable_external_cache_linker = False
+        # Whether that linker takes write-through offloads (BackupKV).
+        self.external_linker_write_through = True
         self.write_through_threshold = 256
         self.is_write_back = False
         self.mamba_path_cap_counts_host = False
@@ -1285,7 +1287,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         if self.enable_external_cache_linker:
             return (
-                self._needs_external_linker_offload(node)
+                self.external_linker_write_through
+                and self._needs_external_linker_offload(node)
                 and node.hit_count >= self.write_through_threshold
             )
 

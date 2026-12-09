@@ -207,6 +207,8 @@ class UnifiedTreeCoreInterface(ABC):
     enable_hicache: bool
     enable_storage: bool
     enable_external_cache_linker: bool
+    # Whether the external linker takes write-through offloads (BackupKV).
+    external_linker_write_through: bool
     write_through_threshold: int
     is_write_back: bool
     has_swa_host_pool: bool
