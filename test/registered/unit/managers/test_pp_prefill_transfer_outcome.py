@@ -571,6 +571,8 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.chunked_req = None
         self._pending_chunked_abort_req = None
         self.scheduler_stage_metrics = None
+        self.kv_checksum_computer = None
+        self.chunk_sends = []
 
     def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
         self.sent.append(pickle.dumps(data))
@@ -580,9 +582,11 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def _pp_recv_pyobj_from_prev_stage(self):
         return pickle.loads(self.inbox.popleft())
 
-    def send_kv_chunk(self, req, last_chunk=False, **kwargs):
+    def _send_kv_chunk(self, req, last_chunk=False, end_idx=None):
         """The transfer worker: Success to decode once the last chunk is sent."""
-        if last_chunk:
+        if not last_chunk:
+            self.chunk_sends.append(req.rid)
+        else:
             self.kv_mgr.conclude_transfer(
                 bootstrap_room=req.disagg_kv_sender.bootstrap_room,
                 status=KVPoll.Success,
@@ -602,10 +606,10 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.tree_cache.linker.inflight_load_index = 0
         return req
 
-    def batch(self, reqs):
+    def batch(self, reqs, chunked_req=None):
         return SimpleNamespace(
             reqs=reqs,
-            chunked_req=None,
+            chunked_req=chunked_req,
             spec_info=None,
             prefill_stats=None,
             dp_cooperation_info=None,
@@ -750,6 +754,33 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             self.chunk_extends.append(self._extend(S, CHUNK))
         return reqs, releases, queued, decoded
 
+    def _run_chunked(self, failure, local_result):
+        """r prefilled in three chunks, ending at 2, 3 and 4 tokens, its prefix
+        loaded with the first; then ROUNDS more loop iterations. Each round
+        starts with process_prefill_chunk (publish and send the previous chunk)
+        and schedules the next chunk, holding r in the chunked slot until the
+        last. Returns r on each stage and, per round, the request each stage
+        holds in its chunked slot once the round's batch ran."""
+        self._stages(failure)
+        reqs = [stage.admit("r") for stage in self.stages]
+        slots = []
+        for round_ in range(self.ROUNDS + 1):
+            batches = ()
+            if round_ < 3:
+                last = round_ == 2
+                batches = []
+                for stage, req in zip(self.stages, reqs):
+                    if round_ > 0:
+                        stage.process_prefill_chunk(
+                            None, SimpleNamespace(batch_is_full=False)
+                        )
+                    req.extend_end = 2 + round_
+                    stage.chunked_req = None if last else req
+                    batches.append(stage.batch([req], stage.chunked_req))
+            self._round(batches, local_result)
+            slots.append([s.chunked_req and s.chunked_req.rid for s in self.stages])
+        return reqs, slots
+
     def _extend(self, tokens, chunk=None):
         """(start, count) of the extend each stage schedules for a request with
         these tokens: it starts after the prefix the stage's own tree matches
@@ -878,6 +909,40 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             stage.tree_cache.published.add(PROMPT[:2] if stage.rank == 1 else PROMPT)
         self.assertEqual(self._extend(S), [(4, 2), (2, 4), (4, 2)])
         self.assertEqual(self._extend(S, CHUNK), [(4, 2), (2, 2), (4, 2)])
+
+    def test_chunk_load_failed_on_one_stage_keeps_the_chunks_in_lockstep(self):
+        """r's prefix loads with its first chunk and fails on stage 1 alone.
+        Every stage keeps r in its chunked slot until its last chunk, so the
+        stages compose the same batches; stage 1 sends no KV of r after the
+        failure; at the last chunk r enters stage 1's
+        transfer queue with its sender failed, and the transfer consensus ends
+        it with the load's 503 on every stage, and fails the room on decode."""
+        load_failed = ("External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE)
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, slots = self._run_chunked(False, local_result)
+                self.assertEqual(
+                    slots,
+                    [["r"] * self.PP] * 2 + [[None] * self.PP] * (self.ROUNDS - 1),
+                )
+                self.assertEqual(
+                    [stage.chunk_sends for stage in self.stages],
+                    [["r", "r"], [], ["r", "r"]],
+                )
+                self.assertEqual(
+                    [
+                        (req.finished_reason.message, req.finished_reason.status_code)
+                        for req in reqs
+                    ],
+                    [load_failed] * self.PP,
+                )
+                self.assertEqual(
+                    self.decode.outcome(),
+                    (0, [], ("abort", HTTPStatus.INTERNAL_SERVER_ERROR), 0, False),
+                )
+                self.assertEqual(
+                    [stage.is_fully_idle() for stage in self.stages], [True] * self.PP
+                )
 
     def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
         """With the switch off a kept batch raises in finish_layer_wise_loading;

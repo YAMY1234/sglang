@@ -1352,7 +1352,11 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if (
+                    self.enable_overlap
+                    and not req.pending_bootstrap
+                    and req.discard_output_reason is None
+                ):
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -1834,7 +1838,8 @@ class SchedulerDisaggregationPrefillMixin:
                     req.extend_end,
                     len(req.origin_input_ids),
                 )
-            else:
+            elif req.discard_output_reason is None:
+                # PP: its KV never landed on this stage; it fails at its last chunk.
                 self.send_kv_chunk(req)
 
             if self.chunked_req is not None:
