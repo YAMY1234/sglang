@@ -9,6 +9,7 @@ Qwen3Next-DSA) adds only the flat per-token index-K cache.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import List, Optional
 
@@ -222,6 +223,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
             )
             for layer_offset in range(len(full_attention_layer_ids))
         ]
+        if os.environ.get("SGLANG_GENONLY_RANDOM_QSA_INDEX_K", "0") == "1":
+            # Gen-only harness (fake KV transfer) never writes prompt index keys: all-zero keys tie every score
+            # and send each verify top-k row to its fallback. Random keys stand in for transferred ones.
+            for chunk in self.qsa_compressed_flat.view(-1).split(1 << 24):
+                chunk.copy_(torch.randn(chunk.shape, device=chunk.device))
+            logger.info("SGLANG_GENONLY_RANDOM_QSA_INDEX_K: QSA compressed index keys filled with randn")
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
 
