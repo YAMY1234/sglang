@@ -2924,6 +2924,32 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             buckets=bucket_wait + [30.0, 60.0],
         )
+        self.linker_offload_sync_seconds = Counter(
+            name="sglang:linker_offload_sync_seconds_total",
+            documentation="Scheduler time in the per-step agreement on completed "
+            "writes to the external store: the all-reduce across ranks, then "
+            "take and commit. Linkers that take no write-through skip it.",
+            labelnames=labels.keys(),
+        )
+        self.linker_offload_syncs = Counter(
+            name="sglang:linker_offload_syncs_total",
+            documentation="Scheduler steps that ran the agreement on completed "
+            "writes to the external store.",
+            labelnames=labels.keys(),
+        )
+        self.linker_offload_offer_seconds = Counter(
+            name="sglang:linker_offload_offer_seconds_total",
+            documentation="Scheduler time offering write-through nodes to the "
+            "linker: building each node's transfers, locking it, and the "
+            "linker's accept or decline.",
+            labelnames=labels.keys(),
+        )
+        self.linker_offload_offered_nodes = Counter(
+            name="sglang:linker_offload_offered_nodes_total",
+            documentation="Tree nodes write-through offered to the linker, "
+            "accepted or not.",
+            labelnames=labels.keys(),
+        )
         self.linker_offloads_in_flight = Gauge(
             name="sglang:linker_offloads_in_flight",
             documentation="Writes to the external store queued and not yet "
@@ -2967,6 +2993,14 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.linker_offload_duration_seconds.labels(**self.labels).observe(
             duration_seconds
         )
+
+    def observe_linker_offload_sync(self, seconds: float) -> None:
+        self.linker_offload_sync_seconds.labels(**self.labels).inc(seconds)
+        self.linker_offload_syncs.labels(**self.labels).inc()
+
+    def observe_linker_offload_offers(self, seconds: float, num_nodes: int) -> None:
+        self.linker_offload_offer_seconds.labels(**self.labels).inc(seconds)
+        self.linker_offload_offered_nodes.labels(**self.labels).inc(num_nodes)
 
     def set_linker_offloads_in_flight(self, count: int) -> None:
         self.linker_offloads_in_flight.labels(**self.labels).set(count)

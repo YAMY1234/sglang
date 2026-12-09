@@ -2096,6 +2096,7 @@ def test_check_hicache_events_commits_common_rank_results():
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.linker = SimpleNamespace(
         write_through=True,
+        metrics=None,
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
@@ -2135,6 +2136,53 @@ def test_check_hicache_events_agrees_no_offloads_for_a_linker_without_write_thro
     cache.linker.num_completed_offloads.assert_not_called()
     cache._all_reduce_attn_groups.assert_not_called()
     assert polled == [True]
+
+
+@pytest.mark.parametrize("write_through", [True, False])
+def test_check_hicache_events_times_the_offload_agreement(write_through):
+    metrics = _RecordingRadixCacheMetrics()
+    metrics.init_linker_metrics()
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.linker = SimpleNamespace(
+        write_through=write_through,
+        metrics=metrics,
+        num_completed_offloads=lambda: 0,
+        take_completed_offloads=lambda count: [],
+        check_prefetch_events=lambda: None,
+    )
+    cache._all_reduce_attn_groups = lambda value, op: None
+
+    cache.check_hicache_events()
+    cache.check_hicache_events()
+
+    assert metrics.value(metrics.linker_offload_syncs) == (2 if write_through else 0)
+    assert (metrics.value(metrics.linker_offload_sync_seconds) > 0) is write_through
+
+
+def test_offload_offers_are_timed_and_counted():
+    linker = _FakeLinker()
+    metrics = _RecordingRadixCacheMetrics()
+    nodes = {
+        node_id: SimpleNamespace(
+            id=node_id,
+            external_cache_stored=node_id == 8,
+            write_through_pending_id=None,
+        )
+        for node_id in (7, 8)
+    }
+    cache = _cache_for_wrapper(
+        tree_core=_FakeExternalTreeCore(nodes),
+        inc_lock_ref=lambda node_id: SimpleNamespace(to_dec_params=lambda: None),
+        metrics_collector=metrics,
+        page_size=1,
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+
+    wrapper.offload_nodes([7, 8])
+
+    assert metrics.value(metrics.linker_offload_offered_nodes) == 2
+    assert metrics.value(metrics.linker_offload_offer_seconds) > 0
+    assert len(linker.queued_offloads) == 1
 
 
 @pytest.mark.parametrize("accepts", [True, False])
