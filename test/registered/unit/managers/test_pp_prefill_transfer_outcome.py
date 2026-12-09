@@ -333,7 +333,8 @@ class TestPPConsensusOverRealTransport(CustomTestCase):
                 raise AssertionError(f"ranks failed: {errors}")
 
 
-ROOM, PROMPT = 7, (1, 2, 3, 4)
+# s: a later request sharing r's prompt; CHUNK: a chunk budget below its extend.
+ROOM, PROMPT, S, CHUNK = 7, (1, 2, 3, 4), (1, 2, 3, 4, 5, 6), 2
 
 
 class _DecodeKVManager(CommonKVManager):
@@ -735,6 +736,7 @@ class TestPPOneStageLoadFailure(CustomTestCase):
         reqs = [stage.admit("r") for stage in self.stages]
         batches = [stage.batch([req]) for stage, req in zip(self.stages, reqs)]
         releases, queued, decoded, self.matched = [], [], [], []
+        self.extends, self.chunk_extends = [], []
         for round_ in range(self.ROUNDS + 1):
             releases.append(self._round(batches if round_ == 0 else (), local_result))
             queued.append(
@@ -744,7 +746,22 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             self.matched.append(
                 [stage.tree_cache.published.match(PROMPT) for stage in self.stages]
             )
+            self.extends.append(self._extend(S))
+            self.chunk_extends.append(self._extend(S, CHUNK))
         return reqs, releases, queued, decoded
+
+    def _extend(self, tokens, chunk=None):
+        """(start, count) of the extend each stage schedules for a request with
+        these tokens: it starts after the prefix the stage's own tree matches
+        and, with a chunk budget, runs for at most that many tokens. The next
+        stage takes the previous one's hidden states as they come
+        (attn_boundary.from_pp), sized and positioned by the previous stage."""
+        extends = []
+        for stage in self.stages:
+            start = stage.tree_cache.published.match(tokens)
+            count = len(tokens) - start
+            extends.append((start, count if chunk is None else min(count, chunk)))
+        return extends
 
     def test_quiet_failed_read_on_one_stage_ends_the_request_with_503_on_every_stage(
         self,
@@ -826,6 +843,41 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                     [stage.tree_cache.published for stage in self.stages],
                     [set()] * self.PP,
                 )
+
+    def test_load_failed_on_one_stage_gives_the_stages_different_extend_shapes(self):
+        """(b) s, scheduled in a round after r's batch, must extend the same
+        tokens on every stage: r failed, so from the start of s. With stage 1's
+        tree missing r's prompt, stage 1 extends 6 tokens and stages 0 and 2
+        extend 2, so stage 1's forward gets 2 tokens' hidden states for its
+        6-token batch."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                self._run(False, local_result)
+                self.assertEqual(
+                    self.extends, [[(0, len(S))] * self.PP] * (self.ROUNDS + 1)
+                )
+
+    def test_load_failed_on_one_stage_misaligns_a_chunk_of_the_same_size(self):
+        """(c) With a chunk budget below s's extend every stage runs CHUNK
+        tokens, so the shapes agree, but stage 1 computes positions 0 and 1 on
+        stage 0's hidden states for positions 4 and 5: no error, wrong KV."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                self._run(False, local_result)
+                self.assertEqual(
+                    self.chunk_extends, [[(0, CHUNK)] * self.PP] * (self.ROUNDS + 1)
+                )
+
+    def test_native_path_builds_each_stage_batch_from_its_own_tree(self):
+        """Switch off, no external load: native PP also composes each stage's
+        batch from that stage's own tree (get_new_batch_prefill on every stage),
+        so trees that differ for any reason give the same shape failure or
+        silent misalignment; falling back to native does not remove the cause."""
+        self._stages(True)
+        for stage in self.stages:
+            stage.tree_cache.published.add(PROMPT[:2] if stage.rank == 1 else PROMPT)
+        self.assertEqual(self._extend(S), [(4, 2), (2, 4), (4, 2)])
+        self.assertEqual(self._extend(S, CHUNK), [(4, 2), (2, 2), (4, 2)])
 
     def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
         """With the switch off a kept batch raises in finish_layer_wise_loading;
