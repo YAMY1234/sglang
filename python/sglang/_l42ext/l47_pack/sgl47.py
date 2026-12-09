@@ -5,7 +5,10 @@ The trunk MoE layer arms `arm(mlp)` before its FFN prepare; the prepare's DP all
 logits, or with OWNK the owner's top-10 as FlashInfer packed ids). The gathered bf16 buffer is left unwritten:
 the MoE reads only the stash (`moe`). The shared expert runs on the own rows with replicated weights (all-gathered
 once from the TP shards) and is combined after the RS inside the `fin` launch (`sh` + in-kernel gate dot).
-Env (read at import): SGLANG_Q38_L47_PACK=1, SGLANG_Q38_L47_OWNK=1, SGLANG_Q38_L47_MAX_ROWS (own rows, 144).
+Env (read at import): SGLANG_Q38_L47_PACK=1, SGLANG_Q38_L47_OWNK=1, SGLANG_Q38_L47_MAX_ROWS (own rows, 144),
+SGLANG_Q38_L47_SITE_RELEASE=1 (TRT's DP_MOE_SITE_RELEASE with PACK_ROUTER=mid: the owner's router is mid_rows_mm, a PDL
+launch that streams the router weight before its griddepcontrol.wait, and the MoE-site HC up kernel in front of it
+releases its dependents early; only at layers whose gather this module takes, so the router is the up kernel's next launch).
 """
 import logging
 import os
@@ -21,8 +24,9 @@ from . import pack_gather as _pg
 logger = logging.getLogger(__name__)
 OWNK = os.environ.get("SGLANG_Q38_L47_OWNK", "0") == "1"
 MAX_ROWS = int(os.environ.get("SGLANG_Q38_L47_MAX_ROWS", "144"))
+SITE_RELEASE = os.environ.get("SGLANG_Q38_L47_SITE_RELEASE", "0") == "1"
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
-_S = {"pack": None, "armed": None, "stash": None, "shared": None, "full": {}, "logged": set()}
+_S = {"pack": None, "armed": None, "stash": None, "shared": None, "full": {}, "mid": {}, "rel": None, "logged": set()}
 
 
 def _once(tag, msg):
@@ -75,7 +79,36 @@ def _ready(group, mlp, rows):
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
+    if SITE_RELEASE and id(mlp) not in _S["mid"]:
+        from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import MidWeight, precompile
+
+        mw = MidWeight(mlp.gate.weight.data.contiguous())
+        if not _S["mid"]:
+            n = precompile(mw, 1, min(MAX_ROWS, trip.max_rows))
+            logger.warning(f"L47_MID_ROUTER_BUILT n={mw.n} k={mw.k} kernels={n}")
+        _S["mid"][id(mlp)] = mw
     return _S["pack"]
+
+
+def site_release(rows):
+    """SITE_RELEASE: True where this layer's armed packed gather will take `rows` own rows, so the MoE-site HC up kernel
+    may release its dependents early (its next launch is then `_router`'s PDL mid_rows_mm, which waits before it reads)."""
+    pk, mlp = _S["pack"], _S["armed"]
+    if not (SITE_RELEASE and pk is not None and mlp is not None and id(mlp) in _S["mid"]):
+        return False
+    trip = pk.trip
+    ok = 1 <= rows <= min(MAX_ROWS, trip.max_rows) and rows * pk.vpr * 8 <= int(trip.buffer.shape[2])
+    _S["rel"] = rows if ok else None
+    return ok
+
+
+def _router(mlp, x):
+    mw = _S["mid"].get(id(mlp)) if SITE_RELEASE else None
+    if mw is None:
+        return mlp.gate(x)[0].contiguous()
+    from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import mid_rows_mm
+
+    return mid_rows_mm(x, mw)
 
 
 def install():
@@ -88,22 +121,31 @@ def install():
 
     def _all_gather_into_tensor(self, output, input):
         mlp, _S["armed"] = _S["armed"], None
+        rel, _S["rel"] = _S["rel"], None
         rows = input.shape[0] if input.dim() == 2 else 0
         if (mlp is not None and _l42._eligible(self, rows, input) and output.is_contiguous()
                 and (pack := _ready(self, mlp, rows)) is not None and pack.takes(rows, input)):
+            if rel is not None:
+                p = _l42._STATE
+                if rel != rows or p["pending"] is not None or p["dfin"] is not None:
+                    _once(("relbehind", rows), f"L47_SITE_RELEASE_BEHIND rows={rows} rel={rel} "
+                          f"pending={p['pending'] is not None} dfin={p['dfin'] is not None}")
+                _once(("rel", rows), f"L47_SITE_RELEASE_ENGAGED rows={rows}")
             _l42.flush()
             _l42.materialize()
-            logits = mlp.gate(input)[0].contiguous()
+            logits = _router(mlp, input)
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")
             return
+        if rel is not None:
+            _once(("relmiss", rows), f"L47_SITE_RELEASE_MISS rows={rows} rel={rel}")
         return inner(self, output, input)
 
     GroupCoordinator._all_gather_into_tensor = _all_gather_into_tensor
     GroupCoordinator._l47_pack = True
     _l42.fused_combine = _fused_combine(_l42.fused_combine)
-    logger.warning(f"L47_PACK_INSTALLED ownk={OWNK}")
+    logger.warning(f"L47_PACK_INSTALLED ownk={OWNK} site_release={SITE_RELEASE}")
 
 
 def moe(mlp, hs, st):
