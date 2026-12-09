@@ -757,9 +757,10 @@ class LogitsProcessor(nn.Module):
         if not logits_metadata.extend_return_logprob:
             draft_ids = self._td_draft_shard_ids(pruned_states, lm_head, logits_metadata)
             if draft_ids is not None:
-                # the SGLANG_Q38_HEAD_SHARD k=1 contract: ids [#seq, 1], values stand in for split 0
+                # the SGLANG_Q38_HEAD_SHARD k=1 contract: ids [#seq, 1], values stand in for split 0. The ids'
+                # bits as float64 (finite, >= 0) avoid a memset node, which breaks the PDL chain in the graph.
                 return LogitsProcessorOutput(
-                    next_token_logits=torch.zeros_like(draft_ids, dtype=torch.float32),
+                    next_token_logits=draft_ids.view(torch.float64),
                     next_token_topk_ids=draft_ids,
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
