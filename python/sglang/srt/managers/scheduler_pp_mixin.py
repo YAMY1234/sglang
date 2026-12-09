@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -31,9 +30,6 @@ from sglang.srt.managers.utils import (
     allocate_distinct_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
-)
-from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
-    PPPrefetchConsensus,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -331,6 +327,8 @@ class SchedulerPPMixin:
                         self._pp_send_proxy_to_next_stage(result)
 
                 self.pp_outputs = next_pp_outputs
+                if cur_batch:
+                    self._pp_apply_war_barrier()
 
                 # `self.last_batch` is the one reloaded for this micro-batch, so
                 # pass the batch this iteration launched.
@@ -376,11 +374,6 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
         self._pp_init_pd_async_options()
-        linker = self._pp_prefetch_linker()
-        if linker is not None:
-            # Before the first request is taken in: from here on the stall
-            # supervisor reads this scheduler's own gracefully_exit.
-            linker.pp_scheduler = self
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
@@ -404,6 +397,9 @@ class SchedulerPPMixin:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
                 self.increment_scheduler_iterations()
+                # Every KV slot a send of this round can reach, through the radix
+                # tree too, was written by a forward launched before this point.
+                self.disagg_prefill_send_wait_event = self.launch_event
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
                 next_first_rank_mb_id = (
@@ -501,7 +497,6 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if tmbs[next_mb_id] is not None:
-                    self._pp_take_linker_votes(next_release_rids)
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if stream_early_finish:
                     self.stream_pp_transferred_finish()
@@ -515,6 +510,8 @@ class SchedulerPPMixin:
 
                 self.pp_outputs = next_pp_outputs
                 release_rids = next_release_rids
+                if cur_batch:
+                    self._pp_apply_war_barrier()
 
                 self.running_batch.batch_is_full = False
 
@@ -714,6 +711,8 @@ class SchedulerPPMixin:
                 release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
+                if cur_batch:
+                    self._pp_apply_war_barrier()
 
                 self.running_batch.batch_is_full = False
 
@@ -745,6 +744,12 @@ class SchedulerPPMixin:
                 else None
             ),
         )
+
+    def _pp_apply_war_barrier(self: Scheduler) -> None:
+        """Order later schedule-stream writes after the launched forward's reads.
+        Result processing may run first: its result is another micro-batch's, and
+        what it releases is only reused at the next schedule, behind this wait."""
+        self._apply_war_barrier()
 
     def _pp_may_launch(self: Scheduler) -> bool:
         """No new micro-batch once a pause is held or applied."""
@@ -1042,10 +1047,6 @@ class SchedulerPPMixin:
         releases the request through the same path and keeps its prefix cache in
         step with the others.
         """
-        linker = self._pp_prefetch_linker()
-        if linker is not None:
-            # Also here, before get_rids or the receive can block.
-            linker.pp_scheduler = self
         succeeded, failed = self.get_rids(
             self.disagg_prefill_transfer_queue,
             True,
@@ -1054,38 +1055,15 @@ class SchedulerPPMixin:
         )
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
-        # The linker's prefetch round rides alongside the rids, never as one.
         if self.pp_group.is_first_rank:
-            if linker is None:
-                return curr_transferred
-            prefetch = linker.pp_prefetch_round(None, self.gracefully_exit)
-            return PPPrefetchConsensus(curr_transferred, prefetch)
+            return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        consensus = {
+        return {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
-        if linker is None:
-            return consensus
-        prefetch = linker.pp_prefetch_round(
-            prev_transferred.prefetch, self.gracefully_exit
-        )
-        return PPPrefetchConsensus(consensus, prefetch)
-
-    def _pp_prefetch_linker(self: Scheduler):
-        if not self.enable_unified_cache_external_linker:
-            return None
-        linker = self.tree_cache.linker
-        return linker if linker.load_mode == "prefetch" else None
-
-    def _pp_take_linker_votes(self: Scheduler, release_rids) -> None:
-        """Stage 0, at the release consensus: the prefetch votes the stages
-        added to the last stage's consensus; stage 0's next round decides."""
-        linker = self._pp_prefetch_linker()
-        if linker is not None and self.pp_group.is_first_rank:
-            linker.pp_take_ring_votes(release_rids.prefetch)
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -1119,18 +1097,13 @@ class SchedulerPPMixin:
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
-            released = tmbs[next_first_rank_mb_id] is not None
-            # PD prefill prefetch: a skipped round's votes go with the next release.
-            if isinstance(transferred_rids, PPPrefetchConsensus):
-                linker = self.tree_cache.linker
-                transferred_rids = linker.pp_carry_votes(transferred_rids, released)
-            if released:
+            if tmbs[next_first_rank_mb_id] is not None:
                 release_rids = transferred_rids
                 payload = release_rids
                 if self._pp_lagged_drain:
                     mark = self.tree_cache.pp_lag_mark()
                     if mark is not None:
-                        payload = copy.copy(release_rids)  # keeps .prefetch
+                        payload = dict(release_rids)
                         payload[self._pp_lag_key] = mark
                 send_release_work = self._pp_send_pyobj_to_next_stage(
                     payload, async_send=True

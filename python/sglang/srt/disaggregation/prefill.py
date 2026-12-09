@@ -696,6 +696,9 @@ class SchedulerDisaggregationPrefillMixin:
     Mixin for Scheduler to handle disaggregation prefill
     """
 
+    # PP only: the newest forward launched when the loop round began.
+    disagg_prefill_send_wait_event: Optional[object] = None
+
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
@@ -1865,6 +1868,10 @@ class SchedulerDisaggregationPrefillMixin:
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
     ) -> None:
+        # PP: a checkpoint may have re-pointed the row onto tree pages that a later,
+        # still running forward writes; the transfer reads them after it.
+        if (wait_event := self.disagg_prefill_send_wait_event) is not None:
+            req.disagg_kv_sender._early_send_wait_event = wait_event
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
             if is_health_check_req(req):
