@@ -520,6 +520,133 @@ def _chunk_tail_hold(req, ceil_paged, start):
     )
 
 
+class _ChunkReserveDiag:
+    """Read-only log of where a shortest-prefill chunk reserve goes: a summary every
+    10 s and at most 20 batch details a minute. Never changes scheduler state."""
+
+    SUMMARY_S = 10.0
+    DETAILS_PER_MIN = 20
+
+    def __init__(self):
+        self.window_start = self.minute_start = time.monotonic()
+        self.details = 0
+        self.cur = None
+        self._reset()
+
+    def _reset(self):
+        self.batches = self.chunk_only = self.walk_mismatch = 0
+        self.fates = {}  # fate -> [paged tokens, reqs]
+
+    def begin(
+        self, chunked_req, waiting_queue, budget, page_size, limit, may_admit=None
+    ):
+        # The exact walk of SchedulePolicy.shortest_prefill_chunk_limit (with
+        # SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, its may_admit skip as well).
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        rows, total = {}, 0
+        for req in waiting_queue:
+            work = SchedulePolicy._shortest_prefill_work(req)
+            charge = -(-work // page_size) * page_size
+            if work >= remaining or total + charge > budget - page_size:
+                break
+            if may_admit is not None and not may_admit(req):
+                continue
+            total += charge
+            rows[id(req)] = [req.rid, work, charge, "loop_break_before", ""]
+        walk_ok = total > 0 and (budget - total) // page_size * page_size == limit
+        self.cur = (chunked_req, remaining, budget, limit, walk_ok, rows)
+
+    def skip(self, req, reason, adder=None):
+        row = self.cur[5].get(id(req))
+        if row is None:
+            return
+        row[3] = reason
+        if adder is not None:
+            need = adder.ceil_paged_tokens(
+                len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                - req.host_hit_length
+            )
+            row[4] = f"(need={need}>rem={adder.rem_chunk_tokens or 0})"
+
+    def finish(self, can_run_list, new_chunked_req):
+        chunked_req, remaining, budget, limit, walk_ok, rows = self.cur
+        self.cur = None
+        ran = {id(r) for r in can_run_list}
+        self.batches += 1
+        self.chunk_only += ran == {id(chunked_req)}
+        self.walk_mismatch += not walk_ok
+        took = [0, 0]
+        for key, row in rows.items():
+            if key in ran:
+                row[3] = "admitted"
+                if new_chunked_req is not None and key == id(new_chunked_req):
+                    row[3] = "admitted_chunked"
+                took[0] += row[2]
+                took[1] += 1
+            fate = self.fates.setdefault(row[3], [0, 0])
+            fate[0] += row[2]
+            fate[1] += 1
+        now = time.monotonic()
+        if now - self.minute_start >= 60:
+            self.minute_start, self.details = now, 0
+        if self.details < self.DETAILS_PER_MIN:
+            self.details += 1
+            chunk_len = (
+                chunked_req.extend_end - chunked_req.prefix_len
+                if id(chunked_req) in ran
+                else 0
+            )
+            logger.info(
+                "[diag-chunk-reserve] detail chunk=%s remaining=%d budget=%d limit=%d "
+                "chunk_len=%d batch_reqs=%d reserved=%d/%d admitted=%d/%d walk_ok=%d "
+                "reqs=%s",
+                chunked_req.rid,
+                remaining,
+                budget,
+                limit,
+                chunk_len,
+                len(can_run_list),
+                sum(row[2] for row in rows.values()),
+                len(rows),
+                took[0],
+                took[1],
+                walk_ok,
+                " ".join(f"{r[0]}:{r[1]}:{r[3]}{r[4]}" for r in rows.values()),
+            )
+        if now - self.window_start >= self.SUMMARY_S:
+            admitted = [0, 0]
+            lost = []
+            for fate, (tok, n) in sorted(self.fates.items(), key=lambda x: -x[1][0]):
+                if fate.startswith("admitted"):
+                    admitted[0] += tok
+                    admitted[1] += n
+                else:
+                    lost.append(f"{fate}={tok}/{n}")
+            logger.info(
+                "[diag-chunk-reserve] summary window_s=%.1f limited_batches=%d "
+                "chunk_only_batches=%d reserved=%d/%d admitted=%d/%d "
+                "lost(tok/reqs): %s walk_mismatch=%d",
+                now - self.window_start,
+                self.batches,
+                self.chunk_only,
+                sum(tok for tok, _ in self.fates.values()),
+                sum(n for _, n in self.fates.values()),
+                admitted[0],
+                admitted[1],
+                " ".join(lost) or "none",
+                self.walk_mismatch,
+            )
+            self.window_start = now
+            self._reset()
+
+
+# One per scheduler process; None unless SGLANG_DIAG_CHUNK_RESERVE=1.
+_CHUNK_RESERVE_DIAG = (
+    _ChunkReserveDiag() if os.environ.get("SGLANG_DIAG_CHUNK_RESERVE") == "1" else None
+)
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -4592,6 +4719,29 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        # With SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, the chunk reservation and the
+        # admission loop share one prefetch verdict per request in this pass.
+        prefetch_verdicts: Optional[Dict[str, bool]] = (
+            {}
+            if envs.SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY.get()
+            and (
+                self.enable_hicache_storage
+                or self.enable_lmcache
+                or self.enable_unified_cache_external_linker
+            )
+            else None
+        )
+
+        def prefetch_done_now(req: Req) -> bool:
+            if prefetch_verdicts is None:
+                return self.tree_cache.check_prefetch_progress(req.cache_request_handle)
+            if req.rid not in prefetch_verdicts:
+                prefetch_verdicts[req.rid] = self.tree_cache.check_prefetch_progress(
+                    req.cache_request_handle
+                )
+            return prefetch_verdicts[req.rid]
+
+        diag = None
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             if _SHORT_RESERVE > 0 and get_schedule().schedule_policy == "fcfs":
@@ -4619,7 +4769,29 @@ class Scheduler(
                     self.waiting_queue,
                     adder.rem_chunk_tokens or 0,
                     self.page_size,
+                    may_admit=None if prefetch_verdicts is None else prefetch_done_now,
                 )
+                if (
+                    _CHUNK_RESERVE_DIAG is not None
+                    and adder.chunked_req_limit is not None
+                    and get_parallel().pp_rank == 0
+                    and get_parallel().attn_tp_rank == 0
+                    and get_parallel().attn_cp_rank == 0
+                ):
+                    diag = _CHUNK_RESERVE_DIAG
+                    diag.begin(
+                        self.chunked_req,
+                        self.waiting_queue,
+                        adder.rem_chunk_tokens or 0,
+                        self.page_size,
+                        adder.chunked_req_limit,
+                        # (the verdicts the limit just took; no new prefetch check)
+                        may_admit=(
+                            None
+                            if prefetch_verdicts is None
+                            else lambda r: prefetch_verdicts.get(r.rid, True)
+                        ),
+                    )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
             if _SHORT_RESERVE > 0 and self.chunked_req is not None:
                 # Stock admits nothing behind a non-final chunk, which keeps the KV its
@@ -4662,8 +4834,12 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
+                if diag is not None:
+                    diag.skip(req, "budget_state_other")
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                if diag is not None:
+                    diag.skip(req, "lora_unschedulable")
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -4673,6 +4849,8 @@ class Scheduler(
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
             ):
+                if diag is not None:
+                    diag.skip(req, "pooling_mode_mismatch")
                 continue
 
             running_bs = len(running_batch.reqs)
@@ -4692,6 +4870,8 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    if diag is not None:
+                        diag.skip(req, "batch_full")
                     break
 
             if (
@@ -4699,11 +4879,11 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
+                prefetch_done = prefetch_done_now(req)
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
+                    if diag is not None:
+                        diag.skip(req, "prefetch_running")
                     # skip staging requests that are ongoing prefetch
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
@@ -4720,15 +4900,21 @@ class Scheduler(
 
             req.init_next_round_input(self.tree_cache)
             if adder.should_defer(req):
+                if diag is not None:
+                    diag.skip(req, "should_defer")
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
+                if diag is not None:
+                    diag.skip(req, "prefetch_after_device_hit_loss")
                 continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
+                    if diag is not None:
+                        diag.skip(req, "staging_not_ready")
                     continue
             if (
                 _SHORT_RESERVE > 0
@@ -4742,6 +4928,8 @@ class Scheduler(
             ):
                 # A chunk is in flight, so a request that cannot fit whole waits;
                 # later, shorter ones may still use the reserve.
+                if diag is not None:
+                    diag.skip(req, "short_reserve_whole", adder)
                 req.kv.mamba_cow_src_index = None
                 req.kv.mamba_needs_clear = False
                 if req.kv.holds_mamba and not getattr(req, "session", None):
@@ -4759,6 +4947,8 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
+                if diag is not None:
+                    diag.skip(req, f"add_one_req={res.name}")
                 if res == AddReqResult.NO_TOKEN:
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
@@ -4779,6 +4969,8 @@ class Scheduler(
                         ).release_state_slot(req)
                 break
 
+        if diag is not None:
+            diag.finish(adder.can_run_list, adder.new_chunked_req)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
         self.running_reqs.leave(adder.preempt_list)

@@ -23,8 +23,13 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.schedule_policy import (
+    AddReqResult,
+    PrefillAdder,
+    SchedulePolicy,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import invariant_checker
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -58,7 +63,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolGroup,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
@@ -358,6 +363,20 @@ class _Adder(PrefillAdder):
 
 class _BatchBuilt(Exception):
     pass
+
+
+class _ResumedChunk:
+    """A request between two chunks of its prefill: what the pass reads of it."""
+
+    rid = "chunk"
+    full_untruncated_fill_ids = [0] * 200
+    prefix_len = 20
+    kv = SimpleNamespace(holds_kv=True)
+    beam_group = None
+    token_indices_to_pool = None
+
+    def init_next_round_input(self, tree_cache=None):
+        pass
 
 
 def _trace_lines(logs):
@@ -775,6 +794,44 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_no_cut_waits_past_the_stop_policy_for_a_running_read(self):
+        """SGLANG_PREFETCH_NO_CUT without PP: once the timeout expired (or at
+        once under best_effort) the gate keeps waiting while the read runs, and
+        passes when it lands (published) or fails (slots back). Off, the gate
+        cuts the running read, as the parent does."""
+        for policy, no_cut, landed in product(
+            ("timeout", "best_effort"), (False, True), (True, False)
+        ):
+            if not no_cut and not landed:
+                continue
+            with (
+                self.subTest(policy=policy, no_cut=no_cut, landed=landed),
+                envs.SGLANG_PREFETCH_NO_CUT.override(no_cut),
+                self._clock() as clock,
+            ):
+                cache, backend, req, allocator = self._fixture(policy=policy)
+                self._enqueue(cache, req)
+                handle, future = req.cache_request_handle, backend.prefetch_futures[-1]
+                assert future.set_running_or_notify_cancel()
+                cache._all_reduce_attn_groups = lambda tensor, op: None
+                if policy == "timeout":
+                    assert not cache.check_prefetch_progress(handle)
+                    clock.now = 1004.1  # past the 4 s timeout_s
+                assert cache.check_prefetch_progress(handle) == (not no_cut)
+                if no_cut:
+                    clock.now = 1100.0
+                    assert not cache.check_prefetch_progress(handle)
+                    assert allocator.available_size() == 26
+                future.set_result(landed)
+                assert cache.check_prefetch_progress(handle)
+                cache.linker.check_prefetch_events()
+                published = no_cut and landed
+                assert not cache.linker.prefetches
+                assert self._match(cache, req).device_prefix_len == 6 * published
+                assert allocator.available_size() == 32 - 6 * published
+                self._assert_balanced(cache, allocator)
+                cache.sanity_check()
+
     def test_out_of_order_completions_isolate_rids_and_reused_attempts(self):
         cache, backend, old, allocator = self._fixture()
         prefix = allocator.alloc(2)
@@ -1071,8 +1128,144 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             self._assert_balanced(cache, allocator)
             cache.sanity_check()
 
-    def _admit(self, cache, waiting):
-        """The requests one pass of the real admission loop puts in a batch."""
+    def test_pp_no_cut_waits_past_the_stop_policy_for_an_issued_read(self):
+        """SGLANG_PREFETCH_NO_CUT on PP: stage 0's clock (timeout past timeout_s,
+        or best_effort) no longer cuts a read that is still running; it publishes
+        once every stage landed, and a refused read still ends, with its slots
+        back on every stage. Off, the clock cuts it, as the parent does."""
+        for policy, no_cut, outcome in product(
+            ("timeout", "best_effort"), (False, True), ("landed", "stage1-refused")
+        ):
+            if not no_cut and outcome != "landed":
+                continue
+            with (
+                self.subTest(policy=policy, no_cut=no_cut, outcome=outcome),
+                envs.SGLANG_PREFETCH_NO_CUT.override(no_cut),
+                self._clock() as clock,
+            ):
+                stages = self._pp_stages(policy=policy)
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                assert self._pp_gates(stages) == [(False, 0)] * 2
+                clock.now = 1004.1  # past the 4 s timeout_s
+                if not no_cut:
+                    assert self._pp_round(stages) == (
+                        {0: ("prefetch", False, policy)},
+                        [],
+                    )
+                    rounds = [({}, []), ({}, [0])]
+                else:
+                    assert self._pp_round(stages) == ({}, [])
+                    assert self._pp_gates(stages) == [(False, 0)] * 2
+                    clock.now = 1100.0
+                    assert self._pp_round(stages) == ({}, [])
+                    rounds = (
+                        [({}, []), ({0: ("prefetch", True, "landed")}, [])]
+                        if outcome == "landed"
+                        else [({}, []), ({0: ("prefetch", False, "refused")}, [0])]
+                    )
+                for (cache, backend, _, _), result in zip(
+                    stages, (True, outcome == "landed")
+                ):
+                    backend.prefetch_futures[-1].set_result(result)
+                    cache.check_hicache_events()
+                for expected in rounds:
+                    assert self._pp_round(stages) == expected
+                published = no_cut and outcome == "landed"
+                assert self._pp_gates(stages) == [(True, 6 * published)] * 2
+                for cache, _, req, allocator in stages:
+                    assert not cache.linker.prefetches
+                    assert allocator.available_size() == 32 - 6 * published
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+
+    def test_pp_no_cut_a_retiring_read_never_ends_the_same_handles_next_try(self):
+        """SGLANG_PREFETCH_NO_CUT, one native handle (same rid and attempt_id)
+        with two prefetch seqs: a release on stage 1 discards seq 0 while its
+        reads still run, and the re-queued request posts seq 1. Past timeout_s,
+        whichever lands first, seq 0's end frees only seq 0's slots: seq 1 stays
+        the handle's live prefetch until its own reads land, then publishes."""
+        for old_first in (True, False):
+            with (
+                self.subTest(old_first=old_first),
+                envs.SGLANG_PREFETCH_NO_CUT.override(True),
+                self._clock() as clock,
+            ):
+                stages = self._pp_stages(policy="timeout")
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                cache1, _, req1, _ = stages[1]
+                cache1.linker.release_request(req1.cache_request_handle)
+                assert self._pp_round(stages) == ({}, [])
+                assert self._pp_round(stages) == (
+                    {0: ("prefetch", False, "stage_cancel")},
+                    [],
+                )
+                tries = []
+                for cache, backend, req, allocator in stages:
+                    assert cache.linker.prefetch(req) is True
+                    state = cache.linker.prefetches[req.cache_request_handle]
+                    assert state.seq == 1 and req.cache_request_handle.attempt_id == 0
+                    tries.append(state)
+                    assert list(cache.linker.pp_replaced) == [0]
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                    assert allocator.available_size() == 20
+                assert self._pp_gates(stages) == [(False, 0)] * 2
+                clock.now = 1004.1  # past the 4 s timeout_s of both seqs
+                assert self._pp_round(stages) == ({}, [])
+                old, new = 0, -1  # index in each stage's prefetch_futures
+                for first in (old, new) if old_first else (new, old):
+                    for _, backend, _, _ in stages:
+                        backend.prefetch_futures[first].set_result(True)
+                    assert self._pp_round(stages) == ({}, [])
+                    assert self._pp_round(stages) == (
+                        ({}, [0])
+                        if first == old
+                        else ({1: ("prefetch", True, "landed")}, [])
+                    )
+                    if first == old and old_first:
+                        # The new try is still the handle's live, unpublished read.
+                        for (cache, _, req, allocator), state in zip(stages, tries):
+                            handle = req.cache_request_handle
+                            assert cache.linker.prefetches[handle] is state
+                            assert not cache.linker.pp_replaced
+                            assert allocator.available_size() == 26
+                        assert self._pp_gates(stages) == [(False, 0)] * 2
+                for cache, _, req, allocator in stages:
+                    assert not cache.linker.prefetches and not cache.linker.pp_replaced
+                    assert self._match(cache, req).device_prefix_len == 6
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+
+    def _admit(self, cache, waiting, chunk=None, budget=0):
+        """The requests one pass of the real admission loop puts in a batch.
+        With ``chunk``, a resumed chunk under shortest-prefill-first with
+        ``budget`` chunk tokens left; then also the pass's chunk limit."""
+        adders = []
+
+        class Adder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = budget
+                adders.append(self)
+
+            def add_chunked_req(self, req):
+                self.can_run_list.append(req)
+                return None
+
+        policy = SimpleNamespace(calc_priority=lambda waiting, *a, **k: list(waiting))
+        if chunk is not None:
+            policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+            )
+            policy._compute_prefix_matches = lambda *a, **k: set()
         s = Scheduler.__new__(Scheduler)
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         s.waiting_queue.join(waiting)
@@ -1082,16 +1275,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             is_hybrid_swa=False,
             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
             min_free_slots_delayer=None,
-            policy=SimpleNamespace(
-                calc_priority=lambda waiting, *a, **k: list(waiting)
-            ),
+            policy=policy,
             processed_tokens_counter=0,
             chunked_prefill_size=8192,
             dynamic_chunk_sizer=None,
             tp_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
             ),
-            get_prefill_adder_class=lambda: _Adder,
+            get_prefill_adder_class=lambda: Adder,
             request_retirer=None,
             page_size=cache.page_size,
             tree_cache=cache,
@@ -1118,6 +1309,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             beam_coordinator=SimpleNamespace(pending_member_rows=lambda batch: 0),
             running_reqs=KeyedReqList(ListKind.DECODING),
         )
+        s.chunked_req = chunk
 
         def capture(can_run_list, *args, **kwargs):
             raise _BatchBuilt(list(can_run_list))
@@ -1131,7 +1323,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             s._get_new_batch_prefill_raw(
                 prefill_delayer_single_pass=None, running_batch=ScheduleBatch(reqs=[])
             )
-        return built.value.args[0]
+        if chunk is None:
+            return built.value.args[0]
+        return built.value.args[0], adders[0].chunked_req_limit
 
     def test_a_request_waiting_on_publish_does_not_hold_back_later_ones(self):
         """The queue head's read is running, or landed and waiting for the PP
@@ -1149,6 +1343,53 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert list(cache.linker.prefetches) == [head.cache_request_handle]
                 assert self._admit(cache, [head, later]) == [later]
                 assert not cache.check_prefetch_progress(head.cache_request_handle)
+
+    def test_spf_reserves_for_a_pp_read_only_from_the_pass_after_its_publish(self):
+        """Shortest-prefill-first beside a resumed chunk, on PP stage 0 with the
+        real linker. With SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, a request whose read
+        is in flight, or landed but not yet published by stage 0, gets no chunk
+        room and is not admitted; the first pass after the publish round reserves
+        for it and admits it on the landed prefix. Off, the parent reserves for it
+        while admission skips it."""
+        # Chunk: 180 tokens left, 64 in the pass (page 2). Held: 7 tokens, charge
+        # 8; short: 11 tokens, charge 12, no prefetch.
+        reserved_for = {("held", "short"): 64 - 20, ("short",): 64 - 12}
+        for admissible_only in (False, True):
+            with (
+                self.subTest(admissible_only=admissible_only),
+                envs.SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY.override(admissible_only),
+            ):
+                stages = self._pp_stages()
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                cache, _, held, _ = stages[0]
+                short = Req(
+                    rid="short",
+                    origin_input_text=None,
+                    origin_input_ids=array("q", range(100, 111)),
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+                short.cache_request_handle = CacheRequestHandle("short", 0)
+                chunk = _ResumedChunk()
+                unpublished = (
+                    [chunk, short],
+                    reserved_for[("short",) if admissible_only else ("held", "short")],
+                )
+                # The reads are running.
+                assert self._admit(cache, [held, short], chunk, 64) == unpublished
+                for stage_cache, backend, _, _ in stages:
+                    backend.prefetch_futures[-1].set_result(True)
+                    stage_cache.check_hicache_events()
+                # Landed on every stage; stage 1's vote is on its way.
+                assert self._pp_round(stages) == ({}, [])
+                assert self._admit(cache, [held, short], chunk, 64) == unpublished
+                assert self._pp_round(stages) == ({0: ("prefetch", True, "landed")}, [])
+                assert self._admit(cache, [held, short], chunk, 64) == (
+                    [chunk, held, short],
+                    reserved_for[("held", "short")],
+                )
+                assert held.prefix_len == 6
 
     def test_stage0_traces_each_wait_its_end_and_landed_reads_given_up(self):
         """Stage 0 alone logs, per prefetch, its first blocked admission poll

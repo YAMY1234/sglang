@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import psutil
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -700,6 +701,10 @@ class UnifiedCacheLinkerWrapper:
         # Consume any fully completed read before stopping. Running reads keep
         # their private slots until every rank has stopped writing to them.
         self.check_prefetch_events()
+        if envs.SGLANG_PREFETCH_NO_CUT.get() and self.prefetches.get(request) is state:
+            # This read is still running on some rank: wait for it to land or fail.
+            self._trace_blocked(request, state)
+            return False
         self._cancel_prefetch(request, policy)
         return True
 
@@ -910,6 +915,7 @@ class UnifiedCacheLinkerWrapper:
             return {}, []
         now = time.perf_counter()
         policy = self.cache.prefetch_stop_policy
+        no_cut = envs.SGLANG_PREFETCH_NO_CUT.get()
         order = sorted(states)
         rows, reasons, ends = [], [], []
         for seq in order:
@@ -933,7 +939,9 @@ class UnifiedCacheLinkerWrapper:
                     if own == "refused" or not all(vote[2] for vote in stopped)
                     else None
                 )
-                or (policy if waited else None)
+                # SGLANG_PREFETCH_NO_CUT: no reason from the clock. The read waits
+                # while any stage's runs, then publishes or ends as refused.
+                or (policy if waited and not no_cut else None)
             )
             all_stopped = (
                 own != "read_running" and len(stopped) == self.cache.pp_size - 1
