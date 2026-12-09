@@ -1420,15 +1420,21 @@ class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
         receiver.handed_off = False
         receiver._lifecycle_lock = threading.Lock()
         receiver.sent = []
-        sock = SimpleNamespace(
-            send_multipart=lambda frames: receiver.sent.append(
-                (
-                    self.ROOM in mgr._deferred_abort_ack_tracker,
-                    AbortNotification.from_zmq(frames),
+
+        def connect(info):
+            # One socket per prefill rank, recording where each send went.
+            sock = SimpleNamespace(
+                send_multipart=lambda frames: receiver.sent.append(
+                    (
+                        info["rank_port"],
+                        self.ROOM in mgr._deferred_abort_ack_tracker,
+                        frames,
+                    )
                 )
             )
-        )
-        receiver._connect_to_bootstrap_server = lambda info: (sock, threading.Lock())
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = connect
         return receiver
 
     def test_deferred_publish_room_fails_only_after_its_publish(self):
@@ -1463,8 +1469,17 @@ class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
         [(held, _, _, _, required_acks)] = q._deferred_releases.items()
         self.assertIs(held, entry)
         self.assertEqual(required_acks, 2)
-        # Both prefill ranks got the ABORT, each sent after the ack tracker armed.
-        self.assertEqual([armed for armed, _ in receiver.sent], [True, True])
+        # One ABORT to each prefill rank, sent after the ack tracker armed the
+        # generation it carries.
+        generation = mgr._deferred_abort_ack_tracker[self.ROOM].generation
+        self.assertEqual(generation, 1)
+        abort = AbortNotification(
+            room=self.ROOM,
+            decode_ip="10.0.0.1",
+            decode_port=5000,
+            generation=generation,
+        ).to_zmq()
+        self.assertEqual(receiver.sent, [(6000, True, abort), (6001, True, abort)])
 
 
 class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
@@ -1476,9 +1491,15 @@ class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
         _run_as_single_rank(self)
         q = _make_queue()
         q.scheduler.enable_decode_hicache = True
-        entry = _make_decode_req(room=801, idx=2, mgr=_make_manager())
-        entry.kv_receiver.poll = lambda: KVPoll.Transferring
-        q.queue.join([entry])
+        mgr = _make_manager()
+        # Two rooms, so a poll paired with the wrong request logs the wrong room.
+        entries = [
+            _make_decode_req(room=room, idx=idx, mgr=mgr)
+            for idx, room in ((2, 801), (3, 811))
+        ]
+        for entry in entries:
+            entry.kv_receiver.poll = lambda: KVPoll.Transferring
+        q.queue.join(entries)
 
         with (
             patch.object(envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=1.0),
@@ -1486,16 +1507,18 @@ class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
         ):
             polls = q._poll_with_metadata_gate()
 
-        self.assertEqual(polls, [int(KVPoll.Failed)])
-        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=801 pid=\d+$")
+        self.assertEqual(polls, [int(KVPoll.Failed)] * 2)
+        self.assertEqual(len(logs.output), 2)
+        for line, room in zip(logs.output, (801, 811)):
+            self.assertRegex(line, rf"injected KVPoll.Failed room={room} pid=\d+$")
 
 
 class TestProbInjectionUnderFakeTransfer(CustomTestCase):
     """A fake-transfer request polls a FakeKVReceiver, which has no
     bootstrap_room. A PROB injection on the polls that pass raw receivers must
-    still fail the request and log the request's room."""
+    still fail each request and log that request's room."""
 
-    ROOM = 802
+    ROOMS = (802, 812)  # two, so a poll paired with the wrong request shows
 
     def setUp(self):
         super().setUp()
@@ -1515,15 +1538,24 @@ class TestProbInjectionUnderFakeTransfer(CustomTestCase):
         q.scheduler = SimpleNamespace(
             metrics_reporter=SimpleNamespace(enable_metrics=False)
         )
-        self.req = FakeReq(
-            bootstrap_room=self.ROOM,
-            rid=str(self.ROOM),
-            bootstrap_host="10.0.0.2",
-            bootstrap_port=8998,
-        )
-        decode_req = q._create_receiver_and_enqueue(self.req)
-        self.assertIsInstance(decode_req.kv_receiver, FakeKVReceiver)
+        self.reqs = [
+            FakeReq(
+                bootstrap_room=room,
+                rid=str(room),
+                bootstrap_host="10.0.0.2",
+                bootstrap_port=8998,
+            )
+            for room in self.ROOMS
+        ]
+        for req in self.reqs:
+            decode_req = q._create_receiver_and_enqueue(req)
+            self.assertIsInstance(decode_req.kv_receiver, FakeKVReceiver)
         self.q = q
+
+    def _assert_logged_rooms(self, logs):
+        self.assertEqual(len(logs.output), len(self.ROOMS))
+        for line, room in zip(logs.output, self.ROOMS):
+            self.assertRegex(line, rf"injected KVPoll.Failed room={room} pid=\d+$")
 
     def test_prealloc_handshake_poll_logs_the_request_room(self):
         with (
@@ -1532,8 +1564,8 @@ class TestProbInjectionUnderFakeTransfer(CustomTestCase):
         ):
             self.q._update_handshake_waiters()
 
-        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=802 pid=\d+$")
-        self.assertIs(prepare_abort.call_args.args[0], self.req)
+        self._assert_logged_rooms(logs)
+        self.assertEqual([c.args[0] for c in prepare_abort.call_args_list], self.reqs)
 
     def test_pp_decode_consensus_poll_logs_the_request_room(self):
         scheduler = SimpleNamespace(
@@ -1548,8 +1580,8 @@ class TestProbInjectionUnderFakeTransfer(CustomTestCase):
                 [KVPoll.Failed],
             )
 
-        self.assertEqual(rids, ([], [self.req.rid]))
-        self.assertRegex(logs.output[-1], r"injected KVPoll.Failed room=802 pid=\d+$")
+        self.assertEqual(rids, ([], [req.rid for req in self.reqs]))
+        self._assert_logged_rooms(logs)
 
 
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):

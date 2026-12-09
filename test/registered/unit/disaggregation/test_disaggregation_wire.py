@@ -1153,6 +1153,25 @@ class TestPollCollectives(CustomTestCase):
         self.assertEqual(result, [KVPoll.Failed])
         all_reduce.assert_not_called()
 
+    def test_prob_injection_requires_a_request_per_poller(self):
+        """A short reqs must fail the PROB poll, not leave the last pollers unpolled;
+        the default poll neither reads reqs nor draws."""
+        pollers = [Mock(poll=Mock(return_value=KVPoll.Success)) for _ in range(2)]
+        reqs = [Mock(bootstrap_room=1)]
+        with patch.object(disagg_utils.random, "random", return_value=0.9) as draw:
+            self.assertEqual(
+                disagg_utils._poll_with_failure_injection(pollers, reqs),
+                [int(KVPoll.Success)] * 2,
+            )
+            draw.assert_not_called()
+            with (
+                patch.object(
+                    envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=0.5
+                ),
+                self.assertRaises(ValueError),
+            ):
+                disagg_utils._poll_with_failure_injection(pollers, reqs)
+
     def test_request_failure_injection_every_max_and_gate(self):
         """EVERY / MAX fail whole requests by bootstrap room, only on decode transfer-queue
         polls and only once the gate file exists."""

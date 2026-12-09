@@ -404,7 +404,7 @@ def _poll_with_failure_injection(
                 and _log_injected_failure(req.bootstrap_room)
                 else int(poller.poll())
             )
-            for poller, req in zip(pollers, reqs)
+            for poller, req in zip(pollers, reqs, strict=True)
         ]
     return [int(poller.poll()) for poller in pollers]
 
