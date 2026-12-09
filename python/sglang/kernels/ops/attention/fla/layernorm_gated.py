@@ -55,6 +55,8 @@ _GDN_FRONT_NORM = _Q38C_EXTEND_PATH
 _GNORM_CUDA = os.environ.get("SGLANG_GDN_PREFILL_GNORM_CUDA", "0").strip().lower() in ("1", "true", "on")
 NORM_BIG_ROWS = 32768
 NORM_BIG_CFG = (32, 4)  # (ROWS_PER_BLOCK, num_warps)
+# Q38_GDN_NORM_EARLY at any decode-size verify (e.g. TEP4: 16 heads/rank), not only M 192 / 48 heads.
+_GDN_NORM_EARLY_SMALL = os.environ.get("Q38_GDN_NORM_EARLY_SMALL") == "1"
 
 
 # Measured on VR200 at verify rows B x 4 x 48, B 4-104; re-tune when the kernel changes.
@@ -380,8 +382,8 @@ if _Q38C_EXTEND_PATH:
         if (
             pdl_kwargs and os.environ.get("Q38_GDN_NORM_EARLY") == "1"
             and x.dtype == torch.bfloat16 and is_rms_norm and norm_before_gate
-            and activation == "sigmoid" and M == 192 and N == 128
-            and z_is_3d and z.shape[1] == 48
+            and activation == "sigmoid" and N == 128 and z_is_3d
+            and ((M == 192 and z.shape[1] == 48) or (_GDN_NORM_EARLY_SMALL and M <= 512))
         ):
             pdl_kwargs["EARLY_DEPENDENTS"] = True
         # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
@@ -505,8 +507,8 @@ else:
         if (
             pdl_kwargs and os.environ.get("Q38_GDN_NORM_EARLY") == "1"
             and x.dtype == torch.bfloat16 and is_rms_norm and norm_before_gate
-            and activation == "sigmoid" and M == 192 and N == 128
-            and z_is_3d and z.shape[1] == 48
+            and activation == "sigmoid" and N == 128 and z_is_3d
+            and ((M == 192 and z.shape[1] == 48) or (_GDN_NORM_EARLY_SMALL and M <= 512))
         ):
             pdl_kwargs["EARLY_DEPENDENTS"] = True
         # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
