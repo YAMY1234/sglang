@@ -646,8 +646,8 @@ class UnifiedCacheLinkerWrapper:
         # Consume any fully completed read before stopping. Running reads keep
         # their private slots until every rank has stopped writing to them.
         self.check_prefetch_events()
-        if envs.SGLANG_PREFETCH_NO_CUT.get() and request in self.prefetches:
-            # Still running on some rank: wait for it to land or fail.
+        if envs.SGLANG_PREFETCH_NO_CUT.get() and self.prefetches.get(request) is state:
+            # This read is still running on some rank: wait for it to land or fail.
             self._trace_blocked(request, state)
             return False
         self._cancel_prefetch(request, policy)

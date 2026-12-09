@@ -1157,6 +1157,66 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     self._assert_balanced(cache, allocator)
                     cache.sanity_check()
 
+    def test_pp_no_cut_a_retiring_read_never_ends_the_same_handles_next_try(self):
+        """SGLANG_PREFETCH_NO_CUT, one native handle (same rid and attempt_id)
+        with two prefetch seqs: a release on stage 1 discards seq 0 while its
+        reads still run, and the re-queued request posts seq 1. Past timeout_s,
+        whichever lands first, seq 0's end frees only seq 0's slots: seq 1 stays
+        the handle's live prefetch until its own reads land, then publishes."""
+        for old_first in (True, False):
+            with (
+                self.subTest(old_first=old_first),
+                envs.SGLANG_PREFETCH_NO_CUT.override(True),
+                self._clock() as clock,
+            ):
+                stages = self._pp_stages(policy="timeout")
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                cache1, _, req1, _ = stages[1]
+                cache1.linker.release_request(req1.cache_request_handle)
+                assert self._pp_round(stages) == ({}, [])
+                assert self._pp_round(stages) == (
+                    {0: ("prefetch", False, "stage_cancel")},
+                    [],
+                )
+                tries = []
+                for cache, backend, req, allocator in stages:
+                    assert cache.linker.prefetch(req) is True
+                    state = cache.linker.prefetches[req.cache_request_handle]
+                    assert state.seq == 1 and req.cache_request_handle.attempt_id == 0
+                    tries.append(state)
+                    assert list(cache.linker.pp_replaced) == [0]
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                    assert allocator.available_size() == 20
+                assert self._pp_gates(stages) == [(False, 0)] * 2
+                clock.now = 1004.1  # past the 4 s timeout_s of both seqs
+                assert self._pp_round(stages) == ({}, [])
+                old, new = 0, -1  # index in each stage's prefetch_futures
+                for first in (old, new) if old_first else (new, old):
+                    for _, backend, _, _ in stages:
+                        backend.prefetch_futures[first].set_result(True)
+                    assert self._pp_round(stages) == ({}, [])
+                    assert self._pp_round(stages) == (
+                        ({}, [0])
+                        if first == old
+                        else ({1: ("prefetch", True, "landed")}, [])
+                    )
+                    if first == old and old_first:
+                        # The new try is still the handle's live, unpublished read.
+                        for (cache, _, req, allocator), state in zip(stages, tries):
+                            handle = req.cache_request_handle
+                            assert cache.linker.prefetches[handle] is state
+                            assert not cache.linker.pp_replaced
+                            assert allocator.available_size() == 26
+                        assert self._pp_gates(stages) == [(False, 0)] * 2
+                for cache, _, req, allocator in stages:
+                    assert not cache.linker.prefetches and not cache.linker.pp_replaced
+                    assert self._match(cache, req).device_prefix_len == 6
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator)
+                    cache.sanity_check()
+
     def _admit(self, cache, waiting, chunk=None, budget=0):
         """The requests one pass of the real admission loop puts in a batch.
         With ``chunk``, a resumed chunk under shortest-prefill-first with
