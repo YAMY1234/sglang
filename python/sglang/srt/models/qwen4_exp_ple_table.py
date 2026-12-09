@@ -518,8 +518,25 @@ class PleSharedTable:
         return missing
 
     def _keep_mapped(self) -> None:
+        # L73 kill path: an attacher keeps the table mapped through its own fd, so the creator's exit
+        # frees nothing and reads stay valid; say so loudly once and re-check the bytes against the
+        # published checksum. /proc/<pid> is only watched if the creator was visible at attach.
+        creator_pid = (self.meta or {}).get("pid") if not self.creator else None
+        watch = creator_pid is not None and os.path.exists(f"/proc/{creator_pid}")
         while True:
             time.sleep(PLE_SHARED_REMAP_S)
+            if watch and not os.path.exists(f"/proc/{creator_pid}"):
+                watch = False
+                t0 = time.monotonic()
+                ok = ple_table_checksum(self.bytes) == self.meta["checksum"]
+                logger.warning(
+                    "L73_PLE_CREATOR_GONE pid=%d path=%s: this attacher still maps the table (its memory "
+                    "stays charged to the creator's cgroup); full checksum %s in %.1f s. A restarted "
+                    "creator would build a second table; restart the node's servers together.",
+                    creator_pid, self.path, "OK" if ok else "MISMATCH", time.monotonic() - t0,
+                )
+                if not ok:
+                    raise SystemExit("L73_PLE_CREATOR_GONE: shared PLE table checksum mismatch")
             missing = self.remap()
             if missing:
                 logger.warning(
