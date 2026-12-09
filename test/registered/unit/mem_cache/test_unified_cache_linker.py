@@ -2520,6 +2520,66 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             assert not cache.linker.prefetches
             self._assert_balanced(cache, allocator)
 
+    def test_pp_leader_admit_retires_a_read_discarded_before_its_admission(self):
+        """L17 F3, frev's F1: a read discarded before any admission (its request
+        released on every stage, or stage 0's group declined its submit) while
+        one stage's transfer still runs retires as a retracted one does. It
+        leaves the stall check and the supervisor's pp_oldest: 10 stall limits
+        later nothing stops. Its pages are held, not protected
+        (pp_held_kv_slots), and reported past the deadline
+        (pp_quarantined_pages); no clock frees them. Once every stage's read is
+        quiet every stage frees them in one round; a transfer that never ends
+        keeps them held and counted. "declined" sets the state prefetch()
+        leaves when an attention peer cannot post (the TP2 test drives that
+        decline itself). PP2 and PP4, the running read on stage 0 or the last."""
+        horizon = 10 * UnifiedCacheLinkerWrapper.PP_STALL_S
+        for trigger, pp_size, runner, ends in product(
+            ("released", "declined"), (2, 4), ("first", "last"), (True, False)
+        ):
+            with self.subTest(
+                trigger=trigger, pp_size=pp_size, runner=runner, ends=ends
+            ), self._clock(0.0) as clock:
+                stages = self._pp_leader_stages(pp_size, failstop=False)
+                running = stages[0 if runner == "first" else -1][1].prefetch_futures[-1]
+                for _, backend, _, _ in stages:
+                    if backend.prefetch_futures[-1] is not running:
+                        backend.prefetch_futures[-1].set_result(True)
+                stages[0][1].prefetch_futures[-1].pp_answer_relayed = lambda: True
+                if trigger == "released":
+                    for cache, _, req, _ in stages:
+                        cache.linker.release_request(req.cache_request_handle)
+                else:
+                    head = stages[0][0].linker
+                    head.prefetches[stages[0][2].cache_request_handle].declined = True
+                assert self._pp_round(stages) == (
+                    {0: ("prefetch", False, trigger)},
+                    [],
+                )
+                clock.now = horizon
+                for _ in range(3):
+                    assert self._pp_round(stages) == ({}, [])
+                for cache, _, req, allocator in stages:
+                    linker = cache.linker
+                    assert linker.pp_oldest is None
+                    assert linker.prefetch_size(PoolName.KV) == 0
+                    assert linker.pp_held_kv_slots() == 3 * cache.page_size
+                    assert linker.pp_quarantined_pages() == 3
+                    assert allocator.available_size() == 26
+                    self._assert_balanced(cache, allocator, held=3 * cache.page_size)
+                if not ends:
+                    continue
+                running.set_result(True)
+                freed = [self._pp_round(stages)[1] for _ in range(3)]
+                assert sorted(freed) == [[], [], [0]], freed
+                for cache, _, req, allocator in stages:
+                    linker = cache.linker
+                    assert not linker.prefetches and not linker.pp_replaced
+                    assert linker.pp_held_kv_slots() == 0
+                    assert linker.pp_quarantined_pages() == 0
+                    assert self._match(cache, req).device_prefix_len == 0
+                    assert allocator.available_size() == 32
+                    self._assert_balanced(cache, allocator)
+
     @staticmethod
     def _pp_admit_request(cache, req):
         """As admission does, for the request of a provisional read: match with

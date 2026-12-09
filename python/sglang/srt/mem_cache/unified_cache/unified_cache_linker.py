@@ -329,8 +329,8 @@ class _ExternalCachePrefetch:
     # Leader admit: a provisional read's pages are in its request's row (the
     # request frees them), not owned by this state; a stage reported it not
     # landed at its fence (stage 0); retracted, its request not yet requeued;
-    # discarded after its admission, its pages held until every stage's read is
-    # quiet, with no time bound (warned once past its deadline).
+    # discarded (before or after its admission), its pages held until every
+    # stage's read is quiet, with no time bound (warned once past its deadline).
     taken: bool = False
     fence_failed: bool = False
     retracted: bool = False
@@ -786,15 +786,14 @@ class UnifiedCacheLinkerWrapper:
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes; a
         quarantined read's are held instead (pp_held_kv_slots)."""
-        replaced = (
-            state for _, state in self.pp_replaced.values() if not state.quarantined
-        )
+        replaced = (state for _, state in self.pp_replaced.values())
         handed = (
             state for _, state, _ in self.pp_provisional.values() if not state.taken
         )
         return sum(
             len(transfer.device_indices)
             for state in (*self.prefetches.values(), *replaced, *handed)
+            if not state.quarantined
             for _, transfer in state.component_transfers
             if transfer.name == pool and transfer.device_indices is not None
         )
@@ -1162,6 +1161,10 @@ class UnifiedCacheLinkerWrapper:
             return
         self._trace_end(request, state, "discarded", reason)
         state.discard = True
+        # Leader admit: any discard, also one before admission, retires the read
+        # as a retract does: held, out of the stall check, until every stage's
+        # read is quiet (design section 6, point 2).
+        state.quarantined = self.pp_leader_admit
         if state.future is not None:
             state.future.cancel()
 
@@ -1423,19 +1426,19 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def pp_held_kv_slots(self) -> int:
-        """KV slots of discarded admitted reads held until every stage's read is
-        quiet: the idle leak check's [held] term (leader admit is KV-only)."""
+        """KV slots of discarded reads held until every stage's read is quiet:
+        the idle leak check's [held] term (leader admit is KV-only)."""
         return sum(
             self._pp_kv_slots(state)
-            for _, state in self.pp_replaced.values()
+            for _, state in self._pp_states().values()
             if state.quarantined
         )
 
     def pp_quarantined_pages(self) -> int:
-        """KV pages of discarded admitted reads held past their deadline."""
+        """KV pages of discarded reads held past their deadline."""
         slots = sum(
             self._pp_kv_slots(state)
-            for _, state in self.pp_replaced.values()
+            for _, state in self._pp_states().values()
             if state.quarantine_warned
         )
         return slots // self.cache.page_size
