@@ -204,6 +204,9 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    # True: a prefetch future may also complete with an int k, 0 < k < pages read:
+    # only its first k pages landed, and only they are published.
+    prefetch_partial = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -233,9 +236,11 @@ class UnifiedCacheLinker(ABC):
 
     def prefetch(
         self, transfers: list[PoolTransfer], *, rid: Optional[str] = None
-    ) -> Future[bool] | None:
+    ) -> Future[bool | int] | None:
         """Read all layers for request ``rid``; the future completes after all
-        device writes stop."""
+        device writes stop. True: every page landed. An int k (only with
+        ``prefetch_partial``, 0 < k < pages read, k at least the window pages):
+        the first k pages landed and are published; the rest are freed."""
         return None
 
     @abstractmethod
@@ -368,6 +373,14 @@ class UnifiedCacheLinkerWrapper:
             raise ValueError("External linker prefetch currently requires PP=1.")
         if self.load_mode == "prefetch" and self.kv_sharded:
             raise ValueError("External linker prefetch does not support KV sharding.")
+        if (
+            cache_linker.prefetch_partial
+            and ComponentType.MAMBA in cache.tree_components
+        ):
+            raise ValueError(
+                "A partial prefetch needs a tree without Mamba: its state exists "
+                "only at the read's end."
+            )
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -604,29 +617,94 @@ class UnifiedCacheLinkerWrapper:
         if not self.prefetches:
             return
         pending = list(self.prefetches.items())
+        partial = self.cache_linker.prefetch_partial
         progress = []
         for _, state in pending:
             future = state.future
             done = future is None or future.done()
-            landed = False
+            result = False
             try:
                 if done and future is not None and not future.cancelled():
-                    landed = future.result() is True
+                    result = future.result()
             except Exception:
                 logger.warning("External linker prefetch failed", exc_info=True)
-            progress.append([done, landed and not state.discard])
+            pages = self._landed_pages(state, result)
+            landed = pages > 0 and not state.discard
+            # With partial results, MIN over [k, -k] gives every rank's MIN and MAX k.
+            progress.append(
+                [done, landed, pages, -pages] if partial else [done, landed]
+            )
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
         verdicts = torch.tensor(progress, dtype=torch.int)
         self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-        for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
-            if done:
-                self._finish_prefetch(request, publish=bool(landed))
+        for (request, state), row in zip(pending, verdicts.tolist()):
+            if not row[0]:
+                continue
+            if not partial or not row[1]:
+                self._finish_prefetch(request, publish=bool(row[1]))
+            elif row[2] != -row[3]:
+                # Ranks landed different extents: their window slots hold
+                # different snapshots, so none publishes.
+                logger.error(
+                    "External linker prefetch %s landed %d..%d pages across ranks",
+                    request.rid,
+                    row[2],
+                    -row[3],
+                )
+                state.stop_reason = "partial_split"
+                self._finish_prefetch(request, publish=False)
+            else:
+                short = row[2] < self._read_pages(state, PoolName.KV)
+                self._finish_prefetch(
+                    request, publish=True, pages=row[2] if short else None
+                )
 
-    def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
+    def _read_pages(self, state: _ExternalCachePrefetch, *names: PoolName) -> int:
+        """Pages ``state`` reads into the named pools (no names: its windows)."""
+        return max(
+            (
+                len(t.device_indices) // self.cache.page_size
+                for _, t in state.component_transfers
+                if (
+                    t.name in names
+                    if names
+                    else t.name not in (PoolName.KV, PoolName.MAMBA)
+                )
+            ),
+            default=0,
+        )
+
+    def _landed_pages(self, state: _ExternalCachePrefetch, result: object) -> int:
+        """Pages of ``state``'s read that landed, from its future's result."""
+        if result is False or result is None:
+            return 0
+        pages = self._read_pages(state, PoolName.KV)
+        if result is True:
+            return pages
+        window = self._read_pages(state)
+        if (
+            type(result) is not int
+            or not self.cache_linker.prefetch_partial
+            or not max(0, window - 1) < result < pages
+            or any(t.name == PoolName.MAMBA for _, t in state.component_transfers)
+        ):
+            raise TypeError(
+                f"External linker prefetch result {result!r}: a bool, or with "
+                f"prefetch_partial an int k, {max(1, window)} <= k < {pages}"
+            )
+        return result
+
+    def _finish_prefetch(
+        self,
+        request: CacheRequestHandle,
+        *,
+        publish: bool,
+        pages: Optional[int] = None,
+    ) -> None:
         state = self.prefetches.pop(request, None)
         if state is not None:
-            self._finish_state(request, state, publish=publish)
+            self._finish_state(request, state, publish=publish, pages=pages)
 
     def _finish_state(
         self,
@@ -634,6 +712,7 @@ class UnifiedCacheLinkerWrapper:
         state: _ExternalCachePrefetch,
         *,
         publish: bool,
+        pages: Optional[int] = None,
     ) -> None:
         # Event polling or reset/close has already quiesced every device writer.
         if state.future is not None:
@@ -641,6 +720,8 @@ class UnifiedCacheLinkerWrapper:
         end = len(state.key)
         if self.metrics is not None:
             outcome = "published" if publish else (state.stop_reason or "failed")
+            if publish and pages is not None:
+                outcome = "published_partial"
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
@@ -654,6 +735,22 @@ class UnifiedCacheLinkerWrapper:
             start = end - len(full)
             evicted = {}
             page = self.cache.page_size
+            if pages is not None:
+                # Only the first ``pages`` landed: free the rest of the read's
+                # slots and publish the shorter key (the window binds to its end).
+                cut = pages * page
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT,
+                    None,
+                    [
+                        (c, replace(t, device_indices=full[cut:]))
+                        for c, t in state.component_transfers
+                        if t.name == PoolName.KV
+                    ],
+                    end,
+                )
+                full, end = full[:cut], start + cut
+                state.key = state.key[:end]
             for window in self._windows:
                 transfer = by_pool.get(window.pool_name)
                 if transfer is not None:
