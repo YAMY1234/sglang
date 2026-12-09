@@ -54,13 +54,17 @@ def _num_sms(device_index: int) -> int:
 _WIDE = os.environ.get("SGLANG_QSA_K6_VERIFY_TOPK_WIDE", "").strip().lower() or "half"
 if _WIDE not in ("half", "onepass"):
     raise ValueError(f"SGLANG_QSA_K6_VERIFY_TOPK_WIDE must be half or onepass, got {_WIDE!r}")
+# SGLANG_QSA_VERIFY_TOPK_SAMPLED_MAX_ROWS (default 0: the SM count): the most rows "sampled" takes. Its CTAs run
+# two to an SM, so past the SM count rows share SMs instead of waiting for a second wave (GB300 152 SMs, 160-256
+# rows: 1.8-3.6 us under onepass + rest).
+_SAMPLED_MAX_ROWS = int(os.environ.get("SGLANG_QSA_VERIFY_TOPK_SAMPLED_MAX_ROWS", "0") or 0)
 
 
 def _impl_for(rows: int, device: torch.device) -> str:
     # VR200 (212 SMs), [rows, 65536] logits, 8K-65K keys per row: 1024 threads are faster up to
     # 192 rows (15.9 vs 19.1-19.8 us), 512 threads from 228 rows (21.5-22.3 vs 25.1-25.4 us).
     index = device.index if device.index is not None else torch.cuda.current_device()
-    return "sampled" if rows <= _num_sms(index) else _WIDE
+    return "sampled" if rows <= (_SAMPLED_MAX_ROWS or _num_sms(index)) else _WIDE
 
 
 def _log_once(rows: int, impl: str) -> None:
