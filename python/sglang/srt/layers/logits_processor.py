@@ -111,6 +111,9 @@ _head_shard_seen = set()
 # into MNNVL peer buffers (L40 hs_peer.py, loaded from SGLANG_Q38_HEAD_SHARD_PEER_DIR). Off by default.
 _HEAD_SHARD_PEER = os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER", "0") == "1"
 _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "384"))
+# SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard run while SGLANG_BF16_GEMM_PIN_FILE is set. The pins
+# serve the full-vocab head GEMM only; the shard replaces that GEMM. Off by default.
+_HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") == "1"
 _head_shard_peer = None
 
 
@@ -605,7 +608,7 @@ class LogitsProcessor(nn.Module):
             and not self.use_fp32_lm_head
             and not self.use_fp32_lm_head_output
             and not _Q38_LM_HEAD_ARTIFACTS
-            and not _BF16_GEMM_PINS
+            and (not _BF16_GEMM_PINS or _HEAD_SHARD_OVER_PINS)
         )
         self.head_shard_peer = (
             _get_head_shard_peer(config.hidden_size) if self.head_shard and _HEAD_SHARD_PEER else None
