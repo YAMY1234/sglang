@@ -57,6 +57,7 @@ NORM_BIG_ROWS = 32768
 NORM_BIG_CFG = (32, 4)  # (ROWS_PER_BLOCK, num_warps)
 # Q38_GDN_NORM_EARLY at any decode-size verify (e.g. TEP4: 16 heads/rank), not only M 192 / 48 heads.
 _GDN_NORM_EARLY_SMALL = os.environ.get("Q38_GDN_NORM_EARLY_SMALL") == "1"
+_NORM_EARLY_LOGGED = set()
 
 
 # Measured on VR200 at verify rows B x 4 x 48, B 4-104; re-tune when the kernel changes.
@@ -386,6 +387,9 @@ if _Q38C_EXTEND_PATH:
             and ((M == 192 and z.shape[1] == 48) or (_GDN_NORM_EARLY_SMALL and M <= 512))
         ):
             pdl_kwargs["EARLY_DEPENDENTS"] = True
+            if M not in _NORM_EARLY_LOGGED and not torch.compiler.is_compiling():
+                _NORM_EARLY_LOGGED.add(M)
+                logger.info("Q38_GDN_NORM_EARLY engaged: early dependents at %d rows, %d heads", M, z.shape[1])
         # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
         # in that release — it creates a DynamoConfigPatchProxy that
         # SourcelessBuilder cannot wrap, causing a hard error under
@@ -511,6 +515,9 @@ else:
             and ((M == 192 and z.shape[1] == 48) or (_GDN_NORM_EARLY_SMALL and M <= 512))
         ):
             pdl_kwargs["EARLY_DEPENDENTS"] = True
+            if M not in _NORM_EARLY_LOGGED and not torch.compiler.is_compiling():
+                _NORM_EARLY_LOGGED.add(M)
+                logger.info("Q38_GDN_NORM_EARLY engaged: early dependents at %d rows, %d heads", M, z.shape[1])
         # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
         # in that release — it creates a DynamoConfigPatchProxy that
         # SourcelessBuilder cannot wrap, causing a hard error under
