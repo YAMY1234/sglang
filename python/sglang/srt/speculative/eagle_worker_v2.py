@@ -128,10 +128,12 @@ from sglang.srt.speculative.eagle_worker_common import (
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
+    arm_side_mamba_commit,
     draft_pp_context,
     draft_tp_context,
     fast_sample,
     get_plan_stream,
+    join_side_mamba_commit,
     load_token_map,
     renorm_draft_probs,
     sample_draft_proposal,
@@ -167,6 +169,9 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
+# SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
+# joins after the draft extend (spec_utils.arm_side_mamba_commit).
+_Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
 # PERF-LB: the post-verify mamba state commit (side stream) joins the forward stream before the next verify / prefill
 # instead of right after the draft extend, so it can overlap the draft extend and the next round's draft steps.
 _PLB_LATE_JOIN = envs.SGLANG_PLB_COMMIT_LATE_JOIN.get()
@@ -1938,6 +1943,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             batch.spec_info = verify_input
             if host_trace.ENABLED:
                 host_trace.gpu_mark(host_trace.VERIFY0)
+            if _Q38_DRAFT_GLUE:
+                arm_side_mamba_commit()
             batch_output = self.verify(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
@@ -1988,6 +1995,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             if self._post_verify_graphs is not None and not self._late_join:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()
+            if _Q38_DRAFT_GLUE:
+                join_side_mamba_commit()
 
             if (
                 get_parallel().pp_size > 1
