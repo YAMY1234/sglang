@@ -363,6 +363,12 @@ class Envs:
     # sizes the KV pool. Cap its resident set; 0 disables the trim.
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
+    # --ple-offload-backend shared: how long an attaching server waits for the
+    # creator to allocate and then fill the node's table.
+    SGLANG_QWEN4_PLE_SHARED_WAIT_S = EnvFloat(1800.0)
+    # auto: whoever takes the node's lock first creates the table. creator / attacher:
+    # fixed, for servers started at the same moment with different host budgets.
+    SGLANG_QWEN4_PLE_SHARED_ROLE = EnvStr("auto")
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)

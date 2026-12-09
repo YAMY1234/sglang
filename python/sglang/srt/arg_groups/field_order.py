@@ -564,5 +564,6 @@ POSITIONAL_FIELD_ORDER = (
     "decode_warmup_prompt_len",
     "freeze_gc_after_startup",
     "enable_gdn_replayssm_ucache",
+    "ple_offload_shared_name",
 )
 # fmt: on
