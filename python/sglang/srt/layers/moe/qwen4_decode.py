@@ -57,15 +57,18 @@ def prepare_qwen4_decode_comm(
     mlp: Qwen2MoeSparseMoeBlock,
 ) -> CustomAllReduceV2 | None:
     parallel = get_parallel()
+    ep_ok = _decomm_ep_ok(parallel)
     if (
         parallel.tp_size != 4
         or parallel.attn_dp_size != 1
-        or (parallel.moe_ep_size != 1 and not _decomm_ep_ok(parallel))
+        or (parallel.moe_ep_size != 1 and not ep_ok)
         or get_lora().enable_lora
+        or (get_spec().speculative_algorithm is not None and not ep_ok)
         or get_exec().overlap.enable_two_batch_overlap
         or is_enable_moe_cp_allgather()
         or not mlp.supports_deferred_finalize
         or mlp.num_experts != 512
+        or (mlp.experts.w13_weight.dtype != torch.bfloat16 and not ep_ok)
         or mlp.shared_expert_gate is None
         or mlp.enable_shared_expert_fusion
         or not torch.cuda.is_available()
