@@ -28,6 +28,7 @@ import torch
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation import prefill
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
@@ -35,7 +36,10 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.distributed import communication_op
 from sglang.srt.managers import scheduler_pp_mixin
@@ -60,6 +64,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.trace import TraceNullContext
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import decode_queue
@@ -374,10 +379,12 @@ class _DecodeKVManager(CommonKVManager):
         self.required_prefill_response_num_table[room] = pp_size
         self.update_status(room, KVPoll.WaitingForInput)
         self.receiver.init_time = time.time()
+        self.heard = []
 
     def deliver(self, parts):
         """Mooncake's decode thread: a prefill status message for the room."""
         room, status, prefill_rank, reason = self.parse_kv_status_message(parts)
+        self.heard.append((prefill_rank, status))
         self.apply_prefill_status(
             bootstrap_room=room,
             status=status,
@@ -438,22 +445,35 @@ class _Decode:
         )
 
 
+class _PPStatusTable(dict):
+    """PPConsensusStore: a stage's room statuses; PP0 collects every stage's."""
+
+    stages = ()
+
+    def collect(self, room):
+        return [table.get(room) for table in self.stages]
+
+
 class _PrefillKVManager(CommonKVManager):
     """A prefill stage's KV manager; its status messages reach decode through
     an in-memory pipe in place of the socket."""
 
     def __init__(self, rank, pp_size, decode):
-        self.request_status, self.transfer_infos = {}, {}
+        self.request_status, self.transfer_infos = _PPStatusTable(), {}
         self.req_to_decode_prefix_len = {}
         self._staging_outstanding, self._deferred_ack_targets = {}, {}
         self._deferred_ack_poisoned_rooms = set()
         self.failure_records, self.failure_lock = {}, threading.Lock()
         self.attn_tp_rank = self.attn_cp_rank = 0
         self.attn_cp_size, self.pp_size, self.pp_rank = 1, pp_size, rank
+        self.is_dummy_cp_rank, self.bootstrap_timeout = False, 300
         self.decode = decode
 
     def _send_multipart_locked(self, endpoint, parts, is_ipv6=False):
         self.decode.kv_mgr.deliver(parts)
+
+
+_DECODE_ENDPOINT = SimpleNamespace(endpoint="127.0.0.1", dst_port=17001, is_dummy=False)
 
 
 class _LoadSender(CommonKVSender):
@@ -463,11 +483,7 @@ class _LoadSender(CommonKVSender):
         self.kv_mgr, self.bootstrap_room = mgr, room
         self.conclude_state = self._transfer_start_time = None
         self.trace_ctx = TraceNullContext()
-        mgr.transfer_infos[room] = {
-            "decode": SimpleNamespace(
-                endpoint="127.0.0.1", dst_port=17001, is_dummy=False
-            )
-        }
+        mgr.transfer_infos[room] = {"decode": _DECODE_ENDPOINT}
         mgr.update_status(room, KVPoll.WaitingForInput)
 
 
@@ -591,7 +607,43 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self._pending_chunked_abort_req = None
         self.scheduler_stage_metrics = None
         self.kv_checksum_computer = None
-        self.chunk_sends = []
+        self.chunk_sends, self.bootstrap_failures = [], []
+
+    def park(self):
+        """prefill_complete: a request prefills before decode sends its
+        destinations and parks in the transfer queue; the bootstrap queue polls
+        it on PP0's consensus of every stage's room status."""
+        self.kv_mgr.defer_decode_allocation = True
+        self.kv_mgr.deferred_bootstrap = DeferredBootstrap(300)
+        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
+        self.waiting_queue = IndexedReqList(ListKind.WAITING)
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS, req_of=lambda waiter: waiter[0]
+        )
+        queue.kv_manager, queue.scheduler = self.kv_mgr, self
+        queue.req_to_metadata_buffer_idx_allocator = (
+            self.req_to_metadata_buffer_idx_allocator
+        )
+        queue.pp_rank, queue.pp_size = self.rank, self.kv_mgr.pp_size
+        queue.pp_poll_sync_work_list, queue.scheduler_stage_metrics = [], None
+        self.disagg_prefill_bootstrap_queue = queue
+
+    def decode_registers(self):
+        """Decode's BOOTSTRAP for r's room, on this stage's bootstrap thread."""
+        self.kv_mgr._handle_bootstrap_message(
+            [b"BOOTSTRAP", str(ROOM).encode(), b"127.0.0.1", b"17001"]
+        )
+
+    def decode_destinations(self):
+        """Decode's destinations for r's room: the room may send."""
+        self.kv_mgr.transfer_infos[ROOM] = {"decode": _DECODE_ENDPOINT}
+        self.kv_mgr.update_status(ROOM, KVPoll.WaitingForInput)
+
+    def handle_bootstrap_failure(self, req):
+        self.bootstrap_failures.append(req.rid)
+        super().handle_bootstrap_failure(req)
 
     def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
         self.sent.append(pickle.dumps(data))
@@ -611,13 +663,19 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
                 status=KVPoll.Success,
             )
 
-    def admit(self, rid):
-        """A request whose prefix the linker loads in the batch being launched."""
+    def admit(self, rid, parked=False):
+        """A request whose prefix the linker loads in the batch being launched;
+        parked, it prefills before decode sent its destinations."""
         req = Req(rid, "", array("q", PROMPT), SamplingParams())
         req.extend_end = len(PROMPT)
         req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
         req.metadata_buffer_index = self.req_to_metadata_buffer_idx_allocator.alloc()
-        req.disagg_kv_sender = _LoadSender(self.kv_mgr, ROOM)
+        req.disagg_kv_sender = (
+            CommonKVSender(self.kv_mgr, "prefill:8998", ROOM)
+            if parked
+            else _LoadSender(self.kv_mgr, ROOM)
+        )
+        req.pending_bootstrap = parked
         req.time_stats = Mock()
         req.bootstrap_host = prefill.FAKE_BOOTSTRAP_HOST
         self.prefill_launched_reqs.join([req])
@@ -696,8 +754,28 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             )
         )
         stack.enter_context(patch("torch.distributed.get_world_size", return_value=1))
+        # The bootstrap poll's PP sync: each stage receives PP0's poll from the
+        # stage before and sends it on; a receive nothing was sent for blocks.
+        inbox = defaultdict(deque)
+
+        def pp_sync_polls(payload, pp_group, pp_rank, pp_size, work_list):
+            if pp_rank > 0:
+                if not inbox[pp_rank]:
+                    raise TimeoutError(
+                        f"PP{pp_rank} blocks on a bootstrap poll PP{pp_rank - 1} "
+                        "never sends"
+                    )
+                payload = inbox[pp_rank].popleft()
+            if pp_rank + 1 < pp_size:
+                inbox[pp_rank + 1].append(copy.deepcopy(payload))
+            return payload
+
+        stack.enter_context(
+            patch("sglang.srt.disaggregation.utils.pp_sync_polls", pp_sync_polls)
+        )
 
     def _stages(self, failure):
+        self.parked = False
         self.decode = _Decode(ROOM, self.PP)
         self.stages = [
             _LoadStage(
@@ -714,6 +792,9 @@ class TestPPOneStageLoadFailure(CustomTestCase):
     def _round(self, batches=(), local_result=False):
         """One loop iteration on every stage; returns the release consensus
         each stage received."""
+        if self.parked:
+            for stage in self.stages:
+                stage.process_bootstrapped_queue()
         transferred = []
         for stage in self.stages:
             transferred.append(
@@ -799,6 +880,41 @@ class TestPPOneStageLoadFailure(CustomTestCase):
             self._round(batches, local_result)
             slots.append([s.chunked_req and s.chunked_req.rid for s in self.stages])
         return reqs, slots
+
+    def _run_parked(self, failure, local_result, *, pp0_times_out):
+        """r prefilled under prefill_complete before decode sent its
+        destinations: every stage parks r in its transfer queue, and each loop
+        iteration starts with the bootstrap poll, PP0's consensus of every
+        stage's room status, which finalizes r once every stage's room is ready
+        or fails it on every stage. Decode registers for r's room before r's
+        batch and sends its destinations before round 2; with pp0_times_out it
+        never does and PP0's own poll times out (bootstrap timeout 0 on PP0),
+        right after r's batch. Returns r on each stage and decode's outcome
+        after each round."""
+        self._stages(failure)
+        self.parked = True
+        tables = [stage.kv_mgr.request_status for stage in self.stages]
+        for stage in self.stages:
+            stage.park()
+            stage.kv_mgr.request_status.stages = tables
+        if pp0_times_out:
+            self.stages[0].kv_mgr.bootstrap_timeout = 0
+        reqs = [stage.admit("r", parked=True) for stage in self.stages]
+        for stage in self.stages:
+            stage.decode_registers()
+        batches = [stage.batch([req]) for stage, req in zip(self.stages, reqs)]
+        decoded = []
+        with get_context().override_server_args(
+            pp_size=self.PP, disaggregation_decode_allocation_policy="prefill_complete"
+        ):
+            for round_ in range(self.ROUNDS + 1):
+                # Decode sends them only while it still waits for r.
+                if round_ == 2 and not pp0_times_out and self.decode.queue.queue:
+                    for stage in self.stages:
+                        stage.decode_destinations()
+                self._round(batches if round_ == 0 else (), local_result)
+                decoded.append(self.decode.outcome())
+        return reqs, decoded
 
     def _extend(self, tokens, chunk=None):
         """(start, count) of the extend each stage schedules for a request with
@@ -1007,6 +1123,152 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                 self.assertEqual(
                     [stage.is_fully_idle() for stage in self.stages], [True] * self.PP
                 )
+
+    def test_parked_load_failed_on_one_stage_ends_it_with_503_and_fails_the_room_on_decode(
+        self,
+    ):
+        """prefill_complete: r's load fails on stage 1 while r waits for
+        decode's destinations. Every stage keeps r parked, so the stages poll
+        the same rooms; once decode sent its destinations every stage finalizes
+        r on PP0's consensus, stages 0 and 2 send their Success and stage 1 its
+        Failed, and the transfer consensus ends r with stage 1's 503 on every
+        stage. In that round decode's receiver polls Failed and decode ends r
+        with its 500 and gives back what it reserved; no stage publishes r.
+        Stage 1 tells decode twice: through its room's bootstrap record and
+        through the transfer status."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, decoded = self._run_parked(
+                    False, local_result, pp0_times_out=False
+                )
+                self._assert_parked_load_failure(
+                    reqs,
+                    decoded,
+                    [(0, KVPoll.Success), (1, KVPoll.Failed), (1, KVPoll.Failed)]
+                    + [(2, KVPoll.Success)],
+                )
+
+    def test_parked_load_failed_on_one_stage_and_transfer_failed_on_an_earlier_one_ends_it_with_503(
+        self,
+    ):
+        """As above, with stage 0's own transfer of r failing (a plain Failed)
+        in the round stage 1 fails r's room: every stage still ends r with
+        stage 1's 503."""
+        send = _LoadStage._send_kv_chunk
+
+        def fail_on_stage0(stage, req, last_chunk=False, end_idx=None):
+            if stage.rank == 0 and last_chunk:
+                stage.kv_mgr.conclude_transfer(
+                    bootstrap_room=req.disagg_kv_sender.bootstrap_room,
+                    status=KVPoll.Failed,
+                    failure_reason="Transfer to decode failed",
+                )
+            else:
+                send(stage, req, last_chunk, end_idx)
+
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name), patch.object(
+                _LoadStage, "_send_kv_chunk", fail_on_stage0
+            ):
+                reqs, decoded = self._run_parked(
+                    False, local_result, pp0_times_out=False
+                )
+                self._assert_parked_load_failure(
+                    reqs,
+                    decoded,
+                    [(0, KVPoll.Failed), (0, KVPoll.Failed), (1, KVPoll.Failed)]
+                    + [(1, KVPoll.Failed), (2, KVPoll.Success)],
+                )
+
+    def test_parked_pp0_poll_failed_takes_the_bootstrap_failure_path(self):
+        """prefill_complete, no load failure: decode never sends its
+        destinations and PP0's own poll fails r (its bootstrap timeout). Every
+        stage fails r on that poll in the next round through
+        handle_bootstrap_failure, ending it with its 500; decode hears r's
+        readiness and then Failed from every stage, and ends r with its 500."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, decoded = self._run_parked(True, local_result, pp0_times_out=True)
+                self._assert_bootstrap_failure_path(reqs, decoded)
+
+    def test_parked_load_failed_on_one_stage_and_pp0_poll_failed_takes_the_bootstrap_failure_path(
+        self,
+    ):
+        """As above, with r's load also failing on stage 1: PP0's failed poll
+        still fails r on every stage through handle_bootstrap_failure, with
+        its 500, and decode hears the same messages."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, decoded = self._run_parked(
+                    False, local_result, pp0_times_out=True
+                )
+                self._assert_bootstrap_failure_path(reqs, decoded)
+
+    def _assert_parked_load_failure(self, reqs, decoded, settled):
+        """Decode receives r until its destinations, then hears r's readiness
+        and `settled` and ends r; every stage ends r with stage 1's 503."""
+        self.assertEqual(
+            decoded,
+            [(1, [], None, 1, True)] * 2
+            + [(0, [], ("abort", HTTPStatus.INTERNAL_SERVER_ERROR), 0, False)]
+            * (self.ROUNDS - 1),
+        )
+        self.assertEqual(
+            self.decode.kv_mgr.heard,
+            [(rank, KVPoll.WaitingForInput) for rank in range(self.PP)] + settled,
+        )
+        self.assertEqual(
+            [stage.bootstrap_failures for stage in self.stages], [[]] * self.PP
+        )
+        self.assertEqual(
+            [
+                (req.finished_reason.message, req.finished_reason.status_code)
+                for req in reqs
+            ],
+            [("External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE)]
+            * self.PP,
+        )
+        self._assert_parked_request_retired(reqs)
+
+    def _assert_bootstrap_failure_path(self, reqs, decoded):
+        self.assertEqual(
+            decoded,
+            [(0, [], ("abort", HTTPStatus.INTERNAL_SERVER_ERROR), 0, False)]
+            * (self.ROUNDS + 1),
+        )
+        self.assertEqual(
+            self.decode.kv_mgr.heard,
+            [(rank, KVPoll.WaitingForInput) for rank in range(self.PP)]
+            + [(rank, KVPoll.Failed) for rank in range(self.PP)],
+        )
+        self.assertEqual(
+            [stage.bootstrap_failures for stage in self.stages], [["r"]] * self.PP
+        )
+        self.assertEqual(
+            [req.finished_reason.status_code for req in reqs],
+            [HTTPStatus.INTERNAL_SERVER_ERROR] * self.PP,
+        )
+        self._assert_parked_request_retired(reqs)
+
+    def _assert_parked_request_retired(self, reqs):
+        """Streamed once per stage, published on none, every stage idle."""
+        self.assertEqual(
+            [stage.output_streamer.streamed for stage in self.stages], [["r"]] * self.PP
+        )
+        self.assertEqual(
+            [stage.tree_cache.published for stage in self.stages], [set()] * self.PP
+        )
+        self.assertEqual([req.kv.holds_kv for req in reqs], [False] * self.PP)
+        self.assertEqual(
+            [
+                stage.req_to_metadata_buffer_idx_allocator.available_size()
+                for stage in self.stages
+            ],
+            [4] * self.PP,
+        )
+        self.assertEqual(
+            [stage.is_fully_idle() for stage in self.stages], [True] * self.PP
+        )
 
     def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
         """With the switch off a kept batch raises in finish_layer_wise_loading;
