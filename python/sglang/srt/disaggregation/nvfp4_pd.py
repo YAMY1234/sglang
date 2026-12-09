@@ -1003,11 +1003,11 @@ class FP8RopeSender:
                 if _XFER_CHECK[0] > 0:
                     self._xfer_check(bootstrap_room, staging, dst, begin)
                 if count == 1:
-                    status = manager.engine.batch_transfer_sync(session, *batches[0])
+                    status = manager._batch_transfer(session, *batches[0])
                 else:
                     t1 = time.perf_counter()
                     futures = [
-                        executor.submit(manager.engine.batch_transfer_sync, session, *b)
+                        executor.submit(manager._batch_transfer, session, *b)
                         for b in batches
                     ]
                     cpu_s += time.perf_counter() - t1

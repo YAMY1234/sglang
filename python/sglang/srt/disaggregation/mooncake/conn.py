@@ -9,6 +9,8 @@ import struct
 import threading
 import time
 from collections import defaultdict
+from queue import Empty, SimpleQueue
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
@@ -270,6 +272,96 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+# Polling of a watched batch: by the sending thread within the sync budget, by
+# the watcher thread past it.
+_SEND_POLL_S = 1e-4
+_WATCH_POLL_S = 0.01
+
+
+class _BatchWatcher:
+    """Prefill batch writes on an engine with batch_transfer_check_status, deferred
+    decode KV release on. A batch still running past the sync budget does not
+    poison its room: it holds the room's drain ack (_hold_acks) until the
+    engine reports the batch ended, and only then acks. No timer releases it.
+    -2 (failed, not drained) also releases the batch handle, so it poisons."""
+
+    def __init__(self, manager: "MooncakeKVManager"):
+        self.manager = manager
+        # .room: the room this thread sends for, set by the transfer worker.
+        self.local = threading.local()
+        # (room, batch id) past the budget; None stops the watcher (teardown).
+        self.handoffs = SimpleQueue()
+        threading.Thread(
+            target=self._watch, name="MooncakeBatchWatcher", daemon=True
+        ).start()
+
+    def tagged(self, executor):
+        """The worker's executor, running each task for the worker's current room."""
+        return SimpleNamespace(
+            submit=lambda fn, *args, **kwargs: executor.submit(
+                self._run_for, self.local.room, fn, args, kwargs
+            )
+        )
+
+    def _run_for(self, room: int, fn, args, kwargs):
+        self.local.room = room
+        return fn(*args, **kwargs)
+
+    def transfer(self, session_id, buffers, peer_buffer_addresses, lengths) -> int:
+        """batch_transfer_sync's result within its budget: 0 completed, -1 failed."""
+        room, manager, engine = self.local.room, self.manager, self.manager.engine
+        deadline = time.monotonic() + engine.transfer_timeout_s(lengths)
+        batch_id = engine.batch_transfer_async(
+            session_id, buffers, peer_buffer_addresses, lengths
+        )
+        # No batch id: not submitted, or in part with the handle lost, as -2.
+        status = engine.batch_transfer_check_status([batch_id])[0] if batch_id else -2
+        while status == 0 and time.monotonic() <= deadline:
+            time.sleep(_SEND_POLL_S)
+            (status,) = engine.batch_transfer_check_status([batch_id])
+        if status == -2:
+            manager.poison_deferred_ack_room(room)
+        elif status == 0:
+            # Held before this send returns, so the worker's drain check cannot ack.
+            manager._hold_acks(room)
+            self.handoffs.put((room, batch_id))
+        if status in (0, -2):
+            manager._count_unresolved(room)
+        return 0 if status == 1 else -1
+
+    def _watch(self) -> None:
+        pending: Dict[int, int] = {}  # batch id -> room
+        ended: Set[int] = set()  # held rooms none of whose batches is pending
+        while True:
+            # Read before taking handoffs: a room with no chunk in flight here has
+            # already queued every batch it hands over.
+            outstanding = self.manager._staging_outstanding
+            idle = {room for room in ended if outstanding.get(room, 0) == 0}
+            try:
+                handoff = self.handoffs.get(
+                    timeout=_WATCH_POLL_S if pending or ended else None
+                )
+                while True:
+                    if handoff is None:
+                        return
+                    pending[handoff[1]] = handoff[0]
+                    handoff = self.handoffs.get_nowait()
+            except Empty:
+                pass
+            for room in idle - set(pending.values()):
+                ended.discard(room)
+                self.manager._release_acks(room)
+            if pending:
+                ids = list(pending)
+                statuses = self.manager.engine.batch_transfer_check_status(ids)
+                for batch_id, status in zip(ids, statuses):
+                    if status == -2:
+                        self.manager.poison_deferred_ack_room(pending[batch_id])
+                    if status != 0:  # the engine has released the handle
+                        ended.add(pending.pop(batch_id))
+                ended -= set(pending.values())
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
 
@@ -283,6 +375,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Failed sends whose drain ack is withheld because the engine cannot prove
     # they stopped writing (_poison_unsettled_send).
     transfer_unresolved = 0
+    # Set on prefill when the engine has batch_transfer_check_status (init_engine).
+    _batch_watcher: Optional[_BatchWatcher] = None
 
     def __init__(
         self,
@@ -452,6 +546,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.enable_deferred_decode_kv_release
+            and self.engine.supports_batch_check_status()
+        ):
+            self._batch_watcher = _BatchWatcher(self)
+
+    def _batch_transfer(
+        self, session_id, buffers, peer_buffer_addresses, lengths
+    ) -> int:
+        if self._batch_watcher is None:
+            return self.engine.batch_transfer_sync(
+                session_id, buffers, peer_buffer_addresses, lengths
+            )
+        return self._batch_watcher.transfer(
+            session_id, buffers, peer_buffer_addresses, lengths
+        )
 
     def _registerable_regions(self) -> List[Tuple[int, int]]:
         """(ptr, len) regions to (de)register, exact duplicates removed.
@@ -530,6 +641,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 logger.exception(
                     "Failed to signal mooncake transfer worker on teardown"
                 )
+
+        if self._batch_watcher is not None:
+            self._batch_watcher.handoffs.put(None)
 
         # Shutdown thread pool executors (PREFILL role).
         for executor in getattr(self, "executors", []):
@@ -886,7 +1000,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
         if self._nvfp4_wire is not None:
             self._nvfp4_wire.add(src_addrs, lengths)
-        return self.engine.batch_transfer_sync(
+        return self._batch_transfer(
             mooncake_session_id, list(src_addrs), list(dst_addrs), list(lengths)
         )
 
@@ -1559,7 +1673,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._nvfp4_wire.add(src_addrs, lengths)
         num_batches = min(self.nvlink_layer_batches, lengths.size)
         if num_batches == 1:
-            return self.engine.batch_transfer_sync(
+            return self._batch_transfer(
                 mooncake_session_id,
                 src_addrs.tolist(),
                 dst_addrs.tolist(),
@@ -1567,7 +1681,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         futures = [
             executor.submit(
-                self.engine.batch_transfer_sync,
+                self._batch_transfer,
                 mooncake_session_id,
                 src.tolist(),
                 dst.tolist(),
@@ -2069,7 +2183,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_addr_list = dst_slice_addrs.reshape(-1).tolist()
             total_slices = len(src_addr_list)
             length_list = [heads_bytes_per_token_to_send] * total_slices
-            return self.engine.batch_transfer_sync(
+            return self._batch_transfer(
                 mooncake_session_id, src_addr_list, dst_addr_list, length_list
             )
 
@@ -2791,8 +2905,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         batch_transfer_sync returns -1 on its wall-clock timeout with the batch
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
-        falls back to its release timeout instead."""
-        if self.enable_deferred_decode_kv_release:
+        falls back to its release timeout instead. With the batch watcher each
+        engine send settles its own room (_BatchWatcher.transfer)."""
+        if self.enable_deferred_decode_kv_release and self._batch_watcher is None:
             self.poison_deferred_ack_room(room)
             self._count_unresolved(room)
 
@@ -2825,6 +2940,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 tp_rank=self.attn_tp_rank,
                 dp_rank=self.attn_dp_rank,
             )
+        watcher = self._batch_watcher
+        if watcher is not None:
+            executor = watcher.tagged(executor)
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
@@ -2839,6 +2957,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if fp8rope_sender is not None:
                         fp8rope_sender.close()
                     break
+                if watcher is not None:
+                    watcher.local.room = kv_chunk.room
                 dequeue_time = time.perf_counter()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
@@ -3353,12 +3473,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
             return
-        # Test only; switched off, no room is pending and can_arm() is False.
+        # Switched off, no room is held and can_arm() is False, so without the batch
+        # watcher no lock is taken.
         held = (
-            room in self._late_write_pending or late_write_injector.can_arm()
-        ) and self._hold_for_late_write(room, ack_target)
+            self._batch_watcher is not None
+            or room in self._ack_held_rooms
+            or late_write_injector.can_arm()
+        ) and self._hold_ack_target(room, ack_target)
         if not held:
-            self.register_deferred_ack_target(room, ack_target)
+            if self._batch_watcher is None:  # else registered under the lock
+                self.register_deferred_ack_target(room, ack_target)
             self._maybe_ack_drained_abort(room)
         if room_active:
             logger.debug(
@@ -3367,18 +3491,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 room,
             )
 
-    def _hold_for_late_write(self, room: int, ack_target: AckTarget) -> bool:
-        """Test only: keep the room's ack target where no drain can pop it until its
-        late write returns, arming one if the room has none. False if not held."""
-        with self._late_write_lock:
-            if room not in self._late_write_pending and not (
-                late_write_injector.can_arm() and self._arm_late_write(room)
+    def _hold_ack_target(self, room: int, ack_target: AckTarget) -> bool:
+        """Keep the room's ack target where no drain can pop it while the room is
+        held: by a late write (test only), armed here if the room is not held, or by
+        a batch past its budget (_hold_acks). False if not held; with the batch
+        watcher the target is then registered under the lock, which a batch hold
+        takes to move registered targets."""
+        with self._ack_hold_lock:
+            if room not in self._ack_held_rooms and not (
+                # Off with the batch watcher, which shares the room's hold.
+                self._batch_watcher is None
+                and late_write_injector.can_arm()
+                and self._arm_late_write(room)
             ):
+                if self._batch_watcher is not None:
+                    self.register_deferred_ack_target(room, ack_target)
                 return False
-            self._late_write_held.setdefault(room, {})[
+            self._ack_held_targets.setdefault(room, {})[
                 (ack_target.ip, ack_target.port)
             ] = ack_target
             return True
+
+    def _hold_acks(self, room: int) -> None:
+        """Hold the room's drain ack for a batch past its budget. Targets already
+        registered move out of the drain's reach: a drain that passed the held check
+        before this finds nothing to pop."""
+        with self._ack_hold_lock:
+            self._ack_held_rooms.add(room)
+            targets = self._deferred_ack_targets.pop(room, None)
+            if targets:
+                self._ack_held_targets.setdefault(room, {}).update(targets)
+
+    def _release_acks(self, room: int) -> int:
+        """End the room's hold: its held targets go back to the drain, which then
+        runs. Returns the number of targets acked."""
+        with self._ack_hold_lock:
+            for target in self._ack_held_targets.pop(room, {}).values():
+                self.register_deferred_ack_target(room, target)
+            self._ack_held_rooms.discard(room)
+        return self._maybe_ack_drained_abort(room)
 
     def _arm_late_write(self, room: int) -> bool:
         """Test only: write other pages of ours into all this aborted room's decode
@@ -3401,7 +3552,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             port_sum = sum(int(session.rsplit(":", 1)[1]) for session in infos)
             executor = self.executors[port_sum % len(self.transfer_queues)]
             delay = envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get()
-            self._late_write_pending.add(room)
+            self._ack_held_rooms.add(room)
             # A thread, not an executor task: send_kvcache submits to it and waits.
             threading.Thread(
                 target=run_on_device,
@@ -3417,7 +3568,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ).start()
         except Exception as e:
             # Nothing was submitted, so the room's ack follows its own drain as usual.
-            self._late_write_pending.discard(room)
+            self._ack_held_rooms.discard(room)
             logger.warning(
                 "SGLANG_TEST_DISAGG_LATE_WRITE skipped room=%s pid=%d reason=error error=%r",
                 room,
@@ -3480,11 +3631,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 rc,
                 time.monotonic() - start,
             )
-            with self._late_write_lock:
-                for target in self._late_write_held.pop(room, {}).values():
-                    self.register_deferred_ack_target(room, target)
-                self._late_write_pending.discard(room)
-            acked = self._maybe_ack_drained_abort(room)
+            acked = self._release_acks(room)
             logger.warning(
                 "SGLANG_TEST_DISAGG_LATE_WRITE acked room=%s pid=%d targets=%d t=%.6f",
                 room,

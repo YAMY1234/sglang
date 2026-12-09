@@ -296,7 +296,7 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
-    _late_write_pending = frozenset()
+    _ack_held_rooms = frozenset()
     # Decode late binding (set by DecodeLateBinding when enabled): counters and
     # rooms this rank handed to another DP rank (room -> monotonic time).
     late_binding_stats: Optional[Dict[str, int]] = None
@@ -433,12 +433,13 @@ class CommonKVManager(BaseKVManager):
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
         self._deferred_ack_poisoned_rooms: Set[int] = set()
-        # Test only (SGLANG_TEST_DISAGG_LATE_WRITE_*): aborted rooms whose drain ack
-        # waits for an injected late write to their decode pages, and the ack targets
-        # held out of _deferred_ack_targets until it returns (under the lock).
-        self._late_write_pending: Set[int] = set()
-        self._late_write_held: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
-        self._late_write_lock = threading.Lock()
+        # Rooms whose drain ack waits for a write to their decode pages to end (a
+        # test-only late write, SGLANG_TEST_DISAGG_LATE_WRITE_*, or a Mooncake batch
+        # still running past its sync budget), and their ack targets, held out of
+        # _deferred_ack_targets until it ends (under the lock).
+        self._ack_held_rooms: Set[int] = set()
+        self._ack_held_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
+        self._ack_hold_lock = threading.Lock()
         self.defer_decode_allocation = (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         )
@@ -1156,7 +1157,7 @@ class CommonKVManager(BaseKVManager):
         """Send the deferred ack once an aborted room's chunks have drained
         (outstanding == 0). pop() makes it fire at most once. Returns the number
         of targets acked."""
-        if room in self._late_write_pending:
+        if room in self._ack_held_rooms:
             return 0
         if self._staging_outstanding.get(room, 0) > 0:
             return 0

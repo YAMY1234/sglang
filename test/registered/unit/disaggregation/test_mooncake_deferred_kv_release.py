@@ -6,10 +6,12 @@ Only the transfer worker can send that ACK after its write has drained.
 
 import concurrent.futures
 import dataclasses
+import itertools
 import logging
 import os
 import tempfile
 import threading
+import time
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -32,9 +34,13 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake import conn as mooncake_conn
 from sglang.srt.disaggregation.mooncake import utils as mooncake_utils
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -51,6 +57,8 @@ SRC_BASE, DST_BASE = 0x100000, 0x900000
 # The room's own prefill pages and its decode pages.
 ROOM_PAGES = np.array([40, 41, 42], dtype=np.int32)
 DST_PAGES = np.array([7, 8, 9], dtype=np.int32)
+# Wall-clock budget of a sync batch write in the watched-batch tests.
+BUDGET_S = 0.05
 _LOG_TAGS = {
     "LATE_WRITE armed": "armed",
     "LATE_WRITE done": "done",
@@ -68,9 +76,9 @@ def _manager(
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
-    manager._late_write_pending = set()
-    manager._late_write_held = {}
-    manager._late_write_lock = threading.Lock()
+    manager._ack_held_rooms = set()
+    manager._ack_held_targets = {}
+    manager._ack_hold_lock = threading.Lock()
     manager._staging_outstanding = {}
     manager.check_status = lambda room: manager.request_status[room]
     manager.update_status = lambda room, value: manager.request_status.__setitem__(
@@ -140,6 +148,48 @@ def _last_chunk() -> TransferKVChunk:
         prefill_aux_index=0,
         state_indices=[[1]],
     )
+
+
+class _Mooncake0313:
+    """Fake Mooncake engine of the current image (0.3.13.post1): sync and async batch
+    writes, no batch_transfer_check_status. Every batch is in state `status`, in the
+    codes of master's batch_transfer_check_status: 1 completed, 0 pending, -1 failed
+    and drained, -2 failed and not drained. The sync write returns 0 once completed,
+    -1 once failed or, with the batch still running, at BUDGET_S."""
+
+    def __init__(self, events: list):
+        self.events = events
+        self.status = 1
+        self.batch_ids = itertools.count(1)
+
+    def batch_transfer_sync_write(self, session, buffers, peers, lengths):
+        self.events.append(("write", "sync", session, buffers, peers, lengths))
+        deadline = time.monotonic() + BUDGET_S
+        while self.status == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        return 0 if self.status == 1 else -1
+
+    def batch_transfer_async_write(self, session, buffers, peers, lengths):
+        self.events.append(("write", "async", session, buffers, peers, lengths))
+        return next(self.batch_ids)
+
+
+class _MooncakeMaster(_Mooncake0313):
+    """Mooncake master (a2d8a51): adds batch_transfer_check_status, which frees a
+    batch, invalidating its id, once it reports anything but 0 (pending)."""
+
+    def __init__(self, events: list):
+        super().__init__(events)
+        self.freed = set()
+
+    def batch_transfer_check_status(self, batch_ids):
+        for batch_id in batch_ids:
+            if batch_id in self.freed:
+                self.events.append(("freed batch polled", batch_id))
+            elif self.status != 0:
+                self.freed.add(batch_id)
+                self.events.append(("reported", batch_id, self.status))
+        return [self.status] * len(batch_ids)
 
 
 class TestMooncakeAbortNotification(
@@ -410,15 +460,15 @@ class TestMooncakeAbortNotification(
         envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.clear()
         envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.clear()
         manager = self._late_write_manager()
-        manager._late_write_lock = MagicMock()
+        manager._ack_hold_lock = MagicMock()
 
         with patch.object(threading, "Thread") as thread:
             self._dispatch_abort(manager)
 
         thread.assert_not_called()
-        manager._late_write_lock.__enter__.assert_not_called()
+        manager._ack_hold_lock.__enter__.assert_not_called()
         self.assertEqual(_trace(manager.events), ["ack"])
-        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._ack_held_rooms, set())
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
 
     def test_late_write_holds_the_drain_ack_until_it_returns(self):
@@ -445,7 +495,7 @@ class TestMooncakeAbortNotification(
         manager.decode_kv_args_table.clear()
         self.assertTrue(manager.write_entered.wait(5))
         self.assertEqual(_trace(manager.events), ["write", "armed"])
-        self.assertIn(ROOM, manager._late_write_pending)
+        self.assertIn(ROOM, manager._ack_held_rooms)
 
         manager.write_release.set()
         self.assertTrue(manager.acked.acquire(timeout=5))
@@ -466,7 +516,7 @@ class TestMooncakeAbortNotification(
         )
         self.assertEqual(injector.armed, 1)
         self.assertTrue(manager.late_write_finished.wait(5))
-        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._ack_held_rooms, set())
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
         self.assertRegex(
             manager.events[-1][1],
@@ -503,7 +553,7 @@ class TestMooncakeAbortNotification(
             list(manager._deferred_ack_targets[ROOM]), [(DECODE_IP, DECODE_PORT)]
         )
         self.assertEqual(
-            list(manager._late_write_held[ROOM]), [(DECODE_IP, DECODE_PORT + 1)]
+            list(manager._ack_held_targets[ROOM]), [(DECODE_IP, DECODE_PORT + 1)]
         )
 
         manager.write_release.set()
@@ -565,7 +615,7 @@ class TestMooncakeAbortNotification(
         self.assertIn(" targets=0 ", _late_write_line(manager.events, "acked"))
         self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
-        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._ack_held_rooms, set())
 
     def test_late_write_holds_a_second_decode_ranks_ack_too(self):
         """Another decode rank's ABORT for the pending room neither arms a second
@@ -616,7 +666,7 @@ class TestMooncakeAbortNotification(
                 if expected != ["ack"]:
                     self.assertTrue(manager.acked.acquire(timeout=5))
                 self.assertEqual(_trace(manager.events), expected)
-                self.assertEqual(manager._late_write_pending, set())
+                self.assertEqual(manager._ack_held_rooms, set())
         self.assertEqual(injector.armed, 1)
 
     def test_late_write_without_destination_is_skipped(self):
@@ -633,7 +683,7 @@ class TestMooncakeAbortNotification(
             "reason=no_destination",
         )
         self.assertEqual(injector.armed, 0)
-        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._ack_held_rooms, set())
 
     def test_late_write_arm_error_is_skipped_and_acks_as_usual(self):
         """An arming error must not leave the bootstrap thread's handler: the room
@@ -651,8 +701,8 @@ class TestMooncakeAbortNotification(
             "reason=error error=ZeroDivisionError('integer modulo by zero')",
         )
         self.assertEqual(injector.armed, 0)
-        self.assertEqual(manager._late_write_pending, set())
-        self.assertEqual(manager._late_write_held, {})
+        self.assertEqual(manager._ack_held_rooms, set())
+        self.assertEqual(manager._ack_held_targets, {})
 
     def test_late_write_skips_an_elided_kv_entry(self):
         """A 0-length (elided) KV entry has no pages to count, and moves nothing."""
@@ -740,6 +790,187 @@ class TestMooncakeAbortNotification(
         )
         self.assertEqual(manager.transfer_unresolved, 0)
         self.assertEqual(manager._deferred_ack_poisoned_rooms, set())
+
+    def _watched_manager(self, mooncake):
+        """_late_write_manager on prefill with the production engine wrapper around a
+        fake Mooncake engine (BUDGET_S budget), set up through init_engine."""
+        manager = self._late_write_manager()
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
+        engine.engine = mooncake(manager.events)
+        engine.transfer_timeout_s = lambda lengths: BUDGET_S
+        with patch.object(
+            mooncake_conn, "get_mooncake_transfer_engine", lambda: engine
+        ):
+            manager.init_engine()
+        watcher = vars(manager).get("_batch_watcher")
+        if watcher is not None:
+            self.addCleanup(watcher.handoffs.put, None)
+        return manager
+
+    def _send_room(self, manager, status: int) -> None:
+        manager.engine.engine.status = status
+        queue = MagicMock()
+        queue.get.side_effect = [_room_chunk(), None]
+        manager.transfer_worker(queue, MagicMock())
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+
+    def test_batch_past_the_budget_acks_once_after_the_engine_reports_its_end(self):
+        """A batch still running at the sync budget fails the room but holds its drain
+        ack until the engine reports the batch ended, then acks exactly once."""
+        for name, end in (("completed", 1), ("failed and drained", -1)):
+            with self.subTest(name=name):
+                manager = self._watched_manager(_MooncakeMaster)
+                self._send_room(manager, status=0)
+                self._dispatch_abort(manager)
+                self.assertFalse(manager.acked.acquire(timeout=0.2))
+
+                manager.engine.engine.status = end
+                self.assertTrue(manager.acked.acquire(timeout=5))
+                self.assertFalse(manager.acked.acquire(timeout=0.2))
+                self.assertEqual(
+                    _trace(manager.events), ["write", "unresolved", "reported", "ack"]
+                )
+                self.assertEqual(manager.transfer_unresolved, 1)
+                self.assertEqual(manager._ack_held_rooms, set())
+                self.assertEqual(manager._deferred_ack_poisoned_rooms, set())
+
+    def test_batch_that_stays_pending_keeps_the_ack_held(self):
+        """A batch the engine never reports ended keeps its room's ack held:
+        counted once, one warning, however many rounds the watcher polls it."""
+        manager = self._watched_manager(_MooncakeMaster)
+        self._send_room(manager, status=0)
+        self._dispatch_abort(manager)
+
+        self.assertFalse(manager.acked.acquire(timeout=0.3))
+        self.assertEqual(_trace(manager.events), ["write", "unresolved"])
+        self.assertEqual(manager.transfer_unresolved, 1)
+        self.assertEqual(manager._ack_held_rooms, {ROOM})
+        self.assertEqual(manager._deferred_ack_poisoned_rooms, set())
+
+    def test_batch_that_fails_undrained_never_acks(self):
+        """-2 (failed, not drained) frees the batch, so it is never proven drained:
+        the room is poisoned and counted once, within the budget or after it."""
+        for name, first, expected in (
+            ("within the budget", -2, ["write", "reported", "unresolved"]),
+            ("past the budget", 0, ["write", "unresolved", "reported"]),
+        ):
+            with self.subTest(name=name):
+                manager = self._watched_manager(_MooncakeMaster)
+                self._send_room(manager, status=first)
+                self._dispatch_abort(manager)
+                manager.engine.engine.status = -2
+
+                self.assertFalse(manager.acked.acquire(timeout=0.3))
+                self.assertEqual(_trace(manager.events), expected)
+                self.assertEqual(manager.transfer_unresolved, 1)
+                self.assertEqual(manager._deferred_ack_poisoned_rooms, {ROOM})
+                self.assertEqual(manager._ack_held_rooms, set())
+
+    def test_batch_that_fails_and_drains_within_the_budget_acks(self):
+        """-1 within the budget proves the batch drained: the room fails, and its
+        ack is not withheld."""
+        manager = self._watched_manager(_MooncakeMaster)
+        self._send_room(manager, status=-1)
+        self._dispatch_abort(manager)
+
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(_trace(manager.events), ["write", "reported", "ack"])
+        self.assertEqual(manager.transfer_unresolved, 0)
+
+    def test_engine_without_check_status_sends_as_before(self):
+        """On Mooncake 0.3.13.post1 no watcher thread starts and the batch goes
+        through the sync write: a timeout poisons the room as before."""
+
+        def watchers():
+            return {
+                t for t in threading.enumerate() if t.name == "MooncakeBatchWatcher"
+            }
+
+        before = watchers()
+        manager = self._watched_manager(_Mooncake0313)
+        self._send_room(manager, status=0)
+        self._dispatch_abort(manager)
+        manager.engine.engine.status = 1
+
+        self.assertFalse(manager.acked.acquire(timeout=0.2))
+        self.assertEqual(watchers() - before, set())
+        self.assertIsNone(manager._batch_watcher)
+        self.assertEqual(manager.events[0][:2], ("write", "sync"))
+        self.assertEqual(_trace(manager.events), ["write", "unresolved"])
+        self.assertEqual(manager._deferred_ack_poisoned_rooms, {ROOM})
+
+    def _hold_room(self, manager) -> int:
+        """The room's batch outlives its budget on this thread, as a send in flight."""
+        manager._batch_watcher.local.room = ROOM
+        return manager._batch_watcher.transfer(
+            SESSION, [SRC_BASE], [DST_BASE], [PAGE_BYTES]
+        )
+
+    def test_batch_hold_moves_a_target_a_drain_could_pop(self):
+        """The ABORT handler's drain passes the held check, then the room's batch
+        outlives its budget before the drain pops the targets. The target must be
+        out of the drain's reach, so the ack waits for the engine."""
+        manager = self._watched_manager(_MooncakeMaster)
+        manager.engine.engine.status = 0
+        sent = []
+        hold_room = self._hold_room
+
+        class HoldAfterHeldCheck(defaultdict):
+            def get(self, room, default=None):
+                # Read by the drain only once the room was found not held.
+                if room == ROOM and not sent:
+                    sent.append(hold_room(manager))
+                return super().get(room, default)
+
+        manager._staging_outstanding = HoldAfterHeldCheck(int)
+        self._dispatch_abort(manager)
+
+        self.assertEqual(sent, [-1])
+        self.assertFalse(manager.acked.acquire(timeout=0.2))
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+        self.assertEqual(
+            list(manager._ack_held_targets[ROOM]), [(DECODE_IP, DECODE_PORT)]
+        )
+        manager.engine.engine.status = 1
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(
+            _trace(manager.events), ["write", "unresolved", "reported", "ack"]
+        )
+
+    def test_batch_hold_waits_for_a_target_being_registered(self):
+        """A batch hold that starts while the ABORT handler registers the target
+        waits for it, then moves it: the target never sits where a drain can pop it
+        while the room is held."""
+        manager = self._watched_manager(_MooncakeMaster)
+        manager.engine.engine.status = 0
+        holders = []
+        hold_room = self._hold_room
+
+        class HoldDuringRegister(dict):
+            def get(self, room, default=None):
+                # Read by register_deferred_ack_target before it stores the target.
+                if room == ROOM and not holders:
+                    holders.append(threading.Thread(target=hold_room, args=(manager,)))
+                    holders[0].start()
+                    holders[0].join(timeout=0.5)
+                return super().get(room, default)
+
+        manager._deferred_ack_targets = HoldDuringRegister()
+        # The room's chunk is in flight, so the handler's own drain check waits.
+        manager._staging_outstanding = defaultdict(int, {ROOM: 1})
+        self._dispatch_abort(manager)
+        holders[0].join(timeout=5)
+        manager._staging_outstanding[ROOM] = 0
+
+        self.assertEqual(manager._ack_held_rooms, {ROOM})
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+        self.assertEqual(
+            list(manager._ack_held_targets[ROOM]), [(DECODE_IP, DECODE_PORT)]
+        )
+        self.assertFalse(manager.acked.acquire(timeout=0.2))
+        manager.engine.engine.status = 1
+        self.assertTrue(manager.acked.acquire(timeout=5))
 
 
 if __name__ == "__main__":

@@ -274,6 +274,37 @@ class MooncakeTransferEngine:
             )
         return ret
 
+    def supports_batch_check_status(self) -> bool:
+        """Whether the engine reports whether a failed batch drained (Mooncake
+        after v0.3.14)."""
+        return hasattr(self.engine, "batch_transfer_check_status")
+
+    def transfer_timeout_s(self, lengths: List[int]) -> float:
+        """batch_transfer_sync_write's wall-clock limit: MC_TRANSFER_TIMEOUT seconds
+        (at least 5, default 30) plus 1 ns per byte."""
+        timeout_s = max(5, int(os.environ.get("MC_TRANSFER_TIMEOUT", "30")))
+        return timeout_s + sum(lengths) * 1e-9
+
+    def batch_transfer_async(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+    ) -> int:
+        """Submit a batch write without waiting; its batch id, 0 if not submitted."""
+        try:
+            return self.engine.batch_transfer_async_write(
+                session_id, buffers, peer_buffer_addresses, lengths
+            )
+        except Exception:
+            return 0
+
+    def batch_transfer_check_status(self, batch_ids: List[int]) -> List[int]:
+        """Per batch: 1 completed, 0 pending, -1 failed and drained, -2 failed and
+        not drained. Any non-zero status frees the batch id."""
+        return self.engine.batch_transfer_check_status(batch_ids)
+
     def get_session_id(self):
         return self.session_id
 
