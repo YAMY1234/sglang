@@ -22,6 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
+from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base.conn import BaseKVManager, KVPoll
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
@@ -34,6 +35,7 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components import request_retirer as retirer_mod
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -266,6 +268,32 @@ class TestCommonAbortAckDispatch(CustomTestCase):
 
         self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
+
+    def test_injected_ack_delay_off_keeps_release(self):
+        mgr = _make_manager()
+        generation = mgr.register_deferred_abort_room(103)
+        injector = disagg_utils._RequestFailureInjector()
+        injector.failed_at[103] = 100.0
+        with patch.object(disagg_utils, "_request_failure_injector", injector):
+            mgr.handle_abort_ack_message(AbortAck(103, 4, generation).to_zmq())
+            self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
+
+    def test_injected_ack_delay_holds_injected_room(self):
+        mgr = _make_manager()
+        injector = disagg_utils._RequestFailureInjector()
+        injector.failed_at[103] = 100.0
+        with (
+            patch.object(disagg_utils, "_request_failure_injector", injector),
+            patch.object(envs.SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S, "get", return_value=15.0),
+            patch.object(disagg_utils.time, "monotonic", return_value=114.9) as now,
+        ):
+            for room in (103, 104):
+                generation = mgr.register_deferred_abort_room(room)
+                mgr.handle_abort_ack_message(AbortAck(room, 4, generation).to_zmq())
+            self.assertFalse(mgr.is_abort_release_safe(103, required_acks=1))
+            self.assertTrue(mgr.is_abort_release_safe(104, required_acks=1))
+            now.return_value = 115.0
+            self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
     def _make_notifying_receiver(self, mgr, room, init_time):
         receiver = _TestReceiver.__new__(_TestReceiver)

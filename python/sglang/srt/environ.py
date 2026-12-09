@@ -427,6 +427,8 @@ class Envs:
     SGLANG_TEST_DISAGG_FAILURE_EVERY = EnvInt(0)
     SGLANG_TEST_DISAGG_FAILURE_MAX = EnvInt(1)
     SGLANG_TEST_DISAGG_FAILURE_GATE_FILE = EnvStr("")
+    # Decode counts prefill's drain ack for an injected room only this many seconds after the failure
+    SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S = EnvFloat(0.0)
     SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB = EnvFloat(0.0)
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
