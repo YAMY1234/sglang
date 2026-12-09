@@ -31,12 +31,30 @@ if _freeze_s > 0:
 # min >= 0, max <= _max_input_token_id) using C-level type/min/max; anything else falls back to the original, so the
 # raised errors are unchanged.
 _TARGET = "dynamo.sglang.request_handlers.handler_base"
+def _ok_set(p, mx):
+    return set(map(type, p)) == {int} and min(p) >= 0 and (mx is None or max(p) <= mx)
+# L55_FAST_VALIDATE_MARSHAL=1: same accept set in one C pass. marshal format 2 (no back-references) writes an exact int in
+# int32 range as b"i" + 4-byte LE value and anything else (bool, float, int subclass, larger int) differently or not at all,
+# so "length == 5 + 5n and every 5th byte is b'i'" holds iff every element is such an int; min/max then run on the bytes.
+def _ok_marshal(p, mx):
+    import marshal, numpy as np
+    try:
+        b = marshal.dumps(p, 2)
+    except ValueError:
+        return False
+    n = len(p)
+    if len(b) != 5 + 5 * n or b[5::5] != b"i" * n:
+        return False
+    v = np.frombuffer(b, dtype=np.dtype([("c", "u1"), ("v", "<i4")]), offset=5)["v"]
+    return int(v.min()) >= 0 and (mx is None or int(v.max()) <= mx)
 def _l55_patch_validate(mod):
     cls = getattr(mod, "BaseWorkerHandler", None)
     orig = getattr(cls, "_validate_token_ids", None) if cls is not None else None
     if orig is None or getattr(orig, "_l55", False):
         _sys.stderr.write("L55VAL patch skipped (BaseWorkerHandler._validate_token_ids not found)\n"); return
-    _int = int
+    _ok = _ok_set
+    if _os.environ.get("L55_FAST_VALIDATE_MARSHAL") == "1":
+        _ok = _ok_marshal
     def _validate_token_ids(self, token_ids, allowed_oov_ids=frozenset(), *, label="token_ids"):
         if type(token_ids) is list:
             prompts = token_ids if (token_ids and isinstance(token_ids[0], list)) else (token_ids,)
@@ -44,14 +62,14 @@ def _l55_patch_validate(mod):
             for p in prompts:
                 if type(p) is not list:
                     break
-                if p and (set(map(type, p)) != {_int} or min(p) < 0 or (mx is not None and max(p) > mx)):
+                if p and not _ok(p, mx):
                     break
             else:
                 return None
         return orig(self, token_ids, allowed_oov_ids, label=label)
     _validate_token_ids._l55 = True
     cls._validate_token_ids = _validate_token_ids
-    _sys.stderr.write("L55VAL patched %s.BaseWorkerHandler._validate_token_ids pid=%d\n" % (_TARGET, _os.getpid())); _sys.stderr.flush()
+    _sys.stderr.write("L55VAL patched %s.BaseWorkerHandler._validate_token_ids check=%s pid=%d\n" % (_TARGET, _ok.__name__, _os.getpid())); _sys.stderr.flush()
 if _os.environ.get("L55_FAST_VALIDATE") == "1":
     import importlib.abc as _iabc, importlib.machinery as _imach
     class _L55Finder(_iabc.MetaPathFinder):
