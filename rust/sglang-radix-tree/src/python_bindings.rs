@@ -13,6 +13,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use tch::{Device, Kind, Tensor};
 
 use crate::components::{ComponentSet, ComponentType, FULL, MAMBA, SWA};
+use crate::kv_event_pack::{PackAtom, has_extra_key, pack_kv_event_batch};
 use crate::node::ChildKeyType;
 use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError};
 use crate::unified_lru_list::{TlruFloatConfig, TlruPromptEstimate};
@@ -969,6 +970,127 @@ struct TreeCoreBinding<Core> {
     device: Device,
     /// The core's page size, kept outside the Mutex for pre-lock validation.
     page_size: usize,
+}
+
+/// The tagged tuples `_kv_event_from_tagged` (rust_tree_core/adapter.py) turns into Python events.
+fn kv_events_to_tagged<A>(py: Python<'_>, events: Vec<KvCacheEvent<A>>) -> PyResult<Py<PyList>>
+where
+    for<'py> Vec<A>: IntoPyObject<'py>,
+{
+    let list = PyList::empty(py);
+    for event in events {
+        match event {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium,
+                cache_salt,
+                session_id,
+                extra_key,
+            } => {
+                let item: Py<PyAny> = (
+                    "block_stored",
+                    block_hashes,
+                    parent_block_hash,
+                    token_ids,
+                    block_size,
+                    medium.as_str(),
+                    cache_salt.map(|salt| salt.to_string()),
+                    session_id.map(|session_id| session_id.to_string()),
+                    extra_key.map(|extra_key| extra_key.to_string()),
+                )
+                    .into_py_any(py)?;
+                list.append(item)?;
+            }
+            KvCacheEvent::BlockRemoved {
+                block_hashes,
+                medium,
+                extra_key,
+            } => {
+                let item: Py<PyAny> = (
+                    "block_removed",
+                    block_hashes,
+                    medium.as_str(),
+                    extra_key.map(|extra_key| extra_key.to_string()),
+                )
+                    .into_py_any(py)?;
+                list.append(item)?;
+            }
+            KvCacheEvent::AllBlocksCleared => {
+                let item: Py<PyAny> = ("all_blocks_cleared",).into_py_any(py)?;
+                list.append(item)?;
+            }
+        }
+    }
+    Ok(list.unbind())
+}
+
+/// A drained event batch, owned by Rust until the publisher thread packs it.
+trait PackedKvEvents: Send + Sync {
+    fn pack(&self, ts: f64, attn_dp_rank: Option<i64>) -> Option<Vec<u8>>;
+    fn needs_python(&self) -> bool;
+    fn to_tagged(&self, py: Python<'_>) -> PyResult<Py<PyList>>;
+    fn len(&self) -> usize;
+}
+
+impl<A> PackedKvEvents for Vec<KvCacheEvent<A>>
+where
+    A: PackAtom + Copy + Send + Sync,
+    for<'py> Vec<A>: IntoPyObject<'py>,
+{
+    fn pack(&self, ts: f64, attn_dp_rank: Option<i64>) -> Option<Vec<u8>> {
+        pack_kv_event_batch(ts, attn_dp_rank, self)
+    }
+
+    fn needs_python(&self) -> bool {
+        has_extra_key(self)
+    }
+
+    fn to_tagged(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        kv_events_to_tagged(py, self.clone())
+    }
+
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+}
+
+/// One drained KV-event batch; `pack` builds the msgspec-identical payload with the GIL released.
+#[pyclass(frozen)]
+struct KvEventPackBinding {
+    events: Box<dyn PackedKvEvents>,
+}
+
+#[pymethods]
+impl KvEventPackBinding {
+    /// The `KVEventBatch(ts, events, attn_dp_rank)` payload, or None when `needs_python`.
+    fn pack(
+        &self,
+        py: Python<'_>,
+        ts: f64,
+        attn_dp_rank: Option<i64>,
+    ) -> PyResult<Option<Py<PyBytes>>> {
+        catch_native_panic(|| {
+            let packed = py.detach(|| self.events.pack(ts, attn_dp_rank));
+            Ok(packed.map(|bytes| PyBytes::new(py, &bytes).unbind()))
+        })
+    }
+
+    /// Whether an event carries an extra_key, whose LoRA namespace only Python applies.
+    fn needs_python(&self) -> bool {
+        self.events.needs_python()
+    }
+
+    /// The same tagged tuples `take_events` would have returned for this batch.
+    fn to_tagged(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        catch_native_panic(|| self.events.to_tagged(py))
+    }
+
+    fn __len__(&self) -> usize {
+        self.events.len()
+    }
 }
 
 // Send + Sync lets detach release the GIL around core calls.
@@ -2215,54 +2337,22 @@ macro_rules! tree_core_methods {
                 for<'py> Vec<K::Atom>: IntoPyObject<'py>,
             {
                 let events = py.detach(|| self.core().take_events());
-                let list = PyList::empty(py);
-                for event in events {
-                    match event {
-                        KvCacheEvent::BlockStored {
-                            block_hashes,
-                            parent_block_hash,
-                            token_ids,
-                            block_size,
-                            medium,
-                            cache_salt,
-                            session_id,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_stored",
-                                block_hashes,
-                                parent_block_hash,
-                                token_ids,
-                                block_size,
-                                medium.as_str(),
-                                cache_salt.map(|salt| salt.to_string()),
-                                session_id.map(|session_id| session_id.to_string()),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::BlockRemoved {
-                            block_hashes,
-                            medium,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_removed",
-                                block_hashes,
-                                medium.as_str(),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::AllBlocksCleared => {
-                            let item: Py<PyAny> = ("all_blocks_cleared",).into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                    }
+                kv_events_to_tagged(py, events)
+            }
+
+            /// Drain the queued placement events into one handle the publisher packs off this thread.
+            fn take_events_pack(&self, py: Python<'_>) -> PyResult<Option<KvEventPackBinding>>
+            where
+                K::Atom: PackAtom + 'static,
+                for<'py> Vec<K::Atom>: IntoPyObject<'py>,
+            {
+                let events = py.detach(|| self.core().take_events());
+                if events.is_empty() {
+                    return Ok(None);
                 }
-                Ok(list.unbind())
+                Ok(Some(KvEventPackBinding {
+                    events: Box::new(events),
+                }))
             }
 
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock
@@ -3659,6 +3749,11 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.take_events(py))
             }
 
+            /// Drain the queued placement events into one handle; None when there are none.
+            fn take_events_pack(&self, py: Python<'_>) -> PyResult<Option<KvEventPackBinding>> {
+                catch_native_panic(|| self.inner.take_events_pack(py))
+            }
+
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock
             /// blocks it.
             fn drop_subtree_no_host(
@@ -4208,6 +4303,7 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostEvictionResultBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
+    m.add_class::<KvEventPackBinding>()?;
     Ok(())
 }
 
