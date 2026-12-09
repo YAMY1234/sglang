@@ -9,6 +9,9 @@ Env (read at import): SGLANG_Q38_L47_PACK=1, SGLANG_Q38_L47_OWNK=1, SGLANG_Q38_L
 SGLANG_Q38_L47_SITE_RELEASE=1 (TRT's DP_MOE_SITE_RELEASE with PACK_ROUTER=mid: the owner's router is mid_rows_mm, a PDL
 launch that streams the router weight before its griddepcontrol.wait, and the MoE-site HC up kernel in front of it
 releases its dependents early; only at layers whose gather this module takes, so the router is the up kernel's next launch).
+SGLANG_Q38_L47_HICAP=1 (TRT's dep8 DP_HICAP `route` + `fin`): own rows up to 256 (mid_rows_mm's MAX_ROWS) instead of 144;
+past 144 a row count is taken only where the fin launch is one resident wave (`fin_resident`: with L42_RS_FIN_FIT a row's
+4 streams share one CTA past 152 rows), so a taken gather never ends in L47_FIN_REFUSED. Rows up to 144 are unchanged.
 """
 import logging
 import os
@@ -23,8 +26,10 @@ from . import pack_gather as _pg
 
 logger = logging.getLogger(__name__)
 OWNK = os.environ.get("SGLANG_Q38_L47_OWNK", "0") == "1"
-MAX_ROWS = int(os.environ.get("SGLANG_Q38_L47_MAX_ROWS", "144"))
+HICAP = os.environ.get("SGLANG_Q38_L47_HICAP", "0") == "1"
+MAX_ROWS = int(os.environ.get("SGLANG_Q38_L47_MAX_ROWS", "256" if HICAP else "144"))
 SITE_RELEASE = os.environ.get("SGLANG_Q38_L47_SITE_RELEASE", "0") == "1"
+_HICAP_FROM = 145  # HICAP: own rows from here need the fin launch to be one resident wave
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
 _S = {"pack": None, "armed": None, "stash": None, "shared": None, "full": {}, "mid": {}, "rel": None, "logged": set()}
 
@@ -61,11 +66,18 @@ def _full_shared(mlp, group):
     return w
 
 
+def _rows_ok(trip, rows):
+    """Host arithmetic on the row count alone, so every rank answers the same."""
+    if not 1 <= rows <= min(MAX_ROWS, trip.max_rows):
+        return False
+    return not (HICAP and rows >= _HICAP_FROM) or _rsi.fin_resident(rows, 4, _l42._STATE["rs"].layouts, _l42._STATE["sms"])
+
+
 def _ready(group, mlp, rows):
     """Packed gather + fin variant + replicated shared weights, built at the first eligible call outside capture
     (every rank makes the same calls, so the collectives line up)."""
     trip = _l42._trip(group)
-    if trip is None or _l42._STATE["rs"] is None or not 1 <= rows <= min(MAX_ROWS, trip.max_rows):
+    if trip is None or _l42._STATE["rs"] is None or not _rows_ok(trip, rows):
         return None
     cap = torch.cuda.is_current_stream_capturing()
     if _S["pack"] is None:
@@ -75,7 +87,7 @@ def _ready(group, mlp, rows):
         for spp in sorted({spp for spp, _ in rs.layouts if rs.hc_count % spp == 0} | {rs.hc_count}):
             rs._fn(spp, True, _VAR)
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
-        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS}")
+        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} hicap={HICAP} fit={_rsi._FIN_FIT}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -97,7 +109,7 @@ def site_release(rows):
     if not (SITE_RELEASE and pk is not None and mlp is not None and id(mlp) in _S["mid"]):
         return False
     trip = pk.trip
-    ok = 1 <= rows <= min(MAX_ROWS, trip.max_rows) and rows * pk.vpr * 8 <= int(trip.buffer.shape[2])
+    ok = _rows_ok(trip, rows) and rows * pk.vpr * 8 <= int(trip.buffer.shape[2])
     _S["rel"] = rows if ok else None
     return ok
 
@@ -145,7 +157,7 @@ def install():
     GroupCoordinator._all_gather_into_tensor = _all_gather_into_tensor
     GroupCoordinator._l47_pack = True
     _l42.fused_combine = _fused_combine(_l42.fused_combine)
-    logger.warning(f"L47_PACK_INSTALLED ownk={OWNK} site_release={SITE_RELEASE}")
+    logger.warning(f"L47_PACK_INSTALLED ownk={OWNK} site_release={SITE_RELEASE} hicap={HICAP} max_rows={MAX_ROWS}")
 
 
 def moe(mlp, hs, st):
