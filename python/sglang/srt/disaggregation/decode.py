@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -3033,6 +3034,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    _late_write_rooms: Optional[Dict[int, dict]] = None
 
     def __init__(
         self,
@@ -3071,6 +3073,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         # Rooms held past the timeout under the quarantine, logged once each.
         self._quarantined_rooms: Set[int] = set()
+        # Test only: with the prefill late write on, injected rooms' page hashes
+        # (d_snapshot / d_release / d_check); None when off.
+        self._late_write_delay = envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get()
+        self._late_write_rooms = {} if self._late_write_delay > 0 else None
         # Aborted-mid-transfer requests whose KV pages/slot are held until drained
         # or timed out. Entries:
         # (decode_req, start_time, deadline, metadata_idx, required_acks).
@@ -3657,15 +3663,108 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome=outcome,
             )
 
+    def _late_write_hashes(self, pages: np.ndarray) -> Tuple[List[bytes], str]:
+        """Test only: blake2b of each page's bytes in the first and last KV
+        buffers D registered for prefill writes, read through the owning tensors."""
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        kv_args = prealloc.kv_manager.kv_args
+        ptrs = kv_args.kv_data_ptrs
+        pools = (prealloc.token_to_kv_pool, prealloc.draft_token_to_kv_pool)
+        owners = {t.data_ptr(): t for p in pools if p is not None for t in p.kv_buffer}
+        bufs = [i for i in sorted({0, len(ptrs) - 1}) if ptrs[i] in owners]
+        digests = [hashlib.blake2b(digest_size=8) for _ in range(len(pages))]
+        for i in bufs:
+            flat = owners[ptrs[i]].view(-1).view(torch.uint8)
+            n = kv_args.kv_item_lens[i]
+            index = torch.as_tensor(pages, dtype=torch.int64, device=flat.device)
+            rows = flat[: flat.numel() // n * n].view(-1, n)[index].cpu().numpy()
+            for digest, row in zip(digests, rows):
+                digest.update(row)
+        return [d.digest() for d in digests], f"{','.join(map(str, bufs))}/{len(ptrs)}"
+
+    def _late_write_snapshot(self, decode_req, start_time: float, arm: str) -> None:
+        from sglang.srt.disaggregation.utils import _request_failure_injector as inj
+
+        req, room = decode_req.req, decode_req.req.bootstrap_room
+        if room not in inj.failed_at or room in self._late_write_rooms:
+            return
+        # The pages D published to prefill (_publish_destination), still held here.
+        alloc = self.scheduler.token_to_kv_pool_allocator
+        prefix = (
+            decode_req.prefix_match.decode_prefix_len if decode_req.prefix_match else 0
+        )
+        kv = self.scheduler.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        kv = alloc.translate_kv_indices_for_transfer(
+            kv[prefix : pre_alloc_fill_len(req)]
+        )
+        pages = kv_to_page_indices(kv, alloc.page_size)
+        hashes, bufs = self._late_write_hashes(pages)
+        # held: None while quarantined, "a/N" once released, "na" for the timeout arm.
+        held = "na" if arm == "timeout" else None
+        self._late_write_rooms[room] = dict(
+            arm=arm, start=start_time, pages=pages, hashes=hashes, held=held
+        )
+        logger.warning(
+            f"SGLANG_TEST_DISAGG_LATE_WRITE d_snapshot room={room} pid={os.getpid()} "
+            f"arm={arm} pages={len(pages)} buffers={bufs} "
+            f"since_abort={time.monotonic() - start_time:.2f}"
+        )
+
+    def _late_write_release(self, decode_req, start_time: float, outcome: str) -> None:
+        room = decode_req.req.bootstrap_room
+        if outcome == "timeout":
+            self._late_write_snapshot(decode_req, start_time, "timeout")
+        state = self._late_write_rooms.get(room)
+        if state is None or state["held"] is not None:
+            return
+        hashes, _ = self._late_write_hashes(state["pages"])
+        changed = sum(a != b for a, b in zip(hashes, state["hashes"]))
+        state["held"], state["hashes"] = f"{changed}/{len(hashes)}", hashes
+        logger.warning(
+            f"SGLANG_TEST_DISAGG_LATE_WRITE d_release room={room} pid={os.getpid()} "
+            f"changed_while_held={state['held']} "
+            f"since_abort={time.monotonic() - start_time:.2f}"
+        )
+
+    def _late_write_check(self) -> None:
+        """Test only: one read per released hooked room, DELAY + 5 s after its abort."""
+        now = time.monotonic()
+        for room, state in list(self._late_write_rooms.items()):
+            if (
+                state["held"] is None
+                or now < state["start"] + self._late_write_delay + 5
+            ):
+                continue
+            del self._late_write_rooms[room]
+            hashes, _ = self._late_write_hashes(state["pages"])
+            free = self.scheduler.token_to_kv_pool_allocator.get_all_free_pages()
+            index = torch.as_tensor(
+                state["pages"], dtype=free.dtype, device=free.device
+            )
+            is_free = torch.isin(index, free).tolist()
+            n_free = sum(is_free)
+            changed = sum(
+                f and a != b for f, a, b in zip(is_free, hashes, state["hashes"])
+            )
+            logger.warning(
+                f"SGLANG_TEST_DISAGG_LATE_WRITE d_check room={room} pid={os.getpid()} "
+                f"arm={state['arm']} changed_while_held={state['held']} "
+                f"free={n_free} changed_free={changed}/{n_free} "
+                f"reallocated={len(is_free) - n_free} "
+                f"since_abort={now - state['start']:.2f}"
+            )
+
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers. Device destinations may also time out,
         unless quarantined: then only the drain ack frees them."""
+        if self._late_write_rooms:
+            self._late_write_check()
         if not self._deferred_releases:
             return
         now = time.monotonic()
         outcomes = []
         releases = list(self._deferred_releases.items())
-        for decode_req, _, deadline, _, required_acks in releases:
+        for decode_req, start_time, deadline, _, required_acks in releases:
             room = decode_req.req.bootstrap_room
             receiver = decode_req.kv_receiver
             if self._is_host_destination(decode_req):
@@ -3681,6 +3780,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome = None
                 if now >= deadline and room not in self._quarantined_rooms:
                     self._quarantined_rooms.add(room)
+                    if self._late_write_rooms is not None:
+                        self._late_write_snapshot(decode_req, start_time, "quarantine")
                     logger.warning(
                         f"Deferred KV release for room {room} timed out after "
                         f"{self.deferred_kv_release_timeout}s without a full drain "
@@ -3721,6 +3822,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     f"ack from prefill; releasing anyway."
                 )
             self._quarantined_rooms.discard(room)
+            if self._late_write_rooms is not None:
+                self._late_write_release(decode_req, start_time, outcome)
             try:
                 self._do_release(decode_req, idx)
             except Exception:

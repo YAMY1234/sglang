@@ -10,6 +10,9 @@ All decode attention-TP ranks must agree on holding and releasing each request.
 """
 
 import datetime
+import logging
+import os
+import re
 import tempfile
 import threading
 import unittest
@@ -18,6 +21,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, call, patch
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -44,6 +48,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -1480,6 +1485,234 @@ class TestInjectedFailureTakesTheDeferredRelease(CustomTestCase):
             generation=generation,
         ).to_zmq()
         self.assertEqual(receiver.sent, [(6000, True, abort), (6001, True, abort)])
+
+
+PAGE = 4
+
+
+class _LateWriteLines(logging.Handler):
+    """The decode hook's SGLANG_TEST_DISAGG_LATE_WRITE lines, pid dropped."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if message.startswith("SGLANG_TEST_DISAGG_LATE_WRITE "):
+            self.lines.append(re.sub(r" pid=\d+", "", message.split(" ", 1)[1]))
+
+
+class TestLateWriteDecodeContentCheck(CustomTestCase):
+    """The decode side of the prefill late write: hash an injected room's pages
+    when its deadline passes, again at its drain release (quarantine), and once
+    DELAY + 5 s after the abort, split into pages still free and reallocated."""
+
+    ENV = {
+        "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE": "1",
+        "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT": "0.2",
+        "SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S": "15",
+    }
+
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+        self.injector = disagg_utils._RequestFailureInjector()
+        injector = patch.object(
+            disagg_utils, "_request_failure_injector", self.injector
+        )
+        injector.start()
+        self.addCleanup(injector.stop)
+        self.log = _LateWriteLines()
+        decode_mod.logger.addHandler(self.log)
+        self.addCleanup(decode_mod.logger.removeHandler, self.log)
+        self.mgr = _make_manager()
+
+    def _queue(self, quarantine, late_write=True, num_pages=8):
+        """The real DecodeTransferQueue.__init__ from the environment, over CPU KV
+        buffers registered as decode does (two target layers, then the draft's)
+        and the real paged allocator with need_sort on, as on decode."""
+        self.alloc = PagedTokenToKVPoolAllocator(
+            num_pages * PAGE, PAGE, torch.uint8, "cpu", kvcache=None, need_sort=True
+        )
+        rows = (num_pages + 1) * PAGE
+        target = SimpleNamespace(
+            kv_buffer=[torch.zeros(rows, 1, 6, dtype=torch.uint8) for _ in range(2)]
+        )
+        draft = SimpleNamespace(kv_buffer=[torch.zeros(rows, 1, 6, dtype=torch.uint8)])
+        self.buffers = target.kv_buffer + draft.kv_buffer
+        kv_args = SimpleNamespace(
+            kv_data_ptrs=[t.data_ptr() for t in self.buffers],
+            kv_item_lens=[t[0].nbytes * PAGE for t in self.buffers],
+        )
+        self.req_to_token = torch.zeros(4, num_pages * PAGE, dtype=torch.int32)
+        self.released = []
+
+        def release(req, *, checkpoint):
+            self.alloc.free(self.req_to_token[req.kv.req_pool_idx, : req.kv.n])
+            self.released.append(req.rid)
+
+        scheduler = SimpleNamespace(
+            spec_algorithm=None,
+            request_retirer=SimpleNamespace(release=release),
+            metrics_reporter=SimpleNamespace(enable_metrics=True),
+            metrics_collector=MagicMock(),
+            token_to_kv_pool_allocator=self.alloc,
+            req_to_token_pool=SimpleNamespace(req_to_token=self.req_to_token),
+            disagg_decode_prealloc_queue=SimpleNamespace(
+                kv_manager=SimpleNamespace(kv_args=kv_args),
+                token_to_kv_pool=target,
+                draft_token_to_kv_pool=draft,
+            ),
+        )
+        metadata_buffers = SimpleNamespace(clear_slot=lambda idx: None)
+        env = dict(self.ENV)
+        env["SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_QUARANTINE"] = str(
+            int(quarantine)
+        )
+        parallel = SimpleNamespace(
+            attn_tp_group=SimpleNamespace(cpu_group=dist.group.WORLD), tp_rank=0
+        )
+        disagg = SimpleNamespace(disaggregation_decode_host_receive_threshold=1.0)
+        with (
+            patch.dict(os.environ, env),
+            patch.object(decode_mod, "get_parallel", return_value=parallel),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            if not late_write:
+                del os.environ["SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S"]
+            self.q = DecodeTransferQueue(
+                _FakeIdxAllocator(), metadata_buffers, scheduler, MagicMock()
+            )
+        return self.q
+
+    def _hold(self, room, slot, num_tokens, injected=True, at=100.0):
+        """A request holding allocator pages, published to prefill, then aborted
+        (and, if injected, failed by the EVERY injector) at `at`."""
+        loc = self.alloc.alloc(num_tokens)
+        self.req_to_token[slot, :num_tokens] = loc
+        dreq = _make_decode_req(room, slot, self.mgr)
+        dreq.req.origin_input_ids = [0] * num_tokens
+        dreq.req.output_ids = []
+        dreq.req.kv = SimpleNamespace(req_pool_idx=slot, n=num_tokens)
+        if injected:
+            self.injector.failed_at[room] = at
+        generation = self.mgr.register_deferred_abort_room(room)
+        with patch.object(decode_mod.time, "monotonic", return_value=at):
+            self.q._defer_release(dreq)
+        return (loc[::PAGE] // PAGE).tolist(), generation
+
+    def _resolve_at(self, now):
+        with patch.object(decode_mod.time, "monotonic", return_value=now):
+            self.q.resolve_deferred_releases()
+
+    def _late_write(self, buffer, pages):
+        """Prefill's late write: other bytes at ptr + page * item_len (the page's
+        last byte here)."""
+        flat, item_len = buffer.view(-1), buffer[0].nbytes * PAGE
+        for page in pages:
+            flat[(page + 1) * item_len - 1] = 0xA5
+
+    def test_off_by_default_hashes_nothing_and_releases_as_before(self):
+        for quarantine in (False, True):
+            with (
+                self.subTest(quarantine=quarantine),
+                patch.object(DecodeTransferQueue, "_late_write_hashes") as hashes,
+            ):
+                self._queue(quarantine, late_write=False)
+                self.assertIsNone(self.q._late_write_rooms)
+                pages, generation = self._hold(room=600, slot=1, num_tokens=3 * PAGE)
+                self._resolve_at(100.5)
+                self._late_write(self.buffers[-1], pages)
+                self.mgr.note_abort_ack(600, 0, generation)
+                for now in (115.5, 120.0, 121.0):
+                    self._resolve_at(now)
+                hashes.assert_not_called()
+                self.assertIsNone(self.q._late_write_rooms)
+                self.assertEqual(self.log.lines, [])
+                self.assertEqual(self.released, ["600"])
+                self.assertEqual(
+                    sorted(self.alloc.get_all_free_pages().tolist()), list(range(1, 9))
+                )
+                self.q.scheduler.metrics_collector.observe_decode_deferred_kv_release.assert_called_once_with(
+                    duration_seconds=15.5 if quarantine else 0.5,
+                    outcome="drained" if quarantine else "timeout",
+                )
+
+    def test_quarantine_sees_the_write_while_held_and_nothing_after(self):
+        self._queue(quarantine=True)
+        pages, generation = self._hold(room=601, slot=1, num_tokens=3 * PAGE)
+        self._resolve_at(100.5)  # past the 0.2 s deadline: quarantined
+        self.assertEqual(
+            self.log.lines,
+            [
+                "d_snapshot room=601 arm=quarantine pages=3 buffers=0,2/3 since_abort=0.50"
+            ],
+        )
+        # Prefill writes the draft layer, the last registered buffer, then acks.
+        self._late_write(self.buffers[-1], pages)
+        self.mgr.note_abort_ack(601, 0, generation)
+        self._resolve_at(115.5)
+        self.assertEqual(self.released, ["601"])
+        self.assertEqual(
+            self.log.lines[1:],
+            ["d_release room=601 changed_while_held=3/3 since_abort=15.50"],
+        )
+        self._resolve_at(119.5)  # before abort + DELAY + 5 s
+        self.assertEqual(len(self.log.lines), 2)
+        self._resolve_at(120.0)
+        self._resolve_at(121.0)
+        self.assertEqual(
+            self.log.lines[2:],
+            [
+                "d_check room=601 arm=quarantine changed_while_held=3/3 free=3 "
+                "changed_free=0/3 reallocated=0 since_abort=20.00"
+            ],
+        )
+        self.assertEqual(self.q._late_write_rooms, {})
+
+    def test_timeout_release_sees_the_write_on_freed_pages(self):
+        self._queue(quarantine=False)
+        pages, _ = self._hold(room=602, slot=1, num_tokens=4 * PAGE)
+        self._resolve_at(100.5)  # past the deadline, no ack: released anyway
+        self.assertEqual(self.released, ["602"])
+        self.assertEqual(
+            self.log.lines,
+            ["d_snapshot room=602 arm=timeout pages=4 buffers=0,2/3 since_abort=0.50"],
+        )
+        # A new request takes the rest of the free list; the next one runs short,
+        # merges the freed pages back in sorted, and takes the lowest of them.
+        self.alloc.alloc(4 * PAGE)
+        [reused] = (self.alloc.alloc(PAGE)[::PAGE] // PAGE).tolist()
+        self.assertEqual(reused, min(pages))
+        self._late_write(self.buffers[0], pages)  # the first registered buffer
+        self._resolve_at(119.5)
+        self.assertEqual(len(self.log.lines), 1)
+        self._resolve_at(120.0)
+        self.assertEqual(
+            self.log.lines[1:],
+            [
+                "d_check room=602 arm=timeout changed_while_held=na free=3 "
+                "changed_free=3/3 reallocated=1 since_abort=20.00"
+            ],
+        )
+
+    def test_only_rooms_the_injector_failed_are_hooked(self):
+        self._queue(quarantine=False)
+        self._hold(room=603, slot=1, num_tokens=PAGE)
+        self._hold(room=604, slot=2, num_tokens=PAGE, injected=False)
+        self._resolve_at(100.5)
+        self.assertEqual(sorted(self.released), ["603", "604"])
+        self.assertEqual(list(self.q._late_write_rooms), [603])
+        self._resolve_at(120.0)
+        self.assertEqual(
+            [line.split(" since_abort")[0] for line in self.log.lines],
+            [
+                "d_snapshot room=603 arm=timeout pages=1 buffers=0,2/3",
+                "d_check room=603 arm=timeout changed_while_held=na free=1 "
+                "changed_free=0/1 reallocated=0",
+            ],
+        )
 
 
 class TestProbInjectionUnderDecodeHiCache(CustomTestCase):
