@@ -440,6 +440,12 @@ def eagle_prepare_for_verify(
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
     )
+    # SGLANG_Q38_HEAD_SHARD: a batch whose verify needs the full logits voted every dp
+    # rank eager (dp_attn); this rank's LM head then returns the full logits
+    if not batch.can_run_decode_cuda_graph and head_shard_verify_fallback(
+        batch, target_worker.model_runner
+    ):
+        verify_forward_batch.head_shard_full_logits = True
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VPB)
 
@@ -635,6 +641,47 @@ def _sharded_sampling_applies(
     )
 
 
+def head_shard_verify_fallback(batch: ScheduleBatch, model_runner: ModelRunner) -> bool:
+    """Whether this batch's verify needs the full logits while the target LM head keeps
+    only their top-K (SGLANG_Q38_HEAD_SHARD): a request reads or edits the full logits,
+    or samples beyond the merged top-K. Host state only: the dp decode-graph vote reads
+    it on the scheduler's batch, the verify on the forward copy of its sampling info."""
+    from sglang.srt.layers import logits_processor
+
+    if (
+        not logits_processor._head_shard_verify
+        or batch.spec_algorithm.is_none()
+        or batch.forward_mode.is_idle()
+    ):
+        return False
+    info = batch.sampling_info
+    if info.penalizer_orchestrator is not None:
+        penalties = info.penalizer_orchestrator.is_required
+    else:  # copy_for_forward keeps only the accumulated penalties
+        penalties = (
+            info.acc_additive_penalties is not None
+            or info.acc_scaling_penalties is not None
+        )
+    if (
+        batch.return_logprob
+        or batch.has_grammar
+        or info.logit_bias is not None
+        or penalties
+        or (model_runner.watermark_state is not None and info.has_watermark_candidates)
+    ):
+        return True
+    if info.is_all_greedy:
+        return False
+    max_top_k = compact_verify_max_top_k(batch)
+    return not (
+        max_top_k is not None
+        and max_top_k <= logits_processor._HEAD_SHARD_K
+        and info.sampling_seed is None
+        and not info.need_min_p_sampling
+        and not get_spec().speculative_use_rejection_sampling
+    )
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -814,7 +861,7 @@ def eagle_sample(
     )
 
     if topk_ids is not None:
-        assert greedy or sparse, (
+        assert greedy or (sparse and uno_target_max_top_k <= topk_ids.shape[-1]), (
             "SGLANG_Q38_HEAD_SHARD needs all-greedy or top-k (1 < k <= "
             "SGLANG_Q38_HEAD_SHARD_K) sampling for every request"
         )

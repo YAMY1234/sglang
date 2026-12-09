@@ -7,7 +7,6 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.speculative.row_argmax import SPEC_ROW_ARGMAX, spec_row_argmax
-from sglang.srt.layers.logits_processor import _HEAD_SHARD, _HEAD_SHARD_K
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_from_ids,
@@ -2467,12 +2466,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
-        if _HEAD_SHARD:
-            # the verify logits keep only the top-K of each row
-            assert batch.forward_mode.is_idle() or (
-                batch.sampling_info.is_all_greedy
-                or (max_top_k is not None and max_top_k <= _HEAD_SHARD_K)
-            ), "SGLANG_Q38_HEAD_SHARD needs all-greedy or 1 < top_k <= SGLANG_Q38_HEAD_SHARD_K"
         if self._late_join and self._post_verify_graphs is not None:
             # the verify reads the GDN checkpoint / ring / cursors the pending commit writes
             self._post_verify_graphs.join()

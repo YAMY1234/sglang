@@ -601,6 +601,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_dp_draft_cuda_graph: bool = False
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
+    # SGLANG_Q38_HEAD_SHARD: this rank's verify needs the full logits
+    head_shard_full_logits: bool = False
     global_forward_mode: Optional[ForwardMode] = None
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
