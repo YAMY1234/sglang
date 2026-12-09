@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import random
+import time
 from collections import deque
 from contextlib import nullcontext
 from enum import Enum
@@ -47,6 +49,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+logger = logging.getLogger(__name__)
 
 #########################
 # Constants & Enums
@@ -244,10 +248,112 @@ def disagg_transfers_in_flight(scheduler):
 #########################
 
 
-def _poll_with_failure_injection(pollers) -> List[int]:
+def _log_injected_failure(poller) -> bool:
+    logger.warning(
+        "SGLANG_TEST_DISAGG_FAILURE_PROB injected KVPoll.Failed room=%s pid=%d",
+        poller.bootstrap_room,
+        os.getpid(),
+    )
+    return True
+
+
+class _RequestFailureInjector:
+    """Test only: fail every EVERY-th decode transfer-queue request seen after the gate file exists,
+    at most MAX per process.
+
+    Decided once per bootstrap room, so a request's later polls keep its decision."""
+
+    def __init__(self):
+        self.seen = set()
+        self.failed = set()
+        self.failed_at = {}
+        self.gate_open = False
+        self.next_gate_check = 0.0
+        self.announced = False
+
+    def _gate_is_open(self) -> bool:
+        if not self.gate_open:
+            gate = envs.SGLANG_TEST_DISAGG_FAILURE_GATE_FILE.get()
+            if gate:
+                now = time.monotonic()
+                if now < self.next_gate_check:
+                    return False
+                self.next_gate_check = now + 1.0
+                if not os.path.exists(gate):
+                    return False
+            self.gate_open = True
+        return True
+
+    def poll(self, pollers, rooms, every: int) -> List[int]:
+        if not self.announced:
+            self.announced = True
+            logger.warning(
+                "Test failure injection on: SGLANG_TEST_DISAGG_FAILURE_EVERY=%d MAX=%d GATE_FILE=%r "
+                "ABORT_ACK_DELAY_S=%s",
+                every,
+                envs.SGLANG_TEST_DISAGG_FAILURE_MAX.get(),
+                envs.SGLANG_TEST_DISAGG_FAILURE_GATE_FILE.get(),
+                envs.SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S.get(),
+            )
+        if not self._gate_is_open():
+            return [int(poller.poll()) for poller in pollers]
+        limit = envs.SGLANG_TEST_DISAGG_FAILURE_MAX.get()
+        polls = []
+        for poller, room in zip(pollers, rooms):
+            if room not in self.seen:
+                self.seen.add(room)
+                if len(self.seen) % every == 0 and len(self.failed) < limit:
+                    self.failed.add(room)
+                    self.failed_at[room] = time.monotonic()
+                    logger.warning(
+                        "SGLANG_TEST_DISAGG_FAILURE_EVERY injected KVPoll.Failed room=%s pid=%d n=%d/%d seen=%d",
+                        room,
+                        os.getpid(),
+                        len(self.failed),
+                        limit,
+                        len(self.seen),
+                    )
+                elif len(self.seen) % every == 0:
+                    # Keep logging the count past MAX: the injection rate rests on it.
+                    logger.warning(
+                        "SGLANG_TEST_DISAGG_FAILURE_EVERY transfer-stage rooms seen=%d pid=%d",
+                        len(self.seen),
+                        os.getpid(),
+                    )
+            polls.append(
+                int(KVPoll.Failed) if room in self.failed else int(poller.poll())
+            )
+        return polls
+
+
+_request_failure_injector = _RequestFailureInjector()
+
+
+def injected_abort_ack_held(room: int) -> bool:
+    """Test only: True while a room the EVERY injector failed is within
+    SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S of its failure, as if prefill's writes were still draining."""
+    delay = envs.SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S.get()
+    if delay <= 0:
+        return False
+    failed_at = _request_failure_injector.failed_at.get(room)
+    return failed_at is not None and time.monotonic() < failed_at + delay
+
+
+def _poll_with_failure_injection(pollers, decode_reqs=None) -> List[int]:
+    if (every := envs.SGLANG_TEST_DISAGG_FAILURE_EVERY.get()) > 0:
+        # Only decode transfer-queue polls (they pass decode_reqs): those requests already
+        # hold KV pages published to prefill, so a failure there exercises the deferred release.
+        if decode_reqs is None:
+            return [int(poller.poll()) for poller in pollers]
+        rooms = [decode_req.req.bootstrap_room for decode_req in decode_reqs]
+        return _request_failure_injector.poll(pollers, rooms, every)
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
-            int(KVPoll.Failed) if random.random() < failure_prob else int(poller.poll())
+            (
+                int(KVPoll.Failed)
+                if random.random() < failure_prob and _log_injected_failure(poller)
+                else int(poller.poll())
+            )
             for poller in pollers
         ]
     return [int(poller.poll()) for poller in pollers]
@@ -343,7 +449,7 @@ def poll_and_all_reduce(
     metadata_buffers: Optional[MetadataBuffers] = None,
 ):
     # at a certain prob, the poll is failed to simulate failure
-    polls = _poll_with_failure_injection(pollers)
+    polls = _poll_with_failure_injection(pollers, decode_reqs)
 
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
@@ -382,7 +488,7 @@ def poll_and_all_reduce_with_staging(
     # allow test injection of failure probability at runtime
     if pollers is None:
         pollers = [dr.kv_receiver for dr in decode_reqs]
-    raw_polls = _poll_with_failure_injection(pollers)
+    raw_polls = _poll_with_failure_injection(pollers, decode_reqs)
     for i, decode_req in enumerate(decode_reqs):
         if decode_req.kv_receiver.require_staging and staging_handler.is_failed(
             decode_req

@@ -50,6 +50,7 @@ from sglang.srt.disaggregation.utils import (
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
     get_spec_kv_layout,
+    injected_abort_ack_held,
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
@@ -1117,7 +1118,9 @@ class CommonKVManager(BaseKVManager):
         """True once every prefill rank that could still write these pages has acked."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         acks = state.prefill_ranks if state is not None else ()
-        return len(acks) >= required_acks
+        return len(acks) >= required_acks and not injected_abort_ack_held(
+            bootstrap_room
+        )
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
