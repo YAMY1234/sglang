@@ -4523,6 +4523,8 @@ class Scheduler(
                         kv_storage_of(
                             self.req_to_token_pool, self.token_to_kv_pool_allocator
                         ).release_state_slot(req)
+                if res == AddReqResult.SKIP:
+                    continue
                 break
 
         if mamba_allocator is not None:

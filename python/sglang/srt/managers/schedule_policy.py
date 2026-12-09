@@ -652,10 +652,14 @@ class SchedulePolicy:
             logger.info(f"waiting_keys_after={waiting_keys_after}")
 
 
+_spf_conflict_skips = 0
+
+
 class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
     OTHER = auto()  # Other reasons to stop adding requests
+    SKIP = auto()  # Skip this request, keep adding the ones behind it
 
 
 @dataclass(frozen=True, slots=True)
@@ -1718,6 +1722,12 @@ class PrefillAdder:
                 and get_schedule().schedule_policy == "shortest-prefill-first"
             ):
                 # Only one unfinished chunked request can be tracked.
+                if envs.SGLANG_PERFPF_SPF_SKIP_CHUNK_CONFLICT.get():
+                    global _spf_conflict_skips
+                    _spf_conflict_skips += 1
+                    if _spf_conflict_skips & (_spf_conflict_skips - 1) == 0:
+                        logger.info("SPF chunk-conflict skip #%d", _spf_conflict_skips)
+                    return AddReqResult.SKIP
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly

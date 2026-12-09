@@ -950,6 +950,10 @@ class Envs:
     # instead of jumping the queue), and the in-progress chunk keeps at least this percent of the budget (0 = off)
     SGLANG_PERFPF_SPF_AGE_CAP = EnvBool(False)
     SGLANG_PERFPF_SPF_CHUNK_MIN_PCT = EnvInt(0)
+    # PERF-PF: a waiting request that needs chunking while another chunked request is in progress is skipped
+    # instead of ending the batch, so the requests behind it still fill the budget (with SPF_AGE_CAP off, aged long
+    # requests sit at the front)
+    SGLANG_PERFPF_SPF_SKIP_CHUNK_CONFLICT = EnvBool(False)
     # PERF-PF: spread prefill KV transfers over the transfer queues by room instead of by destination sessions
     SGLANG_PERFPF_TRANSFER_SHARD_BY_ROOM = EnvBool(False)
     # PERF-PF: scheduler processes run gc.collect() + gc.freeze() right before their event loop
@@ -1705,6 +1709,9 @@ class Envs:
     # The largest token count the column-chunk grid takes (GB300 verify: chunk 1024 is faster at 208-336 tokens,
     # slower at 512).
     SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS = EnvInt(64)
+    # Launch the fused finalize + gate without PDL at >= this many tokens (0: PDL at every size). GB300 16K
+    # prefill: launched with PDL right after FC2 it runs ~32 us/layer slower. Same arithmetic; only the launch changes.
+    SGLANG_MOE_FINALIZE_NO_PDL_MIN_TOKENS = EnvInt(0)
     # DeepSeek/GLM MoE (deepseek_v2.py): quantize the (dp-gathered) MoE input
     # to per-token-group-128 fp8 ONCE and feed both the fused shared-expert
     # GEMM (cutlass w8a8 linear) and the routed experts' triton fused runner,
@@ -2693,6 +2700,10 @@ class Envs:
     # bounded on the device (clamp's own min(max(x, 0), total - 1)), and the FlashInfer GDN checkpoint
     # plan is built from the batch's host lists when it carries them. Same values; no stream sync.
     SGLANG_GDN_PREFILL_SYNC_FREE_METADATA = EnvBool(False)
+    # Eager prefill: the layer-invariant inputs of the QSA indexer / attention breaks and the GDN
+    # conv (row ranges, cu_seqlens, compress member rows, has_initial_state) built by a forward's
+    # first layer and reused by the others (same tensors, same values).
+    SGLANG_PREFILL_LAYER_META_CACHE = EnvBool(False)
     # Largest target-verify batch (requests) the SGLANG_GDN_FUSED_VERIFY_GLUE kernel serves.
     SGLANG_GDN_FUSED_VERIFY_GLUE_MAX_BS = EnvInt(4)
 
