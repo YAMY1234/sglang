@@ -2031,6 +2031,48 @@ macro_rules! tree_core_methods {
                 })
             }
 
+            /// Mark Full host values storage does not hold yet; returns the tokens marked.
+            fn mark_host_dirty(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<usize> {
+                py.detach(|| self.core().mark_host_dirty(&node_ids))
+                    .map_err(node_access_error)
+            }
+
+            /// Storage holds these Full host values now; returns the tokens cleaned.
+            fn mark_host_clean(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<usize> {
+                py.detach(|| self.core().mark_host_clean(&node_ids))
+                    .map_err(node_access_error)
+            }
+
+            /// Clean every dirty node; returns the tokens cleaned.
+            fn clear_host_dirty(&self, py: Python<'_>) -> usize {
+                py.detach(|| self.core().clear_host_dirty())
+            }
+
+            fn is_host_dirty(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                py.detach(|| self.core().is_host_dirty(node_id))
+                    .map_err(node_access_error)
+            }
+
+            /// (dirty Full host tokens, dirty tokens freed by coexisting-copy reclaim).
+            fn host_dirty_tokens(&self, py: Python<'_>) -> (usize, usize) {
+                py.detach(|| {
+                    let core = self.core();
+                    (core.host_dirty_tokens(), core.host_dirty_reclaimed_tokens())
+                })
+            }
+
+            /// Host-leaf eviction order with dirty nodes treated as clean and the
+            /// released host locks dropped; does not mutate the tree.
+            fn plan_host_eviction(
+                &self,
+                py: Python<'_>,
+                max_dirty_tokens: usize,
+                released: Vec<NodeId>,
+            ) -> PyResult<Vec<(NodeId, usize, bool)>> {
+                py.detach(|| self.core().plan_host_eviction(max_dirty_tokens, &released))
+                    .map_err(node_access_error)
+            }
+
             /// Evict shallow Mamba device checkpoints beyond the per-path cap on the
             /// tail's root path; returns the step's freed tensors.
             fn evict_excess_path_states(
@@ -3406,6 +3448,41 @@ macro_rules! tree_core_binding {
                 tail_node_id: NodeId,
             ) -> PyResult<HostEvictionResultBinding> {
                 catch_native_panic(|| self.inner.evict_excess_path_states(py, tail_node_id))
+            }
+
+            /// Mark Full host values storage does not hold yet; returns the tokens marked.
+            fn mark_host_dirty(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<usize> {
+                catch_native_panic(|| self.inner.mark_host_dirty(py, node_ids))
+            }
+
+            /// Storage holds these Full host values now; returns the tokens cleaned.
+            fn mark_host_clean(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<usize> {
+                catch_native_panic(|| self.inner.mark_host_clean(py, node_ids))
+            }
+
+            /// Clean every dirty node; returns the tokens cleaned.
+            fn clear_host_dirty(&self, py: Python<'_>) -> PyResult<usize> {
+                catch_native_panic(|| Ok(self.inner.clear_host_dirty(py)))
+            }
+
+            fn is_host_dirty(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| self.inner.is_host_dirty(py, node_id))
+            }
+
+            /// (dirty Full host tokens, dirty tokens freed by coexisting-copy reclaim).
+            fn host_dirty_tokens(&self, py: Python<'_>) -> PyResult<(usize, usize)> {
+                catch_native_panic(|| Ok(self.inner.host_dirty_tokens(py)))
+            }
+
+            /// Host-leaf eviction order with dirty nodes treated as clean and the
+            /// released host locks dropped; does not mutate the tree.
+            fn plan_host_eviction(
+                &self,
+                py: Python<'_>,
+                max_dirty_tokens: usize,
+                released: Vec<NodeId>,
+            ) -> PyResult<Vec<(NodeId, usize, bool)>> {
+                catch_native_panic(|| self.inner.plan_host_eviction(py, max_dirty_tokens, released))
             }
 
             /// Bump the reference count on a node's host-side component locks.

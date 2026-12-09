@@ -5382,6 +5382,28 @@ fn drop_subtree_no_host_frees_the_leaf_and_its_host_descendants() {
 }
 
 #[test]
+fn drop_subtree_no_host_keeps_a_dirty_host_descendant() {
+    let mut tc = write_back_core();
+    let (leaf, child) = unbacked_leaf_with_host_child(&mut tc);
+    let child_id = tc.arena.node(child).id;
+    tc.mark_host_dirty(&[child_id]).unwrap();
+    let (dropped, step) = tc
+        .drop_subtree_no_host(tc.arena.node(leaf).id)
+        .expect("live test node");
+    // The dirty child's host value is its only copy: nothing is dropped.
+    assert!(!dropped);
+    assert!(step.host_frees.is_empty() && step.device_frees.is_empty());
+    assert_eq!(tc.arena.len(), 3);
+    assert_eq!(tc.host_dirty_tokens(), 2);
+    tc.mark_host_clean(&[child_id]).unwrap();
+    let (dropped, _) = tc
+        .drop_subtree_no_host(tc.arena.node(leaf).id)
+        .expect("live test node");
+    assert!(dropped);
+    assert_eq!(tc.arena.len(), 1);
+}
+
+#[test]
 fn drop_subtree_no_host_removes_a_deeper_host_chain_child_first() {
     let mut tc = write_back_core();
     let (leaf, child) = unbacked_leaf_with_host_child(&mut tc);
@@ -9781,4 +9803,249 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert_eq!(step.result.unwrap().prefix_len, 2);
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
+}
+
+// ---- Host dirty marking (storage write-back cleaner) ----
+
+/// A host-only node whose host values start at `base`, last accessed at `tick`.
+fn host_only_node(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    parent: NodeIdx_,
+    key: Vec<i64>,
+    base: i64,
+    tick: i64,
+) -> NodeIdx_ {
+    let len = key.len() as i64;
+    let node = tc.arena.alloc_child(parent, key, 0, None).unwrap();
+    tc.arena.set_host_value(
+        node,
+        FULL,
+        Tensor::arange_start(base, base + len, (Kind::Int64, Device::Cpu)),
+    );
+    tc.arena.node_mut(node).last_access_counter = tick;
+    tc.update_evictable_leaf_sets_(node);
+    tc.update_evictable_leaf_sets_(parent);
+    node
+}
+
+fn node_id_of(tc: &UnifiedTreeCore<Vec<i64>>, node: NodeIdx_) -> NodeId {
+    tc.arena.node(node).id
+}
+
+/// First host value of each freed tensor, in free order.
+fn freed_bases(result: &EvictionStepResult) -> Vec<i64> {
+    result
+        .host_frees
+        .get(&FULL)
+        .map(|frees| frees.iter().map(|t| t.int64_value(&[0])).collect())
+        .unwrap_or_default()
+}
+
+/// root - a(tick 5) - {b(tick 1), c(tick 9) - d(tick 2)}, plus e(tick 3) under root.
+/// Creation order a, b, c, d, e differs from the LRU order b, d, e, ...
+fn branching_host_tree(tc: &mut UnifiedTreeCore<Vec<i64>>) -> [NodeIdx_; 5] {
+    let root = tc.arena.root();
+    let a = host_only_node(tc, root, vec![1, 2], 100, 5);
+    let b = host_only_node(tc, a, vec![3], 200, 1);
+    let c = host_only_node(tc, a, vec![4, 5], 300, 9);
+    let d = host_only_node(tc, c, vec![6], 400, 2);
+    let e = host_only_node(tc, root, vec![7, 8, 9], 500, 3);
+    [a, b, c, d, e]
+}
+
+#[test]
+fn dirty_host_leaf_is_not_evictable_until_marked_clean() {
+    let mut tc = write_back_core();
+    let root = tc.arena.root();
+    let n = host_only_node(&mut tc, root, vec![1, 2], 10, 1);
+    let id = node_id_of(&tc, n);
+    assert!(tc.evictable_host_leaves.contains(n));
+
+    assert_eq!(tc.mark_host_dirty(&[id, id]).unwrap(), 2);
+    assert_eq!(tc.host_dirty_tokens(), 2);
+    assert!(tc.is_host_dirty(id).unwrap());
+    assert!(!tc.evictable_host_leaves.contains(n));
+    let result = tc.drive_host_eviction(FULL, 10);
+    assert_eq!(result.tracker[&FULL], 0);
+    assert_eq!(tc.arena.len(), 2);
+
+    assert_eq!(tc.mark_host_clean(&[id]).unwrap(), 2);
+    assert_eq!(tc.host_dirty_tokens(), 0);
+    assert!(tc.evictable_host_leaves.contains(n));
+    let result = tc.drive_host_eviction(FULL, 10);
+    assert_eq!(result.tracker[&FULL], 2);
+    assert_eq!(tc.arena.len(), 1);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn mark_host_dirty_skips_nodes_without_a_host_value_and_rejects_unknown_ids() {
+    let mut tc = write_back_core();
+    let root = tc.arena.root();
+    let device_only = add_leaf(&mut tc, root, vec![1, 2]);
+    let id = node_id_of(&tc, device_only);
+    assert_eq!(tc.mark_host_dirty(&[id]).unwrap(), 0);
+    assert!(!tc.is_host_dirty(id).unwrap());
+    let host = host_only_node(&mut tc, root, vec![3], 10, 1);
+    let host_id = node_id_of(&tc, host);
+    // One bad id fails the call before anything is marked.
+    assert!(tc.mark_host_dirty(&[host_id, 999_999]).is_err());
+    assert!(!tc.is_host_dirty(host_id).unwrap());
+    assert_eq!(tc.host_dirty_tokens(), 0);
+}
+
+#[test]
+fn plan_host_eviction_matches_the_drive_and_does_not_mutate() {
+    let mut tc = write_back_core();
+    let nodes = branching_host_tree(&mut tc);
+    let ids: Vec<NodeId> = nodes.iter().map(|&n| node_id_of(&tc, n)).collect();
+    tc.mark_host_dirty(&ids).unwrap();
+    assert!(tc.evictable_host_leaves.is_empty());
+    let evictable_before: Vec<NodeIdx_> = tc.evictable_host_leaves.iter().collect();
+
+    let plan = tc.plan_host_eviction(usize::MAX, &[]).unwrap();
+    // LRU leaves first, a parent once its last child is planned: b(1), d(2),
+    // e(3), then c(9) (a leaf once d is gone), then a(5) (once c is gone).
+    let order: Vec<NodeId> = plan.iter().map(|&(id, _, _)| id).collect();
+    assert_eq!(order, vec![ids[1], ids[3], ids[4], ids[2], ids[0]]);
+    assert!(plan.iter().all(|&(_, _, dirty)| dirty));
+    assert_eq!(
+        plan.iter().map(|&(_, tokens, _)| tokens).collect::<Vec<_>>(),
+        vec![1, 1, 3, 2, 2]
+    );
+    // Nothing changed.
+    assert_eq!(tc.host_dirty_tokens(), 9);
+    assert_eq!(tc.arena.len(), 6);
+    assert_eq!(tc.evictable_host_leaves.iter().collect::<Vec<_>>(), evictable_before);
+
+    // Cleaning everything, the real drive frees in exactly the planned order.
+    tc.mark_host_clean(&ids).unwrap();
+    let mut freed = Vec::new();
+    for _ in 0..5 {
+        let result = tc.drive_host_eviction(FULL, 1);
+        freed.extend(freed_bases(&result));
+    }
+    assert_eq!(freed, vec![200, 400, 500, 300, 100]);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn plan_host_eviction_stops_at_the_dirty_budget_and_skips_clean_victims_in_the_count() {
+    let mut tc = write_back_core();
+    let nodes = branching_host_tree(&mut tc);
+    let ids: Vec<NodeId> = nodes.iter().map(|&n| node_id_of(&tc, n)).collect();
+    // b and e are clean (already in storage); a, c, d are dirty.
+    tc.mark_host_dirty(&[ids[0], ids[2], ids[3]]).unwrap();
+    let plan = tc.plan_host_eviction(1, &[]).unwrap();
+    // b (clean, counts nothing), then d (dirty, 1 token) reaches the budget.
+    assert_eq!(plan, vec![(ids[1], 1, false), (ids[3], 1, true)]);
+    let plan = tc.plan_host_eviction(2, &[]).unwrap();
+    assert_eq!(
+        plan,
+        vec![(ids[1], 1, false), (ids[3], 1, true), (ids[4], 3, false), (ids[2], 2, true)]
+    );
+}
+
+#[test]
+fn plan_host_eviction_drops_only_the_released_host_locks() {
+    let mut tc = write_back_core();
+    let nodes = branching_host_tree(&mut tc);
+    let ids: Vec<NodeId> = nodes.iter().map(|&n| node_id_of(&tc, n)).collect();
+    tc.mark_host_dirty(&ids).unwrap();
+    // d holds two host locks (say a storage write and a request).
+    tc.inc_host_lock_ref(ids[3]).unwrap();
+    tc.inc_host_lock_ref(ids[3]).unwrap();
+    let order = |plan: Vec<(NodeId, usize, bool)>| plan.into_iter().map(|v| v.0).collect::<Vec<_>>();
+    // Locked d blocks c and a.
+    assert_eq!(order(tc.plan_host_eviction(usize::MAX, &[]).unwrap()), vec![ids[1], ids[4]]);
+    // Releasing one of two locks is not enough.
+    assert_eq!(
+        order(tc.plan_host_eviction(usize::MAX, &[ids[3]]).unwrap()),
+        vec![ids[1], ids[4]]
+    );
+    let plan = tc.plan_host_eviction(usize::MAX, &[ids[3], ids[3]]).unwrap();
+    assert_eq!(order(plan.clone()), vec![ids[1], ids[3], ids[4], ids[2], ids[0]]);
+    // Released (in-flight) dirty victims do not count against the budget:
+    // b counts 1, d none, e reaches 2.
+    let plan = tc.plan_host_eviction(2, &[ids[3], ids[3]]).unwrap();
+    assert_eq!(order(plan), vec![ids[1], ids[3], ids[4]]);
+}
+
+#[test]
+fn plan_host_eviction_follows_a_rehit() {
+    let mut tc = write_back_core();
+    let nodes = branching_host_tree(&mut tc);
+    let ids: Vec<NodeId> = nodes.iter().map(|&n| node_id_of(&tc, n)).collect();
+    tc.mark_host_dirty(&ids).unwrap();
+    // A re-hit of b makes it the warmest leaf.
+    tc.arena.node_mut(nodes[1]).last_access_counter = 20;
+    let order: Vec<NodeId> = tc
+        .plan_host_eviction(usize::MAX, &[])
+        .unwrap()
+        .into_iter()
+        .map(|v| v.0)
+        .collect();
+    assert_eq!(order, vec![ids[3], ids[4], ids[2], ids[1], ids[0]]);
+}
+
+#[test]
+fn coexisting_reclaim_frees_a_dirty_host_copy_and_counts_it() {
+    let mut tc = write_back_core();
+    let root = tc.arena.root();
+    let n = add_leaf(&mut tc, root, vec![1, 2, 3]);
+    tc.arena
+        .set_host_value(n, FULL, Tensor::from_slice(&[30i64, 31, 32]));
+    tc.update_full_coexisting_host_tracking_(n);
+    tc.update_evictable_leaf_sets_(n);
+    let id = node_id_of(&tc, n);
+    assert_eq!(tc.mark_host_dirty(&[id]).unwrap(), 3);
+    // The device still holds the node: the host copy is reclaimable though dirty.
+    let result = tc.drive_host_eviction(FULL, 3);
+    assert_eq!(result.tracker[&FULL], 3);
+    assert!(!tc.arena.has_host_value(n, FULL));
+    assert!(tc.arena.has_device_value(n, FULL));
+    assert!(!tc.is_host_dirty(id).unwrap());
+    assert_eq!(tc.host_dirty_tokens(), 0);
+    assert_eq!(tc.host_dirty_reclaimed_tokens(), 3);
+}
+
+#[test]
+fn a_split_keeps_both_fragments_of_a_dirty_host_value_dirty() {
+    let mut tc = write_back_core();
+    let root = tc.arena.root();
+    let n = host_only_node(&mut tc, root, vec![1, 2, 3, 4], 10, 1);
+    let id = node_id_of(&tc, n);
+    tc.mark_host_dirty(&[id]).unwrap();
+    let (prefix, _) = tc.split_node_(n, 2);
+    let prefix_id = node_id_of(&tc, prefix);
+    assert!(tc.is_host_dirty(prefix_id).unwrap());
+    assert!(tc.is_host_dirty(id).unwrap());
+    assert_eq!(tc.host_dirty_tokens(), 4);
+    assert_eq!(tc.mark_host_clean(&[id]).unwrap(), 2);
+    assert_eq!(tc.host_dirty_tokens(), 2);
+    // The clean suffix leaves; the dirty prefix stays.
+    let result = tc.drive_host_eviction(FULL, 4);
+    assert_eq!(result.tracker[&FULL], 2);
+    assert_eq!(tc.arena.len(), 2);
+    assert_eq!(tc.mark_host_clean(&[prefix_id]).unwrap(), 2);
+    assert_eq!(tc.drive_host_eviction(FULL, 4).tracker[&FULL], 2);
+    assert_eq!(tc.arena.len(), 1);
+}
+
+#[test]
+fn clear_host_dirty_cleans_everything_and_reset_forgets_it() {
+    let mut tc = write_back_core();
+    let nodes = branching_host_tree(&mut tc);
+    let ids: Vec<NodeId> = nodes.iter().map(|&n| node_id_of(&tc, n)).collect();
+    tc.mark_host_dirty(&ids).unwrap();
+    assert_eq!(tc.clear_host_dirty(), 9);
+    assert_eq!(tc.host_dirty_tokens(), 0);
+    assert_eq!(
+        tc.evictable_host_leaves.iter().collect::<HashSet<_>>(),
+        HashSet::from([nodes[1], nodes[3], nodes[4]])
+    );
+    tc.mark_host_dirty(&ids).unwrap();
+    tc.reset();
+    assert_eq!(tc.host_dirty_tokens(), 0);
+    assert!(tc.host_dirty.is_empty());
 }

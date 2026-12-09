@@ -100,6 +100,7 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_cache.storage_write_back import StorageWriteBack
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
@@ -209,6 +210,8 @@ class _OngoingPrefetch(NamedTuple):
 class UnifiedRadixCache(BasePrefixCache):
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
+    # L2->L3 write-back (SGLANG_OPT_HICACHE_STORAGE_WRITE_BACK); set in init_hicache.
+    _storage_write_back: Optional[StorageWriteBack] = None
 
     def __init__(
         self,
@@ -435,6 +438,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce_attn_groups(data, tp_reduce_op)
         self._pp_sync(data)
 
+    def agree_on_all_ranks(self, flags: list[bool]) -> list[bool]:
+        """AND of per-rank flags with the same reduction as the drained counts
+        (TP on PP0, then propagated along PP), so every rank decides alike."""
+        data = torch.tensor(flags, dtype=torch.int)
+        self._all_reduce(data, torch.distributed.ReduceOp.MIN)
+        return [bool(flag) for flag in data.tolist()]
+
     def _pp_sync(self, data: torch.Tensor) -> None:
         """
         Synchronize data across the PP pipeline, where PPn (n>0) will receive PP0's data.
@@ -511,6 +521,8 @@ class UnifiedRadixCache(BasePrefixCache):
         ] = {}
         self.storage_prefetch_retries = StoragePrefetchRetries()
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
+        if self._storage_write_back is not None:
+            self._storage_write_back.reset()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -631,6 +643,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
+        self._storage_write_back = StorageWriteBack.create(self)
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
@@ -1260,6 +1273,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for node_id in node_ids:
             self._demote(node_id, tracker)
         node_ids.clear()
+        if self._storage_write_back is not None:
+            self._storage_write_back.on_demoted()
 
     def _evict_by_joint_lru(
         self,
@@ -1768,6 +1783,17 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        evicted = self._drive_host_eviction(num_tokens, component_type)
+        if (
+            self._storage_write_back is not None
+            and component_type == BASE_COMPONENT_TYPE
+        ):
+            evicted = self._storage_write_back.evict_host(num_tokens, evicted)
+        return evicted
+
+    def _drive_host_eviction(
+        self, num_tokens: int, component_type: ComponentType
+    ) -> int:
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
         return result.tracker.get(component_type, 0)
@@ -2182,7 +2208,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
-        if self.enable_storage:
+        if self.enable_storage and self._storage_write_back is not None:
+            # Storage is written when these host copies are evicted.
+            self._storage_write_back.pin(publish_node_ids)
+        elif self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
@@ -2356,14 +2385,16 @@ class UnifiedRadixCache(BasePrefixCache):
         return transfers
 
     @rank_consensus
-    def write_backup_storage(self, node_id: NodeId) -> None:
+    def write_backup_storage(self, node_id: NodeId) -> Optional[int]:
+        """Issue the node's host->storage write; returns its operation id, or
+        None when nothing was issued."""
         if not self.enable_storage or self.cache_controller is None:
-            return
+            return None
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
         )
         if spec is None:
-            return
+            return None
 
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
@@ -2387,6 +2418,7 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id,
             self.inc_host_lock_ref(node_id).to_dec_params(),
         )
+        return operation_id
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -2832,6 +2864,8 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.storage_metrics_collector is not None
         ):
             self.storage_metrics_collector.log_prefetched_tokens(completed_tokens)
+        if self._storage_write_back is not None:
+            self._storage_write_back.on_storage_read(completed_tokens)
 
         if self.buffer_pipeline is not None:
             # No graft: release the rank-local tail beyond the synced usable
@@ -2852,6 +2886,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_cache_actions(insert_result.cache_actions)
 
         if insert_result.host_insert_dropped:
+            if self._storage_write_back is not None:
+                self._storage_write_back.on_storage_read_dropped(completed_tokens)
             self._resolve_storage_prefetch_tokens(request, insert_result.prefix_len)
             self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
             self.cache_controller.append_host_mem_release(
@@ -2877,6 +2913,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices[: insert_result.prefix_len]
             )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
+            if self._storage_write_back is not None and insert_result.prefix_len:
+                self._storage_write_back.on_storage_read_dropped(
+                    insert_result.prefix_len
+                )
             # Cache mode has only completed L3 -> L2 here. Keep the usable
             # storage span unresolved until admission proves that L2 -> L1
             # load-back actually materialized it for this request.
@@ -3131,8 +3171,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self, request: CacheRequestHandle
     ) -> tuple[int, Optional[int]]:
         """Pop the loaded L3 token count and its absolute prefix start."""
+        loaded = self.prefetch_loaded_tokens_by_reqid.pop(request, 0)
+        if loaded and self._storage_write_back is not None:
+            self._storage_write_back.on_storage_hit(loaded)
         return (
-            self.prefetch_loaded_tokens_by_reqid.pop(request, 0),
+            loaded,
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
 
@@ -3391,6 +3434,8 @@ class UnifiedRadixCache(BasePrefixCache):
         log_metrics: bool,
     ) -> None:
         cc = self.cache_controller
+        write_back = self._storage_write_back
+        acks_taken_at_entry = 0 if write_back is None else write_back.acks_taken
 
         def _drain_queue(q: Queue[T], n: Optional[int]) -> Iterator[T]:
             """If n is None, consume all items from the queue.
@@ -3618,7 +3663,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         def _drain_backup():
             drained = 0
-            for operation in _drain_queue(cc.ack_backup_queue, n_backup):
+            n = n_backup
+            if write_back is not None and n:
+                # A write-back wait inside this drain took acks off the queue
+                # front; they count against the n agreed before it.
+                n = max(0, n - (write_back.acks_taken - acks_taken_at_entry))
+            write_back_acks = []
+            for operation in _drain_queue(cc.ack_backup_queue, n):
                 drained += 1
                 if buffer_mode:
                     # Storage write acked: free the staging.
@@ -3628,6 +3679,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     if entry is not None:
                         node_id, lock_params = entry
                         self.dec_host_lock_ref(node_id, lock_params)
+                    if write_back is not None:
+                        write_back_acks.append(operation)
                 if (
                     log_metrics
                     and self.enable_storage_metrics
@@ -3636,6 +3689,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.storage_metrics_collector.log_backuped_tokens(
                         operation.completed_tokens
                     )
+            if write_back_acks:
+                # n is None only on the unsynchronized detach/shutdown drain.
+                write_back.on_backup_acks(write_back_acks, synced=n is not None)
             return drained
 
         def _drain_release():
@@ -3765,6 +3821,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
+        if self._storage_write_back is not None:
+            try:
+                self._storage_write_back.finish(reason="exit")
+            except Exception:
+                logger.exception("HiCache L3 write-back: final stats failed.")
         if self._storage_attachment is not None:
             self._storage_attachment.shutdown()
 

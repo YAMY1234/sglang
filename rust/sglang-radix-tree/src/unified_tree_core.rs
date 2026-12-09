@@ -658,6 +658,13 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) empty_device_indices: Tensor,
     /// The single in-flight resumable insert, if suspended at a barrier.
     ongoing_insert_walk_state: Option<InsertWalkState<K>>,
+    /// Nodes whose Full host value storage does not hold yet; host-leaf
+    /// eviction passes over them (the device copy, if any, stays reclaimable).
+    pub(crate) host_dirty: NodeSet,
+    /// Full host tokens of the dirty nodes.
+    host_dirty_tokens: usize,
+    /// Dirty Full host tokens freed while the device still held the node.
+    host_dirty_reclaimed_tokens: usize,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1019,6 +1026,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             device: params.device,
             empty_device_indices: Tensor::empty([0], (Kind::Int64, params.device)),
             ongoing_insert_walk_state: None,
+            host_dirty: NodeSet::new(),
+            host_dirty_tokens: 0,
+            host_dirty_reclaimed_tokens: 0,
         };
         for component in components {
             tree_core.register_component_(component);
@@ -1041,6 +1051,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.full_evict_device_heap.clear();
         self.namespaced_event_hashes.clear();
         self.ongoing_insert_walk_state = None;
+        self.host_dirty = NodeSet::new();
+        self.host_dirty_tokens = 0;
+        self.host_dirty_reclaimed_tokens = 0;
     }
 
     /// Create a keyed, parented node not yet in its parent's child map;
@@ -2462,6 +2475,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         // Preserve the load-back pin across a split.
         self.arena.node_mut(new_node_id).load_back_pending_id =
             self.arena.node(child_id).load_back_pending_id;
+        // Both fragments of a dirty host value stay dirty; the token count is unchanged.
+        if self.host_dirty.contains(child_id) {
+            self.host_dirty.add(new_node_id);
+        }
 
         let ack_id = self.arena.node(child_id).write_through_pending_id;
         if let Some(ack_id) = ack_id {
@@ -3009,10 +3026,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .collect();
         while let Some(cur_id) = stack.pop() {
             let cur = self.arena.node(cur_id);
+            // A dirty descendant's host value is its only copy.
             if cur.is_device_locked()
                 || cur.is_host_locked()
                 || cur.write_through_pending_id.is_some()
                 || cur.is_load_back_pending()
+                || self.host_dirty.contains(cur_id)
             {
                 return Ok((false, result));
             }
@@ -3105,6 +3124,181 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_frees,
             cache_actions,
         );
+    }
+
+    /// Mark Full host values that storage does not hold yet: host-leaf
+    /// eviction passes over them until `mark_host_clean`. Ids without a Full
+    /// host value, or already dirty, are skipped. Returns the tokens marked.
+    pub fn mark_host_dirty(&mut self, node_ids: &[NodeId]) -> Result<usize, NodeAccessError> {
+        let node_idxs = self.resolve_all_(node_ids)?;
+        let mut marked = 0;
+        for node_idx in node_idxs {
+            if self.host_dirty.contains(node_idx) || !self.arena.has_host_value(node_idx, FULL) {
+                continue;
+            }
+            let tokens = self.arena.node(node_idx).host_value_len(FULL);
+            self.host_dirty.add(node_idx);
+            self.host_dirty_tokens += tokens;
+            marked += tokens;
+            self.update_evictable_leaf_sets_(node_idx);
+        }
+        Ok(marked)
+    }
+
+    /// Storage holds these Full host values now; returns the tokens cleaned.
+    pub fn mark_host_clean(&mut self, node_ids: &[NodeId]) -> Result<usize, NodeAccessError> {
+        let node_idxs = self.resolve_all_(node_ids)?;
+        let mut cleaned = 0;
+        for node_idx in node_idxs {
+            if !self.host_dirty.contains(node_idx) {
+                continue;
+            }
+            let tokens = self.arena.node(node_idx).host_value_len(FULL);
+            self.host_dirty.discard(node_idx);
+            self.host_dirty_tokens -= tokens;
+            cleaned += tokens;
+            self.update_evictable_leaf_sets_(node_idx);
+        }
+        Ok(cleaned)
+    }
+
+    /// Clean every dirty node (storage detached); returns the tokens cleaned.
+    pub fn clear_host_dirty(&mut self) -> usize {
+        let node_idxs: Vec<NodeIdx_> = self.host_dirty.iter().collect();
+        self.host_dirty = NodeSet::new();
+        let cleaned = std::mem::take(&mut self.host_dirty_tokens);
+        for node_idx in node_idxs {
+            self.update_evictable_leaf_sets_(node_idx);
+        }
+        cleaned
+    }
+
+    pub fn is_host_dirty(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
+        Ok(self.host_dirty.contains(self.arena.resolve(node_id)?))
+    }
+
+    /// Full host tokens storage does not hold yet.
+    pub fn host_dirty_tokens(&self) -> usize {
+        self.host_dirty_tokens
+    }
+
+    /// Dirty Full host tokens a coexisting-copy reclaim freed (the device kept them).
+    pub fn host_dirty_reclaimed_tokens(&self) -> usize {
+        self.host_dirty_reclaimed_tokens
+    }
+
+    fn resolve_all_(&self, node_ids: &[NodeId]) -> Result<Vec<NodeIdx_>, NodeAccessError> {
+        node_ids.iter().map(|&id| self.arena.resolve(id)).collect()
+    }
+
+    /// The order in which host-leaf eviction would free Full host values if
+    /// every dirty node were clean and the host locks in `released` (one entry
+    /// per lock) were dropped. Nothing is mutated. It walks the heap of
+    /// `drive_host_eviction` (lowest `(PriorityKey, NodeIdx_)` first) and its
+    /// parent cascade, and stops once the dirty victims not in `released` reach
+    /// `max_dirty_tokens`. Returns `(node_id, host_tokens, dirty)` per victim.
+    /// The coexisting-copy reclaim is not replayed: it keeps the device value,
+    /// so it changes no node's host-leaf status.
+    pub fn plan_host_eviction(
+        &self,
+        max_dirty_tokens: usize,
+        released: &[NodeId],
+    ) -> Result<Vec<(NodeId, usize, bool)>, NodeAccessError> {
+        let mut released_locks: HashMap<NodeIdx_, u32> = HashMap::new();
+        for node_idx in self.resolve_all_(released)? {
+            *released_locks.entry(node_idx).or_insert(0) += 1;
+        }
+        let mut removed_children: HashMap<NodeIdx_, usize> = HashMap::new();
+        let mut removed: HashSet<NodeIdx_> = HashSet::new();
+        let strategy = &self.eviction_strategy;
+        let mut heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>> = BinaryHeap::new();
+        let mut seeded: HashSet<NodeIdx_> = HashSet::new();
+        let seeds = self
+            .evictable_host_leaves
+            .iter()
+            .chain(self.host_dirty.iter())
+            .chain(released_locks.keys().copied());
+        for node_idx in seeds {
+            if seeded.insert(node_idx)
+                && self.plan_is_host_leaf_(node_idx, &released_locks, &removed_children)
+            {
+                let key = strategy.get_priority(self.arena.node(node_idx));
+                heap.push(Reverse((key, node_idx)));
+            }
+        }
+        let mut victims = Vec::new();
+        let mut dirty_tokens = 0;
+        while dirty_tokens < max_dirty_tokens {
+            let Some(Reverse((_, x))) = heap.pop() else {
+                break;
+            };
+            if removed.contains(&x)
+                || !self.plan_is_host_leaf_(x, &released_locks, &removed_children)
+            {
+                continue;
+            }
+            let node = self.arena.node(x);
+            let tokens = node.host_value_len(FULL);
+            let dirty = self.host_dirty.contains(x);
+            if dirty && !released_locks.contains_key(&x) {
+                dirty_tokens += tokens;
+            }
+            victims.push((node.id, tokens, dirty));
+            removed.insert(x);
+            // iteratively_delete_tombstone_leaf_ without the deletes.
+            let mut cur = node.parent();
+            loop {
+                *removed_children.entry(cur).or_insert(0) += 1;
+                let parent = self.arena.node(cur);
+                if parent.is_root() || parent.children.len() > removed_children[&cur] {
+                    break;
+                }
+                if parent.is_device_locked() || self.plan_is_host_locked_(cur, &released_locks) {
+                    break;
+                }
+                if parent.has_device_value(FULL) {
+                    break;
+                }
+                if parent.has_host_value(FULL) {
+                    if self.plan_is_host_leaf_(cur, &released_locks, &removed_children) {
+                        heap.push(Reverse((strategy.get_priority(parent), cur)));
+                    }
+                    break;
+                }
+                removed.insert(cur);
+                cur = parent.parent();
+            }
+        }
+        Ok(victims)
+    }
+
+    fn plan_is_host_locked_(&self, node_idx: NodeIdx_, released: &HashMap<NodeIdx_, u32>) -> bool {
+        let node = self.arena.node(node_idx);
+        let full_released = released.get(&node_idx).copied().unwrap_or(0);
+        node.host_lock_ref(FULL) > full_released
+            || self
+                .components
+                .iter()
+                .map(|component| component.component_type())
+                .any(|ct| ct != FULL && node.host_lock_ref(ct) > 0)
+    }
+
+    /// `is_evictable_host_leaf_` with dirty ignored, `released` host locks
+    /// dropped and planned victims removed from their parents.
+    fn plan_is_host_leaf_(
+        &self,
+        node_idx: NodeIdx_,
+        released: &HashMap<NodeIdx_, u32>,
+        removed_children: &HashMap<NodeIdx_, usize>,
+    ) -> bool {
+        let node = self.arena.node(node_idx);
+        !node.is_root()
+            && node.evicted()
+            && node.backuped()
+            && !node.is_load_back_pending()
+            && !self.plan_is_host_locked_(node_idx, released)
+            && !node.is_device_locked()
+            && node.children.len() == removed_children.get(&node_idx).copied().unwrap_or(0)
     }
 
     /// Evict a component's host-side resources.
@@ -3501,6 +3695,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         {
             *unbacked_tokens += device_freed;
         }
+        if component_type == BASE_COMPONENT_TYPE
+            && had_host_copy
+            && !self.arena.has_host_value(node_id, component_type)
+            && self.host_dirty.contains(node_id)
+        {
+            // Only a coexisting-copy reclaim frees a dirty host value: the
+            // device still holds the node, so nothing is lost.
+            self.host_dirty.discard(node_id);
+            self.host_dirty_tokens -= host_freed;
+            self.host_dirty_reclaimed_tokens += host_freed;
+        }
 
         // Detach from the targeted LRU list(s).
         if target.contains(EvictLayer::Device) {
@@ -3676,7 +3881,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if !node.children.is_empty() {
             return false;
         }
-        true
+        !self.host_dirty.contains(node.idx)
     }
 
     pub fn is_host_memory_buffer_only(&self) -> bool {
