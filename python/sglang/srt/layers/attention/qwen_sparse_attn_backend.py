@@ -412,6 +412,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 get_parallel().tp_size == 1
                 or (get_parallel().tp_size == 4
                     and os.environ.get("SGLANG_Q38C_MK_MTP", "0") == "1")
+                # SGLANG_Q38_DRAFT_GLUE: DP attention packs the draft's KV per rank, as TP1 does
+                or (os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
+                    and get_parallel().attn_tp_size == 1)
             )
             and get_spec().speculative_num_steps == 3
             and get_spec().speculative_eagle_topk == 1
