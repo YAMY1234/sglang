@@ -808,6 +808,43 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
+    def test_each_created_prefetch_takes_the_next_seq_and_ends_in_finish_state(self):
+        """Only a call that creates a prefetch state takes a seq; each state ends
+        once in _finish_state (published, rejected inside prefetch, reset), and a
+        reset does not restart the count."""
+        cache, backend, req, allocator = self._fixture()
+        submit, ended = backend.prefetch.side_effect, []
+        finish = cache.linker._finish_state
+
+        def record(request, state, *, publish):
+            ended.append((request.rid, state.seq, publish))
+            finish(request, state, publish=publish)
+
+        cache.linker._finish_state = record
+        backend.restorable = []
+        cache.linker.prefetch(req)
+        backend.restorable = [1, 2, 3]
+        cache.linker.prefetch(req)
+        assert cache.linker.prefetches[req.cache_request_handle].seq == 0
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        backend.prefetch.side_effect = lambda transfers, *, rid: None
+        cache.linker.prefetch(self._request("rejected", start=11))
+        assert not cache.linker.prefetches
+        backend.prefetch.side_effect = submit
+        cache.linker.prefetch(self._request("queued", start=21))
+        cache.reset()
+        cache.linker.prefetch(self._request("after", start=31))
+        assert cache.linker.prefetches[CacheRequestHandle("after", 0)].seq == 3
+        assert ended == [
+            ("prefetch", 0, True),
+            ("rejected", 1, False),
+            ("queued", 2, False),
+        ]
+        backend.prefetch_futures[-1].set_result(False)
+        cache.linker.check_prefetch_events()
+        self._assert_balanced(cache, allocator)
+
     def test_published_prefetch_is_covered_by_its_session_while_queued(self):
         cache, backend, req, allocator = self._fixture(session=True)
         req.session_id = "s"

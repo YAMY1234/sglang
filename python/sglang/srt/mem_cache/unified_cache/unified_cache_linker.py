@@ -324,6 +324,10 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
+    # Creation order on this rank (next_prefetch_seq): names this prefetch, not its handle.
+    seq: int = 0
+    # A PP stage's cancel vote; with PP=1 (prefetch requires it) a cancel is discard.
+    cancel: Optional[str] = None
 
 
 class _PendingOffload(NamedTuple):
@@ -379,6 +383,7 @@ class UnifiedCacheLinkerWrapper:
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
+        self.next_prefetch_seq = 0
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -521,7 +526,9 @@ class UnifiedCacheLinkerWrapper:
             [],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
+            seq=self.next_prefetch_seq,
         )
+        self.next_prefetch_seq += 1
         self.prefetches[request] = state
         try:
             if self._lease_agreed_prefix(
@@ -618,8 +625,16 @@ class UnifiedCacheLinkerWrapper:
 
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)
-        if state is None:
-            return
+        if state is not None:
+            self._finish_state(request, state, publish=publish)
+
+    def _finish_state(
+        self,
+        request: CacheRequestHandle,
+        state: _ExternalCachePrefetch,
+        *,
+        publish: bool,
+    ) -> None:
         # Event polling or reset/close has already quiesced every device writer.
         if state.future is not None:
             assert state.future.done()
