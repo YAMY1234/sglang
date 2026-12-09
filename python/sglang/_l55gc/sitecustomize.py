@@ -67,6 +67,47 @@ if _os.environ.get("L55_FAST_VALIDATE") == "1":
             spec.loader.exec_module = exec_module
             return spec
     _sys.meta_path.insert(0, _L55Finder())
+# FP_METRICS_TTL_S=T: every /metrics scrape makes Dynamo render the engine's multiprocess Prometheus registry under the
+# GIL on a tokio thread (AIPerf --server-metrics polls each worker every 333 ms; ~0.1 s of GIL per render on a decode
+# main process). Reuse a render for T s and let concurrent scrapes share one render; the text is at most T s old.
+_PROM = "dynamo.common.utils.prometheus"
+def _fp_patch_metrics(mod):
+    orig = getattr(mod, "get_prometheus_expfmt", None)
+    if orig is None or getattr(orig, "_fp", False):
+        return
+    import threading as _th
+    ttl = float(_os.environ["FP_METRICS_TTL_S"])
+    lock, cache = _th.Lock(), {}
+    def get_prometheus_expfmt(registry, *args, **kwargs):
+        key = (id(registry), repr(args), repr(sorted(kwargs.items())))
+        hit = cache.get(key)
+        if hit is None or _time.monotonic() - hit[0] >= ttl:
+            with lock:
+                hit = cache.get(key)
+                if hit is None or _time.monotonic() - hit[0] >= ttl:
+                    hit = cache[key] = (_time.monotonic(), orig(registry, *args, **kwargs))
+        return hit[1]
+    get_prometheus_expfmt._fp = True
+    mod.get_prometheus_expfmt = get_prometheus_expfmt
+    _sys.stderr.write("FPMETRICS patched %s.get_prometheus_expfmt ttl_s=%g pid=%d\n" % (_PROM, ttl, _os.getpid())); _sys.stderr.flush()
+if float(_os.environ.get("FP_METRICS_TTL_S", "0") or 0) > 0:
+    if _PROM in _sys.modules:
+        _fp_patch_metrics(_sys.modules[_PROM])
+    else:
+        import importlib.abc as _iabc, importlib.machinery as _imach
+        class _FPFinder(_iabc.MetaPathFinder):
+            def find_spec(self, name, path, target=None):
+                if name != _PROM:
+                    return None
+                spec = _imach.PathFinder.find_spec(name, path)
+                if spec is None or spec.loader is None:
+                    return None
+                _exec = spec.loader.exec_module
+                def exec_module(module, _exec=_exec):
+                    _exec(module); _fp_patch_metrics(module)
+                spec.loader.exec_module = exec_module
+                return spec
+        _sys.meta_path.insert(0, _FPFinder())
 # chain to the next sitecustomize on sys.path (e.g. the distro one), if any; only when loaded as the real sitecustomize
 # (L42 12-08: the harness /aria-source-control/sitecustomize.py comes first, so sglang/__init__.py imports this module instead)
 try:

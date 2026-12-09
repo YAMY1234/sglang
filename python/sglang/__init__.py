@@ -119,7 +119,7 @@ import os as _l55_os
 import sys as _l55_sys
 
 if not str(getattr(_l55_sys.modules.get("sitecustomize"), "__file__", "")).endswith("_l55gc/sitecustomize.py"):
-    if any(_l55_os.environ.get(_k) for _k in ("L55_GC_LOG_MS", "L55_GC_FREEZE_S", "L55_FAST_VALIDATE")) and "sglang._l55gc.sitecustomize" not in _l55_sys.modules:
+    if any(_l55_os.environ.get(_k) for _k in ("L55_GC_LOG_MS", "L55_GC_FREEZE_S", "L55_FAST_VALIDATE", "FP_METRICS_TTL_S")) and "sglang._l55gc.sitecustomize" not in _l55_sys.modules:
         from sglang._l55gc import sitecustomize as _l55_hooks
 
         if _l55_os.environ.get("L55_FAST_VALIDATE") == "1" and _l55_hooks._TARGET in _l55_sys.modules:
