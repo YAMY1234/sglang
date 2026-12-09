@@ -13,7 +13,6 @@ import datetime
 import tempfile
 import threading
 import unittest
-from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -743,10 +742,10 @@ class TestResolveDeferredReleases(CustomTestCase):
 
 
 class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
-    """With the quarantine on, a timeout cannot free a device destination whose
-    prefill never acked the drain: a late prefill write would land on a page a
-    new request already owns. The pages come back on the late ack, or once the
-    heartbeat judges that prefill dead."""
+    """With the quarantine on, only the prefill's drain ack frees a device
+    destination: a late prefill write would land on a page a new request
+    already owns. Neither the timeout nor a failure detector proves that the
+    writes the prefill already posted have stopped."""
 
     def setUp(self):
         super().setUp()
@@ -816,50 +815,40 @@ class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
             duration_seconds=31.0, outcome="drained"
         )
 
-    def test_pages_return_once_prefill_is_judged_dead(self):
+    def test_heartbeat_failure_does_not_free_an_unacked_destination(self):
+        # A missed heartbeat, or a 503 from a live prefill's health endpoint,
+        # says nothing about the writes that prefill already posted.
         mgr = self._lossy_manager()
         q = self._quarantining_queue()
-        dreq, _ = self._hold(q, mgr, room=900, idx=5)
-        owned = {900: [7]}
-        free, release = self._page_release(q, owned)
-        with release, patch.object(decode_mod.time, "monotonic", return_value=100.0):
-            q.resolve_deferred_releases()
-            self.assertEqual(free, [])  # quarantined, not timed out
+        dreq, generation = self._hold(q, mgr, room=900, idx=5)
+        free, release = self._page_release(q, {900: [7]})
+        kv = {}
+        with release:
+            mgr._handle_node_failure(PREFILL_ADDR)  # the heartbeat's miss limit
+            for now in (11.0, 100.0):  # before and past the deadline
+                with patch.object(decode_mod.time, "monotonic", return_value=now):
+                    q.resolve_deferred_releases()
+            new_page = free[0] if free else 100
+            kv[new_page] = "new request"
+            kv[7] = "room 900"  # a write the prefill posted before the failure
+            self.assertEqual(kv[new_page], "new request")
+            self.assertEqual(q.num_pending_deferred_releases(), 1)
+            self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
 
-            mgr._handle_node_failure(PREFILL_ADDR)
-            q.resolve_deferred_releases()
-            q.resolve_deferred_releases()  # released once, no double free
+            mgr.note_abort_ack(900, 0, generation)
+            with patch.object(decode_mod.time, "monotonic", return_value=101.0):
+                q.resolve_deferred_releases()
+                q.resolve_deferred_releases()  # released once, no double free
 
         self.assertEqual(free, [7])
-        self.assertEqual(owned, {})
         self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [5])
         self.assertEqual(list(q._deferred_releases.items()), [])
         self.assertEqual(q._quarantined_rooms, set())
         self.assertNotIn(900, mgr._deferred_abort_ack_tracker)
+        self.assertIsNone(dreq.kv_receiver)
         q.scheduler.metrics_collector.observe_decode_deferred_kv_release.assert_called_once_with(
-            duration_seconds=90.0, outcome="prefill_lost"
+            duration_seconds=91.0, outcome="drained"
         )
-
-    def test_failure_before_the_room_connected_does_not_free_it(self):
-        # A prefill restarted at the same address knows nothing of this room's
-        # pages; only a failure after the room connected ends its writes.
-        mgr = self._lossy_manager()
-        mgr._handle_node_failure(PREFILL_ADDR)
-        q = self._quarantining_queue()
-        dreq = _make_decode_req(901, 6, mgr)
-        dreq.kv_receiver.prefill_failure_epoch = mgr.prefill_failure_count(
-            PREFILL_ADDR
-        )
-        mgr.register_deferred_abort_room(901)
-        with patch.object(decode_mod.time, "monotonic", return_value=10.0):
-            q._defer_release(dreq)
-        free, release = self._page_release(q, {901: [8]})
-        with release, patch.object(decode_mod.time, "monotonic", return_value=100.0):
-            q.resolve_deferred_releases()
-            self.assertEqual(free, [])
-            mgr._handle_node_failure(PREFILL_ADDR)
-            q.resolve_deferred_releases()
-        self.assertEqual(free, [8])
 
     def test_idle_checks_count_quarantined_pages_instead_of_skipping(self):
         mgr = _make_manager()
@@ -877,24 +866,6 @@ class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
         # Without the quarantine a hold ends by the timeout: skipped as before.
         q.enable_deferred_kv_quarantine = False
         self.assertTrue(q.skips_idle_pool_checks())
-
-    def test_receiver_records_the_failure_count_when_it_connects(self):
-        mgr = self._lossy_manager()
-        mgr.defer_decode_allocation = False
-        mgr.prefill_response_tracker = {}
-        mgr.addr_to_rooms_tracker = defaultdict(set)
-        mgr._deferred_ack_targets = {}
-        mgr._deferred_ack_poisoned_rooms = set()
-        mgr._staging_outstanding = {}
-        mgr.failure_lock = threading.Lock()
-        mgr.failure_records = {}
-        self.assertEqual(
-            _BareReceiver(mgr, PREFILL_ADDR, 902).prefill_failure_epoch, 0
-        )
-        mgr._handle_node_failure(PREFILL_ADDR)
-        self.assertEqual(
-            _BareReceiver(mgr, PREFILL_ADDR, 903).prefill_failure_epoch, 1
-        )
 
 
 def _run_release_consensus(rank: int, rendezvous: str) -> None:
