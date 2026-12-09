@@ -64,6 +64,7 @@ _COMPACT_VERIFY_SAMPLING = envs.SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST.get()
 _FUSED_ACCEPT = envs.SGLANG_Q35MF_FUSED_ACCEPT.get()
 _SHARDED_VERIFY = envs.SGLANG_Q35MF_SHARDED_VERIFY.get()
+_RACE_TOP20 = envs.SGLANG_L41_RACE_TOP20.get()
 
 logger = logging.getLogger(__name__)
 
@@ -635,6 +636,34 @@ def _sharded_sampling_applies(
     )
 
 
+def _race_top20_applies(
+    *,
+    verify_input: EagleVerifyInput,
+    batch: ScheduleBatch,
+    grammar_mask: Optional[GrammarMask],
+    watermark: bool,
+) -> bool:
+    """SGLANG_L41_RACE_TOP20: _sharded_sampling_applies without its sampling-mode clause (the race
+    takes top_k <= 20 / top_p / temperature)."""
+    info = batch.sampling_info
+    spec = get_spec()
+    return (
+        _is_cuda
+        and verify_input.tree_topk == 1
+        and grammar_mask is None
+        and not watermark
+        and not batch.return_logprob
+        and info.acc_additive_penalties is None
+        and info.acc_scaling_penalties is None
+        and info.logit_bias is None
+        and info.sampling_seed is None
+        and not info.need_min_p_sampling
+        and not spec.speculative_use_rejection_sampling
+        and spec.speculative_accept_threshold_single == 1.0
+        and spec.speculative_accept_threshold_acc == 1.0
+    )
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -685,12 +714,41 @@ def eagle_sample(
     vocab_shard = (
         logits_output.next_token_logits_vocab_shard if _SHARDED_VERIFY else None
     )
-    if vocab_shard is not None and not _sharded_sampling_applies(
-        verify_input=verify_input,
-        batch=batch,
-        grammar_mask=grammar_mask,
-        watermark=watermark_state is not None
-        and sampling_info.has_watermark_candidates,
+    race_target = None
+    if (
+        _RACE_TOP20
+        and vocab_shard is not None
+        and uno_target_max_top_k is not None
+        and uno_target_max_top_k <= 20
+        and not sampling_info.is_all_greedy
+        and _can_use_sparse_uno_tree_target_sampling(uno_target_max_top_k, sampling_info)
+        and _race_top20_applies(
+            verify_input=verify_input,
+            batch=batch,
+            grammar_mask=grammar_mask,
+            watermark=watermark_state is not None
+            and sampling_info.has_watermark_candidates,
+        )
+    ):
+        from sglang.srt.speculative.race_top20 import race_target_tokens
+
+        race_target = race_target_tokens(
+            next_token_logits,
+            vocab_shard,
+            sampling_info,
+            verify_input.draft_token_num,
+            get_parallel().tp_group,
+        )
+    if (
+        vocab_shard is not None
+        and race_target is None
+        and not _sharded_sampling_applies(
+            verify_input=verify_input,
+            batch=batch,
+            grammar_mask=grammar_mask,
+            watermark=watermark_state is not None
+            and sampling_info.has_watermark_candidates,
+        )
     ):
         next_token_logits = gather_full_logits(
             next_token_logits, vocab_shard, get_parallel().tp_group
@@ -865,6 +923,34 @@ def eagle_sample(
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
+    elif race_target is not None:
+        # SGLANG_L41_RACE_TOP20: every rank drew the same targets; no broadcast
+        target_predict = race_target.reshape(bs, verify_input.draft_token_num)
+        if fused_verify:
+            _chain_accept(
+                predict=predict,
+                accept_index=accept_index,
+                num_correct_drafts=num_correct_drafts,
+                candidates=candidates,
+                verify_input=verify_input,
+                target_predict=target_predict,
+                bonus_target=None,
+                simulated_acc_len=None,
+                real_draft_tokens=False,
+                finish=False,
+            )
+        else:
+            predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
+                predicts=predict,
+                accept_index=accept_index,
+                accept_token_num=num_correct_drafts,
+                candidates=candidates,
+                retrieve_index=verify_input.retrieve_index,
+                retrieve_next_token=verify_input.retrieve_next_token,
+                retrieve_next_sibling=verify_input.retrieve_next_sibling,
+                target_predict=target_predict,
+                topk=verify_input.tree_topk,
+            )
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
