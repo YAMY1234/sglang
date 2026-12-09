@@ -37,6 +37,7 @@ max moves differently. A target has to call it.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -150,6 +151,9 @@ SMALL_MIN_GROUPS = 2
 #: widest union (39-76 request groups at 2 KV heads on 148-152 SMs): two waves of split units
 #: and a merge. GB300, 45 requests a rank: -0.15 ms a step.
 TWO_WAVE_SPLITS = 2
+#: SGLANG_QSA_FP8_VERIFY_ONE_WAVE=1 (default off): those launches take one CTA a unit, one wave, instead. A CTA's
+#: fixed cost (union, resolve, pipeline fill) is ~30 us here, more than the second wave of half units saves.
+_ONE_WAVE = os.environ.get("SGLANG_QSA_FP8_VERIFY_ONE_WAVE", "") == "1"
 
 
 def _roff_shift(k_strides) -> int:
@@ -1249,7 +1253,7 @@ def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
     units = n_groups * kv_heads
     one_wave = num_sms // units
     if one_wave < 2 and units <= num_sms:
-        one_wave = TWO_WAVE_SPLITS
+        one_wave = 1 if _ONE_WAVE else TWO_WAVE_SPLITS
     return max(1, min(MAX_PLAN_SPLITS, est_tiles, one_wave))
 
 
