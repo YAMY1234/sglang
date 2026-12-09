@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 _ENABLED = envs.SGLANG_ENABLE_Q38_FUSED_ROUTING.get()
 # 1-32 rows run the single-CTA kernel, 33-512 the cluster kernel; the default cap keeps 1-32.
-_MAX_ROWS = min(envs.SGLANG_Q38_FUSED_ROUTING_MAX_ROWS.get(), 512)
+EP = os.environ.get("SGLANG_Q38_FUSED_ROUTING_EP", "0") == "1"  # EP window + 513-1024 rows (op module)
+_MAX_ROWS = min(envs.SGLANG_Q38_FUSED_ROUTING_MAX_ROWS.get(), 1024 if EP else 512)
 _MOE_OP = "flashinfer::trtllm_fp4_block_scale_moe"
 # Rows above DynBlock's 16 take FlashInfer's cluster kernel only when the
 # block-per-token split path is forced off; the split path's math is not checked here.
@@ -72,13 +73,8 @@ def _miss_reason(hidden_states, topk_output, quant_info) -> Optional[str]:
         (config.top_k == op.TOP_K and config.correction_bias is None, "routing config"),
         (not config.num_expert_group and not config.topk_group, "grouped routing"),
         (quant_info.routing_method_type == RoutingMethodType.RenormalizeNaive, "routing method"),
-        (
-            quant_info.global_num_experts == op.NUM_EXPERTS
-            and quant_info.local_num_experts == op.NUM_EXPERTS
-            and quant_info.local_expert_offset == 0,
-            "expert layout",
-        ),
-        (get_parallel().tp_size == 1, "tp_size"),
+        (_layout_ok(quant_info, op), "expert layout"),
+        ((get_parallel().moe_tp_size if EP else get_parallel().tp_size) == 1, "tp_size"),
         (_quant_recipe_matches(), "fp4 quant recipe"),
         (
             num_tokens <= _DYNBLOCK_MAX_ROWS
@@ -93,6 +89,15 @@ def _miss_reason(hidden_states, topk_output, quant_info) -> Optional[str]:
         (op.available(), "kernel unavailable"),
     )
     return next((reason for ok, reason in checks if not ok), None)
+
+
+def _layout_ok(quant_info, op) -> bool:
+    if quant_info.global_num_experts != op.NUM_EXPERTS:
+        return False
+    if not EP:
+        return quant_info.local_num_experts == op.NUM_EXPERTS and quant_info.local_expert_offset == 0
+    start, num = quant_info.local_expert_offset, quant_info.local_num_experts
+    return num >= 1 and start >= 0 and start + num <= op.NUM_EXPERTS
 
 
 def _default_tile_n(num_tokens: int, num_local_experts: int, rubin: bool) -> int:
@@ -198,7 +203,7 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     from sglang.kernels.ops.moe import q38_fused_routing as op
 
     reason = _miss_reason(hidden_states, topk_output, quant_info)
-    if reason is None and moe_kwargs.get("output") is None:
+    if reason is None and moe_kwargs.get("output") is None and not EP:
         reason = "no full-width output buffer"
     if reason is not None:
         if reason != "autotuning":  # the tuning pass runs the stock call by design
@@ -211,8 +216,12 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     # Same shapes and dtypes as the stock op's own topk buffers: part of the tuner key.
     ids = torch.empty((num_tokens, op.TOP_K), dtype=torch.int32, device=device)
     weights = torch.empty((num_tokens, op.TOP_K), dtype=torch.bfloat16, device=device)
+    output = moe_kwargs.get("output")
+    if output is None:
+        # DEP (attention tp > 1) calls the stock op without an output buffer; an [M, 0] one keeps its tuner key.
+        output = hidden_states.new_empty((num_tokens, 0), dtype=torch.bfloat16)
     inputs = MoeRunnerInputs(
-        output=moe_kwargs["output"],
+        output=output,
         routing_logits=router_logits,
         topk_ids=ids,
         expert_weights=weights,
@@ -252,6 +261,8 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
         ids=ids,
         weights=weights,
         tile_tokens=tile_n,
+        local_expert_start=quant_info.local_expert_offset,
+        num_local_experts=quant_info.local_num_experts,
     )
     metadata = list(routed.metadata.tensors())
     flat_inputs = inputs.to_list()
