@@ -38,8 +38,10 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
     dp_gather_replicate,
     dp_scatter,
+    get_dp_global_num_tokens,
     is_allocation_symmetric,
     is_dp_attention_enabled,
+    set_dp_buffer_len,
 )
 from sglang.srt.layers.hyperconnection import (
     _HC_AR_COMBINE_NORM,
@@ -126,6 +128,9 @@ _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
 # In the MTP draft extend, only each request's last accepted row (select_index) feeds the
 # lm_head and the next draft step; the rows after attention run on those rows only.
 _K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
+# SGLANG_L67_DRAFT_LAST: the same prune under attention DP; the DP gather sizes follow the kept rows.
+_L67_DRAFT_LAST = get_bool_env_var("SGLANG_L67_DRAFT_LAST", "False")
+_K14_EXTEND_PRUNE = _K14_EXTEND_PRUNE or _L67_DRAFT_LAST
 _K14_LOGGED: set = set()
 # SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT: see qsa_indexer.prefill_topk_output (read there too).
 _QSA_TOPK_BRIDGE_DIRECT = get_bool_env_var("SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT", "False")
@@ -2798,6 +2803,16 @@ class Qwen4ExpAttentionDecoderLayer(
         state = self._hc_state
         rows = stream.residual.shape[0] if stream is not None and stream.residual is not None else -1
         selected = getattr(forward_batch, "_k14_attn_selected", False)
+        if _L67_DRAFT_LAST and forward_batch.forward_mode.is_draft_extend_v2():
+            refusal = self._l67_refusal(forward_batch, select, stream, state, rows)
+            if refusal is not None:
+                key = ("refused", rows, refusal)
+                if key not in _K14_LOGGED:
+                    _K14_LOGGED.add(key)
+                    logger.info("L67_DRAFT_LAST_REFUSED rows=%d reason=%s", rows, refusal)
+                if selected:
+                    raise RuntimeError("K14: select_index-row attention without the matching stream gather")
+                return hidden_states
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
             or select is None
@@ -2813,7 +2828,8 @@ class Qwen4ExpAttentionDecoderLayer(
             or state.normed is None
             or state.normed.shape[0] != rows
             # Gate partials exist only at <= 128 rows (macro / side-stream gate); keep those batches stock.
-            or state.gate_partials is not None
+            # L67 checked them itself (row-major, cut below with the streams).
+            or (state.gate_partials is not None and not _L67_DRAFT_LAST)
             or self._hc_norms is None
             or self._hc_norms.attn_input is not None
         ):
@@ -2823,11 +2839,83 @@ class Qwen4ExpAttentionDecoderLayer(
         select = select.to(torch.int64)
         stream.residual = stream.residual.index_select(0, select)
         state.normed = state.normed.index_select(0, select)
+        if _L67_DRAFT_LAST and state.gate_partials is not None:
+            state.gate_partials = state.gate_partials.index_select(0, select)
         forward_batch._k14_pruned = True
+        dp_note = ""
+        if _L67_DRAFT_LAST and getattr(forward_batch, "global_dp_buffer_len", None):
+            dp_note = self._l67_shrink_dp_gather(forward_batch, select.numel())
         if rows not in _K14_LOGGED:  # once per row count, at graph capture
             _K14_LOGGED.add(rows)
             logger.info("K14 draft-extend prune engaged rows=%d kept=%d attn_selected=%s", rows, select.numel(), selected)
+            if _L67_DRAFT_LAST:
+                logger.info(
+                    "L67_DRAFT_LAST_ENGAGED rank=%d rows=%d kept=%d%s",
+                    get_parallel().tp_rank, rows, select.numel(), dp_note,
+                )
         return hidden_states if selected else hidden_states.index_select(0, select)
+
+    def _l67_refusal(self, forward_batch, select, stream, state, rows):
+        """Why the K14 prune cannot run on this batch (None when it can). Every input is the same on
+        all attention-DP ranks (graph row counts, the DP token lists, static config), so ranks agree."""
+        if select is None:
+            return "no_select_index"
+        if getattr(forward_batch, "_q38_full_tail", False):
+            return "full_tail"
+        if select.numel() >= rows:
+            return "nothing_to_cut"
+        if stream is None or stream.residual is None or stream.residual.shape[0] != rows:
+            return "stream_rows"
+        if stream.pending is not None:
+            return "stream_pending"
+        if stream.transport is not None:
+            return "stream_transport"
+        if state.normed is None or state.normed.shape[0] != rows:
+            return "normed_rows"
+        if state.gate_partials is not None:
+            if state.gate_partials.shape[0] != rows:
+                return "gate_partials_rows"
+            # Only the L1B wide mix makes the gate logits on the current stream (the others may use a side stream).
+            from sglang.srt.layers import hyperconnection as _hcmod
+
+            hc = self.attn_hyper_connection
+            if not (
+                _hcmod._L1B
+                and getattr(hc, "_jit_mix_ok", False)
+                and _hcmod._L1B_MIN_ROWS <= rows <= getattr(hc, "_splitk_mix_wide_max_rows", 0)
+            ):
+                return "gate_not_l1b"
+        if self._hc_norms is None:
+            return "no_hc_norms"
+        if self._hc_norms.attn_input is not None:
+            return "prepared_attn_input"
+        if getattr(forward_batch, "global_dp_buffer_len", None):
+            dp = get_parallel().attn_dp_size
+            if forward_batch.dp_padding_mode is None or not forward_batch.dp_padding_mode.is_max_len():
+                return "dp_not_max_len"
+            if get_parallel().attn_tp_size != 1 or get_parallel().attn_cp_size != 1:
+                return "attn_tp_or_cp"
+            counts = get_dp_global_num_tokens()
+            if counts is None or list(counts) != [rows] * dp:
+                return f"dp_counts={counts}"
+            kept = forward_batch.global_num_tokens_for_logprob_cpu
+            if kept is None or list(kept) != [select.numel()] * dp:
+                return f"dp_kept={kept}"
+            if forward_batch.global_num_tokens_for_logprob_gpu is None:
+                return "no_logprob_gpu_counts"
+        return None
+
+    def _l67_shrink_dp_gather(self, forward_batch, kept):
+        """The FFN's DP gather and scatter now move ``kept`` rows per rank: publish the logprob
+        (one row per request) counts as the gather sizes."""
+        dp = get_parallel().attn_dp_size
+        forward_batch.global_num_tokens_gpu = forward_batch.global_num_tokens_for_logprob_gpu
+        forward_batch.global_dp_buffer_len = kept * dp
+        forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None
+        if forward_batch.global_num_tokens_cpu is not None:
+            forward_batch.global_num_tokens_cpu = [kept] * dp
+        set_dp_buffer_len(kept * dp, kept, True, [kept] * dp)
+        return f" dp_gather={kept}x{dp}"
 
 
 ALL_DECODER_LAYER_TYPES = {
