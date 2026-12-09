@@ -41,6 +41,7 @@ class _Req:
         self.to_finish = FINISH_ABORT() if allocated else None
         self.finished_reason = None if allocated else FINISH_ABORT()
         self.discard_output_reason = None
+        self.publish_at_release = False
         self.session = None
         self.get_mm_token_counts = Mock()
         self.release_mm_inputs_on_abort = Mock()

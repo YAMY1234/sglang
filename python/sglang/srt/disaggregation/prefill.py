@@ -716,6 +716,10 @@ class SchedulerDisaggregationPrefillMixin:
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
             return
+        if req.publish_at_release:
+            # Published with its release, on every stage at the same consensus.
+            req.prefix_len = req.extend_end
+            return
 
         checkpoint_kv_cache(req, cache)
 
@@ -1202,6 +1206,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # Its KV never landed: abort instead of sending it to decode.
                 if req.discard_output_reason is not None:
                     req.request_finish(req.discard_output_reason)
+                    if self._pp_conclude_failed_load(req):
+                        advance_logprob_pt(i, req)
+                        continue
                 if is_aborted(req):
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
@@ -1389,7 +1396,8 @@ class SchedulerDisaggregationPrefillMixin:
         Poll the requests in the middle of transfer. If done, return the request.
         rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
         Only these rids are concluded, and a rid failed on any stage is concluded as
-        failed on every stage, whatever this stage's own sender reports.
+        failed on every stage, whatever this stage's own sender reports; with the
+        FINISH_ABORT of a stage's failed KV load as its failed value, if any.
         """
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
@@ -1434,8 +1442,14 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
                 # Conclude with the stage-consensus outcome: another stage may have
                 # failed this transfer (e.g. aborted after this stage finished).
-                if rids_to_check[req.rid]:
+                failure = rids_to_check[req.rid]
+                if failure:
                     poll = KVPoll.Failed
+                    # A load failed on a stage: every stage ends it with its reason.
+                    if isinstance(failure, FINISH_ABORT) and not isinstance(
+                        req.finished_reason, FINISH_ABORT
+                    ):
+                        prepare_abort(req, failure.message, failure.status_code)
                 rank_consensus_checker.assert_same(
                     "pp disagg prefill transfer concluded rid=%s failed=%s",
                     req.rid,
@@ -1606,6 +1620,29 @@ class SchedulerDisaggregationPrefillMixin:
         for the process lifetime.
         """
         self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+
+    def _pp_conclude_failed_load(self: Scheduler, req: Req) -> bool:
+        """PP: a request whose external KV load failed on this stage is
+        concluded failed through the transfer consensus, so every stage releases
+        it at the same release consensus (another stage's load may have landed
+        and its KV gone out); its failed sender polls Failed until then."""
+        if get_parallel().pp_size == 1 or req.pending_bootstrap:
+            return False
+        if req.to_finish is not None and not req.finished():
+            req.update_finish_state()
+        self.clear_pending_chunk_send(req)
+        sender = req.disagg_kv_sender
+        if isinstance(sender, CommonKVSender):
+            # Decode waits for every stage's Success: fail the room there too,
+            # as a transfer error does.
+            sender.kv_mgr.conclude_failure(
+                bootstrap_room=sender.bootstrap_room,
+                failure_reason=req.finished_reason.message,
+            )
+        else:
+            sender.abort()
+        move([req], self.prefill_launched_reqs, self.disagg_prefill_transfer_queue)
+        return True
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""

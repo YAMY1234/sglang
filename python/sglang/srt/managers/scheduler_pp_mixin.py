@@ -1054,6 +1054,11 @@ class SchedulerPPMixin:
         )
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
+        if failed:
+            # A load failed here: its reason (503) goes to every stage.
+            for req in self.disagg_prefill_transfer_queue:
+                if req.discard_output_reason is not None and req.rid in failed:
+                    curr_transferred[req.rid] = req.discard_output_reason
         # The linker's prefetch round rides alongside the rids, never as one.
         if self.pp_group.is_first_rank:
             if linker is None:
