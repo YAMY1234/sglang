@@ -280,6 +280,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     # Set on prefill when SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL > 0.
     transfer_stats: Optional[TransferWorkerStats] = None
+    # Failed sends whose drain ack is withheld because the engine cannot prove
+    # they stopped writing (_poison_unsettled_send).
+    transfer_unresolved = 0
 
     def __init__(
         self,
@@ -2791,6 +2794,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         falls back to its release timeout instead."""
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
+            self._count_unresolved(room)
+
+    def _count_unresolved(self, room: int) -> None:
+        self.transfer_unresolved += 1
+        if self.transfer_unresolved == 1:
+            logger.warning(
+                "Prefill send for room %s failed without proof that it stopped "
+                "writing (transfer_unresolved=%d): its drain ack is withheld, so "
+                "decode keeps the room's pages quarantined until the service ends, "
+                "unless the engine later reports that the send ended. Later cases "
+                "only increment transfer_unresolved.",
+                room,
+                self.transfer_unresolved,
+            )
 
     def transfer_worker(
         self,
@@ -3255,6 +3272,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_bytes=sent_kv_bytes,
                         pages=sent_pages,
                         runs=sent_runs,
+                        unresolved=self.transfer_unresolved,
                     )
 
                 if self.enable_trace:

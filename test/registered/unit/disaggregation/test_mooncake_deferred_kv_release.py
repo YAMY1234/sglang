@@ -5,6 +5,7 @@ Only the transfer worker can send that ACK after its write has drained.
 """
 
 import concurrent.futures
+import dataclasses
 import logging
 import os
 import tempfile
@@ -32,6 +33,7 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake import conn as mooncake_conn
+from sglang.srt.disaggregation.mooncake import utils as mooncake_utils
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
@@ -53,6 +55,7 @@ _LOG_TAGS = {
     "LATE_WRITE armed": "armed",
     "LATE_WRITE done": "done",
     "LATE_WRITE skipped": "skipped",
+    "transfer_unresolved=": "unresolved",
 }
 
 
@@ -114,6 +117,18 @@ def _late_write_line(events: list, tag: str) -> str:
     """The one late-write log line with this tag."""
     [line] = [e[1] for e in events if e[0] == "log" and f"LATE_WRITE {tag} " in e[1]]
     return line
+
+
+def _room_chunk(room: int = ROOM) -> TransferKVChunk:
+    """A chunk of the room's own pages (ROOM_PAGES)."""
+    return TransferKVChunk(
+        room=room,
+        prefill_kv_indices=ROOM_PAGES,
+        index_slice=slice(0, len(ROOM_PAGES)),
+        is_last_chunk=False,
+        prefill_aux_index=None,
+        state_indices=None,
+    )
 
 
 def _last_chunk() -> TransferKVChunk:
@@ -540,7 +555,9 @@ class TestMooncakeAbortNotification(
         self._dispatch_abort(manager)
         self.assertTrue(manager.late_write_finished.wait(5))
 
-        self.assertEqual(_trace(manager.events), ["armed", "write", "done"])
+        self.assertEqual(
+            _trace(manager.events), ["armed", "write", "unresolved", "done"]
+        )
         self.assertIn(
             f"SGLANG_TEST_DISAGG_LATE_WRITE done room={ROOM} pid={os.getpid()} rc=-1 ",
             _late_write_line(manager.events, "done"),
@@ -658,6 +675,71 @@ class TestMooncakeAbortNotification(
         [(_, _, src, dst, _)] = [e for e in manager.events if e[0] == "write"]
         self.assertEqual(dst, [DST_BASE + int(DST_PAGES[0]) * PAGE_BYTES])
         self.assertEqual(src, [SRC_BASE + PAGE_BYTES])
+
+    def _add_room(self, manager, room: int) -> None:
+        """Another room, to another decode rank: a failed session skips its rooms."""
+        session = f"{DECODE_IP}:{DECODE_PORT + 1}"
+        manager.request_status[room] = KVPoll.WaitingForInput
+        manager.decode_kv_args_table[session] = manager.decode_kv_args_table[SESSION]
+        info = manager.transfer_infos[ROOM][SESSION]
+        manager.transfer_infos[room] = {
+            session: dataclasses.replace(
+                info, room=room, dst_port=DECODE_PORT + 1, mooncake_session_id=session
+            )
+        }
+
+    def _abort(self, manager, room: int) -> None:
+        abort = AbortNotification(room, DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        self.assertTrue(manager._handle_abort_notification(abort.to_zmq()))
+
+    def test_failed_sends_count_unresolved_and_warn_once(self):
+        """Two rooms whose engine write fails each add one to transfer_unresolved;
+        only the first logs, the stats line shows the total, and neither is acked."""
+        manager = self._late_write_manager()
+        manager.write_rc = -1
+        manager.transfer_stats = mooncake_utils.TransferWorkerStats(0)
+        rooms = [ROOM, ROOM + 1]
+        self._add_room(manager, ROOM + 1)
+        queue = MagicMock()
+        queue.get.side_effect = [_room_chunk(room) for room in rooms] + [None]
+
+        with self.assertLogs(mooncake_utils.__name__, logging.INFO) as stats:
+            manager.transfer_worker(queue, MagicMock())
+        for room in rooms:
+            self._abort(manager, room)
+
+        self.assertEqual(manager.transfer_unresolved, 2)
+        self.assertEqual(_trace(manager.events), ["write", "unresolved", "write"])
+        (warning,) = [e[1] for e in manager.events if "transfer_unresolved=" in e[-1]]
+        self.assertTrue(
+            warning.startswith(
+                f"Prefill send for room {ROOM} failed without proof that it "
+                "stopped writing (transfer_unresolved=1)"
+            )
+        )
+        self.assertEqual(
+            [line.rsplit("; ", 1)[1] for line in stats.output],
+            ["transfer_unresolved 1", "transfer_unresolved 2"],
+        )
+        self.assertEqual(manager._deferred_ack_poisoned_rooms, set(rooms))
+        self.assertEqual(manager._deferred_ack_targets, {})
+
+    def test_failed_send_without_deferred_release_logs_as_before(self):
+        """Without deferred release nothing is held, counted or logged."""
+        manager = self._late_write_manager()
+        manager.enable_deferred_decode_kv_release = False
+        manager.write_rc = -1
+        queue = MagicMock()
+        queue.get.side_effect = [_room_chunk(), None]
+
+        manager.transfer_worker(queue, MagicMock())
+
+        self.assertEqual(
+            [event[0] if event[0] != "log" else event[1] for event in manager.events],
+            ["write", f"Session {SESSION} failed."],
+        )
+        self.assertEqual(manager.transfer_unresolved, 0)
+        self.assertEqual(manager._deferred_ack_poisoned_rooms, set())
 
 
 if __name__ == "__main__":
