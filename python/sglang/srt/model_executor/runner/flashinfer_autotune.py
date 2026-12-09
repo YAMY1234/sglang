@@ -189,6 +189,9 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     # served to a boot without them, nor survive a changed tuning file.
     if envs.SGLANG_ENABLE_QWEN_MOE_PREFILL_AUTOTUNE.get():
         model_key_parts.append("qwen_moe_prefill_autotune")
+    # Tactics tuned with or without the EP-sized tiles must not be reused across.
+    if envs.SGLANG_MOE_EP_TILE_CANDIDATES.get():
+        model_key_parts.append("ep_tile_candidates")
     pin_file = envs.SGLANG_FLASHINFER_TACTIC_PIN_FILE.get()
     if pin_file:
         from sglang.srt.layers.moe.flashinfer_tactic_pins import tuning_file_digest

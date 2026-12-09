@@ -209,6 +209,13 @@ class TestAutotuneCacheKey(_TuningFileCase):
             envs.SGLANG_ENABLE_QWEN_MOE_PREFILL_AUTOTUNE.clear()
             self.assertEqual(self._cache_path(cache_dir), stock)
 
+    def test_ep_tile_candidates_get_their_own_cache(self):
+        cache_dir = tempfile.mkdtemp()
+        stock = self._cache_path(cache_dir)
+        with envs.SGLANG_MOE_EP_TILE_CANDIDATES.override(True):
+            tiles = self._cache_path(cache_dir)
+        self.assertNotEqual(stock, tiles)
+
 
 class TestSettlePrefillTactics(CustomTestCase):
     def _settle(self, winners, pins, valid):
