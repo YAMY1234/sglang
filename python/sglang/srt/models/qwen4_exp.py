@@ -2167,6 +2167,8 @@ class Qwen4ExpLayerExtensionMixin:
             residual,
             normalized_input=self._hc_norms.ffn_input if prepared else None,
             partials=self._hc_norms.ffn_partials if prepared else None,
+            # L47 SITE_RELEASE: the up kernel releases early only where the packed gather's PDL router is next.
+            release=_L47_PACK and _l47.site_release(residual.shape[0]),
         )
 
     def _ffn_combine(self, hidden_states, residuals):
