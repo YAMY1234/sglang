@@ -458,7 +458,7 @@ else:
 
 
 logger = logging.getLogger(__name__)
-_LBT = __import__("os").environ.get("ATRIUM_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
+_LBT = __import__("os").environ.get("MBENCH_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
 _lbt_q = deque()
 
 

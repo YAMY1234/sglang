@@ -57,7 +57,7 @@ from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
 logger = logging.getLogger(__name__)
-_LBT = __import__("os").environ.get("ATRIUM_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
+_LBT = __import__("os").environ.get("MBENCH_NATIVE_LB_TIMING") == "1"  # mbench: load-back timing lines, off = stock
 
 device_module = get_device_module()
 
