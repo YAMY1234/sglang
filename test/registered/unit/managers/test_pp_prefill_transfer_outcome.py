@@ -333,7 +333,7 @@ class TestPPConsensusOverRealTransport(CustomTestCase):
                 raise AssertionError(f"ranks failed: {errors}")
 
 
-ROOM = 7
+ROOM, PROMPT = 7, (1, 2, 3, 4)
 
 
 class _DecodeKVManager(CommonKVManager):
@@ -467,10 +467,28 @@ class _LayerWiseLinker:
         return self.landed
 
 
+class _PublishedKeys(set):
+    """The keys a stage's tree holds: checkpoint inserts the request's tokens up
+    to `up_to`; a match is the longest held key that prefixes the tokens."""
+
+    def checkpoint(self, req, *, up_to):
+        self.add(tuple(req.origin_input_ids[:up_to]))
+
+    def match(self, tokens):
+        return max((len(k) for k in self if tuple(tokens[: len(k)]) == k), default=0)
+
+
 class _LoadRetirer:
-    """RequestRetirer.release: the request's KV row goes back."""
+    """RequestRetirer.release: release_kv_cache publishes the request's KV when
+    asked to checkpoint it (and it is not barred from the tree), then the KV
+    row goes back."""
+
+    def __init__(self, tree=None):
+        self.tree = tree
 
     def release(self, req, *, checkpoint):
+        if checkpoint and not req.skip_radix_cache_insert:
+            self.tree.checkpoint(req, up_to=req.extend_end)
         req.kv.req_pool_idx = None
 
 
@@ -515,10 +533,12 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             pp_group=None,
             _all_reduce_attn_groups=lambda tensor, op: None,
             pretty_print=lambda: None,
+            published=_PublishedKeys(),
         )
+        cache.checkpoint = cache.published.checkpoint
         cache.linker = UnifiedCacheLinkerWrapper(cache, _LayerWiseLinker(landed))
         self.tree_cache = cache
-        self.request_retirer = _LoadRetirer()
+        self.request_retirer = _LoadRetirer(cache.published)
         self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
         self.waiting_queue, self.chunked_reqs, self.running_reqs = [], [], []
         self.grammar_manager = SimpleNamespace(grammar_queue=[])
@@ -569,7 +589,8 @@ class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
 
     def admit(self, rid):
         """A request whose prefix the linker loads in the batch being launched."""
-        req = Req(rid, "", array("q", [1]), SamplingParams())
+        req = Req(rid, "", array("q", PROMPT), SamplingParams())
+        req.extend_end = len(PROMPT)
         req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
         req.metadata_buffer_index = self.req_to_metadata_buffer_idx_allocator.alloc()
         req.disagg_kv_sender = _LoadSender(self.kv_mgr, ROOM)
@@ -642,7 +663,6 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                     lambda senders, *groups: [sender.poll() for sender in senders],
                 )
             )
-        stack.enter_context(patch.object(prefill, "checkpoint_kv_cache"))
         # Decode is one rank.
         stack.enter_context(
             patch.object(
@@ -708,17 +728,22 @@ class TestPPOneStageLoadFailure(CustomTestCase):
     def _run(self, failure, local_result):
         """r's batch on every stage, then ROUNDS more loop iterations; returns
         r on each stage, the releases of each round, the queued stages and
-        decode's outcome after each round."""
+        decode's outcome after each round. self.matched holds, per round, the
+        prefix each stage's tree matches for s, a request with r's prompt
+        scheduled in the next round."""
         self._stages(failure)
         reqs = [stage.admit("r") for stage in self.stages]
         batches = [stage.batch([req]) for stage, req in zip(self.stages, reqs)]
-        releases, queued, decoded = [], [], []
+        releases, queued, decoded, self.matched = [], [], [], []
         for round_ in range(self.ROUNDS + 1):
             releases.append(self._round(batches if round_ == 0 else (), local_result))
             queued.append(
                 [s.rank for s in self.stages if s.disagg_prefill_transfer_queue]
             )
             decoded.append(self.decode.outcome())
+            self.matched.append(
+                [stage.tree_cache.published.match(PROMPT) for stage in self.stages]
+            )
         return reqs, releases, queued, decoded
 
     def test_quiet_failed_read_on_one_stage_ends_the_request_with_503_on_every_stage(
@@ -788,6 +813,20 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                 )
                 self.assertEqual(self.decode.kv_mgr.request_status, {})
 
+    def test_load_failed_on_one_stage_leaves_every_stage_tree_alike(self):
+        """Each stage composes its own batches from its own tree, so the trees
+        must hold the same keys at every scheduling point: s, r's prompt, must
+        match the same prefix on every stage in every round after r's batch, and
+        once r failed no stage may keep r's KV in its tree."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                self._run(False, local_result)
+                self.assertEqual(self.matched, [[0, 0, 0]] * (self.ROUNDS + 1))
+                self.assertEqual(
+                    [stage.tree_cache.published for stage in self.stages],
+                    [set()] * self.PP,
+                )
+
     def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
         """With the switch off a kept batch raises in finish_layer_wise_loading;
         it leaves stage 1's run_batch unhandled (fail-stop: the scheduler
@@ -813,6 +852,15 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                     [stage.sent for stage in self.stages], [relay, relay, last]
                 )
                 self.assertEqual(queued, [[0, 1, 2]] + [[]] * self.ROUNDS)
+                # Every stage publishes r at its result: s hits r's prompt from
+                # the next round on.
+                self.assertEqual(
+                    self.matched, [[len(PROMPT)] * self.PP] * (self.ROUNDS + 1)
+                )
+                self.assertEqual(
+                    [stage.tree_cache.published for stage in self.stages],
+                    [{PROMPT}] * self.PP,
+                )
                 # Decode admits r, with its KV, in the round the stages sent it.
                 self.assertEqual(
                     decoded, [(0, ["r"], None, 0, True)] * (self.ROUNDS + 1)
