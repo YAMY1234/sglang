@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import functools
 import logging
 from typing import Optional, Tuple
@@ -22,6 +23,10 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
 )
 from sglang.srt.layers.attention.qsa import verify_topk
+import os as _l38_os
+_L38_TRT_TOPK = _l38_os.environ.get("SGLANG_L38_TRT_TOPK", "0") == "1"
+# L38 dense16: TRT's flat index scorer on the BF16 cache for grouped (4-row) decode scoring (l38_dense16.py).
+_L38_DENSE16 = _l38_os.environ.get("SGLANG_L38_DENSE16", "0") == "1"
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
     _positive_env_int,
@@ -62,6 +67,21 @@ _PREFILL_TOPK_OUT: list = [None]
 # call returns without touching the cache. Same cache, same kernels: bitwise.
 _K46_ROPE_NOSYNC = os.environ.get("SGLANG_K46_QSA_ROPE_NOSYNC", "0").strip() == "1"
 _K46_ROPE_LOGGED = [False]
+# SGLANG_Q38_QSA_GROUP_ATTN_TP=1: gate the grouped verify scorer on attention TP, not
+# whole-model TP, so attention-DP (DEP) ranks with attn_tp_size 1 take the grouped path.
+_Q38_QSA_GROUP_ATTN_TP = os.environ.get("SGLANG_Q38_QSA_GROUP_ATTN_TP", "0") == "1"
+
+
+def _qsa_group_tp1() -> bool:
+    p = get_parallel()
+    return (p.attn_tp_size if _Q38_QSA_GROUP_ATTN_TP else p.tp_size) == 1
+
+
+@functools.lru_cache(maxsize=None)
+def _log_l33_gate_once(rows_per_group: int, rows: int) -> None:
+    p = get_parallel()
+    logger.info("L33 scorer gate: switch=%s tp=%s attn_tp=%s rows=%s rows_per_group=%s",
+                _Q38_QSA_GROUP_ATTN_TP, p.tp_size, p.attn_tp_size, rows, rows_per_group)
 
 
 @functools.lru_cache(maxsize=1)
@@ -123,6 +143,11 @@ _QSA_GROUPED_SCORE_MAX_REQUESTS = _positive_env_int(
 )
 _QSA_GROUPED4_DRAFT_EXTEND = envs.SGLANG_ENABLE_QSA_GROUPED4_DRAFT_EXTEND.get()
 _QSA_DRAFT_EXTEND_UNION = envs.SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION.get()
+# SGLANG_PREFILL_LAYER_META_CACHE: (metadata, key, value) of the last prefill's layer-invariant
+# indexer inputs; the metadata object is per forward, and holding it keeps its identity unique.
+_PREFILL_LAYER_META_CACHE = envs.SGLANG_PREFILL_LAYER_META_CACHE.get()
+_PREFILL_ROW_SEQLENS: list = [None]
+_PREFILL_GROUP_LOCS: list = [None]
 _QSA_SPLIT_TOPK_MAX_ROWS = 64
 
 
@@ -135,6 +160,12 @@ def _qpf_enabled() -> bool:
     from sglang.srt.layers.attention.qsa.prologue_fold import QPF_ENABLED
 
     return QPF_ENABLED
+
+
+@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=None)
+def _log_l29_once(tp, rpg, rows, cap) -> None:
+    logger.info("L29 scorer gate: tp_size=%s rows_per_group=%s rows=%s max_requests=%s", tp, rpg, rows, cap)
 
 
 @functools.lru_cache(maxsize=None)
@@ -676,15 +707,14 @@ class QSAIndexer(MultiPlatformOp):
             return
         group_end_positions = metadata.compress_group_positions.long()
         compressed_locs = metadata.write_locs
+        group_locs_i32 = None
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
             source_keys = token_k
-            group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+            group_locs, group_locs_i32 = self._extend_group_locs(
+                metadata, source_keys.shape[0]
+            )
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
                 source_rope = build_rope_position_matrix(
@@ -705,7 +735,7 @@ class QSAIndexer(MultiPlatformOp):
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
-                group_locs,
+                group_locs if group_locs_i32 is None else group_locs_i32,
                 compressed_locs,
                 source_keys=source_keys,
                 source_rope=source_rope,
@@ -718,6 +748,24 @@ class QSAIndexer(MultiPlatformOp):
         )
         normalized = self.normalize_compressed_keys(pooled, compressed_rope_positions)
         pool.set_qsa_compressed_k_buffer(self.layer_id, compressed_locs, normalized)
+
+    def _extend_group_locs(self, metadata, num_rows: int):
+        """Each planned group's member rows in the chunk, and their int32 copy when
+        SGLANG_PREFILL_LAYER_META_CACHE builds both once per forward (else None)."""
+        key = (num_rows, self.compress_ratio)
+        cached = _PREFILL_GROUP_LOCS[0] if _PREFILL_LAYER_META_CACHE else None
+        if cached is not None and cached[0] is metadata and cached[1] == key:
+            return cached[2]
+        member_rows = metadata.compress_member_rows.long()
+        group_locs = member_rows[:, None] + torch.arange(
+            self.compress_ratio, device=member_rows.device, dtype=torch.long
+        )
+        group_locs = group_locs.clamp_max(num_rows - 1)
+        if not _PREFILL_LAYER_META_CACHE:
+            return group_locs, None
+        value = (group_locs, group_locs.to(torch.int32))
+        _PREFILL_GROUP_LOCS[0] = (metadata, key, value)
+        return value
 
     def _compress_decode_cuda_graph(self, metadata) -> None:
         """Fixed-shape graph-replay compression; non-boundary rows write slot 0."""
@@ -928,8 +976,9 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
+        _log_l29_once(get_parallel().tp_size, rows_per_group, q.shape[0], _QSA_GROUPED_SCORE_MAX_REQUESTS)
         if not (
-            get_parallel().tp_size == 1
+            _qsa_group_tp1()
             and is_sm100_supported()
             and rows_per_group > 1
             and q.shape[0] % rows_per_group == 0
@@ -941,6 +990,7 @@ class QSAIndexer(MultiPlatformOp):
             rows_per_group = 1
         elif q.shape[0] // rows_per_group > 16:
             _log_grouped_cap_once(q.shape[0] // rows_per_group)
+        _log_l33_gate_once(rows_per_group, q.shape[0])
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
         if score_q4_requests is not None and not is_batch_invariant_mode_enabled():
             if use_mk:
@@ -955,6 +1005,20 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len, score_q4_requests, min_scored_len=self.block_topk,
             )
         else:
+            logits = None
+            if _L38_DENSE16 and use_fast_topk and max_model_len > 0:
+                import l38_dense16 as _l38_d16
+
+                _d16_out = torch.empty(
+                    (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+                )
+                if _l38_d16.applies(q, compressed_cache, compressed_page_table, _d16_out,
+                                    rows_per_group, self.index_n_heads):
+                    logits = _l38_d16.score(
+                        q, compressed_cache, compressed_page_table, compressed_lengths,
+                        _d16_out, math.sqrt(q.shape[-1]),
+                    )
+        if logits is None:
             logits = qsa_mqa_decode(
                 q,
                 compressed_cache,
@@ -995,12 +1059,17 @@ class QSAIndexer(MultiPlatformOp):
                 else:
                     from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-                block_indices = fast_topk(
-                    logits,
-                    compressed_lengths.to(torch.int32),
-                    topk=self.block_topk,
-                    row_starts=None,
-                )
+                block_indices = None
+                if _L38_TRT_TOPK and not use_mk:  # L38: TRT qsa_topk_expand_cluster (same block set, 120/120 rows in mb)
+                    from l38_topk import topk as _l38_topk
+                    block_indices = _l38_topk(logits, compressed_lengths, self.block_topk)
+                if block_indices is None:
+                    block_indices = fast_topk(
+                        logits,
+                        compressed_lengths.to(torch.int32),
+                        topk=self.block_topk,
+                        row_starts=None,
+                    )
             if _qsa_env_flag("SGLANG_QSA_SHADOW_CHECK", "0"):
                 _qsa_shadow_check(
                     q,
@@ -1252,7 +1321,7 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
             rows_per_group = 1
-            if is_target_verify and get_parallel().tp_size == 1:
+            if is_target_verify and _qsa_group_tp1():
                 width = int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
                 if width > 1 and num_valid_tokens % width == 0:
                     rows_per_group = width
@@ -1260,7 +1329,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 _QSA_GROUPED4_DRAFT_EXTEND
                 and is_draft_extend
-                and get_parallel().tp_size == 1
+                and _qsa_group_tp1()
                 and forward_batch.req_pool_indices.numel() > 0
                 and num_valid_tokens == 4 * forward_batch.req_pool_indices.numel()
             ):
@@ -1273,7 +1342,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 (_Q38C_SCORE_Q4 or _Q38C_MK_QSA)
                 and (is_target_verify or is_draft_extend)
-                and (is_draft_extend or get_parallel().tp_size != 1
+                and (is_draft_extend or get_parallel().attn_tp_size != 1
                      or not _qsa_env_flag("SGLANG_QSA_GROUPED_SCORE"))
                 and indexer_metadata.is_cuda_graph
                 and q.is_cuda
@@ -1345,9 +1414,17 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
         )
         query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
-        )
+        cached = _PREFILL_ROW_SEQLENS[0] if _PREFILL_LAYER_META_CACHE else None
+        if cached is not None and cached[0] is indexer_metadata and cached[1] is sequence_lengths:
+            row_sequence_lengths = cached[2]
+        else:
+            row_sequence_lengths = sequence_lengths.index_select(
+                0, query_sequence_ids.long()
+            )
+            if _PREFILL_LAYER_META_CACHE and not indexer_metadata.is_cuda_graph:
+                _PREFILL_ROW_SEQLENS[0] = (
+                    indexer_metadata, sequence_lengths, row_sequence_lengths
+                )
         return self.select_prefill_tokens(
             q,
             compressed_keys,

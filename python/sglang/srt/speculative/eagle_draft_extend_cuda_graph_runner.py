@@ -556,14 +556,24 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch,
             )
 
+            # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
+            head_shard_ids = ret.next_token_topk_ids
             if graph_top1 is not None:
-                torch.argmax(
-                    ret.next_token_logits, dim=-1, keepdim=True, out=graph_top1[1]
-                )
+                if head_shard_ids is not None:
+                    graph_top1[1].copy_(head_shard_ids[:, :1])
+                else:
+                    torch.argmax(
+                        ret.next_token_logits, dim=-1, keepdim=True, out=graph_top1[1]
+                    )
             if full_frames:
                 from sglang.kernels.ops.speculative.draft_full_inputs import publish
 
-                torch.argmax(ret.next_token_logits, dim=-1, keepdim=True, out=full_topki)
+                if head_shard_ids is not None:
+                    full_topki.copy_(head_shard_ids[:, :1])
+                else:
+                    torch.argmax(
+                        ret.next_token_logits, dim=-1, keepdim=True, out=full_topki
+                    )
                 for frame in full_frames:
                     publish(
                         frame, token=full_topki, hidden=ret.hidden_states,
@@ -907,6 +917,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             ),
             q38c_draft_top1=(
                 self._q38c_extend_top1.get(shape_key) if raw_bs == bs == 1 else None
+            ),
+            next_token_topk_ids=(
+                None
+                if out.next_token_topk_ids is None
+                else out.next_token_topk_ids[:raw_bs]
             ),
         )
         out.q38_prepared_frames = full_frames

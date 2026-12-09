@@ -846,7 +846,7 @@ def _run_fp8_per_tensor_scale_moe(
             if runner_config.routed_scaling_factor is not None
             else 1.0
         ),
-        tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+        tune_max_num_tokens=_l17_tune(a_q.shape[0], "site1"),
         activation_type=quant_info.activation_type,
     )
     if use_routed_topk:
@@ -925,6 +925,77 @@ def _k46_install_fp8_tactic() -> None:
 
     fi_autotuner.AutoTuner.choose_one = choose_one
     logger.info("K46 MTP FP8 MoE tactic pin on: %s at >= %d tokens", want, _K46_MTP_FP8_MIN_TOKENS)
+
+
+
+# L17 (default off): SGLANG_Q38_L17_MOE_LOG=1 logs rows / tune_max_num_tokens / chosen tactic of every FlashInfer MoE call;
+# SGLANG_Q38_L17_TUNE_FIX selects how tune_max_num_tokens is derived (see lanes/L17/NOTES.md).
+_L17_LOG = os.environ.get("SGLANG_Q38_L17_MOE_LOG", "") == "1"
+_L17_FIX = os.environ.get("SGLANG_Q38_L17_TUNE_FIX", "").strip()
+# SGLANG_Q38_L17_DEFAULT_TACTIC="fp8_block:1024": FlashInfer ops whose name contains the key use the C++ default
+# tactic (-1) instead of the autotune-cache tactic when the row count is <= the limit.
+_L17_DEF = [(kv.split(":")[0], int(kv.split(":")[1])) for kv in os.environ.get("SGLANG_Q38_L17_DEFAULT_TACTIC", "").split(",") if kv]
+_L17_SEEN = set()
+_L17_HOOK = [False]
+
+
+def _l17_tune(rows, site):
+    tune = next_power_of_2(rows)
+    if _L17_FIX:
+        tune = _l17_apply_fix(rows, tune)
+    if _L17_LOG or _L17_DEF:
+        _l17_install()
+    if _L17_LOG:
+        k = (site, rows, tune)
+        if k not in _L17_SEEN:
+            _L17_SEEN.add(k)
+            logger.info("L17 CALL %s rows=%d tune_max=%d (default %d)", site, rows, tune, next_power_of_2(rows))
+    return tune
+
+
+def _l17_apply_fix(rows, tune):
+    return tune
+
+
+def _l17_install():
+    if _L17_HOOK[0]:
+        return
+    _L17_HOOK[0] = True
+    import flashinfer.autotuner as fa
+
+    orig = fa.AutoTuner.choose_one
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, **kwargs):
+        res = None
+        if _L17_DEF and len(runners) == 1 and not getattr(self, "is_tuning_mode", False):
+            for key, lim in _L17_DEF:
+                if key in custom_op and int(inputs[0].shape[0]) <= lim:
+                    res = (runners[0], -1)
+        if res is None:
+            res = orig(self, custom_op, runners, tuning_config, inputs, **kwargs)
+        try:
+            if _L17_LOG and "moe" in custom_op:
+                shp = tuple(tuple(t.shape) for t in inputs if hasattr(t, "shape"))[:6]
+                spec = tuning_config.dynamic_tensor_specs[0]
+                gb = spec.gen_tuning_buckets
+                gb = tuple(gb) if not callable(gb) else "callable"
+                m = inputs[spec.input_idx[0]].shape[spec.dim_idx[0]]
+                mb = spec.map_to_tuning_buckets(int(m))
+                k = (custom_op, shp, getattr(self, "is_tuning_mode", None), str(res[1]))
+                if k not in _L17_SEEN:
+                    _L17_SEEN.add(k)
+                    logger.info(
+                        "L17 CHOOSE %s tuning=%s in0=%s m=%d bucket=%s buckets=%s -> runner=%s tactic=%s",
+                        custom_op, getattr(self, "is_tuning_mode", None), shp[:3], m, mb,
+                        (gb if gb == "callable" else (gb[:3], gb[-3:], len(gb))),
+                        type(res[0]).__name__, res[1],
+                    )
+        except Exception as e:  # noqa: BLE001
+            logger.info("L17 CHOOSE hook error %r", e)
+        return res
+
+    fa.AutoTuner.choose_one = choose_one
+    logger.info("L17 choose_one hook on")
 
 
 def fused_experts_none_to_flashinfer_trtllm_fp8(
@@ -1078,7 +1149,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     else routing_method_type
                 ),
                 use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+                tune_max_num_tokens=_l17_tune(a_q.shape[0], "site2"),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
@@ -1142,7 +1213,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 ),
                 routing_method_type=routing_method_type,
                 use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+                tune_max_num_tokens=_l17_tune(a_q.shape[0], "site3"),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_moe
@@ -1326,7 +1397,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 routed_scaling_factor=None,
                 routing_method_type=RoutingMethodType.TopK.value,
                 activation_type=ActivationType.Situ.value,
-                tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+                tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site4"),
                 output=symm_output,
                 do_finalize=not defer_finalize,
                 enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
@@ -1377,7 +1448,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             norm_topk_prob=topk_output.topk_config.renormalize,
             local_expert_offset=quant_info.local_expert_offset,
             local_num_experts=quant_info.local_num_experts,
-            tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+            tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site5"),
             output=symm_output,
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
         )
@@ -1412,7 +1483,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         None,  # routed_scaling_factor
         1,  # routing_method_type, renormalize
         True,  # do finalize
-        tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+        tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site6"),
         output=symm_output,
         enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
     )[0]
@@ -1660,7 +1731,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     )
 
     # Fall back to routed path when topk was already materialized (e.g. sigmoid routing).
-    if not use_routed_topk and TopKOutputChecker.format_is_standard(topk_output):
+    if not use_routed_topk and (TopKOutputChecker.format_is_standard(topk_output)
+                                or TopKOutputChecker.format_is_packed(topk_output)):  # L47: owner-routed packed ids
         use_routed_topk = True
 
     # Deferred outputs keep the padded width, so padded weights always finalize.
@@ -1731,7 +1803,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             routing_method_type=1,  # Unused, but must be 1 to pass validation.
             do_finalize=not defer_finalize,
             activation_type=activation_type,
-            tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
+            tune_max_num_tokens=_l17_tune(hs_fp4.shape[0], "site7"),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         if not defer_finalize:
@@ -1785,7 +1857,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             ),
             do_finalize=not defer_finalize,
             activation_type=activation_type,
-            tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
+            tune_max_num_tokens=_l17_tune(hs_fp4.shape[0], "site8"),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         if not defer_finalize:
@@ -1950,7 +2022,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 ),
                 do_finalize=not defer_finalize,
                 enable_pdl=trtllm_moe_enable_pdl(hidden_states.shape[0]),
-                tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
+                tune_max_num_tokens=_l17_tune(hidden_states.shape[0], "site9"),
                 activation_type=activation_type,
             )
             if defer_finalize:
@@ -1978,7 +2050,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 local_num_experts=runner_config.num_local_experts,
                 routing_method_type=runner_config.routing_method_type,
                 routed_scaling_factor=runner_config.routed_scaling_factor,
-                tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
+                tune_max_num_tokens=_l17_tune(hidden_states.shape[0], "site10"),
                 activation_type=activation_type,
                 do_finalize=not defer_finalize,
             )

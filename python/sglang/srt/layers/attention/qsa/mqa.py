@@ -1776,7 +1776,7 @@ def _grouped4_verify_applies(
 
 @functools.lru_cache(maxsize=None)
 def _log_grouped4_once(kernel: str, rows: int, ctas_per_group: int) -> None:
-    logger.debug(
+    logger.info(
         "QSA decode scorer: %s rows=%d ctas_per_group=%d", kernel, rows, ctas_per_group
     )
 

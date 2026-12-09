@@ -23,6 +23,7 @@ if _FINALIZE_GATE_COLUMN_CHUNK not in (0,) + _FINALIZE_GATE_COLUMN_CHUNKS:
     )
 # The column-chunk grid covers the small-grid range only, unless raised.
 _FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS = envs.SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS.get()
+_FINALIZE_NO_PDL_MIN_TOKENS = envs.SGLANG_MOE_FINALIZE_NO_PDL_MIN_TOKENS.get()
 
 
 
@@ -500,7 +501,9 @@ if _Q38C_EXTEND_PATH:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            _FINALIZE_NO_PDL_MIN_TOKENS and guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS)
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (
@@ -587,7 +590,9 @@ else:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            _FINALIZE_NO_PDL_MIN_TOKENS and guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS)
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (

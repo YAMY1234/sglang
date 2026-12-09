@@ -1,6 +1,7 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
 import math
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -1822,6 +1823,24 @@ class _MixStreams:
         )[0]
 
 
+_L1B_HC = os.environ.get("SGLANG_Q38_L1B_INJECT_NORM", "0") == "1"
+_L42_SHARED_FOLD = os.environ.get("SGLANG_Q38_L42_SHARED_FOLD", "0") == "1"
+if os.environ.get("SGLANG_Q38_L42_LAMPORT", "0") == "1":  # L42 arm B: Lamport DP gather / RS
+    from l42_lamport import sgl as _l42_lamport
+
+    _l42_lamport.install()
+_L42_RSI = os.environ.get("SGLANG_Q38_L42_RS_INJECT", "0") == "1"  # arm C (needs LAMPORT + SHARED_FOLD)
+_L42_RSD = _L42_RSI and os.environ.get("SGLANG_Q38_L42_RS_FIN", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+_L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_L47_PACK", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
+if _L47_PACK:
+    from l47_pack import sgl47 as _l47
+
+    _l47.install()
+_L48_MID = os.environ.get("SGLANG_L48_MID", "0") == "1"  # L48: mid_rows in_proj / out_proj + early release of the up kernel
+if _L48_MID:
+    from sglang.kernels.ops.gemm.mid_rows import INPROJ_MAX_ROWS as _L48_INPROJ_MAX_ROWS
+
+
 @dataclass
 class _HCNorms:
     """Prepared norms for one layer invocation; never carried across PLE or PP.
@@ -2009,7 +2028,7 @@ class Qwen4ExpLayerExtensionMixin:
 
     @contextmanager
     def hc_norms(
-        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None
+        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None
     ):
         norms = _HCNorms(
             attn_input=normalized_input,
@@ -2019,9 +2038,24 @@ class Qwen4ExpLayerExtensionMixin:
             next_mix=next_mix if next_norm is not None else None,
         )
         # A prepared norm can only follow its residual without row movement.
+        # SGLANG_Q38_L1B_INJECT_NORM: under attention-DP with attn_tp 1 the a2a hands each rank back its own rows,
+        # so the residual rows do not move between a write-back and the next read.
+        l1b_ok = (
+            _L1B_HC
+            and rows is not None
+            and rows >= int(os.environ.get("SGLANG_Q38_L1B_MIN_ROWS", "129"))
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dp_size > 1
+            and not get_attn_tp_context().input_scattered
+            and (not get_moe_a2a_backend().is_none()
+                 # L42 A/B: a2a none (DP gather + RS) also returns this rank's rows in order.
+                 or os.environ.get("SGLANG_Q38_L42_L1B_ANY_A2A", "0") == "1")
+        )
         self._hc_norms = (
             norms
-            if get_parallel().attn_dp_size == 1
+            if l1b_ok
+            or get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
             and get_parallel().moe_ep_size == 1
             and not get_attn_tp_context().input_scattered
@@ -2052,6 +2086,8 @@ class Qwen4ExpLayerExtensionMixin:
             residual,
             normalized_input=self._hc_norms.attn_input if prepared else None,
             partials=self._hc_norms.attn_partials if prepared else None,
+            # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
+            release=_L48_MID and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS,
         )
 
     def _attn_combine(self, hidden_states, residuals):
@@ -2134,11 +2170,22 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
+        if _L42_RSI and _l42_lamport.pending_for(hidden_states):
+            # Arm C keeps the RS deferred only into the L42 shared-fold + L1B inject_norm route.
+            # Arm C keeps the RS deferred only into the L1B inject_norm route (combine_and_normalize with
+            # bf16 gate logits); with a pending shared combine, only into the L42 shared fold.
+            pend = self.mlp._q38_shared_pending if self._shared_out_on else None
+            part = residuals[2]
+            l1b = self._hc_norms is not None and part is not None and part.dim() == 2 and part.dtype == torch.bfloat16
+            fold = (_L42_SHARED_FOLD and pend[0].is_contiguous() and pend[1].is_contiguous()
+                    and pend[0].shape == pend[1].shape == hidden_states.shape) if pend is not None else True
+            if not (l1b and fold):
+                _l42_lamport.flush()
         if self._shared_out_on and self.mlp._q38_shared_pending is not None:
             hidden, shared = self.mlp._q38_shared_pending
             self.mlp._q38_shared_pending = None
             res, _, partials = residuals
-            if partials is not None:
+            if partials is not None and not (partials.dim() == 2 and partials.dtype == torch.bfloat16):
                 # _ffn_mix returns the native tuple unchanged: a non-None
                 # partial tensor is the native side-stream producer's result.
                 current = torch.cuda.current_stream()
@@ -2165,9 +2212,18 @@ class Qwen4ExpLayerExtensionMixin:
                 return shared_hc(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
                                  shared, hidden_states, res, partials, self.layer_id)
             # No native side partials: retain the native gate/add and HC path.
-            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
-            fused_gate_sigmoid_mul_add(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
-                                       shared, hidden_states)
+            if (_L42_SHARED_FOLD
+                and self._hc_norms is not None
+                and partials is not None and partials.dim() == 2 and partials.dtype == torch.bfloat16
+                and hidden.is_contiguous() and shared.is_contiguous()
+                and hidden.shape == shared.shape == hidden_states.shape):
+                # L42: the L1B inject_norm forms routed + sigmoid(hidden . w) * shared itself.
+                self.mlp_hyper_connection._l42_shared = (
+                    hidden, self.mlp.shared_expert_gate.weight.squeeze(), shared)
+            else:
+                from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+                fused_gate_sigmoid_mul_add(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
+                                           shared, hidden_states)
         if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         (
@@ -2221,7 +2277,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if (_L47_PACK and self._hc_norms is not None and isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
+                and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())):
+            _l47.arm(self.mlp)  # the prepare's DP gather becomes the packed gather
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        l47 = _l47.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -2239,13 +2299,36 @@ class Qwen4ExpLayerExtensionMixin:
             )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
+                # Arm D: take the runner's unfinalized output; the fused RS forms the finalize (+ gated
+                # shared partial) itself, else sgl materializes it before any reader of the placeholder.
+                stage = (
+                    _L42_RSD
+                    and self._hc_norms is not None
+                    and not ffn_exit.defer_moe_finalize
+                    and _l42_lamport.fin_rows_ok(hidden_states.shape[0])
+                    and self.mlp.supports_deferred_finalize
                 )
+                if l47 is not None:
+                    hidden_states = _l47.moe(self.mlp, hidden_states, l47)
+                    stage = True
+                else:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        defer_finalize=ffn_exit.defer_moe_finalize or stage,
+                    )
+                if stage:
+                    hidden_states = _l42_lamport.stage_fin(hidden_states)
             else:
                 hidden_states = self.mlp(hidden_states)
+        if _L42_RSI and self._hc_norms is not None:
+            _l42_lamport.arm_defer()  # arm C: this layer's RS may run fused into the next site's inject + norm
+            try:
+                return ffn_exit.finish(hidden_states)
+            finally:
+                _l42_lamport.disarm()
+                if _L42_RSD:
+                    _l42_lamport.finish_stage()  # a placeholder no RS took is materialized here
         return ffn_exit.finish(hidden_states)
 
 
@@ -2889,6 +2972,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     partials=gate_partials,
                     next_inject_weight=next_inject_weight,
                     next_mix=next_mix,
+                    rows=hidden_states.shape[0],
                 ) as norms,
             ):
                 hidden_states = layer(
@@ -3473,3 +3557,5 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 EntryClass = [Qwen4ExpForConditionalGeneration]
+if os.environ.get("SGLANG_Q38_L42_LAMPORT", "0") == "1":
+    _l42_lamport.wrap_forward(Qwen4ExpForConditionalGeneration)
