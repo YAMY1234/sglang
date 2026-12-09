@@ -3,7 +3,7 @@ from __future__ import annotations
 import heapq
 import logging
 import os
-from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, Optional, Sequence
 
 import torch
 
@@ -647,11 +647,16 @@ class FullComponent(TreeComponent):
 
             self.tree_core._update_evictable_leaf_sets(node)
 
+    #: LOAD takes ``adopted``: {pool name: per-token slots the linker already owns,
+    #: -1 to take} (the caller's ``adopt_slots``); this component reads its KV entry
+    adopts_linker_slots = True
+
     def build_external_linker_transfer(
         self,
         phase: LinkerTransferPhase,
         node: Optional[UnifiedTreeNode],
         keys: Optional[Sequence[str]],
+        adopted: Optional[Dict[str, Sequence[int]]] = None,
     ) -> Optional[PoolTransfer]:
         if phase == LinkerTransferPhase.OFFLOAD:
             if node is None or not node.hash_value:
@@ -674,12 +679,24 @@ class FullComponent(TreeComponent):
         if phase == LinkerTransferPhase.LOAD:
             storage, sub_pool = self.storage_and_sub_pool()
             num_tokens = len(keys) * self.cache.page_size
+            own = None
+            mine = adopted.get(PoolName.KV) if adopted else None
+            if mine is not None:  # (-1: a slot to take; else the linker's own, nothing read into it)
+                cpu = torch.as_tensor(mine, dtype=torch.int64)  # (masks on the host: no device sync)
+                take_at = torch.nonzero(cpu < 0).squeeze(1)
+                num_tokens = int(take_at.numel())
+                own = cpu.to(self.tree_core.device)
             shortfall = max(0, num_tokens - storage.available_units(sub_pool))
             if shortfall:
                 self.cache.evict(EvictParams(num_tokens=shortfall))
-            slots = storage.take_units(sub_pool, num_tokens)
+            slots = storage.take_units(sub_pool, num_tokens) if num_tokens else own
             if slots is None:
+                if own is not None:  # (the adopted slots are the request's now: back to the pool)
+                    storage.release_taken(sub_pool, cpu[cpu >= 0].to(own.device))
                 return None
+            if own is not None and num_tokens:
+                own[take_at.to(own.device)] = slots.to(torch.int64)
+                slots = own
 
             return PoolTransfer(
                 name=PoolName.KV,

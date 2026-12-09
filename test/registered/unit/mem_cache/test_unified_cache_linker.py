@@ -1798,6 +1798,29 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert self._enqueue(cache, req) is (case == "posted")
                 assert cache.linker.prefetch(req) is (case == "posted")
 
+    def test_a_linker_s_own_slots_are_loaded_without_taking_them(self):
+        """A linker that already owns slots for some of a prefetch's pages
+        (adopt_slots: a tier of the same pool) hands them to LOAD before any
+        slot is taken: the transfer names them where adopted, the pool gives
+        up only the rest, and a declined read gives every slot back."""
+        for case in ("posted", "declined"):
+            with self.subTest(case=case):
+                cache, backend, req, allocator = self._fixture()
+                own = allocator.alloc(2)  # (one page the linker holds)
+                backend.adopt_slots = lambda rid, pages: {
+                    "kv": own.tolist() + [-1] * (2 * pages - 2)
+                }
+                if case == "declined":
+                    backend.prefetch.side_effect = lambda transfers, *, rid: None
+                free = allocator.available_size()
+                assert self._enqueue(cache, req) is (case == "posted")
+                if case == "posted":
+                    (transfer,) = backend.prefetch.call_args.args[0]
+                    assert transfer.device_indices[:2].tolist() == own.tolist()
+                    assert allocator.available_size() == free - 4
+                else:
+                    assert allocator.available_size() == free + 2
+
     def test_review_abort_then_same_rid_new_attempt_does_not_free_a_running_reads_slots(
         self,
     ):

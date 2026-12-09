@@ -586,9 +586,17 @@ class UnifiedCacheLinkerWrapper:
         if not pages:
             return False
         try:
+            # A linker that owns slots for some of these pages (a tier of the
+            # same pool) hands them over here, before any slot is taken:
+            # {pool name: per-token slots, -1 where the pool takes one}.
+            adopt = getattr(self.cache_linker, "adopt_slots", None)
+            adopted = adopt(req.rid, pages) if adopt is not None else None
             for component in self._components:
+                kw = {}
+                if adopted is not None and getattr(component, "adopts_linker_slots", False):
+                    kw["adopted"] = adopted
                 transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOAD, None, hashes[:pages]
+                    LinkerTransferPhase.LOAD, None, hashes[:pages], **kw
                 )
                 if transfer is None:
                     break
