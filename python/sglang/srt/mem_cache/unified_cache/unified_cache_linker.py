@@ -204,6 +204,9 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    # False: the store takes no write-through offloads; the tree then offers it
+    # no BackupKV and keeps only the read path (lookup, load, prefetch).
+    accepts_write_through = True
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -397,7 +400,10 @@ class UnifiedCacheLinkerWrapper:
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
-        cache.write_through_threshold = 1
+        self.write_through = cache_linker.accepts_write_through
+        cache.tree_core.external_linker_write_through = self.write_through
+        if self.write_through:
+            cache.write_through_threshold = 1
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
@@ -1147,4 +1153,5 @@ class UnifiedCacheLinkerWrapper:
         self.cache_linker.close()
         self._clear_state()
         self.cache.tree_core.enable_external_cache_linker = False
+        self.cache.tree_core.external_linker_write_through = True
         self.cache.write_through_threshold = self.saved_write_through_threshold

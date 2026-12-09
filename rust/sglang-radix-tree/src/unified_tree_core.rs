@@ -667,6 +667,9 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) enable_storage: bool,
     /// Whether a direct device-to-external-cache linker is wired.
     pub(crate) enable_external_cache_linker: bool,
+    /// Whether that linker takes write-through offloads; when false the tree
+    /// keeps the linker's read path (hashes, stored marks) and offers no BackupKV.
+    pub(crate) external_linker_write_through: bool,
     /// Whether the cache wired a host SWA pool (HiCache).
     pub(crate) has_swa_host_pool: bool,
     /// Whether tree mutations emit BlockStored/BlockRemoved events.
@@ -1062,6 +1065,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             is_host_memory_buffer_only: false,
             enable_storage: false,
             enable_external_cache_linker: false,
+            external_linker_write_through: true,
             has_swa_host_pool: params.has_swa_host_pool,
             enable_kv_cache_events: params.enable_kv_cache_events,
             dynamo_kv_event_format: params.dynamo_kv_event_format,
@@ -1892,7 +1896,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node.hit_count += 1;
 
         if self.enable_external_cache_linker {
-            return Self::needs_external_linker_offload_(node)
+            return self.external_linker_write_through
+                && Self::needs_external_linker_offload_(node)
                 && node.hit_count >= self.write_through_threshold;
         }
 
@@ -3940,6 +3945,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     pub fn enable_external_cache_linker(&self) -> bool {
         self.enable_external_cache_linker
+    }
+
+    pub fn external_linker_write_through(&self) -> bool {
+        self.external_linker_write_through
+    }
+
+    /// Whether the external linker takes write-through offloads.
+    pub fn set_external_linker_write_through(&mut self, value: bool) {
+        self.external_linker_write_through = value;
     }
 
     pub fn write_back_coexist_reclaim_digest(&self) -> i64 {

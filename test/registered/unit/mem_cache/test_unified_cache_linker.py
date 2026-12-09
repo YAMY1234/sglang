@@ -1195,6 +1195,33 @@ class TestUnifiedCacheLinkerPythonBackend(
         cache.check_hicache_events()
         self.assertTrue(cache.tree_core.is_external_cache_stored(node))
 
+    def test_linker_without_write_through_keeps_hashes_and_gets_no_offload(self):
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        cache, allocator, req_pool = build_fixture(cfg)
+        threshold = cache.write_through_threshold
+        linker = _InMemoryUnifiedCacheLinker()
+        linker.accepts_write_through = False
+        linker.num_completed_offloads = MagicMock(return_value=0)
+        cache.init_cache_linker(linker)
+        self.assertTrue(cache.tree_core.enable_external_cache_linker)
+        self.assertFalse(cache.tree_core.external_linker_write_through)
+        self.assertEqual(cache.write_through_threshold, threshold)
+
+        tokens = list(range(1, 9))
+        for end in (4, 8, 8):
+            inserted = self._insert(cache, allocator, req_pool, tokens[:end])
+        cache.check_hicache_events()
+        self.assertEqual(linker.offload_calls, [])
+        linker.num_completed_offloads.assert_not_called()
+        # The read path keeps the page hashes.
+        node = inserted.last_device_node
+        self.assertEqual(len(cache.tree_core.get_hash_values(node)), 2)
+
+        cache.linker.close()
+        self.assertTrue(cache.tree_core.external_linker_write_through)
+        self.assertEqual(cache.write_through_threshold, threshold)
+
     def test_node_inside_skip_offload_prefix_is_marked_stored(self):
         cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
         self.cfg = cfg
@@ -2068,6 +2095,7 @@ def test_check_hicache_events_commits_common_rank_results():
     committed = []
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.linker = SimpleNamespace(
+        write_through=True,
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
@@ -2090,6 +2118,36 @@ def test_check_hicache_events_commits_common_rank_results():
     cache.check_hicache_events()
 
     assert committed == [[False]]
+
+
+def test_check_hicache_events_agrees_no_offloads_for_a_linker_without_write_through():
+    polled = []
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.linker = SimpleNamespace(
+        write_through=False,
+        num_completed_offloads=MagicMock(return_value=0),
+        check_prefetch_events=lambda: polled.append(True),
+    )
+    cache._all_reduce_attn_groups = MagicMock()
+
+    cache.check_hicache_events()
+
+    cache.linker.num_completed_offloads.assert_not_called()
+    cache._all_reduce_attn_groups.assert_not_called()
+    assert polled == [True]
+
+
+@pytest.mark.parametrize("accepts", [True, False])
+def test_wrapper_follows_the_linker_write_through_declaration(accepts):
+    linker = _FakeLinker()
+    linker.accepts_write_through = accepts
+    cache = _cache_for_wrapper()
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+
+    assert cache.tree_core.enable_external_cache_linker
+    assert cache.tree_core.external_linker_write_through is accepts
+    assert wrapper.write_through is accepts
+    assert cache.write_through_threshold == (1 if accepts else 256)
 
 
 @pytest.mark.parametrize("swa_stored", [True, False])

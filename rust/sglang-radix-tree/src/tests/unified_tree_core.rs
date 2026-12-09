@@ -3289,6 +3289,33 @@ fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
 }
 
 #[test]
+fn external_linker_without_write_through_keeps_hashes_and_offers_no_backup() {
+    for write_through in [true, false] {
+        let mut tc = core();
+        tc.set_enable_external_cache_linker(true).unwrap();
+        tc.set_external_linker_write_through(write_through);
+        tc.set_write_through_threshold(1);
+        let mut offered = 0;
+        for n in 1..=4 {
+            let key: Vec<i64> = (0..n).collect();
+            let result = tc.insert(&insert_params(&key, &key));
+            offered += result
+                .cache_actions
+                .iter()
+                .filter(|action| action.as_any().downcast_ref::<BackupKV>().is_some())
+                .count();
+            let leaf = tc
+                .arena
+                .resolve(result.last_device_node_id.unwrap())
+                .expect("live test node");
+            assert!(tc.arena.node(leaf).hash_value.is_some());
+        }
+        // Each insert walks the whole path: 1 + 2 + 3 + 4 offers with write-through.
+        assert_eq!(offered, if write_through { 10 } else { 0 });
+    }
+}
+
+#[test]
 fn backup_kv_action_stops_at_an_externally_stored_or_pending_ancestor() {
     let mut tc = core();
     tc.set_enable_external_cache_linker(true).unwrap();
