@@ -1896,6 +1896,9 @@ class Envs:
     # every rank with one device seed, in place of the full-logit gather, the compact sampler and the
     # verify broadcast.
     SGLANG_L41_RACE_TOP20 = EnvBool(False)
+    # TEP draft heads (topk 1): each rank's argmax key of its logits shard and one key exchange
+    # (SGLANG_PERFLL_VERIFY_* transport) in place of the full-logit all-gather, cast and argmax.
+    SGLANG_TD_DRAFT_SHARD_ARGMAX = EnvBool(False)
     # The TRT-LLM MHA multi-step draft graph's attention metadata: one page table for every
     # step, written once at the last step's length, and the other steps' sequence lengths in
     # one launch (the steps read the same values). No SWA, no unified pool.

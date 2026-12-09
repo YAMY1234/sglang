@@ -68,11 +68,14 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils.common import (
     is_cpu,
     is_npu,
     is_pin_memory_available,
+    print_info_once,
+    print_warning_once,
     use_intel_amx_backend,
 )
 
@@ -594,6 +597,16 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        # SGLANG_TD_DRAFT_SHARD_ARGMAX: the gather conditions of sharded_verify, for the draft head
+        self.td_draft_shard = (
+            envs.SGLANG_TD_DRAFT_SHARD_ARGMAX.get()
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not return_full_logits
+            and self.final_logit_softcapping is None
+        )
         self.head_shard = (
             _HEAD_SHARD
             and self.use_attn_tp_group
@@ -742,6 +755,16 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            draft_ids = self._td_draft_shard_ids(pruned_states, lm_head, logits_metadata)
+            if draft_ids is not None:
+                # the SGLANG_Q38_HEAD_SHARD k=1 contract: ids [#seq, 1], values stand in for split 0
+                return LogitsProcessorOutput(
+                    next_token_logits=torch.zeros_like(draft_ids, dtype=torch.float32),
+                    next_token_topk_ids=draft_ids,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
@@ -852,6 +875,56 @@ class LogitsProcessor(nn.Module):
                 and all(c == counts[0] for c in counts)
             )
         return k if equal else 0
+
+    def _td_draft_shard_ids(
+        self,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_TD_DRAFT_SHARD_ARGMAX: the draft argmax ids [#seq, 1] from the vocabulary shards
+        (exact, smaller id on ties), or None for the gathered path."""
+        if not self.td_draft_shard or not getattr(self, "_q38_is_draft_lm_head", False):
+            return None
+        mode = logits_metadata.forward_mode
+        spec = get_spec()
+        if (
+            not (mode.is_decode() or mode.is_draft_extend_v2())
+            or spec.speculative_eagle_topk != 1
+            or spec.speculative_use_rejection_sampling
+            or not isinstance(lm_head, VocabParallelEmbedding)
+            or lm_head.shard_indices.num_added_elements_padded != 0
+            or pruned_states.shape[0] == 0
+        ):
+            return None
+        from sglang.srt.speculative import sharded_verify
+
+        rows = pruned_states.shape[0]
+        capturing = torch.cuda.is_current_stream_capturing()
+        if (
+            capturing
+            and sharded_verify._LL_KEYS
+            and rows <= sharded_verify._LL_MAX_ROWS
+            and sharded_verify._ll_state is None
+        ):
+            # the LL buffer is built on an eager call; never inside a capture
+            print_warning_once(
+                f"SGLANG_TD_DRAFT_SHARD_ARGMAX: first call under a capture (mode {mode}, rows {rows}); gathered path"
+            )
+            return None
+        print_info_once(
+            f"SGLANG_TD_DRAFT_SHARD_ARGMAX: engaged mode={mode} rows={rows} capturing={capturing}"
+        )
+        indices = lm_head.shard_indices
+        shard = sharded_verify.VocabShard(
+            start=indices.org_vocab_start_index,
+            valid=indices.num_org_elements,
+            vocab_size=self.vocab_size,
+        )
+        logits = self._get_shard_logits(pruned_states, lm_head)
+        return sharded_verify.sharded_target_tokens(
+            logits, shard, get_parallel().tp_group
+        ).view(-1, 1)
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
