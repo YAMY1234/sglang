@@ -441,6 +441,21 @@ class _AttnPair:
             return [future.result() for future in futures]
 
 
+class _LandsAt(Future):
+    """A posted read that lands (True) at its first poll at or after ``at`` on
+    ``clock``, the fake perf_counter of TestLinkerDevicePrefetch._clock."""
+
+    def __init__(self, clock, at):
+        super().__init__()
+        self.clock, self.at = clock, at
+        self.set_running_or_notify_cancel()
+
+    def done(self):
+        if not super().done() and self.clock.now >= self.at:
+            self.set_result(True)
+        return super().done()
+
+
 class TestLinkerDevicePrefetch(CustomTestCase):
     def _fixture(
         self,
@@ -909,7 +924,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         return (
             {
                 seq: (rid, publish, reason)
-                for seq, (rid, _, publish, reason) in decided.items()
+                for seq, (rid, _, publish, reason, *_) in decided.items()
             },
             freed,
         )
@@ -945,9 +960,15 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     @contextmanager
     def _clock(self, now=1000.0):
         clock = SimpleNamespace(now=now)
+
+        def sleep(seconds):
+            clock.now += seconds
+
         with patch(
             "sglang.srt.mem_cache.unified_cache.unified_cache_linker.time",
-            SimpleNamespace(perf_counter=lambda: clock.now, time=lambda: clock.now),
+            SimpleNamespace(
+                perf_counter=lambda: clock.now, time=lambda: clock.now, sleep=sleep
+            ),
         ):
             yield clock
 
@@ -1937,6 +1958,153 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                     assert self._match(cache, req).device_prefix_len == 6
                     assert allocator.available_size() == 26
                     self._assert_balanced(cache, allocator)
+
+    @contextmanager
+    def _pp_rounds_seen(self):
+        """Each stage's rounds as they leave it: (stage, number, decided, votes)."""
+        seen, real = [], UnifiedCacheLinkerWrapper.pp_prefetch_round
+
+        def round_(linker, upstream, shutting_down):
+            out = real(linker, upstream, shutting_down)
+            number, decided, _, votes = out
+            seen.append((linker.cache.pp_rank, number, dict(decided), list(votes)))
+            return out
+
+        with patch.object(UnifiedCacheLinkerWrapper, "pp_prefetch_round", round_):
+            yield seen
+
+    def _pp_leader_stages(self, pp_size, failstop=True, lands_at=None, clock=None):
+        """Stages with pp_leader_admit on, each with its request's read posted;
+        the last stage's read is a _LandsAt(clock, lands_at) if given."""
+        stages = self._pp_stages(pp_size=pp_size)
+        for rank, (cache, backend, req, _) in enumerate(stages):
+            cache.linker.pp_leader_admit = True
+            cache.linker.pp_admit_failstop = failstop
+            if rank == pp_size - 1 and lands_at is not None:
+                backend.prefetch.side_effect = lambda transfers, *, rid: (
+                    backend.prefetch_futures.append(_LandsAt(clock, lands_at))
+                    or backend.prefetch_futures[-1]
+                )
+            self._enqueue(cache, req)
+            future = backend.prefetch_futures[-1]
+            if not future.running():
+                assert future.set_running_or_notify_cancel()
+        return stages
+
+    def test_pp_leader_admit_publishes_in_max_v_plus_1_and_e0_on_every_stage(self):
+        """L17 F1, pp_leader_admit (ATRIUM_SGL_PP_LEADER_ADMIT): stage 0 alone
+        fixes the admit round D = max(V + 1, E0) from its own read (E0: landed
+        on its attention group) and V, the iteration whose relay carried the
+        pin answer (``pp_answer_relayed``). No stage votes. Every stage applies
+        D's publish in its own iteration D; a stage whose read still runs waits
+        for it there (the fence, capped at its last round). PP2-4, async depth
+        0 and 1, on the real loop's cadence and release step."""
+        tick_s = 0.1
+        cases = (
+            # (case, V, stage 0 lands at tick, last stage lands at tick (None:
+            # during its fence in D), D)
+            ("all-landed-by-V+1", 2, 1, 1, 3),
+            ("stage0-late", 2, 6, 1, 6),
+            ("relay-late", 5, 1, 1, 6),
+            ("last-stage-in-the-fence", 2, 1, None, 3),
+        )
+        for (case, v, stage0_at, last_at, admit), pp_size, depth in product(
+            cases, (2, 3, 4), (0, 1)
+        ):
+            with self.subTest(case=case, pp_size=pp_size, depth=depth):
+                with self._clock(0.0) as clock:
+                    last = pp_size - 1
+                    fence_at = (admit + last + 0.3) * tick_s
+                    stages = self._pp_leader_stages(
+                        pp_size,
+                        lands_at=fence_at if last_at is None else None,
+                        clock=clock,
+                    )
+                    relay = SimpleNamespace(sent=False)
+                    stages[0][1].prefetch_futures[-1].pp_answer_relayed = (
+                        lambda: relay.sent
+                    )
+                    lands = {rank: 1 for rank in range(pp_size)}
+                    lands.update({0: stage0_at, last: last_at})
+
+                    def before(tick):
+                        clock.now = tick * tick_s
+                        for rank, at in lands.items():
+                            if tick == at:
+                                stages[rank][1].prefetch_futures[-1].set_result(True)
+
+                    def after(tick):
+                        relay.sent = relay.sent or tick == v
+
+                    with self._pp_rounds_seen() as seen:
+                        published = self._pp_staggered(
+                            stages, 16, before_tick=before, after_tick=after, depth=depth
+                        )
+                assert published == admit, (case, published)
+                applied = [
+                    [(n, decided) for s, n, decided, _ in seen if s == rank and decided]
+                    for rank in range(pp_size)
+                ]
+                assert len(applied[0]) == 1 and applied == [applied[0]] * pp_size
+                assert [votes for *_, votes in seen if votes] == []
+                linkers = [cache.linker for cache, *_ in stages]
+                assert [linker.pp_admit_fence_waits for linker in linkers] == [
+                    0
+                ] * last + [int(last_at is None)]
+                assert [linker.pp_leader_admits for linker in linkers] == [1] * pp_size
+                for cache, _, req, allocator in stages:
+                    assert self._match(cache, req).device_prefix_len == 6
+                    assert allocator.available_size() == 26
+                    assert not cache.linker.prefetches
+                    self._assert_balanced(cache, allocator)
+
+    def test_pp_leader_admit_fail_stops_a_stage_whose_read_is_not_landed_at_the_fence(
+        self,
+    ):
+        """L17 F1 with the experiment switch pp_admit_failstop
+        (ATRIUM_SGL_PP_ADMIT_FAILSTOP, never merged): a stage whose read is
+        refused, or still running at its cap, when D's publish reaches it stops
+        with a named error and counts it; stage 0 already published. Without
+        that switch leader admit refuses to run, since the retract and requeue
+        path is not in this build."""
+        for outcome in ("refused", "running"):
+            with self.subTest(outcome=outcome), self._clock(0.0) as clock:
+                stages = self._pp_leader_stages(2)
+                own = stages[0][1].prefetch_futures[-1]
+                own.pp_answer_relayed = lambda: True
+                own.set_result(True)
+                if outcome == "refused":
+                    stages[1][1].prefetch_futures[-1].set_result(False)
+
+                def before(tick):
+                    clock.now = tick * 0.1
+
+                with self.assertRaisesRegex(RuntimeError, "PP admit fence"):
+                    self._pp_staggered(stages, 4, before_tick=before)
+                assert stages[0][0].linker.pp_leader_admits == 1
+                assert stages[1][0].linker.pp_admit_failstops == 1
+        stages = self._pp_leader_stages(2, failstop=False)
+        with self.assertRaisesRegex(RuntimeError, "pp_admit_failstop"):
+            self._pp_round(stages)
+
+    def test_pp_leader_admit_discard_frees_slots_only_after_every_stage_stopped(self):
+        """L17 F3 precondition, pp_leader_admit on: a discard still goes out at
+        once and frees the slots on every stage only once every stage's read
+        stopped (the stopped votes of the failure path); a published read sends
+        no vote at all (the other test)."""
+        stages = self._pp_leader_stages(2)
+        stages[0][1].prefetch_futures[-1].set_result(False)
+        assert self._pp_round(stages) == ({0: ("prefetch", False, "refused")}, [])
+        assert self._pp_round(stages) == ({}, [])
+        for cache, _, _, allocator in stages:
+            assert allocator.available_size() == 26
+        stages[1][1].prefetch_futures[-1].set_result(False)
+        assert self._pp_round(stages) == ({}, [])
+        assert self._pp_round(stages) == ({}, [0])
+        for cache, _, req, allocator in stages:
+            assert allocator.available_size() == 32
+            assert not cache.linker.prefetches
+            self._assert_balanced(cache, allocator)
 
     def test_review_a_pp_stopped_vote_waits_for_all_attention_ranks_not_only_the_sender(
         self,

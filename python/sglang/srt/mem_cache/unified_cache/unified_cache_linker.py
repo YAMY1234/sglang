@@ -343,6 +343,11 @@ class UnifiedCacheLinkerWrapper:
     # The supervisor's SIGQUIT goes this long after its stall line, fixed: the
     # py-spy dump runs meanwhile and gets no more (the native watchdog: 5 s).
     PP_STALL_EXIT_DELAY_S = 10.0
+    # PP leader admit: a stage's fence polls its read this often, for at most
+    # its last round's period, and never longer than this (about one vote round
+    # trip without leader admit).
+    PP_ADMIT_FENCE_POLL_S = 50e-6
+    PP_ADMIT_FENCE_MAX_S = 0.5
     # PP prefill: the scheduler whose gracefully_exit the supervisor reads,
     # handed over by the PD prefill PP loop.
     pp_scheduler = None
@@ -400,6 +405,20 @@ class UnifiedCacheLinkerWrapper:
         self.prefetch_late_votes = 0
         # PP last stage: votes of rounds the release ring did not take yet.
         self.pp_held_votes: list[tuple[int, tuple]] = []
+        # PP leader admit, set by the store's install: stage 0 fixes the admit
+        # round alone and no stage votes on a read it publishes (_pp0_lead,
+        # _pp_fence). Until the retract path exists it runs only with
+        # pp_admit_failstop (an experiment switch, never merged): a stage whose
+        # read has not landed when stage 0's publish reaches it stops.
+        self.pp_leader_admit = False
+        self.pp_admit_failstop = False
+        self.pp_leader_admits = 0
+        self.pp_admit_fence_waits = 0
+        self.pp_admit_fence_us = 0
+        self.pp_admit_failstops = 0
+        # This stage's last round start and period (the fence's cap).
+        self.pp_round_t: Optional[float] = None
+        self.pp_round_s = 0.0
         # PP prefill: what the stall supervisor reads (see _pp_supervise): the
         # oldest prefetch out, as (created_t, seq, rid), and the shutdown flag
         # of the last round (pp_scheduler gives the live one).
@@ -656,7 +675,9 @@ class UnifiedCacheLinkerWrapper:
             # PP: a vote to stage 0, which alone decides (pp_prefetch_round).
             if state.cancel is None and not state.discard:
                 state.cancel = reason
-                if self.cache.pp_rank > 0:
+                # Leader admit: stage 0 ends the same prefetch in the same
+                # iteration (the stages run the same calls); no vote.
+                if self.cache.pp_rank > 0 and not self.pp_leader_admit:
                     self.pp_outbox.append(
                         (state.seq, state.ident, PP_VOTE_CANCEL, 0, 0)
                     )
@@ -787,13 +808,19 @@ class UnifiedCacheLinkerWrapper:
         also reads the live flag, through ``pp_scheduler``).
         """
         self.pp_shutting_down = shutting_down
+        if self.pp_leader_admit:
+            self._pp_lead_round_start()
         if upstream is None:
             self.pp_round += 1
-            upstream = (self.pp_round, *self._pp0_decide(), [])
+            decide = self._pp0_lead if self.pp_leader_admit else self._pp0_decide
+            upstream = (self.pp_round, *decide(), [])
         number, decided, freed, votes = upstream
         states = self._pp_states()
-        for seq, (rid, ident, publish, reason) in decided.items():
+        if self.pp_leader_admit and self.cache.pp_rank > 0:
+            self._pp_fence(states, decided)
+        for seq, (rid, ident, publish, reason, *_) in decided.items():
             if seq in states:
+                self.pp_leader_admits += publish and self.pp_leader_admit
                 self._pp_apply(seq, *states[seq], rid, ident, publish, reason)
         for seq in freed:
             if seq in states:
@@ -833,27 +860,7 @@ class UnifiedCacheLinkerWrapper:
 
     def _pp0_decide(self):
         states = self._pp_states()
-        for stage, (seq, ident, kind, landed, end) in self.pp_inbox:
-            if seq not in states:
-                self.prefetch_late_votes += 1  # freed, or dropped by a reset
-                continue
-            request, state = states[seq]
-            if ident != state.ident:
-                raise RuntimeError(
-                    f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, "
-                    f"try, key digest {state.ident[1:]}) on stage 0, {ident[1:]} "
-                    f"on stage {stage}"
-                )
-            if state.discard:
-                self.prefetch_late_votes += 1
-            vote = self.pp_stage_votes.setdefault(seq, {}).setdefault(
-                stage, [0, 0, 0, 0]
-            )
-            if kind == PP_VOTE_CANCEL:
-                vote[0] = 1
-            else:
-                vote[1:] = 1, landed, end
-        self.pp_inbox.clear()
+        self._pp_take_inbox(states)
         if not states:
             return {}, []
         now = time.perf_counter()
@@ -919,6 +926,148 @@ class UnifiedCacheLinkerWrapper:
                     freed.append(seq)
         return decided, freed
 
+    def _pp0_lead(self):
+        """Stage 0 under leader admit: decides each prefetch from its own read
+        and clock alone. It publishes once its read landed on every rank of its
+        attention group (E0) and the store's pin answer went out in an earlier
+        round's relay (V + 1), so every stage posted its read before this
+        round's decision reaches it; the decision carries this stage's prefix
+        end, which each stage checks at its fence. It discards for its own
+        reasons, as _pp0_decide does. Stages k >= 1 vote only on a discard,
+        once their read stopped: the slots go back once every stage's read
+        stopped."""
+        states = self._pp_states()
+        self._pp_take_inbox(states)
+        if not states:
+            return {}, []
+        now = time.perf_counter()
+        policy = self.cache.prefetch_stop_policy
+        order = sorted(states)
+        rows, reasons = [], []
+        for seq in order:
+            request, state = states[seq]
+            votes = self.pp_stage_votes.get(seq, {}).values()
+            own = self._read_state(state)
+            waited = state.wait_started is not None and (
+                policy == "best_effort"
+                or (policy == "timeout" and now - state.wait_started > state.timeout_s)
+            )
+            reason = (
+                ("miss" if state.miss else "declined")
+                if state.declined
+                else state.cancel
+                or ("refused" if own == "refused" else None)
+                or (policy if waited else None)
+            )
+            landed = own == "landed" and state.future.pp_answer_relayed()
+            all_stopped = (
+                own != "read_running"
+                and sum(vote[1] for vote in votes) == self.cache.pp_size - 1
+            )
+            rows.append([reason is None and not state.discard, landed, all_stopped])
+            reasons.append(reason)
+        agreed = torch.tensor(rows, dtype=torch.int)
+        self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+        decided, freed = {}, []
+        for seq, reason, (keep, landed, stopped) in zip(
+            order, reasons, agreed.tolist()
+        ):
+            request, state = states[seq]
+            if not state.discard:
+                if keep and not landed:
+                    continue
+                decided[seq] = (
+                    request.rid,
+                    state.ident,
+                    bool(keep),
+                    "landed" if keep else reason or "refused",
+                    len(state.key),
+                )
+            elif stopped:
+                self.pp_stage_votes.pop(seq, None)
+                freed.append(seq)
+        return decided, freed
+
+    def _pp_lead_round_start(self) -> None:
+        if not self.pp_admit_failstop:
+            raise RuntimeError(
+                "pp_leader_admit runs only with pp_admit_failstop in this build: "
+                "the retract and requeue path for a read that has not landed on a "
+                "stage at the admit round is not in it"
+            )
+        now = time.perf_counter()
+        if self.pp_round_t is not None:
+            self.pp_round_s = min(now - self.pp_round_t, self.PP_ADMIT_FENCE_MAX_S)
+        self.pp_round_t = now
+
+    def _pp_fence(self, states, decided) -> None:
+        """Stage k >= 1 under leader admit, before it applies the round's
+        decisions: each read stage 0 publishes must have landed here, the
+        prefix stage 0 read, on every rank of the attention group. A read still
+        running is waited for until this stage's last round period from now;
+        then it counts as not landed, and so does a read that ended otherwise.
+        With pp_admit_failstop that stops this stage."""
+        publish = [
+            (seq, states[seq][1], end)
+            for seq, (_, _, keep, _, end) in decided.items()
+            if keep and seq in states
+        ]
+        if not publish:
+            return
+        start = time.perf_counter()
+        deadline = start + self.pp_round_s
+        waits = 0
+        for _, state, _ in publish:
+            if state.future is not None and not state.future.done():
+                waits += 1
+                while not state.future.done() and time.perf_counter() < deadline:
+                    time.sleep(self.PP_ADMIT_FENCE_POLL_S)
+        if waits:
+            self.pp_admit_fence_waits += waits
+            self.pp_admit_fence_us += int((time.perf_counter() - start) * 1e6)
+        landed = torch.tensor(
+            [
+                [self._read_state(state) == "landed" and len(state.key) == end]
+                for _, state, end in publish
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
+        for (seq, state, end), (ok,) in zip(publish, landed.tolist()):
+            if not ok:
+                self.pp_admit_failstops += 1
+                raise RuntimeError(
+                    f"PP admit fence: prefetch {seq} of {states[seq][0].rid} has "
+                    f"not landed on stage {self.cache.pp_rank} (read "
+                    f"{self._read_state(state)}, prefix end {len(state.key)} here, "
+                    f"{end} on stage 0) in the round stage 0 admits it "
+                    "(pp_admit_failstop)"
+                )
+
+    def _pp_take_inbox(self, states) -> None:
+        """Stage 0: records the votes received since its last round."""
+        for stage, (seq, ident, kind, landed, end) in self.pp_inbox:
+            if seq not in states:
+                self.prefetch_late_votes += 1  # freed, or dropped by a reset
+                continue
+            request, state = states[seq]
+            if ident != state.ident:
+                raise RuntimeError(
+                    f"PP stages diverged: prefetch {seq} is {request.rid} (attempt, "
+                    f"try, key digest {state.ident[1:]}) on stage 0, {ident[1:]} "
+                    f"on stage {stage}"
+                )
+            if state.discard:
+                self.prefetch_late_votes += 1
+            vote = self.pp_stage_votes.setdefault(seq, {}).setdefault(
+                stage, [0, 0, 0, 0]
+            )
+            if kind == PP_VOTE_CANCEL:
+                vote[0] = 1
+            else:
+                vote[1:] = 1, landed, end
+        self.pp_inbox.clear()
+
     def _pp_apply(self, seq, request, state, rid, ident, publish, reason) -> None:
         if ident != state.ident:
             raise RuntimeError(
@@ -947,6 +1096,12 @@ class UnifiedCacheLinkerWrapper:
         votes, self.pp_outbox = self.pp_outbox, []
         states = self._pp_states()
         pending = [states[seq][1] for seq in sorted(states)]
+        if self.pp_leader_admit:
+            # Leader admit: every read is still polled each round (the store
+            # posts there), but only a discarded one votes.
+            pending = [
+                state for state in pending if self._read_state(state) and state.discard
+            ]
         pending = [state for state in pending if not state.voted_stop]
         if not pending:
             return votes
