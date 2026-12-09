@@ -849,8 +849,8 @@ class Envs:
     # along the vocab dimension (saves an all-reduce/all-gather in the embed
     # lookup at the cost of replicated embedding weights). Drives both the
     # target and every draft that shares its embedding (see
-    # get_embedding_tp_kwargs); they must stay in lock-step. Currently only
-    # applies to the Deepseek-V2 family (Deepseek V3.1, Kimi K2.5) + drafts.
+    # get_embedding_tp_kwargs); they must stay in lock-step. Applies to the
+    # Deepseek-V2 family (Deepseek V3.1, Kimi K2.5) and Qwen4Exp + their drafts.
     SGLANG_ENABLE_EMBED_REPLICATION = EnvBool(False)
 
     # ===================================================================

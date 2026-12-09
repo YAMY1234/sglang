@@ -67,7 +67,10 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    get_embedding_tp_kwargs,
+)
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -2868,11 +2871,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
+        # SGLANG_ENABLE_EMBED_REPLICATION: full table on every rank, no embedding all-reduce
+        # (the reduce only adds the other ranks' zero rows). The NextN draft builds here too.
         return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
+            **get_embedding_tp_kwargs(),
         )
 
     def __init__(
