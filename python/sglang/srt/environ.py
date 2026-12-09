@@ -1509,6 +1509,9 @@ class Envs:
     # JSON tuning file of pinned FlashInfer tactics, keyed by FlashInfer version
     # and op shape; see layers/moe/flashinfer_tactic_pins.py.
     SGLANG_FLASHINFER_TACTIC_PIN_FILE = EnvStr(None)
+    # TRT-LLM-gen MoE under EP: let the decode autotune also try the tiles sized
+    # for this rank's rows; see ep_tile_candidates in layers/moe/flashinfer_tactic_pins.py.
+    SGLANG_MOE_EP_TILE_CANDIDATES = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")

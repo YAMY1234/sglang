@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -337,6 +338,80 @@ class TestDecodeTactics(CustomTestCase):
                     None, lambda: events.append("tune"), run_lm_head=False
                 )
             self.assertEqual(events, ["enter", "tune", "pin", "save"])
+
+
+class TestEpTileCandidates(CustomTestCase):
+    """The decode autotune also gets the tactics FlashInfer lists for this rank's rows."""
+
+    class _Runner:
+        # Stands in for FlashInfer's MoERunner: tactics depend on hidden_states rows.
+        def __init__(self, local, total, shared=0):
+            self.num_local_experts, self.num_experts = local, total
+            self.num_fused_shared_experts = shared
+
+        def get_valid_tactics(self, inputs, profile):
+            rows = inputs[4].shape[0]
+            return [[64, 1], [128, 2]] if rows > 100 else [[64, 1], [16, 5], [32, 6]]
+
+    def _flashinfer(self, version):
+        return mock.patch.dict(
+            sys.modules,
+            {
+                "flashinfer": SimpleNamespace(__version__=version),
+                "flashinfer.fused_moe.backends.trtllm.sm100_runner": SimpleNamespace(
+                    MoERunner=self._Runner
+                ),
+            },
+        )
+
+    def test_adds_the_tactics_for_the_local_share_of_rows(self):
+        stock = self._Runner.get_valid_tactics
+        inputs = [None] * 4 + [torch.empty(576, 2)] + [None] * 5
+        with self._flashinfer("0.7.2"), pins_module.ep_tile_candidates():
+            ep8 = self._Runner(64, 512).get_valid_tactics(inputs, None)
+            no_ep = self._Runner(512, 512).get_valid_tactics(inputs, None)
+            shared = self._Runner(64, 512, shared=1).get_valid_tactics(inputs, None)
+        self.assertEqual(ep8, [[64, 1], [128, 2], [16, 5], [32, 6]])
+        self.assertEqual(no_ep, [[64, 1], [128, 2]])
+        self.assertEqual(shared, [[64, 1], [128, 2]])
+        self.assertIs(self._Runner.get_valid_tactics, stock)
+
+    def test_unknown_flashinfer_keeps_the_stock_tactics(self):
+        stock = self._Runner.get_valid_tactics
+        with self._flashinfer("0.8.0"), pins_module.ep_tile_candidates():
+            self.assertIs(self._Runner.get_valid_tactics, stock)
+
+    def test_switch_wraps_only_the_tuning_forward(self):
+        events = []
+
+        class _Context:
+            def __init__(self, name):
+                self.name = name
+
+            def __enter__(self):
+                events.append(f"enter {self.name}")
+
+            def __exit__(self, *exc):
+                events.append(f"exit {self.name}")
+
+        with mock.patch.object(
+            flashinfer_autotune, "flashinfer_autotune_context", lambda *a, **k: _Context("tune")
+        ), mock.patch.object(
+            pins_module, "ep_tile_candidates", lambda: _Context("tiles")
+        ), envs.SGLANG_FLASHINFER_TACTIC_PIN_FILE.override(None):
+            with envs.SGLANG_MOE_EP_TILE_CANDIDATES.override(False):
+                flashinfer_autotune.run_flashinfer_autotune_forward(
+                    None, lambda: events.append("forward"), run_lm_head=False
+                )
+            self.assertEqual(events, ["enter tune", "forward", "exit tune"])
+            events.clear()
+            with envs.SGLANG_MOE_EP_TILE_CANDIDATES.override(True):
+                flashinfer_autotune.run_flashinfer_autotune_forward(
+                    None, lambda: events.append("forward"), run_lm_head=False
+                )
+            self.assertEqual(
+                events, ["enter tune", "enter tiles", "forward", "exit tiles", "exit tune"]
+            )
 
 
 class TestPrefillAutotuneHook(CustomTestCase):

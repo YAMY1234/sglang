@@ -31,6 +31,7 @@ never keep a split-K tactic: those reduce in a different order.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -401,3 +402,50 @@ def pin_decode_moe_tactics() -> int:
         len(set(pins.decode) - {row[0] for row in rows}),
     )
     return pinned
+
+
+@contextlib.contextmanager
+def ep_tile_candidates():
+    """Let the tuner also try the tiles sized for this rank's share of the rows.
+
+    FlashInfer offers the tiles around num_tokens * top_k / num_local_experts rows
+    per expert. Under expert parallelism num_tokens counts every rank's tokens while
+    only num_local_experts / num_experts of their routes land here, so the estimate
+    is ep times too large and the small tiles are never tuned (64 of 512 experts:
+    tiles >= 64 at 576 tokens, >= 192 at 1280). This adds the tactics FlashInfer
+    lists for num_tokens * num_local_experts / num_experts tokens; the tuner still
+    measures and picks, and a tactic the launcher rejects is timed as a failure.
+    """
+    import flashinfer
+    from flashinfer.fused_moe.backends.trtllm.sm100_runner import MoERunner
+
+    if flashinfer.__version__ not in _SUPPORTED_FLASHINFER:
+        logger.warning(
+            "EP tile candidates not added: FlashInfer %s's runner inputs are not known",
+            flashinfer.__version__,
+        )
+        yield
+        return
+    stock = MoERunner.get_valid_tactics
+
+    def get_valid_tactics(self, inputs, profile):
+        tactics = stock(self, inputs, profile)
+        hidden_states = inputs[_HIDDEN_STATES_INPUT]
+        num_tokens = hidden_states.shape[0]
+        local_tokens = -(-num_tokens * self.num_local_experts // self.num_experts)
+        # Fused shared experts see every token, so the local-share estimate is wrong.
+        if self.num_fused_shared_experts or local_tokens >= num_tokens:
+            return tactics
+        scaled = list(inputs)
+        scaled[_HIDDEN_STATES_INPUT] = hidden_states[:local_tokens]
+        seen = {normalize_tactic(t) for t in tactics}
+        extra = [
+            t for t in stock(self, scaled, profile) if normalize_tactic(t) not in seen
+        ]
+        return list(tactics) + extra
+
+    MoERunner.get_valid_tactics = get_valid_tactics
+    try:
+        yield
+    finally:
+        MoERunner.get_valid_tactics = stock

@@ -383,7 +383,16 @@ def run_flashinfer_autotune_forward(
 ) -> None:
     """Run flashinfer autotune forward."""
     with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
-        forward_fn()
+        if envs.SGLANG_MOE_EP_TILE_CANDIDATES.get():
+            from sglang.srt.layers.moe.flashinfer_tactic_pins import (
+                ep_tile_candidates,
+            )
+
+            tiles = ep_tile_candidates()
+        else:
+            tiles = empty_context()
+        with tiles:
+            forward_fn()
         if envs.SGLANG_FLASHINFER_TACTIC_PIN_FILE.get():
             from sglang.srt.layers.moe.flashinfer_tactic_pins import (
                 pin_decode_moe_tactics,
