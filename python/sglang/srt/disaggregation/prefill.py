@@ -1621,13 +1621,22 @@ class SchedulerDisaggregationPrefillMixin:
         """PP: a request whose external KV load failed on this stage is
         concluded failed through the transfer consensus, so every stage releases
         it at the same release consensus (another stage's load may have landed
-        and its KV gone out); its aborted sender polls Failed until then."""
+        and its KV gone out); its failed sender polls Failed until then."""
         if get_parallel().pp_size == 1 or req.pending_bootstrap:
             return False
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
         self.clear_pending_chunk_send(req)
-        req.disagg_kv_sender.abort()
+        sender = req.disagg_kv_sender
+        if isinstance(sender, CommonKVSender):
+            # Decode waits for every stage's Success: fail the room there too,
+            # as a transfer error does.
+            sender.kv_mgr.conclude_failure(
+                bootstrap_room=sender.bootstrap_room,
+                failure_reason=req.finished_reason.message,
+            )
+        else:
+            sender.abort()
         move([req], self.prefill_launched_reqs, self.disagg_prefill_transfer_queue)
         return True
 
