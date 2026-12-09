@@ -332,7 +332,9 @@ class TestPostVerifyGraphs(CustomTestCase):
             )
             target_worker = SimpleNamespace(
                 forward_batch_generation=lambda **_: SimpleNamespace(
-                    logits_output=SimpleNamespace(next_token_logits=torch.zeros(7, 8))
+                    logits_output=SimpleNamespace(
+                        next_token_logits=torch.zeros(7, 8), next_token_topk_ids=None
+                    )
                 ),
                 model_runner=SimpleNamespace(
                     watermark_state=None,
