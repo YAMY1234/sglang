@@ -716,6 +716,10 @@ class SchedulerDisaggregationPrefillMixin:
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
             return
+        if req.publish_at_release:
+            # Published with its release, on every stage at the same consensus.
+            req.prefix_len = req.extend_end
+            return
 
         checkpoint_kv_cache(req, cache)
 

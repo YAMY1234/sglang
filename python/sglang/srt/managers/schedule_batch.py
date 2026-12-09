@@ -804,6 +804,9 @@ class Req(ReqDllmMixin):
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
+        # PP: its KV loaded here, but another stage's load may have failed, so
+        # it is published once the stages agree (the PD release), not at its result.
+        self.publish_at_release = False
         self.disagg_kv_sender: Optional[BaseKVSender] = None
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank

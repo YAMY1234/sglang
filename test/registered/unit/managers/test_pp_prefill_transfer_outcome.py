@@ -904,10 +904,16 @@ class TestPPOneStageLoadFailure(CustomTestCase):
                     [stage.sent for stage in self.stages], [relay, relay, last]
                 )
                 self.assertEqual(queued, [[0, 1, 2]] + [[]] * self.ROUNDS)
-                # Every stage publishes r at its result: s hits r's prompt from
-                # the next round on.
+                # r's KV loaded: every stage publishes it with its release, a
+                # round after its result, so s misses r's prompt in that round.
                 self.assertEqual(
-                    self.matched, [[len(PROMPT)] * self.PP] * (self.ROUNDS + 1)
+                    self.matched,
+                    [[0] * self.PP] + [[len(PROMPT)] * self.PP] * self.ROUNDS,
+                )
+                # That round s recomputes r's 4 tokens: it extends 6, not 2.
+                self.assertEqual(
+                    self.extends,
+                    [[(0, len(S))] * self.PP] + [[(4, 2)] * self.PP] * self.ROUNDS,
                 )
                 self.assertEqual(
                     [stage.tree_cache.published for stage in self.stages],

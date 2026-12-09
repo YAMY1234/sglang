@@ -4876,7 +4876,11 @@ class UnifiedRadixCache(BasePrefixCache):
         them."""
         if self.linker is None:
             return []
+        loaded_rids = set(self.linker.inflight_load_rids) if self.pp_size > 1 else ()
         failed_rids = set(self.linker.finish_loads())
+        for req in reqs:
+            if req.rid in loaded_rids and req.rid not in failed_rids:
+                req.publish_at_release = True
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
