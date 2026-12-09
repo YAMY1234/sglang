@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import random
+import time
 from collections import deque
 from contextlib import nullcontext
 from enum import Enum
@@ -47,6 +49,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+logger = logging.getLogger(__name__)
 
 #########################
 # Constants & Enums
@@ -245,16 +249,75 @@ def disagg_transfers_in_flight(scheduler):
 
 
 def _log_injected_failure(poller) -> bool:
-    import logging
-
-    logging.getLogger(__name__).warning("SGLANG_TEST_DISAGG_FAILURE_PROB injected KVPoll.Failed room=%s pid=%d", getattr(poller, "bootstrap_room", None), os.getpid())
+    logger.warning(
+        "SGLANG_TEST_DISAGG_FAILURE_PROB injected KVPoll.Failed room=%s pid=%d",
+        poller.bootstrap_room,
+        os.getpid(),
+    )
     return True
 
 
+class _RequestFailureInjector:
+    """Test only: fail every EVERY-th request seen after the gate file exists, at most MAX per process.
+
+    Decided once per bootstrap room, so a request's later polls keep its decision."""
+
+    def __init__(self):
+        self.seen = set()
+        self.failed = set()
+        self.gate_open = False
+        self.next_gate_check = 0.0
+
+    def _gate_is_open(self) -> bool:
+        if not self.gate_open:
+            gate = envs.SGLANG_TEST_DISAGG_FAILURE_GATE_FILE.get()
+            if gate:
+                now = time.monotonic()
+                if now < self.next_gate_check:
+                    return False
+                self.next_gate_check = now + 1.0
+                if not os.path.exists(gate):
+                    return False
+            self.gate_open = True
+        return True
+
+    def poll(self, pollers, every: int) -> List[int]:
+        if not self._gate_is_open():
+            return [int(poller.poll()) for poller in pollers]
+        limit = envs.SGLANG_TEST_DISAGG_FAILURE_MAX.get()
+        polls = []
+        for poller in pollers:
+            room = poller.bootstrap_room
+            if room not in self.seen:
+                self.seen.add(room)
+                if len(self.seen) % every == 0 and len(self.failed) < limit:
+                    self.failed.add(room)
+                    logger.warning(
+                        "SGLANG_TEST_DISAGG_FAILURE_EVERY injected KVPoll.Failed room=%s pid=%d n=%d/%d",
+                        room,
+                        os.getpid(),
+                        len(self.failed),
+                        limit,
+                    )
+            polls.append(
+                int(KVPoll.Failed) if room in self.failed else int(poller.poll())
+            )
+        return polls
+
+
+_request_failure_injector = _RequestFailureInjector()
+
+
 def _poll_with_failure_injection(pollers) -> List[int]:
+    if (every := envs.SGLANG_TEST_DISAGG_FAILURE_EVERY.get()) > 0:
+        return _request_failure_injector.poll(pollers, every)
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
-            int(KVPoll.Failed) if random.random() < failure_prob and _log_injected_failure(poller) else int(poller.poll())
+            (
+                int(KVPoll.Failed)
+                if random.random() < failure_prob and _log_injected_failure(poller)
+                else int(poller.poll())
+            )
             for poller in pollers
         ]
     return [int(poller.poll()) for poller in pollers]

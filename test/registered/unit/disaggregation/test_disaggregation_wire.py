@@ -2,6 +2,7 @@ import concurrent.futures
 import ctypes
 import dataclasses
 import os
+import tempfile
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -38,6 +39,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 )
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
@@ -1144,6 +1146,54 @@ class TestPollCollectives(CustomTestCase):
             result = poll_and_all_reduce([poller], object())
         self.assertEqual(result, [KVPoll.Failed])
         all_reduce.assert_not_called()
+
+    def test_request_failure_injection_every_max_and_gate(self):
+        """EVERY / MAX fail whole requests by bootstrap room, only once the gate file exists."""
+        pollers = [
+            Mock(bootstrap_room=room, poll=Mock(return_value=KVPoll.Transferring))
+            for room in range(1, 8)
+        ]
+        injector = disagg_utils._RequestFailureInjector()
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = os.path.join(tmp, "arm")
+            with (
+                patch.object(envs.SGLANG_TEST_DISAGG_FAILURE_EVERY, "get", return_value=2),
+                patch.object(envs.SGLANG_TEST_DISAGG_FAILURE_MAX, "get", return_value=2),
+                patch.object(
+                    envs.SGLANG_TEST_DISAGG_FAILURE_GATE_FILE, "get", return_value=gate
+                ),
+                patch.object(disagg_utils, "_request_failure_injector", injector),
+            ):
+                closed = disagg_utils._poll_with_failure_injection(pollers)
+                self.assertNotIn(int(KVPoll.Failed), closed)
+                self.assertEqual(injector.seen, set())
+
+                open(gate, "w").close()
+                injector.next_gate_check = 0.0
+                for _ in range(3):
+                    polls = disagg_utils._poll_with_failure_injection(pollers)
+                    failed = [
+                        p.bootstrap_room
+                        for p, s in zip(pollers, polls)
+                        if s == int(KVPoll.Failed)
+                    ]
+                    self.assertEqual(failed, [2, 4])
+                self.assertEqual(injector.failed, {2, 4})
+        for poller in pollers:
+            if poller.bootstrap_room in (2, 4):
+                self.assertEqual(poller.poll.call_count, 1)
+            else:
+                self.assertEqual(poller.poll.call_count, 4)
+
+    def test_request_failure_injection_off_by_default(self):
+        poller = Mock(bootstrap_room=1, poll=Mock(return_value=KVPoll.Success))
+        injector = disagg_utils._RequestFailureInjector()
+        with patch.object(disagg_utils, "_request_failure_injector", injector):
+            self.assertEqual(
+                disagg_utils._poll_with_failure_injection([poller]),
+                [int(KVPoll.Success)],
+            )
+        self.assertEqual(injector.seen, set())
 
 
 class TestCPReplicatedStateTransfer(unittest.TestCase):

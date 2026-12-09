@@ -423,6 +423,10 @@ class Envs:
     SGLANG_TEST_CRASH_AFTER_STREAM_OUTPUTS = EnvInt(0)
     SGLANG_TEST_REQUEST_TIME_STATS = EnvBool(False)
     SGLANG_TEST_DISAGG_FAILURE_PROB = EnvFloat(0.0)
+    # Per-request failure injection: every N-th request after the gate file exists, at most MAX per process
+    SGLANG_TEST_DISAGG_FAILURE_EVERY = EnvInt(0)
+    SGLANG_TEST_DISAGG_FAILURE_MAX = EnvInt(1)
+    SGLANG_TEST_DISAGG_FAILURE_GATE_FILE = EnvStr("")
     SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB = EnvFloat(0.0)
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
