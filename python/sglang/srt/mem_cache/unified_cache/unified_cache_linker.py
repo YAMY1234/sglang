@@ -287,7 +287,14 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
 
         cache.tree_core.enable_external_cache_linker = True
-        cache.write_through_threshold = 1
+        import os  # K31 rig switch (boot13): '1' sets a threshold no node reaches (pp0cut1 K31WT's 10**9)
+
+        if os.environ.get("SGLANG_K31_LINKER_WT_OFF", "0") == "1":
+            cache.write_through_threshold = 10**9
+            logger.info("K31 linker write-through: off, threshold %s", cache.write_through_threshold)
+        else:
+            cache.write_through_threshold = 1
+            logger.info("K31 linker write-through: on, threshold 1")
 
     def _lookup_transfers(self, hashes: list[str]) -> list[PoolTransfer]:
         transfers = []
