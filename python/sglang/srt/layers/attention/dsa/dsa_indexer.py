@@ -112,6 +112,19 @@ def _decline_fused(reason: str) -> None:
         logger.info("gfx950 fused DSA indexer declined this call: %s", reason)
 
 
+_DRAFT_EXTEND_NATIVE_LOGGED: set = set()
+
+
+def _log_draft_extend_native_once(next_n: int) -> None:
+    if next_n not in _DRAFT_EXTEND_NATIVE_LOGGED:
+        _DRAFT_EXTEND_NATIVE_LOGGED.add(next_n)
+        logger.info(
+            "DSA draft extend: DeepGEMM paged MQA logits score %d rows per "
+            "request as one request (native next_n)",
+            next_n,
+        )
+
+
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -1404,7 +1417,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(q_fp8.shape) == 3
         # attn_tp_size > 1 or MAX_LEN padding mode can leave padding in the
         # hidden states; q_offset is the real (unpadded) q length.
-        q_offset = sum(metadata.get_dsa_extend_len_cpu())
+        extend_lens = metadata.get_dsa_extend_len_cpu()
+        q_offset = sum(extend_lens)
 
         B = metadata.get_seqlens_int32().shape[0]
         next_n = q_offset // B if B > 0 else 0
@@ -1435,14 +1449,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 num_heads=self.n_heads,
             )
         ctx_2d = getattr(metadata, "paged_mqa_ctx_lens_2d", None)
+        native_draft_extend = (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            and envs.SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS.get()
+        )
         use_dg_native = (
             not use_cute_dsl
             and _is_cuda
-            and forward_batch.forward_mode.is_target_verify()
+            and (forward_batch.forward_mode.is_target_verify() or native_draft_extend)
             and next_n >= 2
             and ctx_2d is not None
             and ctx_2d.shape == (B, next_n)
         )
+        if use_dg_native and native_draft_extend:
+            _log_draft_extend_native_once(next_n)
 
         if use_dg_native:
             seqlens_32_2d = ctx_2d
@@ -1562,19 +1582,55 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 get_paged_mqa_logits_metadata_fn=resolve_paged_mqa_logits_metadata_fn(),
             )
         elif use_dg_native:
-            logits = deepgemm_paged_mqa_logits_native(
-                _chunked_fp8_paged_mqa_logits,
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                seqlens_32_2d,
-                block_tables,
-                schedule_metadata,
-                max_seq_len,
-                q_offset=q_offset,
-                B=B,
-                next_n=next_n,
-            )
+            use_cap8 = False
+            if (
+                envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get()
+                and dcp_size == 1
+                and getattr(metadata, "dcp_size", 1) == 1
+            ):
+                from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
+                    can_use_cutedsl_cap8,
+                    cutedsl_paged_mqa_logits_cap8,
+                )
+                from sglang.srt.runtime_context import get_platform
+
+                attn_metadata = metadata.attn_metadata
+                cap8_lengths = getattr(
+                    attn_metadata, "cap8_paged_mqa_context_lens", None
+                )
+                cap8_schedule = getattr(
+                    attn_metadata, "cap8_paged_mqa_schedule_metadata", None
+                )
+                use_cap8 = get_platform().is_sm100 and can_use_cutedsl_cap8(
+                    q_fp8, kv_cache_fp8, weights, cap8_lengths, cap8_schedule,
+                    block_tables, max_seq_len, B=B, next_n=next_n,
+                    q_offset=q_offset, extend_lens=extend_lens,
+                    graph_query_group_size=getattr(
+                        attn_metadata, "cap8_graph_query_group_size", None
+                    ),
+                )
+            if use_cap8:
+                if not getattr(self, "_cap8_logged", False):
+                    self._cap8_logged = True
+                    logger.info("DSA cap8 logits engaged: next_n=%d", next_n)
+                logits = cutedsl_paged_mqa_logits_cap8(
+                    q_fp8, kv_cache_fp8, weights, cap8_lengths, block_tables,
+                    cap8_schedule, max_seq_len, B=B, next_n=next_n,
+                )
+            else:
+                logits = deepgemm_paged_mqa_logits_native(
+                    _chunked_fp8_paged_mqa_logits,
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    seqlens_32_2d,
+                    block_tables,
+                    schedule_metadata,
+                    max_seq_len,
+                    q_offset=q_offset,
+                    B=B,
+                    next_n=next_n,
+                )
         else:
             logits = deepgemm_paged_mqa_logits_split(
                 _chunked_fp8_paged_mqa_logits,
