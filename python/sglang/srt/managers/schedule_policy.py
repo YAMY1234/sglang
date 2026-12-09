@@ -205,6 +205,13 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
+    def mark_admission_skipped(self, req: Req) -> None:
+        """A request admission skipped for a temporary prerequisite after its match.
+
+        Nothing to record: this policy has no bounded batch whose members a
+        skip would let the next batch through.
+        """
+
     def calc_priority(
         self,
         waiting: Iterable[Req],
