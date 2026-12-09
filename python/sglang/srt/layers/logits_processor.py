@@ -114,6 +114,9 @@ _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "3
 # SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard run while SGLANG_BF16_GEMM_PIN_FILE is set. The pins
 # serve the full-vocab head GEMM only; the shard replaces that GEMM. Off by default.
 _HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") == "1"
+# SGLANG_Q38_HEAD_SHARD_ONLY: "draft" or "verify" keeps the head shard on that LM head only (separate A/B arms
+# for the draft head and the verify head). Unset: both.
+_HEAD_SHARD_ONLY = os.environ.get("SGLANG_Q38_HEAD_SHARD_ONLY", "")
 _head_shard_peer = None
 
 
@@ -827,10 +830,10 @@ class LogitsProcessor(nn.Module):
             return 0
         mode = logits_metadata.forward_mode
         if getattr(self, "_q38_is_draft_lm_head", False):
-            if not (mode.is_decode() or mode.is_draft_extend_v2()):
+            if _HEAD_SHARD_ONLY == "verify" or not (mode.is_decode() or mode.is_draft_extend_v2()):
                 return 0
             k = 1
-        elif mode.is_target_verify():
+        elif mode.is_target_verify() and _HEAD_SHARD_ONLY != "draft":
             k = _HEAD_SHARD_K
         else:
             return 0
