@@ -792,6 +792,16 @@ class Envs:
     # Opt-in, PP prefill: PP0's prefetch stop verdicts ride the request relay
     # instead of a blocking PP0 -> PP1 -> ... send/recv chain.
     SGLANG_PREFETCH_VERDICT_RELAY = EnvBool(False)
+    # Opt-in, PP prefill (prefill_complete): the bootstrap poll sync of
+    # pop_bootstrapped_and_resolve_parked_pp. COUNT: its syncs, early returns
+    # and time in the sync per stage (the first two equal across stages).
+    # CHECK: PP0's round rides the sync and must equal the stage's own; a stage
+    # waiting PP_POLL_SYNC_WARN_S logs a warning. ALWAYS: no early return, so a
+    # stage whose lists differ fails the sync's rooms check instead of leaving
+    # the next stage waiting on it.
+    SGLANG_PP_POLL_SYNC_COUNT = EnvBool(False)
+    SGLANG_PP_POLL_SYNC_CHECK = EnvBool(False)
+    SGLANG_PP_POLL_SYNC_ALWAYS = EnvBool(False)
     # Override NVML Confidential Computing autodetection. None = autodetect.
     SGLANG_FORCE_CONFIDENTIAL_COMPUTE = EnvBool(None)
 

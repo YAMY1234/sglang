@@ -1,12 +1,16 @@
 """CPU coverage for continuous input polling and coordinated prefill completion."""
 
+import faulthandler
 import itertools
+import logging
 import multiprocessing
+import queue
 import tempfile
+import time
 import unittest
 from array import array
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -18,11 +22,15 @@ import torch.distributed as dist
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
 )
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
@@ -1599,6 +1607,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             finalize_bootstrap=self.finalize_bootstrap,
             kv_manager=self.kv_manager,
         )
+        PrefillBootstrapQueue.init_pp_poll_sync(self.disagg_prefill_bootstrap_queue)
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.scheduler_stage_metrics = None
@@ -2091,6 +2100,287 @@ class TestPPResultSend(CustomTestCase):
                 self._check_shared_prefix_sends(
                     pp_size, read_done_fastpath, parked=True
                 )
+
+
+class _PollSyncGroup:
+    """A real PP group for the bootstrap poll sync only; to the loop the stage
+    is a last stage, whose other stage-to-stage traffic is stubbed."""
+
+    is_first_rank = False
+    is_last_rank = True
+    cpu_group = None
+
+    def __init__(self, group):
+        self.send_object = group.send_object
+        self.recv_object = group.recv_object
+
+
+class _SyncedPPPrefillStage(_PPPrefillStage):
+    """_PPPrefillStage as stage ``rank`` of a pipeline run one process per
+    stage, with the real bootstrap poll sync between the stages over gloo
+    (pop_bootstrapped_and_resolve_parked_pp, pp_sync_polls). PP0's own poll of
+    the senders is a stand-in and every stage runs ``rounds`` loop rounds.
+    ``load_fails``: rids whose layer-wise external load does not land on this
+    stage, judged by the linker's own finish_loads, which reduces the verdict
+    over the stage's attention ranks only, not over the pipeline."""
+
+    def __init__(self, arrivals, rank, pp_group, rounds, load_fails=(), **kwargs):
+        super().__init__(arrivals, **kwargs)
+        self.pp_group = _PollSyncGroup(pp_group)
+        self.rounds = rounds
+        self.load_fails = set(load_fails)
+        bootstrap = self.disagg_prefill_bootstrap_queue
+        bootstrap.pp_rank, bootstrap.pp_size = rank, pp_group.world_size
+        self.req_to_metadata_buffer_idx_allocator = Mock()
+        self.request_retirer = Mock()
+        self.output_streamer = Mock()
+
+    def run(self):
+        def pp0_polls(pollers, *groups):
+            return [
+                KVPoll.WaitingForInput
+                if self.bootstrapped_at[poller.bootstrap_room] <= self.iteration
+                else KVPoll.Bootstrapping
+                for poller in pollers
+            ]
+
+        with patch("sglang.srt.disaggregation.utils._poll_prefill_pp0", pp0_polls):
+            try:
+                self.event_loop_pp_disagg_prefill()
+            except _StopLoop:
+                pass
+
+    def ingest_requests(self, stop_at_pause=False, take_relay_extras=None):
+        # The same rounds on every stage, as a server that never stops.
+        if self.iteration + 1 == self.rounds:
+            raise _StopLoop
+        self.iteration += 1
+        self.launched_earlier = self.forward_ct
+        self._engine_paused = self.iteration in self.paused
+        return []
+
+    def _admit(self, rid, input_ids):
+        req = super()._admit(rid, input_ids)
+        req.disagg_kv_sender.abort = req.disagg_kv_sender.clear = Mock()
+        return req
+
+    def run_batch(self, batch, pp_proxy_tensors=None):
+        result = super().run_batch(batch, pp_proxy_tensors)
+        # As Scheduler.run_batch with an external linker, after the forward.
+        rids = {req.rid for req in batch.reqs}
+        loads = SimpleNamespace(
+            inflight_load_rids=sorted(rids),
+            inflight_load_index=0,
+            cache_linker=SimpleNamespace(
+                finish_layer_wise_loading=lambda index: not rids & self.load_fails
+            ),
+            cache=self.tree_cache,
+            private_load_indices={},
+        )
+        linker = SimpleNamespace(
+            finish_loads=MethodType(UnifiedCacheLinkerWrapper.finish_loads, loads)
+        )
+        UnifiedRadixCache.finish_external_linker_loads(
+            SimpleNamespace(linker=linker), batch.reqs
+        )
+        return result
+
+
+class _QueueHandler(logging.Handler):
+    def __init__(self, rank, results):
+        super().__init__(logging.WARNING)
+        self.rank, self.results = rank, results
+
+    def emit(self, record):
+        self.results.put((self.rank, "warned", record.getMessage()))
+
+
+def _pp_poll_sync_worker(rank, rendezvous, switches, load_fails, results, release):
+    """One stage of TestPPPollSync's pipeline. Reports ("done", its counters),
+    ("raised", the error) or ("warned", a warning) on ``results``, then stays
+    up with its gloo connections open, as a live server's stage does, until
+    ``release``. The stages start their rounds together; one still in them 5 s
+    later dumps its stack to ``rendezvous``.<rank>."""
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=3,
+        timeout=timedelta(seconds=120),
+    )
+    pp_group = GroupCoordinator(
+        group_ranks=[[0, 1, 2]],
+        local_rank=rank,
+        torch_distributed_backend="gloo",
+        use_pynccl=False,
+        use_mscclpp=False,
+        use_custom_allreduce=False,
+        use_torch_symm_mem_all_reduce=False,
+        use_hpu_communicator=False,
+        use_xpu_communicator=False,
+        use_message_queue_broadcaster=False,
+        group_name="pp",
+    )
+    logging.getLogger("sglang.srt.disaggregation.prefill").addHandler(
+        _QueueHandler(rank, results)
+    )
+    topology = dict(
+        pp_size=3,
+        page_size=1,
+        disaggregation_mode="prefill",
+        disaggregation_transfer_backend="mooncake",
+        disaggregation_decode_allocation_policy="prefill_complete",
+    )
+    with ExitStack() as stack, open(f"{rendezvous}.{rank}", "w") as stacks:
+        for name in switches:
+            stack.enter_context(getattr(envs, name).override(True))
+        stack.enter_context(published_topology(**topology))
+        stack.enter_context(
+            patch("sglang.srt.disaggregation.prefill.PP_POLL_SYNC_WARN_S", 2.0)
+        )
+        # x arrives in round 0; its result is processed before its bootstrap
+        # completes in round 8, so the stages that keep it park it until then.
+        stage = _SyncedPPPrefillStage(
+            {0: ("x", list(range(1, 9)))},
+            rank,
+            pp_group,
+            rounds=12,
+            load_fails=load_fails.get(rank, ()),
+            chunk_tokens=16,
+            read_done_fastpath=False,
+            bootstrapped_at={"x": 8},
+        )
+        dist.barrier()
+        faulthandler.dump_traceback_later(5, file=stacks)
+        try:
+            stage.run()
+        except Exception as e:
+            results.put((rank, "raised", f"{type(e).__name__}: {e}"))
+        else:
+            bootstrap = stage.disagg_prefill_bootstrap_queue
+            counters = (
+                bootstrap.pp_poll_rounds,
+                bootstrap.pp_poll_syncs,
+                bootstrap.pp_poll_skips,
+            )
+            if bootstrap.pp_poll_syncs is not None:
+                assert bootstrap.pp_poll_sync_ns > 0
+            results.put((rank, "done", counters))
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        release.wait(120)
+
+
+class TestPPPollSync(CustomTestCase):
+    """The bootstrap poll sync of pop_bootstrapped_and_resolve_parked_pp across
+    three real stage processes, and its SGLANG_PP_POLL_SYNC_* switches."""
+
+    def _run(self, switches=(), load_fails=None):
+        """{rank: [(outcome, detail), ...]} of what the stages reported within
+        a quiet period after their last report, and the stack each stage still
+        blocked then dumped. Stage 1's layer-wise load of x fails when
+        ``load_fails`` is not given as {}: it retires x, PP0 and PP2 park it."""
+        load_fails = {1: ("x",)} if load_fails is None else load_fails
+        context = multiprocessing.get_context("spawn")
+        results, release = context.Queue(), context.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            rendezvous = str(Path(directory) / "rendezvous")
+            processes = [
+                context.Process(
+                    target=_pp_poll_sync_worker,
+                    args=(rank, rendezvous, switches, load_fails, results, release),
+                )
+                for rank in range(3)
+            ]
+            reports = {rank: [] for rank in range(3)}
+            try:
+                for process in processes:
+                    process.start()
+                deadline = time.monotonic() + 120
+                quiet = None
+                while time.monotonic() < deadline:
+                    finished = sum(
+                        any(o in ("done", "raised") for o, _ in reports[r])
+                        for r in reports
+                    )
+                    if finished == 3:
+                        break
+                    wait = 1 if quiet is None else max(0, quiet - time.monotonic())
+                    try:
+                        rank, outcome, detail = results.get(timeout=wait)
+                    except queue.Empty:
+                        if quiet is not None:
+                            break
+                        continue
+                    reports[rank].append((outcome, detail))
+                    quiet = time.monotonic() + 8
+                stacks = {
+                    rank: Path(f"{rendezvous}.{rank}").read_text() for rank in range(3)
+                }
+            finally:
+                release.set()
+                for process in processes:
+                    process.join(timeout=3)
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=5)
+        return reports, stacks
+
+    def test_a_stage_local_load_failure_leaves_the_next_stage_blocked_silently(self):
+        """Switches off: PP1 retires x and returns before the sync while PP0 and
+        PP2 sync on x parked; PP2 waits for PP1 in pp_sync_polls with nothing
+        reported anywhere (the hang this test is the positive control of)."""
+        reports, stacks = self._run()
+        self.assertEqual(reports[1][0][0], "done")
+        self.assertEqual(reports[2], [])
+        self.assertFalse([r for rs in reports.values() for r in rs if r[0] != "done"])
+        self.assertIn("recv_object", stacks[2])
+        self.assertIn("pp_sync_polls", stacks[2])
+
+    def test_always_sync_fails_the_diverged_stage_by_name(self):
+        """SGLANG_PP_POLL_SYNC_ALWAYS: PP1 syncs with its lists empty, so the
+        sync's rooms check fails it naming x, in the round PP0 first polls x."""
+        reports, _ = self._run(("SGLANG_PP_POLL_SYNC_ALWAYS",))
+        ((outcome, detail),) = reports[1]
+        self.assertEqual(outcome, "raised")
+        self.assertIn("PP stages disagree on polled requests", detail)
+        self.assertIn("'x'", detail)
+
+    def test_check_warns_from_the_waiting_stage(self):
+        """SGLANG_PP_POLL_SYNC_CHECK: PP2, left waiting by PP1, warns after
+        PP_POLL_SYNC_WARN_S, naming its round and its parked request."""
+        reports, _ = self._run(("SGLANG_PP_POLL_SYNC_CHECK",))
+        warnings = [d for o, d in reports[2] if o == "warned"]
+        self.assertTrue(warnings, reports)
+        self.assertIn("PP2 has waited", warnings[0])
+        self.assertIn("parked 1", warnings[0])
+
+    def test_switches_on_agree_in_step_without_a_divergence(self):
+        """All three switches on, no load failure: every stage runs every round
+        with the same counters (ALWAYS: no early return), and neither the
+        round check nor the rooms check nor the warning fires."""
+        reports, _ = self._run(
+            (
+                "SGLANG_PP_POLL_SYNC_COUNT",
+                "SGLANG_PP_POLL_SYNC_CHECK",
+                "SGLANG_PP_POLL_SYNC_ALWAYS",
+            ),
+            load_fails={},
+        )
+        self.assertEqual(
+            {rank: rs for rank, rs in reports.items()},
+            {rank: [("done", (12, 12, 0))] for rank in range(3)},
+        )
+
+    def test_counts_are_equal_across_stages_without_a_divergence(self):
+        """SGLANG_PP_POLL_SYNC_COUNT alone: the stages skip and sync alike."""
+        reports, _ = self._run(("SGLANG_PP_POLL_SYNC_COUNT",), load_fails={})
+        counters = {rank: rs for rank, rs in reports.items()}
+        self.assertEqual(len({str(rs) for rs in counters.values()}), 1, counters)
+        ((outcome, (rounds, syncs, skips)),) = counters[0]
+        self.assertEqual((outcome, rounds, syncs + skips), ("done", 12, 12))
+        self.assertGreater(syncs, 0)
+        self.assertGreater(skips, 0)
 
 
 if __name__ == "__main__":

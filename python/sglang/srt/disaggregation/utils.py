@@ -52,6 +52,10 @@ if TYPE_CHECKING:
 # Constants & Enums
 #########################
 
+# SGLANG_PP_POLL_SYNC_CHECK: a stage waiting this long in one bootstrap poll
+# sync logs a warning.
+PP_POLL_SYNC_WARN_S = 30.0
+
 
 def pp_sync_polls(
     polls: Optional[list],
@@ -134,12 +138,15 @@ def poll_and_all_reduce_prefill_pp_sections(
     pp_rank: int,
     pp_size: int,
     pp_poll_sync_work_list: List[torch.distributed.Work],
+    round_id: Optional[int] = None,
 ) -> List[List[int]]:
     """PP0's consensus polls, one list per section, in a single PP sync.
 
     Carrying each section's bootstrap rooms lets a stage whose sections differ
     from PP0's, in membership or order, fail instead of applying a poll to
-    another request.
+    another request. ``round_id`` (SGLANG_PP_POLL_SYNC_CHECK, else None): PP0's
+    rides along, so a stage that skipped the sync of an earlier round fails
+    instead of applying that round's polls.
     """
     rooms = [[poller.bootstrap_room for poller in section] for section in sections]
     payload = None
@@ -152,9 +159,16 @@ def poll_and_all_reduce_prefill_pp_sections(
             )
         )
         payload = [rooms, [[next(flat) for _ in section] for section in sections]]
-    pp0_rooms, polls = pp_sync_polls(
+        if round_id is not None:
+            payload.append(round_id)
+    pp0_rooms, polls, *pp0_round = pp_sync_polls(
         payload, pp_group, pp_rank, pp_size, pp_poll_sync_work_list
     )
+    if round_id is not None:
+        assert pp0_round == [round_id], (
+            f"PP stages are out of step in the bootstrap poll sync: PP0 sent "
+            f"round {pp0_round}, PP{pp_rank} is in round {round_id}"
+        )
     assert pp0_rooms == rooms, (
         f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
         f"PP{pp_rank} holds {rooms}"

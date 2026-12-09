@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 import time
 from array import array
 from collections import deque
@@ -47,6 +48,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    PP_POLL_SYNC_WARN_S,
     CustomizedInfoError,
     KVClassType,
     MetadataBuffers,
@@ -272,6 +274,7 @@ class PrefillBootstrapQueue:
         )
         self.transfer_backend = transfer_backend
         self.pp_poll_sync_work_list: List = []
+        self.init_pp_poll_sync()
         # Retraction recomputes whose room's previous request has not been
         # released yet; see add().
         self.room_waiters = IndexedReqList(
@@ -546,6 +549,27 @@ class PrefillBootstrapQueue:
         if not self.create_sender(req, num_kv_heads):
             return
         self.queue.join([req])
+
+    def init_pp_poll_sync(self) -> None:
+        """SGLANG_PP_POLL_SYNC_*, read by pop_bootstrapped_and_resolve_parked_pp;
+        the counters are None while SGLANG_PP_POLL_SYNC_COUNT is off."""
+        self.pp_poll_rounds = 0
+        self.pp_poll_syncs = self.pp_poll_skips = self.pp_poll_sync_ns = (
+            0 if envs.SGLANG_PP_POLL_SYNC_COUNT.get() else None
+        )
+        self.pp_poll_sync_check = envs.SGLANG_PP_POLL_SYNC_CHECK.get()
+        self.pp_poll_sync_always = envs.SGLANG_PP_POLL_SYNC_ALWAYS.get()
+        switches = [
+            env.name
+            for env in (
+                envs.SGLANG_PP_POLL_SYNC_COUNT,
+                envs.SGLANG_PP_POLL_SYNC_CHECK,
+                envs.SGLANG_PP_POLL_SYNC_ALWAYS,
+            )
+            if env.get()
+        ]
+        if switches:
+            logger.info("PP bootstrap poll sync: %s on", ", ".join(switches))
 
     def admit_room_waiters(self) -> None:
         """Enqueue the waiting recomputes whose rooms have been released."""
@@ -1708,6 +1732,7 @@ class SchedulerDisaggregationPrefillMixin:
         deadlocks the pipeline.
         """
         bootstrap_queue = self.disagg_prefill_bootstrap_queue
+        bootstrap_queue.pp_poll_rounds += 1
         # Before the poll sections are fixed: the queue must match on every stage.
         bootstrap_queue.admit_room_waiters()
         # A pending chunked_req resolves once parked: freeing it here would race
@@ -1720,8 +1745,42 @@ class SchedulerDisaggregationPrefillMixin:
         parked = [
             req for req in self.disagg_prefill_transfer_queue if req.pending_bootstrap
         ]
-        if not (bootstrap_queue.queue or waiting or parked):
+        # A stage that returns here while another syncs leaves the next stage
+        # waiting in the sync (SGLANG_PP_POLL_SYNC_ALWAYS: never returns here).
+        if not (
+            bootstrap_queue.queue
+            or waiting
+            or parked
+            or bootstrap_queue.pp_poll_sync_always
+        ):
+            if bootstrap_queue.pp_poll_skips is not None:
+                bootstrap_queue.pp_poll_skips += 1
             return []
+        counting = bootstrap_queue.pp_poll_syncs is not None
+        if counting:
+            bootstrap_queue.pp_poll_syncs += 1
+        check = bootstrap_queue.pp_poll_sync_check
+        if check:
+            # Off this stage's thread: the sync below blocks it.
+            waited = threading.Timer(
+                PP_POLL_SYNC_WARN_S,
+                logger.warning,
+                args=(
+                    "PP%d has waited %.0f s in the bootstrap poll sync of round %d "
+                    "(its bootstrap %d, waiting %d, parked %d): a stage that "
+                    "returned early in this round is not sending it",
+                    bootstrap_queue.pp_rank,
+                    PP_POLL_SYNC_WARN_S,
+                    bootstrap_queue.pp_poll_rounds,
+                    len(bootstrap_queue.queue),
+                    len(waiting),
+                    len(parked),
+                ),
+            )
+            waited.daemon = True
+            waited.start()
+        if counting:
+            t0 = time.perf_counter_ns()
         queued_polls, waiting_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
                 [
@@ -1734,8 +1793,13 @@ class SchedulerDisaggregationPrefillMixin:
                 bootstrap_queue.pp_rank,
                 bootstrap_queue.pp_size,
                 bootstrap_queue.pp_poll_sync_work_list,
+                bootstrap_queue.pp_poll_rounds if check else None,
             )
         )
+        if counting:
+            bootstrap_queue.pp_poll_sync_ns += time.perf_counter_ns() - t0
+        if check:
+            waited.cancel()
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
         bootstrapped = bootstrap_queue.pop_bootstrapped(polls=queued_polls)
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
