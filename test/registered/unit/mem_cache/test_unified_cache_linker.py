@@ -1799,45 +1799,51 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert cache.linker.prefetch(req) is (case == "posted")
 
     def test_a_linker_s_own_slots_are_loaded_without_taking_them(self):
-        """A linker that already owns slots for some of a prefetch's pages
-        (adopt_slots: a tier of the same pool) hands them to LOAD before any
-        slot is taken: the transfer names them where adopted, the pool gives
-        up only the rest, and a declined read gives every slot back."""
+        """A linker that parks slots for some of a prefetch's pages
+        (adopt_slots: a tier of the same pool) reserves them for LOAD before
+        any slot is taken: the transfer names them where adopted, the pool
+        gives up only the rest, and a declined read gives back only those."""
         for case in ("posted", "declined"):
             with self.subTest(case=case):
                 cache, backend, req, allocator = self._fixture()
                 own = allocator.alloc(2)  # (one page the linker holds)
-                backend.adopt_slots = lambda rid, pages: {
+                backend.adopt_slots = lambda rid, pages, token: {
                     "kv": own.tolist() + [-1] * (2 * pages - 2)
                 }
+                backend.adopt_end = MagicMock()
                 if case == "declined":
                     backend.prefetch.side_effect = lambda transfers, *, rid: None
                 free = allocator.available_size()
                 assert self._enqueue(cache, req) is (case == "posted")
+                assert backend.adopt_end.call_count == (case == "declined")
                 if case == "posted":
                     (transfer,) = backend.prefetch.call_args.args[0]
                     assert transfer.device_indices[:2].tolist() == own.tolist()
                     assert allocator.available_size() == free - 4
                 else:
-                    assert allocator.available_size() == free + 2
+                    assert allocator.available_size() == free
 
-    def test_every_exit_before_the_receipt_gives_the_linker_s_slots_back_once(
-        self,
-    ):
-        """Between an adopt and its registered receipt the adopted slots are
-        the wrapper's to give back: a LOAD whose eviction or take raises, or
-        whose take finds no room, returns them once. A registered receipt's
-        ABORT stays their only return (the own-slots test's declined case)."""
-        for case in ("evict-raises", "take-raises", "take-none"):
+    def test_an_adopted_load_ends_its_reservation_once_and_never_frees_it(self):
+        """Adopted slots are the linker's reservation, never SGLang's: every
+        end of a prefetch that adopted calls adopt_end once (True only when
+        published), and the pool gets back only the slots LOAD took: on a
+        declined read (ABORT) and on each exit before the receipt."""
+        cases = ("published", "declined", "evict-raises", "take-raises", "take-none")
+        for case in cases:
             with self.subTest(case=case):
                 cache, backend, req, allocator = self._fixture()
                 comps = cache.linker._components
                 full = next(c for c in comps if getattr(c, "adopts_linker_slots", 0))
                 storage = type(full.storage_and_sub_pool()[0])  # (one per call)
                 own = allocator.alloc(2)  # (one page the linker holds)
-                backend.adopt_slots = lambda rid, pages: {
-                    "kv": own.tolist() + [-1] * (2 * pages - 2)
-                }
+                backend.adopt_slots = MagicMock(
+                    side_effect=lambda rid, pages, token: {
+                        "kv": own.tolist() + [-1] * (2 * pages - 2)
+                    }
+                )
+                backend.adopt_end = MagicMock()
+                if case == "declined":
+                    backend.prefetch.side_effect = lambda transfers, *, rid: None
                 free = allocator.available_size()
                 with ExitStack() as stack:
                     on = lambda obj, name, **kw: stack.enter_context(
@@ -1848,11 +1854,153 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                         on(cache, "evict", side_effect=RuntimeError("evict failed"))
                     elif case == "take-raises":
                         on(storage, "take_units", side_effect=MemoryError("take"))
-                    else:
+                    elif case == "take-none":
                         on(storage, "take_units", return_value=None)
-                    assert self._enqueue(cache, req) is False
-                assert allocator.available_size() == free + 2
+                    assert self._enqueue(cache, req) is (case == "published")
+                if case == "published":
+                    backend.prefetch_futures[-1].set_result(True)
+                    cache.check_hicache_events()
+                    assert cache.check_prefetch_progress(req.cache_request_handle)
+                    assert allocator.available_size() == free - 4
+                else:
+                    assert allocator.available_size() == free
+                token = backend.adopt_slots.call_args.args[2]  # (its try's seq)
+                backend.adopt_end.assert_called_once_with(token, case == "published")
                 assert not cache.linker.prefetches
+
+    def test_pp_a_stage_that_cannot_follow_the_adopt_declines_and_no_reservation_stays(
+        self,
+    ):
+        """A stage whose page count differs from stage 0's adopt verdict
+        answers adopt_slots with False: it takes no slot and posts no load,
+        stage 0's round discards the group, and the stage that reserved ends
+        it once (adopt_end False) while its reserved slots stay the linker's."""
+        stages = self._pp_stages()
+        ends, frees = [], []
+        for rank, (cache, backend, req, allocator) in enumerate(stages):
+            own = allocator.alloc(2)  # (the same tier page on every stage)
+            if rank == 0:
+                backend.adopt_slots = MagicMock(
+                    side_effect=lambda rid, pages, token, own=own: {
+                        "kv": own.tolist() + [-1] * (2 * pages - 2)
+                    }
+                )
+            else:
+                backend.adopt_slots = MagicMock(return_value=False)
+            backend.adopt_end = MagicMock()
+            ends.append(backend.adopt_end)
+            frees.append(allocator.available_size())
+        posted = [self._enqueue(cache, req) for cache, _, req, _ in stages]
+        assert posted == [True, False]
+        assert stages[1][3].available_size() == frees[1]
+        stages[0][1].prefetch_futures[-1].set_result(True)
+        stages[0][0].check_hicache_events()
+        decided = {}
+        for _ in range(4):
+            decided.update(self._pp_round(stages)[0])
+        assert decided == {0: ("prefetch", False, "refused")}
+        for (cache, _, req, allocator), free in zip(stages, frees):
+            assert cache.check_prefetch_progress(req.cache_request_handle)
+            assert allocator.available_size() == free
+            assert not cache.linker.prefetches
+        ends[0].assert_called_once_with(stages[0][1].adopt_slots.call_args.args[2], False)
+        ends[1].assert_not_called()
+
+    def _pp_adopting(self, stages, decline=None):
+        """Every stage's linker adopts one tier page per try (``decline``: the
+        stages that answer False while ``decline`` is non-empty); returns each
+        stage's adopt_end mock."""
+        ends = []
+        for rank, (cache, backend, req, allocator) in enumerate(stages):
+            own = allocator.alloc(2)
+
+            def adopt(rid, pages, token, own=own, rank=rank):
+                if decline and rank in decline:
+                    return False
+                return {"kv": own.tolist() + [-1] * (2 * pages - 2)}
+
+            backend.adopt_slots = MagicMock(side_effect=adopt)
+            backend.adopt_end = MagicMock()
+            ends.append(backend.adopt_end)
+        return ends
+
+    def test_pp_a_late_end_of_a_released_try_never_touches_its_retry(self):
+        """design-pp-adopt-r2.md A2/A5 (frev F2): try 1 adopts, is released and
+        its read keeps running; the same rid's next attempt adopts under a new
+        token and publishes. Each token ends once: try 1's at the round that
+        decides it, the retry's at its publish; try 1's read stopping later,
+        before or after the retry's publish, ends nothing more."""
+        for late_first in (True, False):
+            with self.subTest(late_first=late_first):
+                stages = self._pp_stages()
+                ends = self._pp_adopting(stages)
+                for cache, backend, req, _ in stages:
+                    self._enqueue(cache, req)
+                    assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
+                    cache.linker.release_request(req.cache_request_handle)
+                retries = [
+                    self._request("prefetch", start=101, attempt=1) for _ in stages
+                ]
+                for (cache, backend, _, _), retry in zip(stages, retries):
+                    self._enqueue(cache, retry)
+                    backend.prefetch_futures[-1].set_result(True)
+                tokens = [
+                    [c.args[2] for c in b.adopt_slots.call_args_list]
+                    for _, b, _, _ in stages
+                ]
+                assert all(t == tokens[0] for t in tokens) and len(set(tokens[0])) == 2
+                t1, t2 = tokens[0]
+                if late_first:
+                    for _, backend, _, _ in stages:
+                        backend.prefetch_futures[0].set_result(True)
+                assert self._pp_round(stages)[0] == {0: ("prefetch", False, "released")}
+                for end in ends:
+                    end.assert_called_once_with(t1, False)
+                assert self._pp_round(stages)[0] == {1: ("prefetch", True, "landed")}
+                if not late_first:
+                    for _, backend, _, _ in stages:
+                        backend.prefetch_futures[0].set_result(True)
+                for _ in range(3):
+                    self._pp_round(stages)
+                for end in ends:
+                    assert end.call_args_list == [call(t1, False), call(t2, True)]
+                for (cache, _, _, _), retry in zip(stages, retries):
+                    assert self._match(cache, retry).device_prefix_len == 6
+                    assert not cache.linker.prefetches and not cache.linker.pp_replaced
+
+    def test_pp_a_retry_on_the_same_handle_after_a_discard_adopts_under_a_new_token(
+        self,
+    ):
+        """Stage 1 declines try 1, so stage 0's round discards it and stage 0
+        ends that token once. A later offer of the same request (same rid,
+        same handle) adopts again on every stage under the next seq, and its
+        publish ends that token alone."""
+        stages = self._pp_stages()
+        decline = {1}
+        ends = self._pp_adopting(stages, decline)
+        assert [self._enqueue(c, r) for c, _, r, _ in stages] == [True, False]
+        t1 = stages[0][1].adopt_slots.call_args.args[2]
+        stages[0][1].prefetch_futures[-1].set_result(True)
+        decided = {}
+        for _ in range(4):
+            decided.update(self._pp_round(stages)[0])
+        assert decided == {t1: ("prefetch", False, "refused")}
+        ends[0].assert_called_once_with(t1, False)
+        ends[1].assert_not_called()
+        decline.clear()
+        assert [c.linker.prefetch(r) for c, _, r, _ in stages] == [True, True]
+        t2 = stages[0][1].adopt_slots.call_args.args[2]
+        assert t2 != t1 and stages[1][1].adopt_slots.call_args.args[2] == t2
+        for _, backend, _, _ in stages:
+            backend.prefetch_futures[-1].set_result(True)
+        decided = {}
+        for _ in range(4):
+            decided.update(self._pp_round(stages)[0])
+        assert decided == {t2: ("prefetch", True, "landed")}
+        assert ends[0].call_args_list == [call(t1, False), call(t2, True)]
+        ends[1].assert_called_once_with(t2, True)
+        for cache, _, req, _ in stages:
+            assert self._match(cache, req).device_prefix_len == 6
 
     def test_review_abort_then_same_rid_new_attempt_does_not_free_a_running_reads_slots(
         self,
@@ -2325,6 +2473,90 @@ class TestPPStallSupervisor(CustomTestCase):
         assert result["signal"] == signal.SIGQUIT
         assert 1.0 < result["waited"] < 10 and result["private"]
         assert any(_PP_SUPERVISOR_STALL.search(line) for line in result["lines"])
+
+
+def _pp_stage_adopt_on_gloo(rank, init_file, out):
+    """One PP stage in its own process; the round's consensus and the release
+    ring cross real gloo. Try 1: stage 1 cannot follow stage 0's adopt and
+    declines, so the group is refused. Try 2, the same request: both adopt
+    and publish. Writes this stage's adopt_end calls and its free slots."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    threading.Timer(60, os._exit, (3,)).start()  # (a lost message: fail, not hang)
+    test = TestLinkerDevicePrefetch()
+    cache, backend, req, allocator = test._fixture(pp_rank=rank, pp_size=2)
+    test._pp_scheduler(cache)
+    own, decline = allocator.alloc(2), [rank == 1]
+    backend.adopt_slots = lambda rid, pages, token: (
+        False if decline[0] else {"kv": own.tolist() + [-1] * (2 * pages - 2)}
+    )
+    backend.adopt_end = MagicMock()
+    free = allocator.available_size()
+
+    def rounds(n):
+        sched = cache.scheduler
+        for _ in range(n):
+            box = [None]
+            if rank == 1:
+                torch.distributed.recv_object_list(box, src=0)
+            sched._pp_recv_pyobj_from_prev_stage = lambda c=box[0]: c
+            mine = SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(sched)
+            torch.distributed.send_object_list([mine], dst=1 - rank)
+            if rank == 0:
+                torch.distributed.recv_object_list(box, src=1)
+                mine = box[0]
+            SchedulerPPMixin._pp_take_linker_votes(sched, mine)
+
+    posted = [test._enqueue(cache, req)]
+    if rank == 0:
+        backend.prefetch_futures[-1].set_result(True)
+    rounds(4)
+    decline[0] = False
+    posted.append(cache.linker.prefetch(req))
+    backend.prefetch_futures[-1].set_result(True)
+    rounds(4)
+    with open(f"{out}.{rank}", "w") as f:
+        json.dump(
+            dict(
+                posted=posted,
+                ends=[list(c.args) for c in backend.adopt_end.call_args_list],
+                free=allocator.available_size() - free,
+                left=len(cache.linker.prefetches) + len(cache.linker.pp_replaced),
+                prefix=test._match(cache, req).device_prefix_len,
+            ),
+            f,
+        )
+    torch.distributed.barrier()
+    os._exit(0)
+
+
+class TestPPAdoptOnGloo(CustomTestCase):
+    def test_a_refused_adopt_and_its_retry_end_each_token_once_across_processes(
+        self,
+    ):
+        """design-pp-adopt-r2.md A6 with real processes: stage 0 ends try 1's
+        reservation once (unused) at the refusal, stage 1 never reserved it;
+        try 2 commits once on both; no stage keeps a prefetch, and each holds
+        the same slots as before (try 1's taken slots went back, try 2's are
+        the published prefix's)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            torch.multiprocessing.spawn(
+                _pp_stage_adopt_on_gloo,
+                args=(os.path.join(tmp, "init"), out),
+                nprocs=2,
+            )
+            got = []
+            for rank in (0, 1):
+                with open(f"{out}.{rank}") as f:
+                    got.append(json.load(f))
+        assert [g["posted"] for g in got] == [[True, True], [False, True]]
+        assert got[0]["ends"] == [[0, False], [1, True]]
+        assert got[1]["ends"] == [[1, True]]
+        assert [g["left"] for g in got] == [0, 0]
+        assert got[0]["free"] == got[1]["free"]
+        assert [g["prefix"] for g in got] == [6, 6]
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):

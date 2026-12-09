@@ -25,6 +25,7 @@ Prefetch publishes complete KV before admission and recomputes failed reads.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -322,6 +323,10 @@ class _ExternalCachePrefetch:
     # Stage 0 wall-clock trace: first blocked admission poll, own read stopped.
     blocked_t: float | None = None
     read_done_t: float | None = None
+    # The adopting linker's reservation for this try (its seq), until its one
+    # adopt_end; the KV slots it reserved, which ABORT must not free.
+    reserved_token: Optional[int] = None
+    reserved_mask: Optional[torch.Tensor] = None
 
     def mark_read_done(self, _future: Future) -> None:
         self.read_done_t = time.time()
@@ -589,17 +594,22 @@ class UnifiedCacheLinkerWrapper:
             (c for c in self._components if getattr(c, "adopts_linker_slots", False)),
             None,
         )
-        adopted = None
         try:
-            # A linker that owns slots for some of these pages (a tier of the
-            # same pool) hands them over here, before any slot is taken:
-            # {pool name: per-token slots, -1 where the pool takes one}. They
-            # are this call's to give back until a registered receipt holds them.
+            # A linker that parks pages of this pool reserves those it can
+            # adopt, under this try's token, before any slot is taken:
+            # {pool name: per-token slots, -1 where the pool takes one}; False:
+            # this rank cannot follow the plan (it declines). They stay the
+            # linker's until this try's one adopt_end (commit on publish only).
             adopt = getattr(self.cache_linker, "adopt_slots", None) if adopter else None
-            adopted = adopt(req.rid, pages) if adopt is not None else None
-            for component in self._components:
+            adopted = adopt(req.rid, pages, state.seq) if adopt is not None else None
+            if adopted:
+                state.reserved_token = state.seq
+                kv = adopted.get(PoolName.KV)
+                if kv is not None:
+                    state.reserved_mask = torch.as_tensor(kv, dtype=torch.int64) >= 0
+            for component in self._components if adopted is not False else ():
                 kw = {}
-                if adopted is not None and component is adopter:
+                if adopted and component is adopter:
                     kw["adopted"] = adopted
                 transfer = component.build_external_linker_transfer(
                     LinkerTransferPhase.LOAD, None, hashes[:pages], **kw
@@ -607,8 +617,6 @@ class UnifiedCacheLinkerWrapper:
                 if transfer is None:
                     break
                 state.component_transfers.append((component, transfer))
-                if kw:
-                    adopted = None  # (its receipt's ABORT gives them back now)
             if len(state.component_transfers) == len(self._components):
                 state.future = self.cache_linker.prefetch(
                     [t for _, t in state.component_transfers], rid=req.rid
@@ -617,8 +625,8 @@ class UnifiedCacheLinkerWrapper:
                     state.future.add_done_callback(state.mark_read_done)
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
-        if adopted is not None:  # (a LOAD at or before the adopter raised or declined)
-            adopter.release_linker_slots(adopted)
+        if state.future is None:  # (no receipt: the reservation ends now)
+            self._end_reservation(state, False)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         if not accepted.item():
@@ -682,6 +690,7 @@ class UnifiedCacheLinkerWrapper:
             if not state.discard:
                 self._trace_end(request, state, "discarded", reason)
             state.discard = True
+            self._end_reservation(state, False)
         if state.future is not None:
             state.future.cancel()
 
@@ -949,8 +958,16 @@ class UnifiedCacheLinkerWrapper:
             return
         self._trace_end(request, state, "discarded", reason)
         state.discard = True
+        # Every stage, in the round's order: reserved slots are never written
+        # by the read, so the retry of this rid may reserve them now.
+        self._end_reservation(state, False)
         if state.future is not None:
             state.future.cancel()
+
+    def _end_reservation(self, state, used: bool) -> None:
+        token, state.reserved_token = state.reserved_token, None
+        if token is not None:
+            self.cache_linker.adopt_end(token, used)
 
     def _pp_finish(self, seq, request, state, *, publish: bool) -> None:
         if self.prefetches.get(request) is state:
@@ -1083,10 +1100,12 @@ class UnifiedCacheLinkerWrapper:
         end = len(state.key)
         try:
             if not publish:
+                self._end_reservation(state, False)
                 self._update_load(
-                    ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
+                    ExternalLinkerLoadPhase.ABORT, None, self._taken(state), end
                 )
                 return
+            self._end_reservation(state, True)  # (before insert may free them)
             by_pool = {t.name: t for _, t in state.component_transfers}
             storage = self.cache.kv_storage()
             full = by_pool[PoolName.KV].device_indices
@@ -1132,6 +1151,21 @@ class UnifiedCacheLinkerWrapper:
                 self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    @staticmethod
+    def _taken(state) -> list[tuple[TreeComponent, PoolTransfer]]:
+        """The transfers, with the KV slots this try reserved cut out."""
+        mask = state.reserved_mask
+        if mask is None:
+            return state.component_transfers
+        out = []
+        for component, t in state.component_transfers:
+            if t.name == PoolName.KV and len(t.device_indices) == len(mask):
+                at = torch.nonzero(~mask).squeeze(1)  # (host mask: no device sync)
+                idx = t.device_indices.index_select(0, at.to(t.device_indices.device))
+                t = dataclasses.replace(t, device_indices=idx)
+            out.append((component, t))
+        return out
 
     def _sync_restorable_prefix(
         self, restorable: list[int], *, num_pages: int, device_hit_pages: int
