@@ -42,6 +42,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.hyperconnection import (
+    _AF_ARFOLD,
     _HC_AR_COMBINE_NORM,
     GatedResidual,
     GroupedGemmaRMSNorm,
@@ -1952,6 +1953,7 @@ class Qwen4ExpLayerExtensionMixin:
         self._ple_forward_batch = None
         self._ple_batch = None
         self._hc_norms = None
+        self._af_moe_pending = None
 
         # The gated reads normalize the streams themselves, so these layers
         # have neither of the norms their base class builds.
@@ -2001,7 +2003,7 @@ class Qwen4ExpLayerExtensionMixin:
             ffn_combine=self._ffn_combine,
             # The PLE embedding is computed for every row.
             attn_reads_every_row=_has_ple(layer_id, config),
-            **self._combines_owing_sum(),
+            **self._combines_owing_sum(config),
         )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
@@ -2122,10 +2124,21 @@ class Qwen4ExpLayerExtensionMixin:
         )
         return hidden_states
 
-    def _combines_owing_sum(self) -> dict:
-        """SGLANG_HC_AR_COMBINE_NORM: write-backs that complete their input's
-        TP all-reduce themselves; none otherwise, which keeps the stages stock."""
+    def _combines_owing_sum(self, config) -> dict:
+        """SGLANG_AF_ARFOLD / SGLANG_HC_AR_COMBINE_NORM: write-backs that complete
+        their input's TP all-reduce themselves; none otherwise, which keeps the
+        stages stock. (AF's MoE fold is in _run_ffn_stage / _af_moe_combine.)"""
         parallel = get_parallel()
+        if _AF_ARFOLD and parallel.tp_size > 1:
+            from sglang.kernels.ops.communication import hc_ar_boundary
+
+            # The JIT build runs here, before any rank can reach a fused call.
+            hc_ar_boundary.warmup_on_all_ranks(
+                group=parallel.tp_group,
+                world_size=parallel.tp_size,
+                top_k=config.num_experts_per_tok,
+            )
+            return dict(attn_combine_owing_sum=self._attn_combine_owing_sum)
         if not (_HC_AR_COMBINE_NORM and parallel.tp_size > 1):
             return {}
         from sglang.kernels.ops.communication import hc_all_reduce_combine_norm
@@ -2145,13 +2158,30 @@ class Qwen4ExpLayerExtensionMixin:
         nothing launched, where the fused kernel does not apply."""
         if self._hc_norms is None:
             return None
-        result = self.attn_hyper_connection.all_reduce_combine_and_normalize(
-            hidden_states,
-            residuals,
-            self.mlp_hyper_connection.hc_norm,
-            coordinator,
-            site=f"attn{self.layer_id}",
-        )
+        if _AF_ARFOLD:
+            mlp_hc = self.mlp_hyper_connection
+            # The decode-MoE plane spans the TP group; the owed sum must too.
+            comm = self._decode_moe_comm
+            result = (
+                self.attn_hyper_connection.ar_fold_combine_and_normalize(
+                    residuals,
+                    mlp_hc.hc_norm,
+                    mlp_hc.block_inject_weight.weight,
+                    comm.obj,
+                    site=f"attn{self.layer_id}",
+                    block_partial=hidden_states,
+                )
+                if comm is not None and coordinator.world_size == comm.world_size
+                else None
+            )
+        else:
+            result = self.attn_hyper_connection.all_reduce_combine_and_normalize(
+                hidden_states,
+                residuals,
+                self.mlp_hyper_connection.hc_norm,
+                coordinator,
+                site=f"attn{self.layer_id}",
+            )
         if result is None:
             return None
         hidden_states, self._hc_norms.ffn_input, self._hc_norms.ffn_partials = result
@@ -2185,6 +2215,10 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
+        if self._af_moe_pending is not None:
+            hidden_states, folded = self._af_moe_combine(hidden_states, residuals)
+            if folded:
+                return hidden_states
         if _L42_RSI and _l42_lamport.pending_for(hidden_states):
             # Arm C keeps the RS deferred only into the L42 shared-fold + L1B inject_norm route.
             # Arm C keeps the RS deferred only into the L1B inject_norm route (combine_and_normalize with
@@ -2252,6 +2286,32 @@ class Qwen4ExpLayerExtensionMixin:
         )
         return hidden_states
 
+    def _af_moe_combine(self, placeholder, residuals):
+        """SGLANG_AF_ARFOLD: the decode MoE output whose finalize all-reduce was
+        deferred to this write-back: ``(combined streams, True)`` folded into it,
+        else ``(summed output, False)`` for the stock write-back."""
+        pieces, comm = self._af_moe_pending
+        self._af_moe_pending = None
+        if placeholder is not pieces[3]:
+            raise RuntimeError("SGLANG_AF_ARFOLD: the deferred MoE output was transformed before its write-back")
+        if self._hc_norms is not None:
+            result = self.mlp_hyper_connection.ar_fold_combine_and_normalize(
+                residuals,
+                self._hc_norms.next_norm,
+                self._hc_norms.next_inject_weight,
+                comm.obj,
+                site=f"ffn{self.layer_id}",
+                moe=pieces,
+            )
+            if result is not None:
+                combined, self._hc_norms.output, self._hc_norms.output_partials = result
+                return combined, True
+        from sglang.kernels.ops.communication.all_reduce_fusion import (
+            moe_finalize_shared_gate_all_reduce,
+        )
+
+        return moe_finalize_shared_gate_all_reduce(*pieces, comm.obj), False
+
     def _add_ple_embedding(self, residual: torch.Tensor) -> torch.Tensor:
         forward_batch, ple_batch = self._ple_forward_batch, self._ple_batch
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
@@ -2304,11 +2364,22 @@ class Qwen4ExpLayerExtensionMixin:
             and not get_attn_tp_context().input_scattered
             and not torch.compiler.is_compiling()
         ):
-            from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
-
-            hidden_states = qwen4_decode_moe(
-                hidden_states, self.mlp, self._decode_moe_comm
+            from sglang.srt.layers.moe.qwen4_decode import (
+                qwen4_decode_moe,
+                qwen4_decode_moe_pieces,
             )
+
+            if _AF_ARFOLD and self._hc_norms is not None:
+                # The write-back (_ffn_combine) completes the finalize all-reduce.
+                if self._af_moe_pending is not None:
+                    raise RuntimeError("SGLANG_AF_ARFOLD: a deferred MoE output was never written back")
+                pieces = qwen4_decode_moe_pieces(hidden_states, self.mlp)
+                self._af_moe_pending = (pieces, self._decode_moe_comm)
+                hidden_states = pieces[3]
+            else:
+                hidden_states = qwen4_decode_moe(
+                    hidden_states, self.mlp, self._decode_moe_comm
+                )
             return self.ffn_boundary.complete_now(
                 hidden_states, forward_batch, already_reduced=True
             )

@@ -36,7 +36,10 @@ HC_COUNT = 4
 HIDDEN = 2560
 MAX_ROWS = 16
 _TRIGGERS = {"entry": 0, "wait": 1, "reduced": 2}
-TRIGGER = _TRIGGERS[os.environ.get("SGLANG_AF_ARFOLD_TRIGGER", "wait")]
+# When the next kernel may launch: microbench rows 4/8/16 best (or tied) after the reduce.
+TRIGGER = _TRIGGERS[os.environ.get("SGLANG_AF_ARFOLD_TRIGGER", "reduced")]
+# experts per token of the module the plain fold shares with the MoE fold (set by warmup)
+TOP_K = 10
 
 
 @cache_once
@@ -62,9 +65,11 @@ _WARMED: set = set()
 def warmup_on_all_ranks(*, group, world_size: int, top_k: int) -> None:
     """Build (or load) the module on every rank of ``group`` and raise on all of
     them if any rank failed: a rank without it would leave its peers polling."""
+    global TOP_K
     key = (group.unique_name, world_size, top_k)
     if key in _WARMED:
         return
+    TOP_K = top_k
     _WARMED.add(key)
     error = None
     start = time.perf_counter()

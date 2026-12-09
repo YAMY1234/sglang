@@ -43,6 +43,11 @@ _HC_AR_COMBINE_NORM = os.environ.get("SGLANG_HC_AR_COMBINE_NORM", "0") == "1"
 # Bench aid: log every fused write-back built (each graph capture runs Python once).
 _HC_AR_VERBOSE = os.environ.get("SGLANG_HC_AR_COMBINE_NORM_VERBOSE", "0") == "1"
 _HC_AR_LOGGED: set = set()
+# SGLANG_AF_ARFOLD=1: at TEP4 decode, the TP sum of a macro-path write-back (the
+# mixer partial, or the deferred MoE finalize) runs inside its hc_combine_norm_gate
+# (kernels/ops/communication/hc_ar_boundary.py), on the decode-MoE push plane.
+_AF_ARFOLD = os.environ.get("SGLANG_AF_ARFOLD", "0") == "1"
+_AF_LOGGED: set = set()
 _HC_MACRO = envs.SGLANG_HC_MACRO.get()
 _HC_MACRO_MIN_ROWS = max(1, envs.SGLANG_HC_MACRO_MIN_ROWS.get())
 _HC_MACRO_MAX_ROWS = 32
@@ -834,6 +839,92 @@ class GatedResidual(HyperConnectionBase):
                 plane.max_push_size,
             )
         return combined, normalized, None
+
+    def ar_fold_combine_and_normalize(
+        self,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        next_norm: Optional[GroupedGemmaRMSNorm],
+        next_inject_weight: Optional[torch.Tensor],
+        comm,
+        site: str,
+        *,
+        block_partial: Optional[torch.Tensor] = None,
+        moe: Optional[tuple] = None,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+        """``combine_and_normalize(all_reduce(stage), residuals, ...)`` where that
+        takes the macro ``hc_combine_norm_gate`` branch, in one kernel with the same
+        bits; stage = ``block_partial`` or the deferred MoE finalize ``moe`` =
+        (gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared, gate).
+        None, with nothing launched, anywhere else."""
+        from sglang.kernels.ops.communication import hc_ar_boundary as fused
+
+        hyper_input, _, partials = residuals
+        ref = block_partial if moe is None else moe[3]
+        rows = ref.shape[0]
+        if not (
+            _AF_ARFOLD
+            and comm is not None
+            and self.hc_count == fused.HC_COUNT
+            and self.hidden_size == fused.HIDDEN
+            and rows <= fused.MAX_ROWS
+            and self._macro_rows(rows)
+            # the macro branch of combine_and_normalize: [rows, 8, hc] fp32 partials
+            and partials is not None
+            and partials.dim() == 3
+            and tuple(partials.shape) == (rows, 8, self.hc_count)
+            and partials.dtype == torch.float32
+            and partials.is_contiguous()
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and ref.dtype == torch.bfloat16
+            and tuple(ref.shape) == (rows, self.hidden_size)
+            and ref.is_contiguous()
+            and hyper_input.dtype == torch.bfloat16
+            and tuple(hyper_input.shape) == (rows, self.hc_count * self.hidden_size)
+            and hyper_input.is_contiguous()
+            and ref.data_ptr() % 32 == 0
+            and hyper_input.data_ptr() % 32 == 0
+            and next_norm.weight.data_ptr() % 32 == 0
+            and not torch.compiler.is_compiling()
+        ):
+            return None
+        if next_inject_weight is not None and (
+            next_inject_weight.dtype != torch.bfloat16
+            or tuple(next_inject_weight.shape)
+            != (self.hc_count, self.hc_count * self.hidden_size)
+        ):
+            next_inject_weight = None
+        if moe is None:
+            result = fused.hc_ar_combine_norm_gate(
+                comm,
+                fused.TOP_K,
+                block_partial,
+                hyper_input,
+                partials,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                next_inject_weight,
+            )
+        else:
+            result = fused.hc_moe_ar_combine_norm_gate(
+                comm,
+                *moe,
+                hyper_input,
+                partials,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                next_inject_weight,
+            )
+        key = (site[:3], rows, next_inject_weight is not None)
+        if key not in _AF_LOGGED:
+            _AF_LOGGED.add(key)
+            print(
+                f"AF_ARFOLD engaged kind={key[0]} rows={rows} gate={key[2]} "
+                f"trigger={fused.TRIGGER} site={site}",
+                flush=True,
+            )
+        return result
 
     def _ext_rows(
         self,

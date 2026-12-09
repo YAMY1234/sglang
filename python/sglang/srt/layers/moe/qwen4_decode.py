@@ -84,6 +84,14 @@ def prepare_qwen4_decode_comm(
 def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: CustomAllReduceV2
 ) -> torch.Tensor:
+    return moe_finalize_shared_gate_all_reduce(
+        *qwen4_decode_moe_pieces(hidden, mlp), comm.obj
+    )
+
+
+def qwen4_decode_moe_pieces(hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock):
+    """The inputs of qwen4_decode_moe's finalize all-reduce: (gemm2_out,
+    expanded_idx_to_permuted_idx, expert_weights, shared, gate)."""
     if hidden.shape[0] not in _SEEN_ROWS:
         _SEEN_ROWS.add(hidden.shape[0]); print(f"TEP4B decode-comm engaged rows={hidden.shape[0]} experts={mlp.experts.w13_weight.dtype}", flush=True)
     if mlp.alt_stream is not None and get_is_capture_mode():
@@ -102,11 +110,10 @@ def qwen4_decode_moe(
         gate = shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
         shared = mlp._forward_shared_experts(hidden, apply_gate=False)
         deferred = mlp._forward_router_experts(hidden, defer_finalize=True)
-    return moe_finalize_shared_gate_all_reduce(
+    return (
         deferred.gemm2_out,
         deferred.expanded_idx_to_permuted_idx,
         deferred.expert_weights,
         shared,
         gate,
-        comm.obj,
     )
