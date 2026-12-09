@@ -633,7 +633,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             name="sglang:num_decode_quarantined_kv_pages",
             documentation=(
                 "KV pages of failed decode requests still held past the release "
-                "timeout, until the drain acknowledgement or a prefill failure."
+                "timeout, until the drain acknowledgement arrives."
             ),
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
@@ -1458,7 +1458,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
     def observe_decode_deferred_kv_release(
         self, duration_seconds: float, outcome: str
     ) -> None:
-        if outcome not in ("drained", "timeout", "prefill_lost", "error"):
+        if outcome not in ("drained", "timeout", "error"):
             raise ValueError(f"Invalid deferred KV release outcome: {outcome}")
         self._log_histogram(self.decode_deferred_kv_release_seconds, duration_seconds)
         self.decode_deferred_kv_release_total.labels(

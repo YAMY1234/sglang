@@ -8,12 +8,10 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from types import MappingProxyType
 from typing import (
     Dict,
     List,
     Literal,
-    Mapping,
     NamedTuple,
     Optional,
     Set,
@@ -301,8 +299,6 @@ class CommonKVManager(BaseKVManager):
     # rooms this rank handed to another DP rank (room -> monotonic time).
     late_binding_stats: Optional[Dict[str, int]] = None
     late_binding_handed_off: Optional[Dict[int, float]] = None
-    # Decode: prefill bootstrap address -> times the heartbeat judged it dead.
-    _prefill_failure_counts: Mapping[str, int] = MappingProxyType({})
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -1080,10 +1076,6 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room,
             prefill_rank,
         )
-
-    def prefill_failure_count(self, bootstrap_addr: str) -> int:
-        """How many times the heartbeat judged the prefill at this address dead."""
-        return self._prefill_failure_counts.get(bootstrap_addr, 0)
 
     def register_deferred_abort_room(self, bootstrap_room: int) -> int:
         """Arm a new generation for a held room and return its wire id."""
@@ -2252,12 +2244,6 @@ class CommonKVManager(BaseKVManager):
             for k in keys_to_remove:
                 del self.connection_pool[k]
             self.prefill_info_table.pop(failed_bootstrap_addr, None)
-            # Replaced, not mutated: the scheduler reads it without the lock.
-            self._prefill_failure_counts = {
-                **self._prefill_failure_counts,
-                failed_bootstrap_addr: self.prefill_failure_count(failed_bootstrap_addr)
-                + 1,
-            }
             # A prefill that a later request reaches again starts with no
             # misses; a kept count would drop it at its first missed heartbeat.
             self.heartbeat_failures.pop(failed_bootstrap_addr, None)
@@ -2693,9 +2679,6 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        # A later failure at this address ends the writes of the prefill this
-        # room talks to; an earlier one was another incarnation's.
-        self.prefill_failure_epoch = mgr.prefill_failure_count(bootstrap_addr)
         if mgr.defer_decode_allocation:
             self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None

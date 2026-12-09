@@ -537,7 +537,6 @@ def _make_decode_req(room, idx, mgr, n_prefill_ranks=1):
         is_abort_release_safe=lambda: mgr.is_abort_release_safe(room, n_prefill_ranks),
         clear=lambda: None,
         bootstrap_addr=PREFILL_ADDR,
-        prefill_failure_epoch=0,
     )
     return SimpleNamespace(
         req=FakeReq(bootstrap_room=room, rid=str(room), return_logprob=False),

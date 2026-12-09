@@ -3655,16 +3655,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome=outcome,
             )
 
-    @staticmethod
-    def _prefill_lost(receiver) -> bool:
-        return (
-            receiver.kv_mgr.prefill_failure_count(receiver.bootstrap_addr)
-            > receiver.prefill_failure_epoch
-        )
-
     def resolve_deferred_releases(self) -> None:
-        """Release drained transfers. Device destinations may also time out or,
-        under the quarantine, wait for the ack or for their prefill to die."""
+        """Release drained transfers. Device destinations may also time out,
+        unless quarantined: then only the drain ack frees them."""
         if not self._deferred_releases:
             return
         now = time.monotonic()
@@ -3680,17 +3673,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome = "drained"
             elif not self.enable_deferred_kv_quarantine:
                 outcome = "timeout" if now >= deadline else None
-            elif self._prefill_lost(receiver):
-                outcome = "prefill_lost"
             else:
+                # Neither the deadline nor a failure detector (heartbeat) proves
+                # that the writes the prefill already posted have stopped.
                 outcome = None
                 if now >= deadline and room not in self._quarantined_rooms:
                     self._quarantined_rooms.add(room)
                     logger.warning(
                         f"Deferred KV release for room {room} timed out after "
                         f"{self.deferred_kv_release_timeout}s without a full drain "
-                        f"ack from prefill; quarantined until the ack arrives or "
-                        f"prefill {receiver.bootstrap_addr} is judged dead."
+                        f"ack from prefill {receiver.bootstrap_addr}; quarantined "
+                        f"until the ack arrives."
                     )
             outcomes.append(outcome)
         # Acks, deadlines and failures are rank-local. Releasing only on some
@@ -3724,12 +3717,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     f"Deferred KV release for room {room} timed out after "
                     f"{self.deferred_kv_release_timeout}s without a full drain "
                     f"ack from prefill; releasing anyway."
-                )
-            elif outcome == "prefill_lost":
-                logger.warning(
-                    f"Deferred KV release for room {room}: prefill "
-                    f"{decode_req.kv_receiver.bootstrap_addr} was judged dead; "
-                    f"releasing."
                 )
             self._quarantined_rooms.discard(room)
             try:
