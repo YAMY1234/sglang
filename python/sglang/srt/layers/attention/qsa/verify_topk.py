@@ -56,6 +56,44 @@ if _WIDE not in ("half", "onepass"):
     raise ValueError(f"SGLANG_QSA_K6_VERIFY_TOPK_WIDE must be half or onepass, got {_WIDE!r}")
 
 
+# SGLANG_QI_HIST_TOPK=1 (default off): with the persistent fp8 scorer (SGLANG_QSA_K21_VSCORE_PERSIST > 0), the
+# scorer also counts each row's logits into a histogram (verify_score_k21.py) and qsa_hist_topk.cuh selects from it:
+# fast_topk's exact output (same indices, same slots) from one pass over the row, with no sample and no floor select.
+QI_HIST = os.environ.get("SGLANG_QI_HIST_TOPK", "0").strip() == "1"
+_HIST_BINS = 1024
+_HIST_ROWS = 2048
+_hist_bufs: dict = {}
+
+
+def hist_buffer(rows: int, device: torch.device):
+    """The scorer's histogram buffer (int32 [_HIST_ROWS, _HIST_BINS], all zero between calls: the top-k
+    zeroes each row it reads), or None when the switch is off or the rows do not fit."""
+    if not QI_HIST or MODE != "sampled" or rows > _HIST_ROWS:
+        return None
+    buf = _hist_bufs.get(device)
+    if buf is None:
+        # first reached by the eager warmup before graph capture
+        buf = torch.zeros((_HIST_ROWS, _HIST_BINS), dtype=torch.int32, device=device)
+        _hist_bufs[device] = buf
+    return buf
+
+
+@functools.lru_cache(maxsize=None)
+def _hist_module():
+    from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
+
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "qsa_hist_topk",
+        *args,
+        cuda_files=["elementwise/qsa_hist_topk.cuh"],
+        cuda_wrappers=[
+            ("topk1", f"QsaHistTopKKernel<{args}, 1>::run"),
+            ("topk2", f"QsaHistTopKKernel<{args}, 2>::run"),
+        ],
+    )
+
+
 def _impl_for(rows: int, device: torch.device) -> str:
     # VR200 (212 SMs), [rows, 65536] logits, 8K-65K keys per row: 1024 threads are faster up to
     # 192 rows (15.9 vs 19.1-19.8 us), 512 threads from 228 rows (21.5-22.3 vs 25.1-25.4 us).
@@ -64,9 +102,9 @@ def _impl_for(rows: int, device: torch.device) -> str:
 
 
 def _log_once(rows: int, impl: str) -> None:
-    if rows in _state["logged"]:
+    if (rows, impl) in _state["logged"]:
         return
-    _state["logged"].add(rows)
+    _state["logged"].add((rows, impl))
     logger.info("SGLANG_QSA_VERIFY_TOPK engaged mode=%s rows=%d impl=%s", MODE, rows, impl)
 
 
@@ -86,12 +124,21 @@ def _check(logits, lengths, indices) -> None:
     )
 
 
-def select(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+def select(logits: torch.Tensor, lengths: torch.Tensor, hist: torch.Tensor | None = None) -> torch.Tensor:
     """``fast_topk(logits, lengths, 512, row_starts=None)`` for decode rows (they start at
-    column 0); ``lengths`` int32."""
+    column 0); ``lengths`` int32. ``hist``: the histogram the scorer filled for these logits."""
     from sglang.srt.layers.attention.qsa.prefill_select import _topk_launcher
 
     rows = logits.shape[0]
+    if hist is not None:
+        _log_once(rows, "hist")
+        indices = logits.new_empty((rows, _TOPK), dtype=torch.int32)
+        index = logits.device.index if logits.device.index is not None else torch.cuda.current_device()
+        module = _hist_module()
+        (module.topk1 if rows <= _num_sms(index) else module.topk2)(logits, indices, lengths, hist)
+        if _CHECK_CALLS:
+            _check(logits, lengths, indices)
+        return indices
     impl = _impl_for(rows, logits.device)
     _log_once(rows, impl)
     indices = logits.new_empty((rows, _TOPK), dtype=torch.int32)

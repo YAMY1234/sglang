@@ -1018,7 +1018,18 @@ class QSAIndexer(MultiPlatformOp):
                         q, compressed_cache, compressed_page_table, compressed_lengths,
                         _d16_out, math.sqrt(q.shape[-1]),
                     )
+        hist = None
         if logits is None:
+            # SGLANG_QI_HIST_TOPK: the fp8 persistent scorer also fills the top-k's histogram
+            offer = (
+                verify_topk.hist_buffer(q.shape[0], q.device)
+                if use_fast_topk and sampled_verify_topk and not use_mk
+                else None
+            )
+            if offer is not None:
+                from sglang.srt.layers.attention.qsa import verify_score_k21
+
+                verify_score_k21.offer_hist(offer)
             logits = qsa_mqa_decode(
                 q,
                 compressed_cache,
@@ -1030,6 +1041,8 @@ class QSAIndexer(MultiPlatformOp):
                 num_query_heads=self.index_n_heads,
                 grouped4_only=grouped4_only and rows_per_group > 1,
             )
+            if offer is not None:
+                hist = verify_score_k21.take_hist()
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
@@ -1046,13 +1059,15 @@ class QSAIndexer(MultiPlatformOp):
                 and split_topk_supported(logits, self.block_topk)
             ):
                 _log_decode_path_once("split_topk", logits.shape[0])
+                if hist is not None:  # filled but not read: keep the buffer zero for the next call
+                    hist[: logits.shape[0]].zero_()
                 block_indices = split_fast_topk(
                     logits,
                     compressed_lengths.to(torch.int32),
                     topk=self.block_topk,
                 )
             elif sampled_verify_topk and not use_mk:
-                block_indices = verify_topk.select(logits, compressed_lengths.to(torch.int32))
+                block_indices = verify_topk.select(logits, compressed_lengths.to(torch.int32), hist=hist)
             else:
                 if use_mk:
                     from sglang.kernels.ops.attention.q38_mk_topk import topk_mk as fast_topk

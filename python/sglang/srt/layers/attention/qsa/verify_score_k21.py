@@ -43,6 +43,14 @@ QUOTA = int(os.environ.get("SGLANG_QSA_K21_VSCORE_QUOTA", "0") or 0)
 # > 0: the persistent kernel (VerifyScoreK21P) with this many CTAs per SM.
 PERSIST = int(os.environ.get("SGLANG_QSA_K21_VSCORE_PERSIST", "0") or 0)
 
+# SGLANG_QI_HIST_TOPK=1 (verify_topk.py): the persistent kernel also counts every logit it writes into a
+# per-row histogram, hist[row, _hist_bin(logit)], so qsa_hist_topk.cuh knows each row's boundary bin before
+# it reads the row. Bins: qsa_hist_topk.cuh's hist_bin (1/32 octave of fast_topk's ordered key).
+_HB = 1024
+_HB_SHIFT = 18
+_HB_BASE = (0x80000000 >> _HB_SHIFT) + (111 << 5)
+_HB_BAR = 8  # named barrier of the four epilogue warps
+
 _M = 128  # keys per tile (MMA M)
 _ROWS = 4  # verify rows per request
 _HEADS = 4
@@ -105,6 +113,73 @@ def _cp_async_16(destination, source, *, loc=None, ip=None):
         [destination.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip), source.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
         "{ .reg .u32 a; cvt.u32.u64 a, $0; cp.async.cg.shared.global [a], [$1], 16; }",
         "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _hist_bin(value, *, loc=None, ip=None):
+    # bin of fast_topk's ordered_key(value): -0 as +0, sign flip, then 1/32 octave from 2^-16, clamped
+    return cutlass.Int32(
+        _llvm.inline_asm(
+            cutlass.Int32.mlir_type,
+            [value.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 b, m, f; .reg .s32 k; .reg .pred z, s; "
+            "mov.b32 b, $1; and.b32 m, b, 0x7fffffff; setp.eq.b32 z, m, 0; selp.b32 b, 0, b, z; "
+            "and.b32 m, b, 0x80000000; setp.ne.b32 s, m, 0; selp.b32 f, 0xffffffff, 0x80000000, s; "
+            f"xor.b32 b, b, f; shr.u32 b, b, {_HB_SHIFT}; sub.s32 k, b, {_HB_BASE}; max.s32 k, k, 0; "
+            f"min.s32 k, k, {_HB - 1}; mov.b32 $0, k; }}",
+            "=r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _red_shared_add1(address, *, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [address.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u32 a; cvt.u32.u64 a, $0; red.shared.add.u32 [a], 1; }",
+        "l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _red_global_add(address, value, *, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [address.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip), value.ir_value(loc=loc, ip=ip)],
+        "red.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _bar_sync_epilogue(*, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [],
+        f"bar.sync {_HB_BAR}, 128;",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=_llvm.AsmDialect.AD_ATT,
@@ -334,10 +409,11 @@ class VerifyScoreK21P:
     contiguous ranges; each ring stage carries its tile's keys and its request's q (TMA, L2-resident),
     so a range may cross requests without draining the pipeline. MMA N = 32 (the zero heads 4-7 too)."""
 
-    def __init__(self, k_stages: int, epi: int):
+    def __init__(self, k_stages: int, epi: int, hist: bool = False):
         assert k_stages >= 2
         self.k_stages = k_stages
         self.epi = epi
+        self.hist = hist
 
     @cute.jit
     def __call__(
@@ -347,6 +423,7 @@ class VerifyScoreK21P:
         page_table: cute.Tensor,
         context_lens: cute.Tensor,
         logits: cute.Tensor,
+        hist_rows: cute.Tensor,  # int32 [rows * _HB]; any int32 tensor when self.hist is off
         scale: cutlass.Float32,
         inv_scale: cutlass.Float32,
         min_scored: cutlass.Int32,
@@ -378,8 +455,21 @@ class VerifyScoreK21P:
         )
         self._kernel(
             tiled_mma, smem_layout_k, smem_layout_q, k_tma_atom, k_tma_tensor, page_layout, q_tma_atom, q_tma_tensor,
-            qbox_layout, page_table, context_lens, logits, scale, inv_scale, min_scored, requests,
+            qbox_layout, page_table, context_lens, logits, hist_rows, scale, inv_scale, min_scored, requests,
         ).launch(grid=(grid, 1, 1), block=(_THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
+
+    @cute.jit
+    def _flush(self, shist: cute.Tensor, hist_rows: cute.Tensor, request: cutlass.Int32, tidx: cutlass.Int32):
+        """Epilogue warps: add the request's shared histogram to hist_rows and zero it."""
+        _bar_sync_epilogue()
+        base = cutlass.Int64(request) * (_ROWS * _HB)
+        for it in cutlass.range_constexpr(_ROWS * _HB // 128):
+            idx = tidx + it * 128
+            v = shist[idx]
+            if v != 0:
+                shist[idx] = cutlass.Int32(0)
+                _red_global_add(hist_rows.iterator + (base + idx), v)
+        _bar_sync_epilogue()
 
     @cute.jit
     def _find(self, prefix: cute.Tensor, x: cutlass.Int32, requests: cutlass.Int32):
@@ -408,6 +498,7 @@ class VerifyScoreK21P:
         page_table: cute.Tensor,
         context_lens: cute.Tensor,
         logits: cute.Tensor,
+        hist_rows: cute.Tensor,
         scale: cutlass.Float32,
         inv_scale: cutlass.Float32,
         min_scored: cutlass.Int32,
@@ -426,6 +517,8 @@ class VerifyScoreK21P:
         acc_pipeline_ptr = smem.allocate_array(cutlass.Int64, _ACC_STAGES * 2)
         prefix = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_REQ + 1,)), 16)
         lastp = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_REQ,)), 16)
+        if cutlass.const_expr(self.hist):
+            shist = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_ROWS * _HB,)), 16)
         sK = smem.allocate_tensor(e4, smem_layout_k.outer, 1024, smem_layout_k.inner)
         sQ = smem.allocate_tensor(e4, smem_layout_q.outer, 1024, smem_layout_q.inner)
 
@@ -440,6 +533,11 @@ class VerifyScoreK21P:
             prefix[r + 1] = nt
             lastp[r] = (cutlass.max(ln, 1) - 1) // _PAGE
             r += _THREADS
+        if cutlass.const_expr(self.hist):
+            z = tidx
+            while z < _ROWS * _HB:
+                shist[z] = cutlass.Int32(0)
+                z += _THREADS
         cute.arch.sync_threads()
         if warp_idx == 0:
             per_lane = (requests + 31) // 32
@@ -578,6 +676,8 @@ class VerifyScoreK21P:
                 for i in cutlass.range(n_mine):
                     x = i0 + i
                     if x >= nxt:
+                        if cutlass.const_expr(self.hist):
+                            self._flush(shist, hist_rows, cur, tidx)
                         cur = self._find(prefix, x, requests)
                         nxt = prefix[cur + 1]
                         for qr in cutlass.range_constexpr(_ROWS):
@@ -597,7 +697,11 @@ class VerifyScoreK21P:
                         )
                         if pos < lens[qr]:
                             logits[cur * _ROWS + qr, pos] = value
+                            if cutlass.const_expr(self.hist):
+                                _red_shared_add1(shist.iterator + (qr * _HB + _hist_bin(value)))
                     acc_handle.release()
+                if cutlass.const_expr(self.hist):
+                    self._flush(shist, hist_rows, cur, tidx)
             cute.arch.sync_threads()
             if warp_idx == _MMA_WARP:
                 cute.arch.relinquish_tmem_alloc_permit()
@@ -605,6 +709,23 @@ class VerifyScoreK21P:
 
 
 _COMPILED: dict = {}
+# SGLANG_QI_HIST_TOPK: the histogram buffer offered for the next persistent call, and the one it filled.
+_HIST_OFFER: list = [None]
+_HIST_FILLED: list = [None]
+
+
+def offer_hist(hist: torch.Tensor) -> None:
+    """The next score() call fills ``hist`` (int32 [>= rows, _HB], all zero) if it runs the persistent kernel."""
+    _HIST_OFFER[0] = hist
+    _HIST_FILLED[0] = None
+
+
+def take_hist():
+    """The histogram the last score() call filled since offer_hist, or None."""
+    hist = _HIST_FILLED[0]
+    _HIST_OFFER[0] = None
+    _HIST_FILLED[0] = None
+    return hist
 
 
 def _meta(tensor: torch.Tensor, leading_dim: int):
@@ -653,21 +774,26 @@ def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, c
     k_stages = K_STAGES if k_stages is None else k_stages
     epi = EPI if epi is None else epi
     persist = PERSIST if persist is None else persist
+    hist = _HIST_OFFER[0]
+    _HIST_OFFER[0] = None
     if persist > 0 and requests <= _MAX_REQ:
         qrows = q.contiguous().view(torch.uint8).view(rows * 8, _D)
         grid = persist * torch.cuda.get_device_properties(q.device).multi_processor_count
-        key = ("p", q.device.index, k_stages, epi)
+        use_hist = hist is not None and hist.shape[0] >= rows and hist.shape[1] == _HB
+        hist_rows = hist.view(-1) if use_hist else cl  # cl: an int32 stand-in the kernel never reads
+        key = ("p", q.device.index, k_stages, epi, use_hist)
         compiled = _COMPILED.get(key)
         if compiled is None:
             compiled = cute.compile(
-                VerifyScoreK21P(k_stages, epi), _meta(qrows, 1), _meta(keys, 1), _meta(pt, 1), _meta(cl, 0),
-                _meta(logits, 1), 1.0, 1.0, 0, 1, 1,
+                VerifyScoreK21P(k_stages, epi, use_hist), _meta(qrows, 1), _meta(keys, 1), _meta(pt, 1),
+                _meta(cl, 0), _meta(logits, 1), _meta(hist_rows, 0), 1.0, 1.0, 0, 1, 1,
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi --opt-level 3",
             )
             _COMPILED[key] = compiled
-        compiled(qrows, keys, pt, cl, logits, float(scale), float(1.0 / scale), int(min_scored_len), int(grid),
-                 int(requests))
+        compiled(qrows, keys, pt, cl, logits, hist_rows, float(scale), float(1.0 / scale), int(min_scored_len),
+                 int(grid), int(requests))
+        _HIST_FILLED[0] = hist if use_hist else None
         return logits
     quota = QUOTA if quota is None else quota
     if quota > 0:  # fixed tiles per CTA: enough CTAs per request for the longest possible row
