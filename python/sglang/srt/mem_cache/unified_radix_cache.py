@@ -4754,6 +4754,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             # A store without write-through has no offloads to agree on.
             if self.linker.write_through:
+                metrics = self.linker.metrics
+                start = time.perf_counter() if metrics is not None else 0.0
                 finish_counts = torch.tensor(
                     [self.linker.num_completed_offloads()],
                     dtype=torch.int,
@@ -4774,6 +4776,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.linker.commit_completed_offloads(
                         [bool(success) for success in successes.tolist()]
                     )
+                if metrics is not None:
+                    metrics.observe_linker_offload_sync(time.perf_counter() - start)
             self.linker.check_prefetch_events()
             return
 

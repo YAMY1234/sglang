@@ -916,6 +916,7 @@ class UnifiedCacheLinkerWrapper:
 
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
+        start = time.perf_counter() if self.metrics is not None else 0.0
         for node_id in node_ids:
             transfers = self.cache.tree_core.build_external_linker_offload_transfers(
                 node_id
@@ -940,6 +941,10 @@ class UnifiedCacheLinkerWrapper:
                 if transfers is None:
                     continue
             self._offload_node(node_id, transfers)
+        if self.metrics is not None:
+            self.metrics.observe_linker_offload_offers(
+                time.perf_counter() - start, len(node_ids)
+            )
 
     @contextmanager
     def skip_offload_prefix(self, length: int):
