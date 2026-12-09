@@ -295,6 +295,7 @@ class UnifiedCacheLinkerWrapper:
         else:
             cache.write_through_threshold = 1
             logger.info("K31 linker write-through: on, threshold 1")
+        logger.info("K31 linker counters on, pid %d", os.getpid())  # K31 rig proof (boot22): the two counts below are live
 
     def _lookup_transfers(self, hashes: list[str]) -> list[PoolTransfer]:
         transfers = []
@@ -517,6 +518,12 @@ class UnifiedCacheLinkerWrapper:
 
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
+        c = self._k31_on_calls = getattr(self, "_k31_on_calls", 0) + 1
+        m = self._k31_on_nodes = getattr(self, "_k31_on_nodes", 0) + len(node_ids)
+        if c & (c - 1) == 0:  # K31 rig count (boot22): offload_nodes calls, logged at 1, 2, 4, ...
+            import os
+
+            logger.info("K31 linker offload_nodes calls %d nodes %d pid %d", c, m, os.getpid())
         for node_id in node_ids:
             transfers = self.cache.tree_core.build_external_linker_offload_transfers(
                 node_id
