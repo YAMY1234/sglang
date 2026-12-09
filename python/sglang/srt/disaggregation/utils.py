@@ -244,10 +244,17 @@ def disagg_transfers_in_flight(scheduler):
 #########################
 
 
+def _log_injected_failure(poller) -> bool:
+    import logging
+
+    logging.getLogger(__name__).warning("SGLANG_TEST_DISAGG_FAILURE_PROB injected KVPoll.Failed room=%s pid=%d", getattr(poller, "bootstrap_room", None), os.getpid())
+    return True
+
+
 def _poll_with_failure_injection(pollers) -> List[int]:
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         return [
-            int(KVPoll.Failed) if random.random() < failure_prob else int(poller.poll())
+            int(KVPoll.Failed) if random.random() < failure_prob and _log_injected_failure(poller) else int(poller.poll())
             for poller in pollers
         ]
     return [int(poller.poll()) for poller in pollers]
