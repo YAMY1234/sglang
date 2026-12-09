@@ -344,18 +344,24 @@ class _ParticipationProbe:
     linker's collective sequence numbers on the attention-TP group."""
 
     def __init__(self, directory: str):
-        os.makedirs(directory, exist_ok=True)
-        rank = (
-            torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
-        )
-        name = f"linker-probe-rank{rank}-pid{os.getpid()}.txt"
-        self.file = open(os.path.join(directory, name), "a", buffering=1)
+        self.directory = directory
+        self.file = None
         self.calls = 0
         self.seq = 0
         self.start = -1
         self.num_pages = -1
 
     def log(self, rid: str, caller: str, seq0: int) -> None:
+        if self.file is None:
+            # Opened at the first call: the cache is also built where nothing prefetches.
+            os.makedirs(self.directory, exist_ok=True)
+            rank = (
+                torch.distributed.get_rank()
+                if torch.distributed.is_initialized()
+                else -1
+            )
+            name = f"linker-probe-rank{rank}-pid{os.getpid()}.txt"
+            self.file = open(os.path.join(self.directory, name), "a", buffering=1)
         self.file.write(
             f"call={self.calls} rid={rid} by={caller} start={self.start} "
             f"num_pages={self.num_pages} seq0={seq0} seq1={self.seq} "
