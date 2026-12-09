@@ -133,7 +133,9 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         self.assertIs(_consensus(stage)["r"], load_failed)
         # Between two reasons the earlier stage's is kept.
         earlier = FINISH_ABORT("earlier", HTTPStatus.SERVICE_UNAVAILABLE)
-        stage = _stage(first_rank=False, succeeded=[], failed=["r"], prev={"r": earlier})
+        stage = _stage(
+            first_rank=False, succeeded=[], failed=["r"], prev={"r": earlier}
+        )
         stage.disagg_prefill_transfer_queue = queued
         self.assertIs(_consensus(stage)["r"], earlier)
 
