@@ -524,6 +524,11 @@ class UnifiedCacheLinkerWrapper:
             if transfers is not None:
                 if self._skip_swa:
                     transfers = [t for t in transfers if t.name != PoolName.SWA]
+                n = self._k31_offers = getattr(self, "_k31_offers", 0) + 1
+                if n & (n - 1) == 0:  # K31 rig count (boot19): nodes offered, logged at 1, 2, 4, ...
+                    import os
+
+                    logger.info("K31 linker offers %d pid %d", n, os.getpid())
                 self._offload_node(node_id, transfers)
 
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
