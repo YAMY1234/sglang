@@ -780,9 +780,12 @@ class SchedulePolicy:
         page_size: int,
         *,
         processed_tokens: int,
+        may_admit: Optional[Callable[[Req], bool]] = None,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
+        that rank ahead of it under shortest-prefill-first or UniBoost.
+        ``may_admit`` (optional): whether this pass can admit a request; one it
+        cannot is skipped, so no room is reserved for it."""
         if (
             self.policy
             not in (CacheAwarePolicy.SHORTEST_PREFILL_FIRST, CacheAwarePolicy.UNIBOOST)
@@ -806,6 +809,8 @@ class SchedulePolicy:
                 or not self.can_join_continuing_chunk(req)
             ):
                 break
+            if may_admit is not None and not may_admit(req):
+                continue
             reserved += charge
         if not reserved:
             return None

@@ -209,6 +209,26 @@ class TestShortestPrefillFirst(CustomTestCase):
             2560,
         )
 
+    def test_chunk_limit_reserves_only_for_admissible_requests(self):
+        continuation = self.make_req("continuation", 16384)
+        held, short = self.make_req("held", 512), self.make_req("short", 1024)
+        too_large = self.make_req("too-large", 4096)
+        asked = []
+
+        def may_admit(req):
+            asked.append(req.rid)
+            return req is not held
+
+        def limit(waiting):
+            return self.policy.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, processed_tokens=0, may_admit=may_admit
+            )
+
+        self.assertEqual(limit([held, short, too_large]), 3072)
+        # Asked only for requests the reservation would otherwise take.
+        self.assertEqual(asked, ["held", "short"])
+        self.assertIsNone(limit([held]))
+
     def test_reservation_rounds_to_pages_and_keeps_continuation_progress(self):
         continuation = self.make_req("continuation", 16384)
         self.assertEqual(

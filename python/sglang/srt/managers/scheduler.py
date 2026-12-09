@@ -4928,6 +4928,28 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        # With SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY, the chunk reservation and the
+        # admission loop share one prefetch verdict per request in this pass.
+        prefetch_verdicts: Optional[Dict[str, bool]] = (
+            {}
+            if envs.SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY.get()
+            and (
+                self.enable_hicache_storage
+                or self.enable_lmcache
+                or self.enable_unified_cache_external_linker
+            )
+            else None
+        )
+
+        def prefetch_done_now(req: Req) -> bool:
+            if prefetch_verdicts is None:
+                return self.tree_cache.check_prefetch_progress(req.cache_request_handle)
+            if req.rid not in prefetch_verdicts:
+                prefetch_verdicts[req.rid] = self.tree_cache.check_prefetch_progress(
+                    req.cache_request_handle
+                )
+            return prefetch_verdicts[req.rid]
+
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -4938,6 +4960,7 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
+                may_admit=None if prefetch_verdicts is None else prefetch_done_now,
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
@@ -5048,9 +5071,7 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
+                prefetch_done = prefetch_done_now(req)
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch

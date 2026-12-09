@@ -13,6 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -283,6 +284,49 @@ class TestHeldRowAdmission(CustomTestCase):
         ):
             with self.subTest(chunk_continues=chunk_continues):
                 self.assertEqual(self._admit_beside_chunk(chunk_continues)[0], admitted)
+
+    def _reserve_beside_held(self, admissible_only):
+        # 18000 tokens left in the chunk; "held" (1000) and "short" (2000) rank
+        # ahead of it, and only "short" has its prefetch done in this pass.
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        chunk = _Req(holds_row=True, rid="chunk", input_len=20000, prefix_len=2000)
+        held = _Req(holds_row=False, rid="held", input_len=1000)
+        short = _Req(holds_row=False, rid="short", input_len=2000)
+        for req in (held, short):
+            req.time_stats.observe_storage_prefetch_ready = lambda done: None
+        s = self._scheduler(DisaggregationMode.PREFILL, [], chunk, [held, short])
+        s.policy = policy
+        s.enable_unified_cache_external_linker = True
+        checks = []
+        s.tree_cache.check_prefetch_progress = lambda handle: (
+            checks.append(handle.rid) or handle.rid != "held"
+        )
+        s.tree_cache.pop_prefetch_loaded_span = lambda handle: (0, None)
+        for req in (held, short):
+            req.cache_request_handle = SimpleNamespace(rid=req.rid)
+        with (
+            envs.SGLANG_SPF_RESERVE_ADMISSIBLE_ONLY.override(admissible_only),
+            patch.object(policy, "_compute_prefix_matches", return_value=set()),
+        ):
+            can_run_list, adder = self._build_batch(s, ScheduleBatch(reqs=[]), True)
+        return [req.rid for req in can_run_list], adder.chunked_req_limit, checks
+
+    def test_chunk_reserves_no_room_for_a_request_whose_prefetch_holds_it(self):
+        for admissible_only, limit in ((False, 8192 - 3000), (True, 8192 - 2000)):
+            with self.subTest(admissible_only=admissible_only):
+                admitted, chunk_limit, checks = self._reserve_beside_held(
+                    admissible_only
+                )
+                self.assertEqual(admitted, ["chunk", "short"])
+                self.assertEqual(chunk_limit, limit)
+                # One prefetch verdict per request in the pass, either way.
+                self.assertEqual(sorted(checks), ["held", "short"])
 
     def test_mixed_decode_rows_do_not_come_out_of_the_budget(self):
         """With mixed chunk the adder takes the decode rows out of its limits, so a
