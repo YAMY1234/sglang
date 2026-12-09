@@ -741,7 +741,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         per_layer_bytes = num_tokens * num_heads_to_send * head_dim * dtype_size
         local_bytes = per_layer_bytes * num_layers * 2
 
-        if self.pp_size > 1:
+        # A decode peer with a draft KV pool has more slots than a draft-less
+        # prefill, so the flat [all K, all V] copy would shift every V layer.
+        l36_pair = os.environ.get("SGLANG_L36_STAGE_PAIR") == "1" and len(
+            dst_slot_layer_ids or dst_layer_ids or []
+        ) != num_layers * 2
+        if self.pp_size > 1 or l36_pair:
             # Pair staging slots in [all K, all V] order; draft buffers make
             # kv_data_ptrs diverge from this layout.
             src_slot_ids = (
