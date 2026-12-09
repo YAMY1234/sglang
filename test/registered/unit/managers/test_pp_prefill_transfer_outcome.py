@@ -14,22 +14,43 @@ import pickle
 import tempfile
 import traceback
 import unittest
+from array import array
 from collections import deque
+from contextlib import ExitStack
+from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation import prefill
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.distributed import communication_op
+from sglang.srt.managers import scheduler_pp_mixin
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+)
 from sglang.srt.managers.scheduler_pp_mixin import (
     PPHiCacheCounts,
     PPPrefetchVerdicts,
     SchedulerPPMixin,
 )
+from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     PPPrefetchConsensus,
+    UnifiedCacheLinkerWrapper,
 )
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -299,6 +320,344 @@ class TestPPConsensusOverRealTransport(CustomTestCase):
                     if os.path.exists(f"{init}.rank{rank}")
                 }
                 raise AssertionError(f"ranks failed: {errors}")
+
+
+class _LoadSender:
+    """A KV sender: Success once its last chunk is sent, Failed once aborted;
+    the abort is local, as Mooncake's (nothing reaches decode)."""
+
+    def __init__(self):
+        self.state = KVPoll.WaitingForInput
+
+    def poll(self):
+        return self.state
+
+    def abort(self):
+        self.state = KVPoll.Failed
+
+    def clear(self):
+        pass
+
+
+class _LayerWiseLinker:
+    """A layer-wise external linker whose load batch lands on this stage
+    (True), fails with its reads quiet (False), or raises (an exception)."""
+
+    load_mode = "layer_wise"
+    pools = {}
+
+    def __init__(self, landed):
+        self.landed = landed
+
+    def finish_layer_wise_loading(self, counter_index):
+        if isinstance(self.landed, Exception):
+            raise self.landed
+        return self.landed
+
+
+class _LoadRetirer:
+    """RequestRetirer.release: the request's KV row goes back."""
+
+    def release(self, req, *, checkpoint):
+        req.kv.req_pool_idx = None
+
+
+class _LoadStreamer:
+    def __init__(self):
+        self.streamed = []
+
+    def stream_output(self, reqs, return_logprob, *args):
+        self.streamed += [req.rid for req in reqs]
+
+
+class _LoadStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
+    """A PD prefill PP stage with the real batch-result, consensus, release,
+    transfer-queue and idle code; its linker wrapper is the real one over a
+    layer-wise linker; its pyobj ring is an in-memory pipe to the next stage."""
+
+    is_fully_idle = Scheduler.is_fully_idle
+    request_lists = Scheduler.request_lists
+    _pp_microbatches_drained = Scheduler._pp_microbatches_drained
+
+    def __init__(self, rank, pp_size, landed):
+        self.rank = rank
+        self.inbox, self.next_stage, self.sent = deque(), None, []
+        self.pp_group = SimpleNamespace(
+            is_first_rank=rank == 0, is_last_rank=rank == pp_size - 1
+        )
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.enable_unified_cache_external_linker = True
+        self.enable_hierarchical_cache = self.enable_lmcache = False
+        self.enable_overlap = False
+        self.gracefully_exit = False
+        self._pp_lagged_drain = False
+        cache = SimpleNamespace(
+            _components_tuple=(),
+            components={},
+            tree_core=SimpleNamespace(enable_external_cache_linker=False),
+            tree_components=(ComponentType.FULL,),
+            write_through_threshold=256,
+            pp_rank=rank,
+            pp_size=pp_size,
+            pp_group=None,
+            _all_reduce_attn_groups=lambda tensor, op: None,
+            pretty_print=lambda: None,
+        )
+        cache.linker = UnifiedCacheLinkerWrapper(cache, _LayerWiseLinker(landed))
+        self.tree_cache = cache
+        self.request_retirer = _LoadRetirer()
+        self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
+        self.waiting_queue, self.chunked_reqs, self.running_reqs = [], [], []
+        self.grammar_manager = SimpleNamespace(grammar_queue=[])
+        self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+        self.disagg_prefill_bootstrap_queue = None
+        self.disagg_prefill_pending_chunk_rids = set()
+        self.disagg_decode_prealloc_queue = self.disagg_decode_transfer_queue = None
+        self.dllm_config = self.hisparse_coordinator = self.uocr_runtime = None
+        self.deferred_responses = None
+        self.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
+        self.request_receiver = SimpleNamespace(has_pending=lambda: False)
+        self.running_batch = SimpleNamespace(is_empty=lambda: True)
+        self.last_batch = None
+        self.running_mbs, self.mbs = [], []
+        self.batch_result_processor = SimpleNamespace(
+            snapshot_auxiliary_output_starts=Mock(return_value=[]),
+            move_logprobs_to_cpu=Mock(),
+            consume_auxiliary_output=Mock(),
+            _maybe_collect_customized_info=Mock(),
+        )
+        self.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+        self.output_streamer = _LoadStreamer()
+        self.metrics_reporter = SimpleNamespace(
+            report_prefill_stats=Mock(), enable_metrics=False
+        )
+        self.maybe_send_health_check_signal = Mock()
+        self.attn_cp_cpu_group = self.attn_tp_cpu_group = None
+        self.chunked_req = None
+        self._pending_chunked_abort_req = None
+        self.scheduler_stage_metrics = None
+
+    def _pp_send_pyobj_to_next_stage(self, data, async_send=False):
+        self.sent.append(pickle.dumps(data))
+        self.next_stage.inbox.append(self.sent[-1])
+        return []
+
+    def _pp_recv_pyobj_from_prev_stage(self):
+        return pickle.loads(self.inbox.popleft())
+
+    def send_kv_chunk(self, req, last_chunk=False, **kwargs):
+        if last_chunk:
+            req.disagg_kv_sender.state = KVPoll.Success
+
+    def admit(self, rid):
+        """A request whose prefix the linker loads in the batch being launched."""
+        req = Req(rid, "", array("q", [1]), SamplingParams())
+        req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
+        req.metadata_buffer_index = self.req_to_metadata_buffer_idx_allocator.alloc()
+        req.disagg_kv_sender = _LoadSender()
+        req.time_stats = Mock()
+        req.bootstrap_host = prefill.FAKE_BOOTSTRAP_HOST
+        self.prefill_launched_reqs.join([req])
+        self.tree_cache.linker.inflight_load_rids.append(rid)
+        self.tree_cache.linker.inflight_load_index = 0
+        return req
+
+    def batch(self, reqs):
+        return SimpleNamespace(
+            reqs=reqs,
+            chunked_req=None,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+        )
+
+    def run_batch_tail(self, batch):
+        """run_batch after the forward: the loads of the batch that just ran."""
+        failed = UnifiedRadixCache.finish_external_linker_loads(
+            self.tree_cache, batch.reqs
+        )
+        if self.chunked_req in failed:
+            self._pending_chunked_abort_req = self.chunked_req
+
+    def process_result(self, batch):
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11] * len(batch.reqs))
+        )
+        self.process_batch_result_disagg_prefill(batch, result)
+
+
+class TestPPOneStageLoadFailure(CustomTestCase):
+    """PP3 PD prefill, layer-wise linker: the load of r's prefix lands on
+    stages 0 and 2 and fails on stage 1 alone. The loop's order per
+    microbatch: transfer consensus down the stages, run the batch (its loads
+    finish), the last stage's release consensus around the ring, the batch's
+    result, then each stage's transfer queue against the release consensus.
+    With the PD local result each stage processes its result from its own
+    output right after its forward, so stage 0 sends r's KV before stage 1
+    runs the batch; without it every stage waits for the last stage's output.
+
+    Stage 1's failure is either a quiet failed read (the linker returns False:
+    atrium's LayerCounter.finish with the load quarantine switch on or off) or
+    a kept batch with the switch off (the linker raises)."""
+
+    PP, FAILED_STAGE, ROUNDS = 3, 1, 6
+    LOCAL_RESULT = {"off": False, "on": True}
+
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            published_topology(
+                role="scheduler",
+                ranks={"world_rank": 0, "dp_rank": 0},
+                pp_size=self.PP,
+            )
+        )
+        for module in (prefill, scheduler_pp_mixin):
+            stack.enter_context(
+                patch.object(
+                    module,
+                    "poll_and_all_reduce_attn_cp_tp_group",
+                    lambda senders, *groups: [sender.poll() for sender in senders],
+                )
+            )
+        stack.enter_context(patch.object(prefill, "checkpoint_kv_cache"))
+
+    def _stages(self, failure):
+        self.stages = [
+            _LoadStage(rank, self.PP, True if rank != self.FAILED_STAGE else failure)
+            for rank in range(self.PP)
+        ]
+        for stage, after in zip(self.stages, self.stages[1:] + self.stages[:1]):
+            stage.next_stage = after
+
+    def _round(self, batches=(), local_result=False):
+        """One loop iteration on every stage; returns the release consensus
+        each stage received."""
+        transferred = []
+        for stage in self.stages:
+            transferred.append(
+                SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(stage)
+            )
+            if not stage.pp_group.is_last_rank:
+                stage._pp_send_pyobj_to_next_stage(transferred[-1])
+        for stage, batch in zip(self.stages, batches):
+            stage.run_batch_tail(batch)
+            if local_result:
+                stage.process_result(batch)
+        last = self.stages[-1]
+        SchedulerPPMixin._pp_pd_send_consensus_release_ids(
+            last, [transferred[-1]], 0, None, transferred[-1]
+        )
+        releases = []
+        for stage in self.stages:
+            release = stage._pp_recv_pyobj_from_prev_stage()
+            if not stage.pp_group.is_last_rank:
+                SchedulerPPMixin._pp_pd_send_consensus_release_ids(
+                    stage,
+                    [transferred[stage.rank]],
+                    0,
+                    release,
+                    transferred[stage.rank],
+                )
+            releases.append(release)
+        if not local_result:
+            for stage, batch in zip(self.stages, batches):
+                stage.process_result(batch)
+        for stage, release in zip(self.stages, releases):
+            stage.process_disagg_prefill_transfer_queue(release)
+        return releases
+
+    def _run(self, failure, local_result):
+        """r's batch on every stage, then ROUNDS more loop iterations; returns
+        r on each stage, the releases of each round and the queued stages."""
+        self._stages(failure)
+        reqs = [stage.admit("r") for stage in self.stages]
+        batches = [stage.batch([req]) for stage, req in zip(self.stages, reqs)]
+        releases, queued = [], []
+        for round_ in range(self.ROUNDS + 1):
+            releases.append(self._round(batches if round_ == 0 else (), local_result))
+            queued.append(
+                [s.rank for s in self.stages if s.disagg_prefill_transfer_queue]
+            )
+        return reqs, releases, queued
+
+    def test_quiet_failed_read_on_one_stage_leaves_the_request_held_on_the_other_stages(
+        self,
+    ):
+        """Stage 1 aborts r with 503 and retires it in its result step; r never
+        enters stage 1's transfer queue, so the transfer consensus (the
+        intersection of the stages' queues) never holds r and the release never
+        frees it: on stages 0 and 2 r keeps its KV, its metadata buffer and its
+        queue entry, and the scheduler never becomes idle."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, releases, queued = self._run(False, local_result)
+                failed = reqs[self.FAILED_STAGE]
+                self.assertIsInstance(failed.finished_reason, FINISH_ABORT)
+                self.assertEqual(
+                    failed.finished_reason.status_code,
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                self.assertFalse(failed.kv.holds_kv)
+                self.assertEqual(failed.metadata_buffer_index, -1)
+                self.assertEqual(failed.disagg_kv_sender.state, KVPoll.Failed)
+                stage = self.stages[self.FAILED_STAGE]
+                self.assertEqual(stage.output_streamer.streamed, ["r"])
+                self.assertTrue(stage.is_fully_idle())
+
+                held = [0, 2]
+                self.assertEqual(queued, [held] * (self.ROUNDS + 1))
+                self.assertEqual([reqs[s].kv.holds_kv for s in held], [True, True])
+                self.assertEqual(
+                    [reqs[s].metadata_buffer_index >= 0 for s in held], [True, True]
+                )
+                self.assertEqual(
+                    [reqs[s].disagg_kv_sender.state for s in held],
+                    [KVPoll.Success] * 2,
+                )
+                self.assertEqual([reqs[s].finished_reason for s in held], [None] * 2)
+                self.assertFalse(
+                    any("r" in release for round_ in releases for release in round_)
+                )
+                self.assertEqual(
+                    [self.stages[s].is_fully_idle() for s in held], [False, False]
+                )
+                self.assertEqual(
+                    [self.stages[s].output_streamer.streamed for s in held], [[], []]
+                )
+
+    def test_kept_batch_switch_off_on_one_stage_raises_out_of_its_scheduler_step(self):
+        """With the switch off a kept batch raises in finish_layer_wise_loading;
+        it leaves stage 1's run_batch unhandled (fail-stop: the scheduler
+        process exits and takes the prefill server down), it does not hang."""
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                with self.assertRaisesRegex(RuntimeError, "not quiet in time"):
+                    self._run(
+                        RuntimeError("layer-wise load not quiet in time"), local_result
+                    )
+
+    def test_no_load_failure_adds_no_byte_to_either_consensus(self):
+        """Every load lands: each transfer and release consensus a stage sends
+        is the plain dict of the base ring, byte for byte."""
+        nothing, r_done = pickle.dumps({}), pickle.dumps({"r": False})
+        # Transfer, then release, per round; the last stage sends the release only.
+        relay = [nothing, nothing, r_done, r_done] + [nothing] * 2 * (self.ROUNDS - 1)
+        last = [nothing, r_done] + [nothing] * (self.ROUNDS - 1)
+        for name, local_result in self.LOCAL_RESULT.items():
+            with self.subTest(local_result=name):
+                reqs, _, queued = self._run(True, local_result)
+                self.assertEqual(
+                    [stage.sent for stage in self.stages], [relay, relay, last]
+                )
+                self.assertEqual(queued, [[0, 1, 2]] + [[]] * self.ROUNDS)
+                self.assertEqual(
+                    [req.finished_reason.to_json() for req in reqs],
+                    [FINISH_LENGTH(length=0).to_json()] * 3,
+                )
 
 
 class _OtherRelayObject:
