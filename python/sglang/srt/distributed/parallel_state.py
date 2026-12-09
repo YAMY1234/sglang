@@ -91,6 +91,8 @@ _is_musa = is_musa()
 # rows / NaN under DP attention + TP MoE on MI355X). Set to 0 to restore it.
 _AITER_CAPTURE_COPY_IN = os.environ.get("SGLANG_AITER_CAPTURE_COPY_IN", "0") == "1"
 _Q38C_AR_SMALLM_CA = os.environ.get("SGLANG_Q38C_AR_SMALLM_CA", "0") == "1"
+# TEP4: captured bf16 [<=16, 2560] TP sums on TRT's Lamport one-shot (device_communicators/tep_tpsum).
+_TC_TPSUM = os.environ.get("SGLANG_TC_TPSUM", "0") == "1"
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
@@ -708,6 +710,14 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+        if _TC_TPSUM:
+            from sglang.srt.distributed.device_communicators.tep_tpsum.hook import (
+                all_reduce as _tc_tpsum_all_reduce,
+            )
+
+            out = _tc_tpsum_all_reduce(self, input_)
+            if out is not None:
+                return out
 
         if input_.is_cpu:
             if is_shm_available(input_.dtype, self.world_size, self.local_size):
