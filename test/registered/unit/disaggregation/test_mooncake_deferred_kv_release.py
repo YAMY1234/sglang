@@ -4,10 +4,15 @@ The bootstrap thread records the ACK target while a transfer is outstanding.
 Only the transfer worker can send that ACK after its write has drained.
 """
 
+import concurrent.futures
+import logging
+import os
+import tempfile
 import threading
 import unittest
 from collections import defaultdict
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from test_deferred_decode_kv_release import (
@@ -17,10 +22,19 @@ from test_deferred_decode_kv_release import (
     WorkerFailureAbortScenarios,
 )
 
+from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    AbortAck,
+    AbortNotification,
+    AckTarget,
+    CommonKVManager,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.mooncake import conn as mooncake_conn
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -29,6 +43,17 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 ROOM = 106
 DECODE_IP = "10.0.0.2"
 DECODE_PORT = 6000
+SESSION = f"{DECODE_IP}:{DECODE_PORT}"
+PAGE_BYTES = 64
+SRC_BASE, DST_BASE = 0x100000, 0x900000
+# The room's own prefill pages and its decode pages.
+ROOM_PAGES = np.array([40, 41, 42], dtype=np.int32)
+DST_PAGES = np.array([7, 8, 9], dtype=np.int32)
+_LOG_TAGS = {
+    "LATE_WRITE armed": "armed",
+    "LATE_WRITE done": "done",
+    "LATE_WRITE skipped": "skipped",
+}
 
 
 def _manager(
@@ -40,6 +65,7 @@ def _manager(
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
+    manager._late_write_pending = set()
     manager._staging_outstanding = {}
     manager.check_status = lambda room: manager.request_status[room]
     manager.update_status = lambda room, value: manager.request_status.__setitem__(
@@ -60,6 +86,26 @@ def _chunk() -> TransferKVChunk:
         prefill_aux_index=None,
         state_indices=None,
     )
+
+
+class _EventLog(logging.Handler):
+    def __init__(self, events: list):
+        super().__init__(logging.WARNING)
+        self.events = events
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.events.append(("log", record.getMessage()))
+
+
+def _trace(events: list) -> list:
+    """Event kinds in order, late-write log lines by tag, other log lines dropped."""
+    trace = []
+    for kind, *rest in events:
+        if kind == "log":
+            kind = next((tag for key, tag in _LOG_TAGS.items() if key in rest[0]), None)
+        if kind is not None:
+            trace.append(kind)
+    return trace
 
 
 def _last_chunk() -> TransferKVChunk:
@@ -233,6 +279,271 @@ class TestMooncakeAbortNotification(
 
                 manager.send_aux.assert_called_once()
                 self.assertEqual(manager._sent, [])
+
+    def _late_write_env(self, delay: float, limit: int = 1, gate: str = ""):
+        """Turn the test-only late write on, with a fresh per-process count."""
+        self.enterContext(envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.override(delay))
+        self.enterContext(envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.override(limit))
+        self.enterContext(envs.SGLANG_TEST_DISAGG_FAILURE_GATE_FILE.override(gate))
+        injector = disagg_utils._LateWriteInjector()
+        self.enterContext(patch.object(mooncake_conn, "late_write_injector", injector))
+        return injector
+
+    def _late_write_manager(self):
+        """ROOM sent to one decode rank through the real send_kvcache and acked through
+        the real _send_abort_ack; only the engine and the ack socket are fake. Engine
+        writes, acks and this module's warnings land in manager.events in order."""
+        self.enterContext(
+            get_context().override_server_args(enable_unified_memory=False)
+        )
+        manager = _manager()
+        self._prepare_worker(manager)
+        del manager.send_kvcache, manager._send_abort_ack
+        manager._dsa_p_records = manager._dsa_d576_psend = False
+        manager._nvfp4_wire = None
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[SRC_BASE],
+            kv_data_lens=[64 * PAGE_BYTES],
+            kv_item_lens=[PAGE_BYTES],
+            kv_layer_ids=[0],
+            aux_data_ptrs=[0] * 8,
+            aux_item_lens=[64] * 8,
+        )
+        manager.decode_kv_args_table = {
+            SESSION: SimpleNamespace(
+                requires_dcp_relayout=False,
+                dst_aux_ptrs=[0] * 8,
+                dst_aux_item_lens=None,
+                dst_kv_ptrs=[DST_BASE],
+                dst_kv_layer_ids=[0],
+                dst_kv_item_len=PAGE_BYTES,
+                dst_attn_tp_size=1,
+            )
+        }
+        manager.transfer_infos = {
+            ROOM: {
+                SESSION: TransferInfo(
+                    room=ROOM,
+                    endpoint=DECODE_IP,
+                    dst_port=DECODE_PORT,
+                    mooncake_session_id=SESSION,
+                    dst_kv_indices=DST_PAGES,
+                    dst_aux_index=0,
+                    dst_state_indices=[[1]],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                )
+            }
+        }
+        executor = concurrent.futures.ThreadPoolExecutor(1)
+        self.addCleanup(executor.shutdown)
+        manager.transfer_queues = [MagicMock()]
+        manager.executors = [executor]
+
+        manager.events = events = []
+        manager.write_entered = threading.Event()
+        # Cleared by a test to hold the engine inside a write.
+        manager.write_release = threading.Event()
+        manager.write_release.set()
+        manager.write_rc = 0
+        manager.acked = threading.Semaphore(0)
+        manager.late_write_finished = threading.Event()
+        late_write = manager._late_write
+
+        def batch_transfer_sync(session, src, dst, lengths):
+            manager.write_entered.set()
+            manager.write_release.wait(10)
+            events.append(("write", session, src, dst, lengths))
+            return manager.write_rc
+
+        def send_multipart(endpoint, frames, is_ipv6=False):
+            events.append(("ack", endpoint, AbortAck.from_zmq(frames)))
+            manager.acked.release()
+
+        def run_late_write(*args):
+            try:
+                late_write(*args)
+            finally:
+                manager.late_write_finished.set()
+
+        manager.engine = SimpleNamespace(batch_transfer_sync=batch_transfer_sync)
+        manager._send_multipart_locked = send_multipart
+        manager._late_write = run_late_write
+        handler = _EventLog(events)
+        mooncake_logger = logging.getLogger(mooncake_conn.__name__)
+        mooncake_logger.addHandler(handler)
+        self.addCleanup(mooncake_logger.removeHandler, handler)
+        return manager
+
+    def test_late_write_off_by_default_acks_as_before(self):
+        self.enterContext(patch.dict(os.environ))
+        envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.clear()
+        envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.clear()
+        manager = self._late_write_manager()
+
+        with patch.object(threading, "Thread") as thread:
+            self._dispatch_abort(manager)
+
+        thread.assert_not_called()
+        self.assertEqual(_trace(manager.events), ["ack"])
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+
+    def test_late_write_holds_the_drain_ack_until_it_returns(self):
+        injector = self._late_write_env(delay=0.2)
+        manager = self._late_write_manager()
+        chunk = TransferKVChunk(
+            room=ROOM,
+            prefill_kv_indices=ROOM_PAGES,
+            index_slice=slice(0, len(ROOM_PAGES)),
+            is_last_chunk=False,
+            prefill_aux_index=None,
+            state_indices=None,
+        )
+        queue = MagicMock()
+        queue.get.side_effect = [chunk, None]
+        manager.transfer_worker(queue, MagicMock())
+        manager.write_entered.clear()
+        manager.write_release.clear()
+
+        self._dispatch_abort(manager)
+        # Room teardown (worker cleanup, sender clear) during the delay: the write
+        # uses what was captured when it was armed.
+        manager.transfer_infos.pop(ROOM)
+        manager.decode_kv_args_table.clear()
+        self.assertTrue(manager.write_entered.wait(5))
+        self.assertEqual(_trace(manager.events), ["write", "armed"])
+        self.assertIn(ROOM, manager._late_write_pending)
+
+        manager.write_release.set()
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(
+            _trace(manager.events), ["write", "armed", "write", "done", "ack"]
+        )
+        (_, _, room_src, room_dst, room_len), (_, session, src, dst, length) = [
+            event for event in manager.events if event[0] == "write"
+        ]
+        self.assertEqual(session, SESSION)
+        self.assertEqual((dst, length), (room_dst, room_len))
+        self.assertEqual(dst, [DST_BASE + int(DST_PAGES[0]) * PAGE_BYTES])
+        self.assertNotEqual(src, room_src)
+        _, endpoint, ack = manager.events[-1]
+        self.assertEqual(endpoint, f"tcp://{SESSION}")
+        self.assertEqual(
+            (ack.room, ack.prefill_rank, ack.generation), (ROOM, 0, ABORT_GENERATION)
+        )
+        self.assertEqual(injector.armed, 1)
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+
+    def test_late_write_holds_the_ack_through_a_skipped_chunk(self):
+        """transfer_worker's skip path pops the room's count and retries the ack;
+        that ack must still wait for the pending late write."""
+        self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        # A chunk already counted (re-enqueued after a staging defer) keeps the
+        # ABORT handler's own drain check from acking.
+        chunk = _chunk()
+        chunk.staging_counted = True
+        manager._staging_outstanding[ROOM] = 1
+        manager.write_release.clear()
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.write_entered.wait(5))
+        self._run_worker(manager, chunk)
+        self.assertEqual(_trace(manager.events), ["armed"])
+        self.assertIn(ROOM, manager._deferred_ack_targets)
+
+        manager.write_release.set()
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(_trace(manager.events), ["armed", "write", "done", "ack"])
+
+    def test_failed_late_write_poisons_the_room_and_never_acks(self):
+        """A late write that returns non-zero may still be writing, so like a failed
+        production send it poisons the room instead of acking."""
+        self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        manager.write_rc = -1
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.late_write_finished.wait(5))
+
+        self.assertEqual(_trace(manager.events), ["armed", "write", "done"])
+        self.assertIn(
+            f"SGLANG_TEST_DISAGG_LATE_WRITE done room={ROOM} pid={os.getpid()} rc=-1 ",
+            manager.events[-1][1],
+        )
+        self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+        self.assertEqual(manager._late_write_pending, set())
+
+    def test_late_write_holds_a_second_decode_ranks_ack_too(self):
+        """Another decode rank's ABORT for the pending room neither arms a second
+        write nor gets its ack before the pending write returns."""
+        injector = self._late_write_env(delay=0.01, limit=2)
+        manager = self._late_write_manager()
+        manager.write_release.clear()
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.write_entered.wait(5))
+        second = AbortNotification(
+            ROOM, DECODE_IP, DECODE_PORT + 1, ABORT_GENERATION
+        ).to_zmq()
+        self.assertTrue(manager._handle_abort_notification(second))
+        self.assertEqual(_trace(manager.events), ["armed"])
+
+        manager.write_release.set()
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(
+            _trace(manager.events), ["armed", "write", "done", "ack", "ack"]
+        )
+        self.assertEqual(
+            {event[1] for event in manager.events if event[0] == "ack"},
+            {
+                f"tcp://{DECODE_IP}:{DECODE_PORT}",
+                f"tcp://{DECODE_IP}:{DECODE_PORT + 1}",
+            },
+        )
+        self.assertEqual(injector.armed, 1)
+
+    def test_late_write_respects_gate_and_max(self):
+        gate = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "gate")
+        injector = self._late_write_env(delay=0.01, limit=1, gate=gate)
+        for name, gate_exists, expected in (
+            ("gate closed", False, ["ack"]),
+            ("gate open", True, ["armed", "write", "done", "ack"]),
+            ("past max", True, ["ack"]),
+        ):
+            with self.subTest(name=name):
+                if gate_exists and not os.path.exists(gate):
+                    open(gate, "w").close()
+                    injector.next_gate_check = 0.0
+                manager = self._late_write_manager()
+                self._dispatch_abort(manager)
+                if expected != ["ack"]:
+                    self.assertTrue(manager.acked.acquire(timeout=5))
+                self.assertEqual(_trace(manager.events), expected)
+                self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(injector.armed, 1)
+
+    def test_late_write_without_destination_is_skipped(self):
+        injector = self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        manager.transfer_infos.pop(ROOM)
+
+        self._dispatch_abort(manager)
+
+        self.assertEqual(_trace(manager.events), ["skipped", "ack"])
+        self.assertEqual(
+            manager.events[0][1],
+            f"SGLANG_TEST_DISAGG_LATE_WRITE skipped room={ROOM} pid={os.getpid()} "
+            "reason=no_destination",
+        )
+        self.assertEqual(injector.armed, 0)
+        self.assertEqual(manager._late_write_pending, set())
 
 
 if __name__ == "__main__":

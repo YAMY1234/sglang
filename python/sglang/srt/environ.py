@@ -429,6 +429,10 @@ class Envs:
     SGLANG_TEST_DISAGG_FAILURE_GATE_FILE = EnvStr("")
     # Decode counts prefill's drain ack for an injected room only this many seconds after the failure
     SGLANG_TEST_DISAGG_ABORT_ACK_DELAY_S = EnvFloat(0.0)
+    # Prefill holds an aborted room's drain ack until it rewrites the room's decode pages this many
+    # seconds later, at most MAX rooms per process, after the gate file exists
+    SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S = EnvFloat(0.0)
+    SGLANG_TEST_DISAGG_LATE_WRITE_MAX = EnvInt(0)
     SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB = EnvFloat(0.0)
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)

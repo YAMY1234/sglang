@@ -296,6 +296,7 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    _late_write_pending = frozenset()
     # Decode late binding (set by DecodeLateBinding when enabled): counters and
     # rooms this rank handed to another DP rank (room -> monotonic time).
     late_binding_stats: Optional[Dict[str, int]] = None
@@ -432,6 +433,9 @@ class CommonKVManager(BaseKVManager):
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
         self._deferred_ack_poisoned_rooms: Set[int] = set()
+        # Test only (SGLANG_TEST_DISAGG_LATE_WRITE_*): aborted rooms whose drain ack
+        # waits for an injected late write to their decode pages.
+        self._late_write_pending: Set[int] = set()
         self.defer_decode_allocation = (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         )
@@ -1148,6 +1152,8 @@ class CommonKVManager(BaseKVManager):
     def _maybe_ack_drained_abort(self, room: int) -> None:
         """Send the deferred ack once an aborted room's chunks have drained
         (outstanding == 0). pop() makes it fire at most once."""
+        if room in self._late_write_pending:
+            return
         if self._staging_outstanding.get(room, 0) > 0:
             return
         if room in self._deferred_ack_poisoned_rooms:

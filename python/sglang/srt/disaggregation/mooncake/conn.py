@@ -60,6 +60,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     filter_kv_indices_for_shard_rank,
     is_elided_entry,
+    late_write_injector,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -3333,6 +3334,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
             return
+        # Arm before registering the target, which a concurrent drain could ack at once.
+        if room not in self._late_write_pending and late_write_injector.can_arm():
+            self._arm_late_write(room)
         self.register_deferred_ack_target(room, ack_target)
         self._maybe_ack_drained_abort(room)
         if room_active:
@@ -3341,6 +3345,86 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "ACK deferred until transfer drains",
                 room,
             )
+
+    def _arm_late_write(self, room: int) -> None:
+        """Test only: hold this aborted room's drain ack until other pages of ours are
+        written into all its decode pages SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S later."""
+        infos = self.transfer_infos.get(room, {})
+        dsts = [
+            (info, self.decode_kv_args_table[info.mooncake_session_id])
+            for info in infos.values()
+            if not info.is_dummy
+        ]
+        if not dsts:
+            logger.warning(
+                "SGLANG_TEST_DISAGG_LATE_WRITE skipped room=%s pid=%d reason=no_destination",
+                room,
+                os.getpid(),
+            )
+            return
+        self._late_write_pending.add(room)
+        late_write_injector.armed += 1
+        delay = envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get()
+        logger.warning(
+            "SGLANG_TEST_DISAGG_LATE_WRITE armed room=%s pid=%d n=%d/%d dst_pages=%d delay=%.3f",
+            room,
+            os.getpid(),
+            late_write_injector.armed,
+            envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.get(),
+            sum(len(info.dst_kv_indices) for info, _ in dsts),
+            delay,
+        )
+        # The executor of the queue add_transfer_request shards this room to.
+        port_sum = sum(int(session.rsplit(":", 1)[1]) for session in infos)
+        executor = self.executors[port_sum % len(self.transfer_queues)]
+        # A thread, not an executor task: send_kvcache submits to it and waits.
+        threading.Thread(
+            target=self._late_write, args=(room, dsts, executor, delay), daemon=True
+        ).start()
+
+    def _late_write(self, room: int, dsts, executor, delay: float) -> None:
+        start = time.monotonic()
+        rc = -1
+        # try/finally only so a raising write is still poisoned, logged and released.
+        try:
+            time.sleep(delay)
+            pages = min(
+                data_len // item_len
+                for data_len, item_len in zip(
+                    self.kv_args.kv_data_lens, self.kv_args.kv_item_lens
+                )
+            )
+            rcs = []
+            for info, reg in dsts:
+                # Our pages 1.., not the room's: the write must change decode's bytes.
+                src = np.arange(1, 1 + len(info.dst_kv_indices), dtype=np.int32) % pages
+                rcs.append(
+                    self.send_kvcache(
+                        info.mooncake_session_id,
+                        src,
+                        reg.dst_kv_ptrs,
+                        info.dst_kv_indices,
+                        executor,
+                        dst_layer_ids=reg.dst_kv_layer_ids,
+                        dst_device_kv_indices=info.dst_device_kv_indices,
+                        dst_kv_item_len=reg.dst_kv_item_len,
+                        dst_attn_tp_size=reg.dst_attn_tp_size,
+                    )
+                )
+            rc = next((r for r in rcs if r != 0), 0)
+        finally:
+            if rc != 0:
+                # As for a failed production send: it may still be writing, so never ack.
+                self._poison_unsettled_send(room)
+            logger.warning(
+                "SGLANG_TEST_DISAGG_LATE_WRITE done room=%s pid=%d rc=%d elapsed=%.3f",
+                room,
+                os.getpid(),
+                rc,
+                time.monotonic() - start,
+            )
+            self._late_write_pending.discard(room)
+            self._maybe_ack_drained_abort(room)
 
     def _handle_legacy_abort_notification(
         self, notification: AbortNotification, room_active: bool

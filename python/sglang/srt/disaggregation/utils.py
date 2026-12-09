@@ -257,21 +257,12 @@ def _log_injected_failure(room) -> bool:
     return True
 
 
-class _RequestFailureInjector:
-    """Test only: fail every EVERY-th decode transfer-queue request seen after the gate file exists,
-    at most MAX per process.
-
-    Decided once per bootstrap room, so a request's later polls keep its decision, and
-    applied from its first poll after its destination is published to prefill."""
+class _InjectionGate:
+    """Test only: open once SGLANG_TEST_DISAGG_FAILURE_GATE_FILE exists (at once when unset)."""
 
     def __init__(self):
-        self.seen = set()
-        # room -> (n, seen) at the decision; failed_at marks it applied.
-        self.failed = {}
-        self.failed_at = {}
         self.gate_open = False
         self.next_gate_check = 0.0
-        self.announced = False
 
     def _gate_is_open(self) -> bool:
         if not self.gate_open:
@@ -285,6 +276,22 @@ class _RequestFailureInjector:
                     return False
             self.gate_open = True
         return True
+
+
+class _RequestFailureInjector(_InjectionGate):
+    """Test only: fail every EVERY-th decode transfer-queue request seen after the gate file exists,
+    at most MAX per process.
+
+    Decided once per bootstrap room, so a request's later polls keep its decision, and
+    applied from its first poll after its destination is published to prefill."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = set()
+        # room -> (n, seen) at the decision; failed_at marks it applied.
+        self.failed = {}
+        self.failed_at = {}
+        self.announced = False
 
     def poll(self, pollers, decode_reqs, every: int) -> List[int]:
         if not self.announced:
@@ -348,6 +355,24 @@ class _RequestFailureInjector:
 
 
 _request_failure_injector = _RequestFailureInjector()
+
+
+class _LateWriteInjector(_InjectionGate):
+    """Test only (prefill): SGLANG_TEST_DISAGG_LATE_WRITE_* writes armed in this process."""
+
+    def __init__(self):
+        super().__init__()
+        self.armed = 0
+
+    def can_arm(self) -> bool:
+        return (
+            envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get() > 0
+            and self._gate_is_open()
+            and self.armed < envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.get()
+        )
+
+
+late_write_injector = _LateWriteInjector()
 
 
 def injected_abort_ack_held(room: int) -> bool:
