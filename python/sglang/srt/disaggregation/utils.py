@@ -308,7 +308,7 @@ class _RequestFailureInjector(_InjectionGate):
             return [int(poller.poll()) for poller in pollers]
         limit = envs.SGLANG_TEST_DISAGG_FAILURE_MAX.get()
         polls = []
-        for poller, decode_req in zip(pollers, decode_reqs):
+        for poller, decode_req in zip(pollers, decode_reqs, strict=True):
             room = decode_req.req.bootstrap_room
             if room not in self.seen:
                 self.seen.add(room)
@@ -397,6 +397,8 @@ def _poll_with_failure_injection(
     if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
         # The room is read from reqs, each poller's request: a poller (a fake
         # receiver, a HiCache restore-gated wrapper) need not carry one.
+        # strict: on a length mismatch the pollers before it were already polled when
+        # ValueError is raised; only the injecting paths (PROB, EVERY) zip with reqs.
         return [
             (
                 int(KVPoll.Failed)

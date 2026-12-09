@@ -66,6 +66,8 @@ def _manager(
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._late_write_pending = set()
+    manager._late_write_held = {}
+    manager._late_write_lock = threading.Lock()
     manager._staging_outstanding = {}
     manager.check_status = lambda room: manager.request_status[room]
     manager.update_status = lambda room, value: manager.request_status.__setitem__(
@@ -108,6 +110,12 @@ def _trace(events: list) -> list:
     return trace
 
 
+def _late_write_line(events: list, tag: str) -> str:
+    """The one late-write log line with this tag."""
+    [line] = [e[1] for e in events if e[0] == "log" and f"LATE_WRITE {tag} " in e[1]]
+    return line
+
+
 def _last_chunk() -> TransferKVChunk:
     return TransferKVChunk(
         room=ROOM,
@@ -146,6 +154,9 @@ class TestMooncakeAbortNotification(
 
     def _prepare_worker(self, manager, num_dsts: int = 1) -> None:
         """Wire transfer_worker to num_dsts decode ranks that all need the room."""
+        self.enterContext(
+            get_context().override_server_args(enable_unified_memory=False)
+        )
         manager.enable_trace = False
         manager.enable_staging = False
         manager.is_mla_backend = True
@@ -160,8 +171,13 @@ class TestMooncakeAbortNotification(
         manager.failed_sessions = set()
         manager.state_layout_rejections = {}
         manager.req_to_decode_prefix_len = {}
+        manager._dsa_p_records = manager._dsa_d576_psend = False
+        manager._nvfp4_wire = None
         manager.kv_args = MagicMock(
-            kv_data_ptrs=[0x1000], aux_data_ptrs=[0] * 8, aux_item_lens=[64] * 8
+            kv_data_ptrs=[0x1000],
+            aux_data_ptrs=[0] * 8,
+            aux_item_lens=[64] * 8,
+            nvfp4_pd_sources=None,
         )
         manager._get_dsa_cache_transfer_skip_flags = lambda info: (False, False)
         manager.decode_kv_args_table = {}
@@ -172,6 +188,7 @@ class TestMooncakeAbortNotification(
                 requires_dcp_relayout=False,
                 dst_aux_ptrs=[0] * 8,
                 dst_aux_item_lens=None,
+                nvfp4_pd=None,
             )
             manager.transfer_infos[ROOM][(DECODE_IP, DECODE_PORT + i)] = TransferInfo(
                 room=ROOM,
@@ -293,14 +310,9 @@ class TestMooncakeAbortNotification(
         """ROOM sent to one decode rank through the real send_kvcache and acked through
         the real _send_abort_ack; only the engine and the ack socket are fake. Engine
         writes, acks and this module's warnings land in manager.events in order."""
-        self.enterContext(
-            get_context().override_server_args(enable_unified_memory=False)
-        )
         manager = _manager()
         self._prepare_worker(manager)
         del manager.send_kvcache, manager._send_abort_ack
-        manager._dsa_p_records = manager._dsa_d576_psend = False
-        manager._nvfp4_wire = None
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
         manager.kv_args = SimpleNamespace(
@@ -310,6 +322,7 @@ class TestMooncakeAbortNotification(
             kv_layer_ids=[0],
             aux_data_ptrs=[0] * 8,
             aux_item_lens=[64] * 8,
+            gpu_id=0,
         )
         manager.decode_kv_args_table = {
             SESSION: SimpleNamespace(
@@ -382,11 +395,13 @@ class TestMooncakeAbortNotification(
         envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.clear()
         envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.clear()
         manager = self._late_write_manager()
+        manager._late_write_lock = MagicMock()
 
         with patch.object(threading, "Thread") as thread:
             self._dispatch_abort(manager)
 
         thread.assert_not_called()
+        manager._late_write_lock.__enter__.assert_not_called()
         self.assertEqual(_trace(manager.events), ["ack"])
         self.assertEqual(manager._late_write_pending, set())
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
@@ -429,36 +444,91 @@ class TestMooncakeAbortNotification(
         self.assertEqual((dst, length), (room_dst, room_len))
         self.assertEqual(dst, [DST_BASE + int(DST_PAGES[0]) * PAGE_BYTES])
         self.assertNotEqual(src, room_src)
-        _, endpoint, ack = manager.events[-1]
+        [(_, endpoint, ack)] = [e for e in manager.events if e[0] == "ack"]
         self.assertEqual(endpoint, f"tcp://{SESSION}")
         self.assertEqual(
             (ack.room, ack.prefill_rank, ack.generation), (ROOM, 0, ABORT_GENERATION)
         )
         self.assertEqual(injector.armed, 1)
+        self.assertTrue(manager.late_write_finished.wait(5))
         self.assertEqual(manager._late_write_pending, set())
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
+        self.assertRegex(
+            manager.events[-1][1],
+            rf"^SGLANG_TEST_DISAGG_LATE_WRITE acked room={ROOM} pid={os.getpid()} "
+            r"targets=1 t=\d+\.\d{6}$",
+        )
 
     def test_late_write_holds_the_ack_through_a_skipped_chunk(self):
         """transfer_worker's skip path pops the room's count and retries the ack;
-        that ack must still wait for the pending late write."""
-        self._late_write_env(delay=0.01)
+        neither the target held for the write nor one registered before the room
+        was armed may be acked before the write returns."""
+        gate = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "gate")
+        injector = self._late_write_env(delay=0.01, gate=gate)
         manager = self._late_write_manager()
         # A chunk already counted (re-enqueued after a staging defer) keeps the
-        # ABORT handler's own drain check from acking.
+        # ABORT handlers' own drain checks from acking.
         chunk = _chunk()
         chunk.staging_counted = True
         manager._staging_outstanding[ROOM] = 1
         manager.write_release.clear()
 
+        # One decode rank aborts before the gate opens, another arms the room.
         self._dispatch_abort(manager)
+        open(gate, "w").close()
+        injector.next_gate_check = 0.0
+        second = AbortNotification(
+            ROOM, DECODE_IP, DECODE_PORT + 1, ABORT_GENERATION
+        ).to_zmq()
+        self.assertTrue(manager._handle_abort_notification(second))
         self.assertTrue(manager.write_entered.wait(5))
         self._run_worker(manager, chunk)
         self.assertEqual(_trace(manager.events), ["armed"])
-        self.assertIn(ROOM, manager._deferred_ack_targets)
+        self.assertEqual(
+            list(manager._deferred_ack_targets[ROOM]), [(DECODE_IP, DECODE_PORT)]
+        )
+        self.assertEqual(
+            list(manager._late_write_held[ROOM]), [(DECODE_IP, DECODE_PORT + 1)]
+        )
 
         manager.write_release.set()
         self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertTrue(manager.acked.acquire(timeout=5))
+        self.assertEqual(
+            _trace(manager.events), ["armed", "write", "done", "ack", "ack"]
+        )
+
+    def test_late_write_holds_an_ack_a_drain_could_pop_mid_arm(self):
+        """The worker's skip-path drain passes the pending check, then the bootstrap
+        thread runs the whole ABORT handler before the drain pops the targets. The
+        target must be out of the drain's reach, so the ack waits for the write."""
+        self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        manager.write_release.clear()
+        abort = self._dispatch_abort
+        handled = []
+
+        class AbortAfterPendingCheck(defaultdict):
+            def get(self, room, default=None):
+                # Read by the drain only once the room was found not pending.
+                if room == ROOM and not handled:
+                    handled.append(room)
+                    abort(manager)
+                return super().get(room, default)
+
+        manager._staging_outstanding = AbortAfterPendingCheck(int)
+        # The ABORT marks the room Failed first, which sends the worker's next
+        # chunk down the skip path while the handler runs.
+        manager.request_status[ROOM] = KVPoll.Failed
+        self._run_worker(manager, _chunk())
+        self.assertEqual(handled, [ROOM])
+        self.assertEqual(_trace(manager.events), ["armed"])
+        self.assertNotIn(ROOM, manager._deferred_ack_targets)
+
+        manager.write_release.set()
+        self.assertTrue(manager.late_write_finished.wait(5))
         self.assertEqual(_trace(manager.events), ["armed", "write", "done", "ack"])
+        self.assertIn(" targets=1 ", _late_write_line(manager.events, "acked"))
 
     def test_failed_late_write_poisons_the_room_and_never_acks(self):
         """A late write that returns non-zero may still be writing, so like a failed
@@ -473,8 +543,9 @@ class TestMooncakeAbortNotification(
         self.assertEqual(_trace(manager.events), ["armed", "write", "done"])
         self.assertIn(
             f"SGLANG_TEST_DISAGG_LATE_WRITE done room={ROOM} pid={os.getpid()} rc=-1 ",
-            manager.events[-1][1],
+            _late_write_line(manager.events, "done"),
         )
+        self.assertIn(" targets=0 ", _late_write_line(manager.events, "acked"))
         self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
         self.assertNotIn(ROOM, manager._deferred_ack_targets)
         self.assertEqual(manager._late_write_pending, set())
@@ -508,6 +579,8 @@ class TestMooncakeAbortNotification(
             },
         )
         self.assertEqual(injector.armed, 1)
+        self.assertTrue(manager.late_write_finished.wait(5))
+        self.assertIn(" targets=2 ", _late_write_line(manager.events, "acked"))
 
     def test_late_write_respects_gate_and_max(self):
         gate = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "gate")
@@ -544,6 +617,47 @@ class TestMooncakeAbortNotification(
         )
         self.assertEqual(injector.armed, 0)
         self.assertEqual(manager._late_write_pending, set())
+
+    def test_late_write_arm_error_is_skipped_and_acks_as_usual(self):
+        """An arming error must not leave the bootstrap thread's handler: the room
+        is not left pending and its ack follows the drain as if never armed."""
+        injector = self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        manager.transfer_queues = []  # as after teardown()
+
+        self._dispatch_abort(manager)
+
+        self.assertEqual(_trace(manager.events), ["skipped", "ack"])
+        self.assertEqual(
+            manager.events[0][1],
+            f"SGLANG_TEST_DISAGG_LATE_WRITE skipped room={ROOM} pid={os.getpid()} "
+            "reason=error error=ZeroDivisionError('integer modulo by zero')",
+        )
+        self.assertEqual(injector.armed, 0)
+        self.assertEqual(manager._late_write_pending, set())
+        self.assertEqual(manager._late_write_held, {})
+
+    def test_late_write_skips_an_elided_kv_entry(self):
+        """A 0-length (elided) KV entry has no pages to count, and moves nothing."""
+        self._late_write_env(delay=0.01)
+        manager = self._late_write_manager()
+        kv_args = manager.kv_args
+        kv_args.kv_data_ptrs = [SRC_BASE, 0]
+        kv_args.kv_data_lens = [64 * PAGE_BYTES, 0]
+        kv_args.kv_item_lens = [PAGE_BYTES, 0]
+        kv_args.kv_layer_ids = [0, 1]
+        reg = manager.decode_kv_args_table[SESSION]
+        reg.dst_kv_ptrs = [DST_BASE, 0]
+        reg.dst_kv_layer_ids = [0, 1]
+
+        self._dispatch_abort(manager)
+        self.assertTrue(manager.late_write_finished.wait(5))
+
+        self.assertEqual(_trace(manager.events), ["armed", "write", "done", "ack"])
+        self.assertIn(" rc=0 ", _late_write_line(manager.events, "done"))
+        [(_, _, src, dst, _)] = [e for e in manager.events if e[0] == "write"]
+        self.assertEqual(dst, [DST_BASE + int(DST_PAGES[0]) * PAGE_BYTES])
+        self.assertEqual(src, [SRC_BASE + PAGE_BYTES])
 
 
 if __name__ == "__main__":

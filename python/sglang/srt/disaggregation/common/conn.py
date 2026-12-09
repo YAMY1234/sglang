@@ -434,8 +434,11 @@ class CommonKVManager(BaseKVManager):
         # can no longer prove quiescent. A new room lifecycle clears this state.
         self._deferred_ack_poisoned_rooms: Set[int] = set()
         # Test only (SGLANG_TEST_DISAGG_LATE_WRITE_*): aborted rooms whose drain ack
-        # waits for an injected late write to their decode pages.
+        # waits for an injected late write to their decode pages, and the ack targets
+        # held out of _deferred_ack_targets until it returns (under the lock).
         self._late_write_pending: Set[int] = set()
+        self._late_write_held: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
+        self._late_write_lock = threading.Lock()
         self.defer_decode_allocation = (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         )
@@ -1149,18 +1152,21 @@ class CommonKVManager(BaseKVManager):
         except Exception as e:
             logger.debug(f"Failed to send drained ABORT_ACK for room {room}: {e}")
 
-    def _maybe_ack_drained_abort(self, room: int) -> None:
+    def _maybe_ack_drained_abort(self, room: int) -> int:
         """Send the deferred ack once an aborted room's chunks have drained
-        (outstanding == 0). pop() makes it fire at most once."""
+        (outstanding == 0). pop() makes it fire at most once. Returns the number
+        of targets acked."""
         if room in self._late_write_pending:
-            return
+            return 0
         if self._staging_outstanding.get(room, 0) > 0:
-            return
+            return 0
         if room in self._deferred_ack_poisoned_rooms:
             # A target registered concurrently with the poison must not fire.
             self._deferred_ack_targets.pop(room, None)
-            return
-        self._send_abort_acks(room, self._deferred_ack_targets.pop(room, None))
+            return 0
+        targets = self._deferred_ack_targets.pop(room, None) or {}
+        self._send_abort_acks(room, targets)
+        return len(targets)
 
     def _send_abort_acks(
         self, room: int, targets: Optional[Dict[Tuple[str, int], AckTarget]]
