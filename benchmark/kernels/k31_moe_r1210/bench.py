@@ -29,7 +29,9 @@ def parse_args():
     p.add_argument("--tokens", default="8192,16384,32768")
     p.add_argument("--cases", default="uniform,skewed", help="uniform,skewed,cap:L1,cap:L46,cap:L92")
     p.add_argument("--capture-dir", type=Path)
+    p.add_argument("--include-router", action="store_true", help="include served sigmoid/bias TopK on reconstructed logits")
     p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--smoke-reps", type=int, default=1, help="fresh reference and arm comparisons per smoke case")
     p.add_argument("--warm", type=float, default=2.0)
     p.add_argument("--win", type=float, default=6.0)
     p.add_argument("--seed", type=int, default=1234)
@@ -43,6 +45,7 @@ def parse_args():
     p.add_argument("--table-out", type=Path, help="save the base tactic table for a separate profiler process")
     p.add_argument("--arms", help="served or served,override; default includes override when supplied")
     p.add_argument("--variants", default="served", help="comma-separated variants.py set_variant names")
+    p.add_argument("--select-arms", help="filter tactic/variant cross-product by exact final comma-separated arm names")
     return p.parse_args()
 
 
@@ -58,6 +61,8 @@ def main():
         raise ValueError("tokens/window must be positive and warm must be nonnegative")
     if args.mode == "time" and args.reps < 3:
         raise ValueError("time mode requires at least three repetitions")
+    if args.smoke_reps < 1:
+        raise ValueError("--smoke-reps must be positive")
     if any(c.startswith("cap:") for c in cases) and args.capture_dir is None:
         raise ValueError("captured cases require --capture-dir")
     max_tokens = args.max_tokens or max(tokens)
@@ -113,6 +118,11 @@ def main():
          torch=torch.__version__, cuda=torch.version.cuda, power_limit_w=power_limit,
          env={k: v for k, v in os.environ.items() if k.startswith(("K31PF_", "SGLANG_K31_PREFILL_MOE"))},
          files={str(Path(__file__).resolve()): sha256(__file__), a4w4.__file__: sha256(a4w4.__file__)})
+    emit(part="boundary", include_router=args.include_router,
+         included=[*( ["biased sigmoid TopK"] if args.include_router else []),
+                   "token NVFP4 quantization", "route sort", "FC1+SiTU+NVFP4 quantization", "FC2+weighted atomic combine"],
+         excluded=["router GEMM", "latent projections"],
+         class_table_difference="historical MoE class includes TopK and sort but assigns token quantization to norm/act/quant")
 
     E, H, I, K = 896, 3584, 3072, 16
     gen = torch.Generator(device=device).manual_seed(args.seed)
@@ -225,6 +235,46 @@ def main():
         raise ValueError("non-served variants require variants.py beside bench.py")
     run_arms = [(a, v, a if v == "served" else (v if a == "served" else f"{a}:{v}"))
                 for a in arms for v in variant_names]
+    if args.select_arms is not None:
+        selected = args.select_arms.split(",")
+        if not selected or any(not name for name in selected):
+            raise ValueError("--select-arms must contain nonempty exact arm names")
+        available = {name for _, _, name in run_arms}
+        missing = set(selected) - available
+        if missing:
+            raise ValueError(f"Unknown selected arms {sorted(missing)}; available arms are {sorted(available)}")
+        run_arms = [item for item in run_arms if item[2] in selected]
+        if not run_arms:
+            raise ValueError("--select-arms selected no arms")
+    emit(part="selected_arms", arms=[name for _, _, name in run_arms])
+
+    router = None
+    router_bias = None
+    if args.include_router:
+        router_module = importlib.import_module("sglang.kernels.ops.moe.moe_fused_gate")
+        radix_module = importlib.import_module("sglang.kernels.ops.moe.moe_route_radix")
+        router = router_module.moe_fused_gate
+        router_bias = torch.zeros(E, device=device, dtype=torch.float32)
+        emit(part="router", api="sglang.kernels.ops.moe.moe_fused_gate.moe_fused_gate",
+             dispatch="moe_route_radix.route_radix(sorted=False)", scoring_func="sigmoid",
+             top_k=K, num_expert_group=1, topk_group=1, renormalize=True,
+             routed_scaling_factor=1.0, apply_routed_scaling_factor_on_output=False,
+             bias="zero fp32", logits="synthetic reconstruction preserving selected expert set, distinct per-row scores",
+             files={router_module.__file__: sha256(router_module.__file__),
+                    radix_module.__file__: sha256(radix_module.__file__)})
+
+    def route_logits(logits):
+        # Exact large-T K3 dispatch from topk.biased_grouped_topk. A4W4 does
+        # not use route_quant_handoff; the gate GEMM is outside this boundary.
+        return router(logits, router_bias, topk=K, scoring_func="sigmoid",
+                      num_fused_shared_experts=0, renormalize=True,
+                      routed_scaling_factor=1.0, apply_routed_scaling_factor_on_output=False,
+                      num_expert_group=1, topk_group=1)
+
+    def call_path(x, ids, route_w, out, router_logits):
+        if router_logits is not None:
+            route_w, ids = route_logits(router_logits)
+        return a4w4.run(weights, x, ids, route_w, output=out)
 
     def inputs(case, T):
         g = torch.Generator(device=device).manual_seed(args.seed + T)
@@ -260,6 +310,27 @@ def main():
             source = f"synthetic distinct weighted sampling, rank^-{args.skew_alpha}"
         else:
             raise ValueError(f"Unknown case {case}")
+        router_logits = None
+        if args.include_router:
+            # Every selected logit is >=1 and every nonselected logit is <-3.
+            # Both ranges are distinct within each row and remain well apart
+            # after sigmoid; no tie-breaking or captured-weight assumption.
+            background = -4.0 + torch.arange(E, device=device, dtype=torch.float32) / E
+            router_logits = background.expand(T, E).clone()
+            selected_logits = torch.linspace(2.0, 1.0, K, device=device, dtype=torch.float32)
+            router_logits.scatter_(1, ids.long(), selected_logits.expand(T, K))
+            reconstructed_w, reconstructed_ids = route_logits(router_logits)
+            set_preserved = bool(torch.equal(ids.sort(dim=1).values,
+                                             reconstructed_ids.sort(dim=1).values))
+            if not set_preserved:
+                raise RuntimeError("reconstructed served router did not preserve the prepared expert set")
+            emit(part="router_reconstruction", case=case, tokens=T,
+                 selected_expert_set_preserved=set_preserved, logits_shape=list(router_logits.shape),
+                 logits_dtype=str(router_logits.dtype), logits_bytes=router_logits.nbytes,
+                 routing_weights="synthetic normalized sigmoid weights from reconstructed logits; original weights replaced",
+                 original_route_source=source)
+            source = dict(ids=source, weights="synthetic reconstructed router weights")
+            ids, route_w = reconstructed_ids, reconstructed_w
         counts = torch.bincount(ids.flatten().long(), minlength=E)
         emit(part="input", case=case, tokens=T, source=source, input_seed=args.seed + T,
              touched=int((counts > 0).sum()), min_rows=int(counts.min()), max_rows=int(counts.max()),
@@ -267,7 +338,7 @@ def main():
              distinct_per_token=bool((ids.sort(dim=1).values.diff(dim=1) != 0).all()),
              routing_weight_sum_min=float(route_w.sum(dim=1).min()),
              routing_weight_sum_max=float(route_w.sum(dim=1).max()))
-        return x, ids, route_w
+        return x, ids, route_w, router_logits
 
     class Poll(threading.Thread):
         def __init__(self):
@@ -400,21 +471,21 @@ def main():
     jobs = []
     for T in tokens:
         for case in cases:
-            x, ids, route_w = inputs(case, T)
+            x, ids, route_w, router_logits = inputs(case, T)
             out = torch.empty(T, H, device=device, dtype=torch.bfloat16)
-            jobs.append((T, case, x, ids, route_w, out))
+            jobs.append((T, case, x, ids, route_w, out, router_logits))
     measurements = []
-    passes = args.reps if args.mode == "time" else 1
+    passes = args.reps if args.mode == "time" else (args.smoke_reps if args.mode == "smoke" else 1)
     for rep in range(passes):
         ordered_jobs = jobs if rep % 2 == 0 else list(reversed(jobs))
         ordered_arms = run_arms if rep % 2 == 0 else list(reversed(run_arms))
-        for T, case, x, ids, route_w, out in ordered_jobs:
+        for T, case, x, ids, route_w, out, router_logits in ordered_jobs:
             if args.mode == "smoke":
                 a4w4._table = base_table
                 set_variant("served")
                 ref = torch.empty_like(out)
                 fill_fc1_sentinel()
-                a4w4.run(weights, x, ids, route_w, output=ref)
+                call_path(x, ids, route_w, ref, router_logits)
                 torch.cuda.synchronize()
                 ref_fc1 = fc1_snapshot(T)
             for tactic_arm, variant, arm in ordered_arms:
@@ -422,7 +493,7 @@ def main():
                 set_variant(variant)
 
                 def fn():
-                    return a4w4.run(weights, x, ids, route_w, output=out)
+                    return call_path(x, ids, route_w, out, router_logits)
 
                 if args.mode == "smoke":
                     fill_fc1_sentinel()
@@ -450,7 +521,8 @@ def main():
                     emit(part="profile_done", arm=arm, case=case, tokens=T,
                          note="profiled call; profiler durations are not timing measurements")
                 else:
-                    emit(part="smoke", arm=arm, case=case, tokens=T,
+                    emit(part="smoke", rep=rep, arm=arm, case=case, tokens=T,
+                         comparison="A/A" if tactic_arm == base_name and variant == "served" else "A/B",
                          reference=f"{base_name} same-process call", **error(out, ref),
                          **compare_fc1(fc1_snapshot(T), ref_fc1))
     for T in tokens:

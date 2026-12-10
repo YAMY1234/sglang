@@ -56,10 +56,18 @@ class VariantsTest(unittest.TestCase):
         self.gather = SimpleNamespace(
             _sm107_swiglu_kernel_cls=self.factory, _gather_kernel_cache=self.cache
         )
+        self.finalize_factory = lambda: FakeStock
+        self.finalize_cache = {"served": object()}
+        self.finalize = SimpleNamespace(
+            _sm107_finalize_kernel_cls=self.finalize_factory,
+            _finalize_kernel_cache=self.finalize_cache,
+        )
         modules = {
             "flashinfer.fused_moe.cute_dsl.fused_moe": self.core,
             "flashinfer.fused_moe.cute_dsl."
             "blockscaled_contiguous_gather_grouped_gemm_act_fusion": self.gather,
+            "flashinfer.fused_moe.cute_dsl."
+            "blockscaled_contiguous_grouped_gemm_finalize_fusion": self.finalize,
             "cutlass.utils": SimpleNamespace(PersistentTileSchedulerParams=FakeParams),
         }
         self.v.import_module = modules.__getitem__
@@ -68,10 +76,14 @@ class VariantsTest(unittest.TestCase):
         sequence = (
             "served",
             "fc1_swizzle4",
+            "both_g128",
             "fc1_m_fast",
+            "both_g160",
             "fc1_swizzle8",
+            "both_g192",
             "both_m_fast",
             "fc1_swizzle4",
+            "both_g160",
             "served",
         )
         arm_caches = {}
@@ -79,7 +91,12 @@ class VariantsTest(unittest.TestCase):
             self.v.set_variant(name)
             first = self.core.blockscaled_contiguous_gather_grouped_gemm_act_fusion()
             second = self.core.blockscaled_contiguous_grouped_gemm_finalize_fusion()
-            self.assertEqual(first, {"raster_along_m": True} if name != "served" else {})
+            self.assertEqual(
+                first,
+                {"raster_along_m": True}
+                if name.startswith("fc1_") or name == "both_m_fast"
+                else {},
+            )
             self.assertEqual(
                 second, {"raster_along_m": True} if name == "both_m_fast" else {}
             )
@@ -93,10 +110,32 @@ class VariantsTest(unittest.TestCase):
                 cls = self.gather._sm107_swiglu_kernel_cls()
                 self.assertTrue(cls(raster_along_m=False).raster_along_m)
                 self.assertTrue(cls(False).raster_along_m)
+            elif name.startswith("both_g"):
+                caches = (
+                    self.gather._gather_kernel_cache,
+                    self.finalize._finalize_kernel_cache,
+                )
+                self.assertIsNot(caches[0], self.cache)
+                self.assertIsNot(caches[1], self.finalize_cache)
+                self.assertIsNot(caches[0], caches[1])
+                if name in arm_caches:
+                    self.assertIs(caches[0], arm_caches[name][0])
+                    self.assertIs(caches[1], arm_caches[name][1])
+                else:
+                    arm_caches[name] = caches
+                self.assertFalse(self.gather._sm107_swiglu_kernel_cls()().raster_along_m)
+                self.assertFalse(self.finalize._sm107_finalize_kernel_cls()().raster_along_m)
             else:
                 self.assertIs(self.gather._sm107_swiglu_kernel_cls, self.factory)
                 self.assertIs(self.gather._gather_kernel_cache, self.cache)
+            if not name.startswith("both_g"):
+                self.assertIs(self.finalize._sm107_finalize_kernel_cls, self.finalize_factory)
+                self.assertIs(self.finalize._finalize_kernel_cache, self.finalize_cache)
         self.assertIsNot(arm_caches["fc1_swizzle4"], arm_caches["fc1_swizzle8"])
+        self.assertEqual(
+            len({id(cache) for name, pair in arm_caches.items() if name.startswith("both_g") for cache in pair}),
+            6,
+        )
         self.assertIs(self.core.blockscaled_contiguous_gather_grouped_gemm_act_fusion, self.fc1)
         self.assertIs(self.core.blockscaled_contiguous_grouped_gemm_finalize_fusion, self.fc2)
         with self.assertRaises(ValueError):
@@ -114,6 +153,26 @@ class VariantsTest(unittest.TestCase):
                 self.assertFalse(new.raster_along_m)
                 self.assertEqual(new.swizzle_size, group)
                 self.assertEqual(new.schedule_count, math.ceil(shape[0] / group) * group * shape[1])
+
+    def test_grid_cap_clips_to_hardware_and_problem(self):
+        for cap in (128, 160, 192):
+            self.v.set_variant(f"both_g{cap}")
+            classes = (
+                self.gather._sm107_swiglu_kernel_cls(),
+                self.finalize._sm107_finalize_kernel_cls(),
+            )
+            for cls in classes:
+                for shape in ((1, 1, 1), (5, 3, 1), (17, 24, 1), (2935, 24, 1)):
+                    for max_active in (64, 160, 212):
+                        for raster in (False, True):
+                            old, _ = FakeStock._compute_grid(
+                                shape, (128, 128, 256), (1, 1), max_active, raster
+                            )
+                            new, grid = cls._compute_grid(
+                                shape, (128, 128, 256), (1, 1), max_active, raster
+                            )
+                            self.assertEqual(new.__dict__, old.__dict__)
+                            self.assertEqual(grid, (1, 1, min(cap, max_active, math.prod(shape))))
 
     def test_padded_work_requires_skip_not_break(self):
         # Emulate the documented DSL layout: M%G, N, M//G. This deliberately

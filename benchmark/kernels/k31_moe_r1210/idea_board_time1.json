@@ -1,0 +1,76 @@
+{
+ "schema": "idea-board/1",
+ "kind": "rejected",
+ "status": "rejected",
+ "category": "scheduler",
+ "change_kind": "code",
+ "title": "Global M-fast traversal regresses grouped NVFP4 prefill FC1",
+ "provenance": {
+  "model": "gpt-6",
+  "role": "refute"
+ },
+ "outcome": {
+  "reason": "regression",
+  "detail": "Rejected the global FC1 M-fast traversal as a general prefill optimization. On one VR200 at its 2300 W cap, three interleaved 6-second windows per arm and routing case at 16384 tokens showed latency regressions of 25.872% for uniform routing, 5.739% for synthetic skew, 15.499% for captured routing A, and 0.651% for capture B. Capture C alone improved latency by 0.313%. Each change exceeded its same-cell observed repeat spread; the uniform baseline full-range spread was 0.790%, versus 0.021% for the changed arm. The many large losses outweigh the narrow capture-C win. Only scheduler order changed; measured tensor and memory counter attribution and numerical validation were not yet available in this result, so this is a timing rejection, not a confirmed cache mechanism or an accuracy result."
+ },
+ "problem": "A single-GPU prefill MoE has 896 routed experts, top16, latent width3584, and intermediate width3072. Each forward processes16384 token rows. Its grouped NVFP4 FC1 and FC2 have fused activation/quantization and fused atomic combine, respectively. The full expert weights plus block16 scales occupy16.647 GB. Expert-weight streaming at14.4 TB/s gives an analytical weight-only lower bound; adding minimum activation interfaces raises that lower bound by6.35%. The measured uniform baseline is2.43 times that interface-conditioned lower bound. These are lower-bound estimates, not attainable latency promises, and no end-to-end serving gain was measured.\n\nThe persistent scheduler revisits expert weights for separate row tiles. Changing traversal order might improve weight reuse in L2, but can also lose activation reuse. This experiment measures that tradeoff before investing in a new kernel. It does not infer DRAM rereads from TMA requests alone.",
+ "mechanism": "The bench substitutes a partial application of blockscaled_contiguous_gather_grouped_gemm_act_fusion with raster_along_m=True for FC1 only. The stock callable is restored for the baseline. FC2, token quantization, sort, fused SiTU activation, FP4 formats/scales, output zeroing, and BF16 atomic finalize remain the same. The selected tactic is row tile128, MMA tiler128x256x256, instruction128x256x128, cluster1x1 for both expert products.\n\nThe proposed advantage was to change the persistent tile traversal so successive work tiles advance along the row dimension first. This is global traversal over the routed row domain, not an expert-local weight-pinning policy. The losses do not establish their cause: profiler counters were not yet available. Both arms reached the power cap, and the altered instruction mix changed the cap-selected clock. Uniform baseline window-median clocks were2004-2028 MHz and the changed arm2136-2160 MHz; faster clock did not compensate for its worse latency. Across all cells the window-median clocks spanned2004-2160 MHz and power2281-2296 W; cap-share was1.0 throughout.",
+ "pseudocode": "save original FC1 and FC2 callables\nfor each interleaved arm:\n  restore original callables\n  if arm is FC1_M_FAST:\n    FC1 = original_FC1 with raster_along_m=true\n  run unchanged quantize -> sort -> FC1+SiTU+NVFP4 -> zero -> FC2+atomic combine\n  time a full-duty window outside the profiler",
+ "conditions": {
+  "gpu": {
+   "family": "VR200",
+   "cc": "10.7",
+   "fabric": "single GPU"
+  },
+  "benchmark": {
+   "kind": "moe_microbench",
+   "cell": {
+    "concurrency": 1,
+    "isl": 16384
+   }
+  },
+  "layout": {
+   "tp": 1,
+   "ep": 1,
+   "dp": 1,
+   "pp": 1,
+   "cp": 1,
+   "nodes": 1,
+   "gpus": 1
+  },
+  "batch_per_gpu": [
+   16384,
+   16384
+  ],
+  "step_phase": "prefill",
+  "model_traits": {
+   "arch": "moe",
+   "attention": "hybrid",
+   "weight_dtype": "nvfp4",
+   "kv_dtype": "fp8",
+   "draft": "none",
+   "size": "xl",
+   "experts": "gt256"
+  }
+ },
+ "result": {
+  "metric": "other",
+  "gain_pct": -20.5543913241,
+  "spread_pct": 0.7897706622,
+  "orders": "AB/BA",
+  "verdict": "rejected: route-dependent regression"
+ },
+ "numerics": {
+  "class": "reorder",
+  "note": "No accuracy or error measurement is present in this timing-only artifact. Scheduler order changes; the intended arithmetic and FP4 scales are unchanged, while BF16 atomic finalize may reorder. Do not claim bitwise or error equivalence. Synthetic nibble weights with group32 exponents in[-9,0] and random BF16 activations can heavily saturate SiTU; later numeric checks must be labeled separately."
+ },
+ "cost": "No additional tensor buffer is allocated by the changed wrapper; it specializes another JIT kernel through the existing raster flag. Both arms reuse the same persistent workspace. One current compiled arm was called and synchronized before each warmup; measured windows use2 seconds of warmup and6 seconds of sampling. Timing includes the whole CUDA-window timeline divided by calls, so host-feed gaps remain part of the metric. This result covers one GPU and one synthetic weight realization, not a model-level accuracy test or serving run.",
+ "did_not_help": "Uniform routing touched all896 experts and lost20.554% in reciprocal-latency throughput; its latency rose25.872%. Weighted distinct-expert sampling with rank^-0.85 also touched896 and lost5.427% throughput. Captures A/B/C touched892/394/660 experts and changed throughput by-13.419%/-0.647%/+0.314%. Baseline latency full-range spreads were0.790%/0.095%/0.208%/0.302%/0.035%; changed-arm spreads were0.021%/0.155%/0.196%/0.096%/0.062%, in that case order. The scalar result uses uniform reciprocal-latency throughput and its baseline spread, not a pooled serving gain. No other scheduler variant is evaluated by this post.",
+ "reproduce": "Use FlashInfer0.7.2 with the original FC1 and FC2 kernels and the attached wrapper from commit fca799cf03 on base63be424223. The wrapper SHA256 is a227111d408a6ccb3e2d2c0aa894682128b2076fadd43224c13f0d1b463bf443. The measured harness SHA256 is546f4c30df1d50485786fe7f21d0973e782775f7e13f3f7e601e53da76dce10a; commit fca799cf03 retains that timing loop and adds separate smoke validation. Generate E2M1 nibbles uniformly and UE8M0 scale bytes in[118,128), seed1234; repack exactly to group16 NVFP4, per-expert alpha, and SiTU parameters4 and25. Use seed17618 for input and routing. Uniform and synthetic-skew routes have distinct expert IDs per token and normalized random route weights. Captured IDs use uniform1/16 route weights and random activations. Tune once at16384 and keep the resolved128x256 tactic fixed for both arms. Alternate arm and case order on the middle of three repetitions, on the same GPU, outside NCU. The raw timing JSONL SHA256 is0ebaf9f3a8ba73bfed9faa7d4253f486f134ea73ae2477a26aff93acfc00b849. Hardware roofs use14.4 TB/s striped memory and32.511 PFLOP/s at2340 MHz; the latter is not the measured clock. This draft has not been posted.",
+ "code": {
+  "form": "diff",
+  "against": "FlashInfer 0.7.2; SGLang 63be424223",
+  "lang": "python",
+  "text": "diff --git a/benchmark/kernels/k31_moe_r1210/variants.py b/benchmark/kernels/k31_moe_r1210/variants.py\nnew file mode 100644\nindex 0000000000..d81517ea3a\n--- /dev/null\n+++ b/benchmark/kernels/k31_moe_r1210/variants.py\n@@ -0,0 +1,47 @@\n+\"\"\"Bench-only scheduler arms for the installed FlashInfer W4A4 MoE core.\n+\n+Call ``set_variant`` outside compilation, warmup and timing windows. This module\n+patches two Python globals in one process; concurrent MoE calls are unsupported.\n+It does not edit FlashInfer, SGLang runtime code, tactic tables, or quantization.\n+The stock wrappers specialize their compile caches on ``raster_along_m``.\n+\"\"\"\n+\n+from functools import partial\n+from importlib import import_module\n+\n+VARIANTS = (\"served\", \"fc1_m_fast\", \"both_m_fast\")\n+\n+_originals = None\n+\n+\n+def set_variant(name: str) -> None:\n+    \"\"\"Select one serial benchmark arm, restoring both stock callables first.\n+\n+    ``fc1_m_fast`` changes only FC1's persistent tile traversal. The original\n+    unpermuted NVFP4 input is small enough to make L2 reuse plausible at the\n+    requested shapes. ``both_m_fast`` is a diagnostic: FC2 reads an expanded\n+    intermediate, so sweeping all M tiles per N tile may increase its traffic.\n+    ``served`` reinstates the exact callable objects saved on the first call.\n+    \"\"\"\n+    if name not in VARIANTS:\n+        raise ValueError(f\"Unknown MoE variant {name!r}; choose from {VARIANTS}\")\n+\n+    global _originals\n+    core = import_module(\"flashinfer.fused_moe.cute_dsl.fused_moe\")\n+    if _originals is None:\n+        _originals = (\n+            core.blockscaled_contiguous_gather_grouped_gemm_act_fusion,\n+            core.blockscaled_contiguous_grouped_gemm_finalize_fusion,\n+        )\n+\n+    fc1, fc2 = _originals\n+    core.blockscaled_contiguous_gather_grouped_gemm_act_fusion = fc1\n+    core.blockscaled_contiguous_grouped_gemm_finalize_fusion = fc2\n+    if name in (\"fc1_m_fast\", \"both_m_fast\"):\n+        core.blockscaled_contiguous_gather_grouped_gemm_act_fusion = partial(\n+            fc1, raster_along_m=True\n+        )\n+    if name == \"both_m_fast\":\n+        core.blockscaled_contiguous_grouped_gemm_finalize_fusion = partial(\n+            fc2, raster_along_m=True\n+        )\n"
+ }
+}

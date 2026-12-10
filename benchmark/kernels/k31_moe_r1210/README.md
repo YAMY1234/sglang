@@ -9,6 +9,21 @@ FC1+activation+quantization, output zeroing, and FC2 weighted atomic combine.
 It starts from prepared route IDs/weights; the router and latent projections
 are outside this timing boundary.
 
+`--include-router` also runs the served biased-sigmoid TopK API on every call,
+including smoke references and profiled calls. It constructs distinct FP32
+logits `[T,896]` and zero bias so the prepared per-token expert **set** is
+preserved exactly, checked before measurement. Combine weights become
+synthetic normalized sigmoid weights; captured or prepared combine weights
+are replaced and this is logged. The router GEMM and latent projections stay
+outside the boundary. Reconstructed logits deliberately separate winners
+from losers, so router timing is for this synthetic distribution and may
+differ from real near-boundary scores. The option is off by default.
+
+The historical 261.3ms MoE class is 255.7ms expert kernels plus 5.6ms routing
+(4.6ms TopK, 1.0ms sort), while token NVFP4 quantization belongs to its
+norm/act/quant class. Default benchmark timings exclude TopK and include
+token quantization; router-inclusive timings still include that quantization.
+
 The AK recipe has F3HO and die-local execution disabled. The ordinary served
 autotuner selects the baseline tactic. `--table-out` saves it for the separate
 profiler/smoke process; `--served-tactics-json` replays that exact table.
@@ -24,6 +39,7 @@ python3 bench.py --mode time --tokens 16384 \
 
 python3 bench.py --mode smoke --tokens 16384 --cases uniform,skewed,cap:L46 \
   --capture-dir /path/to/capture-ids --variants served,fc1_m_fast \
+  --smoke-reps 3 \
   --served-tactics-json /results/served-table.json --out /results/smoke.jsonl
 
 ncu --profile-from-start off --cache-control none --clock-control none \
@@ -48,11 +64,18 @@ and skewed synthetic routes always select distinct experts per token.
 
 `--tactic-index N` adds an existing installed Rubin tactic as an A/B arm.
 `--skip-tune --tactic-index N` runs only that tactic, without calling it served.
+`--select-arms` filters the tactic/variant cross-product using exact final
+names. For example, with `--tactic-indices 7 --variants served,fc1_m_fast`,
+`--select-arms served,tactic7:fc1_m_fast` runs only those two arms. Unknown
+or empty selections fail. Timing still requires at least three `--reps`.
 Scheduler variants patch Python callables only in this serial benchmark
 process; they do not change the runtime. The `fc1_m_fast` arm changes only
 FC1's raster ordering; `both_m_fast` is a diagnostic. Smoke compares both
 final outputs and valid routed FC1 packed bytes/scales after undoing sort
 order. BF16 final atomics can vary even in served-versus-served comparisons.
+`--smoke-reps N` (default 1) creates a fresh served reference on each pass;
+keep the `served` arm selected to emit an A/A control alongside each pass's
+A/B comparisons. Every smoke record includes `rep` and `comparison`.
 
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
