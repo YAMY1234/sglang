@@ -14,3 +14,14 @@ Source overlay: `dh-43e3b7ef61` (read-only record overlay, 2026-12-10).
 | `vllm/utils/deep_gemm.py` | `b0b2830c76dcc13327cd615eb74522ce73d40ab5cf92cf8c3e9aa915fe1a6a3d` | mqa_logits_mx_inputs BF16 weight conversion |
 
 V2 ordinary FP8 MMA API reference: `python/sglang/kernels/ops/attention/dsa/cutedsl_fp8_paged_mqa_logits.py` at base `29d82ad07c501b2395c8c4489616ca6e620ef006`, SHA256 `d9f3b88e1ef63422cd69e5ddb13810650cebc22b4d408c1b22aa2b6acbebe1de`. The adapter retains exact served E4M3 Q/K and per-key FP32 scales. BF16 folded weights, ReLU values, head FMA/add chains, and final logits change numerics; key scaling remains after head reduction.
+
+`plan.py` is a separate implementation of the original `plan` and
+`SelectivePlan` metadata contract. It builds stable work-item order on the CPU
+and expands row/sample fields from one metadata transfer with Triton, preserving
+the original Float32 sample arithmetic and all public field values. Pooled
+output fields retain the record kernels' 16-byte alignment requirement. The
+adapter reuses these plans across a `ForwardBatch`'s DSA layers; the original
+constructor and scorer/selection source remain unchanged.
+`benchmark/indexer_vport/plan_parity.py` compares every scalar/tensor against the
+original constructor; its reproduction command and construction-timing limits
+are documented in the benchmark README.

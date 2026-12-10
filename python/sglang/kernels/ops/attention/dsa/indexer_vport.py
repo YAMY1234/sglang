@@ -87,6 +87,7 @@ class VPortPlan:
     """
     def __init__(self, seq_lens, extend_lens, device, *, runs=None):
         from ._indexer_vport import indexer as pidx
+        from ._indexer_vport.plan import SelectivePlan
         self.seq_lens = list(map(int, seq_lens))
         self.extend_lens = list(map(int, extend_lens))
         if len(self.seq_lens) != len(self.extend_lens):
@@ -109,10 +110,10 @@ class VPortPlan:
         if runs is None:
             runs = [(e, s, i) for i, (e, s) in enumerate(zip(self.extend_lens, self.seq_lens)) if e]
         self.runs = runs
-        self.sp = pidx.SelectivePlan([r for r, _, _ in runs], [s for _, s, _ in runs],
-                                    [bases[i] for _, _, i in runs], device)
+        self.sp = SelectivePlan([r for r, _, _ in runs], [s for _, s, _ in runs],
+                                [bases[i] for _, _, i in runs], device)
         # Bound recovery scratch, while keeping the original unified PUBLISH pass.
-        self.recs = []
+        recovery_groups = []
         publish_bytes = (self.t + 1) * (pidx.REGION * 4 + pidx.SAMPLES * 2)
         budget = (4 << 30) - publish_bytes
         if budget <= 0:
@@ -128,19 +129,20 @@ class VPortPlan:
                 np = max(pitch, triton.cdiv(end_last, 128) * 128)
                 need = (group_rows + cap + 1) * (np * 2 + np // 8 + pidx.CAND * 4) + np * 2
                 if group and need > budget:
-                    self.recs.append((start, start + group_rows, pidx.SelectivePlan(
-                        [r for r, _, _ in group], [s for _, s, _ in group],
-                        [bases[i] for _, _, i in group], device)))
+                    recovery_groups.append((start, start + group_rows, group))
                     start += group_rows; group = []; group_rows = 0; pitch = 0
                     continue
                 group.append((cap, end_last, req)); group_rows += cap; pitch = np; done += cap
         if group:
-            self.recs.append((start, start + group_rows, pidx.SelectivePlan(
-                [r for r, _, _ in group], [s for _, s, _ in group],
-                [bases[i] for _, _, i in group], device)))
-        # Reuse the publish plan for a single recovery to retain original call order.
-        if len(self.recs) == 1:
+            recovery_groups.append((start, start + group_rows, group))
+        # A single recovery uses the publish plan; do not build a discarded copy.
+        if len(recovery_groups) == 1:
             self.recs = [(0, self.t, self.sp)]
+        else:
+            self.recs = [(a, b, SelectivePlan(
+                [r for r, _, _ in group], [s for _, s, _ in group],
+                [bases[i] for _, _, i in group], device))
+                for a, b, group in recovery_groups]
 
 
 class VPortCall:

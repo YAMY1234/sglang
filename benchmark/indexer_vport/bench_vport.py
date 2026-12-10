@@ -467,7 +467,9 @@ def main(argv=None):
         adapter = importlib.import_module(module)
         factory = getattr(adapter, symbol)
         report.emit('code', served=served_module.__file__, served_sha256=sha(served_module.__file__),
-                    adapter=adapter.__file__, adapter_sha256=sha(adapter.__file__))
+                    adapter=adapter.__file__, adapter_sha256=sha(adapter.__file__),
+                    candidate_sources={str(p.name): sha(p) for p in
+                                       sorted((Path(adapter.__file__).parent / '_indexer_vport').glob('*.py'))})
         vllm = None
         if a.record_original:
             from record_original import load_record

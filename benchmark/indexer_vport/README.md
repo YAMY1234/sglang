@@ -143,3 +143,43 @@ Kernel timings exclude CPU geometry construction and projection/cache-write
 preparation. V1 total includes its Q conversion; V2 uses the same prepared FP8 Q
 boundary as served and includes its head-weight cast. Any PP-stage gain derived
 from these kernel times is an estimate, not an end-to-end throughput result.
+
+Both port modes build geometry with `_indexer_vport/plan.py`. It retains the
+record `SelectivePlan` field values while constructing stably sorted work items
+on the CPU, transferring one metadata buffer, and expanding row/sample fields
+on the current CUDA stream. Each output field starts at a 16-byte boundary to
+honor the unchanged record kernels' alignment assumptions. The original record
+constructor remains intact for the original-vLLM arm and parity comparison.
+The adapter caches its plan on `ForwardBatch`, reusing it across DSA layers and
+rebuilding when sequence lengths, extend lengths, or device change. A single
+recovery group shares the publish plan without constructing a discarded copy.
+
+Run the exact metadata comparison inside the claimed GPU container:
+
+```sh
+python -B benchmark/indexer_vport/plan_parity.py \
+  --sglang-python /sglang/python --skip-timing \
+  --out /work/evidence/plan-parity.json
+```
+
+Replace `/sglang/python` with the mounted worktree's Python directory. This
+checks every public scalar and tensor, including dtype, shape, contiguity and
+16-byte alignment, on L1, the 14 mix shapes, recovery plans and boundary cases.
+Omit `--skip-timing` for interleaved record/fast/record construction diagnostics
+(at least three rounds). Those timings measure isolated eager host wall time
+including metadata GPU completion, with warmed compilation; they do not measure
+full-duty scorer latency or serving throughput. Initial diagnostic evidence is
+`r1210/tasks/idx-vport/evidence/plan-parity.json` in the task workspace.
+
+For an isolated eager integration-cost diagnostic, run:
+
+```sh
+python -B benchmark/indexer_vport/eager_cost.py \
+  --sglang-python /work/tree/python --out /work/eager-cost.jsonl --reps 3
+```
+
+This synchronizes five calls per arm per repetition and interleaves served
+brackets, cached calls, newly constructed call wrappers using a shared plan,
+and complete per-forward plan construction. It includes host dispatch and GPU
+completion, records source hashes and sampled clock/power, and is explicitly
+separate from the full-duty CUDA-graph timing tables.

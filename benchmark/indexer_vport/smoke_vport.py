@@ -69,6 +69,7 @@ def main():
 
     index_module = importlib.import_module("sglang.srt.layers.attention.dsa.dsa_indexer")
     candidate = importlib.import_module(args.candidate_module)
+    plan_module = importlib.import_module("sglang.kernels.ops.attention.dsa._indexer_vport.plan")
     served = importlib.import_module("sglang.kernels.ops.attention.dsa.fused_indexer_topk")
     dsa = importlib.import_module("sglang.srt.layers.attention.dsa_backend")
     from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import fused_store_index_k_cache
@@ -81,7 +82,7 @@ def main():
     from sglang.srt.model_executor.r1210_control import R1210Control
     from sglang.srt.runtime_context import get_parallel
 
-    for module in (index_module, candidate, served, dsa):
+    for module in (index_module, candidate, plan_module, served, dsa):
         Path(module.__file__).resolve().relative_to(args.sglang_python.resolve())
     torch.cuda.set_device(0)
     device = torch.device("cuda", 0)
@@ -136,7 +137,7 @@ def main():
         "torch": torch.__version__, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "rows": rows, "sequence_lengths": SEQUENCES, "extend_lengths": EXTENDS,
         "source": {"indexer": source(index_module), "candidate": source(candidate),
-                   "served": source(served), "backend": source(dsa)},
+                   "plan": source(plan_module), "served": source(served), "backend": source(dsa)},
     }
 
     def save():
