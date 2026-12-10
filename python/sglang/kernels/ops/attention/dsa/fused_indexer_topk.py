@@ -77,7 +77,8 @@ def _deep_gemm_include() -> tuple[str, bool]:
 
 
 @cache_once
-def _jit_module(cuh_path: Optional[str] = None, serving: bool = False, columns: bool = False):
+def _jit_module(cuh_path: Optional[str] = None, serving: bool = False,
+                columns: bool = False, sample_keys: int = 0):
     """serving builds only what the prefill path runs (DEFAULT_LAYOUT, threshold and filter)."""
     dg_root, dg_legacy = _deep_gemm_include()
     return load_jit(
@@ -85,6 +86,8 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False, columns: 
         int(dg_legacy),
         int(serving),
         int(columns),
+        int(sample_keys),
+        1,  # persistent-selector source generation (separate from frozen step3a DSO)
         cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
         cuda_wrappers=[
             ("score", "fstk::FusedIndexerTopK::score"),
@@ -94,7 +97,11 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False, columns: 
         ] + ([
             ("select2_columns", "fstk::FusedIndexerTopK::select2_columns"),
             ("repair_prep_columns", "fstk::FusedIndexerTopK::repair_prep_columns"),
-        ] if columns else []),
+        ] if columns else []) + ([
+            ("sample1024", "fstk::FusedIndexerTopK::sample1024"),
+        ] if sample_keys == 1024 else []) + ([
+            ("select2_columns_persistent", "fstk::FusedIndexerTopK::select2_columns_persistent"),
+        ] if sample_keys == 1024 and columns else []),
         # DeepGEMM's own JIT flags; no fast-math, the bitwise contract depends on it.
         extra_cuda_cflags=[
             "--expt-relaxed-constexpr",
@@ -104,7 +111,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False, columns: 
             f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
             f"-DFSTK_SERVING={int(serving)}",
             f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
-            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}",
+            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}_t{int(sample_keys)}_ps1",
         ],
         extra_include_paths=[dg_root],
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
@@ -147,6 +154,7 @@ def score(
     cand_key: Optional[torch.Tensor] = None,
     cand_count: Optional[torch.Tensor] = None,
     tau_out: Optional[torch.Tensor] = None,
+    tau_rank: Optional[torch.Tensor] = None,
     lengths: Optional[torch.Tensor] = None,
     row_map: Optional[torch.Tensor] = None,
     num_rows: Optional[torch.Tensor] = None,
@@ -162,12 +170,14 @@ def score(
     cuh_path: Optional[str] = None,
     serving: bool = False,
     column_support: bool = False,
+    sample_support: int = 0,
 ) -> None:
     dev = q_fp8.device
     if num_ctas is None:
         num_ctas = _num_sms(dev)
     i32 = _empty(dev, torch.int32)
-    _jit_module(cuh_path, serving, column_support or mode == MODE_FILTER_COLUMNS).score(
+    _jit_module(cuh_path, serving, column_support or mode == MODE_FILTER_COLUMNS,
+                sample_support or (1024 if tau_rank is not None else 0)).score(
         q_fp8,
         kv_fp8,
         kv_scale,
@@ -181,6 +191,7 @@ def score(
         cand_count if cand_count is not None else i32,
         tau_out if tau_out is not None else _empty(dev),
         lengths if lengths is not None else i32,
+        tau_rank if tau_rank is not None else i32,
         row_map if row_map is not None else i32,
         num_rows if num_rows is not None else i32,
         stats if stats is not None else _empty(dev, torch.int64),
@@ -226,15 +237,21 @@ def _sub_cap(cand_cap: int) -> int:
     return cand_cap // SUB_LISTS
 
 
-def scratch_bytes_per_row(num_kv: int, sample_stride: int = 16, cand_cap: int = 16384) -> int:
+def scratch_bytes_per_row(num_kv: int, sample_stride: int = 16, cand_cap: int = 16384,
+                          *, sample_keys: int = 0) -> int:
     """Device scratch of fused_indexer_topk per query row: candidates, threshold, counts, and
     the compact copy of a row for the device-side repair."""
     del num_kv, sample_stride
-    return 8 * cand_cap + 4 * SUB_LISTS + 4 + 4 + (32 * 128 + 4 * 32 + 3 * 4)
+    return 8 * cand_cap + 4 * SUB_LISTS + 4 + 4 + (32 * 128 + 4 * 32 + 3 * 4) + (12 if sample_keys else 0)
 
 
-def workspace_fixed_bytes(num_kv: int, sample_stride: int = 16) -> int:
-    """Workspace bytes of a call that do not scale with its rows (sample keys, alignment)."""
+def workspace_fixed_bytes(num_kv: int, sample_stride: int = 16,
+                          *, sample_requests: int = 0, sample_keys: int = 0) -> int:
+    """Fixed sample storage; request-local mode reserves 1024 keys per page-table row."""
+    if sample_keys:
+        if sample_keys != 1024 or sample_requests <= 0:
+            raise ValueError("sample1024 workspace needs sample_keys=1024 and sample_requests > 0")
+        return sample_requests * (sample_keys * (128 + 4) + 3 * 4) + 16 + 20 * 256
     num_samples = (num_kv + sample_stride - 1) // sample_stride
     return num_samples * (128 + 4) + 16 + 16 * 256
 
@@ -272,6 +289,8 @@ def fused_indexer_topk(
     serving: bool = False,
     select2: Optional[bool] = None,
     columns: bool = True,
+    sample_keys: int = 0,
+    persistent_select: Optional[bool] = None,
 ) -> FusedTopKResult:
     """Exact top-k of every packed row, written to ``out``; no host sync.
 
@@ -281,7 +300,18 @@ def fused_indexer_topk(
     order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
     K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: the K31PF_FSTK_SEL2 word.
     ``columns`` uses private candidate columns for select2, topk=2048 and num_kv<2^30;
-    its selector restores the served main output order. False keeps contiguous lists."""
+    its selector restores the served main output order. False keeps contiguous lists.
+    ``sample_keys=1024`` opts into request-local sampling and adaptive ranks. It requires
+    default sample_stride/rank; workspace sizing needs sample_keys and sample_requests.
+    Small/irregular windows retain exact full-pass selection and repair.
+    ``persistent_select`` defaults on for sample1024 columns, scheduling rows across
+    4 * SMs CTAs while retaining full-FP32 keys and exact boundary refinement.
+    False keeps the step2 one-CTA-per-row selector for an isolated sampling arm."""
+    if sample_keys not in (0, 1024):
+        raise ValueError("sample_keys must be 0 (served) or 1024")
+    if sample_keys and (sample_stride is not None or rank is not None or
+                        K31PF_TAU not in (None, (16, 192))):
+        raise ValueError("sample1024 requires default stride/rank; explicit configurations use sample_keys=0")
     tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
     sample_stride = tau_sr[0] if sample_stride is None else sample_stride
     rank = tau_sr[1] if rank is None else rank
@@ -294,29 +324,51 @@ def fused_indexer_topk(
     # Rows this short keep every score: at most keep_all / SUB_LISTS per sub-list.
     keep_all = cand_cap // 2 if keep_all is None else keep_all
     use_columns = columns and select2 and topk == 2048 and num_kv < (1 << 30)
-    jit = _jit_module(cuh_path, serving, use_columns)
+    if persistent_select and not (sample_keys == 1024 and use_columns):
+        raise ValueError("persistent_select requires sample_keys=1024 and the columns selector")
+    use_persistent = sample_keys == 1024 and use_columns and persistent_select is not False
+    jit = _jit_module(cuh_path, serving, use_columns, sample_keys)
     common = dict(layout=DEFAULT_LAYOUT, cuh_path=cuh_path, serving=serving, stats=stats, topk=topk,
-                  column_support=use_columns)
+                  column_support=use_columns, sample_support=sample_keys)
     i32, i64 = _empty(dev, torch.int32), _empty(dev, torch.int64)
     st = stats if stats is not None else i64
     sms = _num_sms(dev)
 
-    # Sample keys: every sample_stride-th flattened position; a row's window [ks, ke)
-    # holds the samples [ceil(ks / s), ceil(ke / s)) (the kernel divides).
-    n_s = (num_kv + sample_stride - 1) // sample_stride
-    kv_s = ws.take((n_s, kv_fp8.shape[1]), kv_fp8.dtype, dev)
-    kv_s.copy_(kv_fp8[::sample_stride])
-    sc_s = ws.take((n_s,), kv_scale.dtype, dev)
-    sc_s.copy_(kv_scale[::sample_stride])
     sample_order = order = None
+    sample_rank = None
+    if sample_keys:
+        requests = page_table.shape[0]
+        n_s = requests * sample_keys
+        kv_s = ws.take((n_s, kv_fp8.shape[1]), kv_fp8.dtype, dev)
+        sc_s = ws.take((n_s,), kv_scale.dtype, dev)
+        sample_plan = ws.take((requests, 3), torch.int32, dev)
+        sample_ks = ws.take((rows,), torch.int32, dev)
+        sample_ke = ws.take((rows,), torch.int32, dev)
+        sample_rank = ws.take((rows,), torch.int32, dev)
+        jit.sample1024(kv_fp8, kv_scale, ks, ke, lengths, row_to_batch,
+                       kv_s, sc_s, sample_plan, sample_ks, sample_ke, sample_rank,
+                       keep_all, max(topk, (3 * topk + 1) // 2))
+        sample_div = 1
+        if lpt:
+            sample_order = lpt_order(sample_ks, sample_ke, n_s)
+    else:
+        # Every sample_stride-th flattened key; unchanged served sampling path.
+        n_s = (num_kv + sample_stride - 1) // sample_stride
+        kv_s = ws.take((n_s, kv_fp8.shape[1]), kv_fp8.dtype, dev)
+        kv_s.copy_(kv_fp8[::sample_stride])
+        sc_s = ws.take((n_s,), kv_scale.dtype, dev)
+        sc_s.copy_(kv_scale[::sample_stride])
+        sample_ks, sample_ke, sample_div = ks, ke, sample_stride
+        if lpt:
+            sks = (ks + sample_stride - 1) // sample_stride
+            sample_order = lpt_order(sks, (ke + sample_stride - 1) // sample_stride, n_s)
     if lpt:
-        sks = (ks + sample_stride - 1) // sample_stride
-        sample_order = lpt_order(sks, (ke + sample_stride - 1) // sample_stride, n_s)
         order = lpt_order(ks, ke, num_kv)
     tau = ws.take((rows,), torch.float32, dev)
     score(
-        q_fp8, kv_s, sc_s, weights, ks, ke, mode=MODE_TAU, order=sample_order, tau_out=tau,
-        lengths=lengths, rank=rank, keep_all=keep_all, ks_div=sample_stride, **common,
+        q_fp8, kv_s, sc_s, weights, sample_ks, sample_ke, mode=MODE_TAU,
+        order=sample_order, tau_out=tau, tau_rank=sample_rank,
+        lengths=lengths, rank=rank, keep_all=keep_all, ks_div=sample_div, **common,
     )
 
     # Select keys: (order-preserving score bits << 32) | ~window column, one sub-list per warp.
@@ -335,7 +387,11 @@ def fused_indexer_topk(
     if dst is None:
         dst = torch.empty(rows, topk, device=dev, dtype=torch.int32)
     repair_rows = ws.take((rows,), torch.int32, dev)
-    if select2:
+    if use_persistent:
+        jit.select2_columns_persistent(
+            cand_key, cand_count, lengths, row_to_batch, page_table, dst, repair_rows, num_repair, st,
+            page_size, 0, 4 * sms)
+    elif select2:
         main_select = jit.select2_columns if use_columns else jit.select2
         main_select(cand_key, cand_count, lengths, row_to_batch, page_table, dst, repair_rows, num_repair, st,
                     page_size, 0)

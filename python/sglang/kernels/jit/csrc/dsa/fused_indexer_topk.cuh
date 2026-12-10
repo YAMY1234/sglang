@@ -125,6 +125,7 @@ struct ScoreParams {
   float* tau_out;
   const int32_t* lengths;
   uint32_t rank;
+  const uint32_t* tau_rank;  // optional per-row rank for request-local sampling
   uint32_t keep_all;
   // Windows are [ceil(ks / ks_div), ceil(ke / ks_div)) (the sample pass: ks_div = sample stride).
   uint32_t ks_div;
@@ -995,8 +996,10 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
             real += keys[j] > kNegInfKey;
           }
           const uint32_t total = wg_sum(real);
+          const uint32_t row_rank = params.tau_rank != nullptr
+              ? __ldg(params.tau_rank + cute::min(row, params.num_q_tokens - 1)) : params.rank;
           uint32_t lo = 0;
-          if (total >= params.rank) {
+          if (total >= row_rank) {
             lo = kNegInfKey + 1;
             uint32_t hi = 0xFFFFFFFFu;
 #pragma unroll 1
@@ -1005,7 +1008,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
               uint32_t c = 0;
 #pragma unroll
               for (uint32_t j = 0; j < kTauKeep; ++j) c += keys[j] >= mid;
-              if (wg_sum(c) >= params.rank)
+              if (wg_sum(c) >= row_rank)
                 lo = mid;
               else
                 hi = mid - 1;
@@ -1016,7 +1019,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
             float t = ordered_key_to_float(lo);
             if (len <= static_cast<int32_t>(params.topk))
               t = cute::numeric_limits<float>::infinity();
-            else if (len <= static_cast<int32_t>(params.keep_all) or total < params.rank)
+            else if (len <= static_cast<int32_t>(params.keep_all) or total < row_rank)
               t = -cute::numeric_limits<float>::infinity();
             params.tau_out[row] = t;
           }
@@ -1641,6 +1644,238 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
   }
 }
 
+// Persistent row scheduling for the sample1024 columns path. The row worker below
+// preserves the step2 full-64-bit radix refinement, cached keys and CUB output order.
+// Step2's one-CTA-per-row kernel above remains byte-for-byte unchanged.
+struct Select2PersistentStorage {
+  using OutputSort = cub::BlockRadixSort<uint32_t, kSel2Threads, 16>;
+  union PhaseStorage {
+    uint64_t keys[kSel2Keys];
+    typename OutputSort::TempStorage sort;
+  } phase;
+  uint32_t hist[2][256];
+  uint32_t s_bin, s_above, s_cnt;
+  uint64_t s_or[kSel2Subs], s_and[kSel2Subs];
+  uint32_t s_take[kSel2Subs];
+};
+
+__device__ __forceinline__ void fstk_select2_columns_row(
+    const Select2Params& p, uint32_t row, Select2PersistentStorage& storage) {
+  constexpr bool kColumns = true;
+  using OutputSort = Select2PersistentStorage::OutputSort;
+  auto& phase = storage.phase;
+  auto& hist = storage.hist;
+  auto& s_bin = storage.s_bin;
+  auto& s_above = storage.s_above;
+  auto& s_cnt = storage.s_cnt;
+  auto& s_or = storage.s_or;
+  auto& s_and = storage.s_and;
+  auto& s_take = storage.s_take;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx % 32, warp = tx / 32;
+  const uint32_t page_mask = (1u << p.page_bits) - 1u;
+  const uint32_t len = static_cast<uint32_t>(max(p.lengths[row], 0));
+  const int32_t* table = p.page_table + static_cast<int64_t>(p.row_to_batch[row]) * p.page_table_stride;
+  int32_t* out = p.out + static_cast<uint64_t>(row) * p.topk;
+
+  if (len <= p.topk) {
+    for (uint32_t t = tx; t < p.topk; t += kSel2Threads)
+      out[t] = t < len ? ((table[t >> p.page_bits] << p.page_bits) | static_cast<int32_t>(t & page_mask)) : -1;
+    return;
+  }
+  // Every thread reads the 4 counts (same addresses, one broadcast each); all threads agree on bad / n.
+  uint32_t off[kSel2Subs + 1];
+  bool bad = false;
+  off[0] = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    const uint32_t c = static_cast<uint32_t>(p.cand_count[row * kSel2Subs + w]);
+    bad |= c > p.cand_sub_cap;
+    off[w + 1] = off[w] + c;
+  }
+  const uint32_t n = off[kSel2Subs];
+  if (bad or n < p.topk) {
+    if (tx == 0) {
+      if (p.fallback != nullptr)
+        p.fallback[atomicAdd(p.num_fallback, 1)] = static_cast<int32_t>(row);
+      else if (p.stats != nullptr)
+        atomicAdd(p.stats + kStatUnrepaired, 1ull);
+    }
+    return;
+  }
+  const bool in_smem = n <= kSel2Keys;
+  uint32_t my_c = 0, my_off = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    if (w == warp) {
+      my_c = off[w + 1] - off[w];
+      my_off = off[w];
+    }
+  }
+  const uint64_t* my_src =
+      p.cand_key + (static_cast<uint64_t>(row) * kSel2Subs + warp) * static_cast<uint64_t>(p.cand_sub_cap);
+  uint32_t lane_c = 0, lane_off = 0;
+  uint32_t my_extent = my_c;
+  if constexpr (kColumns) {
+    lane_c = static_cast<uint32_t>(my_src[p.cand_sub_cap - 32 + lane]);
+    uint32_t incl = lane_c;
+#pragma unroll
+    for (uint32_t o = 1; o < 32; o <<= 1) {
+      const uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+      if (lane >= o) incl += v;
+    }
+    lane_off = incl - lane_c;
+    my_extent = __reduce_max_sync(0xffffffffu, lane_c) * 32;
+  }
+  uint64_t* const skeys = phase.keys;
+  const auto valid_at = [&](uint32_t j) { return kColumns ? j / 32 < lane_c : j < my_c; };
+  const auto shared_index = [&](uint32_t j) { return my_off + (kColumns ? lane_off + j / 32 : j); };
+  const auto key_at = [&](uint32_t j) -> uint64_t { return in_smem ? skeys[shared_index(j)] : my_src[j]; };
+
+  // Gather: kSel2Batch loads in flight per lane, then the shared-memory stores and the OR / AND of the keys.
+  uint64_t k_or = 0, k_and = ~0ull;
+#pragma unroll 1
+  for (uint32_t base = 0; base < my_extent; base += 32 * kSel2Batch) {
+    uint64_t v[kSel2Batch];
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      v[b] = valid_at(j) ? my_src[j] : 0ull;
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      if (valid_at(j)) {
+        if (in_smem) skeys[shared_index(j)] = v[b];
+        k_or |= v[b];
+        k_and &= v[b];
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    k_or |= __shfl_xor_sync(0xffffffffu, k_or, o);
+    k_and &= __shfl_xor_sync(0xffffffffu, k_and, o);
+  }
+  if (lane == 0) {
+    s_or[warp] = k_or;
+    s_and[warp] = k_and;
+  }
+  hist[0][tx] = 0;
+  hist[0][tx + kSel2Threads] = 0;
+  __syncthreads();  // keys, s_or / s_and and hist[0] visible to the CTA
+  k_or = 0;
+  k_and = ~0ull;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) {
+    k_or |= s_or[w];
+    k_and &= s_and[w];
+  }
+  const uint64_t diff = k_or & ~k_and;
+  const int top = 63 - __clzll(diff);  // -1 only when n == topk == 1 (then every key is taken)
+
+  uint64_t prefix = 0, prefix_mask = 0;
+  uint32_t remaining = p.topk;
+  uint32_t buf = 0;
+  const uint32_t my_rounds = (my_extent + 31) / 32;  // warp-uniform, including private columns
+#pragma unroll 1
+  for (int hi = top; hi >= 0; hi -= 8) {
+    const int shift = max(hi - 7, 0);
+    const uint64_t dmask = (1ull << (hi - shift + 1)) - 1;
+    uint32_t* h = hist[buf];
+    // The other buffer's last reader (warp 0's pick of the previous round) finished before the previous round's
+    // second barrier; it is next read after this round's two barriers.
+    hist[buf ^ 1][tx] = 0;
+    hist[buf ^ 1][tx + kSel2Threads] = 0;
+#pragma unroll 4
+    for (uint32_t r = 0; r < my_rounds; ++r) {
+      const uint32_t j = r * 32 + lane;
+      const uint64_t k = valid_at(j) ? key_at(j) : 0ull;
+      warp_hist_add(h, valid_at(j) and (k & prefix_mask) == prefix, static_cast<uint32_t>((k >> shift) & dmask));
+    }
+    __syncthreads();  // histogram complete
+    if (warp == 0) radix_pick_bin2<256>(h, remaining, &s_bin, &s_above, &s_cnt);
+    __syncthreads();  // pick published; s_* are rewritten only after the next round's first barrier
+    remaining -= s_above;
+    prefix |= static_cast<uint64_t>(s_bin) << shift;
+    prefix_mask |= dmask << shift;
+    const bool whole_bin = remaining == s_cnt;
+    buf ^= 1;
+    if (whole_bin) break;  // uniform: every thread read the same s_* values
+  }
+  // The keys >= prefix under the bits fixed so far are exactly the top-k (the last bin is taken whole).
+  const auto takes = [&](uint64_t k) {
+    const uint64_t m = k & prefix_mask;
+    return p.mutant == 1 ? m > prefix : m >= prefix;
+  };
+  uint32_t cnt = 0;
+#pragma unroll 4
+  for (uint32_t r = 0; r < my_rounds; ++r) {
+    const uint32_t j = r * 32 + lane;
+    const bool take = valid_at(j) and takes(key_at(j));
+    cnt += __popc(__ballot_sync(0xffffffffu, take));
+  }
+  if (lane == 0) s_take[warp] = cnt;
+  __syncthreads();
+  uint32_t pos = 0;
+#pragma unroll
+  for (uint32_t w = 0; w < kSel2Subs; ++w) pos += w < warp ? s_take[w] : 0u;
+#pragma unroll 1
+  for (uint32_t base = 0; base < my_extent; base += 32 * kSel2Batch) {
+    uint32_t idx[kSel2Batch], wpos[kSel2Batch];
+    bool tk[kSel2Batch];
+#pragma unroll
+    for (uint32_t b = 0; b < kSel2Batch; ++b) {
+      const uint32_t j = base + b * 32 + lane;
+      const uint64_t k = valid_at(j) ? key_at(j) : 0ull;
+      tk[b] = valid_at(j) and takes(k);
+      const uint32_t m = __ballot_sync(0xffffffffu, tk[b]);
+      wpos[b] = pos + __popc(m & ((1u << lane) - 1u));
+      pos += __popc(m);
+      idx[b] = ~static_cast<uint32_t>(k);
+    }
+    if constexpr (kColumns) {
+#pragma unroll
+      for (uint32_t b = 0; b < kSel2Batch; ++b)
+        if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = static_cast<int32_t>((warp << 30) | idx[b]);
+    } else {
+      int32_t pg[kSel2Batch];
+#pragma unroll
+      for (uint32_t b = 0; b < kSel2Batch; ++b) pg[b] = tk[b] ? table[idx[b] >> p.page_bits] : 0;
+#pragma unroll
+      for (uint32_t b = 0; b < kSel2Batch; ++b)
+        if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = (pg[b] << p.page_bits) | static_cast<int32_t>(idx[b] & page_mask);
+    }
+  }
+  if constexpr (kColumns) {
+    // Restore the served main selector's (warp, ascending window column) order.
+    // The temporary ids use the existing output buffer; map physical slots last.
+    __syncthreads();
+    uint32_t ids[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) ids[i] = static_cast<uint32_t>(out[tx * 16 + i]);
+    __syncthreads();
+    OutputSort(phase.sort).Sort(ids);
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint32_t idx = ids[i] & 0x3fffffffu;
+      out[tx * 16 + i] = (table[idx >> p.page_bits] << p.page_bits) | static_cast<int32_t>(idx & page_mask);
+    }
+  }
+}
+
+__global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_columns_persistent_kernel(
+    const Select2Params p, const uint32_t num_rows) {
+  __shared__ Select2PersistentStorage storage;
+#pragma unroll 1
+  for (uint32_t row = blockIdx.x; row < num_rows; row += gridDim.x) {
+    fstk_select2_columns_row(p, row, storage);
+    // Short rows and fallback return uniformly from the worker. All shared-memory
+    // reads and output writes complete before any thread reuses storage for a row.
+    __syncthreads();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Device-side repair of rows whose threshold was above their k-th score
 // ---------------------------------------------------------------------------
@@ -1707,6 +1942,125 @@ __global__ __launch_bounds__(kRepairThreads) void fstk_repair_prep_kernel(const 
 }
 
 // ---------------------------------------------------------------------------
+// Lean request-local sampling. No score arithmetic or selected key is changed.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kLeanSamples = 1024;
+constexpr uint32_t kSampleThreads = 256;
+
+struct SampleParams {
+  const uint4* kv;
+  const float* scale;
+  const uint32_t* ks;
+  const uint32_t* ke;
+  const int32_t* lengths;
+  const int32_t* row_to_batch;
+  uint4* sample_kv;
+  float* sample_scale;
+  uint32_t* plan;  // [requests, 3]: start, end, stride
+  uint32_t* sample_ks;
+  uint32_t* sample_ke;
+  uint32_t* sample_rank;
+  uint32_t rows;
+  uint32_t num_kv;
+  uint32_t kv_stride_vec;
+  uint32_t requests;
+  uint32_t keep_all;
+  uint32_t target_candidates;
+};
+
+// One CTA/request. Sharing sampled keys across the request avoids a sampled-K
+// matrix per query. The reduced span can be a chunk of a causal request.
+__global__ __launch_bounds__(kSampleThreads) void fstk_sample_plan_kernel(const SampleParams p) {
+  __shared__ uint32_t starts[8], ends[8];
+  const uint32_t tx = threadIdx.x, lane = tx % 32, warp = tx / 32;
+  const uint32_t request = blockIdx.x;
+  uint32_t start = p.num_kv, end = 0;
+  for (uint32_t r = tx; r < p.rows; r += kSampleThreads) {
+    if (p.row_to_batch[r] == static_cast<int32_t>(request) &&
+        p.lengths[r] > static_cast<int32_t>(p.keep_all)) {
+      start = min(start, min(p.ks[r], p.num_kv));
+      end = max(end, min(p.ke[r], p.num_kv));
+    }
+  }
+  start = __reduce_min_sync(0xffffffffu, start);
+  end = __reduce_max_sync(0xffffffffu, end);
+  if (lane == 0) { starts[warp] = start; ends[warp] = end; }
+  __syncthreads();
+  if (tx == 0) {
+    start = p.num_kv;
+    end = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < 8; ++w) { start = min(start, starts[w]); end = max(end, ends[w]); }
+    if (end <= start) start = end = 0;
+    p.plan[request * 3] = start;
+    p.plan[request * 3 + 1] = end;
+    p.plan[request * 3 + 2] = max(16u, (end - start + kLeanSamples - 1) / kLeanSamples);
+  }
+}
+
+// Four CTAs/request, each copying 256 samples as 16-byte vectors. Invalid tail
+// samples are zero-filled so a TMA tile crossing them has initialized operands.
+__global__ __launch_bounds__(kSampleThreads) void fstk_sample_gather_kernel(const SampleParams p) {
+  const uint32_t request = blockIdx.x / 4;
+  const uint32_t sample_base = (blockIdx.x % 4) * 256;
+  const uint32_t start = p.plan[request * 3];
+  const uint32_t end = p.plan[request * 3 + 1];
+  const uint32_t stride = p.plan[request * 3 + 2];
+  for (uint32_t i = threadIdx.x; i < 256 * 8; i += kSampleThreads) {
+    const uint32_t j = sample_base + i / 8;
+    const uint32_t key = start + j * stride;
+    const uint64_t dst = (static_cast<uint64_t>(request) * kLeanSamples + j) * 8 + i % 8;
+    p.sample_kv[dst] = key < end
+        ? p.kv[static_cast<uint64_t>(key) * p.kv_stride_vec + i % 8]
+        : make_uint4(0, 0, 0, 0);
+  }
+  const uint32_t j = sample_base + threadIdx.x;
+  const uint32_t key = start + j * stride;
+  p.sample_scale[static_cast<uint64_t>(request) * kLeanSamples + j] = key < end ? p.scale[key] : 0.0f;
+}
+
+// Map row windows onto the request's bank. Sampling remains an estimator: long
+// irregular rows with fewer than 512 valid samples use tau=-inf and exact repair.
+// Four-row groups spanning more than two banks also take that safe path instead
+// of scoring the entire unrelated sample-bank interval between their requests.
+__global__ __launch_bounds__(kSampleThreads) void fstk_sample_rows_kernel(const SampleParams p) {
+  const uint32_t r = blockIdx.x * kSampleThreads + threadIdx.x;
+  const uint32_t rr = min(r, p.rows - 1);
+  const uint32_t request = static_cast<uint32_t>(p.row_to_batch[rr]);
+  const uint32_t start = p.plan[request * 3];
+  const uint32_t end = p.plan[request * 3 + 1];
+  const uint32_t stride = p.plan[request * 3 + 2];
+  const uint32_t left = min(max(p.ks[rr], start), end) - start;
+  const uint32_t right = min(max(p.ke[rr], start), end) - start;
+  const uint32_t lo = (left + stride - 1) / stride;
+  const uint32_t hi = (right + stride - 1) / stride;
+  const uint32_t count = hi >= lo ? hi - lo : 0;
+  const uint32_t len = static_cast<uint32_t>(max(p.lengths[rr], 0));
+  bool active = len > p.keep_all && count >= kLeanSamples / 2;
+  const uint32_t base = request * kLeanSamples;
+  uint32_t group_start = active ? base + lo : 0xffffffffu;
+  uint32_t group_end = active ? base + hi : 0;
+#pragma unroll
+  for (uint32_t delta = 1; delta <= 2; delta <<= 1) {
+    group_start = min(group_start, __shfl_xor_sync(0xffffffffu, group_start, delta));
+    group_end = max(group_end, __shfl_xor_sync(0xffffffffu, group_end, delta));
+  }
+  if (group_start == 0xffffffffu) group_start = 0;
+  if (group_end - group_start > 2 * kLeanSamples) { active = false; group_start = 0; }
+  if (r < p.rows) {
+    p.sample_ks[r] = active ? base + lo : group_start;
+    p.sample_ke[r] = active ? base + hi : group_start;
+    // Empty sample windows have rank=1: the tau finalizer emits -inf, or +inf
+    // for len<=topk, exactly as the existing small/underfilled-sample path.
+    p.sample_rank[r] = active
+        ? max(1u, min(count, static_cast<uint32_t>(
+              (static_cast<uint64_t>(p.target_candidates) * count + len - 1) / len)))
+        : 1u;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Host
 // ---------------------------------------------------------------------------
 
@@ -1750,6 +2104,7 @@ inline T* opt_ptr(tvm::ffi::TensorView t) {
 struct ScoreExtras {
   tvm::ffi::TensorView tau_out;       // kModeTau: [T] fp32
   tvm::ffi::TensorView lengths;       // kModeTau: [T] int32
+  tvm::ffi::TensorView tau_rank;      // optional kModeTau: [T] int32
   tvm::ffi::TensorView row_map;       // repair: [T] int32
   tvm::ffi::TensorView num_rows_dev;  // repair: [1] int32
   tvm::ffi::TensorView stats;         // [kNumStats] int64
@@ -1823,6 +2178,9 @@ inline void score_impl(
     params.lengths = static_cast<const int32_t*>(x.lengths.data_ptr());
     params.topk = static_cast<uint32_t>(x.topk);
     params.rank = static_cast<uint32_t>(x.rank);
+    params.tau_rank = opt_ptr<const uint32_t>(x.tau_rank);
+    RuntimeCheck(params.tau_rank == nullptr or x.tau_rank.size(0) == num_q,
+                 "fstk: tau_rank must have one entry per row");
     params.keep_all = static_cast<uint32_t>(x.keep_all);
   }
 
@@ -1906,6 +2264,59 @@ inline void score_dispatch(
 }
 
 struct FusedIndexerTopK {
+  static void sample1024(
+      tvm::ffi::TensorView kv,
+      tvm::ffi::TensorView kv_scale,
+      tvm::ffi::TensorView ks,
+      tvm::ffi::TensorView ke,
+      tvm::ffi::TensorView lengths,
+      tvm::ffi::TensorView row_to_batch,
+      tvm::ffi::TensorView sample_kv,
+      tvm::ffi::TensorView sample_scale,
+      tvm::ffi::TensorView plan,
+      tvm::ffi::TensorView sample_ks,
+      tvm::ffi::TensorView sample_ke,
+      tvm::ffi::TensorView sample_rank,
+      int64_t keep_all,
+      int64_t target_candidates) {
+    using namespace sglang::host;
+    const uint32_t rows = static_cast<uint32_t>(ks.size(0));
+    const uint32_t requests = static_cast<uint32_t>(plan.size(0));
+    RuntimeCheck(rows > 0 && requests > 0, "fstk sample1024: empty input");
+    RuntimeCheck(kv.size(1) == kHeadDim && kv.stride(1) == 1 && kv.stride(0) % 16 == 0,
+                 "fstk sample1024: contiguous 128-byte KV rows required");
+    RuntimeCheck(sample_kv.size(0) == static_cast<int64_t>(requests) * kLeanSamples &&
+                 sample_kv.size(1) == kHeadDim && sample_scale.size(0) == sample_kv.size(0),
+                 "fstk sample1024: 1024 sample slots per request required");
+    RuntimeCheck(plan.size(1) == 3 && sample_ks.size(0) == rows && sample_ke.size(0) == rows &&
+                 sample_rank.size(0) == rows, "fstk sample1024: invalid metadata shape");
+    RuntimeCheck(target_candidates > 0 && target_candidates <= 0x7fffffff,
+                 "fstk sample1024: target_candidates out of range");
+    SampleParams p{};
+    p.kv = static_cast<const uint4*>(kv.data_ptr());
+    p.scale = static_cast<const float*>(kv_scale.data_ptr());
+    p.ks = static_cast<const uint32_t*>(ks.data_ptr());
+    p.ke = static_cast<const uint32_t*>(ke.data_ptr());
+    p.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+    p.row_to_batch = static_cast<const int32_t*>(row_to_batch.data_ptr());
+    p.sample_kv = static_cast<uint4*>(sample_kv.data_ptr());
+    p.sample_scale = static_cast<float*>(sample_scale.data_ptr());
+    p.plan = static_cast<uint32_t*>(plan.data_ptr());
+    p.sample_ks = static_cast<uint32_t*>(sample_ks.data_ptr());
+    p.sample_ke = static_cast<uint32_t*>(sample_ke.data_ptr());
+    p.sample_rank = static_cast<uint32_t*>(sample_rank.data_ptr());
+    p.rows = rows;
+    p.num_kv = static_cast<uint32_t>(kv.size(0));
+    p.kv_stride_vec = static_cast<uint32_t>(kv.stride(0) / 16);
+    p.requests = requests;
+    p.keep_all = static_cast<uint32_t>(keep_all);
+    p.target_candidates = static_cast<uint32_t>(target_candidates);
+    const DLDevice device = kv.device();
+    LaunchKernel(requests, kSampleThreads, device)(fstk_sample_plan_kernel, p);
+    LaunchKernel(requests * 4, kSampleThreads, device)(fstk_sample_gather_kernel, p);
+    LaunchKernel((rows + kSampleThreads - 1) / kSampleThreads, kSampleThreads, device)(fstk_sample_rows_kernel, p);
+  }
+
   // mode: 0 logits, 1 no-epilogue, 2 no-store, 3 filter, 4 tau, 5 compacting filter, 6 lane columns
   // (4, 5, 6: layout 5);
   // reuse_kv only with
@@ -1924,6 +2335,7 @@ struct FusedIndexerTopK {
       tvm::ffi::TensorView cand_count,
       tvm::ffi::TensorView tau_out,
       tvm::ffi::TensorView lengths,
+      tvm::ffi::TensorView tau_rank,
       tvm::ffi::TensorView row_map,
       tvm::ffi::TensorView num_rows,
       tvm::ffi::TensorView stats,
@@ -1936,7 +2348,7 @@ struct FusedIndexerTopK {
       int64_t layout,
       int64_t alu_heads,
       int64_t num_ctas) {
-    const ScoreExtras x{tau_out, lengths, row_map, num_rows, stats, topk, rank, keep_all, ks_div};
+    const ScoreExtras x{tau_out, lengths, tau_rank, row_map, num_rows, stats, topk, rank, keep_all, ks_div};
 #define FSTK_DISPATCH(LY, AH) \
   return score_dispatch<LY, AH>(q, kv, kv_scale, weights, ks, ke, order, logits, tau, cand_key, cand_count, x, mode, reuse_kv, num_ctas)
 #if FSTK_SERVING
@@ -2100,6 +2512,49 @@ struct FusedIndexerTopK {
     const int64_t rows = out.size(0);
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), kSel2Threads, out.device())(fstk_select2_kernel<true>, p);
+  }
+
+  // Persistent full-FP32 lane columns: num_ctas CTAs traverse rows grid-stride.
+  static void select2_columns_persistent(
+      tvm::ffi::TensorView cand_key,
+      tvm::ffi::TensorView cand_count,
+      tvm::ffi::TensorView lengths,
+      tvm::ffi::TensorView row_to_batch,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out,
+      tvm::ffi::TensorView fallback,
+      tvm::ffi::TensorView num_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t page_size,
+      int64_t mutant,
+      int64_t num_ctas) {
+    using namespace sglang::host;
+    Select2Params p{};
+    p.cand_key = static_cast<const uint64_t*>(cand_key.data_ptr());
+    p.cand_count = static_cast<const int32_t*>(cand_count.data_ptr());
+    p.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+    p.row_to_batch = static_cast<const int32_t*>(row_to_batch.data_ptr());
+    p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
+    p.out = static_cast<int32_t*>(out.data_ptr());
+    p.fallback = opt_ptr<int32_t>(fallback);
+    p.num_fallback = opt_ptr<int32_t>(num_fallback);
+    p.stats = opt_ptr<unsigned long long>(stats);
+    p.page_table_stride = page_table.stride(0);
+    p.topk = static_cast<uint32_t>(out.size(1));
+    p.cand_sub_cap = static_cast<uint32_t>(cand_key.size(2));
+    p.mutant = static_cast<uint32_t>(mutant);
+    RuntimeCheck(p.topk == 2048 and mutant == 0, "fstk: column selector needs topk=2048 and mutant=0");
+    RuntimeCheck(cand_key.size(1) == kSel2Subs and cand_count.size(1) == kSel2Subs, "fstk: select2 needs 4 sub-lists");
+    RuntimeCheck(cand_count.stride(0) == kSel2Subs and out.stride(0) == out.size(1), "fstk: select2 needs contiguous rows");
+    RuntimeCheck((p.fallback == nullptr) == (p.num_fallback == nullptr), "fstk: fallback needs num_fallback");
+    RuntimeCheck(page_size > 0 and (page_size & (page_size - 1)) == 0, "fstk: page_size must be a power of two");
+    p.page_bits = static_cast<uint32_t>(__builtin_ctzll(static_cast<unsigned long long>(page_size)));
+    const int64_t rows = out.size(0);
+    if (rows == 0) return;
+    RuntimeCheck(num_ctas > 0, "fstk: persistent select2 needs positive num_ctas");
+    const uint32_t grid = static_cast<uint32_t>(std::min(rows, num_ctas));
+    LaunchKernel(grid, kSel2Threads, out.device())(
+        fstk_select2_columns_persistent_kernel, p, static_cast<uint32_t>(rows));
   }
 
   static void repair_prep(
