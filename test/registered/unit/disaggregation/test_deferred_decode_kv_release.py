@@ -1894,7 +1894,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             with self.subTest(case=case):
                 self.log.lines.clear()
                 path = self._pages_queue(quarantine=False)
-                self._hold(room=630, slot=1, num_tokens=2 * PAGE)
+                pages, _ = self._hold(room=630, slot=1, num_tokens=2 * PAGE)
                 self._resolve_at(100.5)  # timeout arm: released, checked at 120
                 self._hold(room=631, slot=2, num_tokens=PAGE, injected=False, at=120.0)
                 if case == "hashing_fails":
@@ -1921,8 +1921,13 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 self.assertEqual(self.released, ["630", "631"])
                 self.assertEqual(self.q._late_write_rooms, {})
                 self.assertEqual(
-                    self.log.lines[2:],  # after d_snapshot's d_pages and own line
-                    (
+                    self.log.lines,
+                    [
+                        self._pages_line(630, "d_snapshot", pages, path),
+                        "d_snapshot room=630 arm=timeout pages=2 buffers=0,2/3 "
+                        "since_abort=0.50",
+                    ]
+                    + (
                         ["check hook failed"]
                         if case == "hashing_fails"
                         else [
@@ -2002,15 +2007,16 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
         prefix = DecodePrefixMatch(
             prefix_indices=torch.zeros(PAGE, dtype=torch.int64),
             l2_host_hit_length=PAGE,
-            l3_storage_hit_length=0,
+            l3_storage_hit_length=PAGE,
             last_device_node=None,
         )
         pages, generation = self._hold(
-            room=626, slot=1, num_tokens=4 * PAGE, prefix_match=prefix
+            room=626, slot=1, num_tokens=5 * PAGE, prefix_match=prefix
         )
         self._resolve_at(100.5)
-        # Both prefix pages change; prefill writes the last published page.
-        self._late_write(self.buffers[0], [pages[0], pages[1], pages[3]])
+        # All three prefix pages (L1, L2, L3) change; prefill writes the last
+        # published page.
+        self._late_write(self.buffers[0], [pages[0], pages[1], pages[2], pages[4]])
         self.mgr.note_abort_ack(626, 0, generation)
         self._resolve_at(115.5)
         self.assertEqual(
