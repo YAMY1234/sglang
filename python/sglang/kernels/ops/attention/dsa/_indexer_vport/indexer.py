@@ -426,7 +426,7 @@ class IndexerScore:
                 stride=((4 * DIM, DIM, TILE * DIM), 1, nk * DIM),
             ),
         )
-        if GB300_PORT:
+        if cutlass.const_expr(GB300_PORT):
             mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
                 fp4,
                 tcgen05.OperandMajorMode.K,
