@@ -63,11 +63,13 @@ if K31PF_SEL2 or K31PF_TAU is not None:
     logger.info("FSTK words: %s=%d %s=%s", _K31PF_SEL2_ENV, int(K31PF_SEL2), _K31PF_TAU_ENV,
                 "%d/%d" % K31PF_TAU if K31PF_TAU is not None else "16/192 (stock)")
 
-# Selection-only experiment, read once at import; sampling remains unchanged.
+# Opt-in selection/publication experiments; sampling and FP32 math remain unchanged.
 _K31_IDX_R1210_ENV = "SGLANG_K31_IDX_R1210"
 K31_IDX_R1210 = os.environ.get(_K31_IDX_R1210_ENV, "")
-if K31_IDX_R1210 not in ("", "cuda1"):
-    raise ValueError(f"{_K31_IDX_R1210_ENV}={K31_IDX_R1210!r}: use cuda1 or unset; cuda2 is reserved")
+if K31_IDX_R1210 not in ("", "cuda1", "cuda2"):
+    raise ValueError(f"{_K31_IDX_R1210_ENV}={K31_IDX_R1210!r}: use cuda1, cuda2 or unset")
+# An explicit legacy selector word takes precedence over the experiment default.
+_K31_IDX_R1210_SEL2_DEFAULT = K31PF_SEL2 if os.environ.get(_K31PF_SEL2_ENV, "") else bool(K31_IDX_R1210)
 
 
 def _deep_gemm_include() -> tuple[str, bool]:
@@ -84,6 +86,8 @@ def _deep_gemm_include() -> tuple[str, bool]:
 @cache_once
 def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
     """serving builds only what the prefill path runs (DEFAULT_LAYOUT, threshold and filter)."""
+    if K31_IDX_R1210 == "cuda2":
+        return _jit_module_cuda2(cuh_path, serving)
     dg_root, dg_legacy = _deep_gemm_include()
     cuda1 = K31_IDX_R1210 == "cuda1"
     # Separate namespaces also isolate init_per_device's static initialization.
@@ -231,12 +235,16 @@ def _sub_cap(cand_cap: int) -> int:
 def scratch_bytes_per_row(num_kv: int, sample_stride: int = 16, cand_cap: int = 16384) -> int:
     """Device scratch of fused_indexer_topk per query row: candidates, threshold, counts, and
     the compact copy of a row for the device-side repair."""
+    if K31_IDX_R1210 == "cuda2":
+        return _cuda2_scratch_bytes_per_row(cand_cap)
     del num_kv, sample_stride
     return 8 * cand_cap + 4 * SUB_LISTS + 4 + 4 + (32 * 128 + 4 * 32 + 3 * 4)
 
 
 def workspace_fixed_bytes(num_kv: int, sample_stride: int = 16) -> int:
     """Workspace bytes of a call that do not scale with its rows (sample keys, alignment)."""
+    if K31_IDX_R1210 == "cuda2":
+        return _cuda2_workspace_fixed_bytes(num_kv, sample_stride)
     num_samples = (num_kv + sample_stride - 1) // sample_stride
     return num_samples * (128 + 4) + 16 + 16 * 256
 
@@ -280,12 +288,20 @@ def fused_indexer_topk(
     holds every scratch buffer, so a call allocates nothing large. ``stats``: optional
     [NUM_STATS] int64 device counters. ``lpt``: visit q-blocks longest span first (else in
     order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
-    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: enabled by SGLANG_K31_IDX_R1210=cuda1,
-    otherwise the K31PF_FSTK_SEL2 word. Explicit ``select2=False`` is respected."""
+    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: follows an explicit K31PF_FSTK_SEL2 word, otherwise enabled
+    by SGLANG_K31_IDX_R1210. Explicit ``select2=False`` is respected."""
+    if K31_IDX_R1210 == "cuda2" and (select2 if select2 is not None else _K31_IDX_R1210_SEL2_DEFAULT):
+        return _fused_indexer_topk_cuda2(
+            q_fp8, kv_fp8, kv_scale, weights, ks, ke, lengths, row_to_batch,
+            page_table, page_size, topk, sample_stride=sample_stride, rank=rank,
+            cand_cap=cand_cap, keep_all=keep_all, lpt=lpt, out=out,
+            workspace=workspace, stats=stats, cuh_path=cuh_path,
+            serving=serving, select2=select2,
+        )
     tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
     sample_stride = tau_sr[0] if sample_stride is None else sample_stride
     rank = tau_sr[1] if rank is None else rank
-    select2 = (K31_IDX_R1210 == "cuda1" or K31PF_SEL2) if select2 is None else select2
+    select2 = _K31_IDX_R1210_SEL2_DEFAULT if select2 is None else select2
     dev = q_fp8.device
     ws = _Carver(workspace)
     rows = q_fp8.shape[0]
@@ -437,3 +453,179 @@ class FusedTopKStats:
             d["check_tie_explained"] += tie_explained
             d["check_tie_checked"] += tie_checked
         logger.info("FSTK check rows=%d differ=%d tie_explained=%d/%d", rows, differ, tie_explained, tie_checked)
+
+# cuda2: same sampled tau and FP32 scorer, with lane-private publication and
+# fused exact selection. The public caller retains its existing scratch budget;
+# its normal row-chunk calculation uses the larger size returned above.
+MODE_PRIVATE = 6
+PRIVATE_SLOTS = 128
+
+
+def _cuda2_scratch_bytes_per_row(cand_cap: int) -> int:
+    served = 8 * cand_cap + 4 * SUB_LISTS + 4 + 4 + (32 * 128 + 4 * 32 + 3 * 4)
+    return served - 8 * cand_cap + 8 * max(cand_cap, PRIVATE_SLOTS * 128) + 128 * 4
+
+
+def _cuda2_workspace_fixed_bytes(num_kv: int, sample_stride: int) -> int:
+    num_samples = (num_kv + sample_stride - 1) // sample_stride
+    # Private keys alias repair candidates; only private counts need an extra carve.
+    return num_samples * (128 + 4) + 16 + 16 * 256 + 256
+
+
+@cache_once
+def _jit_module_cuda2(cuh_path: Optional[str] = None, serving: bool = False):
+    """serving builds only what the prefill path runs (DEFAULT_LAYOUT, threshold and filter)."""
+    dg_root, dg_legacy = _deep_gemm_include()
+    return load_jit(
+        "dsa_fused_indexer_topk_r1210_cuda2",
+        int(dg_legacy),
+        int(serving),
+        cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
+        cuda_wrappers=[
+            ("score", "fstk_r1210_cuda2::FusedIndexerTopK::score"),
+            ("private_gather", "fstk_r1210_cuda2::FusedIndexerTopK::private_gather"),
+            ("private_select", "fstk_r1210_cuda2::FusedIndexerTopK::private_select"),
+            ("select", "fstk_r1210_cuda2::FusedIndexerTopK::select"),
+            ("select2", "fstk_r1210_cuda2::FusedIndexerTopK::select2"),
+            ("repair_prep", "fstk_r1210_cuda2::FusedIndexerTopK::repair_prep"),
+        ],
+        # DeepGEMM's own JIT flags; no fast-math, the bitwise contract depends on it.
+        extra_cuda_cflags=[
+            "-DFSTK_R1210_PRIVATEFUSED=1",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            "--compiler-options=-fconcepts",
+            "--ptxas-options=--register-usage-level=10",
+            f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
+            f"-DFSTK_SERVING={int(serving)}",
+            f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
+        ],
+        extra_include_paths=[dg_root],
+        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
+    )
+
+
+def _fused_indexer_topk_cuda2(
+    q_fp8: torch.Tensor,
+    kv_fp8: torch.Tensor,
+    kv_scale: torch.Tensor,
+    weights: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    lengths: torch.Tensor,
+    row_to_batch: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    topk: int,
+    *,
+    sample_stride: Optional[int] = None,
+    rank: Optional[int] = None,
+    cand_cap: int = 16384,
+    keep_all: Optional[int] = None,
+    lpt: bool = False,
+    out: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    stats: Optional[torch.Tensor] = None,
+    cuh_path: Optional[str] = None,
+    serving: bool = False,
+    select2: Optional[bool] = None,
+    private_slots: int = PRIVATE_SLOTS,
+) -> FusedTopKResult:
+    """Exact top-k of every packed row, written to ``out``; no host sync.
+
+    ``workspace`` uses the public size helpers, which include private slots
+    when cuda2 is selected. A supplied workspace is never grown; the serving
+    caller chunks rows to its existing budget. ``stats``: optional
+    [NUM_STATS] int64 device counters. ``lpt``: visit q-blocks longest span first (else in
+    order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
+    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None follows an explicit K31PF_FSTK_SEL2 word, otherwise True.
+    True: fused private selection; False: original served publication and selector."""
+    tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
+    sample_stride = tau_sr[0] if sample_stride is None else sample_stride
+    rank = tau_sr[1] if rank is None else rank
+    select2 = _K31_IDX_R1210_SEL2_DEFAULT if select2 is None else select2
+    if not select2:
+        return fused_indexer_topk(
+            q_fp8, kv_fp8, kv_scale, weights, ks, ke, lengths, row_to_batch,
+            page_table, page_size, topk, sample_stride=sample_stride, rank=rank,
+            cand_cap=cand_cap, keep_all=keep_all, lpt=lpt, out=out,
+            workspace=workspace, stats=stats, cuh_path=cuh_path,
+            serving=serving, select2=False,
+        )
+    dev = q_fp8.device
+    ws = _Carver(workspace)
+    rows = q_fp8.shape[0]
+    num_kv = kv_fp8.shape[0]
+    sub_cap = _sub_cap(cand_cap)
+    # Rows this short keep every score: at most keep_all / SUB_LISTS per sub-list.
+    keep_all = cand_cap // 2 if keep_all is None else keep_all
+    jit = _jit_module(cuh_path, serving)
+    common = dict(layout=DEFAULT_LAYOUT, cuh_path=cuh_path, serving=serving, stats=stats, topk=topk)
+    i32, i64 = _empty(dev, torch.int32), _empty(dev, torch.int64)
+    st = stats if stats is not None else i64
+    sms = _num_sms(dev)
+
+    # Sample keys: every sample_stride-th flattened position; a row's window [ks, ke)
+    # holds the samples [ceil(ks / s), ceil(ke / s)) (the kernel divides).
+    n_s = (num_kv + sample_stride - 1) // sample_stride
+    kv_s = ws.take((n_s, kv_fp8.shape[1]), kv_fp8.dtype, dev)
+    kv_s.copy_(kv_fp8[::sample_stride])
+    sc_s = ws.take((n_s,), kv_scale.dtype, dev)
+    sc_s.copy_(kv_scale[::sample_stride])
+    sample_order = order = None
+    if lpt:
+        sks = (ks + sample_stride - 1) // sample_stride
+        sample_order = lpt_order(sks, (ke + sample_stride - 1) // sample_stride, n_s)
+        order = lpt_order(ks, ke, num_kv)
+    tau = ws.take((rows,), torch.float32, dev)
+    score(
+        q_fp8, kv_s, sc_s, weights, ks, ke, mode=MODE_TAU, order=sample_order, tau_out=tau,
+        lengths=lengths, rank=rank, keep_all=keep_all, ks_div=sample_stride, **common,
+    )
+
+    # Select keys: (order-preserving score bits << 32) | ~window column, one sub-list per warp.
+    # The private selector consumes private keys before repair can write candidates.
+    # Flat prefix views retain each native tensor's contiguous row stride even when
+    # candidate capacity differs from the private slot capacity.
+    cand_elements = rows * SUB_LISTS * sub_cap
+    private_elements = rows * private_slots * 128
+    key_storage = ws.take((max(cand_elements, private_elements),), torch.int64, dev)
+    cand_key = key_storage[:cand_elements].view(rows, SUB_LISTS, sub_cap)
+    counts = ws.take((rows * SUB_LISTS + 1,), torch.int32, dev)
+    counts.zero_()
+    cand_count = counts[: rows * SUB_LISTS].view(rows, SUB_LISTS)
+    num_repair = counts[rows * SUB_LISTS:]
+    private_keys = key_storage[:private_elements].view(rows, private_slots, 128)
+    private_counts = ws.take((rows, 128), torch.int32, dev)
+    score(
+        q_fp8, kv_fp8, kv_scale, weights, ks, ke, mode=MODE_PRIVATE, order=order,
+        tau=tau, cand_key=private_keys, cand_count=private_counts, **common,
+    )
+    # The select kernel writes rows of exactly topk entries.
+    dst = out if out is not None and out.is_contiguous() else None
+    if dst is None:
+        dst = torch.empty(rows, topk, device=dev, dtype=torch.int32)
+    repair_rows = ws.take((rows,), torch.int32, dev)
+    jit.private_select(private_keys, private_counts, cand_count, lengths,
+        row_to_batch, page_table, dst, repair_rows, num_repair, st, sub_cap, page_size, 0)
+
+    # Device-side repair of the listed rows (overflowed, or tau too high): rescored by the
+    # compacting filter and selected again; three launches that do nothing when the list is empty.
+    q_c = ws.take((rows, 32, 128), q_fp8.dtype, dev)
+    w_c = ws.take((rows, 32), torch.float32, dev)
+    ks_c = ws.take((rows,), torch.int32, dev)
+    ke_c = ws.take((rows,), torch.int32, dev)
+    tau_c = ws.take((rows,), torch.float32, dev)
+    jit.repair_prep(repair_rows, num_repair, q_fp8, weights, ks, ke, q_c, w_c, ks_c, ke_c, tau, tau_c,
+                    cand_count, st, sub_cap, 4 * sms)
+    score(
+        q_c, kv_fp8, kv_scale, w_c, ks_c, ke_c, mode=MODE_FILTER_COMPACT, tau=tau_c,
+        cand_key=cand_key, cand_count=cand_count, row_map=repair_rows, num_rows=num_repair, **common,
+    )
+    jit.select(cand_key, cand_count, lengths, row_to_batch, page_table, dst,
+               i32, i32, repair_rows, num_repair, st, page_size, 4 * sms, SELECT_REPAIR_KEYS)
+    if out is None:
+        out = dst
+    elif dst is not out:
+        out.copy_(dst)
+    return FusedTopKResult(out, num_repair, repair_rows, tau, cand_count)

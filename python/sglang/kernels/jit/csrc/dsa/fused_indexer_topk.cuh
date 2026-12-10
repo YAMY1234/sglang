@@ -1,3 +1,7 @@
+// cuda2 native implementation is isolated from the unchanged off/cuda1 body.
+#if defined(FSTK_R1210_PRIVATEFUSED) && FSTK_R1210_PRIVATEFUSED
+#include "fused_indexer_topk_privatefused.cuh"
+#else
 // Fused DSA indexer scorer + threshold candidate filter (FSTK) for SM100-family GPUs.
 //
 // The scoring core is DeepGEMM's legacy contiguous-KV FP8 MQA logits kernel
@@ -2009,3 +2013,5 @@ struct FusedIndexerTopK {
 };
 
 }  // namespace fstk / fstk_r1210_cuda1
+
+#endif  // FSTK_R1210_PRIVATEFUSED
