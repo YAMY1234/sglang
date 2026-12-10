@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 
+from sglang.kernels.ops.attention.q38_gdn_front.promote_x import L57_GDN_CONV_EPI, promote_x
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
@@ -1718,6 +1719,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         conv_targets = [(state_indices_tensor, last_correct_step_indices)]
         if mamba_track_indices is not None:
             conv_targets.append((mamba_track_indices, mamba_steps_to_track))
+        if L57_GDN_CONV_EPI and self.linear_attn_backend.l57_conv_epi_rows():
+            # SGLANG_L57_GDN_CONV_EPI: this verify wrote no conv windows; rebuild the accepted ones from its xsave
+            # rows over the pool, the track slots first (they read the live slots' pre-verify columns)
+            assert src_indices_raw is None
+            for i, (dst_indices, step_indices) in reversed(list(enumerate(conv_targets))):
+                promote_x(mamba_caches.conv[0], mamba_pool.l57_xsave, state_indices_tensor, dst_indices, step_indices,
+                          skip_as_all=i == 0)
+            return
         for conv_states, intermediate_conv_window in zip(
             mamba_caches.conv, mamba_caches.intermediate_conv_window
         ):

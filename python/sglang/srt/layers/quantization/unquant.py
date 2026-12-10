@@ -465,12 +465,28 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_L48_MID = os.environ.get("SGLANG_L48_MID", "0") == "1"
+if _L48_MID:
+    from sglang.kernels.ops.gemm.mid_rows import mid_gemm as _l48_mid_gemm, mid_plan as _l48_mid_plan
+
+
+_L49 = None
+if os.environ.get("SGLANG_L49_HCFOLD", "0") == "1":
+    import l49_hcfold as _L49
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _L49 is not None and weight is _L49.weight and bias is None and addend is None:
+        return _L49.gemm(x, weight)
+    if _L48_MID and bias is None and addend is None and x.dim() == 2:
+        mp_plan = _l48_mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
+        if mp_plan is not None:
+            return _l48_mid_gemm(x.contiguous(), weight, mp_plan)
     if _bf16_gemm_pins_on and bias is None and addend is None:
         from sglang.srt.layers import bf16_gemm_pins
 

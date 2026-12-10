@@ -1,0 +1,98 @@
+# L55 GC probe/fix, loaded by every Python process that has this dir on PYTHONPATH (works with -s; spawn children too).
+#   L55_GC_LOG_MS=N      log every GC pass that takes >= N ms: "L55GC pid gen ms collected uncollectable epoch" to stderr
+#   L55_GC_FREEZE_S=T    every T s call gc.freeze() (O(1)): objects alive for >= T s leave the collector's scans,
+#                        so a gen-2 pass only walks objects younger than T s instead of all in-flight token lists.
+import gc as _gc, os as _os, sys as _sys, time as _time
+_log_ms = float(_os.environ.get("L55_GC_LOG_MS", "0") or 0)
+if _log_ms > 0:
+    _t0 = [0.0]
+    def _cb(phase, info):
+        if phase == "start":
+            _t0[0] = _time.perf_counter()
+        else:
+            ms = (_time.perf_counter() - _t0[0]) * 1e3
+            if ms >= _log_ms:
+                _sys.stderr.write("L55GC pid=%d gen=%d ms=%.1f collected=%d uncollectable=%d t=%.3f\n" % (
+                    _os.getpid(), info.get("generation", -1), ms, info.get("collected", 0), info.get("uncollectable", 0), _time.time()))
+                _sys.stderr.flush()
+    _gc.callbacks.append(_cb)
+_freeze_s = float(_os.environ.get("L55_GC_FREEZE_S", "0") or 0)
+if _log_ms > 0 or _freeze_s > 0:
+    _sys.stderr.write("L55GC loaded pid=%d log_ms=%g freeze_s=%g file=%s\n" % (_os.getpid(), _log_ms, _freeze_s, __file__)); _sys.stderr.flush()
+if _freeze_s > 0:
+    import threading as _th
+    def _freezer():
+        while True:
+            _time.sleep(_freeze_s)
+            _gc.freeze()
+    _th.Thread(target=_freezer, name="l55-gc-freeze", daemon=True).start()
+# L55_FAST_VALIDATE=1: Dynamo BaseWorkerHandler._validate_token_ids walks every prompt token in Python on the asyncio
+# loop (~13 ms per 93k-token prompt). Fast path accepts exactly the inputs the original accepts (all elements of type int,
+# min >= 0, max <= _max_input_token_id) using C-level type/min/max; anything else falls back to the original, so the
+# raised errors are unchanged.
+_TARGET = "dynamo.sglang.request_handlers.handler_base"
+def _l55_patch_validate(mod):
+    cls = getattr(mod, "BaseWorkerHandler", None)
+    orig = getattr(cls, "_validate_token_ids", None) if cls is not None else None
+    if orig is None or getattr(orig, "_l55", False):
+        _sys.stderr.write("L55VAL patch skipped (BaseWorkerHandler._validate_token_ids not found)\n"); return
+    _int = int
+    def _validate_token_ids(self, token_ids, allowed_oov_ids=frozenset(), *, label="token_ids"):
+        if type(token_ids) is list:
+            prompts = token_ids if (token_ids and isinstance(token_ids[0], list)) else (token_ids,)
+            mx = self._max_input_token_id
+            for p in prompts:
+                if type(p) is not list:
+                    break
+                if p and (set(map(type, p)) != {_int} or min(p) < 0 or (mx is not None and max(p) > mx)):
+                    break
+            else:
+                return None
+        return orig(self, token_ids, allowed_oov_ids, label=label)
+    _validate_token_ids._l55 = True
+    cls._validate_token_ids = _validate_token_ids
+    _sys.stderr.write("L55VAL patched %s.BaseWorkerHandler._validate_token_ids pid=%d\n" % (_TARGET, _os.getpid())); _sys.stderr.flush()
+if _os.environ.get("L55_FAST_VALIDATE") == "1":
+    import importlib.abc as _iabc, importlib.machinery as _imach
+    class _L55Finder(_iabc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name != _TARGET:
+                return None
+            spec = _imach.PathFinder.find_spec(name, path)
+            if spec is None or spec.loader is None:
+                return None
+            _exec = spec.loader.exec_module
+            def exec_module(module, _exec=_exec):
+                _exec(module); _l55_patch_validate(module)
+            spec.loader.exec_module = exec_module
+            return spec
+    _sys.meta_path.insert(0, _L55Finder())
+# L64_UNION_PRECOMPILE=1 / L64_DP_DECODE_WARMUP=1: pre-ready union-prefill precompile and DP-attention decode warm-up
+# (l64warm.py beside this file).
+if _os.environ.get("L64_UNION_PRECOMPILE") == "1" or _os.environ.get("L64_DP_DECODE_WARMUP") == "1":
+    try:
+        exec(compile(open(_os.path.join(_os.path.dirname(__file__), "l64warm.py")).read(), "l64warm.py", "exec"), {"__name__": "l64warm"})
+    except Exception as _e:
+        _sys.stderr.write("L64WARM load failed: %r\n" % (_e,))
+# chain to the next sitecustomize on sys.path (e.g. the distro one), if any; only when loaded as the real sitecustomize
+# (L42 12-08: the harness /aria-source-control/sitecustomize.py comes first, so sglang/__init__.py imports this module instead)
+try:
+    if __name__ != "sitecustomize":
+        raise ImportError("not loaded as sitecustomize; no chain")
+    import importlib.util as _iu
+    _me = _os.path.dirname(_os.path.abspath(__file__))
+    for _p in _sys.path:
+        if _p and _os.path.abspath(_p) != _me and _os.path.isfile(_os.path.join(_p, "sitecustomize.py")):
+            _spec = _iu.spec_from_file_location("_l55_next_sitecustomize", _os.path.join(_p, "sitecustomize.py"))
+            _spec.loader.exec_module(_iu.module_from_spec(_spec)); break
+except ImportError:
+    pass
+except Exception as _e:
+    _sys.stderr.write("L55GC chain sitecustomize failed: %r\n" % (_e,))
+# L64_DECODE_SKIP_VALIDATE=1 (PD decode workers only): skip the redundant prompt-id walk on the decode loop, with a
+# sampled full check (l64skipval.py beside this file).
+if _os.environ.get("L64_DECODE_SKIP_VALIDATE") == "1":
+    try:
+        exec(compile(open(_os.path.join(_os.path.dirname(__file__), "l64skipval.py")).read(), "l64skipval.py", "exec"), {"__name__": "l64skipval"})
+    except Exception as _e:
+        _sys.stderr.write("L64SKIPVAL load failed: %r\n" % (_e,))

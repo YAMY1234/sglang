@@ -92,6 +92,7 @@ _skip_attn_backend_init_warned = False
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
+from sglang.kernels.ops.memory.l44_glue import ENABLED as _L44_GLUE
 
 logger = logging.getLogger(__name__)
 _mrope_text_device_logged = False
@@ -962,15 +963,26 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         pin_memory = is_pin_memory_available(device)
-        self.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
-        self.global_num_tokens_for_logprob_gpu = torch.tensor(
-            global_num_tokens_for_logprob,
-            dtype=torch.int64,
-            pin_memory=pin_memory,
-        ).to(device, non_blocking=True)
+        if _L44_GLUE:
+            # One pinned staging tensor and one HtoD copy for both lists (L44).
+            n = len(global_num_tokens)
+            both = torch.tensor(
+                list(global_num_tokens) + list(global_num_tokens_for_logprob),
+                dtype=torch.int64,
+                pin_memory=pin_memory,
+            ).to(device, non_blocking=True)
+            self.global_num_tokens_gpu = both[:n]
+            self.global_num_tokens_for_logprob_gpu = both[n:]
+        else:
+            self.global_num_tokens_gpu = torch.tensor(
+                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
+            self.global_num_tokens_for_logprob_gpu = torch.tensor(
+                global_num_tokens_for_logprob,
+                dtype=torch.int64,
+                pin_memory=pin_memory,
+            ).to(device, non_blocking=True)
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 

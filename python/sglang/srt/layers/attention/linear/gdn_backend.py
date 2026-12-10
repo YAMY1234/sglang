@@ -67,6 +67,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_schedule,
+    get_spec,
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import (
@@ -78,6 +79,10 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.common import is_pin_memory_available, rank0_log
+from sglang.kernels.ops.attention.q38_gdn_front.promote_x import (
+    L57_GDN_CONV_EPI,
+    l57_conv_epi_rows_ok,
+)
 
 # One-launch target-verify glue (conv + ReplaySSM circular spec + gated norm)
 # for the GDN layers; SGLANG_GDN_FUSED_VERIFY_GLUE=0 restores the stock chain.
@@ -90,6 +95,7 @@ _GDN_FUSED_VERIFY_GLUE = (
 # The kernel's grid is one program per (request, value head), so B only sets the grid.
 _GDN_FUSED_VERIFY_GLUE_DEFAULT_MAX_BS = 4
 _GDN_FUSED_VERIFY_GLUE_MAX_BS = envs.SGLANG_GDN_FUSED_VERIFY_GLUE_MAX_BS.get()
+_PREFILL_LAYER_META_CACHE = envs.SGLANG_PREFILL_LAYER_META_CACHE.get()
 _GDN_FUSED_VERIFY_GLUE_ABOVE_MAX_BS = (
     "inactive (unsupported layer/batch shape)"
     if _GDN_FUSED_VERIFY_GLUE_MAX_BS == _GDN_FUSED_VERIFY_GLUE_DEFAULT_MAX_BS
@@ -643,6 +649,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
     _sparse_ckpt_enabled: bool = False
     _sparse_ckpt_args: Optional[tuple] = None
     _sparse_ckpt_passes: int = 0
+    # SGLANG_PREFILL_LAYER_META_CACHE: (forward metadata, extend_prefix_lens, the conv's
+    # has_initial_state), so the forward's GDN layers share one compare.
+    _has_initial_state_args: Optional[tuple] = None
 
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
@@ -763,6 +772,75 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else 0
         )
         self._ucache_fused_norm_logged = False
+        # SGLANG_L57_GDN_CONV_EPI: the verify conv as the in_proj epilogue; why not ('' when it runs)
+        self._l57_why = "switch off"
+        self._l57_logged: set = set()
+        if not self.is_draft_worker:
+            if L57_GDN_CONV_EPI:
+                self._l57_why = self._l57_conv_epi_unsupported()
+            self._l57_first_layer = min(self.state_layer_indices)
+            self._l57_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            logger.info(
+                "L57_GDN_CONV_EPI switch=%d %s rank=%d", int(L57_GDN_CONV_EPI),
+                "engaged at 17..48 padded verify rows" if not self._l57_why else f"not taken: {self._l57_why}",
+                self._l57_rank,
+            )
+
+    def _l57_conv_epi_unsupported(self) -> str:
+        pool = self.state_pool
+        conv = pool.mamba_cache.conv
+        spec = get_spec()
+        if self._gdn_ucache is None:
+            return "needs --enable-gdn-replayssm-ucache (the commit it promotes in)"
+        if getattr(pool, "l57_xsave", None) is None:
+            return "the state pool has no xsave rows"
+        if os.environ.get("Q38_GDN_FRONT") != "1" or not self._ucache_fused_norm_enabled:
+            return "needs Q38_GDN_FRONT=1 and the u-cache fused norm (the verify path it feeds)"
+        if os.environ.get("SGLANG_L48_MID") != "1":
+            return "needs SGLANG_L48_MID=1 (the mid_rows in_proj it replaces)"
+        if (_GDN_FUSED_VERIFY_GLUE or os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
+                or os.environ.get("Q38_GDN_INPROJ_CONV") == "1"):
+            return "another verify front is on (fused glue / MK_GDN / Q38_GDN_INPROJ_CONV)"
+        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+            return "the post-verify graphs would capture one commit branch"
+        if pp_spec_stable_rows_enabled():
+            return "PP stable spec rows"
+        if spec.speculative_num_draft_tokens != 4 or (spec.speculative_eagle_topk or 1) > 1:
+            return "needs a 4-token linear draft chain"
+        if pool.replayssm_cache_base is not None or pool.replayssm_spec_fold:
+            return "the ReplaySSM spec commit owns the conv rollback"
+        if (len(conv) != 1 or conv[0].dtype != torch.bfloat16 or tuple(conv[0].shape[2:]) != (10240, 3)
+                or not conv[0].is_contiguous()):
+            return f"conv pool {[tuple(c.shape) for c in conv]} {conv[0].dtype} (needs one bf16 [.., 10240, 3], attn TP 1)"
+        return ""
+
+    def l57_conv_epi_rows(self, layer=None) -> int:
+        """The padded verify rows when this verify runs the conv as the in_proj epilogue, else 0. Decided from the
+        forward metadata, which the model, a graph replay (glue-graph metadata included) and the commit all share."""
+        if self._l57_why:
+            return 0
+        m = (self.forward_metadata.query_start_loc.shape[0] - 1) * 4
+        rows = m if l57_conv_epi_rows_ok(m, 4) else 0
+        if layer is not None and layer.layer_id == self._l57_first_layer and (m, rows > 0) not in self._l57_logged:
+            self._l57_logged.add((m, rows > 0))
+            logger.info("L57_GDN_CONV_EPI M=%d on=%d rank=%d", m, int(rows > 0), self._l57_rank)
+        return rows
+
+    def l57_inproj_conv(self, layer, x, weight):
+        """(conv_out [M, C], out [M, N]): the in_proj with the verify conv as its epilogue; out[:, :C] is not
+        written, the conv pool is not written, the raw rows go to this layer's xsave for the commit."""
+        from sglang.kernels.ops.gemm.mid_rows import mid_plan
+        from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import mid_mm_conv_bf16
+        from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
+
+        batch = x.shape[0] // 4
+        mpad, plan = mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
+        return mid_mm_conv_bf16(
+            x, weight, plan, layer.conv_weights, self.state_layer_cache(layer.layer_id).conv[0],
+            self.forward_metadata.mamba_cache_indices[:batch], self.verify_intermediate_state_indices[:batch],
+            self.state_pool.l57_xsave[self.state_layer(layer.layer_id).view_layer_id], 4,
+            mpad=mpad, pad_slot_id=PAD_SLOT_ID, pdl=True,
+        )
 
     def _prefill_state_copy_supported(self) -> bool:
         if not envs.SGLANG_ENABLE_GDN_PREFILL_FUSED_STATE_COPY.get():
@@ -1830,6 +1908,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             v.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        if not _PREFILL_LAYER_META_CACHE:
+            return forward_batch.extend_prefix_lens > 0
+        args = self._has_initial_state_args
+        prefix_lens = forward_batch.extend_prefix_lens
+        if args is None or args[0] is not self.forward_metadata or args[1] is not prefix_lens:
+            args = (self.forward_metadata, prefix_lens, prefix_lens > 0)
+            self._has_initial_state_args = args
+        return args[2]
+
     def _convolve_prefill_split(
         self,
         layer: RadixLinearAttention,
@@ -1852,7 +1940,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             q_dim=layer.q_dim,
             k_dim=layer.k_dim,
             activation=layer.activation,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             **conv_kwargs,
         )
@@ -1874,7 +1962,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,

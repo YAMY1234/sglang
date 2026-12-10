@@ -50,6 +50,12 @@ DEFAULT_VOCAB_PADDING_SIZE = 64
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+if not _is_npu:
+    from sglang.kernels.ops.memory import l44_glue
+
+    _L44_GLUE = l44_glue.ENABLED
+else:
+    _L44_GLUE = False
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +484,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+                output_parallel = None
+                if _L44_GLUE and isinstance(self.quant_method, UnquantizedEmbeddingMethod):
+                    # Same rows as F.embedding, one vectorized gather (L44).
+                    output_parallel = l44_glue.embedding(self.weight, input_)
+                if output_parallel is None:
+                    output_parallel = self.quant_method.embedding(self, input_.long())
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel

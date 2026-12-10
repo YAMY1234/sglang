@@ -241,6 +241,10 @@ def get_num_shared_experts(config: PretrainedConfig) -> int:
     return 0
 
 
+_L41_SHARED_FIRST = os.environ.get("SGLANG_L41_SHARED_FIRST", "0") == "1"
+_L41_SHARED_FIRST_LOGGED = [False]
+
+
 def can_fuse_shared_expert(
     config: PretrainedConfig,
     quant_config: Optional[QuantizationConfig],
@@ -1024,19 +1028,33 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 # Keep routed FC2 on the current stream as finalize's PDL dependency;
                 # the shared branch reads the same input and writes a separate output.
                 self.alt_stream.wait_stream(current_stream)
+                if _L41_SHARED_FIRST:
+                    # Capture the shared branch first so the graph starts it beside the router (TRT order).
+                    with torch.cuda.stream(self.alt_stream):
+                        shared_output = self._forward_shared_experts(
+                            hidden_states, apply_gate=False
+                        )
+                        if shared_output is not None:
+                            shared_output = self._gate_shared_output_out_of_place(
+                                hidden_states, shared_output
+                            )
+                    if not _L41_SHARED_FIRST_LOGGED[0]:
+                        _L41_SHARED_FIRST_LOGGED[0] = True
+                        logger.info("L41_SHARED_FIRST_ENGAGED rows=%d", hidden_states.shape[0])
                 router_output = self._forward_router_experts(
                     hidden_states,
                     defer_finalize=True,
                     precomputed_router=precomputed_router,
                 )
-                with torch.cuda.stream(self.alt_stream):
-                    shared_output = self._forward_shared_experts(
-                        hidden_states, apply_gate=False
-                    )
-                    if shared_output is not None:
-                        shared_output = self._gate_shared_output_out_of_place(
-                            hidden_states, shared_output
+                if not _L41_SHARED_FIRST:
+                    with torch.cuda.stream(self.alt_stream):
+                        shared_output = self._forward_shared_experts(
+                            hidden_states, apply_gate=False
                         )
+                        if shared_output is not None:
+                            shared_output = self._gate_shared_output_out_of_place(
+                                hidden_states, shared_output
+                            )
                 current_stream.wait_stream(self.alt_stream)
                 return router_output, shared_output
 
@@ -1169,19 +1187,33 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 # Keep routed FC2 on the current stream as finalize's PDL dependency;
                 # the shared branch reads the same input and writes a separate output.
                 self.alt_stream.wait_stream(current_stream)
+                if _L41_SHARED_FIRST:
+                    # Capture the shared branch first so the graph starts it beside the router (TRT order).
+                    with torch.cuda.stream(self.alt_stream):
+                        shared_output = self._forward_shared_experts(
+                            hidden_states, apply_gate=False
+                        )
+                        if shared_output is not None:
+                            shared_output = self._gate_shared_output_out_of_place(
+                                hidden_states, shared_output
+                            )
+                    if not _L41_SHARED_FIRST_LOGGED[0]:
+                        _L41_SHARED_FIRST_LOGGED[0] = True
+                        logger.info("L41_SHARED_FIRST_ENGAGED rows=%d", hidden_states.shape[0])
                 router_output = self._forward_router_experts(
                     hidden_states,
                     defer_finalize=True,
                     precomputed_router=precomputed_router,
                 )
-                with torch.cuda.stream(self.alt_stream):
-                    shared_output = self._forward_shared_experts(
-                        hidden_states, apply_gate=False
-                    )
-                    if shared_output is not None:
-                        shared_output = self._gate_shared_output_out_of_place(
-                            hidden_states, shared_output
+                if not _L41_SHARED_FIRST:
+                    with torch.cuda.stream(self.alt_stream):
+                        shared_output = self._forward_shared_experts(
+                            hidden_states, apply_gate=False
                         )
+                        if shared_output is not None:
+                            shared_output = self._gate_shared_output_out_of_place(
+                                hidden_states, shared_output
+                            )
                 current_stream.wait_stream(self.alt_stream)
                 return router_output, shared_output
 

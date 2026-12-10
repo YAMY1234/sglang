@@ -11,6 +11,14 @@ from sglang.srt.utils import is_hip
 from sglang.srt.environ import envs
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+import os as _os
+
+# L58/L62: release the dependent (o_proj) at the gate's start; it still waits for this grid before reading.
+_L58_GATE_EARLY = _os.environ.get("SGLANG_L58_GATE_EARLY", "0") == "1"
+if _L58_GATE_EARLY:
+    import logging as _logging
+
+    _logging.getLogger(__name__).warning("L58_GATE_EARLY_ENGAGED")
 
 _is_hip = is_hip()
 
@@ -23,6 +31,7 @@ if _FINALIZE_GATE_COLUMN_CHUNK not in (0,) + _FINALIZE_GATE_COLUMN_CHUNKS:
     )
 # The column-chunk grid covers the small-grid range only, unless raised.
 _FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS = envs.SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS.get()
+_FINALIZE_NO_PDL_MIN_TOKENS = envs.SGLANG_MOE_FINALIZE_NO_PDL_MIN_TOKENS.get()
 
 
 
@@ -41,10 +50,13 @@ def _fused_sigmoid_mul_kernel(
     s_ptr=None,
     QUANT: tl.constexpr = False,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     """Fuse sigmoid(gate) * attn_output into a single kernel."""
+    if EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
-    if PDL_SMALL:
+    if PDL_SMALL or EARLY:
         tl.extra.cuda.gdc_wait()
     pid_row = tl.program_id(0).to(tl.int64)
     pid_block = tl.program_id(1)
@@ -69,7 +81,7 @@ def _fused_sigmoid_mul_kernel(
         tl.store(s_ptr + pid_row, y_s)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
-    if PDL_SMALL:
+    if PDL_SMALL and not EARLY:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -131,8 +143,9 @@ def fused_sigmoid_mul(
         BLOCK_H=block_h,
         num_warps=4,
         **kwargs,
-        launch_pdl=_PDL_SMALL,
+        launch_pdl=_PDL_SMALL or _L58_GATE_EARLY,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_L58_GATE_EARLY,
     )
     return (q, s) if quant else out
 
@@ -500,7 +513,9 @@ if _Q38C_EXTEND_PATH:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            _FINALIZE_NO_PDL_MIN_TOKENS and guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS)
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (
@@ -587,7 +602,9 @@ else:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            _FINALIZE_NO_PDL_MIN_TOKENS and guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS)
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (

@@ -523,6 +523,8 @@ class MambaPool:
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
+    # SGLANG_L57_GDN_CONV_EPI: raw verify rows [layers, 48 // draft, draft, C] the in_proj conv epilogue saves
+    l57_xsave: Optional[torch.Tensor] = None
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -988,6 +990,22 @@ class MambaPool:
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
                 )
+                if (
+                    os.environ.get("SGLANG_L57_GDN_CONV_EPI") == "1"
+                    and enable_gdn_replayssm_ucache
+                    and len(conv_state_shape) == 1
+                ):
+                    # the commit promotes the conv pool from these rows; 48 verify rows at most
+                    self.l57_xsave = torch.zeros(
+                        (num_mamba_layers, 48 // speculative_num_draft_tokens,
+                         speculative_num_draft_tokens, conv_state_shape[0][0]),
+                        dtype=conv_dtype,
+                        device=device,
+                    )
+                    logger.info(
+                        f"L57_GDN_CONV_EPI xsave {tuple(self.l57_xsave.shape)} "
+                        f"{get_tensor_size_bytes(self.l57_xsave) / GB:.3f}GB"
+                    )
                 intermediate_ssm_gb = (
                     get_tensor_size_bytes(intermediate_ssm_state_cache) / GB
                     if intermediate_ssm_state_cache is not None

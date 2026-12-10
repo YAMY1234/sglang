@@ -14,6 +14,22 @@ from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, new_forward_helper_stream
 
+_HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
+
+
+_L42_RSI = os.environ.get("SGLANG_Q38_L42_RS_INJECT", "0") == "1"
+_L1B = os.environ.get("SGLANG_Q38_L1B_INJECT_NORM", "0") == "1"
+_L1B_MIN_ROWS = int(os.environ.get("SGLANG_Q38_L1B_MIN_ROWS", "129"))  # above the macro / side-stream gate rows
+# L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
+_L42_TC = os.environ.get("SGLANG_Q38_L42_TC_FIRST", "0") == "1"
+_L42_SHARED_FOLD = os.environ.get("SGLANG_Q38_L42_SHARED_FOLD", "0") == "1"
+
+
+def _hc_tp_size() -> int:
+    # Under attention-DP the HC rows are rank-local, so the TP-1 HC paths apply when attn_tp_size is 1.
+    p = get_parallel()
+    return p.attn_tp_size if _HC_ATTN_TP else p.tp_size
+
 logger = logging.getLogger(__name__)
 
 # SGLANG_HC_AR_COMBINE_NORM=1: at TP > 1, a decode write-back whose block output
@@ -180,6 +196,20 @@ def _mix_gemms_pinned(lowrank: int, width: int) -> bool:
     return bf16_gemm_pins.has_shape(lowrank, width) or bf16_gemm_pins.has_shape(width, lowrank)
 
 
+# L42 (SGLANG_L42_HEADGEM=1): the stack-end head mix on TRT's TC pair (zero inject rows) from
+# SGLANG_L42_HEAD_TC_MIN_ROWS rows, and the MTP entry's add + HC norm as one hc_inject_norm (gate logits 0).
+_L42_HEADGEM = os.environ.get("SGLANG_L42_HEADGEM", "0") == "1"
+_L42_HEAD_MIN = int(os.environ.get("SGLANG_L42_HEAD_TC_MIN_ROWS", "24"))
+_l42_hg_seen = set()
+
+
+def _l42_hg_log(kind, rows):
+    if (kind, rows) not in _l42_hg_seen:
+        _l42_hg_seen.add((kind, rows))
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(f"L42_HEADGEM_ENGAGED kind={kind} rank={rank} rows={rows}", flush=True)
+
+
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
     hc_count: int = 4
     hidden_size: int = 64
@@ -284,7 +314,11 @@ class HyperConnectionBase(nn.Module):
         return combined_output
 
 
+_L44_ELFOLD_LOGGED = set()
+
+
 class GatedResidual(HyperConnectionBase):
+    _l44_prenorm = None  # SGLANG_L44_ELFOLD: (fused sum, its hc_norm) from the MTP input fusion
     # The next read's (normalized, mixed) input, made by the preceding write-back's one-launch boundary.
     _premixed: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # Largest write-back row count this module may run as a one-launch boundary, in either role; 0 = never.
@@ -346,19 +380,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if _hc_tp_size() == 1 else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if _hc_tp_size() == 1
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and _hc_tp_size() == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -368,7 +402,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and _hc_tp_size() == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -456,7 +490,7 @@ class GatedResidual(HyperConnectionBase):
                 self._ks_boundary_max_rows = _KS_BOUNDARY_MAX_ROWS
             if (
                 _HC_RSTD_MIN_ROWS > 0
-                and get_parallel().tp_size == 1
+                and _hc_tp_size() == 1
                 and use_mix
                 and self.hc_count == 4
                 and self.hidden_size == 2560
@@ -572,19 +606,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if _hc_tp_size() == 1 else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if _hc_tp_size() == 1
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and _hc_tp_size() == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -594,7 +628,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and _hc_tp_size() == 1
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -693,6 +727,50 @@ class GatedResidual(HyperConnectionBase):
             self._fused_combine_ok
             and _FUSED_COMBINE_MIN_ROWS <= rows <= _FUSED_COMBINE_MAX_ROWS
         )
+
+    def _l1b_combine(self, block_output, residuals, next_norm, shared=None):
+        """Write-back + next norm in one row kernel; the gate logits came from this read's first GEMM.
+        ``shared`` = (hidden, shared-gate weight, shared output): the MoE shared combine, folded in (L42)."""
+        hyper_input, _, gate = residuals
+        width = self.hc_count * self.hidden_size
+        if not (
+            next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and next_norm.weight.numel() == width
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and block_output.stride(-1) == 1
+            and block_output.shape[0] == hyper_input.shape[0]
+            and not torch.compiler.is_compiling()
+        ):
+            if _L42_RSI:
+                from l42_lamport import sgl as _l42_lamport
+
+                _l42_lamport.flush()
+            if shared is not None:
+                from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+
+                fused_gate_sigmoid_mul_add(shared[0], shared[1], shared[2], block_output)
+            return self.combine(block_output, residuals), None, None
+        from sglang.kernels.ops.gemm.hc_mix_splitk import hc_inject_norm
+
+        if shared is not None and not getattr(self, "_l42_fold_logged", False):
+            self._l42_fold_logged = True
+            print(f"L42_SHARED_FOLD_ENGAGED rows={block_output.shape[0]}", flush=True)
+        if _L42_RSI:
+            from l42_lamport import sgl as _l42_lamport
+
+            fused = _l42_lamport.fused_combine(
+                block_output, hyper_input, gate, next_norm.weight, next_norm.variance_epsilon, shared)
+            if fused is not None:
+                return fused[0], fused[1], None
+        combined, normalized = hc_inject_norm(
+            hyper_input, block_output, gate, next_norm.weight, next_norm.variance_epsilon, self.hc_count,
+            shared=shared,
+        )
+        return combined, normalized, None
 
     def _macro_rows(self, rows: int) -> bool:
         """Whether the fused boundary serves this many rows; elsewhere the gate
@@ -994,6 +1072,7 @@ class GatedResidual(HyperConnectionBase):
         hyper_input: torch.Tensor,
         normalized_input: Optional[torch.Tensor] = None,
         partials: Optional[torch.Tensor] = None,
+        release: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """Mix the streams down for a block; return it and the write-back state.
 
@@ -1012,6 +1091,13 @@ class GatedResidual(HyperConnectionBase):
             if normalized_input is premixed[0]:
                 return premixed[1], (hyper_input, normalized_input, partials)
 
+        if _L42_HEADGEM and normalized_input is None:
+            entry = getattr(self, "_l42_entry", None)
+            if entry is not None:
+                self._l42_entry = None
+                if entry[0] is hyper_input:
+                    normalized_input = entry[1]
+                    _l42_hg_log("mtp_entry", hyper_input.shape[0])
         if partials is not None:
             assert normalized_input is not None
         if normalized_input is not None:
@@ -1019,11 +1105,71 @@ class GatedResidual(HyperConnectionBase):
             assert normalized_input.shape == hyper_input.shape
             hyper_input_normed = normalized_input
         elif self.config.hc_per_branch_norm:
-            hyper_input_normed = self.hc_norm(hyper_input)
+            pre = self._l44_prenorm
+            if pre is not None:
+                self._l44_prenorm = None
+            if pre is not None and (
+                pre[0] is hyper_input
+                or (
+                    pre[0].data_ptr() == hyper_input.data_ptr()
+                    and pre[0].shape == hyper_input.shape
+                    and pre[0].stride() == hyper_input.stride()
+                )
+            ):
+                hyper_input_normed = pre[1]
+                rows = hyper_input.shape[0]
+                if rows not in _L44_ELFOLD_LOGGED:  # once per row count, at graph capture
+                    _L44_ELFOLD_LOGGED.add(rows)
+                    logger.info("L44_ELFOLD_ENGAGED part=addnorm rows=%d", rows)
+            else:
+                hyper_input_normed = self.hc_norm(hyper_input)
         else:
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+        if (
+            _L1B
+            and partials is None
+            and self._jit_mix_ok
+            and _L1B_MIN_ROWS <= hyper_input_normed.shape[0] <= self._splitk_mix_wide_max_rows
+            and hyper_input_normed.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous()
+            and "block_inject_weight" in self._modules
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            if not getattr(self, "_l1e_logged", False):
+                self._l1e_logged = True
+                print(f"L1E_ENGAGED mix rows={hyper_input_normed.shape[0]}", flush=True)
+            from sglang.kernels.ops.gemm.hc_mix_splitk import (
+                hc_mix_wide_gate,
+                l1b_wide_weights,
+                permute_pad_up_weight,
+            )
+
+            if self._mix_up_weight_padded is None:
+                self._mix_up_weight_padded = permute_pad_up_weight(
+                    self.input_mix_weight_up.weight, self.hc_count
+                )
+            w_cat, mask = l1b_wide_weights(
+                self.input_mix_weight_down.weight.data, self.block_inject_weight.weight
+            )
+            if _L42_TC and hyper_input_normed.shape[0] <= 256:
+                from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_tc_gate
+
+                if not getattr(self, "_l42_logged", False):
+                    self._l42_logged = True
+                    print(f"L42_TC_ENGAGED mix rows={hyper_input_normed.shape[0]}", flush=True)
+                mixed_input, gate = hc_mix_tc_gate(
+                    hyper_input_normed, w_cat, self._mix_up_weight_padded,
+                    self.hc_count, self.hidden_size, w_up=self.input_mix_weight_up.weight, release=release,
+                )
+            else:
+                mixed_input, gate = hc_mix_wide_gate(
+                    hyper_input_normed, w_cat, mask, self._mix_up_weight_padded,
+                    self.hc_count, self.hidden_size, release=release,
+                )
+            return mixed_input.to(self.params_dtype), (hyper_input, hyper_input_normed, gate)
         # First/PLE/MTP-entry reads have no prepared gate from a predecessor.
         if (
             partials is None
@@ -1060,6 +1206,28 @@ class GatedResidual(HyperConnectionBase):
                     hyper_input_normed, self.block_inject_weight.weight
                 )
             hyper_input_normed.record_stream(stream)
+        if (
+            _L42_HEADGEM
+            and "block_inject_weight" not in self._modules
+            and self._jit_mix_ok
+            and _L42_HEAD_MIN <= hyper_input_normed.shape[0] <= 256
+            and hyper_input_normed.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_tc_gate
+
+            w_cat = getattr(self, "_l42_head_wcat", None)
+            if w_cat is None:
+                w_down = self.input_mix_weight_down.weight.data
+                w_cat = torch.cat([w_down, w_down.new_zeros(self.hc_count, w_down.shape[1])], 0).contiguous()
+                self._l42_head_wcat = w_cat
+            mixed_input = hc_mix_tc_gate(
+                hyper_input_normed, w_cat, None, self.hc_count, self.hidden_size,
+                w_up=self.input_mix_weight_up.weight,
+            )[0]
+            _l42_hg_log("head", hyper_input_normed.shape[0])
+            return mixed_input.to(self.params_dtype), (hyper_input, hyper_input_normed, partials)
         if (
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
@@ -1170,6 +1338,12 @@ class GatedResidual(HyperConnectionBase):
             The next normalization and partials are None where not prepared.
             """
             hyper_input, hyper_input_normed, partials = residuals
+            if _L1B and partials is not None and partials.dtype == torch.bfloat16 and partials.dim() == 2:
+                if not getattr(self, "_l1e_logged2", False):
+                    self._l1e_logged2 = True
+                    print(f"L1E_ENGAGED combine rows={block_output.shape[0]}", flush=True)
+                shared, self._l42_shared = getattr(self, "_l42_shared", None), None
+                return self._l1b_combine(block_output, residuals, next_norm, shared)
             if (
                 next_mix is not None
                 and self._ks_boundary_max_rows
