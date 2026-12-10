@@ -456,20 +456,20 @@ class FusedTopKStats:
 
 # cuda2: same sampled tau and FP32 scorer, with lane-private publication and
 # fused exact selection. The public caller retains its existing scratch budget;
-# its normal row-chunk calculation uses the larger size returned above.
+# default-capacity cuda2 uses the same workspace size as the served path.
 MODE_PRIVATE = 6
 PRIVATE_SLOTS = 128
 
 
 def _cuda2_scratch_bytes_per_row(cand_cap: int) -> int:
     served = 8 * cand_cap + 4 * SUB_LISTS + 4 + 4 + (32 * 128 + 4 * 32 + 3 * 4)
-    return served - 8 * cand_cap + 8 * max(cand_cap, PRIVATE_SLOTS * 128) + 128 * 4
+    return served - 8 * cand_cap + 8 * max(cand_cap, PRIVATE_SLOTS * 128)
 
 
 def _cuda2_workspace_fixed_bytes(num_kv: int, sample_stride: int) -> int:
     num_samples = (num_kv + sample_stride - 1) // sample_stride
-    # Private keys alias repair candidates; only private counts need an extra carve.
-    return num_samples * (128 + 4) + 16 + 16 * 256 + 256
+    # Private keys/counts alias repair candidates/query rows; no extra carves.
+    return num_samples * (128 + 4) + 16 + 16 * 256
 
 
 @cache_once
@@ -596,7 +596,11 @@ def _fused_indexer_topk_cuda2(
     cand_count = counts[: rows * SUB_LISTS].view(rows, SUB_LISTS)
     num_repair = counts[rows * SUB_LISTS:]
     private_keys = key_storage[:private_elements].view(rows, private_slots, 128)
-    private_counts = ws.take((rows, 128), torch.int32, dev)
+    # FP8 repair rows are 4096 bytes each; their first 512*rows bytes hold
+    # contiguous int32 private counts until private_select has finished.
+    # repair_prep writes q_c only after that kernel on the same stream.
+    q_c = ws.take((rows, 32, 128), q_fp8.dtype, dev)
+    private_counts = q_c.view(torch.int32).view(rows * 1024)[:rows * 128].view(rows, 128)
     score(
         q_fp8, kv_fp8, kv_scale, weights, ks, ke, mode=MODE_PRIVATE, order=order,
         tau=tau, cand_key=private_keys, cand_count=private_counts, **common,
@@ -611,7 +615,6 @@ def _fused_indexer_topk_cuda2(
 
     # Device-side repair of the listed rows (overflowed, or tau too high): rescored by the
     # compacting filter and selected again; three launches that do nothing when the list is empty.
-    q_c = ws.take((rows, 32, 128), q_fp8.dtype, dev)
     w_c = ws.take((rows, 32), torch.float32, dev)
     ks_c = ws.take((rows,), torch.int32, dev)
     ke_c = ws.take((rows,), torch.int32, dev)
