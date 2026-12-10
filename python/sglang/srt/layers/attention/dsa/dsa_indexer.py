@@ -219,13 +219,30 @@ def _fused_topk_precompile() -> bool:
         from sglang.kernels.ops.attention.dsa.fused_indexer_topk import _jit_module
 
         _jit_module(serving=True)
-        return True
     except Exception:
         logger.warning(
             "SGLANG_DSA_FUSED_INDEXER_TOPK: build failed, using the unfused path",
             exc_info=True,
         )
         return False
+    # File controls may first enable lean after startup. Build its exact frozen
+    # variant here so a timed crossover does not trigger a compilation.
+    try:
+        from sglang.kernels.ops.attention.dsa.fused_indexer_topk_lean import (
+            R1210_LEAN_OPTIONS,
+            _jit_module as lean_jit_module,
+        )
+
+        lean_jit_module(
+            serving=True,
+            columns=R1210_LEAN_OPTIONS["columns"],
+            sample_keys=R1210_LEAN_OPTIONS.get("sample_keys", 0),
+        )
+    except Exception:
+        # Keep served available. A requested lean dispatch still builds/raises;
+        # it never silently substitutes another implementation.
+        logger.warning("R1210 lean precompile failed; lean is not warmed", exc_info=True)
+    return True
 
 
 _FUSED_TOPK_STATS = None
@@ -1964,6 +1981,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
         if long_rows is not None:
             fused = self._get_topk_fused(
+                forward_batch=forward_batch,
                 device_index=device_index,
                 metadata=metadata,
                 q_fp8=q_fp8[:q_offset],
@@ -2222,6 +2240,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _get_topk_fused(
         self,
         *,
+        forward_batch: ForwardBatch,
         device_index: int,
         metadata: BaseIndexerMetadata,
         q_fp8: torch.Tensor,
@@ -2243,16 +2262,40 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             workspace_fixed_bytes,
         )
 
+        from sglang.srt.model_executor.r1210_control import (
+            r1210_indexer_mode,
+            record_r1210_indexer,
+        )
+
         attn_metadata = metadata.attn_metadata
         rows, num_kv = q_fp8.shape[0], k_fp8.shape[0]
+        implementation, options = "served", {}
+        if r1210_indexer_mode(forward_batch) == "lean":
+            from sglang.kernels.ops.attention.dsa import fused_indexer_topk_lean
+
+            implementation = "lean"
+            options = fused_indexer_topk_lean.R1210_LEAN_OPTIONS
+            fused_indexer_topk = fused_indexer_topk_lean.fused_indexer_topk
+            sample_keys = options.get("sample_keys", 0)
+            fixed_bytes = fused_indexer_topk_lean.workspace_fixed_bytes(
+                num_kv, sample_keys=sample_keys,
+                sample_requests=attn_metadata.real_page_table.shape[0],
+            )
+            row_bytes = fused_indexer_topk_lean.scratch_bytes_per_row(
+                num_kv, sample_keys=sample_keys,
+            )
+        else:
+            fixed_bytes = workspace_fixed_bytes(num_kv)
+            row_bytes = scratch_bytes_per_row(num_kv)
         lengths = lengths.to(torch.int32)
         row_to_batch = row_to_batch.to(torch.int32)
         weights = weights.float()
-        # Row chunks fit the persistent workspace (sized at the unfused path's logits budget).
+        # Both implementations share the existing workspace; sample1024 has
+        # request-local fixed storage and its own per-row scratch requirement.
         budget = self._get_mqa_logits_budget_bytes(device_index)
         scratch = _FusedTopkScratch.get(q_fp8.device, budget)
-        room = scratch.workspace.numel() - workspace_fixed_bytes(num_kv)
-        chunk = room // scratch_bytes_per_row(num_kv)
+        room = scratch.workspace.numel() - fixed_bytes
+        chunk = room // row_bytes
         if chunk < 64:
             return None
         stats = _fused_topk_stats()
@@ -2276,7 +2319,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 workspace=scratch.workspace,
                 stats=dev_stats,
                 serving=True,
+                **options,
             )
+            record_r1210_indexer(forward_batch, implementation)
             chunks += 1
         if stats.record(rows=rows, long_rows=long_rows, chunks=chunks, budget=budget):
             self._fused_topk_check(
