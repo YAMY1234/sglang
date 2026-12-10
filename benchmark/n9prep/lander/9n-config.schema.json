@@ -1,0 +1,152 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Kimi K3.1 Pro iter31r grant-time nine-node configuration",
+  "description": "The lander freezes and validates this configuration when the single Rhea request is granted. These are unscored in-boot windows on the served AK stack.",
+  "$comment": "config.py remains authoritative at launch. It additionally requires unique arm names; arms[0].groups == arms[2].groups; arms[0].groups['1'] == arms[1].groups['2']; arms[0].groups['2'] == arms[1].groups['1']; and arms[3].groups['1'] == arms[3].groups['2']. These equalities include both the H8 field and optional indexer field, including whether that optional field is present. Standard JSON Schema cannot compare arbitrary values at different instance paths. config.py also requires Python int values for seconds and budgets, so a JSON numeric token written as 600.0 is rejected there even though JSON Schema considers it an integer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "tag", "package", "warmup", "accuracy", "arms"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "tag": {"type": "string", "const": "iter31r"},
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worktree", "revision", "served_revision", "served_overlay_sha256", "remote_root"],
+      "properties": {
+        "worktree": {"$ref": "#/definitions/absolutePath"},
+        "revision": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.\\-/]+$",
+          "not": {"pattern": "\n"}
+        },
+        "served_revision": {"type": "string", "const": "63be424223"},
+        "served_overlay_sha256": {"type": "string", "const": "376fdd3314241cf0"},
+        "remote_root": {
+          "allOf": [
+            {"$ref": "#/definitions/absolutePath"},
+            {"pattern": "^/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/n9prep/"}
+          ]
+        }
+      }
+    },
+    "warmup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {"mode": {"type": "string", "const": "ak"}}
+    },
+    "accuracy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "pack", "reader", "order", "budget_seconds", "gates_timing"],
+      "properties": {
+        "enabled": {"type": "boolean", "const": true},
+        "pack": {"type": "string", "const": "I2-ROW-v3-214"},
+        "reader": {"type": "string", "const": "i2_read3.py"},
+        "order": {"type": "array", "const": ["OFF1", "OFF2", "ON1", "ON2"]},
+        "budget_seconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+        "gates_timing": {"type": "boolean", "const": false}
+      }
+    },
+    "arms": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "additionalItems": false,
+      "items": [
+        {"$ref": "#/definitions/crossoverA"},
+        {"$ref": "#/definitions/crossoverB"},
+        {"$ref": "#/definitions/crossoverA"},
+        {
+          "allOf": [
+            {"$ref": "#/definitions/arm"},
+            {"properties": {"concurrency": {"const": 1040}}}
+          ],
+          "$comment": "config.py additionally requires complete equality of the two group switch objects. The selected setting is supplied in this file; the schema does not infer a faster setting."
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "absolutePath": {
+      "type": "string",
+      "pattern": "^/",
+      "not": {"pattern": "\n"}
+    },
+    "switches": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["SGLANG_DSA_PREFILL_H8"],
+      "properties": {
+        "SGLANG_DSA_PREFILL_H8": {"type": "string", "enum": ["0", "1"]},
+        "SGLANG_K31_IDX_R1210": {
+          "description": "Optional nonempty indexer implementation selector. Omit until its implementation is included in the package revision.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:+-]{1,64}$",
+          "not": {"pattern": "\n"}
+        }
+      }
+    },
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "concurrency", "seconds", "settle_seconds", "groups"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "not": {"pattern": "\n"}
+        },
+        "concurrency": {"type": "integer", "enum": [960, 1040]},
+        "seconds": {"type": "integer", "minimum": 60, "maximum": 900},
+        "settle_seconds": {
+          "description": "Transitions use engine acknowledgement boundaries; additional settling time is not implemented.",
+          "type": "integer",
+          "const": 0
+        },
+        "groups": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["1", "2"],
+          "properties": {
+            "1": {"$ref": "#/definitions/switches"},
+            "2": {"$ref": "#/definitions/switches"}
+          }
+        }
+      }
+    },
+    "crossoverA": {
+      "allOf": [
+        {"$ref": "#/definitions/arm"},
+        {
+          "properties": {
+            "concurrency": {"const": 960},
+            "groups": {
+              "properties": {
+                "1": {"properties": {"SGLANG_DSA_PREFILL_H8": {"const": "1"}}},
+                "2": {"properties": {"SGLANG_DSA_PREFILL_H8": {"const": "0"}}}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "crossoverB": {
+      "allOf": [
+        {"$ref": "#/definitions/arm"},
+        {
+          "properties": {
+            "concurrency": {"const": 960},
+            "groups": {
+              "properties": {
+                "1": {"properties": {"SGLANG_DSA_PREFILL_H8": {"const": "0"}}},
+                "2": {"properties": {"SGLANG_DSA_PREFILL_H8": {"const": "1"}}}
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
