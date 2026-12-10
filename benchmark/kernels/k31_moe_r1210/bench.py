@@ -37,6 +37,7 @@ def parse_args():
     p.add_argument("--max-tokens", type=int, help="tune at this max; default max(--tokens)")
     p.add_argument("--tactics-json", type=Path, help="optional bucket->tactic mapping for an override arm")
     p.add_argument("--tactic-index", type=int, help="index in installed tuner.ALL_RUBIN_MOE_TACTICS; adds tacticN arm")
+    p.add_argument("--tactic-indices", default="", help="comma-separated additional installed Rubin tactic indices")
     p.add_argument("--skip-tune", action="store_true", help="requires --tactic-index; measure only the explicit tactic")
     p.add_argument("--served-tactics-json", type=Path, help="replay a saved served table instead of autotuning")
     p.add_argument("--table-out", type=Path, help="save the base tactic table for a separate profiler process")
@@ -182,6 +183,15 @@ def main():
     if explicit_tactic is not None and not args.skip_tune:
         tables[f"tactic{args.tactic_index}"] = msgspec.structs.replace(
             base_table, tactics={k: explicit_tactic for k in base_table.tactics})
+
+    if args.tactic_indices:
+        from flashinfer.fused_moe.cute_dsl.tuner import ALL_RUBIN_MOE_TACTICS
+        for index in map(int, args.tactic_indices.split(",")):
+            tactic = ALL_RUBIN_MOE_TACTICS[index]
+            tables[f"tactic{index}"] = msgspec.structs.replace(
+                base_table, tactics={k: tactic for k in base_table.tactics})
+            emit(part="explicit_tactic", index=index, tactic=tactic,
+                 tactic_count=len(ALL_RUBIN_MOE_TACTICS))
 
     if args.tactics_json:
         raw = json.loads(args.tactics_json.read_text())
