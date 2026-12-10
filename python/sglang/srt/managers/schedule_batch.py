@@ -2558,6 +2558,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # hicache pointer for synchronizing data loading from CPU to GPU
     hicache_consumer_index: int = -1
+    # Frozen before prefix matching/load admission; also retained by result copies.
+    k31_r1210: object = None
 
     # Metrics
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -4089,6 +4091,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             seq_lens_cpu=self.seq_lens_cpu,
             enable_overlap=self.enable_overlap,
             hicache_consumer_index=self.hicache_consumer_index,
+            k31_r1210=self.k31_r1210,
             mamba_track_indices=self.mamba_track_indices,
             mamba_track_buffer_indices=self.mamba_track_buffer_indices,
             mamba_track_mask=self.mamba_track_mask,

@@ -1676,7 +1676,7 @@ class SchedulerDisaggregationPrefillMixin:
         last_batch: Optional[ScheduleBatch],
         running_batch: ScheduleBatch,
     ) -> None:
-        if envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get():
+        if self._pending_chunked_abort_req is not None:
             # The PP prefill loop calls this directly, bypassing the ordinary
             # get-next-batch entry that consumes deferred chunk aborts.
             self.process_pending_chunked_abort()
@@ -1834,9 +1834,10 @@ class SchedulerDisaggregationPrefillMixin:
         first token, sends after the token's D2H lands (_pp_pd_flush_early_sends)."""
         # The rids the external linker loaded for this micro-batch are the same on every
         # stage; whether a load landed is not, so an early-sent set that skips them is.
-        deferred_verdict = (
-            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
-            and self.enable_unified_cache_external_linker
+        state = getattr(batch, "k31_r1210", None)
+        deferred_verdict = self.enable_unified_cache_external_linker and (
+            state.m1 if state is not None and state.m1 is not None
+            else envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
         )
         loaded = (
             self.tree_cache.linker.load_rids(batch.hicache_consumer_index)
@@ -1907,8 +1908,7 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
     ) -> None:
         if (
-            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
-            and self.enable_unified_cache_external_linker
+            self.enable_unified_cache_external_linker
             and self.tree_cache.linker.has_pending_load(req.rid)
         ):
             return
@@ -2049,8 +2049,7 @@ class SchedulerDisaggregationPrefillMixin:
         end_idx: Optional[int] = None,
     ) -> None:
         if (
-            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
-            and self.enable_unified_cache_external_linker
+            self.enable_unified_cache_external_linker
             and self.tree_cache.linker.has_pending_load(req.rid)
         ):
             # A later chunk may have run, but none of this request's private

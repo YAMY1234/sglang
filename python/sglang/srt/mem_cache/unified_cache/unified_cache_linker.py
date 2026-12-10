@@ -625,6 +625,14 @@ class UnifiedCacheLinkerWrapper:
     def has_pending_load(self, rid: str) -> bool:
         return rid in self.pending_load_indices
 
+    def quiesce_pending_loads(self) -> None:
+        """Drain transport at an M1 boundary without consuming result verdicts."""
+        for index in self.pending_load_batches:
+            if index not in self.completed_load_results:
+                self.completed_load_results[index] = (
+                    self.cache_linker.finish_layer_wise_loading(index)
+                )
+
     def load_rids(self, index: int) -> frozenset[str]:
         return frozenset(self.pending_load_batches.get(index, ()))
 

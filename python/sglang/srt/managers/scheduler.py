@@ -4272,10 +4272,7 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
-        if (
-            self.enable_unified_cache_external_linker
-            and envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
-        ):
+        if self.enable_unified_cache_external_linker:
             # A result-time failure may follow launches of later chunks. F2
             # holds pages/slots, not req_to_token rows; abort must drain those
             # launches before returning the row. Only the exceptional abort
@@ -4527,6 +4524,11 @@ class Scheduler(
         return res
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        control = self.tp_worker.model_runner.r1210_control
+        r1210_state = (
+            control.prepare_batch(self.forward_ct + 1, getattr(self, "f2_switch", None))
+            if control is not None else None
+        )
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
@@ -4540,6 +4542,7 @@ class Scheduler(
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
+            k31_r1210=r1210_state,
         )
         if self.disagg_prefill_bootstrap_queue is not None:
             self.disagg_prefill_bootstrap_queue.ask_reservations(self.waiting_queue)
@@ -4559,6 +4562,7 @@ class Scheduler(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
+        k31_r1210=None,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
@@ -4882,6 +4886,7 @@ class Scheduler(
             self.chunked_req is None or len(can_run_list) != 1
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
+        new_batch.k31_r1210 = k31_r1210
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
@@ -5490,7 +5495,9 @@ class Scheduler(
     ) -> None:
         if not self.enable_unified_cache_external_linker:
             return
-        deferred = envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+        state = getattr(batch, "k31_r1210", None)
+        deferred = (state.m1 if state is not None and state.m1 is not None
+                    else envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get())
         if deferred != at_result:
             return
         index = batch.hicache_consumer_index if deferred else None

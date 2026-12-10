@@ -1084,6 +1084,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             replace_embeds=batch.replace_embeds,
             replace_positions=batch.replace_positions,
             # Scalar config / flags
+            k31_r1210=batch.k31_r1210,
             return_logprob=batch.return_logprob,
             is_extend_in_batch=batch.is_extend_in_batch,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,

@@ -52,6 +52,9 @@ class F2Switch:
         self.tag = "-"
         self.ctl_mtime = self.req_utc = 0.0
         self.json_control = False
+        self.m1 = None
+        self.native_file = ""
+        self._native_target = None
         self._text: Optional[str] = None
         self._refused_text: Optional[str] = None
         self._error: Optional[str] = None
@@ -103,6 +106,68 @@ class F2Switch:
         return (self.kv.hold, self.slots.hold)
 
     # ---- launch hooks (_pp_launch_batch); fwd = the forward's forward_ct ----
+    def apply_m1(self, enabled: bool, arm: str, write_native, native_file: str) -> bool:
+        """Two-admission handshake for Atrium's *next load batch* file switch.
+
+        The first admission writes the file and keeps the complete old policy.
+        Atrium's start() consumes that batch with the old poster, then flips its
+        next-batch choice. Only the following admission may drain and commit the
+        engine policy. No Atrium implementation method is called or replaced.
+        """
+        if not self._bind():
+            raise RuntimeError(f"M1 cannot bind F2: {self.refused}")
+        if enabled and self.latched:
+            raise RuntimeError("M1 cannot enable a latched F2 switch")
+        wrapper = self.sched.tree_cache.linker
+        self.json_control = True
+        self.native_file = native_file
+        if self.m1 is None:
+            # The engine initialized the file to 0 before constructing Atrium.
+            if self.state != "A" or self.core.native_post:
+                raise RuntimeError("M1 runtime switch must start fenced/native off")
+            self.m1 = False
+            wrapper._finish_at_result = False
+            self.sched.req_to_token_pool._m1_cow_no_wait = False
+        if enabled != bool(self.core.native_post):
+            if self._native_target != enabled:
+                write_native(enabled)
+                self._native_target = enabled
+                self._line(f"M1_PENDING stage={self.stage} m1={int(enabled)} arm={arm}")
+            return False
+        changed = enabled != self.m1
+        if changed:
+            self.fwd = self.sched.forward_ct
+            self.want = "B" if enabled else "A"
+            self.tag = arm
+            self.ctl_mtime = self.req_utc = time.time()
+            if enabled:
+                for hold in self._holds():
+                    hold.set(armed=True)
+                self._begin("ARMING", 2, hold_on_fwd=self.fwd,
+                            barrier_fwd=self.kv.hold.launch)
+            # Transition-only host waits; steady-state admissions never wait.
+            # Cache verdicts, leaving their rank reduction/result attribution to
+            # each older batch's immutable finish-at-result snapshot.
+            while self.inflight:
+                fwd, event = self.inflight.popleft()
+                event.synchronize()
+                self.passed = fwd
+            wrapper.quiesce_pending_loads()
+            for hold in self._holds():
+                hold.passed = max(hold.passed, self.passed)
+            if not enabled:
+                self._fence_on("ctl")
+            self._advance()
+            if self.state != self.want:
+                raise RuntimeError("M1 transition did not reach its drained F2 state")
+            wrapper._finish_at_result = enabled
+            self.sched.req_to_token_pool._m1_cow_no_wait = enabled
+            self.m1 = enabled
+        self._native_target = enabled
+        self.tag = arm
+        self._next_stat = 0.0
+        return True
+
     def begin_launch(self, fwd: int) -> None:
         self.fwd = fwd
         try:
@@ -126,7 +191,7 @@ class F2Switch:
         if not self._bind():
             return
         now = time.monotonic()
-        if now >= self._next_read:
+        if self.m1 is None and now >= self._next_read:
             self._next_read = now + 1.0
             self._read()
         inflight = self.inflight
@@ -157,6 +222,10 @@ class F2Switch:
         self._text = text
         if text.startswith("{"):
             control = json.loads(text)
+            if "SGLANG_K31_M1" in control:
+                # Whole-M1 is owned by the pre-admission scheduler hook; a
+                # launch-side read would split already queued load policies.
+                return
             state = control.get("SGLANG_PP_F2_STATE", "A")
             tag = control.get("arm", "-")
             if state not in ("A", "B") or not isinstance(tag, str):
@@ -329,6 +398,13 @@ class F2Switch:
         logger.info("[k31-m1] %s", json.dumps({
             "utc": time.time(), "pid": os.getpid(), "stage": self.stage,
             "ctl": self.path, "arm": self.tag, "state": self.state,
+            "m1": self.m1, "finish_at_result": self.sched.tree_cache.linker._finish_at_result
+            if self.m1 is not None else None,
+            "cow_no_wait": self.m1, "native_file": self.native_file,
+            "transition": self.m1 is not None and (
+                self._native_target != self.m1 or bool(self.core.native_post) != self.m1
+            ),
+            "failure": getattr(self.core, "failure", None),
             "safe": bool(linker.engine_load_fence_free_safe),
             "held": [kv.n, sl.n], "armed": [kv.armed, sl.armed],
             "latched": self.latched, "fwd": self.fwd,

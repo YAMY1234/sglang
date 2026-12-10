@@ -1817,10 +1817,14 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.ngram_pool.set_intermediate_context(context, indices)
 
     def copy_mamba_state(
-        self, src_index: torch.Tensor, dst_index: torch.Tensor
+        self, src_index: torch.Tensor, dst_index: torch.Tensor, *, m1: Optional[bool] = None
     ) -> None:
         if src_index.numel() == 0:
             return
+        if m1 is None:
+            m1 = getattr(self, "_m1_cow_no_wait", None)
+        cow_no_wait = (m1 if m1 is not None
+                       else envs.SGLANG_M1_LINKER_COW_NO_WAIT.get())
         # On the external-linker path, loaded states have private destinations
         # and no COW source (MambaComponent._adopt_loaded_state). Other COWs
         # read resident slots on the forward stream, after their prior writers.
@@ -1829,7 +1833,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             self.layer_transfer_counter is not None
             and self.layer_transfer_counter.consumer_index >= 0
             and not (
-                envs.SGLANG_M1_LINKER_COW_NO_WAIT.get()
+                cow_no_wait
                 and self.layer_transfer_counter
                 is getattr(self, "_external_linker_cow_counter", None)
             )

@@ -2082,6 +2082,8 @@ class ModelRunner:
                 pool.copy_mamba_state(
                     pool.translate_mamba_indices(forward_batch.mamba_cow_src_indices),
                     pool.translate_mamba_indices(forward_batch.mamba_cow_dst_indices),
+                    m1=(forward_batch.k31_r1210.m1
+                        if forward_batch.k31_r1210 is not None else None),
                 )
         forward_batch.mamba_clear_indices = None
         forward_batch.mamba_cow_src_indices = None
