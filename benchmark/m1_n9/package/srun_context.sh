@@ -4,4 +4,4 @@ set -euo pipefail
 : "${N9_REAL_SRUN:?}" "${N9_HOLDER_JOB:?}" "${GPOOL_CLAIM:?}" "${GPOOL_GPUS:?}"
 # Inherit GPOOL_GPUS by name: Slurm treats commas in an explicit value as new
 # export fields, which would truncate the four-GPU list to zero.
-exec "$N9_REAL_SRUN" --jobid="$N9_HOLDER_JOB" --comment="lead=kimi31pro-atrium-maxtput;task=m1-n9" --export="ALL,GPOOL_CLAIM=$GPOOL_CLAIM,GPOOL_GPUS" "$@"
+exec "$N9_REAL_SRUN" --jobid="$N9_HOLDER_JOB" --overlap --comment="lead=kimi31pro-atrium-maxtput;task=m1-n9" --export="ALL,GPOOL_CLAIM=$GPOOL_CLAIM,GPOOL_GPUS" "$@"
