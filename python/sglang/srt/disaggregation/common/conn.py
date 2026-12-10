@@ -1142,6 +1142,9 @@ class CommonKVManager(BaseKVManager):
 
     def _send_abort_ack(self, room: int, target: AckTarget) -> None:
         """Best-effort ack that this rank's transfer for an aborted room drained."""
+        # send_aux_tcp (NVLINK pool, SGLANG_MOONCAKE_SEND_AUX_TCP) sends this room's AUX_DATA
+        # first on this cached PUSH socket, so decode applies aux before counting the ACK.
+        # Known limit: AUX_DATA unread on a socket _connect rebuilt in between is unordered.
         try:
             na = NetworkAddress(target.ip, target.port)
             self._send_multipart_locked(

@@ -1723,6 +1723,82 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             ],
         )
 
+    def test_release_hook_failure_still_releases_every_room(self):
+        """A raising release hook (e.g. the hashing fails) is logged; both rooms
+        that leave the hold in the same call are still released and observed."""
+        for quarantine in (True, False):
+            with (
+                self.subTest(quarantine=quarantine),
+                patch.object(
+                    DecodeTransferQueue,
+                    "_late_write_release",
+                    side_effect=RuntimeError("hashing failed"),
+                ) as hook,
+            ):
+                self.log.lines.clear()
+                self._queue(quarantine)
+                _, first_generation = self._hold(room=620, slot=1, num_tokens=2 * PAGE)
+                _, second_generation = self._hold(room=621, slot=2, num_tokens=PAGE)
+                self._resolve_at(100.5)
+                if quarantine:
+                    self.assertEqual(self.released, [])
+                    self.mgr.note_abort_ack(620, 0, first_generation)
+                    self.mgr.note_abort_ack(621, 0, second_generation)
+                    self._resolve_at(115.5)
+                self.assertEqual(hook.call_count, 2)
+                self.assertEqual(self.released, ["620", "621"])
+                self.assertEqual(
+                    sorted(self.alloc.get_all_free_pages().tolist()), list(range(1, 9))
+                )
+                self.assertEqual(list(self.q._deferred_releases.items()), [])
+                self.assertEqual(self.q._quarantined_rooms, set())
+                self.assertEqual(
+                    self.q.scheduler.metrics_collector.observe_decode_deferred_kv_release.call_args_list,
+                    [
+                        call(
+                            duration_seconds=15.5 if quarantine else 0.5,
+                            outcome="drained" if quarantine else "timeout",
+                        )
+                    ]
+                    * 2,
+                )
+                self.assertEqual(
+                    [line for line in self.log.lines if " hook failed " in line],
+                    [
+                        "release hook failed for room 620",
+                        "release hook failed for room 621",
+                    ],
+                )
+
+    def test_snapshot_hook_failure_still_quarantines_until_the_ack(self):
+        self._queue(quarantine=True)
+        _, generation = self._hold(room=622, slot=1, num_tokens=2 * PAGE)
+        with patch.object(
+            DecodeTransferQueue,
+            "_late_write_snapshot",
+            side_effect=RuntimeError("hashing failed"),
+        ) as hook:
+            self._resolve_at(100.5)  # past the deadline: quarantined, must not raise
+        hook.assert_called_once()
+        self.assertEqual(self.log.lines, ["snapshot hook failed for room 622"])
+        self.assertEqual(self.q._quarantined_rooms, {622})
+        self.assertEqual(len(self.q._deferred_releases), 1)
+        self.assertEqual(self.released, [])
+        self._resolve_at(110.0)  # still no ack: still held
+        self.assertEqual(self.released, [])
+        self.mgr.note_abort_ack(622, 0, generation)
+        self._resolve_at(115.5)
+        self.assertEqual(self.released, ["622"])
+        self.assertEqual(
+            sorted(self.alloc.get_all_free_pages().tolist()), list(range(1, 9))
+        )
+        self.assertEqual(self.q._quarantined_rooms, set())
+        self.assertEqual(list(self.q._deferred_releases.items()), [])
+        self.q.scheduler.metrics_collector.observe_decode_deferred_kv_release.assert_called_once_with(
+            duration_seconds=15.5, outcome="drained"
+        )
+        self.assertEqual(len(self.log.lines), 1)
+
     def _pages_queue(self, quarantine, pages_dir=None, tp_rank=0):
         """_queue with the pages dir switch set (to a new directory by default);
         returns the file the hook appends to."""
@@ -1870,12 +1946,13 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
     def test_pages_timeout_writes_the_published_ids_per_event(self):
         path = self._pages_queue(quarantine=False)
         t0 = time.time()
-        pages, _ = self._hold(room=612, slot=1, num_tokens=4 * PAGE, order=[2, 0, 3, 1])
-        self.assertEqual(pages, [3, 1, 4, 2])
+        pages, _ = self._hold(room=612, slot=1, num_tokens=4 * PAGE, order=[1, 2, 3, 0])
+        self.assertEqual(pages, [2, 3, 4, 1])
         self._resolve_at(100.5)
         self.assertEqual(self.released, ["612"])
         # As above, but the two lowest freed pages are reused. Prefill writes one
-        # still free page and one reused page: each page in a different list.
+        # still free page and one reused page: each page in a different list, and
+        # the reused pages in published order (2 before 1).
         self.alloc.alloc(4 * PAGE)
         reused = (self.alloc.alloc(2 * PAGE)[::PAGE] // PAGE).tolist()
         self.assertEqual(sorted(reused), [1, 2])
@@ -1904,7 +1981,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                     120.0,
                     changed_free=[3],
                     unchanged_free=[4],
-                    reallocated=[1, 2],
+                    reallocated=[2, 1],
                 ),
             ],
         )

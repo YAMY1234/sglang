@@ -3830,7 +3830,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 if now >= deadline and room not in self._quarantined_rooms:
                     self._quarantined_rooms.add(room)
                     if self._late_write_rooms is not None:
-                        self._late_write_snapshot(decode_req, start_time, "quarantine")
+                        # Test-only hook: a failure must not keep this rank out
+                        # of the all_reduce_flags below.
+                        try:
+                            self._late_write_snapshot(
+                                decode_req, start_time, "quarantine"
+                            )
+                        except Exception:
+                            logger.exception(
+                                f"SGLANG_TEST_DISAGG_LATE_WRITE snapshot hook failed for room {room}"
+                            )
                     logger.warning(
                         f"Deferred KV release for room {room} timed out after "
                         f"{self.deferred_kv_release_timeout}s without a full drain "
@@ -3872,7 +3881,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
             self._quarantined_rooms.discard(room)
             if self._late_write_rooms is not None:
-                self._late_write_release(decode_req, start_time, outcome)
+                # Test-only hook: a failure must not skip the release below.
+                try:
+                    self._late_write_release(decode_req, start_time, outcome)
+                except Exception:
+                    logger.exception(
+                        f"SGLANG_TEST_DISAGG_LATE_WRITE release hook failed for room {room}"
+                    )
             try:
                 self._do_release(decode_req, idx)
             except Exception:
