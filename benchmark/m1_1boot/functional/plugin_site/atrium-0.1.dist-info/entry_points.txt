@@ -1,0 +1,2 @@
+[sglang.srt.plugins]
+atrium = atrium.adapters.sglang.connector:register

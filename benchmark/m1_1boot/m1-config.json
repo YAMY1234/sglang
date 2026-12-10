@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "tag": "m1-1boot",
+  "package": {
+    "worktree": "/home/yangminl/Documents/Projects/sglang-r1210-m1-1boot",
+    "revision": "73da63f7a7f86ed87086738cbf699656bc5f1019",
+    "served_revision": "63be424223",
+    "served_overlay_sha256": "376fdd3314241cf0",
+    "remote_root": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-1boot/campaign"
+  },
+  "atrium": {
+    "commit": "e4baaa451c290b1506bcc110c30b9ce876b26ad6",
+    "git_tree": "309818993208282467986112bfa0456d39813482",
+    "base": "3e0e47d93c",
+    "tree_path": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-1boot/atrium-tree/e4baaa451c290b1506bcc110c30b9ce876b26ad6"
+  },
+  "warmup": {
+    "mode": "ak"
+  },
+  "accuracy": {
+    "enabled": false,
+    "gates_timing": false,
+    "reason": "M1 changes posting, completion ownership and wait ordering only; no model arithmetic or output transform changes."
+  },
+  "fixed": {
+    "SGLANG_DSA_PREFILL_H8": "0",
+    "SGLANG_K31_IDX_R1210": ""
+  },
+  "functional_gate": {
+    "passed": false,
+    "evidence": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/m1-1boot/evidence/functional/READ.json",
+    "reason": "Pending one-boot real P/D OFF\u2192ON\u2192OFF validation with the final engine revision."
+  },
+  "arms": [
+    {
+      "name": "A1",
+      "concurrency": 960,
+      "seconds": 600,
+      "settle_seconds": 0,
+      "groups": {
+        "1": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "on"
+        },
+        "2": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "off"
+        }
+      }
+    },
+    {
+      "name": "B",
+      "concurrency": 960,
+      "seconds": 600,
+      "settle_seconds": 0,
+      "groups": {
+        "1": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "off"
+        },
+        "2": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "on"
+        }
+      }
+    },
+    {
+      "name": "A2",
+      "concurrency": 960,
+      "seconds": 600,
+      "settle_seconds": 0,
+      "groups": {
+        "1": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "on"
+        },
+        "2": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "off"
+        }
+      }
+    },
+    {
+      "name": "C1040",
+      "concurrency": 1040,
+      "seconds": 600,
+      "settle_seconds": 0,
+      "groups": {
+        "1": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "on"
+        },
+        "2": {
+          "SGLANG_DSA_PREFILL_H8": "0",
+          "SGLANG_K31_IDX_R1210": "",
+          "SGLANG_K31_M1": "on"
+        }
+      }
+    }
+  ],
+  "m1": {
+    "switch": "SGLANG_K31_M1",
+    "native_file_template": "/n9/ctl/native-{hostname}-{pid}.txt",
+    "env": {
+      "ATRIUM_SGL_P_NATIVE_POST_FILE": "/n9/ctl/native-{hostname}-{pid}.txt",
+      "ATRIUM_NOTIFY_NATIVE": "1",
+      "ATRIUM_SGL_LOAD_FENCE": "1",
+      "ATRIUM_SGL_P_FENCE_ON_FREE": "0"
+    }
+  },
+  "request": {
+    "nodes": 9,
+    "minutes": 150,
+    "submitted": false,
+    "expect": "package/functional only; no y claim; M1 review estimate y +2.0..+2.7% best case; one boot cuts nine-node allocation estimate 300 to 150 min"
+  }
+}
