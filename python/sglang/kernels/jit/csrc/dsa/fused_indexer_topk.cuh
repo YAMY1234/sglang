@@ -37,6 +37,10 @@
 #ifndef FSTK_SERVING_LAYOUT
 #define FSTK_SERVING_LAYOUT 5
 #endif
+// Selection-only experiment; sampling and FP32 scoring remain served operations.
+#ifndef FSTK_R1210_SELECTFAST
+#define FSTK_R1210_SELECTFAST 0
+#endif
 
 // DeepGEMM >= 0.2.8 keeps the original MQA logits kernel and its layout under legacy/.
 #if FSTK_DG_LEGACY
@@ -51,7 +55,11 @@ namespace fstk_dg_layout = deep_gemm::layout;
 #include <cstdint>
 
 // Top-level namespace: sglang::device / sglang::host must not shadow DeepGEMM names.
+#if FSTK_R1210_SELECTFAST
+namespace fstk_r1210_cuda1 {
+#else
 namespace fstk {
+#endif
 
 using namespace deep_gemm;
 
@@ -1427,11 +1435,19 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
       }
     }
   }
+#if FSTK_R1210_SELECTFAST
+  // Integer OR/AND is exact; four native reductions replace the shuffle tree.
+  k_or = (static_cast<uint64_t>(__reduce_or_sync(0xffffffffu, static_cast<uint32_t>(k_or >> 32))) << 32) |
+      __reduce_or_sync(0xffffffffu, static_cast<uint32_t>(k_or));
+  k_and = (static_cast<uint64_t>(__reduce_and_sync(0xffffffffu, static_cast<uint32_t>(k_and >> 32))) << 32) |
+      __reduce_and_sync(0xffffffffu, static_cast<uint32_t>(k_and));
+#else
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     k_or |= __shfl_xor_sync(0xffffffffu, k_or, o);
     k_and &= __shfl_xor_sync(0xffffffffu, k_and, o);
   }
+#endif
   if (lane == 0) {
     s_or[warp] = k_or;
     s_and[warp] = k_and;
@@ -1452,6 +1468,9 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
   uint64_t prefix = 0, prefix_mask = 0;
   uint32_t remaining = p.topk;
   uint32_t buf = 0;
+#if FSTK_R1210_SELECTFAST
+  bool first_digit = true;
+#endif
   const uint32_t my_rounds = (my_c + 31) / 32;  // warp-uniform
 #pragma unroll 1
   for (int hi = top; hi >= 0; hi -= 8) {
@@ -1466,7 +1485,17 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
     for (uint32_t r = 0; r < my_rounds; ++r) {
       const uint32_t j = r * 32 + lane;
       const uint64_t k = j < my_c ? key_at(j) : 0ull;
+#if FSTK_R1210_SELECTFAST
+      const bool active = j < my_c and (k & prefix_mask) == prefix;
+      const uint32_t bin = static_cast<uint32_t>((k >> shift) & dmask);
+      // Later digits retain only the boundary bin, so skip warp aggregation there.
+      if (first_digit)
+        warp_hist_add(h, active, bin);
+      else if (active)
+        atomicAdd(h + bin, 1u);
+#else
       warp_hist_add(h, j < my_c and (k & prefix_mask) == prefix, static_cast<uint32_t>((k >> shift) & dmask));
+#endif
     }
     __syncthreads();  // histogram complete
     if (warp == 0) radix_pick_bin2<256>(h, remaining, &s_bin, &s_above, &s_cnt);
@@ -1476,6 +1505,9 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
     prefix_mask |= dmask << shift;
     const bool whole_bin = remaining == s_cnt;
     buf ^= 1;
+#if FSTK_R1210_SELECTFAST
+    first_digit = false;
+#endif
     if (whole_bin) break;  // uniform: every thread read the same s_* values
   }
   // The keys >= prefix under the bits fixed so far are exactly the top-k (the last bin is taken whole).
@@ -1976,4 +2008,4 @@ struct FusedIndexerTopK {
   }
 };
 
-}  // namespace fstk
+}  // namespace fstk / fstk_r1210_cuda1

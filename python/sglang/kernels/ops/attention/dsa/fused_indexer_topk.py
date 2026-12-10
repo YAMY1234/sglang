@@ -63,6 +63,12 @@ if K31PF_SEL2 or K31PF_TAU is not None:
     logger.info("FSTK words: %s=%d %s=%s", _K31PF_SEL2_ENV, int(K31PF_SEL2), _K31PF_TAU_ENV,
                 "%d/%d" % K31PF_TAU if K31PF_TAU is not None else "16/192 (stock)")
 
+# Selection-only experiment, read once at import; sampling remains unchanged.
+_K31_IDX_R1210_ENV = "SGLANG_K31_IDX_R1210"
+K31_IDX_R1210 = os.environ.get(_K31_IDX_R1210_ENV, "")
+if K31_IDX_R1210 not in ("", "cuda1"):
+    raise ValueError(f"{_K31_IDX_R1210_ENV}={K31_IDX_R1210!r}: use cuda1 or unset; cuda2 is reserved")
+
 
 def _deep_gemm_include() -> tuple[str, bool]:
     """DeepGEMM's header root, and whether the MQA logits kernel sits under legacy/."""
@@ -79,16 +85,19 @@ def _deep_gemm_include() -> tuple[str, bool]:
 def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
     """serving builds only what the prefill path runs (DEFAULT_LAYOUT, threshold and filter)."""
     dg_root, dg_legacy = _deep_gemm_include()
+    cuda1 = K31_IDX_R1210 == "cuda1"
+    # Separate namespaces also isolate init_per_device's static initialization.
+    namespace = "fstk_r1210_cuda1" if cuda1 else "fstk"
     return load_jit(
-        "dsa_fused_indexer_topk",
+        "dsa_fused_indexer_topk_r1210_cuda1" if cuda1 else "dsa_fused_indexer_topk",
         int(dg_legacy),
         int(serving),
         cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
         cuda_wrappers=[
-            ("score", "fstk::FusedIndexerTopK::score"),
-            ("select", "fstk::FusedIndexerTopK::select"),
-            ("select2", "fstk::FusedIndexerTopK::select2"),
-            ("repair_prep", "fstk::FusedIndexerTopK::repair_prep"),
+            ("score", f"{namespace}::FusedIndexerTopK::score"),
+            ("select", f"{namespace}::FusedIndexerTopK::select"),
+            ("select2", f"{namespace}::FusedIndexerTopK::select2"),
+            ("repair_prep", f"{namespace}::FusedIndexerTopK::repair_prep"),
         ],
         # DeepGEMM's own JIT flags; no fast-math, the bitwise contract depends on it.
         extra_cuda_cflags=[
@@ -99,7 +108,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
             f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
             f"-DFSTK_SERVING={int(serving)}",
             f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
-        ],
+        ] + (["-DFSTK_R1210_SELECTFAST=1"] if cuda1 else []),
         extra_include_paths=[dg_root],
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
     )
@@ -271,11 +280,12 @@ def fused_indexer_topk(
     holds every scratch buffer, so a call allocates nothing large. ``stats``: optional
     [NUM_STATS] int64 device counters. ``lpt``: visit q-blocks longest span first (else in
     order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
-    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: the K31PF_FSTK_SEL2 word."""
+    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: enabled by SGLANG_K31_IDX_R1210=cuda1,
+    otherwise the K31PF_FSTK_SEL2 word. Explicit ``select2=False`` is respected."""
     tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
     sample_stride = tau_sr[0] if sample_stride is None else sample_stride
     rank = tau_sr[1] if rank is None else rank
-    select2 = K31PF_SEL2 if select2 is None else select2
+    select2 = (K31_IDX_R1210 == "cuda1" or K31PF_SEL2) if select2 is None else select2
     dev = q_fp8.device
     ws = _Carver(workspace)
     rows = q_fp8.shape[0]
