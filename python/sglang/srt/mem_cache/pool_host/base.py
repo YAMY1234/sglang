@@ -315,6 +315,21 @@ def synchronized(func):
     return wrapper
 
 
+_l66_staggered = False
+
+
+def _l66_host_pool_stagger() -> None:
+    # L66: workers sharing a node pin host pools one at a time (simultaneous pinning OOMs at 3 h2xx/node).
+    global _l66_staggered
+    step = float(os.environ.get("SGLANG_L66_HOSTPOOL_STAGGER_S", "0"))
+    if step <= 0 or _l66_staggered:
+        return
+    _l66_staggered = True
+    slot = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or 0)
+    logger.info("L66 host-pool stagger: slot %d sleep %.0f s", slot, slot * step)
+    time.sleep(slot * step)
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -391,6 +406,7 @@ class HostKVCache(abc.ABC):
         self.clear()
 
     def _allocate_host_buffer(self) -> None:
+        _l66_host_pool_stagger()
         if self.size <= self.device_capacity_tokens:
             logger.warning(
                 "HiCache %s host pool (%d tokens) is smaller than the device pool (%d tokens);"
