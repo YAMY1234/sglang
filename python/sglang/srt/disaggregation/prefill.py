@@ -2160,9 +2160,11 @@ class SchedulerDisaggregationPrefillMixin:
             if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
                 continue
             send_state_indices = state_indices if segment_is_last else None
-            if sender._early_send_wait_event is None:
-                sender._early_send_wait_event = fence
-            _count_fenced_send(req.rid)
+            # The fake (warmup) sender transfers nothing and has no wait event.
+            if hasattr(sender, "_early_send_wait_event"):
+                if sender._early_send_wait_event is None:
+                    sender._early_send_wait_event = fence
+                _count_fenced_send(req.rid)
             if indices_event is not None:
                 sender.send(
                     page_indices,
