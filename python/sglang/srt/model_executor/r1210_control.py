@@ -115,6 +115,9 @@ class R1210Control:
                 return
             with open(self.path, encoding="utf-8") as stream:
                 text = stream.read(16385)
+            # Cache every successfully read document, including unchanged or
+            # rejected settings. Pending transitions retry before this cache.
+            self._signature = signature
             if len(text) > 16384:
                 raise ValueError("control exceeds 16 KiB")
             arm, h8, indexer = parse_control(text, self.boot_h8, self.boot_indexer)

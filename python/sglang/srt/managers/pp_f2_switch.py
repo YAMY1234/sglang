@@ -400,7 +400,9 @@ class F2Switch:
             "ctl": self.path, "arm": self.tag, "state": self.state,
             "m1": self.m1, "finish_at_result": self.sched.tree_cache.linker._finish_at_result
             if self.m1 is not None else None,
-            "cow_no_wait": self.m1, "native_file": self.native_file,
+            "cow_no_wait": self.sched.req_to_token_pool._m1_cow_no_wait
+            if self.m1 is not None else None,
+            "native_file": self.native_file,
             "transition": self.m1 is not None and (
                 self._native_target != self.m1 or bool(self.core.native_post) != self.m1
             ),

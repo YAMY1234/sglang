@@ -6,6 +6,7 @@ under the old poster, then read the control for the *next* load batch.
 """
 
 import ast
+import builtins
 import importlib.util
 import json
 import logging
@@ -200,6 +201,29 @@ class RuntimeTests(unittest.TestCase):
         self.prepare()
         self.path.write_text('{"arm":"missing"}')
         self.assertEqual(self.prepare().arm, "OFF1")
+
+    def test_identical_rewrite_is_read_once(self):
+        self.prepare()
+        self.write("off", "OFF1")  # same values, a new atomic-file signature
+        with patch("builtins.open", wraps=builtins.open) as opened:
+            for _ in range(3):
+                self.assertEqual(self.prepare().arm, "OFF1")
+            self.assertEqual(opened.call_count, 1)
+
+    def test_invalid_document_is_read_once_until_replaced(self):
+        self.prepare()
+        self.path.write_text("{bad")
+        with patch("builtins.open", wraps=builtins.open) as opened:
+            for _ in range(3):
+                self.assertEqual(self.prepare().arm, "OFF1")
+            self.assertEqual(opened.call_count, 1)
+        self.assertIsNotNone(self.ctl._error)
+        self.write("off", "OFF1")
+        with patch("builtins.open", wraps=builtins.open) as opened:
+            for _ in range(3):
+                self.assertEqual(self.prepare().arm, "OFF1")
+            self.assertEqual(opened.call_count, 1)
+        self.assertIsNone(self.ctl._error)
 
     def test_f2_launch_does_not_reread_newer_control(self):
         self.prepare()
