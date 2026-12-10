@@ -104,6 +104,9 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
 _FUSED_FP8_WRITER_LOGGED = False
+# Accuracy evidence only: static opt-in, no filesystem or device work by default.
+_V1ACC_CAPTURE_DIR = os.environ.get("SGLANG_K31_V1ACC_CAPTURE_DIR", "")
+_V1ACC_CAPTURED_LAYERS: set[int] = set()
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -2979,6 +2982,87 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             raise NotImplementedError(f"{mode} does not support LoRA head gates")
 
+    def _maybe_capture_v1acc_inputs(
+        self, x, q_lora, positions, forward_batch, layer_id, metadata
+    ):
+        """Save one real OFF1 input per layer, without writing KV or selecting keys.
+
+        Projection/rotation and the raw head-gate fallback mirror _forward_vport.
+        The fresh projection outputs are discarded after saving; ordinary served
+        preparation still owns every cache write and every returned index.
+        """
+        from pathlib import Path
+
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        state = getattr(forward_batch, "k31_r1210", None)
+        if (
+            layer_id in _V1ACC_CAPTURED_LAYERS
+            or not _is_cuda
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or state is None
+            or state.arm != "off1"
+            or state.indexer
+            or get_is_capture_mode()
+            or torch.cuda.is_current_stream_capturing()
+            or is_graph_dsa_split_op_surface(forward_batch)
+            or forward_batch.full_prefill_cuda_graph_capture
+            or not forward_batch.rids
+            or len(forward_batch.rids) != 1
+            or forward_batch.extend_prefix_lens_cpu != [0]
+            or not forward_batch.extend_seq_lens_cpu
+            or len(forward_batch.extend_seq_lens_cpu) != 1
+            or forward_batch.extend_seq_lens_cpu[0] < 4096
+        ):
+            return
+        # Reject unsupported geometry before invoking projection helpers (in
+        # particular, no shadow collectives on CP/DCP or row-sharded inputs).
+        self._validate_vport(forward_batch, metadata, "vport1")
+        count = int(forward_batch.extend_seq_lens_cpu[0])
+        seq_lens = metadata.get_indexer_seq_len_cpu().detach().cpu()
+        if seq_lens.tolist() != [count]:
+            raise ValueError("V1 accuracy capture requires one complete zero-prefix key history")
+        query, key, weights_raw = self._get_q_k_bf16(
+            q_lora, x, positions, False, forward_batch
+        )
+        if weights_raw is None:
+            x_for_gate = x[2] if isinstance(x, tuple) else x
+            weights_raw = self._weights_proj_bf16_in_fp32_out(x_for_gate)
+        position_cpu = positions[:count].detach().cpu()
+        if not torch.equal(position_cpu.reshape(-1).long(), torch.arange(count)):
+            raise ValueError("V1 accuracy capture requires positions 0 through new_rows-1")
+        rows = torch.arange(192, dtype=torch.int64) * (count - 1) // 191
+        device_rows = rows.to(query.device)
+        capture = dict(
+            query=query.index_select(0, device_rows).detach().cpu(),
+            key=key[:count].detach().cpu(),
+            positions=position_cpu,
+            rows=rows,
+            w=weights_raw.index_select(0, device_rows).detach().cpu(),
+            wsrc="weights_raw",
+            softmax_scale=self.softmax_scale,
+            n_heads=self.n_heads,
+            block_size=self.block_size,
+            scale_fmt=self.scale_fmt,
+            seq_lens=seq_lens,
+            layer_id=layer_id,
+            arm=state.arm,
+            forward_id=state.forward_id,
+            source="shadow _forward_vport preparation during served OFF1; no KV write or V1 scoring",
+        )
+        directory = Path(_V1ACC_CAPTURE_DIR)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"L{layer_id:02d}-000000.pt"
+        # Exclusive creation makes an accidental reused evidence directory fail
+        # visibly; it never overwrites a previous boot's capture.
+        with path.open("xb") as stream:
+            torch.save(capture, stream)
+        _V1ACC_CAPTURED_LAYERS.add(layer_id)
+        logger.info(
+            "[k31-v1acc-capture] layer=%s rows=192 keys=%s arm=%s forward=%s path=%s",
+            layer_id, count, state.arm, state.forward_id, path,
+        )
+
     def _forward_vport(
         self, x, q_lora, positions, forward_batch, layer_id, metadata, mode
     ):
@@ -3057,6 +3141,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return None
         else:
             metadata = None
+
+        if _V1ACC_CAPTURE_DIR and not in_piecewise_or_breakable_cuda_graph:
+            self._maybe_capture_v1acc_inputs(
+                x, q_lora, positions, forward_batch, layer_id, metadata
+            )
 
         if indexer_mode:
             if in_piecewise_or_breakable_cuda_graph:

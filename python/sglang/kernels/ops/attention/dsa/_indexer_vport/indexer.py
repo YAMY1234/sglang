@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused prefill DSA indexer for Kimi K3.1 on sm_107 (VR200).
 
+An explicit GB300 accuracy-test opt-in uses the Blackwell block-scaled MMA
+helper and four query tokens per work item to fit its 512-column TMEM limit.
+It keeps the quantizers, two accumulator stages, BF16 head arithmetic and
+selection order. Equality with the Rubin instruction remains a separate test.
+
 Replaces the stock prefill chain of ``sparse_attn_indexer`` (per 512 MB chunk:
 DeepGEMM ``fp8_fp4_mqa_logits`` writing BF16 logits to HBM, then the trtllm_gvr2
 top-k re-reading them) by a selective path that never materializes the logits
@@ -40,7 +45,6 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-import cutlass.utils.rubin_helpers as sm107_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync, tcgen05
@@ -50,20 +54,31 @@ from .primitives import (
     asm,
 )
 
+GB300_PORT = (
+    os.environ.get("SGLANG_K31_IDX_V1_GB300") == "1"
+    and torch.cuda.get_device_capability() == (10, 3)
+)
+if not GB300_PORT:
+    import cutlass.utils.rubin_helpers as sm107_utils
+
 HEADS = 32
 DIM = 128
 TILE = 128  # keys per MMA tile (M)
-BQ = 8  # query tokens per work item
+BQ = 4 if GB300_PORT else 8  # query tokens per work item
 N = BQ * HEADS  # MMA N
 KV_STAGES = 6
 Q_STAGES = 2
 ACC_STAGES = 2
-EPI_WG = 4  # epilogue warpgroups (2 tokens per thread)
+EPI_WG = BQ // 2  # epilogue warpgroups (2 tokens per thread)
 TOK_WG = BQ // EPI_WG  # tokens per epilogue warpgroup
 PRODUCER = 4 * EPI_WG
 MMA_WARP = PRODUCER + 1
 THREADS = 32 * (MMA_WARP + 1)
-TMEM_COLS = 576  # exclusive allocation: 2 x N accumulators + scale factors
+# Blackwell allocations are powers of two, up to 512. Reducing N preserves the
+# existing tile-pair producer/consumer protocol while fitting both accumulator
+# stages and the scale factors. The Rubin launch is unchanged.
+TMEM_COLS = 512 if GB300_PORT else 576
+TMEM_EXCLUSIVE = not GB300_PORT
 SF_WORDS_A = TILE  # one 32-bit word (four UE8M0) per key
 SF_WORDS_B = N
 
@@ -411,16 +426,27 @@ class IndexerScore:
                 stride=((4 * DIM, DIM, TILE * DIM), 1, nk * DIM),
             ),
         )
-        mma = sm107_utils.make_blockscaled_trivial_tiled_mma(
-            fp4,
-            fp4,
-            tcgen05.OperandMajorMode.K,
-            tcgen05.OperandMajorMode.K,
-            sf_t,
-            32,
-            tcgen05.CtaGroup.ONE,
-            (TILE, N, DIM),
-        )
+        if GB300_PORT:
+            mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+                fp4,
+                tcgen05.OperandMajorMode.K,
+                tcgen05.OperandMajorMode.K,
+                sf_t,
+                32,
+                tcgen05.CtaGroup.ONE,
+                (TILE, N),
+            )
+        else:
+            mma = sm107_utils.make_blockscaled_trivial_tiled_mma(
+                fp4,
+                fp4,
+                tcgen05.OperandMajorMode.K,
+                tcgen05.OperandMajorMode.K,
+                sf_t,
+                32,
+                tcgen05.CtaGroup.ONE,
+                (TILE, N, DIM),
+            )
         vmnk = cute.tiled_divide(cute.make_layout((1, 1, 1)), (mma.thr_id.shape,))
         a_layout = sm100_utils.make_smem_layout_a(mma, self.tiler, fp4, KV_STAGES)
         b_layout = sm100_utils.make_smem_layout_b(mma, self.tiler, fp4, Q_STAGES)
@@ -579,7 +605,7 @@ class IndexerScore:
             nvvm.tcgen05_alloc(
                 st.tmem_hold.ptr,
                 TMEM_COLS,
-                is_exclusive=True,
+                is_exclusive=TMEM_EXCLUSIVE,
                 group=nvvm.CTAGroup.CTA_1,
             )
             nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
@@ -628,8 +654,8 @@ class IndexerScore:
                         if lane < ntok:
                             e = row_len[token0 + lane]
                         st_shared_u32(end_a + (qs * BQ + lane) * 4, Uint32(e))
-                    for i in cutlass.range_constexpr(4):
-                        wi = lane * 4 + i  # BQ * 16 = 128 words
+                    for i in cutlass.range_constexpr(BQ * 16 // 32):
+                        wi = lane * (BQ * 16 // 32) + i
                         tok = wi // 16
                         v = Uint32(0)
                         if tok < ntok:
@@ -759,7 +785,7 @@ class IndexerScore:
             nvvm.tcgen05_dealloc(
                 nvvm.make_tmem_ptr(Int32(ld_shared_u32(st.tmem_hold.ptr.toint())), cutlass.Int8),
                 TMEM_COLS,
-                is_exclusive=True,
+                is_exclusive=TMEM_EXCLUSIVE,
                 group=nvvm.CTAGroup.CTA_1,
             )
 

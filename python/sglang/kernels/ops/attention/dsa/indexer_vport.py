@@ -5,6 +5,8 @@ The FP8 KV pool remains authoritative. Keys are gathered/dequantized/re-encoded
 in one transient bandwidth pass on every call, including radix/Atrium prefixes.
 Default serving never imports this module. See _indexer_vport/SOURCE.md.
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -149,8 +151,15 @@ class VPortCall:
     def __init__(self, plan, q_bf16, w_raw, weight_scale, k, scale,
                  row_to_batch, page_table, page_size=64, *, paged=False,
                  key_page_table=None, out=None):
-        if torch.cuda.get_device_capability(q_bf16.device) != (10, 7):
-            raise RuntimeError('vport1 requires Rubin SM107 exclusive 576-column TMEM')
+        capability = torch.cuda.get_device_capability(q_bf16.device)
+        if capability != (10, 7) and not (
+            capability == (10, 3)
+            and os.environ.get('SGLANG_K31_IDX_V1_GB300') == '1'
+        ):
+            raise RuntimeError(
+                'vport1 requires Rubin SM107; GB300 SM103 accuracy testing '
+                'requires SGLANG_K31_IDX_V1_GB300=1'
+            )
         if q_bf16.shape != (plan.t, 32, 128) or q_bf16.dtype != torch.bfloat16:
             raise ValueError('vport1 requires BF16 Q [rows,32,128]')
         if w_raw.shape != (plan.t, 32) or page_size != 64:
