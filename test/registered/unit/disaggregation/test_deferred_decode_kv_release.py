@@ -1494,15 +1494,18 @@ PAGE = 4
 
 
 class _LateWriteLines(logging.Handler):
-    """The decode hook's SGLANG_TEST_DISAGG_LATE_WRITE lines, pid dropped."""
+    """The decode hook's SGLANG_TEST_DISAGG_LATE_WRITE lines, pid dropped (raw:
+    as logged)."""
 
     def __init__(self):
         super().__init__(logging.WARNING)
         self.lines = []
+        self.raw = []
 
     def emit(self, record):
         message = record.getMessage()
         if message.startswith("SGLANG_TEST_DISAGG_LATE_WRITE "):
+            self.raw.append(message)
             self.lines.append(re.sub(r" pid=\d+", "", message.split(" ", 1)[1]))
 
 
@@ -1531,7 +1534,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
         self.addCleanup(decode_mod.logger.removeHandler, self.log)
         self.mgr = _make_manager()
 
-    def _queue(self, quarantine, late_write=True, num_pages=8):
+    def _queue(self, quarantine, late_write=True, num_pages=8, tp_rank=0):
         """The real DecodeTransferQueue.__init__ from the environment, over CPU KV
         buffers registered as decode does (two target layers, then the draft's)
         and the real paged allocator with need_sort on, as on decode."""
@@ -1574,7 +1577,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             int(quarantine)
         )
         parallel = SimpleNamespace(
-            attn_tp_group=SimpleNamespace(cpu_group=dist.group.WORLD), tp_rank=0
+            attn_tp_group=SimpleNamespace(cpu_group=dist.group.WORLD), tp_rank=tp_rank
         )
         disagg = SimpleNamespace(disaggregation_decode_host_receive_threshold=1.0)
         with (
@@ -1720,7 +1723,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             ],
         )
 
-    def _pages_queue(self, quarantine, pages_dir=None):
+    def _pages_queue(self, quarantine, pages_dir=None, tp_rank=0):
         """_queue with the pages dir switch set (to a new directory by default);
         returns the file the hook appends to."""
         if pages_dir is None:
@@ -1728,7 +1731,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             self.addCleanup(tmp.cleanup)
             pages_dir = tmp.name
         with envs.SGLANG_TEST_DISAGG_LATE_WRITE_PAGES_DIR.override(pages_dir):
-            self._queue(quarantine)
+            self._queue(quarantine, tp_rank=tp_rank)
         return os.path.join(pages_dir, f"d-pages-{os.getpid()}.jsonl")
 
     def _pages_line(self, room, ev, pages, file):
@@ -1737,20 +1740,37 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
         return f"d_pages room={room} ev={ev} n={len(pages)} sha={sha} file={file}"
 
     def _pages_records(self, path, t0, t1):
-        """The file's JSON lines, each t_wall checked against [t0, t1] and dropped."""
+        """The file's JSON lines, each t_wall checked against [t0, t1] and dropped,
+        and each page list checked against pages (_assert_page_split)."""
         with open(path) as f:
             records = [json.loads(line) for line in f]
         for record in records:
             self.assertTrue(t0 <= record.pop("t_wall") <= t1)
+            self._assert_page_split(record)
         return records
 
-    def _pages_record(self, ev, room, arm, pages, t_mono, **ids):
+    def _assert_page_split(self, record):
+        """d_check puts every page in exactly one of its three lists; d_release's
+        changed_while_held is a sub-list of pages, in pages' order."""
+        pages = record["pages"]
+        if record["ev"] == "d_check":
+            split = (
+                record["changed_free"]
+                + record["unchanged_free"]
+                + record["reallocated"]
+            )
+            self.assertEqual(sorted(split), sorted(pages))
+        elif record["ev"] == "d_release":
+            held = record["changed_while_held"]
+            self.assertEqual(held, [p for p in pages if p in held])
+
+    def _pages_record(self, ev, room, arm, pages, t_mono, rank=0, **ids):
         """One expected JSON line (no t_wall), for a room aborted at 100.0."""
         return dict(
             ev=ev,
             room=room,
             pid=os.getpid(),
-            rank=0,
+            rank=rank,
             t_mono=t_mono,
             since_abort=t_mono - 100.0,
             arm=arm,
@@ -1796,7 +1816,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 self.assertEqual(os.listdir(cwd), [])
 
     def test_pages_quarantine_writes_the_published_ids_per_event(self):
-        path = self._pages_queue(quarantine=True)
+        path = self._pages_queue(quarantine=True, tp_rank=1)
         t0 = time.time()
         # Published out of order: the file keeps that order, the sha sorts.
         pages, generation = self._hold(
@@ -1821,9 +1841,16 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 "changed_free=0/3 reallocated=0 since_abort=20.00",
             ],
         )
+        # The pid that names the file is on each d_pages line as logged.
+        self.assertEqual(
+            [m.split(" ev=")[0] for m in self.log.raw if " d_pages " in m],
+            [f"SGLANG_TEST_DISAGG_LATE_WRITE d_pages room=611 pid={os.getpid()}"] * 3,
+        )
 
         def record(ev, t_mono, **ids):
-            return self._pages_record(ev, 611, "quarantine", pages, t_mono, **ids)
+            return self._pages_record(
+                ev, 611, "quarantine", pages, t_mono, rank=1, **ids
+            )
 
         self.assertEqual(
             self._pages_records(path, t0, t1),
@@ -1847,11 +1874,12 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
         self.assertEqual(pages, [3, 1, 4, 2])
         self._resolve_at(100.5)
         self.assertEqual(self.released, ["612"])
-        # As above: the free list runs short and the lowest freed page is reused.
+        # As above, but the two lowest freed pages are reused. Prefill writes one
+        # still free page and one reused page: each page in a different list.
         self.alloc.alloc(4 * PAGE)
-        [reused] = (self.alloc.alloc(PAGE)[::PAGE] // PAGE).tolist()
-        self.assertEqual(reused, 1)
-        self._late_write(self.buffers[0], pages)
+        reused = (self.alloc.alloc(2 * PAGE)[::PAGE] // PAGE).tolist()
+        self.assertEqual(sorted(reused), [1, 2])
+        self._late_write(self.buffers[0], [3, 1])
         self._resolve_at(120.0)
         t1 = time.time()
         self.assertEqual(
@@ -1860,8 +1888,8 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 self._pages_line(612, "d_snapshot", pages, path),
                 "d_snapshot room=612 arm=timeout pages=4 buffers=0,2/3 since_abort=0.50",
                 self._pages_line(612, "d_check", pages, path),
-                "d_check room=612 arm=timeout changed_while_held=na free=3 "
-                "changed_free=3/3 reallocated=1 since_abort=20.00",
+                "d_check room=612 arm=timeout changed_while_held=na free=2 "
+                "changed_free=1/2 reallocated=2 since_abort=20.00",
             ],
         )
         self.assertEqual(
@@ -1874,9 +1902,9 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                     "timeout",
                     pages,
                     120.0,
-                    changed_free=[3, 4, 2],
-                    unchanged_free=[],
-                    reallocated=[1],
+                    changed_free=[3],
+                    unchanged_free=[4],
+                    reallocated=[1, 2],
                 ),
             ],
         )
