@@ -1676,6 +1676,10 @@ class SchedulerDisaggregationPrefillMixin:
         last_batch: Optional[ScheduleBatch],
         running_batch: ScheduleBatch,
     ) -> None:
+        if envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get():
+            # The PP prefill loop calls this directly, bypassing the ordinary
+            # get-next-batch entry that consumes deferred chunk aborts.
+            self.process_pending_chunked_abort()
         reqs_to_exclude = set()
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
@@ -1830,15 +1834,28 @@ class SchedulerDisaggregationPrefillMixin:
         first token, sends after the token's D2H lands (_pp_pd_flush_early_sends)."""
         # The rids the external linker loaded for this micro-batch are the same on every
         # stage; whether a load landed is not, so an early-sent set that skips them is.
+        deferred_verdict = (
+            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+            and self.enable_unified_cache_external_linker
+        )
         loaded = (
-            self.tree_cache.linker.last_load_rids
-            if self._pp_early_send_hold_loaded
-            else ()
+            self.tree_cache.linker.load_rids(batch.hicache_consumer_index)
+            if deferred_verdict
+            else (
+                self.tree_cache.linker.last_load_rids
+                if self._pp_early_send_hold_loaded
+                else ()
+            )
         )
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
-            if req.rid not in loaded and self._pp_pd_early_send_eligible(req)
+            if req.rid not in loaded
+            and not (
+                deferred_verdict
+                and self.tree_cache.linker.has_pending_load(req.rid)
+            )
+            and self._pp_pd_early_send_eligible(req)
         ]
         if not reqs:
             return
@@ -1889,6 +1906,12 @@ class SchedulerDisaggregationPrefillMixin:
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
     ) -> None:
+        if (
+            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+            and self.enable_unified_cache_external_linker
+            and self.tree_cache.linker.has_pending_load(req.rid)
+        ):
+            return
         if wait_event is not None:
             # Consumed by the first transfer chunk; the worker waits before reading.
             req.disagg_kv_sender._early_send_wait_event = wait_event
@@ -2025,6 +2048,14 @@ class SchedulerDisaggregationPrefillMixin:
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
     ) -> None:
+        if (
+            envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+            and self.enable_unified_cache_external_linker
+            and self.tree_cache.linker.has_pending_load(req.rid)
+        ):
+            # A later chunk may have run, but none of this request's private
+            # prefix can be sent until its original load verdict succeeds.
+            return
         if last_chunk and getattr(req, "disagg_settle_deferred", False):
             self.disagg_prefill_early_sent_rids.discard(req.rid)
             return  # Sent at forward completion; its frees wait in the inflight queue.

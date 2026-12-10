@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     MatchResult,
@@ -149,6 +150,9 @@ class UnifiedCacheLinker(ABC):
     forward_stream: Optional[torch.cuda.Stream] = None
     # Log each request's load time and bytes.
     log_load_timing: bool = False
+    # Engine-owned fact, not a recipe opt-out. F2 sets this only after both
+    # allocators are armed and every pre-hold forward has completed.
+    engine_load_fence_free_safe: bool = False
 
     def record_offload_ready(self) -> list[torch.cuda.Event]:
         """Record the events an offload waits on before it reads device pages.
@@ -285,6 +289,18 @@ class UnifiedCacheLinkerWrapper:
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
+        self._finish_at_result = envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+        self.pending_load_batches: dict[int, list[str]] = {}
+        self.pending_load_indices: dict[str, int] = {}
+        # An exceptional request release may quiesce a load before its result.
+        # Keep that verdict for the batch's rank reduction at result processing.
+        self.completed_load_results: dict[int, bool] = {}
+        if ComponentType.MAMBA in cache.components:
+            # Mamba PREPARE adopts a request-private destination and clears its
+            # deferred COW source. Remaining COWs touch only resident slots.
+            cache.req_to_token_pool._external_linker_cow_counter = (
+                cache_linker.layer_done_counter
+            )
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
 
@@ -597,30 +613,53 @@ class UnifiedCacheLinkerWrapper:
 
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
+        if self._finish_at_result and self.inflight_load_rids:
+            index = self.inflight_load_index
+            assert index >= 0 and index not in self.pending_load_batches
+            rids, self.inflight_load_rids = self.inflight_load_rids, []
+            self.pending_load_batches[index] = rids
+            for rid in rids:
+                self.pending_load_indices[rid] = index
         return self.inflight_load_index
 
-    def finish_loads(self) -> list[str]:
-        """Wait for the loads of the batch that just ran; return the rids whose
+    def has_pending_load(self, rid: str) -> bool:
+        return rid in self.pending_load_indices
+
+    def load_rids(self, index: int) -> frozenset[str]:
+        return frozenset(self.pending_load_batches.get(index, ()))
+
+    def finish_loads(self, index: Optional[int] = None) -> list[str]:
+        """Wait for the loads of the specified batch; return the rids whose
         KV did not land, identically on every rank.
 
-        Runs after that batch's forward, so no slot it wrote to has been freed
-        or inserted yet. Every rank holds the same ``inflight_load_rids``
+        ``index`` is the forward batch's immutable hicache consumer index when
+        verdicts are deferred. Pending loads cannot be checkpointed or sent;
+        an exceptional release quiesces their writes before freeing anything.
+        Every rank holds the same rids
         because ``match`` reduces the hit across ranks, so either all ranks or
         none enter the reduction. The verdict is reduced because an MLA dedup
         peer only receives the broadcast and never sees the source's error.
         """
-        rids, self.inflight_load_rids = self.inflight_load_rids, []
+        if index is None:
+            rids, self.inflight_load_rids = self.inflight_load_rids, []
+            index, self.inflight_load_index = self.inflight_load_index, -1
+        else:
+            rids = self.pending_load_batches.pop(index, [])
         self.last_load_rids = frozenset(rids)
         if not rids:
             return []
-        index, self.inflight_load_index = self.inflight_load_index, -1
+        if index in self.completed_load_results:
+            local_landed = self.completed_load_results.pop(index)
+        else:
+            local_landed = self.cache_linker.finish_layer_wise_loading(index)
         landed = torch.tensor(
-            [int(self.cache_linker.finish_layer_wise_loading(index))],
+            [int(local_landed)],
             dtype=torch.int,
         )
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
         for rid in rids:
             self.private_load_indices.pop(rid, None)
+            self.pending_load_indices.pop(rid, None)
         if landed.item():
             logger.info(
                 "External linker stage load completed: requests=%d rids=%s",
@@ -641,6 +680,9 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self.pending_load_batches.clear()
+        self.pending_load_indices.clear()
+        self.completed_load_results.clear()
         self._release_pending_offloads()
 
     def _release_pending_offloads(self) -> None:
@@ -653,8 +695,18 @@ class UnifiedCacheLinkerWrapper:
 
     def release_request(self, rid: str) -> None:
         self.hit_markers.pop(rid, None)
+        index = self.pending_load_indices.get(rid)
+        if index is not None:
+            # Abort/retract is exceptional: it may free destinations before the
+            # batch result. Finish must stop ALL writes, including on failure.
+            # Do not reduce here: releases need not occur together across ranks.
+            if index not in self.completed_load_results:
+                self.completed_load_results[index] = (
+                    self.cache_linker.finish_layer_wise_loading(index)
+                )
+            self.private_load_indices.pop(rid, None)
         # A queued load targets slots the request owns and is about to free.
-        # A started one is finished by finish_loads before anything is freed.
+        # A started load was quiesced above, or finished on the legacy path.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
             self.inflight_load_rids.remove(rid)
             self.private_load_indices.pop(rid, None)
@@ -663,4 +715,7 @@ class UnifiedCacheLinkerWrapper:
         self.cache_linker.close()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
+        self.pending_load_batches.clear()
+        self.pending_load_indices.clear()
+        self.completed_load_results.clear()
         self._release_pending_offloads()

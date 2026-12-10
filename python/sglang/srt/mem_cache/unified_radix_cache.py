@@ -1634,7 +1634,9 @@ class UnifiedRadixCache(BasePrefixCache):
         super().free_kv_row(kv, ranges)
 
     def claim_kv_row(self, req: Req) -> bool:
-        if self.linker is not None and req.finished():
+        if self.linker is not None and (
+            req.finished() or self.linker.has_pending_load(req.rid)
+        ):
             self.linker.release_request(req.rid)
         # Retraction also enters here: retain its ticket until actual finish.
         if (
@@ -1661,6 +1663,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        if self.linker is not None and self.linker.has_pending_load(req.rid):
+            # Keep both restored and newly computed bytes private until the
+            # load verdict. checkpoint_kv_cache still advances prefix_len;
+            # the next chunk reads its prefix from the request's existing row.
+            return
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -1668,6 +1675,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
+        if self.linker is not None and self.linker.has_pending_load(req.rid):
+            return
         is_finished = req.finished()
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
@@ -5647,7 +5656,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Keep cache_protected_len unchanged so failed loads can be freed.
         return self.linker is None
 
-    def finish_external_linker_loads(self, reqs: list[Req]) -> list[Req]:
+    def finish_external_linker_loads(
+        self, reqs: list[Req], index: Optional[int] = None
+    ) -> list[Req]:
         """Wait for the external-linker loads of the batch that just ran and
         return the requests whose KV did not land, marked so their output is
         dropped and their KV never reaches the tree. Their slots are private
@@ -5655,7 +5666,7 @@ class UnifiedRadixCache(BasePrefixCache):
         them."""
         if self.linker is None:
             return []
-        failed_rids = set(self.linker.finish_loads())
+        failed_rids = set(self.linker.finish_loads(index))
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.schedule_batch import FINISH_ABORT
