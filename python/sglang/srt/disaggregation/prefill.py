@@ -118,6 +118,15 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
 logger = logging.getLogger(__name__)
+_SENDS_FENCED = 0  # chunk sends that carried a forward-stream event
+
+
+def _count_fenced_send(rid) -> None:
+    global _SENDS_FENCED
+    _SENDS_FENCED += 1
+    if _SENDS_FENCED == 1 or _SENDS_FENCED % 500 == 0:
+        logger.info("PD_SEND_FENCE sends_with_event=%d rid=%s", _SENDS_FENCED, rid)
+
 
 # H389: a host-index sender's DSA state pages take the same async copy as its KV pages;
 # the transfer worker waits on the send's indices_event before reading either.
@@ -2120,6 +2129,12 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        # The chunk's forward (and any KV load it waits on) may still be writing these
+        # pages: without overlap the scheduler does not wait for it before sending, and
+        # under PP the chunk's batch is still in flight. The transfer worker waits on
+        # this event before its read; the scheduler thread does not.
+        fence = self.device_module.Event()
+        fence.record(self.forward_stream)
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             raw_kv_indices = self.req_to_token_pool.req_to_token[
@@ -2145,6 +2160,9 @@ class SchedulerDisaggregationPrefillMixin:
             if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
                 continue
             send_state_indices = state_indices if segment_is_last else None
+            if sender._early_send_wait_event is None:
+                sender._early_send_wait_event = fence
+            _count_fenced_send(req.rid)
             if indices_event is not None:
                 sender.send(
                     page_indices,
