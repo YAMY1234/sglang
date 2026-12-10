@@ -34,6 +34,7 @@ def parse_args():
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--skew-alpha", type=float, default=0.85)
+    p.add_argument("--isolate-fc2", action="store_true", help="after normal smoke, compare each of 16 weighted BF16 route contributions separately")
     return p.parse_args()
 
 
@@ -235,33 +236,40 @@ def main():
         sf = sf.permute(0, 3, 2, 1, 4).reshape(perm, cols)
         return dict(e2p=e2p, data=data[e2p].clone(), sf=sf[e2p].clone())
 
-    def run_and_snapshot(enabled, values, out):
+    def run_and_snapshot(enabled, values, out, snapshot=True):
         if a4w4._f3ho_pending or a4w4._F3HO_STATE["declined"] is not None:
             raise RuntimeError("baseline toggle requires initialization already consumed and no decline")
         a4w4._f3ho = runner if enabled else None
-        if enabled:
-            adapter.fill_sentinel()
-        else:
-            a4w4._workspace.fc1.fill_(0x5A)
-            a4w4._workspace.fc1_sf.fill_(0x5A)
+        if snapshot:
+            if enabled:
+                adapter.fill_sentinel()
+            else:
+                a4w4._workspace.fc1.fill_(0x5A)
+                a4w4._workspace.fc1_sf.fill_(0x5A)
         before = a4w4._F3HO_STATE["calls"]
         a4w4.run(weights, *values, output=out)
         torch.cuda.synchronize()
         if a4w4._F3HO_STATE["calls"] != before + int(enabled):
             raise RuntimeError("actual public run dispatch counter did not match requested arm")
+        if not snapshot:
+            return None
         return adapter.fc1_snapshot(args.tokens) if enabled else served_snapshot()
 
-    def compare(out, ref, fc1, ref_fc1):
+    def output_error(out, ref, *, strict_bits=False):
         delta = (out.float() - ref.float()).abs()
-        mismatch = fc1["data"] != ref_fc1["data"]
-        scale_mismatch = fc1["sf"] != ref_fc1["sf"]
-        sentinel_rows = int((fc1["data"] == 0x5A).all(dim=1).sum())
         return dict(finite=bool(torch.isfinite(out).all()), ref_finite=bool(torch.isfinite(ref).all()),
-                    bitwise=bool(torch.equal(out, ref)), max_abs=float(delta.max()),
+                    bitwise=bool(torch.equal(out.view(torch.int16), ref.view(torch.int16))) if strict_bits else bool(torch.equal(out, ref)),
+                    max_abs=float(delta.max()),
                     max_rel=float((delta / ref.float().abs().clamp_min(1e-6)).max()),
                     max_rel_denom="abs(ref).clamp_min(1e-6)",
                     rel_l2=float(delta.norm() / ref.float().norm().clamp_min(1e-6)),
-                    max_token_rel_l2=float((delta.norm(dim=1) / ref.float().norm(dim=1).clamp_min(1e-6)).max()),
+                    max_token_rel_l2=float((delta.norm(dim=1) / ref.float().norm(dim=1).clamp_min(1e-6)).max()))
+
+    def compare(out, ref, fc1, ref_fc1):
+        mismatch = fc1["data"] != ref_fc1["data"]
+        scale_mismatch = fc1["sf"] != ref_fc1["sf"]
+        sentinel_rows = int((fc1["data"] == 0x5A).all(dim=1).sum())
+        return dict(**output_error(out, ref),
                     fc1_packed_bitwise=not bool(mismatch.any() or scale_mismatch.any()) and sentinel_rows == 0,
                     fc1_value_bytes_diff=int(mismatch.sum()), fc1_scale_bytes_diff=int(scale_mismatch.sum()),
                     fc1_value_rows_diff=int(mismatch.any(dim=1).sum()),
@@ -293,6 +301,45 @@ def main():
                             for metric in ("max_abs", "max_rel", "rel_l2", "max_token_rel_l2")}
                      for kind in ("A/A", "A/B")},
              final_output_criterion="report repeated A/A and A/B errors for noise-envelope adjudication; no extra tolerance substituted")
+        if args.isolate_fc2:
+            emit(part="fc2_isolation_method", columns=K, reps=args.reps,
+                 method="all route IDs retained; keep original weight in one top-k column and zero the other 15; unchanged public a4w4.run",
+                 observable="weighted BF16 contribution plus zero additions; raw FP32 MMA accumulator is not observed",
+                 bitwise_comparison="int16 views of BF16 outputs, including signed-zero bits",
+                 precedent="kern-moe3/bench/fc2r/kp_fc2r.py det routing, extended from column0 to all16 columns",
+                 acceptance="report strict bitwise failures separately; isolation findings do not change the normal smoke exit criterion")
+            isolated = []
+            for rep in range(args.reps):
+                for case, values in (jobs if rep % 2 == 0 else list(reversed(jobs))):
+                    x, ids, route_w = values
+                    one_column = torch.zeros_like(route_w)
+                    ref = torch.empty(args.tokens, H, device=device, dtype=torch.bfloat16)
+                    out = torch.empty_like(ref)
+                    for column in (range(K) if rep % 2 == 0 else reversed(range(K))):
+                        one_column.zero_()
+                        one_column[:, column] = route_w[:, column]
+                        selected = (x, ids, one_column)
+                        run_and_snapshot(False, selected, ref, snapshot=False)
+                        for enabled in ((False, True) if rep % 2 == 0 else (True, False)):
+                            run_and_snapshot(enabled, selected, out, snapshot=False)
+                            result = dict(rep=rep, case=case, column=column, tokens=args.tokens,
+                                          arm="flag_on" if enabled else "runtime_off",
+                                          comparison="A/B" if enabled else "A/A", **output_error(out, ref, strict_bits=True))
+                            result["strict_bitwise_failure"] = not result["bitwise"]
+                            isolated.append(result)
+                            emit(part="fc2_isolated", **result, runtime_calls=a4w4._F3HO_STATE["calls"])
+                    del ref, out, one_column
+            emit(part="fc2_isolation_summary", records=len(isolated), cases=cases, columns=K, reps=args.reps,
+                 all_finite=all(r["finite"] and r["ref_finite"] for r in isolated),
+                 all_bitwise=all(r["bitwise"] for r in isolated),
+                 strict_bitwise_failure_count=sum(r["strict_bitwise_failure"] for r in isolated),
+                 strict_bitwise_failure_report=[{k: r[k] for k in ("rep", "case", "column", "comparison", "max_abs", "max_rel")}
+                                                for r in isolated if r["strict_bitwise_failure"]],
+                 errors={kind: {metric: max(r[metric] for r in isolated if r["comparison"] == kind)
+                                for metric in ("max_abs", "max_rel", "rel_l2", "max_token_rel_l2")}
+                         for kind in ("A/A", "A/B")},
+                 raw_fp32_accumulator_checked=False,
+                 interpretation="observes each weighted BF16 contribution with zero additions; does not claim raw FP32 MMA equality or substitute for full-combine error reporting")
     finally:
         # The owned runner is no longer usable after its side stream is closed.
         a4w4._f3ho = None
