@@ -42,7 +42,7 @@ def parse_args():
     p.add_argument("--table-out", type=Path, help="save the base tactic table for a separate profiler process")
     p.add_argument("--arms", help="served or served,override; default includes override when supplied")
     p.add_argument("--variants", default="served", help="comma-separated variants.py set_variant names")
-    p.add_argument("--backends", default="served", help="served,trtllm,cutlass,dieloc")
+    p.add_argument("--backends", default="served", help="served,trtllm,cutlass,dieloc,bucket")
     p.add_argument("--autotune-backends", action="store_true")
     return p.parse_args()
 
@@ -419,7 +419,7 @@ def main():
         from flashinfer.autotuner import autotune
         T, case, x, ids, route_w, out = jobs[0]
         for name, mod in backend_modules.items():
-            if name == "dieloc":
+            if name in ("dieloc", "bucket"):
                 continue
             emit(part="backend_tune_start", backend=name, case=case)
             with autotune(tune_mode=True):

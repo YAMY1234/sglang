@@ -45,3 +45,5 @@ Acceptance is final output within the observed served A/A envelope, with
 max abs, max relative (denominator clamp1e-6), global relative L2 and max-token
 relative L2 reported. Speed alone does not authorize integration. The result
 file records rejected runs, code hashes, commands, source and claims held.
+
+`bucket` is an optional fourth structural arm: one input quantization and output zero, then sequential expert buckets with unchanged served FC1/FC2 kernels and tactics. The default is448 experts/bucket; `K31_MOE2_BUCKET_EXPERTS` can select224 or112. It does not retain the intermediate on chip. It exposes exact packed FC1 checks and must pass the same final-output A/A gate.
