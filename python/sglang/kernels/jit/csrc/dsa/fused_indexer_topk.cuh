@@ -29,6 +29,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cub/block/block_radix_sort.cuh>
 
 // FSTK_SERVING=1 builds only the layout and passes the prefill path runs.
 #ifndef FSTK_SERVING
@@ -78,6 +79,8 @@ enum Mode : int {
   kModeTau = 4,
   // Layout 5 only: kModeFilter whose sub-lists compact instead of overflowing (the repair pass).
   kModeFilterCompact = 5,
+  // Layout 5 main filter: lane-private full-FP32 candidate columns.
+  kModeFilterColumns = 6,
 };
 
 // Device counters of the fused path (uint64, read asynchronously by the host).
@@ -590,7 +593,8 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
     cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
 
     constexpr bool kCompact = (kMode == kModeFilterCompact);
-    constexpr bool kFilter = (kMode == kModeFilter) or kCompact;
+    constexpr bool kColumns = kMode == kModeFilterColumns;
+    constexpr bool kFilter = (kMode == kModeFilter) or kCompact or kColumns;
     constexpr bool kTau = (kMode == kModeTau);
     static_assert(not(kTau or kCompact) or Traits::kBase == 5, "kModeTau / kModeFilterCompact are layout 5 only");
     constexpr bool kWindowed = kFilter or kTau;
@@ -831,6 +835,14 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
         }
         if constexpr (kFilter)
           sub_list = params.cand_key + (static_cast<uint64_t>(out_row) * kNumSubLists5 + sub_idx) * params.cand_sub_cap;
+        if constexpr (kColumns) {
+          if (row >= valid_rows) win_len = 0;
+        }
+        // The final stripe holds one count per lane. Repair reuses the same buffer
+        // as an ordinary contiguous sub-list, with its full original capacity.
+        const uint32_t lane_cap = kColumns ? (params.cand_sub_cap - 32) / 32 : 0;
+        uint32_t lane_n = 0;
+        uint64_t* lane_dst = kColumns ? sub_list + lane_idx : nullptr;
         if constexpr (kTau) {
 #pragma unroll
           for (uint32_t j = 0; j < kTauKeep; ++j) top[j] = -cute::numeric_limits<float>::infinity();
@@ -850,6 +862,18 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
                 sub_list[pos] =
                     (static_cast<uint64_t>(ordered_key(result)) << 32) | static_cast<uint64_t>(~rel);
             }
+          }
+        };
+        const auto append_column = [&](const uint32_t kv_offset, const float result) {
+          const uint32_t rel = kv_offset - win_start;
+          const bool take = rel < win_len and result >= row_tau;
+          if (take) {
+            if (lane_n < lane_cap) {
+              *lane_dst = (static_cast<uint64_t>(ordered_key(result)) << 32) | static_cast<uint64_t>(~rel);
+              if (lane_n + 1 < lane_cap) lane_dst += 32;
+            }
+            // One past capacity is enough to request exhaustive repair.
+            lane_n += lane_n <= lane_cap;
           }
         };
         // kModeFilterCompact: appends one score per lane to the warp's sub-list if it can be in
@@ -942,6 +966,8 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
             const uint32_t kv_offset = kv_offset_base + h * UMMA_M;
             if constexpr (kCompact)
               append(kv_offset, results[h]);
+            else if constexpr (kColumns)
+              append_column(kv_offset, results[h]);
             else if constexpr (kFilter)
               append_plain(kv_offset, results[h]);
             if constexpr (kTau) keep_sample(kv_offset, results[h]);
@@ -949,6 +975,12 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
         }
 
         if constexpr (kFilter) {
+          if constexpr (kColumns) {
+            const uint32_t total = __reduce_add_sync(0xffffffffu, lane_n);
+            const bool overflow = __any_sync(0xffffffffu, lane_n > lane_cap);
+            if (row < valid_rows) sub_list[params.cand_sub_cap - 32 + lane_idx] = lane_n;
+            sub_n = overflow ? params.cand_sub_cap + 1 : total;
+          }
           if (lane_idx == 0 and row < valid_rows)
             params.cand_count[out_row * kNumSubLists5 + sub_idx] = static_cast<int32_t>(sub_n);
         }
@@ -1402,8 +1434,14 @@ CUTLASS_DEVICE void radix_pick_bin2(
   }
 }
 
+template <bool kColumns = false>
 __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Select2Params p) {
-  __shared__ __align__(16) uint64_t keys[kSel2Keys];
+  using OutputSort = cub::BlockRadixSort<uint32_t, kSel2Threads, 16>;
+  // Candidate caching and final output ordering have disjoint lifetimes.
+  __shared__ union PhaseStorage {
+    uint64_t keys[kSel2Keys];
+    typename OutputSort::TempStorage sort;
+  } phase;
   __shared__ uint32_t hist[2][256];
   __shared__ uint32_t s_bin, s_above, s_cnt;
   __shared__ uint64_t s_or[kSel2Subs], s_and[kSel2Subs];
@@ -1453,24 +1491,39 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
   }
   const uint64_t* my_src =
       p.cand_key + (static_cast<uint64_t>(row) * kSel2Subs + warp) * static_cast<uint64_t>(p.cand_sub_cap);
-  uint64_t* const skeys = keys;  // the lambdas below use this pointer, not the __shared__ array
-  const auto key_at = [&](uint32_t j) -> uint64_t { return in_smem ? skeys[my_off + j] : my_src[j]; };
+  uint32_t lane_c = 0, lane_off = 0;
+  uint32_t my_extent = my_c;
+  if constexpr (kColumns) {
+    lane_c = static_cast<uint32_t>(my_src[p.cand_sub_cap - 32 + lane]);
+    uint32_t incl = lane_c;
+#pragma unroll
+    for (uint32_t o = 1; o < 32; o <<= 1) {
+      const uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+      if (lane >= o) incl += v;
+    }
+    lane_off = incl - lane_c;
+    my_extent = __reduce_max_sync(0xffffffffu, lane_c) * 32;
+  }
+  uint64_t* const skeys = phase.keys;
+  const auto valid_at = [&](uint32_t j) { return kColumns ? j / 32 < lane_c : j < my_c; };
+  const auto shared_index = [&](uint32_t j) { return my_off + (kColumns ? lane_off + j / 32 : j); };
+  const auto key_at = [&](uint32_t j) -> uint64_t { return in_smem ? skeys[shared_index(j)] : my_src[j]; };
 
   // Gather: kSel2Batch loads in flight per lane, then the shared-memory stores and the OR / AND of the keys.
   uint64_t k_or = 0, k_and = ~0ull;
 #pragma unroll 1
-  for (uint32_t base = 0; base < my_c; base += 32 * kSel2Batch) {
+  for (uint32_t base = 0; base < my_extent; base += 32 * kSel2Batch) {
     uint64_t v[kSel2Batch];
 #pragma unroll
     for (uint32_t b = 0; b < kSel2Batch; ++b) {
       const uint32_t j = base + b * 32 + lane;
-      v[b] = j < my_c ? my_src[j] : 0ull;
+      v[b] = valid_at(j) ? my_src[j] : 0ull;
     }
 #pragma unroll
     for (uint32_t b = 0; b < kSel2Batch; ++b) {
       const uint32_t j = base + b * 32 + lane;
-      if (j < my_c) {
-        if (in_smem) skeys[my_off + j] = v[b];
+      if (valid_at(j)) {
+        if (in_smem) skeys[shared_index(j)] = v[b];
         k_or |= v[b];
         k_and &= v[b];
       }
@@ -1501,7 +1554,7 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
   uint64_t prefix = 0, prefix_mask = 0;
   uint32_t remaining = p.topk;
   uint32_t buf = 0;
-  const uint32_t my_rounds = (my_c + 31) / 32;  // warp-uniform
+  const uint32_t my_rounds = (my_extent + 31) / 32;  // warp-uniform, including private columns
 #pragma unroll 1
   for (int hi = top; hi >= 0; hi -= 8) {
     const int shift = max(hi - 7, 0);
@@ -1514,8 +1567,8 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
 #pragma unroll 4
     for (uint32_t r = 0; r < my_rounds; ++r) {
       const uint32_t j = r * 32 + lane;
-      const uint64_t k = j < my_c ? key_at(j) : 0ull;
-      warp_hist_add(h, j < my_c and (k & prefix_mask) == prefix, static_cast<uint32_t>((k >> shift) & dmask));
+      const uint64_t k = valid_at(j) ? key_at(j) : 0ull;
+      warp_hist_add(h, valid_at(j) and (k & prefix_mask) == prefix, static_cast<uint32_t>((k >> shift) & dmask));
     }
     __syncthreads();  // histogram complete
     if (warp == 0) radix_pick_bin2<256>(h, remaining, &s_bin, &s_above, &s_cnt);
@@ -1536,7 +1589,7 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
 #pragma unroll 4
   for (uint32_t r = 0; r < my_rounds; ++r) {
     const uint32_t j = r * 32 + lane;
-    const bool take = j < my_c and takes(key_at(j));
+    const bool take = valid_at(j) and takes(key_at(j));
     cnt += __popc(__ballot_sync(0xffffffffu, take));
   }
   if (lane == 0) s_take[warp] = cnt;
@@ -1545,25 +1598,46 @@ __global__ __launch_bounds__(kSel2Threads, 6) void fstk_select2_kernel(const Sel
 #pragma unroll
   for (uint32_t w = 0; w < kSel2Subs; ++w) pos += w < warp ? s_take[w] : 0u;
 #pragma unroll 1
-  for (uint32_t base = 0; base < my_c; base += 32 * kSel2Batch) {
+  for (uint32_t base = 0; base < my_extent; base += 32 * kSel2Batch) {
     uint32_t idx[kSel2Batch], wpos[kSel2Batch];
     bool tk[kSel2Batch];
 #pragma unroll
     for (uint32_t b = 0; b < kSel2Batch; ++b) {
       const uint32_t j = base + b * 32 + lane;
-      const uint64_t k = j < my_c ? key_at(j) : 0ull;
-      tk[b] = j < my_c and takes(k);
+      const uint64_t k = valid_at(j) ? key_at(j) : 0ull;
+      tk[b] = valid_at(j) and takes(k);
       const uint32_t m = __ballot_sync(0xffffffffu, tk[b]);
       wpos[b] = pos + __popc(m & ((1u << lane) - 1u));
       pos += __popc(m);
       idx[b] = ~static_cast<uint32_t>(k);
     }
-    int32_t pg[kSel2Batch];
+    if constexpr (kColumns) {
 #pragma unroll
-    for (uint32_t b = 0; b < kSel2Batch; ++b) pg[b] = tk[b] ? table[idx[b] >> p.page_bits] : 0;
+      for (uint32_t b = 0; b < kSel2Batch; ++b)
+        if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = static_cast<int32_t>((warp << 30) | idx[b]);
+    } else {
+      int32_t pg[kSel2Batch];
 #pragma unroll
-    for (uint32_t b = 0; b < kSel2Batch; ++b)
-      if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = (pg[b] << p.page_bits) | static_cast<int32_t>(idx[b] & page_mask);
+      for (uint32_t b = 0; b < kSel2Batch; ++b) pg[b] = tk[b] ? table[idx[b] >> p.page_bits] : 0;
+#pragma unroll
+      for (uint32_t b = 0; b < kSel2Batch; ++b)
+        if (tk[b] and wpos[b] < p.topk) out[wpos[b]] = (pg[b] << p.page_bits) | static_cast<int32_t>(idx[b] & page_mask);
+    }
+  }
+  if constexpr (kColumns) {
+    // Restore the served main selector's (warp, ascending window column) order.
+    // The temporary ids use the existing output buffer; map physical slots last.
+    __syncthreads();
+    uint32_t ids[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) ids[i] = static_cast<uint32_t>(out[tx * 16 + i]);
+    __syncthreads();
+    OutputSort(phase.sort).Sort(ids);
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint32_t idx = ids[i] & 0x3fffffffu;
+      out[tx * 16 + i] = (table[idx >> p.page_bits] << p.page_bits) | static_cast<int32_t>(idx & page_mask);
+    }
   }
 }
 
@@ -1590,6 +1664,7 @@ struct RepairParams {
   uint32_t rows;
   uint32_t num_sub;
   uint32_t cand_sub_cap;
+  bool force_all;  // lane overflow does not prove that the row has topk candidates
 };
 
 constexpr uint32_t kRepairThreads = 256;
@@ -1620,7 +1695,7 @@ __global__ __launch_bounds__(kRepairThreads) void fstk_repair_prep_kernel(const 
         for (uint32_t w = 0; w < p.num_sub; ++w) p.cand_count[src * p.num_sub + w] = 0;
         p.ks_c[i] = p.ks[src];
         p.ke_c[i] = p.ke[src];
-        p.tau_c[i] = overflow ? p.tau[src] : -cute::numeric_limits<float>::infinity();
+        p.tau_c[i] = overflow and not p.force_all ? p.tau[src] : -cute::numeric_limits<float>::infinity();
       }
     } else if (tx == 0) {
       const int32_t start = p.ks[p.fallback[n - 1]];
@@ -1728,7 +1803,7 @@ inline void score_impl(
     params.logits_stride = static_cast<uint32_t>(logits.stride(0));
   }
   if constexpr (kMode == kModeNoStore) params.sink = static_cast<float*>(logits.data_ptr());
-  if constexpr (kMode == kModeFilter or kMode == kModeFilterCompact) {
+  if constexpr (kMode == kModeFilter or kMode == kModeFilterCompact or kMode == kModeFilterColumns) {
     constexpr uint32_t kSub = Traits::kBase == 5 ? kNumSubLists5 : kNumMathWarps;
     params.tau = static_cast<const float*>(tau.data_ptr());
     RuntimeCheck(cand_key.size(1) == kSub and cand_count.size(1) == kSub,
@@ -1739,6 +1814,8 @@ inline void score_impl(
     params.topk = static_cast<uint32_t>(x.topk);
     if constexpr (Traits::kBase == 5)
       RuntimeCheck(x.topk > 0 and params.cand_sub_cap >= params.topk + 64, "fstk: layout 5 needs sub_cap >= topk + 64");
+    if constexpr (kMode == kModeFilterColumns)
+      RuntimeCheck(x.topk == 2048 and num_kv < (1u << 30), "fstk: columns need topk=2048 and num_kv < 2^30");
   }
   if constexpr (kMode == kModeTau) {
     RuntimeCheck(x.tau_out.size(0) == num_q and x.lengths.size(0) == num_q, "fstk: tau mode needs tau_out and lengths");
@@ -1795,9 +1872,11 @@ inline void score_dispatch(
 #if FSTK_SERVING
   // The serving build instantiates only the threshold, filter and repair passes.
   sglang::host::RuntimeCheck(
-      mode == kModeTau or mode == kModeFilter or mode == kModeFilterCompact, "fstk serving: bad mode ", mode);
+      mode == kModeTau or mode == kModeFilter or mode == kModeFilterCompact or mode == kModeFilterColumns,
+      "fstk serving: bad mode ", mode);
   if (mode == kModeTau) return FSTK_SCORE(kModeTau, false);
   if (mode == kModeFilterCompact) return FSTK_SCORE(kModeFilterCompact, false);
+  if (mode == kModeFilterColumns) return FSTK_SCORE(kModeFilterColumns, false);
   return FSTK_SCORE(kModeFilter, false);
 #else
   switch (mode) {
@@ -1816,6 +1895,9 @@ inline void score_dispatch(
     case kModeFilterCompact:
       if constexpr (LayoutTraits<kLayout>::kBase == 5) return FSTK_SCORE(kModeFilterCompact, false);
       [[fallthrough]];
+    case kModeFilterColumns:
+      if constexpr (LayoutTraits<kLayout>::kBase == 5) return FSTK_SCORE(kModeFilterColumns, false);
+      [[fallthrough]];
     default:
       sglang::host::RuntimeCheck(false, "fstk: bad mode ", mode, " for layout ", kLayout);
   }
@@ -1824,7 +1906,8 @@ inline void score_dispatch(
 }
 
 struct FusedIndexerTopK {
-  // mode: 0 logits, 1 no-epilogue, 2 no-store, 3 filter, 4 tau, 5 compacting filter (4, 5: layout 5);
+  // mode: 0 logits, 1 no-epilogue, 2 no-store, 3 filter, 4 tau, 5 compacting filter, 6 lane columns
+  // (4, 5, 6: layout 5);
   // reuse_kv only with
   // mode 1 (calibration). layout: see LayoutTraits; alu_heads: 0 or 16 (dg_reduce).
   static void score(
@@ -1977,7 +2060,46 @@ struct FusedIndexerTopK {
     p.page_bits = static_cast<uint32_t>(__builtin_ctzll(static_cast<unsigned long long>(page_size)));
     const int64_t rows = out.size(0);
     if (rows == 0) return;
-    LaunchKernel(static_cast<uint32_t>(rows), kSel2Threads, out.device())(fstk_select2_kernel, p);
+    LaunchKernel(static_cast<uint32_t>(rows), kSel2Threads, out.device())(fstk_select2_kernel<false>, p);
+  }
+
+  // Full-FP32 lane columns, with the served main output order restored before page mapping.
+  static void select2_columns(
+      tvm::ffi::TensorView cand_key,
+      tvm::ffi::TensorView cand_count,
+      tvm::ffi::TensorView lengths,
+      tvm::ffi::TensorView row_to_batch,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView out,
+      tvm::ffi::TensorView fallback,
+      tvm::ffi::TensorView num_fallback,
+      tvm::ffi::TensorView stats,
+      int64_t page_size,
+      int64_t mutant) {
+    using namespace sglang::host;
+    Select2Params p{};
+    p.cand_key = static_cast<const uint64_t*>(cand_key.data_ptr());
+    p.cand_count = static_cast<const int32_t*>(cand_count.data_ptr());
+    p.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+    p.row_to_batch = static_cast<const int32_t*>(row_to_batch.data_ptr());
+    p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
+    p.out = static_cast<int32_t*>(out.data_ptr());
+    p.fallback = opt_ptr<int32_t>(fallback);
+    p.num_fallback = opt_ptr<int32_t>(num_fallback);
+    p.stats = opt_ptr<unsigned long long>(stats);
+    p.page_table_stride = page_table.stride(0);
+    p.topk = static_cast<uint32_t>(out.size(1));
+    p.cand_sub_cap = static_cast<uint32_t>(cand_key.size(2));
+    p.mutant = static_cast<uint32_t>(mutant);
+    RuntimeCheck(p.topk == 2048 and mutant == 0, "fstk: column selector needs topk=2048 and mutant=0");
+    RuntimeCheck(cand_key.size(1) == kSel2Subs and cand_count.size(1) == kSel2Subs, "fstk: select2 needs 4 sub-lists");
+    RuntimeCheck(cand_count.stride(0) == kSel2Subs and out.stride(0) == out.size(1), "fstk: select2 needs contiguous rows");
+    RuntimeCheck((p.fallback == nullptr) == (p.num_fallback == nullptr), "fstk: fallback needs num_fallback");
+    RuntimeCheck(page_size > 0 and (page_size & (page_size - 1)) == 0, "fstk: page_size must be a power of two");
+    p.page_bits = static_cast<uint32_t>(__builtin_ctzll(static_cast<unsigned long long>(page_size)));
+    const int64_t rows = out.size(0);
+    if (rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(rows), kSel2Threads, out.device())(fstk_select2_kernel<true>, p);
   }
 
   static void repair_prep(
@@ -1999,6 +2121,52 @@ struct FusedIndexerTopK {
       int64_t num_ctas) {
     using namespace sglang::host;
     RepairParams p{};
+    p.fallback = static_cast<const int32_t*>(fallback.data_ptr());
+    p.num_fallback = static_cast<const int32_t*>(num_fallback.data_ptr());
+    p.q = static_cast<const uint4*>(q.data_ptr());
+    p.q_c = static_cast<uint4*>(q_c.data_ptr());
+    p.w = static_cast<const float*>(weights.data_ptr());
+    p.w_c = static_cast<float*>(w_c.data_ptr());
+    p.w_stride = static_cast<uint32_t>(weights.stride(0));
+    p.ks = static_cast<const int32_t*>(ks.data_ptr());
+    p.ke = static_cast<const int32_t*>(ke.data_ptr());
+    p.ks_c = static_cast<int32_t*>(ks_c.data_ptr());
+    p.ke_c = static_cast<int32_t*>(ke_c.data_ptr());
+    p.tau = static_cast<const float*>(tau.data_ptr());
+    p.tau_c = static_cast<float*>(tau_c.data_ptr());
+    p.cand_count = static_cast<int32_t*>(cand_count.data_ptr());
+    p.cand_sub_cap = static_cast<uint32_t>(cand_sub_cap);
+    p.stats = opt_ptr<unsigned long long>(stats);
+    p.rows = static_cast<uint32_t>(q.size(0));
+    p.num_sub = static_cast<uint32_t>(cand_count.size(1));
+    RuntimeCheck(q.size(1) * q.size(2) == 256 * 16 and q.stride(0) == 256 * 16, "fstk: q rows must be 4096 contiguous bytes");
+    RuntimeCheck(q_c.size(0) >= q.size(0) and ks_c.size(0) >= q.size(0), "fstk: compact buffers too small");
+    if (p.rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(std::min<int64_t>(num_ctas, p.rows)), kRepairThreads, q.device())(
+        fstk_repair_prep_kernel, p);
+  }
+
+  // A single private lane can overflow before the row holds topk keys: rescore every fallback row.
+  static void repair_prep_columns(
+      tvm::ffi::TensorView fallback,
+      tvm::ffi::TensorView num_fallback,
+      tvm::ffi::TensorView q,
+      tvm::ffi::TensorView weights,
+      tvm::ffi::TensorView ks,
+      tvm::ffi::TensorView ke,
+      tvm::ffi::TensorView q_c,
+      tvm::ffi::TensorView w_c,
+      tvm::ffi::TensorView ks_c,
+      tvm::ffi::TensorView ke_c,
+      tvm::ffi::TensorView tau,
+      tvm::ffi::TensorView tau_c,
+      tvm::ffi::TensorView cand_count,
+      tvm::ffi::TensorView stats,
+      int64_t cand_sub_cap,
+      int64_t num_ctas) {
+    using namespace sglang::host;
+    RepairParams p{};
+    p.force_all = true;
     p.fallback = static_cast<const int32_t*>(fallback.data_ptr());
     p.num_fallback = static_cast<const int32_t*>(num_fallback.data_ptr());
     p.q = static_cast<const uint4*>(q.data_ptr());

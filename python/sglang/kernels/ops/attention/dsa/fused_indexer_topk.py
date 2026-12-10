@@ -25,6 +25,7 @@ from sglang.kernels.jit.utils import cache_once, cuda_stubs_dir, load_jit
 logger = logging.getLogger(__name__)
 
 MODE_LOGITS, MODE_NO_EPI, MODE_NO_STORE, MODE_FILTER, MODE_TAU, MODE_FILTER_COMPACT = 0, 1, 2, 3, 4, 5
+MODE_FILTER_COLUMNS = 6
 # layout -> (rows per q-block, keys per split); see LayoutTraits in the kernel.
 LAYOUTS = {0: (4, 256), 1: (4, 256), 2: (8, 128), 3: (4, 256), 4: (8, 128), 5: (4, 256)}
 DEFAULT_LAYOUT = 5  # measured fastest for the filter pass (VR, 11-20)
@@ -76,20 +77,24 @@ def _deep_gemm_include() -> tuple[str, bool]:
 
 
 @cache_once
-def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
+def _jit_module(cuh_path: Optional[str] = None, serving: bool = False, columns: bool = False):
     """serving builds only what the prefill path runs (DEFAULT_LAYOUT, threshold and filter)."""
     dg_root, dg_legacy = _deep_gemm_include()
     return load_jit(
         "dsa_fused_indexer_topk",
         int(dg_legacy),
         int(serving),
+        int(columns),
         cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
         cuda_wrappers=[
             ("score", "fstk::FusedIndexerTopK::score"),
             ("select", "fstk::FusedIndexerTopK::select"),
             ("select2", "fstk::FusedIndexerTopK::select2"),
             ("repair_prep", "fstk::FusedIndexerTopK::repair_prep"),
-        ],
+        ] + ([
+            ("select2_columns", "fstk::FusedIndexerTopK::select2_columns"),
+            ("repair_prep_columns", "fstk::FusedIndexerTopK::repair_prep_columns"),
+        ] if columns else []),
         # DeepGEMM's own JIT flags; no fast-math, the bitwise contract depends on it.
         extra_cuda_cflags=[
             "--expt-relaxed-constexpr",
@@ -99,6 +104,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False):
             f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
             f"-DFSTK_SERVING={int(serving)}",
             f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
+            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}",
         ],
         extra_include_paths=[dg_root],
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
@@ -155,12 +161,13 @@ def score(
     num_ctas: Optional[int] = None,
     cuh_path: Optional[str] = None,
     serving: bool = False,
+    column_support: bool = False,
 ) -> None:
     dev = q_fp8.device
     if num_ctas is None:
         num_ctas = _num_sms(dev)
     i32 = _empty(dev, torch.int32)
-    _jit_module(cuh_path, serving).score(
+    _jit_module(cuh_path, serving, column_support or mode == MODE_FILTER_COLUMNS).score(
         q_fp8,
         kv_fp8,
         kv_scale,
@@ -264,6 +271,7 @@ def fused_indexer_topk(
     cuh_path: Optional[str] = None,
     serving: bool = False,
     select2: Optional[bool] = None,
+    columns: bool = True,
 ) -> FusedTopKResult:
     """Exact top-k of every packed row, written to ``out``; no host sync.
 
@@ -271,7 +279,9 @@ def fused_indexer_topk(
     holds every scratch buffer, so a call allocates nothing large. ``stats``: optional
     [NUM_STATS] int64 device counters. ``lpt``: visit q-blocks longest span first (else in
     order; the kernel deals them out snake-wise either way). ``sample_stride`` / ``rank`` None: the
-    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: the K31PF_FSTK_SEL2 word."""
+    K31PF_FSTK_TAU word, else 16 / 192. ``select2`` None: the K31PF_FSTK_SEL2 word.
+    ``columns`` uses private candidate columns for select2, topk=2048 and num_kv<2^30;
+    its selector restores the served main output order. False keeps contiguous lists."""
     tau_sr = K31PF_TAU if K31PF_TAU is not None else (16, 192)
     sample_stride = tau_sr[0] if sample_stride is None else sample_stride
     rank = tau_sr[1] if rank is None else rank
@@ -283,8 +293,10 @@ def fused_indexer_topk(
     sub_cap = _sub_cap(cand_cap)
     # Rows this short keep every score: at most keep_all / SUB_LISTS per sub-list.
     keep_all = cand_cap // 2 if keep_all is None else keep_all
-    jit = _jit_module(cuh_path, serving)
-    common = dict(layout=DEFAULT_LAYOUT, cuh_path=cuh_path, serving=serving, stats=stats, topk=topk)
+    use_columns = columns and select2 and topk == 2048 and num_kv < (1 << 30)
+    jit = _jit_module(cuh_path, serving, use_columns)
+    common = dict(layout=DEFAULT_LAYOUT, cuh_path=cuh_path, serving=serving, stats=stats, topk=topk,
+                  column_support=use_columns)
     i32, i64 = _empty(dev, torch.int32), _empty(dev, torch.int64)
     st = stats if stats is not None else i64
     sms = _num_sms(dev)
@@ -314,7 +326,8 @@ def fused_indexer_topk(
     cand_count = counts[: rows * SUB_LISTS].view(rows, SUB_LISTS)
     num_repair = counts[rows * SUB_LISTS:]
     score(
-        q_fp8, kv_fp8, kv_scale, weights, ks, ke, mode=MODE_FILTER, order=order,
+        q_fp8, kv_fp8, kv_scale, weights, ks, ke,
+        mode=MODE_FILTER_COLUMNS if use_columns else MODE_FILTER, order=order,
         tau=tau, cand_key=cand_key, cand_count=cand_count, **common,
     )
     # The select kernel writes rows of exactly topk entries.
@@ -323,7 +336,8 @@ def fused_indexer_topk(
         dst = torch.empty(rows, topk, device=dev, dtype=torch.int32)
     repair_rows = ws.take((rows,), torch.int32, dev)
     if select2:
-        jit.select2(cand_key, cand_count, lengths, row_to_batch, page_table, dst, repair_rows, num_repair, st,
+        main_select = jit.select2_columns if use_columns else jit.select2
+        main_select(cand_key, cand_count, lengths, row_to_batch, page_table, dst, repair_rows, num_repair, st,
                     page_size, 0)
     else:
         jit.select(cand_key, cand_count, lengths, row_to_batch, page_table, dst,
@@ -336,8 +350,9 @@ def fused_indexer_topk(
     ks_c = ws.take((rows,), torch.int32, dev)
     ke_c = ws.take((rows,), torch.int32, dev)
     tau_c = ws.take((rows,), torch.float32, dev)
-    jit.repair_prep(repair_rows, num_repair, q_fp8, weights, ks, ke, q_c, w_c, ks_c, ke_c, tau, tau_c,
-                    cand_count, st, sub_cap, 4 * sms)
+    repair_prep = jit.repair_prep_columns if use_columns else jit.repair_prep
+    repair_prep(repair_rows, num_repair, q_fp8, weights, ks, ke, q_c, w_c, ks_c, ke_c, tau, tau_c,
+                cand_count, st, sub_cap, 4 * sms)
     score(
         q_c, kv_fp8, kv_scale, w_c, ks_c, ke_c, mode=MODE_FILTER_COMPACT, tau=tau_c,
         cand_key=cand_key, cand_count=cand_count, row_map=repair_rows, num_rows=num_repair, **common,
