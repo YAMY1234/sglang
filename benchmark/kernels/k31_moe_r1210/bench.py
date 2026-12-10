@@ -46,6 +46,7 @@ def parse_args():
     p.add_argument("--arms", help="served or served,override; default includes override when supplied")
     p.add_argument("--variants", default="served", help="comma-separated variants.py set_variant names")
     p.add_argument("--with-f3ho", action="store_true", help="append existing F3ho runner arm; requires eligible 12288..16384 tokens")
+    p.add_argument("--f3ho-b-sm-counts", default="", help="additional F3ho B-group grid budgets, e.g. 96,128,176; requires --with-f3ho")
     p.add_argument("--select-arms", help="filter tactic/variant cross-product by exact final comma-separated arm names")
     return p.parse_args()
 
@@ -73,6 +74,11 @@ def main():
         raise ValueError("--skip-tune requires --tactic-index")
     if args.with_f3ho and (min(tokens) < 12288 or max_tokens > 16384 or args.skip_tune):
         raise ValueError("--with-f3ho requires every token count and --max-tokens in 12288..16384, with a served tactic table")
+    f3ho_b_sm_counts = [int(v) for v in args.f3ho_b_sm_counts.split(",")] if args.f3ho_b_sm_counts else []
+    if f3ho_b_sm_counts and not args.with_f3ho:
+        raise ValueError("--f3ho-b-sm-counts requires --with-f3ho")
+    if len(set(f3ho_b_sm_counts)) != len(f3ho_b_sm_counts) or any(v <= 0 or v % 2 for v in f3ho_b_sm_counts):
+        raise ValueError("--f3ho-b-sm-counts requires distinct positive even integers")
 
     # The requested baseline is the ordinary served A4W4 path. Refuse a conflicting
     # inherited configuration instead of silently measuring a different runner.
@@ -238,10 +244,12 @@ def main():
         raise ValueError("non-served variants require variants.py beside bench.py")
     run_arms = [(a, v, a if v == "served" else (v if a == "served" else f"{a}:{v}"))
                 for a in arms for v in variant_names]
+    f3ho_specs = {}
     if args.with_f3ho:
-        # F3ho owns its fixed B/S tactics; it is one arm, not a cross-product
+        # F3ho owns its fixed B/S tactics; split arms are not a cross-product
         # with ordinary table or scheduler variants.
-        run_arms.append((base_name, "served", "f3ho"))
+        f3ho_specs = {"f3ho": None, **{f"f3ho_b{n}": n for n in f3ho_b_sm_counts}}
+        run_arms.extend((base_name, "served", name) for name in f3ho_specs)
     if args.select_arms is not None:
         selected = args.select_arms.split(",")
         if not selected or any(not name for name in selected):
@@ -254,17 +262,22 @@ def main():
         if not run_arms:
             raise ValueError("--select-arms selected no arms")
     emit(part="selected_arms", arms=[name for _, _, name in run_arms])
-    f3ho_arm = None
-    if any(name == "f3ho" for _, _, name in run_arms):
+    f3ho_arms = {}
+    if any(name in f3ho_specs for _, _, name in run_arms):
         f3ho_path = Path(__file__).with_name("f3ho_arm.py")
         spec = importlib.util.spec_from_file_location("k31_moe_r1210_f3ho_arm", f3ho_path)
         f3ho_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(f3ho_module)
         a4w4._table = base_table
         set_variant("served")
-        f3ho_arm = f3ho_module.build(weights, K, max_tokens, a4w4._workspace)
-        emit(part="f3ho", adapter_file=str(f3ho_path), adapter_sha256=sha256(f3ho_path),
-             **f3ho_arm.describe())
+        for _, _, name in run_arms:
+            if name in f3ho_specs:
+                f3ho_arms[name] = f3ho_module.build(
+                    weights, K, max_tokens, a4w4._workspace,
+                    b_sm_count=f3ho_specs[name], arm_name=name,
+                )
+                emit(part="f3ho", adapter_file=str(f3ho_path), adapter_sha256=sha256(f3ho_path),
+                     **f3ho_arms[name].describe())
 
     router = None
     router_bias = None
@@ -511,7 +524,7 @@ def main():
             for tactic_arm, variant, arm in ordered_arms:
                 a4w4._table = tables[tactic_arm]
                 set_variant(variant)
-                expert_runner = f3ho_arm if arm == "f3ho" else None
+                expert_runner = f3ho_arms.get(arm)
 
                 def fn():
                     return call_path(x, ids, route_w, out, router_logits, expert_runner)
@@ -562,8 +575,8 @@ def main():
                          pp_stage_12_layers_ms_estimate=12 * statistics.median(values))
     a4w4._table = base_table
     set_variant("served")
-    if f3ho_arm is not None:
-        f3ho_arm.close()
+    for expert_runner in f3ho_arms.values():
+        expert_runner.close()
     emit(part="done", mode=args.mode)
     log.close()
     nv.nvmlShutdown()

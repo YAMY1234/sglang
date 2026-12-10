@@ -1,8 +1,10 @@
 """Bench-only adapter for the existing, default-off K3.1 F3ho runner.
 
-Build only after served ``ensure_tuned`` and workspace allocation. This module
-does not change environment variables, a4w4 globals, tactic tables, or runtime
-code. bench.py enables this separate arm only with explicit --with-f3ho.
+Build only after served ``ensure_tuned`` and workspace allocation. Explicit
+split arms temporarily override K31PF_F3HO_BSMS during serial construction and
+restore it immediately, including on failure. This module does not change
+a4w4 globals, tactic tables, or runtime code. bench.py enables these separate
+arms only with explicit --with-f3ho.
 
 Example integration, after restoring the ordinary ``served`` variant::
 
@@ -25,18 +27,43 @@ historically validated helpers, not a new correctness result for this adapter.
 
 import hashlib
 import os
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def _temporary_b_sm_count(count):
+    """Select an existing constructor option without leaving process state."""
+    key = "K31PF_F3HO_BSMS"
+    previous = os.environ.get(key)
+    if count is None:
+        yield previous
+        return
+    if not isinstance(count, int) or count <= 0 or count % 2:
+        raise ValueError("F3ho B-group count must be a positive even integer")
+    try:
+        os.environ[key] = str(count)
+        yield str(count)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 class F3hoArm:
     """Own one runner; use serially with the served path and its workspace."""
 
-    def __init__(self, model_weights, runner, a4w4_module, f3ho_module, served_workspace):
+    def __init__(self, model_weights, runner, a4w4_module, f3ho_module, served_workspace,
+                 arm_name="f3ho", b_sms_env=None, b_sm_count_override=None):
         self.model_weights = model_weights
         self.runner = runner
         self.a4w4 = a4w4_module
         self.f3ho = f3ho_module
         self.served_workspace = served_workspace
+        self.arm_name = arm_name
+        self.b_sms_env = b_sms_env
+        self.b_sm_count_override = b_sm_count_override
 
     def run(self, x, ids, weights, out):
         """Run token quantization, hybrid sort/scatter, both FCs and combine.
@@ -111,12 +138,13 @@ class F3hoArm:
             "fi072_gather_act_fusion.py", "fi072_rubin_gather_swiglu_fusion.py", "fi072_finalize_fusion.py"
         ))
         return dict(
-            arm="f3ho", integration="direct existing runner; runtime env/global dispatch unchanged",
+            arm=self.arm_name, integration="direct existing runner; runtime env/global dispatch unchanged",
             min_tokens=runner.min_rows, max_tokens=runner.max_rows,
             experts=runner.num_experts, hidden=runner.hidden, intermediate=runner.inter, top_k=runner.top_k,
             b_clusters=runner.b_clusters, s_clusters=runner.s_clusters,
             alt_b_clusters=runner.alt_b_clusters, alt_s_clusters=runner.alt_s_clusters,
-            b_sms_env=os.environ.get("K31PF_F3HO_BSMS"),
+            b_sms_env=self.b_sms_env, b_sm_count_override=self.b_sm_count_override,
+            grid_budget_note="B uses two CTAs per cluster; S uses one; these are grid budgets, not SM affinity",
             b_gemm=self.f3ho._B_GEMM, s_gemm=self.f3ho._S_GEMM,
             own_buffer_bytes=b.nbytes_own, hybrid_rows=b.rows, s_offset=b.s_offset,
             fc1_shares_served=b.fc1.data_ptr() == self.served_workspace.fc1.data_ptr(),
@@ -132,12 +160,16 @@ class F3hoArm:
         self.runner.close()
 
 
-def build(weights, topk, maxT, servedworkspace):
+def build(weights, topk, maxT, servedworkspace, *, b_sm_count=None, arm_name="f3ho"):
     """Build an isolated existing runner after ordinary served tuning.
 
     Requires the served FlashInfer 0.7.2 file hashes and SM107, as checked by
     f3ho.unsupported_reason. Honors an explicitly supplied K31PF_F3HO_BSMS
-    without changing it; otherwise the original 150-B-SM split is used.
+    without changing it; otherwise the original 150-B-SM split is used. An
+    explicit b_sm_count overrides that variable only while the existing
+    constructor runs. Both vendored FC cache keys include max_active_clusters,
+    so runners with different grid budgets have distinct compiled entries.
+    Construct and run benchmark arms serially; this is not a concurrent API.
     """
     from sglang.srt.layers.moe.k31_vendor import f3ho
     from sglang.srt.layers.moe.moe_runner import cutedsl_a4w4_prefill as a4w4
@@ -150,10 +182,12 @@ def build(weights, topk, maxT, servedworkspace):
     reason = f3ho.unsupported_reason(weights.w13.device)
     if reason is not None:
         raise RuntimeError(f"F3ho unsupported: {reason}")
-    runner = f3ho.build(
-        num_experts=weights.num_experts, hidden=weights.hidden, inter=weights.inter,
-        top_k=topk, min_rows=minT, max_rows=maxT,
-        fc1_sf_cols=a4w4._fc1_sf_cols(weights.inter), device=weights.w13.device,
-        served_fc1=servedworkspace.fc1, served_fc1_sf=servedworkspace.fc1_sf,
-    )
-    return F3hoArm(weights, runner, a4w4, f3ho, servedworkspace)
+    with _temporary_b_sm_count(b_sm_count) as constructor_env:
+        runner = f3ho.build(
+            num_experts=weights.num_experts, hidden=weights.hidden, inter=weights.inter,
+            top_k=topk, min_rows=minT, max_rows=maxT,
+            fc1_sf_cols=a4w4._fc1_sf_cols(weights.inter), device=weights.w13.device,
+            served_fc1=servedworkspace.fc1, served_fc1_sf=servedworkspace.fc1_sf,
+        )
+    return F3hoArm(weights, runner, a4w4, f3ho, servedworkspace,
+                   arm_name=arm_name, b_sms_env=constructor_env, b_sm_count_override=b_sm_count)
