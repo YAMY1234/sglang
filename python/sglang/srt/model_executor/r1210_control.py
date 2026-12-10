@@ -35,8 +35,10 @@ class R1210ForwardState:
 def parse_control(text: str, boot_h8: bool, boot_indexer: str) -> tuple[str, bool, str]:
     """Validate one complete control; omissions restore the boot defaults."""
     obj = json.loads(text)
-    if not isinstance(obj, dict) or set(obj) - {"arm", H8, INDEXER}:
+    if not isinstance(obj, dict) or set(obj) - {"arm", H8, INDEXER, "SGLANG_PP_F2_STATE"}:
         raise ValueError("control must contain only arm and supported switch keys")
+    if obj.get("SGLANG_PP_F2_STATE", "A") not in ("A", "B"):
+        raise ValueError("SGLANG_PP_F2_STATE must be A or B")
     arm = obj.get("arm")
     if not isinstance(arm, str) or not arm or len(arm) > 128:
         raise ValueError("arm must be a nonempty string of at most 128 characters")

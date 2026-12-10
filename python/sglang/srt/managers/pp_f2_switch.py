@@ -11,8 +11,10 @@ without the fence has ended. Log lines: fence2/notes/ACK-SPEC-v1.md.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import socket
 import time
 from collections import deque
 from typing import Optional
@@ -31,7 +33,7 @@ STAT_INTERVAL_S = 10.0
 
 class F2Switch:
     def __init__(self, path: str, scheduler, check: bool = False):
-        self.path = path
+        self.path = path.replace("{hostname}", socket.gethostname().split(".")[0])
         self.sched = scheduler
         self.check = check
         self.stage = get_parallel().pp_rank
@@ -49,6 +51,7 @@ class F2Switch:
         self.t_step = 0.0
         self.tag = "-"
         self.ctl_mtime = self.req_utc = 0.0
+        self.json_control = False
         self._text: Optional[str] = None
         self._refused_text: Optional[str] = None
         self._error: Optional[str] = None
@@ -152,7 +155,16 @@ class F2Switch:
         if text == self._text:
             return
         self._text = text
-        words = text.split()
+        if text.startswith("{"):
+            control = json.loads(text)
+            state = control.get("SGLANG_PP_F2_STATE", "A")
+            tag = control.get("arm", "-")
+            if state not in ("A", "B") or not isinstance(tag, str):
+                raise ValueError("invalid r1210 F2 state or arm")
+            self.json_control = True
+            words = [state, tag]
+        else:
+            words = text.split()
         if not words or words[0] not in ("A", "B"):
             self._line(f"BADCTL stage={self.stage} text={text!r}", fwd=True)
             return
@@ -308,6 +320,24 @@ class F2Switch:
             sl.urgent_wait,
             chk,
         )
+
+        if not self.json_control:
+            return
+        # Read cumulative adapter counters without changing Atrium or touching
+        # the GPU. The reader joins these with r1210 ACKs by ctl/stage/pid.
+        linker = self.sched.tree_cache.linker.cache_linker
+        logger.info("[k31-m1] %s", json.dumps({
+            "utc": time.time(), "pid": os.getpid(), "stage": self.stage,
+            "ctl": self.path, "arm": self.tag, "state": self.state,
+            "safe": bool(linker.engine_load_fence_free_safe),
+            "held": [kv.n, sl.n], "armed": [kv.armed, sl.armed],
+            "latched": self.latched, "fwd": self.fwd,
+            "native_requested": bool(getattr(self.core, "native_post", False)),
+            "poster_ready": getattr(self.core, "poster", None) is not None,
+            "stats": dict(self.core.stats),
+            "load_stats": dict(self.core.lstats),
+            "counter_stats": dict(self.core.counter.stats),
+        }, separators=(",", ":")))
 
     # ---- the free / load check (SGLANG_PP_F2_UAF_CHECK) ----
     @staticmethod
