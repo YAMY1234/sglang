@@ -89,6 +89,34 @@ Smoke aligns hybrid FC1 rows back to original token/top-k order before the
 byte/scale comparison. Inspect the GPU smoke records before timing any new adapter or kernel revision.
 Final BF16 errors must be reported alongside A/A controls even when FC1 is exact.
 
+`--with-f3ho --f3ho-b-sm-counts 96,128,176` additionally appends
+`f3ho_b96`, `f3ho_b128`, and `f3ho_b176`. Each arm uses the existing runner's
+constructor option with a different B/S persistent grid budget; the B/S
+tactics, routing partition, FP4 formats/scales, and math stay unchanged.
+On a 212-SM GPU, these values give (B two-CTA clusters, S single CTAs) of
+(48,116), (64,84), and (88,36); default `f3ho` uses (75,62) when
+`K31PF_F3HO_BSMS` is absent. These budgets do not set physical SM affinity.
+The default arm honors an inherited `K31PF_F3HO_BSMS`; each explicit split
+overrides it only during its serial constructor, then restores its prior
+value or absence, including on failure. Logs retain the constructor value.
+Both FC compile-cache keys include the grid budget. Each selected arm owns
+a runner and side stream, so allow memory for the reported per-arm buffers;
+all benchmark calls and snapshots remain serial.
+
+```bash
+python3 bench.py --mode smoke --tokens 16384 \
+  --cases uniform,skewed,cap:L1,cap:L46,cap:L92 \
+  --capture-dir /path/to/capture-ids --served-tactics-json /results/served-table.json \
+  --with-f3ho --f3ho-b-sm-counts 96,128,176 \
+  --select-arms served,f3ho,f3ho_b96,f3ho_b128,f3ho_b176 \
+  --smoke-reps 3 --out /results/split-smoke.jsonl
+```
+
+After inspecting these smoke results, use the same options with `--mode time
+--reps 3 --out /results/split-time.jsonl` to interleave all selected arms.
+Split changes can change final atomic-combine order; exact FC1 packed bytes
+and scales do not establish final-output equivalence.
+
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
 existing `kern-prefill/m3-real/bin/kp_m2.py` snapshot method. No vLLM code is
