@@ -127,7 +127,8 @@ def prepare(config, grant, out, dry):
         for host in nodes[(g-1)*2:g*2]:
             (ctl/(host+'.json')).symlink_to(f'group{g}.json')
     penv = recipe['roles']['prefill']['env']
-    penv.update(SGLANG_DSA_PREFILL_H8='0', SGLANG_K31_R1210_CTL_FILE='/n9/ctl/{hostname}.json')
+    penv.update(SGLANG_DSA_PREFILL_H8='0', SGLANG_K31_IDX_R1210='',
+                SGLANG_K31_R1210_CTL_FILE='/n9/ctl/{hostname}.json')
     penv.update(config['m1']['env'])
     penv['SGLANG_PP_F2_CTL_FILE'] = '/n9/ctl/{hostname}.json'
     old_remote = json.loads((AK/'job.json').read_text())['remote_dir']
@@ -144,6 +145,18 @@ def prepare(config, grant, out, dry):
     recipe.setdefault('srun_options', {})['comment'] = recipe['sbatch_directives']['comment']
     recipe['srun_options']['export'] = 'ALL,GPOOL_CLAIM='+claim+',GPOOL_GPUS'
     recipe['environment'].update(GPOOL_CLAIM=claim, GPOOL_GPUS='0,1,2,3')
+    # The arena uses cuda_copy: keep its assigned GPUs visible to UCX instead
+    # of triggering the supported daemon's CPU-only default.
+    arena_names = {'atrium-arena-p0', 'atrium-arena-p1', 'atrium-arena-d0', 'atrium-arena-d1'}
+    arena_module = 'python3 -B -m atrium.adapters.sglang.arena_daemon'
+    arenas = [service for service in recipe['services'] if service['name'] in arena_names]
+    if {service['name'] for service in arenas} != arena_names or len(arenas) != 4:
+        raise ValueError('AK arena service identities changed')
+    for service in arenas:
+        command = service['command'][-1]
+        if command.count(arena_module) != 1 or '--keep-gpus' in command:
+            raise ValueError('AK arena command shape changed')
+        service['command'][-1] = command.replace(arena_module, arena_module+' --keep-gpus', 1)
     # Add bounded read-only power/clock labels to the already running perfill
     # metrics service, one nvidia-smi query per minute and no GPU profiler.
     metric_service = next(s for s in recipe['services'] if s['name'] == 'metrics-prefill')
@@ -173,8 +186,15 @@ def prepare(config, grant, out, dry):
     else:
         restored.pop('srun_options', None)
     restored['environment'] = baseline['environment']
-    restored['services'] = baseline['services']
+    baseline_services = {service['name']:service for service in baseline['services']}
+    for service in restored['services']:
+        if service['name'] == 'metrics-prefill':
+            service['command'][-1] = baseline_services[service['name']]['command'][-1]
+        elif service['name'] in arena_names:
+            service['command'][-1] = service['command'][-1].replace(arena_module+' --keep-gpus', arena_module, 1)
     assert restored == baseline, 'unapproved AK recipe drift'
+    for field, value in config['fixed'].items():
+        assert recipe['roles']['prefill']['env'][field] == value, f'fixed boot control changed: {field}'
     sources = {str(AK/f):sha(AK/f) for f in ('recipe.yaml','overlay.patch','holder-launch.py','point.env','multinode_prepare.py','acceptance.py')}
     write_json(out/'manifest.json', dict(sources=sources, **identity, atrium=config['atrium'], m1=config['m1'], recipe_sha256=sha(out/'recipe.yaml'),
         notes=['AK native srtctl/holder launch reused; no Atrium changes', 'not scored', 'claim never released']))

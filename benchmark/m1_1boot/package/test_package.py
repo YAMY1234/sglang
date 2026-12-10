@@ -1,5 +1,7 @@
 """Targeted CPU checks: fixed crossover, callback arms, route attribution."""
 import copy
+import contextlib
+import io
 import csv
 import datetime as dt
 import os
@@ -18,6 +20,7 @@ import config
 import m1_window_read as reader
 sys.path.insert(0,str(ROOT/'package'))
 import run_windows
+import prepare_launch
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
@@ -51,6 +54,9 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):config.validate(broken)
         broken=copy.deepcopy(self.config)
         broken['m1']['env']['SGLANG_M1_LINKER_FINISH_AT_RESULT']='1'
+        with self.assertRaises(ValueError):config.validate(broken)
+        broken=copy.deepcopy(self.config)
+        broken['fixed'].pop('SGLANG_K31_IDX_R1210')
         with self.assertRaises(ValueError):config.validate(broken)
 
     def test_complete_native_and_default_python(self):
@@ -110,6 +116,20 @@ class PackageTests(unittest.TestCase):
 class IntegrationTests(unittest.TestCase):
     setUp=PackageTests.setUp
     records=PackageTests.records
+
+    def test_materialized_boot_controls_and_arena_gpus(self):
+        grant={'id':'face1bff','job':999995,'node':'rhea[0101-0109]',
+               'hosts_expanded':[f'rhea{i:04d}' for i in range(101,110)]}
+        with tempfile.TemporaryDirectory(prefix='m1-package-check-') as directory:
+            root=Path(directory)
+            with contextlib.redirect_stdout(io.StringIO()):
+                prepare_launch.prepare(self.config,grant,root,True)
+            recipe=prepare_launch.yaml_load(root/'recipe.yaml')
+            self.assertEqual(recipe['roles']['prefill']['env']['SGLANG_DSA_PREFILL_H8'],'0')
+            self.assertEqual(recipe['roles']['prefill']['env']['SGLANG_K31_IDX_R1210'],'')
+            arenas=[service for service in recipe['services'] if service['name'].startswith('atrium-arena-')]
+            self.assertEqual(len(arenas),4)
+            for service in arenas:self.assertEqual(service['command'][-1].count('--keep-gpus'),1)
 
     def test_real_callback_subprocess(self):
         with tempfile.TemporaryDirectory(prefix='m1-1boot-callback-') as directory:
@@ -174,6 +194,10 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(result['windows'][0]['valid'],result['windows'][0]['issues'])
             self.assertEqual(len(result['windows'][0]['m1_routes']),16)
             self.assertEqual(result['windows'][0]['duration_seconds'],80.)
+            for path in Path(manifest['logs']).glob('*.out'):
+                path.rename(path.with_suffix('.err'))
+            stderr_result=reader.read(manifest)
+            self.assertTrue(stderr_result['windows'][0]['valid'],stderr_result['windows'][0]['issues'])
 
     def test_reader_missing_ack_invalid(self):
         with tempfile.TemporaryDirectory(prefix='m1-reader-') as directory:

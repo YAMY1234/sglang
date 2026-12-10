@@ -3,7 +3,7 @@
   "tag": "m1-1boot",
   "package": {
     "worktree": "/home/yangminl/Documents/Projects/sglang-r1210-m1-1boot",
-    "revision": "73da63f7a7f86ed87086738cbf699656bc5f1019",
+    "revision": "0ea17cb4247c6b89a144a0445d93219f0b8e3b7e",
     "served_revision": "63be424223",
     "served_overlay_sha256": "376fdd3314241cf0",
     "remote_root": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-1boot/campaign"
@@ -27,9 +27,14 @@
     "SGLANG_K31_IDX_R1210": ""
   },
   "functional_gate": {
-    "passed": false,
+    "passed": true,
     "evidence": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/m1-1boot/evidence/functional/READ.json",
-    "reason": "Pending one-boot real P/D OFF\u2192ON\u2192OFF validation with the final engine revision."
+    "evidence_sha256": "1f0202bc4cddcf6b96ab23698c542bd49bd7ac5274418603cd69a848c47c222d",
+    "complete_log_evidence": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/m1-1boot/evidence/functional/oneboot-02",
+    "engine_revision": "0ea17cb4247c6b89a144a0445d93219f0b8e3b7e",
+    "step": "1125798.22",
+    "completed_utc": "2026-12-10T15:50:58Z",
+    "reason": "Strict complete-log proof PASS, no issues/errors: one GB300 node, same real P/D boot OFF1\u2192ON\u2192OFF2, six checked loads per phase per PP stage; actual native/F2/finish/COW state and ACKs verified. ON native/unfenced only; OFF default fenced Python only. Arena uses supported --keep-gpus."
   },
   "arms": [
     {

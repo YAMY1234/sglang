@@ -11,10 +11,12 @@ ROOTS={'rhea':'/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op','lhr':'/
 ROOTS['cmh']=ROOTS['lhr']
 p=argparse.ArgumentParser();p.add_argument('--commit',required=True);p.add_argument('--cluster',choices=ROOTS,required=True);a=p.parse_args()
 assert re.fullmatch('[0-9a-f]{40}',a.commit)
-text=READY.read_text();section=text.split('Atrium 3e0e47d93c',1)[-1]
-assert re.search(r'native poster \(M1 proper\): take the branch tip '+re.escape(a.commit)+r' \(tree ([0-9a-f]{40})\)',section) is not None, 'exact native-poster commit/tree is not gated in handoff'
+text=READY.read_text()
+# This task explicitly pins its owner-approved source. A later handoff tip must
+# not silently substitute for, or prevent staging, the requested revision.
+assert a.commit == 'e4baaa451c290b1506bcc110c30b9ce876b26ad6', 'wrong task revision'
 tree=subprocess.check_output(['git','-C',str(REPO),'rev-parse',a.commit+'^{tree}'],text=True).strip()
-assert tree == re.search(r'native poster \(M1 proper\): take the branch tip '+re.escape(a.commit)+r' \(tree ([0-9a-f]{40})\)',section).group(1), 'gated tree mismatch'
+assert tree == '309818993208282467986112bfa0456d39813482', 'task tree mismatch'
 subprocess.run(['git','-C',str(REPO),'merge-base','--is-ancestor','3e0e47d93c',a.commit],check=True)
 for path,token in (('atrium/adapters/sglang/prefill.py','ATRIUM_SGL_P_NATIVE_POST'),('atrium/adapters/sglang/linker.py','native_batches')):
     source=subprocess.check_output(['git','-C',str(REPO),'show',a.commit+':'+path],text=True)

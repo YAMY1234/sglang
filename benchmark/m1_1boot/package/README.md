@@ -2,7 +2,7 @@
 
 This task owns a new package, lander, configuration and reader. Originals under
 `n9prep`, `m1-n9` and `m1-pd2` are unchanged. `m1-config.json` pins the engine
-commit and the read-only Atrium commit
+commit `0ea17cb4247c6b89a144a0445d93219f0b8e3b7e` and the read-only Atrium commit
 `e4baaa451c290b1506bcc110c30b9ce876b26ad6`, Git tree
 `309818993208282467986112bfa0456d39813482`. Remote Atrium trees are staged under
 `aria-op/r1210/m1-1boot/atrium-tree/<commit>` independently on LHR and Rhea.
@@ -13,6 +13,10 @@ InferenceX/srtctl preparation as n9prep. The engine overlay is built from the
 selected revision against AK `63be424223` and the frozen image source. Native
 recipe structural comparison rejects unrelated drift. Atrium source remains a
 `:ro` mount at `/aria-atrium/tree`; no code edits or monkeypatches are staged.
+All four existing arena service commands add the supported `--keep-gpus` option
+so their requested `cuda_copy` transport sees the assigned GPUs. The structural
+check removes only this exact option and the existing telemetry addition before
+comparing services with AK; arena code and every other arena argument stay fixed.
 
 | Window | Seconds | Client concurrency | Group 1 M1 | Group 2 M1 |
 |---|---:|---:|---|---|
@@ -26,8 +30,9 @@ warmup. The c1040 client retains its normal warmup in the same engine boot.
 H8 is `0` and the indexer selector is empty in every worker and every group
 control. No accuracy pack is mounted and no accuracy collection is run: M1
 changes load posting, completion ownership and wait ordering, with no model
-arithmetic or output transform. The real P/D functional test remains required
-before live launch. These 2400 seconds are diagnostic windows, not a scored
+arithmetic or output transform. The real P/D functional gate passed in one boot on LHR GB300 (step
+`1125798.22`, OFF1→ON→OFF2, strict complete-log evidence
+`evidence/functional/READ.json`); its SHA256 is frozen in the config. These 2400 seconds are diagnostic windows, not a scored
 3600-second hour. A1/B/A2 is one same-GPU crossover; three temporal sub-blocks
 reported by the inherited reader are not three independent A/B repetitions.
 This task makes no latency, y, vLLM or kernel SOL measurement claim.
@@ -80,17 +85,17 @@ this task.
 ## Local fake-grant and native dry commands
 
 Run from this task directory. The fake grant is `state/fake-grant.json`, claim
-`face1b02`, job `999995`, hosts `rhea0101` through `rhea0109`. The task config is
+`face1b03`, job `999995`, hosts `rhea0101` through `rhea0109`. The task config is
 validated/frozen at grant time. Use a fresh state and fake claim on each native
 retry because remote sparse checkouts are intentionally immutable.
 
 ```bash
 TASK_ROOT=/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/m1-1boot
-REMOTE_ROOT=/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-1boot/campaign/face1b02
+REMOTE_ROOT=/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-1boot/campaign/face1b03
 OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/package/test_package.py"
-/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/lander/land.py" --config "$TASK_ROOT/m1-config.json" --grant "$TASK_ROOT/state/fake-grant.json" --state "$TASK_ROOT/state/dry-final" --dry-run > "$TASK_ROOT/evidence/package/fake-grant-dry.out" 2> "$TASK_ROOT/evidence/package/fake-grant-dry.err"
-/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/state/dry-final/package/run_windows.py" --config "$TASK_ROOT/state/dry-final/package/config.json" --dry-run > "$TASK_ROOT/evidence/package/windows-dry.out" 2> "$TASK_ROOT/evidence/package/windows-dry.err"
-/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/lander/run_plan_command.py" "$TASK_ROOT/state/dry-final/package/launch.json" 0 > "$TASK_ROOT/evidence/package/package-stage.out" 2> "$TASK_ROOT/evidence/package/package-stage.err"
+/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/lander/land.py" --config "$TASK_ROOT/m1-config.json" --grant "$TASK_ROOT/state/fake-grant.json" --state "$TASK_ROOT/state/dry-ready" --dry-run > "$TASK_ROOT/evidence/package/fake-grant-dry.out" 2> "$TASK_ROOT/evidence/package/fake-grant-dry.err"
+/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/state/dry-ready/package/run_windows.py" --config "$TASK_ROOT/state/dry-ready/package/config.json" --dry-run > "$TASK_ROOT/evidence/package/windows-dry.out" 2> "$TASK_ROOT/evidence/package/windows-dry.err"
+/home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/lander/run_plan_command.py" "$TASK_ROOT/state/dry-ready/package/launch.json" 0 > "$TASK_ROOT/evidence/package/package-stage.out" 2> "$TASK_ROOT/evidence/package/package-stage.err"
 /home/yangminl/.local/bin/python3.12 -I -B "$TASK_ROOT/lander/broker.py" /home/yangminl/Documents/Projects/gpu-pool/bin/gpool-ssh rhea "N9_NATIVE_DRY_ONLY=1 bash '$REMOTE_ROOT/remote_launch.sh' '$REMOTE_ROOT'" > "$TASK_ROOT/evidence/package/native-dry.out" 2> "$TASK_ROOT/evidence/package/native-dry.err"
 ```
 

@@ -13,7 +13,7 @@ def epoch(value):
 
 def log_files(root):
     return sorted(p for p in Path(root).rglob("*") if p.is_file() and
-                  p.suffix in (".log", ".out", ".jsonl", ".gz") and
+                  p.suffix in (".log", ".out", ".err", ".jsonl", ".gz") and
                   "aiperf_artifacts" not in str(p))
 
 
