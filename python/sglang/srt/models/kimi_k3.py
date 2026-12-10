@@ -4922,6 +4922,11 @@ class KimiK3LinearForCausalLM(nn.Module):
                 rank0_log("Precompiled the Kimi-K3 Triton one-token KDA extend path.")
             break
 
+        if os.environ.get("K31PF_R1210_GEMM", "0") == "1":
+            from sglang.srt.models.kimi_k3_gemm_tactics import install_bf16_tactics
+
+            install_bf16_tactics(self)
+
 
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""

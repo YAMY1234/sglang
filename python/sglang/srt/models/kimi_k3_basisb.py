@@ -19,6 +19,7 @@ served weights equal the TRT-LLM mixed checkpoint byte for byte.
 """
 
 import logging
+import os
 from functools import lru_cache
 from typing import Optional
 
@@ -78,6 +79,14 @@ class _BasisBMxfp8Config(Fp8Config):
         from sglang.srt.layers.linear import LinearBase
 
         assert isinstance(layer, LinearBase), prefix
+        if os.environ.get("K31PF_R1210_GEMM", "0") == "1":
+            from sglang.srt.models.kimi_k3_gemm_tactics import (
+                PINS,
+                R1210BasisBMxfp8LinearMethod,
+            )
+
+            if any(prefix.endswith(suffix) for suffix in PINS):
+                return R1210BasisBMxfp8LinearMethod(self, prefix)
         return _BasisBMxfp8LinearMethod(self)
 
 
