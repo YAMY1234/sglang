@@ -422,10 +422,13 @@ def main():
             if name in ("dieloc", "bucket"):
                 continue
             emit(part="backend_tune_start", backend=name, case=case)
-            with autotune(tune_mode=True, tuning_buckets=(T,)):
+            cache_path = Path(str(args.out) + f".{name}.tactics.json")
+            with autotune(tune_mode=True, cache=str(cache_path), tuning_buckets=(T,)):
                 mod.run(backend_weights[name], x, ids, route_w, output=out)
             torch.cuda.synchronize()
-            emit(part="backend_tune_done", backend=name, case=case)
+            emit(part="backend_tune_done", backend=name, case=case,
+                 cache_file=str(cache_path),
+                 cache_sha256=sha256(cache_path) if cache_path.exists() else None)
     passes = args.reps if args.mode in ("time", "smoke") else 1
     for rep in range(passes):
         ordered_jobs = jobs if rep % 2 == 0 else list(reversed(jobs))
