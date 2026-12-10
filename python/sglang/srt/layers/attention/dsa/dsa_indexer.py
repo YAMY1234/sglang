@@ -665,6 +665,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and envs.SGLANG_DSA_FUSED_INDEXER_TOPK.get()
             and _fused_topk_precompile()
         )
+        if (
+            _is_cuda
+            and os.environ.get("SGLANG_K31_IDX_V1_GB300") == "1"
+            and (self.n_heads, self.head_dim, self.index_topk) == (32, 128, 2048)
+        ):
+            from sglang.kernels.ops.attention.dsa.indexer_vport import (
+                precompile_gb300_v1,
+            )
+
+            precompile_gb300_v1()
 
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
             get_exec().kernel.dsa_paged_mqa_logits_backend
