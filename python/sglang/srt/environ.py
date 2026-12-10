@@ -1111,6 +1111,9 @@ class Envs:
     # forward first reads it (after that layer's load event) instead of waiting for the
     # whole load-back before the first layer.
     SGLANG_HICACHE_COW_PER_LAYER = EnvBool(False)
+    # External-linker M1 experiments; neither changes the served default.
+    SGLANG_M1_LINKER_FINISH_AT_RESULT = EnvBool(False)
+    SGLANG_M1_LINKER_COW_NO_WAIT = EnvBool(False)
     # Override for the slots in the layer-wise load-back event ring (0: derived, see
     # layer_load_ring_size); a start_loading reuses the slot of the load this many back.
     SGLANG_HICACHE_LAYER_LOAD_RING = EnvInt(0)

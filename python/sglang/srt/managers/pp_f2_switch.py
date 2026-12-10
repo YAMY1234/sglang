@@ -81,6 +81,9 @@ class F2Switch:
             self._line(f"REFUSED stage={self.stage} why={self.refused}", tail=True)
             return False
         self.kv, self.slots, self.core, self.fence = kv, slots, core, core.fence
+        # The transport can consume this engine fact when deciding whether to
+        # omit the load fence. It is false until the pre-hold forwards drain.
+        linker.cache_linker.engine_load_fence_free_safe = False
         for h in (kv.hold, slots.hold):
             h.stream = sched.schedule_stream
             if self.check:
@@ -159,6 +162,7 @@ class F2Switch:
 
     def _advance(self) -> None:
         if self.state == "ARMING" and self.passed >= self.step["barrier_fwd"]:
+            self.sched.tree_cache.linker.cache_linker.engine_load_fence_free_safe = True
             self.core.fence = None
             self.state = "B"
             self.step["fence_off_fwd"] = self.fwd + 1
@@ -197,6 +201,7 @@ class F2Switch:
 
     def _fence_on(self, reason: str) -> None:
         self.core.fence = self.fence
+        self.sched.tree_cache.linker.cache_linker.engine_load_fence_free_safe = False
         self.reason = reason
         # The forward about to launch is the last one admitted without the fence.
         self._begin("DISARMING", 1, fence_on_fwd=self.fwd + 1, barrier_fwd=self.fwd)
@@ -224,6 +229,7 @@ class F2Switch:
         elif self.state == "ARMING":
             # The fence was not turned off yet: no forward was admitted without it.
             self.core.fence = self.fence
+            self.sched.tree_cache.linker.cache_linker.engine_load_fence_free_safe = False
             self.reason = reason
             self._release()
             self.step = {"hold_off_fwd": self.fwd}

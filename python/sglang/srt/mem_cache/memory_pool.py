@@ -1821,9 +1821,18 @@ class HybridReqToTokenPool(ReqToTokenPool):
     ) -> None:
         if src_index.numel() == 0:
             return
+        # On the external-linker path, loaded states have private destinations
+        # and no COW source (MambaComponent._adopt_loaded_state). Other COWs
+        # read resident slots on the forward stream, after their prior writers.
+        # The normal per-layer read gates still order loaded-slot reads.
         if (
             self.layer_transfer_counter is not None
             and self.layer_transfer_counter.consumer_index >= 0
+            and not (
+                envs.SGLANG_M1_LINKER_COW_NO_WAIT.get()
+                and self.layer_transfer_counter
+                is getattr(self, "_external_linker_cow_counter", None)
+            )
         ):
             if (
                 envs.SGLANG_HICACHE_COW_PER_LAYER.get()

@@ -4272,6 +4272,15 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
+        if (
+            self.enable_unified_cache_external_linker
+            and envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+        ):
+            # A result-time failure may follow launches of later chunks. F2
+            # holds pages/slots, not req_to_token rows; abort must drain those
+            # launches before returning the row. Only the exceptional abort
+            # path pays this host wait, never an ordinary load launch.
+            self.forward_stream.synchronize()
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
@@ -5470,16 +5479,31 @@ class Scheduler(
                     can_run_cuda_graph=can_run_cuda_graph,
                 )
 
-        if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+        self._finish_external_linker_batch(batch, at_result=False)
 
         self._maybe_report_active_ranks()
 
         return ret
+
+    def _finish_external_linker_batch(
+        self, batch: ScheduleBatch, *, at_result: bool
+    ) -> None:
+        if not self.enable_unified_cache_external_linker:
+            return
+        deferred = envs.SGLANG_M1_LINKER_FINISH_AT_RESULT.get()
+        if deferred != at_result:
+            return
+        index = batch.hicache_consumer_index if deferred else None
+        failed = self.tree_cache.finish_external_linker_loads(batch.reqs, index)
+        if deferred:
+            for req in failed:
+                # Middle-chunk result handlers test is_aborted before sending;
+                # discard_output_reason alone is checked only on last chunks.
+                req.to_finish = req.discard_output_reason
+        if self.chunked_req in failed:
+            # Stop further chunks; already launched chunks remain private and
+            # their results are discarded through the usual abort path.
+            self._pending_chunked_abort_req = self.chunked_req
 
     def _maybe_report_active_ranks(self) -> None:
         if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):
@@ -5628,6 +5652,9 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        # Use this batch's load index before any output, checkpoint or PD send.
+        # Later launches may have changed the linker's current consumer index.
+        self._finish_external_linker_batch(batch, at_result=True)
         if self._deferred_responses:
             self.stream_released_deferred_outputs()
         # Flush async trace ops here: in overlap mode this CPU work runs while
