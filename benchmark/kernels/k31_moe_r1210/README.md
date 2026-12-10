@@ -117,10 +117,16 @@ After inspecting these smoke results, use the same options with `--mode time
 Split changes can change final atomic-combine order; exact FC1 packed bytes
 and scales do not establish final-output equivalence.
 
-Split-screen status (2026-12-10): CPU restoration/argument checks passed.
-The three-repetition GPU smoke and timing screen is running; downloaded
-`smoke4`/`time4` evidence has not yet been audited. No winning split or final
-numerical-equivalence claim is established by this documentation.
+Split-screen status (2026-12-10): the three-repetition `smoke4`/`time4`
+screen is audited at T=16384 on one VR200 with a 2300 W limit. No tested
+fixed split wins across all five routing cases. B128 ties served on uniform
+routing but loses to default B150 on all four nonuniform cases; B176 wins
+L46 but loses to B150 elsewhere; B96 loses to B150 everywhere. The 75 smoke
+records are finite with exact valid FC1 bytes/scales, but all hybrid final
+outputs exceed their case's sampled A/A maximum-token relative-L2 envelope.
+No final numerical-equivalence claim follows. Full ranges, arm-specific
+clocks/power, boundaries and immutable code hashes are recorded in the work
+line's `r1210/tasks/moe/evidence/time4-audit.md` and `smoke4-audit.md`.
 
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
