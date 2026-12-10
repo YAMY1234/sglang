@@ -900,6 +900,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             # L73: SGLANG_L73_PLE_SHARED=1 shares the node's compressed table (role from
             # SGLANG_QWEN4_PLE_SHARED_ROLE) without changing the recipe's backend arg.
             l73_shared = os.environ.get("SGLANG_L73_PLE_SHARED", "0") == "1"
+            # L73 PD: workers launched with one shared env pick the role from their GPU
+            # (the same slot the L66 host-pool stagger uses), so the creator allocates first.
+            creator_gpu = os.environ.get("SGLANG_L73_PLE_CREATOR_GPU")
+            if l73_shared and creator_gpu is not None:
+                gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or "0"
+                os.environ["SGLANG_QWEN4_PLE_SHARED_ROLE"] = (
+                    "creator" if gpu == creator_gpu else "attacher"
+                )
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=(
