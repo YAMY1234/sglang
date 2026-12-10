@@ -233,6 +233,9 @@ def main():
                 for a in arms for v in variant_names]
     if args.backends != "served":
         run_arms = [(base_name, "served", name) for name in backend_names]
+        # Bracket every one-candidate timing cell by served A/B/A windows.
+        if args.mode == "time" and backend_names[0] == "served" and len(backend_names) > 1:
+            run_arms.append(run_arms[0])
 
     def inputs(case, T):
         g = torch.Generator(device=device).manual_seed(args.seed + T)
@@ -493,7 +496,7 @@ def main():
                 a4w4.run(weights, x, ids, route_w, output=ref)
                 torch.cuda.synchronize()
                 ref_fc1 = fc1_snapshot(T)
-                for _, _, arm in run_arms:
+                for _, _, arm in dict.fromkeys(run_arms):
                     fill_fc1_sentinel()
                     if arm in backend_modules:
                         mod = backend_modules[arm]
@@ -514,7 +517,7 @@ def main():
                 del ref, ref_fc1
     for T in tokens:
         for case in cases:
-            for _, _, arm in run_arms:
+            for _, _, arm in dict.fromkeys(run_arms):
                 values = [r["unit_ms"] for r in measurements if (r["tokens"], r["case"], r["arm"]) == (T, case, arm)]
                 if values:
                     emit(part="summary", tokens=T, case=case, arm=arm, reps=len(values),

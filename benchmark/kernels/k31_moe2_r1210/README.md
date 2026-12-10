@@ -32,7 +32,8 @@ python3 bench.py --mode time --tokens 16384 \
   --reps 3 --warm 2 --win 6 --out /path/to/results.jsonl
 ```
 
-Timing interleaves arms and reverses order in the middle pass. It reports
+Timing brackets each candidate with served A/B/A windows and reverses case
+order in the middle pass (six served and three candidate windows). It reports
 whole CUDA-window duration/completed calls plus NVML clock, power, energy and
 power-cap duty. Three windows in one process are the replication unit; no
 restart confidence interval is claimed. Time mode repeats numerical comparisons

@@ -32,7 +32,7 @@ def prepare_raw(w13, s13, w2, s2, weights):
 def run(weights, x, ids, route_w, *, output):
     from sglang.srt.layers.moe.moe_runner import cutedsl_a4w4_prefill as a4w4
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
-    from flashinfer.tllm_enums import ActivationType
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
 
     s = _state[id(weights)]
     xq, xs = a4w4._quantize_tokens(weights, x)
@@ -48,7 +48,7 @@ def run(weights, x, ids, route_w, *, output):
         top_k=ids.shape[1], n_group=0, topk_group=0,
         intermediate_size=weights.inter, local_expert_offset=0,
         local_num_experts=weights.num_experts, routed_scaling_factor=None,
-        routing_method_type=1, do_finalize=True, enable_pdl=True,
+        routing_method_type=RoutingMethodType.TopK.value, do_finalize=True, enable_pdl=True,
         activation_type=ActivationType.Situ.value, output=output,
         tune_max_num_tokens=x.shape[0])
     return output
