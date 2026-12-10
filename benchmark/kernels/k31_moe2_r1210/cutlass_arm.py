@@ -72,10 +72,10 @@ def prepare_raw(w13, s13, w2, s2, weights):
         w13=w13_cutlass.view(torch.int64),
         w2=w2.view(torch.uint8).contiguous().view(torch.int64),
         quant_scales=[
-            weights.unit_scale,
+            weights.unit_scale.reshape(()),
             sf13.view(torch.int32),
             weights.w1_alpha,
-            weights.unit_scale,
+            weights.unit_scale.reshape(()),
             sf2.view(torch.int32),
             weights.w2_alpha,
         ],
