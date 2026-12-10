@@ -77,6 +77,18 @@ order. BF16 final atomics can vary even in served-versus-served comparisons.
 keep the `served` arm selected to emit an A/A control alongside each pass's
 A/B comparisons. Every smoke record includes `rep` and `comparison`.
 
+`--with-f3ho` appends one `f3ho` arm using the existing dormant hybrid runner,
+with its own fixed two-CTA/one-CTA tactics. It is not crossed with scheduler
+variants or forced tables; `--select-arms served,f3ho` selects that comparison.
+Use `--tokens 16384` (or an eligible count in 12288..16384) and a matching
+`--max-tokens`; 8192, counts above 16384, and `--skip-tune` are rejected.
+This bench-only adapter leaves `K31PF_F3HO` unset/0 and the served dispatch
+unchanged. It uses the served token quantizer, restores ordinary scheduler
+functions before each F3ho call, and logs the runner source hashes and split.
+Smoke aligns hybrid FC1 rows back to original token/top-k order before the
+byte/scale comparison. The adapter itself has not established a performance
+or correctness result; inspect its GPU smoke records before timing it.
+
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
 existing `kern-prefill/m3-real/bin/kp_m2.py` snapshot method. No vLLM code is

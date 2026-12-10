@@ -45,6 +45,7 @@ def parse_args():
     p.add_argument("--table-out", type=Path, help="save the base tactic table for a separate profiler process")
     p.add_argument("--arms", help="served or served,override; default includes override when supplied")
     p.add_argument("--variants", default="served", help="comma-separated variants.py set_variant names")
+    p.add_argument("--with-f3ho", action="store_true", help="append existing F3ho runner arm; requires eligible 12288..16384 tokens")
     p.add_argument("--select-arms", help="filter tactic/variant cross-product by exact final comma-separated arm names")
     return p.parse_args()
 
@@ -70,6 +71,8 @@ def main():
         raise ValueError("--max-tokens cannot be below a measured token count")
     if args.skip_tune and args.tactic_index is None:
         raise ValueError("--skip-tune requires --tactic-index")
+    if args.with_f3ho and (min(tokens) < 12288 or max_tokens > 16384 or args.skip_tune):
+        raise ValueError("--with-f3ho requires every token count and --max-tokens in 12288..16384, with a served tactic table")
 
     # The requested baseline is the ordinary served A4W4 path. Refuse a conflicting
     # inherited configuration instead of silently measuring a different runner.
@@ -235,6 +238,10 @@ def main():
         raise ValueError("non-served variants require variants.py beside bench.py")
     run_arms = [(a, v, a if v == "served" else (v if a == "served" else f"{a}:{v}"))
                 for a in arms for v in variant_names]
+    if args.with_f3ho:
+        # F3ho owns its fixed B/S tactics; it is one arm, not a cross-product
+        # with ordinary table or scheduler variants.
+        run_arms.append((base_name, "served", "f3ho"))
     if args.select_arms is not None:
         selected = args.select_arms.split(",")
         if not selected or any(not name for name in selected):
@@ -247,6 +254,17 @@ def main():
         if not run_arms:
             raise ValueError("--select-arms selected no arms")
     emit(part="selected_arms", arms=[name for _, _, name in run_arms])
+    f3ho_arm = None
+    if any(name == "f3ho" for _, _, name in run_arms):
+        f3ho_path = Path(__file__).with_name("f3ho_arm.py")
+        spec = importlib.util.spec_from_file_location("k31_moe_r1210_f3ho_arm", f3ho_path)
+        f3ho_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(f3ho_module)
+        a4w4._table = base_table
+        set_variant("served")
+        f3ho_arm = f3ho_module.build(weights, K, max_tokens, a4w4._workspace)
+        emit(part="f3ho", adapter_file=str(f3ho_path), adapter_sha256=sha256(f3ho_path),
+             **f3ho_arm.describe())
 
     router = None
     router_bias = None
@@ -271,9 +289,11 @@ def main():
                       routed_scaling_factor=1.0, apply_routed_scaling_factor_on_output=False,
                       num_expert_group=1, topk_group=1)
 
-    def call_path(x, ids, route_w, out, router_logits):
+    def call_path(x, ids, route_w, out, router_logits, expert_runner=None):
         if router_logits is not None:
             route_w, ids = route_logits(router_logits)
+        if expert_runner is not None:
+            return expert_runner.run(x, ids, route_w, out)
         return a4w4.run(weights, x, ids, route_w, output=out)
 
     def inputs(case, T):
@@ -491,12 +511,16 @@ def main():
             for tactic_arm, variant, arm in ordered_arms:
                 a4w4._table = tables[tactic_arm]
                 set_variant(variant)
+                expert_runner = f3ho_arm if arm == "f3ho" else None
 
                 def fn():
-                    return call_path(x, ids, route_w, out, router_logits)
+                    return call_path(x, ids, route_w, out, router_logits, expert_runner)
 
                 if args.mode == "smoke":
-                    fill_fc1_sentinel()
+                    if expert_runner is None:
+                        fill_fc1_sentinel()
+                    else:
+                        expert_runner.fill_sentinel()
                 fn()
                 torch.cuda.synchronize()
                 if args.mode == "time":
@@ -522,9 +546,9 @@ def main():
                          note="profiled call; profiler durations are not timing measurements")
                 else:
                     emit(part="smoke", rep=rep, arm=arm, case=case, tokens=T,
-                         comparison="A/A" if tactic_arm == base_name and variant == "served" else "A/B",
+                         comparison="A/A" if expert_runner is None and tactic_arm == base_name and variant == "served" else "A/B",
                          reference=f"{base_name} same-process call", **error(out, ref),
-                         **compare_fc1(fc1_snapshot(T), ref_fc1))
+                         **compare_fc1(fc1_snapshot(T) if expert_runner is None else expert_runner.fc1_snapshot(T), ref_fc1))
     for T in tokens:
         for case in cases:
             for _, _, arm in run_arms:
@@ -536,6 +560,10 @@ def main():
                          us_per_token=statistics.median(values) * 1000 / T,
                          pp_stage_11_layers_ms_estimate=11 * statistics.median(values),
                          pp_stage_12_layers_ms_estimate=12 * statistics.median(values))
+    a4w4._table = base_table
+    set_variant("served")
+    if f3ho_arm is not None:
+        f3ho_arm.close()
     emit(part="done", mode=args.mode)
     log.close()
     nv.nvmlShutdown()
