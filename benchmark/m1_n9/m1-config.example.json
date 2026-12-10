@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "tag": "m1-n9",
+  "package": {
+    "worktree": "/home/yangminl/Documents/Projects/sglang-r1210-m1-n9",
+    "revision": "5848ac0890b243908182c33a2cbe9ad8e51ae3da",
+    "served_revision": "63be424223",
+    "served_overlay_sha256": "376fdd3314241cf0",
+    "remote_root": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-n9/campaign"
+  },
+  "atrium": {
+    "commit": null,
+    "base": "3e0e47d93c",
+    "tree_path": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/m1-n9/atrium-tree/PENDING-GATED-PORT"
+  },
+  "warmup": {
+    "mode": "ak"
+  },
+  "accuracy": {
+    "enabled": true,
+    "gates_timing": false,
+    "pack": "I2-ROW-v3-214",
+    "reader": "i2_read3.py"
+  },
+  "fixed": {
+    "SGLANG_DSA_PREFILL_H8": "0",
+    "SGLANG_K31_IDX_R1210": ""
+  },
+  "boots": [
+    {
+      "name": "A1",
+      "enabled": false,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "B1",
+      "enabled": true,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "A2",
+      "enabled": false,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "B2",
+      "enabled": true,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "A3",
+      "enabled": false,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "B3",
+      "enabled": true,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    },
+    {
+      "name": "A4",
+      "enabled": false,
+      "concurrency": 960,
+      "windows": 1,
+      "window_seconds": 600
+    }
+  ],
+  "functional_gate": {
+    "passed": false,
+    "evidence": null,
+    "reason": "Gated Atrium served-tree port and real native P/D check pending"
+  }
+}

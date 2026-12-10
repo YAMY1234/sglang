@@ -1,0 +1,4200 @@
+{
+ "seed": 20261201,
+ "sha256": "0f8390b512b66ccf7d16aa2ed0e52e9f3bfa1e65b3b132692e1f416d1f671812",
+ "bytes": 54810649,
+ "model": "/scratch/fsw/portfolios/coreai/projects/coreai_kf_dev/users/alexandery/models/Kimi-K3.1-Pro",
+ "tokenizer": "TikTokenTokenizer",
+ "vocab": 163840,
+ "seconds": 72.6,
+ "per_line_tokenization_equals_whole_text": true,
+ "prompts": 274,
+ "base_prompts": 214,
+ "tokens_distinct": 11486694,
+ "by_class": {
+  "L": {
+   "n": 64,
+   "tokens_min": 101996,
+   "tokens_max": 150028,
+   "tokens_sum": 8077730,
+   "new_tokens_sum": 8077730
+  },
+  "T1": {
+   "n": 50,
+   "tokens_min": 3613,
+   "tokens_max": 130046,
+   "tokens_sum": 1937240,
+   "new_tokens_sum": 1937240
+  },
+  "T1w": {
+   "n": 20,
+   "tokens_min": 3620,
+   "tokens_max": 32739,
+   "tokens_sum": 309676,
+   "new_tokens_sum": 309676
+  },
+  "T2": {
+   "n": 50,
+   "tokens_min": 5311,
+   "tokens_max": 155563,
+   "tokens_sum": 2675765,
+   "new_tokens_sum": 738525
+  },
+  "T2w": {
+   "n": 20,
+   "tokens_min": 5649,
+   "tokens_max": 67148,
+   "tokens_sum": 623277,
+   "new_tokens_sum": 313601
+  },
+  "T3": {
+   "n": 50,
+   "tokens_min": 6942,
+   "tokens_max": 157594,
+   "tokens_sum": 2755290,
+   "new_tokens_sum": 79525
+  },
+  "T3w": {
+   "n": 20,
+   "tokens_min": 6941,
+   "tokens_max": 68490,
+   "tokens_sum": 653674,
+   "new_tokens_sum": 30397
+  }
+ },
+ "base_over_16384_tokens": 194,
+ "review_a_prefix_ge_100k_then_le_64_new (re-hit of L)": 64,
+ "review_b_hit_then_gt_16384_new (T2 long)": 25,
+ "review_c_prefix_gt_116480": {
+  "L": 44,
+  "T2": 5,
+  "T3": 5
+ },
+ "zones": {
+  "first": 30,
+  "last": 63,
+  "middle": 27,
+  "post_boundary": 24,
+  "pre_boundary": 24,
+  "prefix_first": 7,
+  "prefix_last": 7,
+  "prefix_middle": 32
+ },
+ "list": [
+  {
+   "id": "c00.t1",
+   "cls": "T1",
+   "chain": "c00",
+   "segs": [
+    "c00.t1"
+   ],
+   "tokens": 4222,
+   "prefix_tokens": 0,
+   "answer": "618757",
+   "zone": "first",
+   "needle_token": 1118,
+   "new_tokens": 4222
+  },
+  {
+   "id": "c00.t2",
+   "cls": "T2",
+   "chain": "c00",
+   "segs": [
+    "c00.t1",
+    "c00.x2"
+   ],
+   "tokens": 36285,
+   "prefix_tokens": 4222,
+   "answer": "141528",
+   "long_new": true,
+   "zone": "last",
+   "needle_token": 35123,
+   "new_tokens": 32063
+  },
+  {
+   "id": "c00.t3",
+   "cls": "T3",
+   "chain": "c00",
+   "segs": [
+    "c00.t1",
+    "c00.x2",
+    "c00.x3"
+   ],
+   "tokens": 37717,
+   "prefix_tokens": 36285,
+   "answer": "778088",
+   "zone": "prefix_middle",
+   "needle_token": 18130,
+   "new_tokens": 1432
+  },
+  {
+   "id": "c01.t1",
+   "cls": "T1",
+   "chain": "c01",
+   "segs": [
+    "c01.t1"
+   ],
+   "tokens": 5111,
+   "prefix_tokens": 0,
+   "answer": "702706",
+   "zone": "middle",
+   "needle_token": 2528,
+   "new_tokens": 5111
+  },
+  {
+   "id": "c01.t2",
+   "cls": "T2",
+   "chain": "c01",
+   "segs": [
+    "c01.t1",
+    "c01.x2"
+   ],
+   "tokens": 6258,
+   "prefix_tokens": 5111,
+   "answer": "702706",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 2528,
+   "new_tokens": 1147
+  },
+  {
+   "id": "c01.t3",
+   "cls": "T3",
+   "chain": "c01",
+   "segs": [
+    "c01.t1",
+    "c01.x2",
+    "c01.x3"
+   ],
+   "tokens": 8242,
+   "prefix_tokens": 6258,
+   "answer": "151502",
+   "zone": "last",
+   "needle_token": 7078,
+   "new_tokens": 1984
+  },
+  {
+   "id": "c02.t1",
+   "cls": "T1",
+   "chain": "c02",
+   "segs": [
+    "c02.t1"
+   ],
+   "tokens": 4289,
+   "prefix_tokens": 0,
+   "answer": "127304",
+   "zone": "middle",
+   "needle_token": 2130,
+   "new_tokens": 4289
+  },
+  {
+   "id": "c02.t2",
+   "cls": "T2",
+   "chain": "c02",
+   "segs": [
+    "c02.t1",
+    "c02.x2"
+   ],
+   "tokens": 29693,
+   "prefix_tokens": 4289,
+   "answer": "517302",
+   "long_new": true,
+   "zone": "pre_boundary",
+   "needle_token": 20347,
+   "new_tokens": 25404
+  },
+  {
+   "id": "c02.t3",
+   "cls": "T3",
+   "chain": "c02",
+   "segs": [
+    "c02.t1",
+    "c02.x2",
+    "c02.x3"
+   ],
+   "tokens": 31467,
+   "prefix_tokens": 29693,
+   "answer": "480660",
+   "zone": "prefix_middle",
+   "needle_token": 14821,
+   "new_tokens": 1774
+  },
+  {
+   "id": "c03.t1",
+   "cls": "T1",
+   "chain": "c03",
+   "segs": [
+    "c03.t1"
+   ],
+   "tokens": 4977,
+   "prefix_tokens": 0,
+   "answer": "662800",
+   "zone": "middle",
+   "needle_token": 2473,
+   "new_tokens": 4977
+  },
+  {
+   "id": "c03.t2",
+   "cls": "T2",
+   "chain": "c03",
+   "segs": [
+    "c03.t1",
+    "c03.x2"
+   ],
+   "tokens": 31480,
+   "prefix_tokens": 4977,
+   "answer": "899415",
+   "long_new": true,
+   "zone": "prefix_last",
+   "needle_token": 3815,
+   "new_tokens": 26503
+  },
+  {
+   "id": "c03.t3",
+   "cls": "T3",
+   "chain": "c03",
+   "segs": [
+    "c03.t1",
+    "c03.x2",
+    "c03.x3"
+   ],
+   "tokens": 32663,
+   "prefix_tokens": 31480,
+   "answer": "358459",
+   "zone": "last",
+   "needle_token": 31503,
+   "new_tokens": 1183
+  },
+  {
+   "id": "c04.t1",
+   "cls": "T1",
+   "chain": "c04",
+   "segs": [
+    "c04.t1"
+   ],
+   "tokens": 4655,
+   "prefix_tokens": 0,
+   "answer": "532337",
+   "zone": "last",
+   "needle_token": 3493,
+   "new_tokens": 4655
+  },
+  {
+   "id": "c04.t2",
+   "cls": "T2",
+   "chain": "c04",
+   "segs": [
+    "c04.t1",
+    "c04.x2"
+   ],
+   "tokens": 26376,
+   "prefix_tokens": 4655,
+   "answer": "584738",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 21419,
+   "new_tokens": 21721
+  },
+  {
+   "id": "c04.t3",
+   "cls": "T3",
+   "chain": "c04",
+   "segs": [
+    "c04.t1",
+    "c04.x2",
+    "c04.x3"
+   ],
+   "tokens": 27728,
+   "prefix_tokens": 26376,
+   "answer": "878566",
+   "zone": "prefix_middle",
+   "needle_token": 13171,
+   "new_tokens": 1352
+  },
+  {
+   "id": "c05.t1",
+   "cls": "T1",
+   "chain": "c05",
+   "segs": [
+    "c05.t1"
+   ],
+   "tokens": 4419,
+   "prefix_tokens": 0,
+   "answer": "162997",
+   "zone": "first",
+   "needle_token": 1126,
+   "new_tokens": 4419
+  },
+  {
+   "id": "c05.t2",
+   "cls": "T2",
+   "chain": "c05",
+   "segs": [
+    "c05.t1",
+    "c05.x2"
+   ],
+   "tokens": 5803,
+   "prefix_tokens": 4419,
+   "answer": "624969",
+   "long_new": false,
+   "zone": "first",
+   "needle_token": 5538,
+   "new_tokens": 1384
+  },
+  {
+   "id": "c05.t3",
+   "cls": "T3",
+   "chain": "c05",
+   "segs": [
+    "c05.t1",
+    "c05.x2",
+    "c05.x3"
+   ],
+   "tokens": 7341,
+   "prefix_tokens": 5803,
+   "answer": "863384",
+   "zone": "last",
+   "needle_token": 6191,
+   "new_tokens": 1538
+  },
+  {
+   "id": "c06.t1",
+   "cls": "T1",
+   "chain": "c06",
+   "segs": [
+    "c06.t1"
+   ],
+   "tokens": 3613,
+   "prefix_tokens": 0,
+   "answer": "448722",
+   "zone": "middle",
+   "needle_token": 1778,
+   "new_tokens": 3613
+  },
+  {
+   "id": "c06.t2",
+   "cls": "T2",
+   "chain": "c06",
+   "segs": [
+    "c06.t1",
+    "c06.x2"
+   ],
+   "tokens": 37274,
+   "prefix_tokens": 3613,
+   "answer": "576350",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1122,
+   "new_tokens": 33661
+  },
+  {
+   "id": "c06.t3",
+   "cls": "T3",
+   "chain": "c06",
+   "segs": [
+    "c06.t1",
+    "c06.x2",
+    "c06.x3"
+   ],
+   "tokens": 38879,
+   "prefix_tokens": 37274,
+   "answer": "173607",
+   "zone": "prefix_middle",
+   "needle_token": 18624,
+   "new_tokens": 1605
+  },
+  {
+   "id": "c07.t1",
+   "cls": "T1",
+   "chain": "c07",
+   "segs": [
+    "c07.t1"
+   ],
+   "tokens": 3765,
+   "prefix_tokens": 0,
+   "answer": "342250",
+   "zone": "middle",
+   "needle_token": 1866,
+   "new_tokens": 3765
+  },
+  {
+   "id": "c07.t2",
+   "cls": "T2",
+   "chain": "c07",
+   "segs": [
+    "c07.t1",
+    "c07.x2"
+   ],
+   "tokens": 5737,
+   "prefix_tokens": 3765,
+   "answer": "349255",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 4576,
+   "new_tokens": 1972
+  },
+  {
+   "id": "c07.t3",
+   "cls": "T3",
+   "chain": "c07",
+   "segs": [
+    "c07.t1",
+    "c07.x2",
+    "c07.x3"
+   ],
+   "tokens": 6942,
+   "prefix_tokens": 5737,
+   "answer": "433134",
+   "zone": "last",
+   "needle_token": 5778,
+   "new_tokens": 1205
+  },
+  {
+   "id": "c08.t1",
+   "cls": "T1",
+   "chain": "c08",
+   "segs": [
+    "c08.t1"
+   ],
+   "tokens": 4950,
+   "prefix_tokens": 0,
+   "answer": "332978",
+   "zone": "middle",
+   "needle_token": 2459,
+   "new_tokens": 4950
+  },
+  {
+   "id": "c08.t2",
+   "cls": "T2",
+   "chain": "c08",
+   "segs": [
+    "c08.t1",
+    "c08.x2"
+   ],
+   "tokens": 6428,
+   "prefix_tokens": 4950,
+   "answer": "332978",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 2459,
+   "new_tokens": 1478
+  },
+  {
+   "id": "c08.t3",
+   "cls": "T3",
+   "chain": "c08",
+   "segs": [
+    "c08.t1",
+    "c08.x2",
+    "c08.x3"
+   ],
+   "tokens": 8407,
+   "prefix_tokens": 6428,
+   "answer": "796192",
+   "zone": "prefix_middle",
+   "needle_token": 3199,
+   "new_tokens": 1979
+  },
+  {
+   "id": "c09.t1",
+   "cls": "T1",
+   "chain": "c09",
+   "segs": [
+    "c09.t1"
+   ],
+   "tokens": 4219,
+   "prefix_tokens": 0,
+   "answer": "774246",
+   "zone": "last",
+   "needle_token": 3067,
+   "new_tokens": 4219
+  },
+  {
+   "id": "c09.t2",
+   "cls": "T2",
+   "chain": "c09",
+   "segs": [
+    "c09.t1",
+    "c09.x2"
+   ],
+   "tokens": 5311,
+   "prefix_tokens": 4219,
+   "answer": "681136",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 4242,
+   "new_tokens": 1092
+  },
+  {
+   "id": "c09.t3",
+   "cls": "T3",
+   "chain": "c09",
+   "segs": [
+    "c09.t1",
+    "c09.x2",
+    "c09.x3"
+   ],
+   "tokens": 7134,
+   "prefix_tokens": 5311,
+   "answer": "174484",
+   "zone": "last",
+   "needle_token": 5973,
+   "new_tokens": 1823
+  },
+  {
+   "id": "c10.t1",
+   "cls": "T1",
+   "chain": "c10",
+   "segs": [
+    "c10.t1"
+   ],
+   "tokens": 22346,
+   "prefix_tokens": 0,
+   "answer": "499468",
+   "zone": "first",
+   "needle_token": 1111,
+   "new_tokens": 22346
+  },
+  {
+   "id": "c10.t2",
+   "cls": "T2",
+   "chain": "c10",
+   "segs": [
+    "c10.t1",
+    "c10.x2"
+   ],
+   "tokens": 23504,
+   "prefix_tokens": 22346,
+   "answer": "543909",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 21186,
+   "new_tokens": 1158
+  },
+  {
+   "id": "c10.t3",
+   "cls": "T3",
+   "chain": "c10",
+   "segs": [
+    "c10.t1",
+    "c10.x2",
+    "c10.x3"
+   ],
+   "tokens": 25074,
+   "prefix_tokens": 23504,
+   "answer": "260379",
+   "zone": "prefix_middle",
+   "needle_token": 11724,
+   "new_tokens": 1570
+  },
+  {
+   "id": "c11.t1",
+   "cls": "T1",
+   "chain": "c11",
+   "segs": [
+    "c11.t1"
+   ],
+   "tokens": 32715,
+   "prefix_tokens": 0,
+   "answer": "917809",
+   "zone": "pre_boundary",
+   "needle_token": 16059,
+   "new_tokens": 32715
+  },
+  {
+   "id": "c11.t2",
+   "cls": "T2",
+   "chain": "c11",
+   "segs": [
+    "c11.t1",
+    "c11.x2"
+   ],
+   "tokens": 34734,
+   "prefix_tokens": 32715,
+   "answer": "615207",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 33586,
+   "new_tokens": 2019
+  },
+  {
+   "id": "c11.t3",
+   "cls": "T3",
+   "chain": "c11",
+   "segs": [
+    "c11.t1",
+    "c11.x2",
+    "c11.x3"
+   ],
+   "tokens": 36671,
+   "prefix_tokens": 34734,
+   "answer": "792441",
+   "zone": "last",
+   "needle_token": 35519,
+   "new_tokens": 1937
+  },
+  {
+   "id": "c12.t1",
+   "cls": "T1",
+   "chain": "c12",
+   "segs": [
+    "c12.t1"
+   ],
+   "tokens": 31594,
+   "prefix_tokens": 0,
+   "answer": "502498",
+   "zone": "post_boundary",
+   "needle_token": 16761,
+   "new_tokens": 31594
+  },
+  {
+   "id": "c12.t2",
+   "cls": "T2",
+   "chain": "c12",
+   "segs": [
+    "c12.t1",
+    "c12.x2"
+   ],
+   "tokens": 60844,
+   "prefix_tokens": 31594,
+   "answer": "327268",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 32724,
+   "new_tokens": 29250
+  },
+  {
+   "id": "c12.t3",
+   "cls": "T3",
+   "chain": "c12",
+   "segs": [
+    "c12.t1",
+    "c12.x2",
+    "c12.x3"
+   ],
+   "tokens": 62181,
+   "prefix_tokens": 60844,
+   "answer": "582078",
+   "zone": "prefix_middle",
+   "needle_token": 30398,
+   "new_tokens": 1337
+  },
+  {
+   "id": "c13.t1",
+   "cls": "T1",
+   "chain": "c13",
+   "segs": [
+    "c13.t1"
+   ],
+   "tokens": 17693,
+   "prefix_tokens": 0,
+   "answer": "174406",
+   "zone": "middle",
+   "needle_token": 8833,
+   "new_tokens": 17693
+  },
+  {
+   "id": "c13.t2",
+   "cls": "T2",
+   "chain": "c13",
+   "segs": [
+    "c13.t1",
+    "c13.x2"
+   ],
+   "tokens": 44315,
+   "prefix_tokens": 17693,
+   "answer": "493385",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1117,
+   "new_tokens": 26622
+  },
+  {
+   "id": "c13.t3",
+   "cls": "T3",
+   "chain": "c13",
+   "segs": [
+    "c13.t1",
+    "c13.x2",
+    "c13.x3"
+   ],
+   "tokens": 45881,
+   "prefix_tokens": 44315,
+   "answer": "818739",
+   "zone": "last",
+   "needle_token": 44718,
+   "new_tokens": 1566
+  },
+  {
+   "id": "c14.t1",
+   "cls": "T1",
+   "chain": "c14",
+   "segs": [
+    "c14.t1"
+   ],
+   "tokens": 30631,
+   "prefix_tokens": 0,
+   "answer": "941872",
+   "zone": "last",
+   "needle_token": 29471,
+   "new_tokens": 30631
+  },
+  {
+   "id": "c14.t2",
+   "cls": "T2",
+   "chain": "c14",
+   "segs": [
+    "c14.t1",
+    "c14.x2"
+   ],
+   "tokens": 31818,
+   "prefix_tokens": 30631,
+   "answer": "368869",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 30654,
+   "new_tokens": 1187
+  },
+  {
+   "id": "c14.t3",
+   "cls": "T3",
+   "chain": "c14",
+   "segs": [
+    "c14.t1",
+    "c14.x2",
+    "c14.x3"
+   ],
+   "tokens": 33165,
+   "prefix_tokens": 31818,
+   "answer": "888578",
+   "zone": "prefix_middle",
+   "needle_token": 15895,
+   "new_tokens": 1347
+  },
+  {
+   "id": "c15.t1",
+   "cls": "T1",
+   "chain": "c15",
+   "segs": [
+    "c15.t1"
+   ],
+   "tokens": 24502,
+   "prefix_tokens": 0,
+   "answer": "810524",
+   "zone": "first",
+   "needle_token": 1113,
+   "new_tokens": 24502
+  },
+  {
+   "id": "c15.t2",
+   "cls": "T2",
+   "chain": "c15",
+   "segs": [
+    "c15.t1",
+    "c15.x2"
+   ],
+   "tokens": 59412,
+   "prefix_tokens": 24502,
+   "answer": "752522",
+   "long_new": true,
+   "zone": "prefix_middle",
+   "needle_token": 12238,
+   "new_tokens": 34910
+  },
+  {
+   "id": "c15.t3",
+   "cls": "T3",
+   "chain": "c15",
+   "segs": [
+    "c15.t1",
+    "c15.x2",
+    "c15.x3"
+   ],
+   "tokens": 61373,
+   "prefix_tokens": 59412,
+   "answer": "950463",
+   "zone": "last",
+   "needle_token": 60212,
+   "new_tokens": 1961
+  },
+  {
+   "id": "c16.t1",
+   "cls": "T1",
+   "chain": "c16",
+   "segs": [
+    "c16.t1"
+   ],
+   "tokens": 30848,
+   "prefix_tokens": 0,
+   "answer": "437815",
+   "zone": "pre_boundary",
+   "needle_token": 16055,
+   "new_tokens": 30848
+  },
+  {
+   "id": "c16.t2",
+   "cls": "T2",
+   "chain": "c16",
+   "segs": [
+    "c16.t1",
+    "c16.x2"
+   ],
+   "tokens": 61518,
+   "prefix_tokens": 30848,
+   "answer": "233700",
+   "long_new": true,
+   "zone": "pre_boundary",
+   "needle_token": 46908,
+   "new_tokens": 30670
+  },
+  {
+   "id": "c16.t3",
+   "cls": "T3",
+   "chain": "c16",
+   "segs": [
+    "c16.t1",
+    "c16.x2",
+    "c16.x3"
+   ],
+   "tokens": 63478,
+   "prefix_tokens": 61518,
+   "answer": "959846",
+   "zone": "prefix_middle",
+   "needle_token": 30739,
+   "new_tokens": 1960
+  },
+  {
+   "id": "c17.t1",
+   "cls": "T1",
+   "chain": "c17",
+   "segs": [
+    "c17.t1"
+   ],
+   "tokens": 19938,
+   "prefix_tokens": 0,
+   "answer": "414727",
+   "zone": "post_boundary",
+   "needle_token": 16745,
+   "new_tokens": 19938
+  },
+  {
+   "id": "c17.t2",
+   "cls": "T2",
+   "chain": "c17",
+   "segs": [
+    "c17.t1",
+    "c17.x2"
+   ],
+   "tokens": 21478,
+   "prefix_tokens": 19938,
+   "answer": "768273",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 18783,
+   "new_tokens": 1540
+  },
+  {
+   "id": "c17.t3",
+   "cls": "T3",
+   "chain": "c17",
+   "segs": [
+    "c17.t1",
+    "c17.x2",
+    "c17.x3"
+   ],
+   "tokens": 22575,
+   "prefix_tokens": 21478,
+   "answer": "477317",
+   "zone": "last",
+   "needle_token": 21501,
+   "new_tokens": 1097
+  },
+  {
+   "id": "c18.t1",
+   "cls": "T1",
+   "chain": "c18",
+   "segs": [
+    "c18.t1"
+   ],
+   "tokens": 27306,
+   "prefix_tokens": 0,
+   "answer": "494148",
+   "zone": "middle",
+   "needle_token": 13632,
+   "new_tokens": 27306
+  },
+  {
+   "id": "c18.t2",
+   "cls": "T2",
+   "chain": "c18",
+   "segs": [
+    "c18.t1",
+    "c18.x2"
+   ],
+   "tokens": 47988,
+   "prefix_tokens": 27306,
+   "answer": "466820",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 44058,
+   "new_tokens": 20682
+  },
+  {
+   "id": "c18.t3",
+   "cls": "T3",
+   "chain": "c18",
+   "segs": [
+    "c18.t1",
+    "c18.x2",
+    "c18.x3"
+   ],
+   "tokens": 49173,
+   "prefix_tokens": 47988,
+   "answer": "647417",
+   "zone": "prefix_middle",
+   "needle_token": 23981,
+   "new_tokens": 1185
+  },
+  {
+   "id": "c19.t1",
+   "cls": "T1",
+   "chain": "c19",
+   "segs": [
+    "c19.t1"
+   ],
+   "tokens": 27906,
+   "prefix_tokens": 0,
+   "answer": "861679",
+   "zone": "last",
+   "needle_token": 26740,
+   "new_tokens": 27906
+  },
+  {
+   "id": "c19.t2",
+   "cls": "T2",
+   "chain": "c19",
+   "segs": [
+    "c19.t1",
+    "c19.x2"
+   ],
+   "tokens": 50435,
+   "prefix_tokens": 27906,
+   "answer": "358574",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 29036,
+   "new_tokens": 22529
+  },
+  {
+   "id": "c19.t3",
+   "cls": "T3",
+   "chain": "c19",
+   "segs": [
+    "c19.t1",
+    "c19.x2",
+    "c19.x3"
+   ],
+   "tokens": 51702,
+   "prefix_tokens": 50435,
+   "answer": "434243",
+   "zone": "last",
+   "needle_token": 50544,
+   "new_tokens": 1267
+  },
+  {
+   "id": "c20.t1",
+   "cls": "T1",
+   "chain": "c20",
+   "segs": [
+    "c20.t1"
+   ],
+   "tokens": 18643,
+   "prefix_tokens": 0,
+   "answer": "472980",
+   "zone": "first",
+   "needle_token": 1117,
+   "new_tokens": 18643
+  },
+  {
+   "id": "c20.t2",
+   "cls": "T2",
+   "chain": "c20",
+   "segs": [
+    "c20.t1",
+    "c20.x2"
+   ],
+   "tokens": 43394,
+   "prefix_tokens": 18643,
+   "answer": "472980",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1117,
+   "new_tokens": 24751
+  },
+  {
+   "id": "c20.t3",
+   "cls": "T3",
+   "chain": "c20",
+   "segs": [
+    "c20.t1",
+    "c20.x2",
+    "c20.x3"
+   ],
+   "tokens": 45204,
+   "prefix_tokens": 43394,
+   "answer": "927601",
+   "zone": "prefix_middle",
+   "needle_token": 21676,
+   "new_tokens": 1810
+  },
+  {
+   "id": "c21.t1",
+   "cls": "T1",
+   "chain": "c21",
+   "segs": [
+    "c21.t1"
+   ],
+   "tokens": 22060,
+   "prefix_tokens": 0,
+   "answer": "590622",
+   "zone": "pre_boundary",
+   "needle_token": 16061,
+   "new_tokens": 22060
+  },
+  {
+   "id": "c21.t2",
+   "cls": "T2",
+   "chain": "c21",
+   "segs": [
+    "c21.t1",
+    "c21.x2"
+   ],
+   "tokens": 23521,
+   "prefix_tokens": 22060,
+   "answer": "247377",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 22359,
+   "new_tokens": 1461
+  },
+  {
+   "id": "c21.t3",
+   "cls": "T3",
+   "chain": "c21",
+   "segs": [
+    "c21.t1",
+    "c21.x2",
+    "c21.x3"
+   ],
+   "tokens": 24997,
+   "prefix_tokens": 23521,
+   "answer": "412388",
+   "zone": "last",
+   "needle_token": 23841,
+   "new_tokens": 1476
+  },
+  {
+   "id": "c22.t1",
+   "cls": "T1",
+   "chain": "c22",
+   "segs": [
+    "c22.t1"
+   ],
+   "tokens": 29878,
+   "prefix_tokens": 0,
+   "answer": "212352",
+   "zone": "post_boundary",
+   "needle_token": 16751,
+   "new_tokens": 29878
+  },
+  {
+   "id": "c22.t2",
+   "cls": "T2",
+   "chain": "c22",
+   "segs": [
+    "c22.t1",
+    "c22.x2"
+   ],
+   "tokens": 31812,
+   "prefix_tokens": 29878,
+   "answer": "490542",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 14927,
+   "new_tokens": 1934
+  },
+  {
+   "id": "c22.t3",
+   "cls": "T3",
+   "chain": "c22",
+   "segs": [
+    "c22.t1",
+    "c22.x2",
+    "c22.x3"
+   ],
+   "tokens": 33652,
+   "prefix_tokens": 31812,
+   "answer": "575080",
+   "zone": "prefix_middle",
+   "needle_token": 15886,
+   "new_tokens": 1840
+  },
+  {
+   "id": "c23.t1",
+   "cls": "T1",
+   "chain": "c23",
+   "segs": [
+    "c23.t1"
+   ],
+   "tokens": 19761,
+   "prefix_tokens": 0,
+   "answer": "297182",
+   "zone": "middle",
+   "needle_token": 9853,
+   "new_tokens": 19761
+  },
+  {
+   "id": "c23.t2",
+   "cls": "T2",
+   "chain": "c23",
+   "segs": [
+    "c23.t1",
+    "c23.x2"
+   ],
+   "tokens": 21323,
+   "prefix_tokens": 19761,
+   "answer": "651894",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 20162,
+   "new_tokens": 1562
+  },
+  {
+   "id": "c23.t3",
+   "cls": "T3",
+   "chain": "c23",
+   "segs": [
+    "c23.t1",
+    "c23.x2",
+    "c23.x3"
+   ],
+   "tokens": 23162,
+   "prefix_tokens": 21323,
+   "answer": "259303",
+   "zone": "last",
+   "needle_token": 22001,
+   "new_tokens": 1839
+  },
+  {
+   "id": "c24.t1",
+   "cls": "T1",
+   "chain": "c24",
+   "segs": [
+    "c24.t1"
+   ],
+   "tokens": 31165,
+   "prefix_tokens": 0,
+   "answer": "430075",
+   "zone": "last",
+   "needle_token": 30005,
+   "new_tokens": 31165
+  },
+  {
+   "id": "c24.t2",
+   "cls": "T2",
+   "chain": "c24",
+   "segs": [
+    "c24.t1",
+    "c24.x2"
+   ],
+   "tokens": 32449,
+   "prefix_tokens": 31165,
+   "answer": "430075",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 30005,
+   "new_tokens": 1284
+  },
+  {
+   "id": "c24.t3",
+   "cls": "T3",
+   "chain": "c24",
+   "segs": [
+    "c24.t1",
+    "c24.x2",
+    "c24.x3"
+   ],
+   "tokens": 34004,
+   "prefix_tokens": 32449,
+   "answer": "228136",
+   "zone": "prefix_middle",
+   "needle_token": 16203,
+   "new_tokens": 1555
+  },
+  {
+   "id": "c25.t1",
+   "cls": "T1",
+   "chain": "c25",
+   "segs": [
+    "c25.t1"
+   ],
+   "tokens": 25898,
+   "prefix_tokens": 0,
+   "answer": "386773",
+   "zone": "first",
+   "needle_token": 1112,
+   "new_tokens": 25898
+  },
+  {
+   "id": "c25.t2",
+   "cls": "T2",
+   "chain": "c25",
+   "segs": [
+    "c25.t1",
+    "c25.x2"
+   ],
+   "tokens": 55517,
+   "prefix_tokens": 25898,
+   "answer": "917891",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 42663,
+   "new_tokens": 29619
+  },
+  {
+   "id": "c25.t3",
+   "cls": "T3",
+   "chain": "c25",
+   "segs": [
+    "c25.t1",
+    "c25.x2",
+    "c25.x3"
+   ],
+   "tokens": 57524,
+   "prefix_tokens": 55517,
+   "answer": "740767",
+   "zone": "last",
+   "needle_token": 56368,
+   "new_tokens": 2007
+  },
+  {
+   "id": "c26.t1",
+   "cls": "T1",
+   "chain": "c26",
+   "segs": [
+    "c26.t1"
+   ],
+   "tokens": 26979,
+   "prefix_tokens": 0,
+   "answer": "223337",
+   "zone": "pre_boundary",
+   "needle_token": 16056,
+   "new_tokens": 26979
+  },
+  {
+   "id": "c26.t2",
+   "cls": "T2",
+   "chain": "c26",
+   "segs": [
+    "c26.t1",
+    "c26.x2"
+   ],
+   "tokens": 28933,
+   "prefix_tokens": 26979,
+   "answer": "188062",
+   "long_new": false,
+   "zone": "first",
+   "needle_token": 28107,
+   "new_tokens": 1954
+  },
+  {
+   "id": "c26.t3",
+   "cls": "T3",
+   "chain": "c26",
+   "segs": [
+    "c26.t1",
+    "c26.x2",
+    "c26.x3"
+   ],
+   "tokens": 30045,
+   "prefix_tokens": 28933,
+   "answer": "167887",
+   "zone": "prefix_middle",
+   "needle_token": 14452,
+   "new_tokens": 1112
+  },
+  {
+   "id": "c27.t1",
+   "cls": "T1",
+   "chain": "c27",
+   "segs": [
+    "c27.t1"
+   ],
+   "tokens": 26192,
+   "prefix_tokens": 0,
+   "answer": "861483",
+   "zone": "post_boundary",
+   "needle_token": 16757,
+   "new_tokens": 26192
+  },
+  {
+   "id": "c27.t2",
+   "cls": "T2",
+   "chain": "c27",
+   "segs": [
+    "c27.t1",
+    "c27.x2"
+   ],
+   "tokens": 27712,
+   "prefix_tokens": 26192,
+   "answer": "511464",
+   "long_new": false,
+   "zone": "prefix_first",
+   "needle_token": 1112,
+   "new_tokens": 1520
+  },
+  {
+   "id": "c27.t3",
+   "cls": "T3",
+   "chain": "c27",
+   "segs": [
+    "c27.t1",
+    "c27.x2",
+    "c27.x3"
+   ],
+   "tokens": 29601,
+   "prefix_tokens": 27712,
+   "answer": "337749",
+   "zone": "last",
+   "needle_token": 28445,
+   "new_tokens": 1889
+  },
+  {
+   "id": "c28.t1",
+   "cls": "T1",
+   "chain": "c28",
+   "segs": [
+    "c28.t1"
+   ],
+   "tokens": 32757,
+   "prefix_tokens": 0,
+   "answer": "353572",
+   "zone": "middle",
+   "needle_token": 16353,
+   "new_tokens": 32757
+  },
+  {
+   "id": "c28.t2",
+   "cls": "T2",
+   "chain": "c28",
+   "segs": [
+    "c28.t1",
+    "c28.x2"
+   ],
+   "tokens": 54581,
+   "prefix_tokens": 32757,
+   "answer": "424571",
+   "long_new": true,
+   "zone": "last",
+   "needle_token": 53430,
+   "new_tokens": 21824
+  },
+  {
+   "id": "c28.t3",
+   "cls": "T3",
+   "chain": "c28",
+   "segs": [
+    "c28.t1",
+    "c28.x2",
+    "c28.x3"
+   ],
+   "tokens": 56421,
+   "prefix_tokens": 54581,
+   "answer": "246990",
+   "zone": "prefix_middle",
+   "needle_token": 27278,
+   "new_tokens": 1840
+  },
+  {
+   "id": "c29.t1",
+   "cls": "T1",
+   "chain": "c29",
+   "segs": [
+    "c29.t1"
+   ],
+   "tokens": 27678,
+   "prefix_tokens": 0,
+   "answer": "865711",
+   "zone": "last",
+   "needle_token": 26527,
+   "new_tokens": 27678
+  },
+  {
+   "id": "c29.t2",
+   "cls": "T2",
+   "chain": "c29",
+   "segs": [
+    "c29.t1",
+    "c29.x2"
+   ],
+   "tokens": 51068,
+   "prefix_tokens": 27678,
+   "answer": "839139",
+   "long_new": true,
+   "zone": "prefix_middle",
+   "needle_token": 13826,
+   "new_tokens": 23390
+  },
+  {
+   "id": "c29.t3",
+   "cls": "T3",
+   "chain": "c29",
+   "segs": [
+    "c29.t1",
+    "c29.x2",
+    "c29.x3"
+   ],
+   "tokens": 52548,
+   "prefix_tokens": 51068,
+   "answer": "830068",
+   "zone": "last",
+   "needle_token": 51382,
+   "new_tokens": 1480
+  },
+  {
+   "id": "c30.t1",
+   "cls": "T1",
+   "chain": "c30",
+   "segs": [
+    "c30.t1"
+   ],
+   "tokens": 44859,
+   "prefix_tokens": 0,
+   "answer": "603074",
+   "zone": "first",
+   "needle_token": 1122,
+   "new_tokens": 44859
+  },
+  {
+   "id": "c30.t2",
+   "cls": "T2",
+   "chain": "c30",
+   "segs": [
+    "c30.t1",
+    "c30.x2"
+   ],
+   "tokens": 46768,
+   "prefix_tokens": 44859,
+   "answer": "586736",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 45606,
+   "new_tokens": 1909
+  },
+  {
+   "id": "c30.t3",
+   "cls": "T3",
+   "chain": "c30",
+   "segs": [
+    "c30.t1",
+    "c30.x2",
+    "c30.x3"
+   ],
+   "tokens": 48572,
+   "prefix_tokens": 46768,
+   "answer": "558976",
+   "zone": "prefix_middle",
+   "needle_token": 23356,
+   "new_tokens": 1804
+  },
+  {
+   "id": "c31.t1",
+   "cls": "T1",
+   "chain": "c31",
+   "segs": [
+    "c31.t1"
+   ],
+   "tokens": 53653,
+   "prefix_tokens": 0,
+   "answer": "499984",
+   "zone": "pre_boundary",
+   "needle_token": 48829,
+   "new_tokens": 53653
+  },
+  {
+   "id": "c31.t2",
+   "cls": "T2",
+   "chain": "c31",
+   "segs": [
+    "c31.t1",
+    "c31.x2"
+   ],
+   "tokens": 54993,
+   "prefix_tokens": 53653,
+   "answer": "195527",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 52490,
+   "new_tokens": 1340
+  },
+  {
+   "id": "c31.t3",
+   "cls": "T3",
+   "chain": "c31",
+   "segs": [
+    "c31.t1",
+    "c31.x2",
+    "c31.x3"
+   ],
+   "tokens": 56489,
+   "prefix_tokens": 54993,
+   "answer": "494290",
+   "zone": "last",
+   "needle_token": 55326,
+   "new_tokens": 1496
+  },
+  {
+   "id": "c32.t1",
+   "cls": "T1",
+   "chain": "c32",
+   "segs": [
+    "c32.t1"
+   ],
+   "tokens": 52187,
+   "prefix_tokens": 0,
+   "answer": "143522",
+   "zone": "post_boundary",
+   "needle_token": 49524,
+   "new_tokens": 52187
+  },
+  {
+   "id": "c32.t2",
+   "cls": "T2",
+   "chain": "c32",
+   "segs": [
+    "c32.t1",
+    "c32.x2"
+   ],
+   "tokens": 70225,
+   "prefix_tokens": 52187,
+   "answer": "531149",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 68945,
+   "new_tokens": 18038
+  },
+  {
+   "id": "c32.t3",
+   "cls": "T3",
+   "chain": "c32",
+   "segs": [
+    "c32.t1",
+    "c32.x2",
+    "c32.x3"
+   ],
+   "tokens": 71689,
+   "prefix_tokens": 70225,
+   "answer": "737050",
+   "zone": "prefix_middle",
+   "needle_token": 35093,
+   "new_tokens": 1464
+  },
+  {
+   "id": "c33.t1",
+   "cls": "T1",
+   "chain": "c33",
+   "segs": [
+    "c33.t1"
+   ],
+   "tokens": 57611,
+   "prefix_tokens": 0,
+   "answer": "381047",
+   "zone": "middle",
+   "needle_token": 28789,
+   "new_tokens": 57611
+  },
+  {
+   "id": "c33.t2",
+   "cls": "T2",
+   "chain": "c33",
+   "segs": [
+    "c33.t1",
+    "c33.x2"
+   ],
+   "tokens": 85526,
+   "prefix_tokens": 57611,
+   "answer": "232831",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 58732,
+   "new_tokens": 27915
+  },
+  {
+   "id": "c33.t3",
+   "cls": "T3",
+   "chain": "c33",
+   "segs": [
+    "c33.t1",
+    "c33.x2",
+    "c33.x3"
+   ],
+   "tokens": 87517,
+   "prefix_tokens": 85526,
+   "answer": "303478",
+   "zone": "last",
+   "needle_token": 86358,
+   "new_tokens": 1991
+  },
+  {
+   "id": "c34.t1",
+   "cls": "T1",
+   "chain": "c34",
+   "segs": [
+    "c34.t1"
+   ],
+   "tokens": 42328,
+   "prefix_tokens": 0,
+   "answer": "486630",
+   "zone": "last",
+   "needle_token": 41176,
+   "new_tokens": 42328
+  },
+  {
+   "id": "c34.t2",
+   "cls": "T2",
+   "chain": "c34",
+   "segs": [
+    "c34.t1",
+    "c34.x2"
+   ],
+   "tokens": 78296,
+   "prefix_tokens": 42328,
+   "answer": "746531",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1127,
+   "new_tokens": 35968
+  },
+  {
+   "id": "c34.t3",
+   "cls": "T3",
+   "chain": "c34",
+   "segs": [
+    "c34.t1",
+    "c34.x2",
+    "c34.x3"
+   ],
+   "tokens": 79428,
+   "prefix_tokens": 78296,
+   "answer": "537051",
+   "zone": "prefix_middle",
+   "needle_token": 39129,
+   "new_tokens": 1132
+  },
+  {
+   "id": "c35.t1",
+   "cls": "T1",
+   "chain": "c35",
+   "segs": [
+    "c35.t1"
+   ],
+   "tokens": 47026,
+   "prefix_tokens": 0,
+   "answer": "411540",
+   "zone": "first",
+   "needle_token": 1124,
+   "new_tokens": 47026
+  },
+  {
+   "id": "c35.t2",
+   "cls": "T2",
+   "chain": "c35",
+   "segs": [
+    "c35.t1",
+    "c35.x2"
+   ],
+   "tokens": 48432,
+   "prefix_tokens": 47026,
+   "answer": "975672",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 47273,
+   "new_tokens": 1406
+  },
+  {
+   "id": "c35.t3",
+   "cls": "T3",
+   "chain": "c35",
+   "segs": [
+    "c35.t1",
+    "c35.x2",
+    "c35.x3"
+   ],
+   "tokens": 50142,
+   "prefix_tokens": 48432,
+   "answer": "272857",
+   "zone": "last",
+   "needle_token": 48989,
+   "new_tokens": 1710
+  },
+  {
+   "id": "c36.t1",
+   "cls": "T1",
+   "chain": "c36",
+   "segs": [
+    "c36.t1"
+   ],
+   "tokens": 49375,
+   "prefix_tokens": 0,
+   "answer": "117959",
+   "zone": "pre_boundary",
+   "needle_token": 48820,
+   "new_tokens": 49375
+  },
+  {
+   "id": "c36.t2",
+   "cls": "T2",
+   "chain": "c36",
+   "segs": [
+    "c36.t1",
+    "c36.x2"
+   ],
+   "tokens": 79706,
+   "prefix_tokens": 49375,
+   "answer": "719861",
+   "long_new": true,
+   "zone": "prefix_middle",
+   "needle_token": 24671,
+   "new_tokens": 30331
+  },
+  {
+   "id": "c36.t3",
+   "cls": "T3",
+   "chain": "c36",
+   "segs": [
+    "c36.t1",
+    "c36.x2",
+    "c36.x3"
+   ],
+   "tokens": 81333,
+   "prefix_tokens": 79706,
+   "answer": "178377",
+   "zone": "prefix_middle",
+   "needle_token": 39839,
+   "new_tokens": 1627
+  },
+  {
+   "id": "c37.t1",
+   "cls": "T1",
+   "chain": "c37",
+   "segs": [
+    "c37.t1"
+   ],
+   "tokens": 54164,
+   "prefix_tokens": 0,
+   "answer": "313448",
+   "zone": "post_boundary",
+   "needle_token": 49512,
+   "new_tokens": 54164
+  },
+  {
+   "id": "c37.t2",
+   "cls": "T2",
+   "chain": "c37",
+   "segs": [
+    "c37.t1",
+    "c37.x2"
+   ],
+   "tokens": 56196,
+   "prefix_tokens": 54164,
+   "answer": "445553",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 55034,
+   "new_tokens": 2032
+  },
+  {
+   "id": "c37.t3",
+   "cls": "T3",
+   "chain": "c37",
+   "segs": [
+    "c37.t1",
+    "c37.x2",
+    "c37.x3"
+   ],
+   "tokens": 57575,
+   "prefix_tokens": 56196,
+   "answer": "387392",
+   "zone": "last",
+   "needle_token": 56410,
+   "new_tokens": 1379
+  },
+  {
+   "id": "c38.t1",
+   "cls": "T1",
+   "chain": "c38",
+   "segs": [
+    "c38.t1"
+   ],
+   "tokens": 53075,
+   "prefix_tokens": 0,
+   "answer": "627866",
+   "zone": "middle",
+   "needle_token": 26527,
+   "new_tokens": 53075
+  },
+  {
+   "id": "c38.t2",
+   "cls": "T2",
+   "chain": "c38",
+   "segs": [
+    "c38.t1",
+    "c38.x2"
+   ],
+   "tokens": 83515,
+   "prefix_tokens": 53075,
+   "answer": "222795",
+   "long_new": true,
+   "zone": "prefix_last",
+   "needle_token": 51911,
+   "new_tokens": 30440
+  },
+  {
+   "id": "c38.t3",
+   "cls": "T3",
+   "chain": "c38",
+   "segs": [
+    "c38.t1",
+    "c38.x2",
+    "c38.x3"
+   ],
+   "tokens": 84651,
+   "prefix_tokens": 83515,
+   "answer": "599878",
+   "zone": "prefix_middle",
+   "needle_token": 41741,
+   "new_tokens": 1136
+  },
+  {
+   "id": "c39.t1",
+   "cls": "T1",
+   "chain": "c39",
+   "segs": [
+    "c39.t1"
+   ],
+   "tokens": 53264,
+   "prefix_tokens": 0,
+   "answer": "475455",
+   "zone": "last",
+   "needle_token": 52098,
+   "new_tokens": 53264
+  },
+  {
+   "id": "c39.t2",
+   "cls": "T2",
+   "chain": "c39",
+   "segs": [
+    "c39.t1",
+    "c39.x2"
+   ],
+   "tokens": 54893,
+   "prefix_tokens": 53264,
+   "answer": "298853",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 53742,
+   "new_tokens": 1629
+  },
+  {
+   "id": "c39.t3",
+   "cls": "T3",
+   "chain": "c39",
+   "segs": [
+    "c39.t1",
+    "c39.x2",
+    "c39.x3"
+   ],
+   "tokens": 56136,
+   "prefix_tokens": 54893,
+   "answer": "561914",
+   "zone": "last",
+   "needle_token": 54985,
+   "new_tokens": 1243
+  },
+  {
+   "id": "c40.t1",
+   "cls": "T1",
+   "chain": "c40",
+   "segs": [
+    "c40.t1"
+   ],
+   "tokens": 37536,
+   "prefix_tokens": 0,
+   "answer": "264545",
+   "zone": "first",
+   "needle_token": 1117,
+   "new_tokens": 37536
+  },
+  {
+   "id": "c40.t2",
+   "cls": "T2",
+   "chain": "c40",
+   "segs": [
+    "c40.t1",
+    "c40.x2"
+   ],
+   "tokens": 72465,
+   "prefix_tokens": 37536,
+   "answer": "817855",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 38666,
+   "new_tokens": 34929
+  },
+  {
+   "id": "c40.t3",
+   "cls": "T3",
+   "chain": "c40",
+   "segs": [
+    "c40.t1",
+    "c40.x2",
+    "c40.x3"
+   ],
+   "tokens": 73900,
+   "prefix_tokens": 72465,
+   "answer": "700392",
+   "zone": "prefix_middle",
+   "needle_token": 36218,
+   "new_tokens": 1435
+  },
+  {
+   "id": "c41.t1",
+   "cls": "T1",
+   "chain": "c41",
+   "segs": [
+    "c41.t1"
+   ],
+   "tokens": 50807,
+   "prefix_tokens": 0,
+   "answer": "364215",
+   "zone": "pre_boundary",
+   "needle_token": 48823,
+   "new_tokens": 50807
+  },
+  {
+   "id": "c41.t2",
+   "cls": "T2",
+   "chain": "c41",
+   "segs": [
+    "c41.t1",
+    "c41.x2"
+   ],
+   "tokens": 80276,
+   "prefix_tokens": 50807,
+   "answer": "228404",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1127,
+   "new_tokens": 29469
+  },
+  {
+   "id": "c41.t3",
+   "cls": "T3",
+   "chain": "c41",
+   "segs": [
+    "c41.t1",
+    "c41.x2",
+    "c41.x3"
+   ],
+   "tokens": 82255,
+   "prefix_tokens": 80276,
+   "answer": "410136",
+   "zone": "last",
+   "needle_token": 81091,
+   "new_tokens": 1979
+  },
+  {
+   "id": "c42.t1",
+   "cls": "T1",
+   "chain": "c42",
+   "segs": [
+    "c42.t1"
+   ],
+   "tokens": 46005,
+   "prefix_tokens": 0,
+   "answer": "435099",
+   "zone": "post_boundary",
+   "needle_token": 33138,
+   "new_tokens": 46005
+  },
+  {
+   "id": "c42.t2",
+   "cls": "T2",
+   "chain": "c42",
+   "segs": [
+    "c42.t1",
+    "c42.x2"
+   ],
+   "tokens": 47743,
+   "prefix_tokens": 46005,
+   "answer": "487858",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 46580,
+   "new_tokens": 1738
+  },
+  {
+   "id": "c42.t3",
+   "cls": "T3",
+   "chain": "c42",
+   "segs": [
+    "c42.t1",
+    "c42.x2",
+    "c42.x3"
+   ],
+   "tokens": 49120,
+   "prefix_tokens": 47743,
+   "answer": "641969",
+   "zone": "prefix_middle",
+   "needle_token": 23857,
+   "new_tokens": 1377
+  },
+  {
+   "id": "c43.t1",
+   "cls": "T1",
+   "chain": "c43",
+   "segs": [
+    "c43.t1"
+   ],
+   "tokens": 52106,
+   "prefix_tokens": 0,
+   "answer": "720556",
+   "zone": "middle",
+   "needle_token": 26042,
+   "new_tokens": 52106
+  },
+  {
+   "id": "c43.t2",
+   "cls": "T2",
+   "chain": "c43",
+   "segs": [
+    "c43.t1",
+    "c43.x2"
+   ],
+   "tokens": 53673,
+   "prefix_tokens": 52106,
+   "answer": "720556",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 26042,
+   "new_tokens": 1567
+  },
+  {
+   "id": "c43.t3",
+   "cls": "T3",
+   "chain": "c43",
+   "segs": [
+    "c43.t1",
+    "c43.x2",
+    "c43.x3"
+   ],
+   "tokens": 55097,
+   "prefix_tokens": 53673,
+   "answer": "426477",
+   "zone": "last",
+   "needle_token": 53938,
+   "new_tokens": 1424
+  },
+  {
+   "id": "c44.t1",
+   "cls": "T1",
+   "chain": "c44",
+   "segs": [
+    "c44.t1"
+   ],
+   "tokens": 48488,
+   "prefix_tokens": 0,
+   "answer": "247779",
+   "zone": "last",
+   "needle_token": 47328,
+   "new_tokens": 48488
+  },
+  {
+   "id": "c44.t2",
+   "cls": "T2",
+   "chain": "c44",
+   "segs": [
+    "c44.t1",
+    "c44.x2"
+   ],
+   "tokens": 72417,
+   "prefix_tokens": 48488,
+   "answer": "520245",
+   "long_new": true,
+   "zone": "pre_boundary",
+   "needle_token": 64546,
+   "new_tokens": 23929
+  },
+  {
+   "id": "c44.t3",
+   "cls": "T3",
+   "chain": "c44",
+   "segs": [
+    "c44.t1",
+    "c44.x2",
+    "c44.x3"
+   ],
+   "tokens": 74229,
+   "prefix_tokens": 72417,
+   "answer": "739002",
+   "zone": "prefix_middle",
+   "needle_token": 36191,
+   "new_tokens": 1812
+  },
+  {
+   "id": "c45.t1",
+   "cls": "T1",
+   "chain": "c45",
+   "segs": [
+    "c45.t1"
+   ],
+   "tokens": 118511,
+   "prefix_tokens": 0,
+   "answer": "424831",
+   "zone": "first",
+   "needle_token": 1124,
+   "new_tokens": 118511
+  },
+  {
+   "id": "c45.t2",
+   "cls": "T2",
+   "chain": "c45",
+   "segs": [
+    "c45.t1",
+    "c45.x2"
+   ],
+   "tokens": 119768,
+   "prefix_tokens": 118511,
+   "answer": "321209",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 117348,
+   "new_tokens": 1257
+  },
+  {
+   "id": "c45.t3",
+   "cls": "T3",
+   "chain": "c45",
+   "segs": [
+    "c45.t1",
+    "c45.x2",
+    "c45.x3"
+   ],
+   "tokens": 121075,
+   "prefix_tokens": 119768,
+   "answer": "512651",
+   "zone": "last",
+   "needle_token": 119914,
+   "new_tokens": 1307
+  },
+  {
+   "id": "c46.t1",
+   "cls": "T1",
+   "chain": "c46",
+   "segs": [
+    "c46.t1"
+   ],
+   "tokens": 129893,
+   "prefix_tokens": 0,
+   "answer": "874848",
+   "zone": "pre_boundary",
+   "needle_token": 114361,
+   "new_tokens": 129893
+  },
+  {
+   "id": "c46.t2",
+   "cls": "T2",
+   "chain": "c46",
+   "segs": [
+    "c46.t1",
+    "c46.x2"
+   ],
+   "tokens": 131813,
+   "prefix_tokens": 129893,
+   "answer": "976628",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 130665,
+   "new_tokens": 1920
+  },
+  {
+   "id": "c46.t3",
+   "cls": "T3",
+   "chain": "c46",
+   "segs": [
+    "c46.t1",
+    "c46.x2",
+    "c46.x3"
+   ],
+   "tokens": 133637,
+   "prefix_tokens": 131813,
+   "answer": "211671",
+   "zone": "prefix_middle",
+   "needle_token": 65882,
+   "new_tokens": 1824
+  },
+  {
+   "id": "c47.t1",
+   "cls": "T1",
+   "chain": "c47",
+   "segs": [
+    "c47.t1"
+   ],
+   "tokens": 130046,
+   "prefix_tokens": 0,
+   "answer": "546636",
+   "zone": "post_boundary",
+   "needle_token": 115059,
+   "new_tokens": 130046
+  },
+  {
+   "id": "c47.t2",
+   "cls": "T2",
+   "chain": "c47",
+   "segs": [
+    "c47.t1",
+    "c47.x2"
+   ],
+   "tokens": 132072,
+   "prefix_tokens": 130046,
+   "answer": "745734",
+   "long_new": false,
+   "zone": "first",
+   "needle_token": 131173,
+   "new_tokens": 2026
+  },
+  {
+   "id": "c47.t3",
+   "cls": "T3",
+   "chain": "c47",
+   "segs": [
+    "c47.t1",
+    "c47.x2",
+    "c47.x3"
+   ],
+   "tokens": 133857,
+   "prefix_tokens": 132072,
+   "answer": "392041",
+   "zone": "last",
+   "needle_token": 132699,
+   "new_tokens": 1785
+  },
+  {
+   "id": "c48.t1",
+   "cls": "T1",
+   "chain": "c48",
+   "segs": [
+    "c48.t1"
+   ],
+   "tokens": 122426,
+   "prefix_tokens": 0,
+   "answer": "981013",
+   "zone": "middle",
+   "needle_token": 61195,
+   "new_tokens": 122426
+  },
+  {
+   "id": "c48.t2",
+   "cls": "T2",
+   "chain": "c48",
+   "segs": [
+    "c48.t1",
+    "c48.x2"
+   ],
+   "tokens": 155563,
+   "prefix_tokens": 122426,
+   "answer": "567656",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1127,
+   "new_tokens": 33137
+  },
+  {
+   "id": "c48.t3",
+   "cls": "T3",
+   "chain": "c48",
+   "segs": [
+    "c48.t1",
+    "c48.x2",
+    "c48.x3"
+   ],
+   "tokens": 157594,
+   "prefix_tokens": 155563,
+   "answer": "671014",
+   "zone": "prefix_middle",
+   "needle_token": 77759,
+   "new_tokens": 2031
+  },
+  {
+   "id": "c49.t1",
+   "cls": "T1",
+   "chain": "c49",
+   "segs": [
+    "c49.t1"
+   ],
+   "tokens": 123170,
+   "prefix_tokens": 0,
+   "answer": "897775",
+   "zone": "last",
+   "needle_token": 122012,
+   "new_tokens": 123170
+  },
+  {
+   "id": "c49.t2",
+   "cls": "T2",
+   "chain": "c49",
+   "segs": [
+    "c49.t1",
+    "c49.x2"
+   ],
+   "tokens": 154424,
+   "prefix_tokens": 123170,
+   "answer": "777353",
+   "long_new": true,
+   "zone": "last",
+   "needle_token": 153274,
+   "new_tokens": 31254
+  },
+  {
+   "id": "c49.t3",
+   "cls": "T3",
+   "chain": "c49",
+   "segs": [
+    "c49.t1",
+    "c49.x2",
+    "c49.x3"
+   ],
+   "tokens": 156043,
+   "prefix_tokens": 154424,
+   "answer": "250815",
+   "zone": "last",
+   "needle_token": 154882,
+   "new_tokens": 1619
+  },
+  {
+   "id": "l00",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l00"
+   ],
+   "tokens": 114723,
+   "prefix_tokens": 0,
+   "answer": "364883",
+   "zone": "last",
+   "needle_token": 113574,
+   "new_tokens": 114723
+  },
+  {
+   "id": "l01",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l01"
+   ],
+   "tokens": 114294,
+   "prefix_tokens": 0,
+   "answer": "660528",
+   "zone": "first",
+   "needle_token": 1122,
+   "new_tokens": 114294
+  },
+  {
+   "id": "l02",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l02"
+   ],
+   "tokens": 102245,
+   "prefix_tokens": 0,
+   "answer": "137951",
+   "zone": "pre_boundary",
+   "needle_token": 97968,
+   "new_tokens": 102245
+  },
+  {
+   "id": "l03",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l03"
+   ],
+   "tokens": 101996,
+   "prefix_tokens": 0,
+   "answer": "433510",
+   "zone": "middle",
+   "needle_token": 50984,
+   "new_tokens": 101996
+  },
+  {
+   "id": "l04",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l04"
+   ],
+   "tokens": 110386,
+   "prefix_tokens": 0,
+   "answer": "486821",
+   "zone": "post_boundary",
+   "needle_token": 98677,
+   "new_tokens": 110386
+  },
+  {
+   "id": "l05",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l05"
+   ],
+   "tokens": 135753,
+   "prefix_tokens": 0,
+   "answer": "581101",
+   "zone": "last",
+   "needle_token": 134596,
+   "new_tokens": 135753
+  },
+  {
+   "id": "l06",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l06"
+   ],
+   "tokens": 136970,
+   "prefix_tokens": 0,
+   "answer": "704491",
+   "zone": "first",
+   "needle_token": 1127,
+   "new_tokens": 136970
+  },
+  {
+   "id": "l07",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l07"
+   ],
+   "tokens": 124059,
+   "prefix_tokens": 0,
+   "answer": "835697",
+   "zone": "pre_boundary",
+   "needle_token": 114364,
+   "new_tokens": 124059
+  },
+  {
+   "id": "l08",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l08"
+   ],
+   "tokens": 139913,
+   "prefix_tokens": 0,
+   "answer": "536990",
+   "zone": "middle",
+   "needle_token": 69938,
+   "new_tokens": 139913
+  },
+  {
+   "id": "l09",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l09"
+   ],
+   "tokens": 134742,
+   "prefix_tokens": 0,
+   "answer": "943253",
+   "zone": "post_boundary",
+   "needle_token": 131444,
+   "new_tokens": 134742
+  },
+  {
+   "id": "l10",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l10"
+   ],
+   "tokens": 150028,
+   "prefix_tokens": 0,
+   "answer": "599107",
+   "zone": "last",
+   "needle_token": 148871,
+   "new_tokens": 150028
+  },
+  {
+   "id": "l11",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l11"
+   ],
+   "tokens": 148842,
+   "prefix_tokens": 0,
+   "answer": "736778",
+   "zone": "first",
+   "needle_token": 1112,
+   "new_tokens": 148842
+  },
+  {
+   "id": "l12",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l12"
+   ],
+   "tokens": 140375,
+   "prefix_tokens": 0,
+   "answer": "728167",
+   "zone": "pre_boundary",
+   "needle_token": 130749,
+   "new_tokens": 140375
+  },
+  {
+   "id": "l13",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l13"
+   ],
+   "tokens": 144604,
+   "prefix_tokens": 0,
+   "answer": "356677",
+   "zone": "middle",
+   "needle_token": 72277,
+   "new_tokens": 144604
+  },
+  {
+   "id": "l14",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l14"
+   ],
+   "tokens": 143379,
+   "prefix_tokens": 0,
+   "answer": "757263",
+   "zone": "post_boundary",
+   "needle_token": 131445,
+   "new_tokens": 143379
+  },
+  {
+   "id": "l15",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l15"
+   ],
+   "tokens": 133502,
+   "prefix_tokens": 0,
+   "answer": "185976",
+   "zone": "last",
+   "needle_token": 132340,
+   "new_tokens": 133502
+  },
+  {
+   "id": "l16",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l16"
+   ],
+   "tokens": 103582,
+   "prefix_tokens": 0,
+   "answer": "105867",
+   "zone": "first",
+   "needle_token": 1111,
+   "new_tokens": 103582
+  },
+  {
+   "id": "l17",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l17"
+   ],
+   "tokens": 105963,
+   "prefix_tokens": 0,
+   "answer": "241107",
+   "zone": "pre_boundary",
+   "needle_token": 97974,
+   "new_tokens": 105963
+  },
+  {
+   "id": "l18",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l18"
+   ],
+   "tokens": 102416,
+   "prefix_tokens": 0,
+   "answer": "390291",
+   "zone": "middle",
+   "needle_token": 51186,
+   "new_tokens": 102416
+  },
+  {
+   "id": "l19",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l19"
+   ],
+   "tokens": 114015,
+   "prefix_tokens": 0,
+   "answer": "195654",
+   "zone": "post_boundary",
+   "needle_token": 98680,
+   "new_tokens": 114015
+  },
+  {
+   "id": "l20",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l20"
+   ],
+   "tokens": 105526,
+   "prefix_tokens": 0,
+   "answer": "187667",
+   "zone": "last",
+   "needle_token": 104372,
+   "new_tokens": 105526
+  },
+  {
+   "id": "l21",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l21"
+   ],
+   "tokens": 133510,
+   "prefix_tokens": 0,
+   "answer": "738123",
+   "zone": "first",
+   "needle_token": 1127,
+   "new_tokens": 133510
+  },
+  {
+   "id": "l22",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l22"
+   ],
+   "tokens": 122142,
+   "prefix_tokens": 0,
+   "answer": "553235",
+   "zone": "pre_boundary",
+   "needle_token": 114364,
+   "new_tokens": 122142
+  },
+  {
+   "id": "l23",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l23"
+   ],
+   "tokens": 135862,
+   "prefix_tokens": 0,
+   "answer": "141198",
+   "zone": "middle",
+   "needle_token": 67906,
+   "new_tokens": 135862
+  },
+  {
+   "id": "l24",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l24"
+   ],
+   "tokens": 136725,
+   "prefix_tokens": 0,
+   "answer": "303455",
+   "zone": "post_boundary",
+   "needle_token": 131446,
+   "new_tokens": 136725
+  },
+  {
+   "id": "l25",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l25"
+   ],
+   "tokens": 123578,
+   "prefix_tokens": 0,
+   "answer": "374068",
+   "zone": "last",
+   "needle_token": 122426,
+   "new_tokens": 123578
+  },
+  {
+   "id": "l26",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l26"
+   ],
+   "tokens": 130428,
+   "prefix_tokens": 0,
+   "answer": "360687",
+   "zone": "first",
+   "needle_token": 1120,
+   "new_tokens": 130428
+  },
+  {
+   "id": "l27",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l27"
+   ],
+   "tokens": 142411,
+   "prefix_tokens": 0,
+   "answer": "127825",
+   "zone": "pre_boundary",
+   "needle_token": 130741,
+   "new_tokens": 142411
+  },
+  {
+   "id": "l28",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l28"
+   ],
+   "tokens": 126753,
+   "prefix_tokens": 0,
+   "answer": "153002",
+   "zone": "middle",
+   "needle_token": 63352,
+   "new_tokens": 126753
+  },
+  {
+   "id": "l29",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l29"
+   ],
+   "tokens": 146165,
+   "prefix_tokens": 0,
+   "answer": "185397",
+   "zone": "post_boundary",
+   "needle_token": 131437,
+   "new_tokens": 146165
+  },
+  {
+   "id": "l30",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l30"
+   ],
+   "tokens": 146226,
+   "prefix_tokens": 0,
+   "answer": "287740",
+   "zone": "last",
+   "needle_token": 145076,
+   "new_tokens": 146226
+  },
+  {
+   "id": "l31",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l31"
+   ],
+   "tokens": 132342,
+   "prefix_tokens": 0,
+   "answer": "361350",
+   "zone": "first",
+   "needle_token": 1123,
+   "new_tokens": 132342
+  },
+  {
+   "id": "l32",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l32"
+   ],
+   "tokens": 110335,
+   "prefix_tokens": 0,
+   "answer": "214262",
+   "zone": "pre_boundary",
+   "needle_token": 97972,
+   "new_tokens": 110335
+  },
+  {
+   "id": "l33",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l33"
+   ],
+   "tokens": 103709,
+   "prefix_tokens": 0,
+   "answer": "664316",
+   "zone": "middle",
+   "needle_token": 51829,
+   "new_tokens": 103709
+  },
+  {
+   "id": "l34",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l34"
+   ],
+   "tokens": 105034,
+   "prefix_tokens": 0,
+   "answer": "504642",
+   "zone": "post_boundary",
+   "needle_token": 98671,
+   "new_tokens": 105034
+  },
+  {
+   "id": "l35",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l35"
+   ],
+   "tokens": 112350,
+   "prefix_tokens": 0,
+   "answer": "132148",
+   "zone": "last",
+   "needle_token": 111195,
+   "new_tokens": 112350
+  },
+  {
+   "id": "l36",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l36"
+   ],
+   "tokens": 113171,
+   "prefix_tokens": 0,
+   "answer": "167885",
+   "zone": "first",
+   "needle_token": 1114,
+   "new_tokens": 113171
+  },
+  {
+   "id": "l37",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l37"
+   ],
+   "tokens": 143187,
+   "prefix_tokens": 0,
+   "answer": "402414",
+   "zone": "pre_boundary",
+   "needle_token": 130745,
+   "new_tokens": 143187
+  },
+  {
+   "id": "l38",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l38"
+   ],
+   "tokens": 122082,
+   "prefix_tokens": 0,
+   "answer": "773334",
+   "zone": "middle",
+   "needle_token": 61028,
+   "new_tokens": 122082
+  },
+  {
+   "id": "l39",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l39"
+   ],
+   "tokens": 148703,
+   "prefix_tokens": 0,
+   "answer": "363024",
+   "zone": "post_boundary",
+   "needle_token": 147821,
+   "new_tokens": 148703
+  },
+  {
+   "id": "l40",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l40"
+   ],
+   "tokens": 142926,
+   "prefix_tokens": 0,
+   "answer": "335734",
+   "zone": "last",
+   "needle_token": 141765,
+   "new_tokens": 142926
+  },
+  {
+   "id": "l41",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l41"
+   ],
+   "tokens": 119368,
+   "prefix_tokens": 0,
+   "answer": "855721",
+   "zone": "first",
+   "needle_token": 1120,
+   "new_tokens": 119368
+  },
+  {
+   "id": "l42",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l42"
+   ],
+   "tokens": 132324,
+   "prefix_tokens": 0,
+   "answer": "976547",
+   "zone": "pre_boundary",
+   "needle_token": 130745,
+   "new_tokens": 132324
+  },
+  {
+   "id": "l43",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l43"
+   ],
+   "tokens": 120927,
+   "prefix_tokens": 0,
+   "answer": "501687",
+   "zone": "middle",
+   "needle_token": 60441,
+   "new_tokens": 120927
+  },
+  {
+   "id": "l44",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l44"
+   ],
+   "tokens": 140423,
+   "prefix_tokens": 0,
+   "answer": "887197",
+   "zone": "post_boundary",
+   "needle_token": 131449,
+   "new_tokens": 140423
+  },
+  {
+   "id": "l45",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l45"
+   ],
+   "tokens": 122774,
+   "prefix_tokens": 0,
+   "answer": "648931",
+   "zone": "last",
+   "needle_token": 121608,
+   "new_tokens": 122774
+  },
+  {
+   "id": "l46",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l46"
+   ],
+   "tokens": 118976,
+   "prefix_tokens": 0,
+   "answer": "617021",
+   "zone": "first",
+   "needle_token": 1126,
+   "new_tokens": 118976
+  },
+  {
+   "id": "l47",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l47"
+   ],
+   "tokens": 124441,
+   "prefix_tokens": 0,
+   "answer": "119528",
+   "zone": "pre_boundary",
+   "needle_token": 114349,
+   "new_tokens": 124441
+  },
+  {
+   "id": "l48",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l48"
+   ],
+   "tokens": 115275,
+   "prefix_tokens": 0,
+   "answer": "415676",
+   "zone": "middle",
+   "needle_token": 57623,
+   "new_tokens": 115275
+  },
+  {
+   "id": "l49",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l49"
+   ],
+   "tokens": 104381,
+   "prefix_tokens": 0,
+   "answer": "418370",
+   "zone": "post_boundary",
+   "needle_token": 98675,
+   "new_tokens": 104381
+  },
+  {
+   "id": "l50",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l50"
+   ],
+   "tokens": 104472,
+   "prefix_tokens": 0,
+   "answer": "249262",
+   "zone": "last",
+   "needle_token": 103323,
+   "new_tokens": 104472
+  },
+  {
+   "id": "l51",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l51"
+   ],
+   "tokens": 110805,
+   "prefix_tokens": 0,
+   "answer": "844374",
+   "zone": "first",
+   "needle_token": 1122,
+   "new_tokens": 110805
+  },
+  {
+   "id": "l52",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l52"
+   ],
+   "tokens": 102431,
+   "prefix_tokens": 0,
+   "answer": "909671",
+   "zone": "pre_boundary",
+   "needle_token": 97972,
+   "new_tokens": 102431
+  },
+  {
+   "id": "l53",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l53"
+   ],
+   "tokens": 130790,
+   "prefix_tokens": 0,
+   "answer": "783821",
+   "zone": "middle",
+   "needle_token": 65375,
+   "new_tokens": 130790
+  },
+  {
+   "id": "l54",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l54"
+   ],
+   "tokens": 136651,
+   "prefix_tokens": 0,
+   "answer": "375589",
+   "zone": "post_boundary",
+   "needle_token": 131444,
+   "new_tokens": 136651
+  },
+  {
+   "id": "l55",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l55"
+   ],
+   "tokens": 136456,
+   "prefix_tokens": 0,
+   "answer": "893219",
+   "zone": "last",
+   "needle_token": 135305,
+   "new_tokens": 136456
+  },
+  {
+   "id": "l56",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l56"
+   ],
+   "tokens": 138179,
+   "prefix_tokens": 0,
+   "answer": "837065",
+   "zone": "first",
+   "needle_token": 1125,
+   "new_tokens": 138179
+  },
+  {
+   "id": "l57",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l57"
+   ],
+   "tokens": 122460,
+   "prefix_tokens": 0,
+   "answer": "130063",
+   "zone": "pre_boundary",
+   "needle_token": 114352,
+   "new_tokens": 122460
+  },
+  {
+   "id": "l58",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l58"
+   ],
+   "tokens": 149105,
+   "prefix_tokens": 0,
+   "answer": "314382",
+   "zone": "middle",
+   "needle_token": 74533,
+   "new_tokens": 149105
+  },
+  {
+   "id": "l59",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l59"
+   ],
+   "tokens": 134062,
+   "prefix_tokens": 0,
+   "answer": "765564",
+   "zone": "post_boundary",
+   "needle_token": 131433,
+   "new_tokens": 134062
+  },
+  {
+   "id": "l60",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l60"
+   ],
+   "tokens": 130897,
+   "prefix_tokens": 0,
+   "answer": "935463",
+   "zone": "last",
+   "needle_token": 129748,
+   "new_tokens": 130897
+  },
+  {
+   "id": "l61",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l61"
+   ],
+   "tokens": 141108,
+   "prefix_tokens": 0,
+   "answer": "544071",
+   "zone": "first",
+   "needle_token": 1122,
+   "new_tokens": 141108
+  },
+  {
+   "id": "l62",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l62"
+   ],
+   "tokens": 126897,
+   "prefix_tokens": 0,
+   "answer": "686153",
+   "zone": "pre_boundary",
+   "needle_token": 114357,
+   "new_tokens": 126897
+  },
+  {
+   "id": "l63",
+   "cls": "L",
+   "chain": null,
+   "segs": [
+    "l63"
+   ],
+   "tokens": 129576,
+   "prefix_tokens": 0,
+   "answer": "772149",
+   "zone": "middle",
+   "needle_token": 64775,
+   "new_tokens": 129576
+  },
+  {
+   "id": "w00.t1",
+   "cls": "T1w",
+   "chain": "w00",
+   "segs": [
+    "w00.t1"
+   ],
+   "tokens": 4237,
+   "prefix_tokens": 0,
+   "answer": "922058",
+   "zone": "first",
+   "needle_token": 1110,
+   "new_tokens": 4237
+  },
+  {
+   "id": "w00.t2",
+   "cls": "T2w",
+   "chain": "w00",
+   "segs": [
+    "w00.t1",
+    "w00.x2"
+   ],
+   "tokens": 36785,
+   "prefix_tokens": 4237,
+   "answer": "320656",
+   "long_new": true,
+   "zone": "last",
+   "needle_token": 35624,
+   "new_tokens": 32548
+  },
+  {
+   "id": "w00.t3",
+   "cls": "T3w",
+   "chain": "w00",
+   "segs": [
+    "w00.t1",
+    "w00.x2",
+    "w00.x3"
+   ],
+   "tokens": 37875,
+   "prefix_tokens": 36785,
+   "answer": "412852",
+   "zone": "prefix_middle",
+   "needle_token": 18375,
+   "new_tokens": 1090
+  },
+  {
+   "id": "w01.t1",
+   "cls": "T1w",
+   "chain": "w01",
+   "segs": [
+    "w01.t1"
+   ],
+   "tokens": 5109,
+   "prefix_tokens": 0,
+   "answer": "502566",
+   "zone": "middle",
+   "needle_token": 2543,
+   "new_tokens": 5109
+  },
+  {
+   "id": "w01.t2",
+   "cls": "T2w",
+   "chain": "w01",
+   "segs": [
+    "w01.t1",
+    "w01.x2"
+   ],
+   "tokens": 6360,
+   "prefix_tokens": 5109,
+   "answer": "502566",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 2543,
+   "new_tokens": 1251
+  },
+  {
+   "id": "w01.t3",
+   "cls": "T3w",
+   "chain": "w01",
+   "segs": [
+    "w01.t1",
+    "w01.x2",
+    "w01.x3"
+   ],
+   "tokens": 7513,
+   "prefix_tokens": 6360,
+   "answer": "760270",
+   "zone": "last",
+   "needle_token": 6383,
+   "new_tokens": 1153
+  },
+  {
+   "id": "w02.t1",
+   "cls": "T1w",
+   "chain": "w02",
+   "segs": [
+    "w02.t1"
+   ],
+   "tokens": 4278,
+   "prefix_tokens": 0,
+   "answer": "367268",
+   "zone": "middle",
+   "needle_token": 2126,
+   "new_tokens": 4278
+  },
+  {
+   "id": "w02.t2",
+   "cls": "T2w",
+   "chain": "w02",
+   "segs": [
+    "w02.t1",
+    "w02.x2"
+   ],
+   "tokens": 35264,
+   "prefix_tokens": 4278,
+   "answer": "328204",
+   "long_new": true,
+   "zone": "pre_boundary",
+   "needle_token": 20341,
+   "new_tokens": 30986
+  },
+  {
+   "id": "w02.t3",
+   "cls": "T3w",
+   "chain": "w02",
+   "segs": [
+    "w02.t1",
+    "w02.x2",
+    "w02.x3"
+   ],
+   "tokens": 37324,
+   "prefix_tokens": 35264,
+   "answer": "462416",
+   "zone": "prefix_middle",
+   "needle_token": 17621,
+   "new_tokens": 2060
+  },
+  {
+   "id": "w03.t1",
+   "cls": "T1w",
+   "chain": "w03",
+   "segs": [
+    "w03.t1"
+   ],
+   "tokens": 4971,
+   "prefix_tokens": 0,
+   "answer": "225762",
+   "zone": "middle",
+   "needle_token": 2469,
+   "new_tokens": 4971
+  },
+  {
+   "id": "w03.t2",
+   "cls": "T2w",
+   "chain": "w03",
+   "segs": [
+    "w03.t1",
+    "w03.x2"
+   ],
+   "tokens": 27422,
+   "prefix_tokens": 4971,
+   "answer": "855733",
+   "long_new": true,
+   "zone": "prefix_last",
+   "needle_token": 3808,
+   "new_tokens": 22451
+  },
+  {
+   "id": "w03.t3",
+   "cls": "T3w",
+   "chain": "w03",
+   "segs": [
+    "w03.t1",
+    "w03.x2",
+    "w03.x3"
+   ],
+   "tokens": 28892,
+   "prefix_tokens": 27422,
+   "answer": "511144",
+   "zone": "last",
+   "needle_token": 27736,
+   "new_tokens": 1470
+  },
+  {
+   "id": "w04.t1",
+   "cls": "T1w",
+   "chain": "w04",
+   "segs": [
+    "w04.t1"
+   ],
+   "tokens": 4645,
+   "prefix_tokens": 0,
+   "answer": "523816",
+   "zone": "last",
+   "needle_token": 3495,
+   "new_tokens": 4645
+  },
+  {
+   "id": "w04.t2",
+   "cls": "T2w",
+   "chain": "w04",
+   "segs": [
+    "w04.t1",
+    "w04.x2"
+   ],
+   "tokens": 24337,
+   "prefix_tokens": 4645,
+   "answer": "666515",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 21396,
+   "new_tokens": 19692
+  },
+  {
+   "id": "w04.t3",
+   "cls": "T3w",
+   "chain": "w04",
+   "segs": [
+    "w04.t1",
+    "w04.x2",
+    "w04.x3"
+   ],
+   "tokens": 25425,
+   "prefix_tokens": 24337,
+   "answer": "576586",
+   "zone": "prefix_middle",
+   "needle_token": 12154,
+   "new_tokens": 1088
+  },
+  {
+   "id": "w05.t1",
+   "cls": "T1w",
+   "chain": "w05",
+   "segs": [
+    "w05.t1"
+   ],
+   "tokens": 4413,
+   "prefix_tokens": 0,
+   "answer": "399891",
+   "zone": "first",
+   "needle_token": 1112,
+   "new_tokens": 4413
+  },
+  {
+   "id": "w05.t2",
+   "cls": "T2w",
+   "chain": "w05",
+   "segs": [
+    "w05.t1",
+    "w05.x2"
+   ],
+   "tokens": 5668,
+   "prefix_tokens": 4413,
+   "answer": "832912",
+   "long_new": false,
+   "zone": "first",
+   "needle_token": 5543,
+   "new_tokens": 1255
+  },
+  {
+   "id": "w05.t3",
+   "cls": "T3w",
+   "chain": "w05",
+   "segs": [
+    "w05.t1",
+    "w05.x2",
+    "w05.x3"
+   ],
+   "tokens": 6941,
+   "prefix_tokens": 5668,
+   "answer": "352782",
+   "zone": "last",
+   "needle_token": 5778,
+   "new_tokens": 1273
+  },
+  {
+   "id": "w06.t1",
+   "cls": "T1w",
+   "chain": "w06",
+   "segs": [
+    "w06.t1"
+   ],
+   "tokens": 3620,
+   "prefix_tokens": 0,
+   "answer": "382055",
+   "zone": "middle",
+   "needle_token": 1793,
+   "new_tokens": 3620
+  },
+  {
+   "id": "w06.t2",
+   "cls": "T2w",
+   "chain": "w06",
+   "segs": [
+    "w06.t1",
+    "w06.x2"
+   ],
+   "tokens": 22073,
+   "prefix_tokens": 3620,
+   "answer": "343964",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1120,
+   "new_tokens": 18453
+  },
+  {
+   "id": "w06.t3",
+   "cls": "T3w",
+   "chain": "w06",
+   "segs": [
+    "w06.t1",
+    "w06.x2",
+    "w06.x3"
+   ],
+   "tokens": 23643,
+   "prefix_tokens": 22073,
+   "answer": "582269",
+   "zone": "prefix_middle",
+   "needle_token": 11021,
+   "new_tokens": 1570
+  },
+  {
+   "id": "w07.t1",
+   "cls": "T1w",
+   "chain": "w07",
+   "segs": [
+    "w07.t1"
+   ],
+   "tokens": 3761,
+   "prefix_tokens": 0,
+   "answer": "251976",
+   "zone": "middle",
+   "needle_token": 1855,
+   "new_tokens": 3761
+  },
+  {
+   "id": "w07.t2",
+   "cls": "T2w",
+   "chain": "w07",
+   "segs": [
+    "w07.t1",
+    "w07.x2"
+   ],
+   "tokens": 5649,
+   "prefix_tokens": 3761,
+   "answer": "822137",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 4491,
+   "new_tokens": 1888
+  },
+  {
+   "id": "w07.t3",
+   "cls": "T3w",
+   "chain": "w07",
+   "segs": [
+    "w07.t1",
+    "w07.x2",
+    "w07.x3"
+   ],
+   "tokens": 7667,
+   "prefix_tokens": 5649,
+   "answer": "875335",
+   "zone": "last",
+   "needle_token": 6503,
+   "new_tokens": 2018
+  },
+  {
+   "id": "w08.t1",
+   "cls": "T1w",
+   "chain": "w08",
+   "segs": [
+    "w08.t1"
+   ],
+   "tokens": 4940,
+   "prefix_tokens": 0,
+   "answer": "114559",
+   "zone": "middle",
+   "needle_token": 2451,
+   "new_tokens": 4940
+  },
+  {
+   "id": "w08.t2",
+   "cls": "T2w",
+   "chain": "w08",
+   "segs": [
+    "w08.t1",
+    "w08.x2"
+   ],
+   "tokens": 6162,
+   "prefix_tokens": 4940,
+   "answer": "114559",
+   "long_new": false,
+   "zone": "prefix_middle",
+   "needle_token": 2451,
+   "new_tokens": 1222
+  },
+  {
+   "id": "w08.t3",
+   "cls": "T3w",
+   "chain": "w08",
+   "segs": [
+    "w08.t1",
+    "w08.x2",
+    "w08.x3"
+   ],
+   "tokens": 7485,
+   "prefix_tokens": 6162,
+   "answer": "976856",
+   "zone": "prefix_middle",
+   "needle_token": 3064,
+   "new_tokens": 1323
+  },
+  {
+   "id": "w09.t1",
+   "cls": "T1w",
+   "chain": "w09",
+   "segs": [
+    "w09.t1"
+   ],
+   "tokens": 4214,
+   "prefix_tokens": 0,
+   "answer": "592287",
+   "zone": "last",
+   "needle_token": 3065,
+   "new_tokens": 4214
+  },
+  {
+   "id": "w09.t2",
+   "cls": "T2w",
+   "chain": "w09",
+   "segs": [
+    "w09.t1",
+    "w09.x2"
+   ],
+   "tokens": 5885,
+   "prefix_tokens": 4214,
+   "answer": "217091",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 4722,
+   "new_tokens": 1671
+  },
+  {
+   "id": "w09.t3",
+   "cls": "T3w",
+   "chain": "w09",
+   "segs": [
+    "w09.t1",
+    "w09.x2",
+    "w09.x3"
+   ],
+   "tokens": 6970,
+   "prefix_tokens": 5885,
+   "answer": "510494",
+   "zone": "last",
+   "needle_token": 5908,
+   "new_tokens": 1085
+  },
+  {
+   "id": "w10.t1",
+   "cls": "T1w",
+   "chain": "w10",
+   "segs": [
+    "w10.t1"
+   ],
+   "tokens": 22336,
+   "prefix_tokens": 0,
+   "answer": "283003",
+   "zone": "first",
+   "needle_token": 1125,
+   "new_tokens": 22336
+  },
+  {
+   "id": "w10.t2",
+   "cls": "T2w",
+   "chain": "w10",
+   "segs": [
+    "w10.t1",
+    "w10.x2"
+   ],
+   "tokens": 23679,
+   "prefix_tokens": 22336,
+   "answer": "628971",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 21177,
+   "new_tokens": 1343
+  },
+  {
+   "id": "w10.t3",
+   "cls": "T3w",
+   "chain": "w10",
+   "segs": [
+    "w10.t1",
+    "w10.x2",
+    "w10.x3"
+   ],
+   "tokens": 25389,
+   "prefix_tokens": 23679,
+   "answer": "466193",
+   "zone": "prefix_middle",
+   "needle_token": 11823,
+   "new_tokens": 1710
+  },
+  {
+   "id": "w11.t1",
+   "cls": "T1w",
+   "chain": "w11",
+   "segs": [
+    "w11.t1"
+   ],
+   "tokens": 32739,
+   "prefix_tokens": 0,
+   "answer": "437040",
+   "zone": "pre_boundary",
+   "needle_token": 16051,
+   "new_tokens": 32739
+  },
+  {
+   "id": "w11.t2",
+   "cls": "T2w",
+   "chain": "w11",
+   "segs": [
+    "w11.t1",
+    "w11.x2"
+   ],
+   "tokens": 34405,
+   "prefix_tokens": 32739,
+   "answer": "718888",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 33244,
+   "new_tokens": 1666
+  },
+  {
+   "id": "w11.t3",
+   "cls": "T3w",
+   "chain": "w11",
+   "segs": [
+    "w11.t1",
+    "w11.x2",
+    "w11.x3"
+   ],
+   "tokens": 35956,
+   "prefix_tokens": 34405,
+   "answer": "636890",
+   "zone": "last",
+   "needle_token": 34793,
+   "new_tokens": 1551
+  },
+  {
+   "id": "w12.t1",
+   "cls": "T1w",
+   "chain": "w12",
+   "segs": [
+    "w12.t1"
+   ],
+   "tokens": 31582,
+   "prefix_tokens": 0,
+   "answer": "621154",
+   "zone": "post_boundary",
+   "needle_token": 16758,
+   "new_tokens": 31582
+  },
+  {
+   "id": "w12.t2",
+   "cls": "T2w",
+   "chain": "w12",
+   "segs": [
+    "w12.t1",
+    "w12.x2"
+   ],
+   "tokens": 67148,
+   "prefix_tokens": 31582,
+   "answer": "838564",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 32697,
+   "new_tokens": 35566
+  },
+  {
+   "id": "w12.t3",
+   "cls": "T3w",
+   "chain": "w12",
+   "segs": [
+    "w12.t1",
+    "w12.x2",
+    "w12.x3"
+   ],
+   "tokens": 68490,
+   "prefix_tokens": 67148,
+   "answer": "430440",
+   "zone": "prefix_middle",
+   "needle_token": 33552,
+   "new_tokens": 1342
+  },
+  {
+   "id": "w13.t1",
+   "cls": "T1w",
+   "chain": "w13",
+   "segs": [
+    "w13.t1"
+   ],
+   "tokens": 17686,
+   "prefix_tokens": 0,
+   "answer": "389084",
+   "zone": "middle",
+   "needle_token": 8824,
+   "new_tokens": 17686
+  },
+  {
+   "id": "w13.t2",
+   "cls": "T2w",
+   "chain": "w13",
+   "segs": [
+    "w13.t1",
+    "w13.x2"
+   ],
+   "tokens": 50338,
+   "prefix_tokens": 17686,
+   "answer": "351706",
+   "long_new": true,
+   "zone": "prefix_first",
+   "needle_token": 1111,
+   "new_tokens": 32652
+  },
+  {
+   "id": "w13.t3",
+   "cls": "T3w",
+   "chain": "w13",
+   "segs": [
+    "w13.t1",
+    "w13.x2",
+    "w13.x3"
+   ],
+   "tokens": 52211,
+   "prefix_tokens": 50338,
+   "answer": "996507",
+   "zone": "last",
+   "needle_token": 51054,
+   "new_tokens": 1873
+  },
+  {
+   "id": "w14.t1",
+   "cls": "T1w",
+   "chain": "w14",
+   "segs": [
+    "w14.t1"
+   ],
+   "tokens": 30627,
+   "prefix_tokens": 0,
+   "answer": "118355",
+   "zone": "last",
+   "needle_token": 29469,
+   "new_tokens": 30627
+  },
+  {
+   "id": "w14.t2",
+   "cls": "T2w",
+   "chain": "w14",
+   "segs": [
+    "w14.t1",
+    "w14.x2"
+   ],
+   "tokens": 32190,
+   "prefix_tokens": 30627,
+   "answer": "748773",
+   "long_new": false,
+   "zone": "last",
+   "needle_token": 31032,
+   "new_tokens": 1563
+  },
+  {
+   "id": "w14.t3",
+   "cls": "T3w",
+   "chain": "w14",
+   "segs": [
+    "w14.t1",
+    "w14.x2",
+    "w14.x3"
+   ],
+   "tokens": 33572,
+   "prefix_tokens": 32190,
+   "answer": "898845",
+   "zone": "prefix_middle",
+   "needle_token": 16074,
+   "new_tokens": 1382
+  },
+  {
+   "id": "w15.t1",
+   "cls": "T1w",
+   "chain": "w15",
+   "segs": [
+    "w15.t1"
+   ],
+   "tokens": 24506,
+   "prefix_tokens": 0,
+   "answer": "557967",
+   "zone": "first",
+   "needle_token": 1122,
+   "new_tokens": 24506
+  },
+  {
+   "id": "w15.t2",
+   "cls": "T2w",
+   "chain": "w15",
+   "segs": [
+    "w15.t1",
+    "w15.x2"
+   ],
+   "tokens": 47736,
+   "prefix_tokens": 24506,
+   "answer": "506248",
+   "long_new": true,
+   "zone": "prefix_middle",
+   "needle_token": 12239,
+   "new_tokens": 23230
+  },
+  {
+   "id": "w15.t3",
+   "cls": "T3w",
+   "chain": "w15",
+   "segs": [
+    "w15.t1",
+    "w15.x2",
+    "w15.x3"
+   ],
+   "tokens": 49696,
+   "prefix_tokens": 47736,
+   "answer": "397836",
+   "zone": "last",
+   "needle_token": 48536,
+   "new_tokens": 1960
+  },
+  {
+   "id": "w16.t1",
+   "cls": "T1w",
+   "chain": "w16",
+   "segs": [
+    "w16.t1"
+   ],
+   "tokens": 30860,
+   "prefix_tokens": 0,
+   "answer": "321642",
+   "zone": "pre_boundary",
+   "needle_token": 16051,
+   "new_tokens": 30860
+  },
+  {
+   "id": "w16.t2",
+   "cls": "T2w",
+   "chain": "w16",
+   "segs": [
+    "w16.t1",
+    "w16.x2"
+   ],
+   "tokens": 56382,
+   "prefix_tokens": 30860,
+   "answer": "866370",
+   "long_new": true,
+   "zone": "pre_boundary",
+   "needle_token": 46925,
+   "new_tokens": 25522
+  },
+  {
+   "id": "w16.t3",
+   "cls": "T3w",
+   "chain": "w16",
+   "segs": [
+    "w16.t1",
+    "w16.x2",
+    "w16.x3"
+   ],
+   "tokens": 57654,
+   "prefix_tokens": 56382,
+   "answer": "703414",
+   "zone": "prefix_middle",
+   "needle_token": 28170,
+   "new_tokens": 1272
+  },
+  {
+   "id": "w17.t1",
+   "cls": "T1w",
+   "chain": "w17",
+   "segs": [
+    "w17.t1"
+   ],
+   "tokens": 19933,
+   "prefix_tokens": 0,
+   "answer": "509910",
+   "zone": "post_boundary",
+   "needle_token": 16746,
+   "new_tokens": 19933
+  },
+  {
+   "id": "w17.t2",
+   "cls": "T2w",
+   "chain": "w17",
+   "segs": [
+    "w17.t1",
+    "w17.x2"
+   ],
+   "tokens": 21039,
+   "prefix_tokens": 19933,
+   "answer": "807456",
+   "long_new": false,
+   "zone": "prefix_last",
+   "needle_token": 18772,
+   "new_tokens": 1106
+  },
+  {
+   "id": "w17.t3",
+   "cls": "T3w",
+   "chain": "w17",
+   "segs": [
+    "w17.t1",
+    "w17.x2",
+    "w17.x3"
+   ],
+   "tokens": 22913,
+   "prefix_tokens": 21039,
+   "answer": "119077",
+   "zone": "last",
+   "needle_token": 21755,
+   "new_tokens": 1874
+  },
+  {
+   "id": "w18.t1",
+   "cls": "T1w",
+   "chain": "w18",
+   "segs": [
+    "w18.t1"
+   ],
+   "tokens": 27304,
+   "prefix_tokens": 0,
+   "answer": "186632",
+   "zone": "middle",
+   "needle_token": 13625,
+   "new_tokens": 27304
+  },
+  {
+   "id": "w18.t2",
+   "cls": "T2w",
+   "chain": "w18",
+   "segs": [
+    "w18.t1",
+    "w18.x2"
+   ],
+   "tokens": 54195,
+   "prefix_tokens": 27304,
+   "answer": "666817",
+   "long_new": true,
+   "zone": "post_boundary",
+   "needle_token": 44062,
+   "new_tokens": 26891
+  },
+  {
+   "id": "w18.t3",
+   "cls": "T3w",
+   "chain": "w18",
+   "segs": [
+    "w18.t1",
+    "w18.x2",
+    "w18.x3"
+   ],
+   "tokens": 55659,
+   "prefix_tokens": 54195,
+   "answer": "174293",
+   "zone": "prefix_middle",
+   "needle_token": 27075,
+   "new_tokens": 1464
+  },
+  {
+   "id": "w19.t1",
+   "cls": "T1w",
+   "chain": "w19",
+   "segs": [
+    "w19.t1"
+   ],
+   "tokens": 27915,
+   "prefix_tokens": 0,
+   "answer": "290899",
+   "zone": "last",
+   "needle_token": 26764,
+   "new_tokens": 27915
+  },
+  {
+   "id": "w19.t2",
+   "cls": "T2w",
+   "chain": "w19",
+   "segs": [
+    "w19.t1",
+    "w19.x2"
+   ],
+   "tokens": 60560,
+   "prefix_tokens": 27915,
+   "answer": "823120",
+   "long_new": true,
+   "zone": "first",
+   "needle_token": 29044,
+   "new_tokens": 32645
+  },
+  {
+   "id": "w19.t3",
+   "cls": "T3w",
+   "chain": "w19",
+   "segs": [
+    "w19.t1",
+    "w19.x2",
+    "w19.x3"
+   ],
+   "tokens": 62399,
+   "prefix_tokens": 60560,
+   "answer": "205956",
+   "zone": "last",
+   "needle_token": 61237,
+   "new_tokens": 1839
+  }
+ ]
+}
