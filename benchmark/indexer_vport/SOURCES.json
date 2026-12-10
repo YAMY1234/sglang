@@ -1,0 +1,34 @@
+[
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/idx-cuda/bench_idxcuda.py",
+    "sha256": "5c28f2dc117c337bcfb4fa6d95cd44cead65836d145b064872ac4a151e97dd95",
+    "use": "harness helper adaptation"
+  },
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/idx-cuda/bench_hc_original.py",
+    "sha256": "3eb40b9214ed9dbf24a11ccfdbbe3bde340dd0551002734744f604988ca0763c",
+    "use": "original vLLM standalone helper extraction at runtime"
+  },
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/kroof1/idx/p3/p3_ref.py",
+    "sha256": "731b54754eb1a864e8d38937803644cae9f2f68845a68c63544bde71906acfda",
+    "use": "FP32 scorer and overlap definition reference"
+  },
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/idx-vport/borrowed/vllm/models/kimi_k3/nvidia/specialized_prefill/indexer_step.py",
+    "copied_as": "record_indexer_step.py",
+    "sha256": "ba59a90ace76f3640ab3b2fad96c781acc40af598d30ca15ab20822aad0ce85f",
+    "use": "unchanged original source; only named AST host/layout or harness definitions executed"
+  },
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/idx-cuda/bench_hc_original.py",
+    "copied_as": "record_bench_hc.py",
+    "sha256": "3eb40b9214ed9dbf24a11ccfdbbe3bde340dd0551002734744f604988ca0763c",
+    "use": "unchanged original source; only named AST host/layout or harness definitions executed"
+  },
+  {
+    "path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/kern-decode/bin/attnmass/capture_hook3.py",
+    "sha256": "9c376b151ebd6d7ef185db086ed80f73805c5faeb1ee16eb79df5d1b7161a91d",
+    "use": "capture wsrc contract: raw gates versus already head-normalized gates; reviewed for capture reconstruction"
+  }
+]

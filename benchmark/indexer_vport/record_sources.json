@@ -1,0 +1,8 @@
+{
+  "original_kernel_sha256": "99f1d10dacf740195b062e8fcfcba8bcc9530bb36fc75a94f37b3128e4a095a7",
+  "kernel_nonimport_ast_sha256": "1f1d09b3336204a61ba7532636c5894b149084d032c69cee5ab9e587a4e35afa",
+  "original_quant_sha256": "8b96ccc45aa94d5e97ab177e6e5c4113450384d91e829a650816e1d9df399255",
+  "query_encoder_ast_sha256": "dd1aff1872e6c6d4e1cf06447ec2a30f3682420799562bdb0fe9406279745576",
+  "record_indexer_step.py": "ba59a90ace76f3640ab3b2fad96c781acc40af598d30ca15ab20822aad0ce85f",
+  "record_bench_hc.py": "3eb40b9214ed9dbf24a11ccfdbbe3bde340dd0551002734744f604988ca0763c"
+}

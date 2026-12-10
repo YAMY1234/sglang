@@ -1,0 +1,195 @@
+{
+  "basis": "derived from recorded prompt lengths +16384 chunking + original192-row capture hook; validate against runtime geometry hashes",
+  "probe_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/kroof1/idx/b1/state/i1b/results/probe.log",
+  "probe_sha256": "d7a671800d25c997c746293aa1bcf9f63a146c3ec5804e71b4545c73d89cef55",
+  "prompt_tokens": {
+    "X0": 42336,
+    "X1": 34264,
+    "X2": 48510,
+    "X3": 72587,
+    "X4": 81856,
+    "X5": 110169,
+    "X6": 128319,
+    "A0-srt": 106093
+  },
+  "chunks_per_layer": 41,
+  "unique_geometries": 15,
+  "geometries": [
+    {
+      "representative": "L03-00001",
+      "new_rows": 16384,
+      "cached_keys": 0,
+      "keys": 16384,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00001",
+        "L03-00010",
+        "L03-00019",
+        "L03-00028",
+        "L03-00043",
+        "L03-00058",
+        "L03-00079",
+        "L03-00103"
+      ]
+    },
+    {
+      "representative": "L03-00004",
+      "new_rows": 16384,
+      "cached_keys": 16384,
+      "keys": 32768,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00004",
+        "L03-00013",
+        "L03-00022",
+        "L03-00031",
+        "L03-00046",
+        "L03-00061",
+        "L03-00082",
+        "L03-00106"
+      ]
+    },
+    {
+      "representative": "L03-00007",
+      "new_rows": 9568,
+      "cached_keys": 32768,
+      "keys": 42336,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00007"
+      ]
+    },
+    {
+      "representative": "L03-00016",
+      "new_rows": 1496,
+      "cached_keys": 32768,
+      "keys": 34264,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00016"
+      ]
+    },
+    {
+      "representative": "L03-00025",
+      "new_rows": 15742,
+      "cached_keys": 32768,
+      "keys": 48510,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00025"
+      ]
+    },
+    {
+      "representative": "L03-00034",
+      "new_rows": 16384,
+      "cached_keys": 32768,
+      "keys": 49152,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00034",
+        "L03-00049",
+        "L03-00064",
+        "L03-00085",
+        "L03-00109"
+      ]
+    },
+    {
+      "representative": "L03-00037",
+      "new_rows": 16384,
+      "cached_keys": 49152,
+      "keys": 65536,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00037",
+        "L03-00052",
+        "L03-00067",
+        "L03-00088",
+        "L03-00112"
+      ]
+    },
+    {
+      "representative": "L03-00040",
+      "new_rows": 7051,
+      "cached_keys": 65536,
+      "keys": 72587,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00040"
+      ]
+    },
+    {
+      "representative": "L03-00055",
+      "new_rows": 16320,
+      "cached_keys": 65536,
+      "keys": 81856,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00055"
+      ]
+    },
+    {
+      "representative": "L03-00070",
+      "new_rows": 16384,
+      "cached_keys": 65536,
+      "keys": 81920,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00070",
+        "L03-00091",
+        "L03-00115"
+      ]
+    },
+    {
+      "representative": "L03-00073",
+      "new_rows": 16384,
+      "cached_keys": 81920,
+      "keys": 98304,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00073",
+        "L03-00094",
+        "L03-00118"
+      ]
+    },
+    {
+      "representative": "L03-00076",
+      "new_rows": 11865,
+      "cached_keys": 98304,
+      "keys": 110169,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00076"
+      ]
+    },
+    {
+      "representative": "L03-00097",
+      "new_rows": 16384,
+      "cached_keys": 98304,
+      "keys": 114688,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00097"
+      ]
+    },
+    {
+      "representative": "L03-00100",
+      "new_rows": 13631,
+      "cached_keys": 114688,
+      "keys": 128319,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00100"
+      ]
+    },
+    {
+      "representative": "L03-00121",
+      "new_rows": 7789,
+      "cached_keys": 98304,
+      "keys": 106093,
+      "sampled_rows": 192,
+      "files": [
+        "L03-00121"
+      ]
+    }
+  ]
+}

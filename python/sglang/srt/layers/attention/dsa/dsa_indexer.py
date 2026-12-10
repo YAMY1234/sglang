@@ -181,6 +181,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.r1210_control import (
+    r1210_indexer_mode,
+    record_r1210_indexer,
+)
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -1850,10 +1854,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             or get_is_capture_mode()
             or torch.cuda.is_current_stream_capturing()
         ):
-            return self._get_topk_ragged_impl(*args, topk_result)
+            topk_result = self._get_topk_ragged_impl(*args, topk_result)
+            record_r1210_indexer(forward_batch, "served")
+            return topk_result
         start = timer.start()
         topk_result = self._get_topk_ragged_impl(*args, topk_result)
         timer.stop(start, rows=q_fp8.shape[0])
+        record_r1210_indexer(forward_batch, "served")
         return topk_result
 
     def _get_topk_ragged_impl(
@@ -2910,6 +2917,92 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def topk_output_width(self):
         return self.index_topk
 
+    def _validate_vport(self, forward_batch, metadata, mode):
+        """Validate the selected prefill route before any projection/cache write."""
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            TopkTransformMethod,
+        )
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        if mode not in ("vport1", "vport2"):
+            raise ValueError(f"Unknown SGLANG_K31_IDX_R1210 prefill mode: {mode!r}")
+        if (
+            not _is_cuda
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or get_is_capture_mode()
+            or torch.cuda.is_current_stream_capturing()
+            or is_graph_dsa_split_op_surface(forward_batch)
+        ):
+            raise NotImplementedError(f"{mode} requires ordinary eager CUDA prefill")
+        if (
+            dsa_shards_index_k()
+            or get_parallel().attn_dcp_size != 1
+            or self.dsa_enable_prefill_cp
+            or is_cp_active(forward_batch)
+        ):
+            raise NotImplementedError(f"{mode} does not support DCP or prefill CP")
+        if (
+            not self.skip_rope
+            or (self.n_heads, self.head_dim, self.index_topk) != (32, 128, 2048)
+            or self.num_init_tokens
+            or self.num_local_tokens
+        ):
+            raise NotImplementedError(
+                f"{mode} requires NoPE 32x128 top2048 without init/local keys"
+            )
+        if (
+            not isinstance(metadata, DSAIndexerMetadata)
+            or metadata.topk_transform_method != TopkTransformMethod.PAGED
+            or not metadata.packed_extend_topk
+            or metadata.force_unfused_topk
+            or not metadata.topk_backend.should_use_topk_v2()
+            or not envs.SGLANG_DSA_FUSE_TOPK.get()
+        ):
+            raise NotImplementedError(f"{mode} requires the packed PAGED top-k consumer")
+        if self._indexer_tp_split(
+            forward_batch, metadata.get_indexer_kvcache_range()[0].shape[0]
+        ) is not None:
+            raise NotImplementedError(f"{mode} does not support indexer TP row splitting")
+        pool = get_token_to_kv_pool()
+        if (
+            pool.index_page_size != 64
+            or pool.index_head_dim != 128
+            or pool.quant_block_size != 128
+            or pool.index_kpool != 1
+        ):
+            raise NotImplementedError(f"{mode} requires the unpooled page64 FP8 index-K store")
+        if not self.use_dsa_indexer_fusion and getattr(
+            self.weights_proj, "set_lora", False
+        ):
+            raise NotImplementedError(f"{mode} does not support LoRA head gates")
+
+    def _forward_vport(
+        self, x, q_lora, positions, forward_batch, layer_id, metadata, mode
+    ):
+        """V1 keeps BF16 Q for the record encoder; the KV store remains FP8."""
+        from sglang.kernels.ops.attention.dsa.indexer_vport import forward_prefill
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+        # Preserve BF16 Q for the record encoder. New K still enters the sole
+        # served FP8 cache; the adapter reads every prefix/current key from it.
+        query, key, weights_raw = self._get_q_k_bf16(
+            q_lora, x, positions, False, forward_batch
+        )
+        self._store_index_k_cache(
+            forward_batch, layer_id, key, act_quant=act_quant
+        )
+        if weights_raw is None:
+            x_for_gate = x[2] if isinstance(x, tuple) else x
+            weights_raw = self._weights_proj_bf16_in_fp32_out(x_for_gate)
+        topk_result = forward_prefill(
+            self, forward_batch, layer_id, query, weights_raw, metadata, mode
+        )
+        record_r1210_indexer(forward_batch, mode)
+        return topk_result
+
     def forward_cuda(
         self,
         x: torch.Tensor,
@@ -2946,6 +3039,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         in_piecewise_or_breakable_cuda_graph = (
             use_cuda_graph and _is_in_piecewise_or_breakable_cuda_graph()
         )
+        indexer_mode = (
+            r1210_indexer_mode(forward_batch)
+            if forward_batch.forward_mode.is_extend_without_speculative()
+            else ""
+        )
 
         # In piecewise/breakable CUDA graph mode, metadata is fetched inside
         # custom ops via get_tc_piecewise_forward_context() to prevent Dynamo
@@ -2954,9 +3052,24 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not in_piecewise_or_breakable_cuda_graph:
             metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
             if metadata is None:
+                if indexer_mode:
+                    raise NotImplementedError("vport prefill requires DSA indexer metadata")
                 return None
         else:
             metadata = None
+
+        if indexer_mode:
+            if in_piecewise_or_breakable_cuda_graph:
+                raise NotImplementedError("vport prefill does not support CUDA graphs")
+            self._validate_vport(forward_batch, metadata, indexer_mode)
+            if indexer_mode == "vport1":
+                topk_result = self._forward_vport(
+                    x, q_lora, positions, forward_batch, layer_id, metadata, indexer_mode
+                )
+                topk_result = _broadcast_indexer_topk_from_rank0(
+                    topk_result if return_indices else None
+                )
+                return maybe_capture_indexer_topk(layer_id, topk_result)
 
         enable_dual_stream = (
             self.alt_stream is not None
@@ -2974,7 +3087,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         # Optimization: fast path when skipping topk computation
-        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
+        if (
+            skip_logits_computation
+            and not self.dsa_enable_prefill_cp
+            and not indexer_mode
+        ):
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,
@@ -2984,6 +3101,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata,
                 return_indices,
             )
+            if forward_batch.forward_mode.is_extend_without_speculative():
+                record_r1210_indexer(forward_batch, "served")
             topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
             return maybe_capture_indexer_topk(layer_id, topk_result)
 
@@ -3210,6 +3329,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
+
+        if indexer_mode == "vport2":
+            from sglang.kernels.ops.attention.dsa.indexer_vport import forward_prefill
+
+            # Use the actual served Q quantization, FP8 K writes and folded
+            # FP32 head weights above. V2 changes only scorer/head arithmetic.
+            topk_result = forward_prefill(
+                self, forward_batch, layer_id, q_fp8, weights, metadata, indexer_mode
+            )
+            record_r1210_indexer(forward_batch, indexer_mode)
+            topk_result = _broadcast_indexer_topk_from_rank0(
+                topk_result if return_indices else None
+            )
+            return maybe_capture_indexer_topk(layer_id, topk_result)
 
         if _is_cuda or _is_hip or _is_xpu:
             # In piecewise/breakable CUDA graph, any access to seq_lens_cpu
