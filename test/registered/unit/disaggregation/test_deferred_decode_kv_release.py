@@ -10,11 +10,14 @@ All decode attention-TP ranks must agree on holding and releasing each request.
 """
 
 import datetime
+import hashlib
+import json
 import logging
 import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1586,10 +1589,13 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             )
         return self.q
 
-    def _hold(self, room, slot, num_tokens, injected=True, at=100.0):
-        """A request holding allocator pages, published to prefill, then aborted
-        (and, if injected, failed by the EVERY injector) at `at`."""
+    def _hold(self, room, slot, num_tokens, injected=True, at=100.0, order=None):
+        """A request holding allocator pages, published to prefill (pages in
+        `order`, if given), then aborted (and, if injected, failed by the EVERY
+        injector) at `at`."""
         loc = self.alloc.alloc(num_tokens)
+        if order is not None:
+            loc = loc.view(-1, PAGE)[order].reshape(-1)
         self.req_to_token[slot, :num_tokens] = loc
         dreq = _make_decode_req(room, slot, self.mgr)
         dreq.req.origin_input_ids = [0] * num_tokens
@@ -1713,6 +1719,189 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 "changed_free=0/1 reallocated=0",
             ],
         )
+
+    def _pages_queue(self, quarantine, pages_dir=None):
+        """_queue with the pages dir switch set (to a new directory by default);
+        returns the file the hook appends to."""
+        if pages_dir is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            pages_dir = tmp.name
+        with envs.SGLANG_TEST_DISAGG_LATE_WRITE_PAGES_DIR.override(pages_dir):
+            self._queue(quarantine)
+        return os.path.join(pages_dir, f"d-pages-{os.getpid()}.jsonl")
+
+    def _pages_line(self, room, ev, pages, file):
+        ids = ",".join(map(str, sorted(pages))).encode()
+        sha = hashlib.blake2b(ids, digest_size=8).hexdigest()
+        return f"d_pages room={room} ev={ev} n={len(pages)} sha={sha} file={file}"
+
+    def _pages_records(self, path, t0, t1):
+        """The file's JSON lines, each t_wall checked against [t0, t1] and dropped."""
+        with open(path) as f:
+            records = [json.loads(line) for line in f]
+        for record in records:
+            self.assertTrue(t0 <= record.pop("t_wall") <= t1)
+        return records
+
+    def _pages_record(self, ev, room, arm, pages, t_mono, **ids):
+        """One expected JSON line (no t_wall), for a room aborted at 100.0."""
+        return dict(
+            ev=ev,
+            room=room,
+            pid=os.getpid(),
+            rank=0,
+            t_mono=t_mono,
+            since_abort=t_mono - 100.0,
+            arm=arm,
+            pages=pages,
+            **ids,
+        )
+
+    def test_pages_off_writes_no_file_and_keeps_the_lines(self):
+        """Pages dir unset or empty with the hook on, or set with the hook off: no
+        d_pages line, no file, and the hook's lines as without the switch."""
+        self.addCleanup(os.chdir, os.getcwd())
+        name = envs.SGLANG_TEST_DISAGG_LATE_WRITE_PAGES_DIR.name
+        hooked = [
+            "d_snapshot room=601 arm=quarantine pages=3 buffers=0,2/3 since_abort=0.50",
+            "d_release room=601 changed_while_held=3/3 since_abort=15.50",
+            "d_check room=601 arm=quarantine changed_while_held=3/3 free=3 "
+            "changed_free=0/3 reallocated=0 since_abort=20.00",
+        ]
+        for pages_dir, late_write, lines in (
+            (None, True, hooked),
+            ("", True, hooked),
+            (".", False, []),
+        ):
+            with (
+                self.subTest(pages_dir=pages_dir, late_write=late_write),
+                patch.dict(os.environ),
+                tempfile.TemporaryDirectory() as cwd,
+            ):
+                os.chdir(cwd)  # where a file for an empty dir would land
+                os.environ.pop(name, None)
+                if pages_dir is not None:
+                    os.environ[name] = pages_dir
+                self.log.lines.clear()
+                self._queue(quarantine=True, late_write=late_write)
+                pages, generation = self._hold(room=601, slot=1, num_tokens=3 * PAGE)
+                self._resolve_at(100.5)
+                self._late_write(self.buffers[-1], pages)
+                self.mgr.note_abort_ack(601, 0, generation)
+                for now in (115.5, 120.0, 121.0):
+                    self._resolve_at(now)
+                self.assertEqual(self.log.lines, lines)
+                self.assertEqual(self.released, ["601"])
+                self.assertEqual(os.listdir(cwd), [])
+
+    def test_pages_quarantine_writes_the_published_ids_per_event(self):
+        path = self._pages_queue(quarantine=True)
+        t0 = time.time()
+        # Published out of order: the file keeps that order, the sha sorts.
+        pages, generation = self._hold(
+            room=611, slot=1, num_tokens=3 * PAGE, order=[2, 0, 1]
+        )
+        self.assertEqual(pages, [3, 1, 2])
+        self._resolve_at(100.5)
+        self._late_write(self.buffers[-1], pages)
+        self.mgr.note_abort_ack(611, 0, generation)
+        self._resolve_at(115.5)
+        self._resolve_at(120.0)
+        t1 = time.time()
+        self.assertEqual(
+            self.log.lines,
+            [
+                self._pages_line(611, "d_snapshot", pages, path),
+                "d_snapshot room=611 arm=quarantine pages=3 buffers=0,2/3 since_abort=0.50",
+                self._pages_line(611, "d_release", pages, path),
+                "d_release room=611 changed_while_held=3/3 since_abort=15.50",
+                self._pages_line(611, "d_check", pages, path),
+                "d_check room=611 arm=quarantine changed_while_held=3/3 free=3 "
+                "changed_free=0/3 reallocated=0 since_abort=20.00",
+            ],
+        )
+
+        def record(ev, t_mono, **ids):
+            return self._pages_record(ev, 611, "quarantine", pages, t_mono, **ids)
+
+        self.assertEqual(
+            self._pages_records(path, t0, t1),
+            [
+                record("d_snapshot", 100.5),
+                record("d_release", 115.5, changed_while_held=[3, 1, 2]),
+                record(
+                    "d_check",
+                    120.0,
+                    changed_free=[],
+                    unchanged_free=[3, 1, 2],
+                    reallocated=[],
+                ),
+            ],
+        )
+
+    def test_pages_timeout_writes_the_published_ids_per_event(self):
+        path = self._pages_queue(quarantine=False)
+        t0 = time.time()
+        pages, _ = self._hold(room=612, slot=1, num_tokens=4 * PAGE, order=[2, 0, 3, 1])
+        self.assertEqual(pages, [3, 1, 4, 2])
+        self._resolve_at(100.5)
+        self.assertEqual(self.released, ["612"])
+        # As above: the free list runs short and the lowest freed page is reused.
+        self.alloc.alloc(4 * PAGE)
+        [reused] = (self.alloc.alloc(PAGE)[::PAGE] // PAGE).tolist()
+        self.assertEqual(reused, 1)
+        self._late_write(self.buffers[0], pages)
+        self._resolve_at(120.0)
+        t1 = time.time()
+        self.assertEqual(
+            self.log.lines,
+            [
+                self._pages_line(612, "d_snapshot", pages, path),
+                "d_snapshot room=612 arm=timeout pages=4 buffers=0,2/3 since_abort=0.50",
+                self._pages_line(612, "d_check", pages, path),
+                "d_check room=612 arm=timeout changed_while_held=na free=3 "
+                "changed_free=3/3 reallocated=1 since_abort=20.00",
+            ],
+        )
+        self.assertEqual(
+            self._pages_records(path, t0, t1),
+            [
+                self._pages_record("d_snapshot", 612, "timeout", pages, 100.5),
+                self._pages_record(
+                    "d_check",
+                    612,
+                    "timeout",
+                    pages,
+                    120.0,
+                    changed_free=[3, 4, 2],
+                    unchanged_free=[],
+                    reallocated=[1],
+                ),
+            ],
+        )
+
+    def test_pages_dir_unwritable_says_so_and_serves_on(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        missing = os.path.join(tmp.name, "missing")
+        self._pages_queue(quarantine=False, pages_dir=missing)
+        pages, _ = self._hold(room=613, slot=1, num_tokens=PAGE)
+        self._resolve_at(100.5)
+        self._resolve_at(120.0)
+        self.assertEqual(self.released, ["613"])
+        error = "none error=FileNotFoundError(2, 'No such file or directory')"
+        self.assertEqual(
+            self.log.lines,
+            [
+                self._pages_line(613, "d_snapshot", pages, error),
+                "d_snapshot room=613 arm=timeout pages=1 buffers=0,2/3 since_abort=0.50",
+                self._pages_line(613, "d_check", pages, error),
+                "d_check room=613 arm=timeout changed_while_held=na free=1 "
+                "changed_free=0/1 reallocated=0 since_abort=20.00",
+            ],
+        )
+        self.assertFalse(os.path.exists(missing))
 
 
 class TestProbInjectionUnderDecodeHiCache(CustomTestCase):

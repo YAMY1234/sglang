@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import random
@@ -3077,6 +3078,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # (d_snapshot / d_release / d_check); None when off.
         self._late_write_delay = envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get()
         self._late_write_rooms = {} if self._late_write_delay > 0 else None
+        # With it, also those rooms' page ids per event in <dir>/d-pages-<pid>.jsonl;
+        # empty when off.
+        self._late_write_pages_dir = envs.SGLANG_TEST_DISAGG_LATE_WRITE_PAGES_DIR.get()
         # Aborted-mid-transfer requests whose KV pages/slot are held until drained
         # or timed out. Entries:
         # (decode_req, start_time, deadline, metadata_idx, required_acks).
@@ -3704,6 +3708,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self._late_write_rooms[room] = dict(
             arm=arm, start=start_time, pages=pages, hashes=hashes, held=held
         )
+        if self._late_write_pages_dir:
+            self._late_write_pages("d_snapshot", room, self._late_write_rooms[room])
         logger.warning(
             f"SGLANG_TEST_DISAGG_LATE_WRITE d_snapshot room={room} pid={os.getpid()} "
             f"arm={arm} pages={len(pages)} buffers={bufs} "
@@ -3719,6 +3725,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
         hashes, _ = self._late_write_hashes(state["pages"])
         changed = sum(a != b for a, b in zip(hashes, state["hashes"]))
+        if self._late_write_pages_dir:
+            self._late_write_pages("d_release", room, state, hashes)
         state["held"], state["hashes"] = f"{changed}/{len(hashes)}", hashes
         logger.warning(
             f"SGLANG_TEST_DISAGG_LATE_WRITE d_release room={room} pid={os.getpid()} "
@@ -3746,6 +3754,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             changed = sum(
                 f and a != b for f, a, b in zip(is_free, hashes, state["hashes"])
             )
+            if self._late_write_pages_dir:
+                self._late_write_pages("d_check", room, state, hashes, is_free)
             logger.warning(
                 f"SGLANG_TEST_DISAGG_LATE_WRITE d_check room={room} pid={os.getpid()} "
                 f"arm={state['arm']} changed_while_held={state['held']} "
@@ -3753,6 +3763,45 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 f"reallocated={len(is_free) - n_free} "
                 f"since_abort={now - state['start']:.2f}"
             )
+
+    def _late_write_pages(self, ev, room, state, hashes=None, is_free=None) -> None:
+        """Test only: the room's page ids in the order published to prefill, one
+        JSON line per event; hashes / is_free (d_release, d_check) are compared
+        with state["hashes"] before the caller replaces them."""
+        pages = state["pages"].tolist()
+        now = time.monotonic()
+        record = dict(
+            ev=ev,
+            room=room,
+            pid=os.getpid(),
+            rank=self.tp_rank,
+            t_wall=time.time(),
+            t_mono=now,
+            since_abort=now - state["start"],
+            arm=state["arm"],
+            pages=pages,
+        )
+        if hashes is not None:
+            changed = [a != b for a, b in zip(hashes, state["hashes"])]
+            if is_free is None:
+                record["changed_while_held"] = [p for p, c in zip(pages, changed) if c]
+            else:
+                pairs = list(zip(pages, is_free, changed))
+                record["changed_free"] = [p for p, f, c in pairs if f and c]
+                record["unchanged_free"] = [p for p, f, c in pairs if f and not c]
+                record["reallocated"] = [p for p, f, _ in pairs if not f]
+        path = os.path.join(self._late_write_pages_dir, f"d-pages-{os.getpid()}.jsonl")
+        try:
+            with open(path, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        except OSError as e:
+            path = f"none error={e!r}"
+        ids = ",".join(map(str, sorted(pages))).encode()
+        sha = hashlib.blake2b(ids, digest_size=8).hexdigest()
+        logger.warning(
+            f"SGLANG_TEST_DISAGG_LATE_WRITE d_pages room={room} pid={os.getpid()} "
+            f"ev={ev} n={len(pages)} sha={sha} file={path}"
+        )
 
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers. Device destinations may also time out,

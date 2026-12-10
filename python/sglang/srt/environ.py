@@ -433,6 +433,8 @@ class Envs:
     # seconds later, at most MAX rooms per process, after the gate file exists
     SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S = EnvFloat(0.0)
     SGLANG_TEST_DISAGG_LATE_WRITE_MAX = EnvInt(0)
+    # With the late write on, decode appends the injected rooms' page ids to <dir>/d-pages-<pid>.jsonl
+    SGLANG_TEST_DISAGG_LATE_WRITE_PAGES_DIR = EnvStr("")
     SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB = EnvFloat(0.0)
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
