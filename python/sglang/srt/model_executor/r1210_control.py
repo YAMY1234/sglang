@@ -132,7 +132,10 @@ class R1210Control:
                 self._error = detail
             return
         self._error = None
-        if (arm, h8, indexer, m1) == (self.arm, self.h8, self.indexer, self.m1):
+        unchanged = (arm, h8, indexer, m1) == (
+            self.arm, self.h8, self.indexer, self.m1
+        )
+        if unchanged and (m1 is None or getattr(switch, "m1", None) is not None):
             return
         if m1 is not None:
             if switch is None:

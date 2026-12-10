@@ -79,7 +79,8 @@ def main():
         'atrium_commit': ATRIUM_COMMIT, 'atrium_tree': ATRIUM_TREE,
         'engine_revision': args.engine_revision,
         'model_sha256': hashlib.sha256((root/'model/config.json').read_bytes()).hexdigest(),
-        'posters': 4, 'post_split': 'count', 'server_starts': {}, 'phases': [],
+        'posters': 4, 'post_split': 'count', 'arena_keep_gpus': True,
+        'server_starts': {}, 'phases': [],
         'control_writes': [], 'performance_measured': False, 'started_utc': time.time()}
 
     def save():
@@ -145,8 +146,12 @@ def main():
             '--address-file', str(out/'service.addr'), '--expect', '2', '--policy', 'lru', '--ctx-store',
             '--rewind-tokens', '0', '--set', 'keep_prev_snap=1', '--ctx-unreadable', '--no-host-moves',
             '--lease-timeout-s', '600', '--stats-file', str(out/'service.stats')], env)
+        # The pinned daemon otherwise hides CUDA devices, but its UCX cuda_copy
+        # transport still enumerates them. Keep the claim's visibility so UCX
+        # initializes normally; the arena's registered storage remains host RAM.
         spawn('arena', [sys.executable, '-B', '-m', 'atrium.adapters.sglang.arena_daemon', '--gib', '4',
-            '--socket', '0', '--rails', '1', '--service', 'file:'+str(out/'service.addr'), '--state-frac', '.5'], env)
+            '--socket', '0', '--rails', '1', '--service', 'file:'+str(out/'service.addr'),
+            '--state-frac', '.5', '--keep-gpus'], env)
         penv = dict(env, ATRIUM_ROLE='ctx', ATRIUM_SGL_NIC_POSTERS='4', ATRIUM_SGL_NIC_POST_SPLIT='count',
             ATRIUM_SGL_P_HBM='1', ATRIUM_SGL_P_HBM_DEMOTE='1', ATRIUM_SGL_P_STORE='1', ATRIUM_SGL_DRAFT='0',
             ATRIUM_SGL_P_NATIVE_POST_FILE=str(out/'native-post.{pid}.txt'),

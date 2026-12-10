@@ -187,6 +187,17 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((state.arm, state.m1), ("boot", False))
         self.assertIsNone(self.ctl._pending)
 
+    def test_initial_boot_arm_initializes_and_acks_whole_m1(self):
+        self.write("off", "boot")  # exactly matches the controller's boot tuple
+        with self.assertLogs(control.logger, level="INFO") as records:
+            state = self.prepare()
+        self.assertEqual((state.arm, state.m1, self.sw.m1), ("boot", False, False))
+        self.assertFalse(self.wrapper._finish_at_result)
+        self.assertFalse(self.sched.req_to_token_pool._m1_cow_no_wait)
+        acks = [json.loads(record.getMessage().split("[k31-r1210] ", 1)[1])
+                for record in records.records if '"event":"ACK"' in record.getMessage()]
+        self.assertEqual([(ack["arm"], ack["m1"]) for ack in acks], [("boot", False)])
+
     def test_stable_admissions_do_not_drain(self):
         off = self.prepare()
         self.launch(off)
