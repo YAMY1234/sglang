@@ -41,7 +41,10 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVSender,
 )
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
-from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodePrefixMatch,
+    HiCacheRestoreResult,
+)
 from sglang.srt.disaggregation.fake.conn import FakeKVReceiver
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -904,6 +907,15 @@ class TestTimedOutDeviceDestinationQuarantine(CustomTestCase):
         q.enable_deferred_kv_quarantine = False
         self.assertTrue(q.skips_idle_pool_checks())
 
+    def test_two_rank_quarantine_holds_on_both_ranks_until_both_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _run_quarantine_consensus,
+                args=(str(Path(tmp) / "rendezvous"),),
+                nprocs=2,
+                join=True,
+            )
+
 
 def _run_release_consensus(rank: int, rendezvous: str) -> None:
     dist.init_process_group(
@@ -1008,6 +1020,70 @@ def _run_release_consensus(rank: int, rendezvous: str) -> None:
         results = [None, None]
         dist.all_gather_object(results, observations)
         assert results == [expected, expected], results
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_quarantine_consensus(rank: int, rendezvous: str) -> None:
+    """Attention TP 2, quarantine on. Rank 0 gets the drain ack at t=5; rank 1
+    gets none before its deadline (t=30), so it quarantines the room. Both ranks
+    hold it (rank 0 for its peer, not quarantined there) until rank 1's ack."""
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        mgr = _make_manager()
+        q = _make_queue(timeout=30.0)
+        q.enable_deferred_kv_quarantine = True
+        dreq = _make_decode_req(42, 0, mgr)
+        dreq.req.kv = SimpleNamespace(
+            holds_kv=True, kv_allocated_len=40, cache_protected_len=16
+        )
+        generation = mgr.register_deferred_abort_room(42)
+        with patch.object(decode_mod.time, "monotonic", return_value=0.0):
+            q._defer_release(dreq)
+        observations = []
+        with (
+            patch.object(decode_mod.time, "monotonic") as clock,
+            patch.object(q.scheduler.request_retirer, "release"),
+        ):
+            for now in (5.0, 31.0, 100.0, 101.0):
+                if now == (5.0 if rank == 0 else 101.0):
+                    mgr.note_abort_ack(42, 0, generation)
+                clock.return_value = now
+                q.resolve_deferred_releases()
+                observations.append(
+                    (
+                        now,
+                        list(q.req_to_metadata_buffer_idx_allocator.freed),
+                        sorted(q._quarantined_rooms),
+                        q.num_quarantined_kv_pages(16),
+                        len(q.idle_held_reqs()),
+                    )
+                )
+                # Ranks whose holds diverge would not meet in the next release
+                # collective: stop both and fail on the assertion below.
+                freed_by_rank = [None, None]
+                dist.all_gather_object(freed_by_rank, observations[-1][1])
+                if freed_by_rank[0] != freed_by_rank[1]:
+                    break
+
+        def expected(r):
+            rooms, pages = ([42], 2) if r == 1 else ([], 0)
+            return [
+                (5.0, [], [], 0, 1),
+                (31.0, [], rooms, pages, 1),
+                (100.0, [], rooms, pages, 1),
+                (101.0, [0], [], 0, 0),
+            ]
+
+        results = [None, None]
+        dist.all_gather_object(results, observations)
+        assert results == [expected(0), expected(1)], results
     finally:
         dist.destroy_process_group()
 
@@ -1592,15 +1668,25 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             )
         return self.q
 
-    def _hold(self, room, slot, num_tokens, injected=True, at=100.0, order=None):
+    def _hold(
+        self,
+        room,
+        slot,
+        num_tokens,
+        injected=True,
+        at=100.0,
+        order=None,
+        prefix_match=None,
+    ):
         """A request holding allocator pages, published to prefill (pages in
-        `order`, if given), then aborted (and, if injected, failed by the EVERY
-        injector) at `at`."""
+        `order`, if given; those past `prefix_match`'s decode prefix), then
+        aborted (and, if injected, failed by the EVERY injector) at `at`."""
         loc = self.alloc.alloc(num_tokens)
         if order is not None:
             loc = loc.view(-1, PAGE)[order].reshape(-1)
         self.req_to_token[slot, :num_tokens] = loc
         dreq = _make_decode_req(room, slot, self.mgr)
+        dreq.prefix_match = prefix_match
         dreq.req.origin_input_ids = [0] * num_tokens
         dreq.req.output_ids = []
         dreq.req.kv = SimpleNamespace(req_pool_idx=slot, n=num_tokens)
@@ -1802,11 +1888,12 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
     def test_check_hook_failure_still_releases_the_rooms_due(self):
         """A raising d_check (the hashing fails) or an allocator without a page
         free list does not leave resolve_deferred_releases: a room due in the
-        same call is still reduced and released."""
+        same call is still reduced and released. Neither writes a d_check
+        page-id record."""
         for case in ("hashing_fails", "no_free_list"):
             with self.subTest(case=case):
                 self.log.lines.clear()
-                self._queue(quarantine=False)
+                path = self._pages_queue(quarantine=False)
                 self._hold(room=630, slot=1, num_tokens=2 * PAGE)
                 self._resolve_at(100.5)  # timeout arm: released, checked at 120
                 self._hold(room=631, slot=2, num_tokens=PAGE, injected=False, at=120.0)
@@ -1834,7 +1921,7 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                 self.assertEqual(self.released, ["630", "631"])
                 self.assertEqual(self.q._late_write_rooms, {})
                 self.assertEqual(
-                    self.log.lines[1:],
+                    self.log.lines[2:],  # after d_snapshot's d_pages and own line
                     (
                         ["check hook failed"]
                         if case == "hashing_fails"
@@ -1844,6 +1931,10 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
                         ]
                     ),
                 )
+                with open(path) as f:
+                    self.assertEqual(
+                        [json.loads(line)["ev"] for line in f], ["d_snapshot"]
+                    )
 
     def test_snapshot_hook_failure_keeps_the_rooms_flag(self):
         """The room whose snapshot failed still adds its (not ready) flag, so a
@@ -1901,6 +1992,32 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
             [
                 "d_check room=625 arm=quarantine changed_while_held=0/3 free=3 "
                 "changed_free=3/3 reallocated=0 since_abort=20.00"
+            ],
+        )
+
+    def test_snapshot_hashes_only_the_pages_past_the_decode_prefix(self):
+        """D publishes to prefill only the pages past the decode prefix (L1 +
+        L2 + L3 hits): writes to the prefix pages are not counted."""
+        self._queue(quarantine=True)
+        prefix = DecodePrefixMatch(
+            prefix_indices=torch.zeros(PAGE, dtype=torch.int64),
+            l2_host_hit_length=PAGE,
+            l3_storage_hit_length=0,
+            last_device_node=None,
+        )
+        pages, generation = self._hold(
+            room=626, slot=1, num_tokens=4 * PAGE, prefix_match=prefix
+        )
+        self._resolve_at(100.5)
+        # Both prefix pages change; prefill writes the last published page.
+        self._late_write(self.buffers[0], [pages[0], pages[1], pages[3]])
+        self.mgr.note_abort_ack(626, 0, generation)
+        self._resolve_at(115.5)
+        self.assertEqual(
+            self.log.lines,
+            [
+                "d_snapshot room=626 arm=quarantine pages=2 buffers=0,2/3 since_abort=0.50",
+                "d_release room=626 changed_while_held=1/2 since_abort=15.50",
             ],
         )
 

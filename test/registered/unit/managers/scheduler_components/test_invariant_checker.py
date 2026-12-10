@@ -325,6 +325,19 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             with self.assertRaisesRegex(StateCheckError, "memory leak"):
                 checker.run(CheckPhase.FLUSH)
 
+    def test_idle_check_does_not_count_a_held_request_without_a_row(self):
+        # A held request with no req_to_token row holds no slot: counting it
+        # would expect one more used slot than the pool has.
+        checker = self._make_checker()
+        req = self._active_partial_page(checker)
+        self.last_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
+        self.running_batch = self.last_batch
+        checker.req_to_token_pool.alloc_rows(1)
+        rowless = SimpleNamespace(kv=ReqKvInfo(), beam_group=None)
+        checker.get_idle_held_reqs = lambda: [req, rowless]
+        with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):
+            checker.run(CheckPhase.FLUSH)
+
     def test_flush_check_catches_a_leak(self):
         checker = self._make_checker()
         with envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True):
