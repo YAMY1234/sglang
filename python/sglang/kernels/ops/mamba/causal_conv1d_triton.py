@@ -4,6 +4,7 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 
+import os
 from typing import List, Optional, Union
 
 import torch
@@ -651,6 +652,26 @@ def causal_conv1d_fn(
     block_m, block_n, num_warps, unroll4 = _fwd_launch(
         block_table is None and width == 4
     )
+    # Same AK kernel and tap order; only double the token tile for the measured
+    # T16384 KDA prefill shape. Other layouts and launch overrides stay stock.
+    if (
+        os.environ.get("SGLANG_R1210_KDANORM_CONV", "0") == "1"
+        and (block_m, block_n, num_warps, unroll4) == (64, 512, 4, True)
+        and block_table is None
+        and (dim, cu_seqlen, width, output_split_size) == (36864, 16384, 4, 12288)
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and (stride_x_dim, stride_x_token) == (1, 49152)
+        and weight.dtype == torch.float32
+        and (stride_w_dim, stride_w_width) == (4, 1)
+        and bias is None
+        and activation in ("silu", "swish")
+        and conv_states is not None
+        and conv_states.dtype == torch.bfloat16
+        and cache_indices is not None
+        and has_initial_state is not None
+    ):
+        block_m = 128
 
     def grid(META):
         if block_table is not None:

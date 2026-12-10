@@ -16,6 +16,7 @@
 # aggregate_stream_torch is the eager reference (tests and the
 # H % _BLOCK_H != 0 shape fallback of aggregate_stream).
 
+import os
 from typing import Optional
 
 import torch
@@ -32,6 +33,18 @@ _MAX_ROWS: int = 16  # next_pow2(8 + 1), K3 has <= 8 snapshots
 
 _FAST_SUPPORTED = None
 _HIP_SHAPE_GATE = None
+
+
+def _r1210_bankq_word() -> bool:
+    value = os.environ.get("SGLANG_R1210_KDANORM_BANKQ", "0")
+    if value not in ("", "0", "1"):
+        raise ValueError("SGLANG_R1210_KDANORM_BANKQ must be 0 or 1")
+    return value == "1"
+
+
+# Default off. The local TMA read performs the same rounded BF16 prefix add
+# before scoring it, and writes that prefix for the residual stream to retain.
+_R1210_KDANORM_BANKQ = _r1210_bankq_word()
 
 
 def _supports_attn_res_tma(capability: tuple[int, int]) -> bool:
@@ -375,6 +388,31 @@ def _aggregate_fused_add(
     """Aggregation point with a pending upstream residual add: materialize
     prefix = prefix_a + prefix_b, then aggregate. Returns (normed, prefix).
     write_bank_row rides _aggregate (fast path only)."""
+    if (
+        _R1210_KDANORM_BANKQ
+        and prefix_a.shape[0] > 0
+        and _use_fast(prefix_a.shape[1])
+        and prefix_a.dtype == prefix_b.dtype == torch.bfloat16
+        and prefix_a.is_contiguous()
+        and prefix_b.is_contiguous()
+    ):
+        from sglang.kernels.ops.attention.attn_res import attn_res_fused_tma_ext
+
+        assert score_norm.variance_epsilon == out_norm.variance_epsilon
+        prefix, normed = torch.empty_like(prefix_a), torch.empty_like(prefix_a)
+        attn_res_fused_tma_ext(
+            prefix_a,
+            bank,
+            get_cw(score_proj, score_norm, dtype=torch.bfloat16),
+            out_norm.weight,
+            nvb,
+            score_norm.variance_epsilon,
+            addend=prefix_b,
+            sum_out=prefix,
+            out=normed,
+            write_prefix=write_bank_row,
+        )
+        return normed, prefix
     if _use_hip_fused(prefix_a.shape[1], nvb):
         # The hip kernel reads the prefix row anyway, so the add folds into it.
         return _aggregate_hip(

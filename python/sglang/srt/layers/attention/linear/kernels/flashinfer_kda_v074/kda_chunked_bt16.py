@@ -88,6 +88,7 @@ Reproducing the results::
 """
 
 import argparse
+import os
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
@@ -4671,6 +4672,7 @@ def kernel(
     SAFE_GATE: cutlass.Constexpr,
     GATE_SCALE_LOG2: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    register_budget: cutlass.Constexpr,
 ) -> None:
     """BT=16 KDA forward kernel.
 
@@ -5463,7 +5465,7 @@ def kernel(
                     O_STAGE_COUNT,
                 )
     elif is_compute_group0_warp(warp_idx):
-        prims.setmaxregister(KDA_CG0_REGS, prims.SetMaxRegisterAction.INCREASE)
+        prims.setmaxregister(register_budget[0], prims.SetMaxRegisterAction.INCREASE)
         cg0_warp = warp_idx - ROLES.compute_group0_first
         cg0_group_id = cg0_warp // CG0_WARPS_PER_GROUP
         cg0_local_warp = cg0_warp % CG0_WARPS_PER_GROUP
@@ -5718,7 +5720,7 @@ def kernel(
                 update_ready_arrive(update_ready_mbar)
 
     elif is_compute_group1_warp(warp_idx):
-        prims.setmaxregister(KDA_CG1_REGS, prims.SetMaxRegisterAction.INCREASE)
+        prims.setmaxregister(register_budget[1], prims.SetMaxRegisterAction.INCREASE)
         tmem_raw_addr = tmem_ptr_i32.load()
         # Only CG1 touches recurrent state. Keep the pool lookup outside the
         # chunk loop and out of producer/MMAs warps.
@@ -6118,6 +6120,7 @@ def host(
     GATE_SCALE_LOG2: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    register_budget: cutlass.Constexpr,
 ) -> None:
     packed_batch = q.shape[0]
     num_sequences = cu_seqlens.shape[0] - 1
@@ -6241,6 +6244,7 @@ def host(
         SAFE_GATE,
         GATE_SCALE_LOG2,
         gate_dtype,
+        register_budget,
     ).launch(
         grid=(heads, num_sequences, 1),
         block=(THREADS, 1, 1),
@@ -9598,6 +9602,7 @@ def host_unified(
     THREADS: cutlass.Constexpr,
     MODE: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    register_budget: cutlass.Constexpr,
 ) -> None:
     n_seq = cu_seqlens.shape[0] - 1
     heads = q.shape[2]
@@ -9715,6 +9720,7 @@ def host_unified(
             GATE_SCALE_LOG2,
             THREADS,
             gate_dtype,
+            register_budget,
         )
 
 
@@ -10007,6 +10013,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 has_state_indices=want[3],
                 has_checkpoint_state_indices=want[4],
                 mode=spec["mode"],
+                register_budget=spec["register_budget"],
             )
             return sibling(
                 q,
@@ -10317,7 +10324,6 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
     return compiled_call
 
 
-@lru_cache(maxsize=None)
 def compile(  # noqa: A001
     dtype: type = cutlass.BFloat16,
     state_dtype: type = cutlass.Float32,
@@ -10330,6 +10336,44 @@ def compile(  # noqa: A001
     has_state_indices: bool = False,
     has_checkpoint_state_indices: bool = False,
     mode=None,
+    register_budget=None,
+) -> CompiledKDA:
+    """Compile with an engine budget in the Python and CuTe cache keys.
+
+    The served FlashInfer resolver calls this adapter on each invocation.
+    Returned callables and state-specialized siblings retain their own budget;
+    changing the env selects a separately cached compiled specialization.
+    The decomp chain always uses its original register allocation: its three
+    four-warp compute groups cannot use the engine's 144/168 redistribution.
+    """
+    if register_budget is None:
+        value = os.environ.get("SGLANG_R1210_KDANORM_CORE", "0")
+        if value not in ("", "0", "1"):
+            raise ValueError("SGLANG_R1210_KDANORM_CORE must be 0 or 1")
+        register_budget = (144, 168) if value == "1" else (KDA_CG0_REGS, KDA_CG1_REGS)
+    if register_budget not in ((160, 136), (144, 168)):
+        raise ValueError(f"unsupported KDA register budget: {register_budget}")
+    return _compile_cached(
+        dtype, state_dtype, gate_dtype, safe_gate, gate_lower_bound,
+        has_state_in, has_state_out, has_state_ckpt, has_state_indices,
+        has_checkpoint_state_indices, mode, register_budget,
+    )
+
+
+@lru_cache(maxsize=None)
+def _compile_cached(  # noqa: A001
+    dtype: type = cutlass.BFloat16,
+    state_dtype: type = cutlass.Float32,
+    gate_dtype: type = cutlass.BFloat16,
+    safe_gate: bool = True,
+    gate_lower_bound: float = DEFAULT_GATE_LOWER_BOUND,
+    has_state_in: bool = True,
+    has_state_out: bool = True,
+    has_state_ckpt: bool = False,
+    has_state_indices: bool = False,
+    has_checkpoint_state_indices: bool = False,
+    mode=None,
+    register_budget=None,
 ) -> CompiledKDA:
     """Compile KDA; the returned callable is the single host entry.
 
@@ -10389,6 +10433,7 @@ def compile(  # noqa: A001
         THREADS_PER_CTA,
         mode,  # MODE constexpr (route specialization)
         gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
+        register_budget,  # constexpr: isolates the compiled-device cache too
         options="--enable-tvm-ffi",
     )
     fn = _make_call(
@@ -10405,8 +10450,10 @@ def compile(  # noqa: A001
             has_state_indices=has_state_indices,
             has_checkpoint_state_indices=has_checkpoint_state_indices,
             mode=mode,
+            register_budget=register_budget,
         ),
     )
+    fn.register_budget = register_budget
     # Eager device-module load: keep the module resident from build time with one
     # tiny decomp launch, so no runtime call pays a lazy cuModuleLoad.  Guarded so
     # a login-node dry-run (no GPU) still returns the compiled callable.

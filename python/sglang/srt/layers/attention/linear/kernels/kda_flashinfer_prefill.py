@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 _BT16 = "flashinfer.kda_kernels.kda_chunked_bt16"
 _BT16_V074 = (
     Path(__file__).with_name("flashinfer_kda_v074") / "kda_chunked_bt16.py",
-    "53d537cea6113d95750c88c920dc29f2c1e09cfe",  # v0.7.4 (65837616) + K31 SILFIX
+    "19b366b033d1ce35f4a1b92b3124a3b7a8f99d31",  # v0.7.4 + K31 SILFIX + default-off R1210 registers
 )
 _BT16_BLOBS = {
     "38903d429cbcfa05c3363a760f3c32902532e7cf": "0.7.2",

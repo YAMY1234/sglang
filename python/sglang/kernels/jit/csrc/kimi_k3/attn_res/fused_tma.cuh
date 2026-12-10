@@ -195,6 +195,12 @@ struct AttnResTMAParams {
   // F2' v3: every rank's semaphore array through this process's unicast (IPC / fabric) mapping, [rank] = sem_local.
   // Only the F2' kernel reads it; nullptr on every other path.
   device::distributed::Semaphore* sem_peer[device::distributed::kMaxWorldSize];
+  // SGLANG_R1210_KDANORM_BANKQ (default off), local run_ext only. addend: the prefix row is prefix_sum + addend (fp32 add, one RN
+  // rounding to bf16, as torch's add), written to sum_out. q_out / sf_out: local MXFP8 output and 128x4 scales.
+  const bf16_t* addend;
+  bf16_t* sum_out;
+  uint8_t* q_out;
+  uint8_t* sf_out;
 };
 
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_ = 0>
@@ -254,10 +260,24 @@ struct KimiK3AttnResTrait {
     alignas(128) bf16_t buf[kNumStages][kChunkRows][kDim];
   };
 
-  // kMx 0 = stock epilogue; 1 = F2' MXFP8 epilogue; 2 / 3 = unit-only mutants (no ceil on the scale / swizzle strides swapped).
-  template <uint32_t kMx = 0>
+  // kMx 0 = stock epilogue; 1 = F2' MXFP8 epilogue; 2 / 3 = unit-only mutants (no ceil on the scale / swizzle strides swapped);
+  // 4 = local MXFP8 only (q_out / sf_out); 5 = local BF16 (out) + MXFP8. kAdd: prefix row += addend, sum to sum_out; the
+  // addend ring (kNumStages rows) sits right after Smem, so kAdd launches add kAddSmemBytes of dynamic smem.
+  static constexpr uint32_t kAddSmemBytes = kNumStages * kDim * sizeof(bf16_t);
+  template <uint32_t kMx = 0, bool kAdd = false>
   static SGL_DEVICE void forward(const AttnResTMAParams& params, Smem* smem);
 };
+
+// torch's BF16 add: exact widen, fp32 add.rn, one RNE rounding to bf16. Inline PTX so --use_fast_math cannot flush it.
+SGL_DEVICE bf16x2_t add_bf16x2_as_torch(bf16x2_t a, bf16x2_t b) {
+  const uint32_t ua = reinterpret_cast<const uint32_t&>(a), ub = reinterpret_cast<const uint32_t&>(b);
+  float s0, s1;
+  asm("add.rn.f32 %0, %1, %2;" : "=f"(s0) : "f"(__uint_as_float(ua << 16)), "f"(__uint_as_float(ub << 16)));
+  asm("add.rn.f32 %0, %1, %2;" : "=f"(s1) : "f"(__uint_as_float(ua & 0xFFFF0000u)), "f"(__uint_as_float(ub & 0xFFFF0000u)));
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(s1), "f"(s0));
+  return reinterpret_cast<const bf16x2_t&>(r);
+}
 
 SGL_DEVICE float2 fma_f32x2(float2 a, float2 b, float2 c) {
   const uint64_t a_bits = reinterpret_cast<const uint64_t&>(a);
@@ -360,7 +380,11 @@ SGL_DEVICE void f2p_mx_epilogue(const Vec& out_vec, const AttnResTMAParams& para
   const int64_t m = static_cast<int64_t>(params.rank) * params.num_tokens + token;  // global row
   if ((lane & 1u) == 0) {  // even lane: its 8 FP8 bytes + its odd neighbour's = one 16 B multicast store
     const uint4 v = make_uint4(lo, hi, olo, ohi);
-    device::ptx::st_multimem_16B(v, params.output_mc, m * (kDim / 16) + (row_vid >> 1));
+    if constexpr (kMx >= 4) {
+      reinterpret_cast<uint4*>(params.q_out)[m * (kDim / 16) + (row_vid >> 1)] = v;
+    } else {
+      device::ptx::st_multimem_16B(v, params.output_mc, m * (kDim / 16) + (row_vid >> 1));
+    }
   }
   uint32_t word = s << (8u * ((lane >> 2) & 3u));
   word |= __shfl_xor_sync(0xFFFFFFFFu, word, 4);
@@ -373,12 +397,16 @@ SGL_DEVICE void f2p_mx_epilogue(const Vec& out_vec, const AttnResTMAParams& para
     } else {
       off += (m & 31) * 16 + ((m & 127) >> 5) * 4;
     }
-    f2p_mx::st_multimem_b32(params.sf_mc + off, word);
+    if constexpr (kMx >= 4) {
+      *reinterpret_cast<uint32_t*>(params.sf_out + off) = word;
+    } else {
+      f2p_mx::st_multimem_b32(params.sf_mc + off, word);
+    }
   }
 }
 
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
-template <uint32_t kMx>
+template <uint32_t kMx, bool kAdd>
 SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerRegs_>::forward(
     const AttnResTMAParams& params, Smem* smem) {
   using namespace device;
@@ -413,8 +441,9 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           if (global_chunks >= kNumStages) {
             ptx::mbar_wait_parity(&smem->bar_free[slot], phase ^ 1);
           }
-          // One pull per chunk; each row still gets its own bulk copy.
-          ptx::mbar_arrive_expect_tx(&smem->bar_full[slot], an * kRowBytes);
+          // One pull per chunk; each row still gets its own bulk copy. kAdd: the addend row joins the prefix row's chunk.
+          const bool add_here = kAdd && base_row + an == kNumRows + 1;
+          ptx::mbar_arrive_expect_tx(&smem->bar_full[slot], (add_here ? an + 1 : an) * kRowBytes);
 #pragma unroll
           for (uint32_t r = 0; r < an; ++r) {
             const auto row = base_row + r;
@@ -424,6 +453,10 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
             // into it), so wait before this CTA's first load of anything; one wait covers the later tokens.
             if (token == blockIdx.x && row == 0) PDLWaitPrimary<true>();
             ptx::cp_async_bulk_1d_load(&smem->buf[slot][r], src, kRowBytes, &smem->bar_full[slot]);
+          }
+          if (add_here) {
+            ptx::cp_async_bulk_1d_load(
+                reinterpret_cast<bf16_t*>(smem + 1) + slot * kDim, params.addend + token * kDim, kRowBytes, &smem->bar_full[slot]);
           }
         }
       }
@@ -504,6 +537,13 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           for (uint32_t r = 0; r < an; ++r) {
             rows[si][r].load(&smem->buf[slot][r][offset]);
           }
+          if (kAdd && base_row + an == kNumRows + 1) {  // the prefix row becomes prefix + addend before anything reads it
+            const uint32_t pr = kNumRows - base_row;
+            row_vec_t ad;
+            ad.load(reinterpret_cast<const bf16_t*>(smem + 1) + slot * kDim + offset);
+#pragma unroll
+            for (uint32_t j = 0; j < kVecElems / 2; ++j) rows[si][pr][j] = add_bf16x2_as_torch(rows[si][pr][j], ad[j]);
+          }
 #pragma unroll
           for (uint32_t r = 0; r < an; ++r) {
 #pragma unroll
@@ -523,6 +563,16 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         if (params.prefix_dst != nullptr && base_row + an == kNumRows + 1) {
           const uint32_t pr = kNumRows - base_row;
           auto* dst = params.prefix_dst + static_cast<int64_t>(token) * params.stride_bm;
+#pragma unroll
+          for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+            const auto tile = si * kNumGroups + group;
+            if (tile >= kNumTiles) continue;
+            rows[si][pr].store(dst, tile * (kTile / kVecElems) + tid_in_group);
+          }
+        }
+        if (kAdd && base_row + an == kNumRows + 1) {  // the summed prefix (torch's prefix_a + prefix_b) for the caller
+          const uint32_t pr = kNumRows - base_row;
+          auto* dst = params.sum_out + static_cast<int64_t>(token) * kDim;
 #pragma unroll
           for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
             const auto tile = si * kNumGroups + group;
@@ -656,6 +706,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
         if constexpr (kMx != 0) {
           f2p_mx_epilogue<kMx, kDim>(out_vec, params, token, row_vid);
+          if constexpr (kMx == 5) out_vec.store(out_ptr, row_vid);
         } else if (params.output_mc != nullptr) {
           const auto global_token = static_cast<int64_t>(params.rank) * params.num_tokens + token;
           const auto global_vid = global_token * (kDim / kVecElems) + row_vid;
@@ -679,6 +730,14 @@ __global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
     attn_res_fused_tma_kernel(const __grid_constant__ AttnResTMAParams params) {
   extern __shared__ char smem_raw[];
   Trait::forward(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+}
+
+// SGLANG_R1210_KDANORM_BANKQ: local launch with the pending add (kAdd) and / or the local MXFP8 epilogue (kMx 4 / 5).
+template <typename Trait, uint32_t kOccupancy, uint32_t kMx, bool kAdd>
+__global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
+    attn_res_fused_tma_ext_kernel(const __grid_constant__ AttnResTMAParams params) {
+  extern __shared__ char smem_raw[];
+  Trait::template forward<kMx, kAdd>(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
 }
 
 // Fused NVLS pull RS + local residual + attention-residual aggregation.
@@ -856,6 +915,12 @@ struct AttnResFusedTmaKernel {
         nullptr, attn_res_fused_direct_ag_mx_kernel<Trait<I + 1>, kOccupancy, 1>...};
   }
   static constexpr auto kAgMxTable = make_ag_mx_table(std::make_index_sequence<kMaxBankRows>{});
+  template <uint32_t kMx, bool kAdd, std::size_t... I>
+  static constexpr auto make_ext_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{
+        nullptr, attn_res_fused_tma_ext_kernel<Trait<I + 1>, kOccupancy, kMx, kAdd>...};
+  }
+  static constexpr size_t kAddSmemBytes = Trait<1>::kAddSmemBytes;
 
   static void
   run(const tvm::ffi::TensorView prefix_sum,
@@ -929,6 +994,103 @@ struct AttnResFusedTmaKernel {
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kTable[nvb], params);
+  }
+
+  // SGLANG_R1210_KDANORM_BANKQ (default off): run() with the pending add folded in and / or the local MXFP8 epilogue. Modes: addend +
+  // sum_out + out [+ q_out / sf_out] (FFN side: prefix_sum + addend is the true prefix, sum_out receives it), or q_out /
+  // sf_out alone (KDA attention side). q_out [T, kDim] uint8, sf_out [ceil(T / 128) * 128 * kDim / 32] uint8 in the
+  // 128x4 swizzled layout; scale rows >= T are not written (the caller zeroes the padding).
+  static void run_ext(
+      const tvm::ffi::TensorView prefix_sum,
+      const tvm::ffi::TensorView bank,
+      const tvm::ffi::TensorView cw,
+      const tvm::ffi::TensorView ow,
+      std::optional<tvm::ffi::TensorView> addend,
+      std::optional<tvm::ffi::TensorView> sum_out,
+      std::optional<tvm::ffi::TensorView> out,
+      std::optional<tvm::ffi::TensorView> q_out,
+      std::optional<tvm::ffi::TensorView> sf_out,
+      int64_t nvb,
+      double eps,
+      bool write_prefix) {
+    using namespace host;
+
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto H_ = SymbolicSize{"hidden_size"};
+    auto NB_ = SymbolicSize{"num_bank_slots"};
+    auto SF_ = SymbolicSize{"scale_bytes"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(prefix_sum);
+    TensorMatcher({T_, NB_, H_}).with_dtype<bf16_t>().with_device(device).verify(bank);
+    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).verify(cw).verify(ow);
+    const bool add = addend.has_value();
+    const bool mx = q_out.has_value();
+    RuntimeCheck(add == sum_out.has_value() && add == out.has_value() && mx == sf_out.has_value() && (add || mx),
+                 "attn_res run_ext: modes are addend + sum_out + out [+ q_out + sf_out], or q_out + sf_out");
+    if (add) {
+      TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device).verify(*addend).verify(*sum_out).verify(*out);
+    }
+    if (mx) {
+      TensorMatcher({T_, H_}).with_dtype<uint8_t>().with_device(device).verify(*q_out);
+      TensorMatcher({SF_}).with_dtype<uint8_t>().with_device(device).verify(*sf_out);
+    }
+
+    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
+    const auto H = static_cast<int64_t>(H_.unwrap());
+    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    RuntimeCheck(H == kDim, "attn_res run_ext: H must be ", kDim, ", got ", H);
+    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "attn_res run_ext: invalid nvb=", nvb, " NB=", NB);
+    RuntimeCheck(!write_prefix || nvb < NB, "attn_res run_ext: write_prefix targets bank row nvb, needs nvb < NB");
+    RuntimeCheck(!mx || static_cast<int64_t>(SF_.unwrap()) == (num_tokens + 127) / 128 * 128 * (kDim / 32),
+                 "attn_res run_ext: sf_out must hold the padded 128x4 scale layout");
+    if (num_tokens == 0) return;
+
+    // Local to run_ext: only a module that exports run_ext instantiates these kernels.
+    static constexpr auto kExtMxTable = make_ext_table<4, false>(std::make_index_sequence<kMaxBankRows>{});
+    static constexpr auto kExtAddMxTable = make_ext_table<5, true>(std::make_index_sequence<kMaxBankRows>{});
+    static constexpr auto kExtAddTable = make_ext_table<0, true>(std::make_index_sequence<kMaxBankRows>{});
+    [[maybe_unused]] static const bool attrs_set = [] {
+      for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
+        RuntimeDeviceCheck(cudaFuncSetAttribute(kExtMxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        RuntimeDeviceCheck(cudaFuncSetAttribute(
+            kExtAddMxTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes + kAddSmemBytes));
+        RuntimeDeviceCheck(cudaFuncSetAttribute(
+            kExtAddTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes + kAddSmemBytes));
+      }
+      return true;
+    }();
+
+    const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
+    const auto grid = std::min<int64_t>((int64_t)num_sm * kOccupancy, num_tokens);
+    const auto params = AttnResTMAParams{
+        .prefix_sum = static_cast<const bf16_t*>(prefix_sum.data_ptr()),
+        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
+        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
+        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
+        .out = add ? static_cast<bf16_t*>(out->data_ptr()) : nullptr,
+        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * H : nullptr,
+        .input_mc = nullptr,
+        .residual = nullptr,
+        .prefix_out = nullptr,
+        .sem_local = nullptr,
+        .sem_mc = nullptr,
+        .output_mc = nullptr,
+        .world_size = 0,
+        .rank = 0,
+        .stride_bm = NB * H,
+        .eps = static_cast<float>(eps),
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .sf_mc = nullptr,
+        .sem_peer = {},
+        .addend = add ? static_cast<const bf16_t*>(addend->data_ptr()) : nullptr,
+        .sum_out = add ? static_cast<bf16_t*>(sum_out->data_ptr()) : nullptr,
+        .q_out = mx ? static_cast<uint8_t*>(q_out->data_ptr()) : nullptr,
+        .sf_out = mx ? static_cast<uint8_t*>(sf_out->data_ptr()) : nullptr,
+    };
+    const KernelFn kernel = !add ? kExtMxTable[nvb] : mx ? kExtAddMxTable[nvb] : kExtAddTable[nvb];
+    LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes + (add ? kAddSmemBytes : 0)).enable_pdl(true)(kernel, params);
   }
 
   static void run_pull_rs(

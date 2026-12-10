@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -81,10 +83,15 @@ def situ_and_mul(
 
 
 @cache_once
-def _jit_situ_and_mul_mxfp8_module(vec: int) -> Module:
-    args = make_cpp_args(vec, is_arch_support_pdl())
+def _jit_situ_and_mul_mxfp8_module(vec: int, block: int = 256) -> Module:
+    if block == 256:
+        args = make_cpp_args(vec, is_arch_support_pdl())
+        name = _make_name("situ_and_mul_mxfp8", vec)
+    else:
+        args = make_cpp_args(vec, is_arch_support_pdl(), block)
+        name = _make_name("situ_and_mul_mxfp8", vec, block)
     return load_jit(
-        _make_name("situ_and_mul_mxfp8", vec),
+        name,
         *args,
         cuda_files=["kimi_k3/situ_and_mul.cuh"],
         cuda_wrappers=[("run", f"SituAndMulMxfp8Kernel<{args}>::run")],
@@ -103,7 +110,16 @@ def situ_and_mul_mxfp8(
     q = input.new_empty((n, hidden_size), dtype=torch.uint8)
     sf = input.new_empty(((n + 127) // 128 * 128 * hidden_size // 32,), dtype=torch.uint8)
     has_linear_beta = linear_beta is not None
-    _jit_situ_and_mul_mxfp8_module(vec).run(
+    block = 256
+    if (
+        os.environ.get("SGLANG_R1210_KDANORM_SITU", "0") == "1"
+        and input.shape == (16384, 12288)
+        and input.dtype == torch.bfloat16
+        and input.is_contiguous()
+        and vec == 16
+    ):
+        block = 128
+    _jit_situ_and_mul_mxfp8_module(vec, block).run(
         input,
         q,
         sf,

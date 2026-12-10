@@ -1,6 +1,7 @@
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/modules/fused_norm_gate.py
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import os
 
 import torch
 import torch.nn as nn
@@ -435,6 +436,11 @@ def rms_norm_sigmoid_gated_mxfp8(
     mxfp8_quantize(is_sf_swizzled_layout=True) of the [tokens, H * D] result:
     returns those bytes (e4m3 [tokens, H * D], swizzled UE8M0 scales).
     Needs D a power of two <= 512 and H * D / 32 a multiple of 4."""
+    if os.environ.get("SGLANG_R1210_KDANORM_NORM", "0") == "1":
+        from sglang.kernels.ops.attention.fla import kdanorm_norm
+
+        if kdanorm_norm.covered(x, g, weight):
+            return kdanorm_norm.rms_norm_sigmoid_gated_mxfp8(x, g, weight, eps)
     heads, D = x.shape[-2], x.shape[-1]
     x = x.reshape(-1, D)
     g_strided = None

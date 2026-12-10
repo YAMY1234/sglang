@@ -344,9 +344,8 @@ __global__ void situ_and_mul_mxfp8_kernel(const __grid_constant__ SituMxfp8Param
   }
 }
 
-template <int kVec, bool kUsePDL>
+template <int kVec, bool kUsePDL, uint32_t kBlockSize = 256u>
 struct SituAndMulMxfp8Kernel {
-  static constexpr auto kBlockSize = 256u;
 
   static void
   run(const tvm::ffi::TensorView input,
