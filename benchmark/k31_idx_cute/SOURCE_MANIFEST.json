@@ -1,0 +1,152 @@
+{
+  "generated_utc": "2026-12-10T12:05:41.243108+00:00",
+  "repository_head_at_packaging": "2bbdbc4f70b0c19685fa1ea8278c87d6b0ee43f2",
+  "branch": "r1210-idx-cute",
+  "validation": "AST syntax, local dependency closure, byte identity of copied harness/record sources; no GPU imports, compilation or execution",
+  "selection": {
+    "scorer": "cutedsl_prefill_indexer",
+    "selector": "cute_indexer_select_packedcmp",
+    "threads": 128,
+    "loads": 8,
+    "status": "final frozen selection",
+    "threshold_alternative": "measured and rejected on Rubin; source retained for validation manifest"
+  },
+  "record_provenance": "vLLM record overlay dh-43e3b7ef61; six pinned source files copied unchanged from the task record snapshot",
+  "files": {
+    "benchmark/k31_idx_cute/README.md": {
+      "sha256": "57f0d6c8fe5fcb596c5d8f3e4f75e374abe25769e07ecfe47e0bdb15c6d126fd",
+      "bytes": 6720,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/bench.py": {
+      "sha256": "944f9944239c8b784cf9695cf9ec6776001a375af0b80ebe3ce5ca3d3a664a22",
+      "bytes": 12430,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/capture_all.py": {
+      "sha256": "84e9a6744817a6cde5e4e514aad4694ab59af1aab0fea39489f3f39a5e58615e",
+      "bytes": 199,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/capture_check.py": {
+      "sha256": "60a8c0c51720a8bc297890e4330aebe8a2ef958d8700a2f8ce662fc0e240d4f7",
+      "bytes": 18481,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/capture_sample.py": {
+      "sha256": "549f51d9336caa2625b3ad29b3927a1a535e22f3ecb452430c30628f5c8fa33e",
+      "bytes": 202,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/final_lhr.py": {
+      "sha256": "5079d912af7cbbdd0d7bb9a21f886c34dbc9203431d2e99dffc479ef006918d0",
+      "bytes": 626,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/final_rhea.py": {
+      "sha256": "f21b987296e3b4bdaa383e32353f5be3a740b52b14a41079e86e545b1b061251",
+      "bytes": 514,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/public_api_check.py": {
+      "sha256": "b0bf0f0e3bd6be8f2bc25f37c1fbd6aeda82fdef9f4faa1da5be3f0a484f0fd5",
+      "bytes": 12208,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/models/kimi_k3/nvidia/ops/dsa_indexer_mxfp4.py": {
+      "sha256": "8b96ccc45aa94d5e97ab177e6e5c4113450384d91e829a650816e1d9df399255",
+      "bytes": 17765,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/host.py": {
+      "sha256": "2bbcd345ba0b8030dce5fcc55570eb7ec808e67cfbd57d6d2ea36617364d4152",
+      "bytes": 8124,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py": {
+      "sha256": "800414ed673c78ccf7399b5e85124b1a71aa4922cf9a2214db5ed9134dcfcee8",
+      "bytes": 37912,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/models/kimi_k3/nvidia/specialized_prefill/indexer.py": {
+      "sha256": "99f1d10dacf740195b062e8fcfcba8bcc9530bb36fc75a94f37b3128e4a095a7",
+      "bytes": 161347,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/models/kimi_k3/nvidia/specialized_prefill/indexer_step.py": {
+      "sha256": "ba59a90ace76f3640ab3b2fad96c781acc40af598d30ca15ab20822aad0ce85f",
+      "bytes": 15603,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/record/vllm/utils/deep_gemm.py": {
+      "sha256": "b0b2830c76dcc13327cd615eb74522ce73d40ab5cf92cf8c3e9aa915fe1a6a3d",
+      "bytes": 43214,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/stage.py": {
+      "sha256": "fbb1159caa499e9cddceb4b7356bd623f377031d7392065fcaf336828fd845ac",
+      "bytes": 2068,
+      "role": "benchmark_or_record_source"
+    },
+    "benchmark/k31_idx_cute/vllm_adapter.py": {
+      "sha256": "ac71c968970baa6a09157820075f1f706dbf40186aa94e26c80e12c2703dfa02",
+      "bytes": 16405,
+      "role": "benchmark_or_record_source"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cutedsl_prefill_indexer.py": {
+      "sha256": "3cfd05e1a768030d6f1af659db6c5edc2af274a4afb743102da4b355e163e530",
+      "bytes": 28723,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_select.py": {
+      "sha256": "e48f79cff5c119a9937ca7727fb01a06394cfd7cff661c9bf3cdd3769fb2afdf",
+      "bytes": 12454,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_select_fast.py": {
+      "sha256": "4a9158b4178b748cbb2268e04f8e678554d7c07bda6f666cc51ff2362d10c853",
+      "bytes": 16192,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_select_packedcmp.py": {
+      "sha256": "59e88443b4b61356b077d8d8b7e7b013d4e9e6a50e91fc0b6d3577873a6ad598",
+      "bytes": 11819,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_select_threshold.py": {
+      "sha256": "d92a9fec616bf63328a8b6a307c5e47fd3183eda7bb976883a5279d3d520cde7",
+      "bytes": 12617,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_boundary.py": {
+      "sha256": "7d6518199c907b7bbcef51570372ae4d9b208adc8ad52b32e21dec50ceeb4458",
+      "bytes": 8967,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_fallback.py": {
+      "sha256": "497f70b2573c6824a418bd9a985981d982fb9a5ee13dbfd33decc05ca915da3f",
+      "bytes": 8912,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_indexer_output.py": {
+      "sha256": "e1d45f35ed7c652e86a7b8a4d6c17a8ec79e04ba40c927d192827bfe6c14a434",
+      "bytes": 3730,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/cute_prefill_pipeline.py": {
+      "sha256": "93ea1ea912c1e5630bcbc6bf14a82bd4113323c6d82f9982a2027ce9a946f337",
+      "bytes": 7172,
+      "role": "production_kernel"
+    },
+    "python/sglang/kernels/ops/attention/dsa/fused_indexer_topk.py": {
+      "sha256": "4fc025f056b8a37c533765d81dd8f6bf8e924cdca2819f272ba4971729fe250e",
+      "bytes": 18533,
+      "role": "served_reference"
+    },
+    "python/sglang/kernels/jit/csrc/dsa/fused_indexer_topk.cuh": {
+      "sha256": "e05876c819526d6890fa9fe885ab4ee7f63c8ded9e708d799696801c10dafec1",
+      "bytes": 90195,
+      "role": "served_reference"
+    }
+  }
+}

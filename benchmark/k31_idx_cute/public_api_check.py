@@ -30,6 +30,7 @@ def load_public_api(package_dir, pipeline_file):
     dependencies = [package_dir / (name + ".py") for name in (
         "cutedsl_prefill_indexer", "cute_indexer_boundary", "cute_indexer_fallback",
         "cute_indexer_output", "cute_indexer_select", "cute_indexer_select_fast",
+        "cute_indexer_select_packedcmp", "cute_indexer_select_threshold",
     )]
     sources = [pipeline_file, *dependencies]
     missing = [str(path) for path in sources if not path.is_file()]

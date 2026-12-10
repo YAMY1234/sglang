@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-"""Experimental FP8 prefill indexer with compact ordered keys.
+"""FP8 prefill indexer scorer with compact ordered keys and row histograms.
 
-Pipeline/TMA scheduling and inline PTX helpers adapted from vLLM's record
-specialized_prefill/indexer.py (99f1d10dacf740195b062e8fcfcba8bcc9530bb36fc75a94f37b3128e4a095a7).
-This version uses FP8 MMA, the served FP32 four-chain head reduction, and
-per-key FP32 scales. It writes only the upper 16 ordered score bits and
-per-row histograms; full precision is recovered for the boundary bin.
-The scorer's debug mode can write full FP32 scores for numerical validation.
+Pipeline/TMA scheduling and inline PTX helpers are adapted from vLLM's record
+vllm/models/kimi_k3/nvidia/specialized_prefill/indexer.py, SHA256
+99f1d10dacf740195b062e8fcfcba8bcc9530bb36fc75a94f37b3128e4a095a7.
+
+FP8 MMA uses the served scales and FP32 four-chain head reduction. Paired
+query finishes preserve each query's arithmetic order; output predicates
+guard compact stores and histogram updates. Invalid keys within valid row
+pitches have compact code zero, and ordered encoding preserves signed zero.
+Only the upper 16 ordered score bits and per-row histograms are materialized;
+full precision is recovered for the boundary bin. Debug mode can additionally
+write full FP32 scores for numerical validation.
 """
 import functools
-import os
 import math
 from functools import wraps
 
@@ -28,9 +32,10 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.runtime import make_fake_tensor, make_fake_stream
 
 HEADS, DIM, TILE = 32, 128, 128
-BQ = int(os.environ.get("IDX_CUTE_BQ", "8"))
-REGS = int(os.environ.get("IDX_CUTE_REGS", "0"))
-HIST_AGG = int(os.environ.get("IDX_HIST_AGG", "0"))
+BQ = 8
+REGS = 0
+HIST_AGG = 0
+STORE_POLICY = "cs"
 N = BQ * HEADS
 KV_STAGES, Q_STAGES, ACC_STAGES = 4, 2, 2
 EPI_WG = BQ // 2
@@ -133,6 +138,15 @@ def red_shared(address, value):
     return "red.shared.add.u32 [$0], $1;", "r,r,~{memory}", (Int32(address), Uint32(value))
 
 @asm()
+def st_compact_u16_off(address, value, offset: int):
+    # The record's b16 temporary avoids relying on relaxed 32-to-16-bit PTX
+    # store operand typing. Cache operators affect eviction, not score bits.
+    cache = "" if STORE_POLICY in ("cute", "default") else "." + STORE_POLICY
+    code = ("{ .reg .b16 t; cvt.u16.u32 t, $1; st.global" + cache +
+            ".b16 [$0+" + str(offset) + "], t; }")
+    return code, "l,r,~{memory}", (Int64(address), Uint32(value))
+
+@asm()
 def red_shared_warp(address, bin, valid):
     """Exact warp histogram aggregation, as served fstk's warp_hist_add.
 
@@ -186,6 +200,49 @@ def finish_sum(a, b, c, d, scale):
     return ("{ .reg .f32 x,y; add.rn.f32 x, $1, $3; add.rn.f32 y, $2, $4; "
             "add.rn.f32 x, x, y; mul.rn.f32 x, x, 0f3f000000; mul.rn.f32 $0, x, $5; }"), \
             "=f,f,f,f,f,f", (Float32(a), Float32(b), Float32(c), Float32(d), Float32(scale))
+
+@asm((Float32, Float32), pure=True)
+def finish_pair(a0,b0,c0,d0,a1,b1,c1,d1,scale):
+    # Same expression/order as finish_sum independently in each component.
+    return ("{ .reg .f32 x0,y0,x1,y1; "
+            "add.rn.f32 x0,$2,$4; add.rn.f32 x1,$6,$8; "
+            "add.rn.f32 y0,$3,$5; add.rn.f32 y1,$7,$9; "
+            "add.rn.f32 x0,x0,y0; add.rn.f32 x1,x1,y1; "
+            "mul.rn.f32 x0,x0,0f3f000000; mul.rn.f32 x1,x1,0f3f000000; "
+            "mul.rn.f32 $0,x0,$10; mul.rn.f32 $1,x1,$10; }"), \
+            "=f,=f,f,f,f,f,f,f,f,f,f", tuple(Float32(v) for v in (a0,b0,c0,d0,a1,b1,c1,d1,scale))
+
+
+@asm()
+def publish_pair(v0,v1,p0,p1,hbase,valid0,valid1,store0,store1,f0,f1,offset:int,debug:bool):
+    # Predicates are lane-local. No branch can skip a lane's required
+    # barrier; this helper contains only ordinary stores/atomics.
+    cache = "" if STORE_POLICY in ("cute","default") else "."+STORE_POLICY
+    code = ("{ .reg .pred d0,d1,s0,s1; "
+            ".reg .b32 b0,b1,sg0,sg1,k0,k1,h0,h1; .reg .b16 t0,t1; "
+            "setp.ne.u32 d0,$5,0; setp.ne.u32 d1,$6,0; "
+            "setp.ne.u32 s0,$7,0; setp.ne.u32 s1,$8,0; "
+            "mov.b32 b0,$0; mov.b32 b1,$1; "
+            "shr.s32 sg0,b0,31; shr.s32 sg1,b1,31; "
+            "or.b32 sg0,sg0,0x80000000; or.b32 sg1,sg1,0x80000000; "
+            "xor.b32 k0,b0,sg0; xor.b32 k1,b1,sg1; "
+            "shr.u32 k0,k0,16; shr.u32 k1,k1,16; "
+            "selp.b32 k0,k0,0,d0; selp.b32 k1,k1,0,d1; "
+            "shr.u32 h0,k0,5; shr.u32 h1,k1,5; "
+            "mad.lo.u32 h0,h0,4,$4; mad.lo.u32 h1,h1,4,$4; "
+            "@d0 red.shared.add.u32 [h0],1; "
+            "@d1 red.shared.add.u32 [h1+"+str(S_BINS*4)+"],1; "
+            "cvt.u16.u32 t0,k0; cvt.u16.u32 t1,k1; "
+            "@s0 st.global"+cache+".b16 [$2+"+str(offset)+"],t0; "
+            "@s1 st.global"+cache+".b16 [$3+"+str(offset)+"],t1; ")
+    if debug:
+        code += ("selp.b32 b0,b0,0xff800000,d0; selp.b32 b1,b1,0xff800000,d1; "
+                 "@s0 st.global.b32 [$9+"+str(2*offset)+"],b0; "
+                 "@s1 st.global.b32 [$10+"+str(2*offset)+"],b1; ")
+    return code+"}","f,f,l,l,r,r,r,r,r,l,l,~{memory}",(
+        Float32(v0),Float32(v1),Int64(p0),Int64(p1),Int32(hbase),
+        Uint32(valid0),Uint32(valid1),Uint32(store0),Uint32(store1),Int64(f0),Int64(f1))
+
 
 @asm(Uint32, pure=True)
 def ordered32(value):
@@ -398,7 +455,26 @@ class IndexerScore:
             if lane==0:
                 cute.arch.mbarrier_arrive(q_empty+qs)
             ntp=ntiles+(ntiles&1)
+            rows=[token0+tok,token0+tok+1]
+            valid_rows=[tok<ntok,tok+1<ntok]
+            base0,base1=Int64(0),Int64(0)
+            if valid_rows[0]:
+                base0=row_base[rows[0]]
+            if valid_rows[1]:
+                base1=row_base[rows[1]]
+            bases=[base0,base1]
+            max_end=cutlass.max(ends[0],ends[1])
+            # Per-thread address of the newest tile's key. The first tile can
+            # be padding when ntiles is odd; its existing guard skips stores.
+            first=Int64((ntp-1)*TILE+lt)*2
+            p0=Int64(logits.iterator.toint())+bases[0]*2+first
+            p1=Int64(logits.iterator.toint())+bases[1]*2+first
+            f0,f1=Int64(0),Int64(0)
+            if cutlass.const_expr(self.debug):
+                f0=Int64(full.iterator.toint())+bases[0]*4+first*2
+                f1=Int64(full.iterator.toint())+bases[1]*4+first*2
             for pair in cutlass.range(ntp//2,unroll=1):
+                ptrs=[p0,p1]
                 for stage in cutlass.range_constexpr(ACC_STAGES):
                     tile=ntp-1-2*pair-stage
                     col=tm+stage*N
@@ -433,33 +509,25 @@ class IndexerScore:
                                 acc[j][h%4]=weighted_relu(hi[j*16+h],w[j][16+h],acc[j][h%4])
                     ki=tile*TILE+lt
                     scale=Float32(0)
-                    if tile<ntiles and ki<cutlass.max(ends[0],ends[1]):
+                    if tile<ntiles and ki<max_end:
                         scale=scales[key0+ki]
-                    for j in cutlass.range_constexpr(2):
-                        row=token0+tok+j
-                        if tok+j<ntok and tile<ntiles:
-                            key=Uint32(0)
-                            value=Float32(float('-inf'))
-                            if ki<ends[j]:
-                                value=finish_sum(*acc[j],scale)
-                                key=ordered32(value)>>Uint32(16)
-                                if cutlass.const_expr(not HIST_AGG):
-                                    red_shared(hbase+(j*S_BINS+(key>>Uint32(5)))*4,1)
-                            if cutlass.const_expr(HIST_AGG == 1):
-                                bin=key>>Uint32(5)
-                                red_shared_warp(hbase+(j*S_BINS+bin)*4,bin,ki<ends[j])
-                            elif cutlass.const_expr(HIST_AGG == 2):
-                                bin=key>>Uint32(5)
-                                red_shared_warp_full(hbase+(j*S_BINS+bin)*4,bin,ki<ends[j])
-                            pos=row_base[row]+ki
-                            logits[pos]=cutlass.Int16(key)
-                            if cutlass.const_expr(self.debug):
-                                full[pos]=value
+                    value0,value1=finish_pair(*acc[0],*acc[1],scale)
+                    store0=valid_rows[0] & (tile<ntiles)
+                    store1=valid_rows[1] & (tile<ntiles)
+                    valid0=store0 & (ki<ends[0])
+                    valid1=store1 & (ki<ends[1])
+                    publish_pair(value0,value1,ptrs[0],ptrs[1],hbase,
+                        valid0,valid1,store0,store1,f0,f1,-stage*TILE*2,self.debug)
+                p0-=Int64(2*TILE*2)
+                p1-=Int64(2*TILE*2)
+                if cutlass.const_expr(self.debug):
+                    f0-=Int64(2*TILE*4)
+                    f1-=Int64(2*TILE*4)
                 ph=ph^1
             wg_sync(wg)
             for j in cutlass.range_constexpr(2):
-                if tok+j<ntok:
-                    row=token0+tok+j
+                if valid_rows[j]:
+                    row=rows[j]
                     for i in cutlass.range_constexpr(S_BINS//128):
                         b=i*128+lt
                         hist[row,b]=Int32(ld_shared_u32(hbase+(j*S_BINS+b)*4))

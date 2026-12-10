@@ -1,8 +1,8 @@
 """Standalone idx-cute validation / interleaved benchmark. Metadata excluded as served metadata is cached."""
-import os,sys,time,json,statistics,argparse,hashlib
+import os,sys,time,json,statistics,argparse,hashlib,importlib
 import torch
 sys.path.insert(0,os.path.dirname(__file__))
-from cutedsl_prefill_indexer import ScorePlan
+ScorePlan=importlib.import_module(os.environ.get('IDX_SCORE_MODULE','cutedsl_prefill_indexer')).ScorePlan
 from cute_indexer_select import make_selection_workspace,select_compact,finish_boundary
 from cute_indexer_boundary import rescore_boundary
 from cute_indexer_output import map_relative_indices
@@ -13,19 +13,33 @@ SHAPES={f'f{i+1:02d}':[tuple(map(int,s.split(':'))) for s in x.split(';')] for i
 SHAPES.update(L1=[(8192,98304),(8192,98304)],small=[(17,4079),(11,8197)],ties=[(8,8192)],short=[(7,0),(5,512)])
 def make_ws(rows,max_len,device):
     if os.environ.get('IDX_FAST','0')=='1':
-        from cute_indexer_select_fast import make_fast_selection_workspace
-        ws=make_fast_selection_workspace(rows,max_len,device)
+        module=importlib.import_module(os.environ.get('IDX_SELECTOR_MODULE','cute_indexer_select_fast'))
+        ws=module.make_fast_selection_workspace(rows,max_len,device,threads=int(os.environ.get('IDX_SELECTOR_THREADS','256')),loads=int(os.environ.get('IDX_SELECTOR_LOADS','8')))
         return ws.selection,ws
     ws=make_selection_workspace(rows,device)
     return ws,None
 
 def run_select(plan,ws,fast_ws=None):
     if fast_ws is not None:
-        from cute_indexer_select_fast import select_compact_fast
-        return select_compact_fast(plan.logits,plan.hist,plan.row_len,plan.row_base,workspace=fast_ws)
+        module=importlib.import_module(os.environ.get('IDX_SELECTOR_MODULE','cute_indexer_select_fast'))
+        return module.select_compact_fast(plan.logits,plan.hist,plan.row_len,plan.row_base,workspace=fast_ws)
     return select_compact(plan.logits,plan.hist,plan.row_len,plan.row_base,workspace=ws)
 
 def emit(**x): print(json.dumps(dict(t=time.time(),**x)),flush=True)
+
+def source_manifest():
+    names = [ScorePlan.__module__, 'cute_indexer_select', 'cute_indexer_boundary',
+             'cute_indexer_output', 'cute_indexer_fallback']
+    if os.environ.get('IDX_FAST', '0') == '1':
+        names += [os.environ.get('IDX_SELECTOR_MODULE', 'cute_indexer_select_fast'),
+                  'cute_indexer_select_fast']
+    result = {}
+    for name in dict.fromkeys(names):
+        module = importlib.import_module(name)
+        path = module.__file__
+        with open(path, 'rb') as source:
+            result[name] = dict(path=path, sha256=hashlib.sha256(source.read()).hexdigest())
+    return result
 
 def telemetry():
     try:
@@ -130,23 +144,29 @@ def time_graph(g,repeats,seconds):
     return dict(ms=ms,iterations=loops*repeats,clock_mhz=statistics.median(clocks),clock_min=min(clocks),clock_max=max(clocks),power_w=statistics.median(powers),energy_power_w=(energy1-energy0)/total_ms if energy1 is not None else None,reasons=sorted(set(reasons)),seconds_gpu=total_ms/1000)
 
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('--shapes',default='small');ap.add_argument('--kind',default='random');ap.add_argument('--seconds',type=float,default=1);ap.add_argument('--warm',type=float,default=1);ap.add_argument('--reps',type=int,default=3);ap.add_argument('--components',action='store_true');ap.add_argument('--check-only',action='store_true');ap.add_argument('--vllm',action='store_true');args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--shapes',default='small');ap.add_argument('--kind',default='random');ap.add_argument('--seconds',type=float,default=1);ap.add_argument('--warm',type=float,default=1);ap.add_argument('--reps',type=int,default=3);ap.add_argument('--components',action='store_true');ap.add_argument('--check-only',action='store_true');ap.add_argument('--vllm',action='store_true');ap.add_argument('--record-root',default=os.environ.get('IDX_RECORD_ROOT',os.path.join(os.path.dirname(__file__),'record')));ap.add_argument('--allow-numerics-change',action='store_true');args=ap.parse_args()
+    if args.reps<3 and not args.check_only: ap.error('at least three repetitions are required')
     try:
         import pynvml as nv
         nv.nvmlInit(); uuid=str(torch.cuda.get_device_properties(0).uuid).replace('GPU-','')
         nvh=next(h for h in (nv.nvmlDeviceGetHandleByIndex(i) for i in range(nv.nvmlDeviceGetCount())) if uuid in str(nv.nvmlDeviceGetUUID(h)))
     except Exception as e: nv=None; nvh=None
     sms=torch.cuda.get_device_properties(0).multi_processor_count
-    emit(part='env',gpu=torch.cuda.get_device_name(),sms=sms,claim=os.environ.get('GPOOL_CLAIM'),cvd=os.environ.get('CUDA_VISIBLE_DEVICES'),torch=torch.__version__,telemetry=telemetry(),settings=vars(args))
+    emit(part='env',gpu=torch.cuda.get_device_name(),sms=sms,claim=os.environ.get('GPOOL_CLAIM'),cvd=os.environ.get('CUDA_VISIBLE_DEVICES'),torch=torch.__version__,telemetry=telemetry(),settings=vars(args),variant_env={k:v for k,v in os.environ.items() if k.startswith('IDX_')},sources=source_manifest())
     for name in args.shapes.split(','):
         fixture=Fixture(SHAPES[name],args.kind)
-        emit(part='check',shape=name,segs=SHAPES[name],pairs=fixture.pairs,**fixture.check())
+        checked=fixture.check()
+        emit(part='check',shape=name,segs=SHAPES[name],pairs=fixture.pairs,**checked)
+        if checked['mismatch_rows'] and not args.allow_numerics_change:
+            raise RuntimeError('exact candidate has mismatching sets; timing stopped')
+        if checked['mismatch_rows']:
+            emit(part='numerics',shape=name,status='numerics changed: needs accuracy run')
         if args.check_only: continue
         arms={'served':fixture.baseline,'cute':fixture.candidate}
         if args.components: arms.update(scorer=fixture.scorer,select=fixture.select,recover=fixture.recover,finish=fixture.finish)
         if args.vllm:
             from vllm_adapter import build,load_record
-            load_record(os.path.join(os.path.dirname(__file__),'record'))
+            load_record(args.record_root)
             fn,meta=build(SHAPES[name],'cuda',seed=1234)
             arms['vllm']=fn;emit(part='vllm_meta',shape=name,**meta)
         graphs={k:capture(v) for k,v in arms.items()}

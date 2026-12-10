@@ -17,7 +17,7 @@ from .cute_indexer_boundary import rescore_boundary
 from .cute_indexer_fallback import ServedOverflowWorkspace, repair_overflow
 from .cute_indexer_output import map_relative_indices
 from .cute_indexer_select import finish_boundary
-from .cute_indexer_select_fast import (
+from .cute_indexer_select_packedcmp import (
     make_fast_selection_workspace,
     select_compact_fast,
 )
@@ -32,7 +32,8 @@ class PreparedPrefillIndexer:
     a call are contiguous, on one CUDA device: E4M3 Q [rows,32,128], E4M3 K
     [num_keys,128], FP32 K scales [num_keys], and FP32 weights [rows,32]. Q
     scales and the head/softmax factors must already be folded into weights
-    exactly as in serving. Input scores must be finite, as required by the
+    exactly as in serving. These four input pointers must be 16-byte aligned,
+    including when contiguous views are supplied. Computed scores must be finite, as required by the
     compact selector. This API currently supports topk=2048.
 
     ``num_keys`` must be positive, including when every row window is empty,
@@ -90,6 +91,8 @@ class PreparedPrefillIndexer:
             topk=topk,
             coarse_cap=coarse_cap,
             boundary_cap=boundary_cap,
+            threads=128,
+            loads=8,
         )
         self.selection = self.fast_workspace.selection
         self.boundary_ordered32 = torch.empty_like(self.selection.boundary_idx)
