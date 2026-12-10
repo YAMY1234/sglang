@@ -1,3 +1,6 @@
+// Isolated step4 combo: complete step3 + frozen step1b scheduling/scales.
+// Retains optional per-row tau_rank, full-FP32 lane columns, persistent exact
+// selection and existing repair. Sample/scorer GPU validation is still required.
 // Fused DSA indexer scorer + threshold candidate filter (FSTK) for SM100-family GPUs.
 //
 // The scoring core is DeepGEMM's legacy contiguous-KV FP8 MQA logits kernel
@@ -99,6 +102,7 @@ struct ScoreParams {
   uint32_t num_kv_tokens;
   uint32_t logits_stride;
   uint32_t num_q_blocks;
+  const float* kv_scale_gmem;  // Immutable FP32 scales; layout 5 reads directly.
   const uint32_t* ks;
   const uint32_t* ke;
   const int32_t* order;  // [num_q_blocks] q-block visit order; nullptr: identity
@@ -144,19 +148,22 @@ struct ScoreParams {
 //      warps per SM sub-partition hide the TMEM load latency.
 template <int kLayout>
 struct LayoutTraits {
-  static constexpr int kBase = kLayout == 3 ? 0 : (kLayout == 4 ? 2 : kLayout);
+  // Experimental layout 6: layout 2 geometry, four active sub-lists per row.
+  static constexpr int kBase = kLayout == 3 ? 0 : ((kLayout == 4 or (kLayout == 6 or kLayout == 7)) ? 2 : kLayout);
   static constexpr bool kPairLoads = kLayout == 3 or kLayout == 4;
   static constexpr uint32_t kBlockQ = kBase == 2 ? 8 : 4;
   static constexpr uint32_t kSplitKV = kBase == 2 ? 128 : 256;
-  static constexpr uint32_t kNumTmemStages = kBase == 0 ? 3 : (kBase == 5 ? 2 : (kBase == 2 ? 2 : 4));
+  static constexpr uint32_t kNumTmemStages = kBase == 0 ? 3 : (kBase == 5 ? 4 : (kBase == 2 ? 2 : 4));
   static constexpr uint32_t kNumKVStages = kBase == 2 ? 6 : 5;
   // Every math warpgroup reads every accumulator stage (layouts 1, 2, 5) or one each (layout 0).
   static constexpr bool kSharedStage = kBase != 0;
   static constexpr uint32_t kUmmaN = kBlockQ * kNumHeads;
-  static constexpr uint32_t kNumMathWG = kBase == 5 ? 4 : 2;
+  static constexpr uint32_t kNumMathWG = (kBase == 5 or kLayout == 7) ? 4 : 2;
   static constexpr uint32_t kNumMathThreads = kNumMathWG * 128;
   static constexpr uint32_t kNumThreads = kNumSpecializedThreads + kNumMathThreads;
   // The CTA's 64K registers: specialized warps keep 56, math warps get the rest (multiples of 8).
+  // Layout7 uses the established four-WG budget: 512*104 +128*56 =60,416.
+  // setmaxnreg borrows within the CTA allocation, not all unused SM registers.
   static constexpr uint32_t kNumMathRegisters = kNumMathWG == 2 ? 224 : 104;
 };
 
@@ -348,44 +355,16 @@ CUTLASS_DEVICE float dg_reduce(const float* accum, const float* w) {
   return (sum.x + sum.y) / 2;
 }
 
-// Preserve dg_reduce's two packed chains while the upper 16 TMEM values arrive.
-// The wait carries both partial sums as read/write operands so their independent
-// arithmetic stays before the wait and the upper-half FMA chains stay after it.
+// One x32 TMEM read restores the served load granularity. Release only after
+// wait::ld completes, then use the unchanged served FP32 head reduction.
 template <uint32_t kAluHeads = 0, class Barrier>
 CUTLASS_DEVICE float dg_reduce_tmem(const uint32_t addr, const float* w, Barrier& empty) {
-  float low[16], high[16];
-  ptx::tmem_load_32dp32b<16>(addr, reinterpret_cast<uint32_t*>(low));
+  float accum[kNumHeads];
+  ptx::tmem_load_32dp32b<kNumHeads>(addr, reinterpret_cast<uint32_t*>(accum));
   cutlass::arch::fence_view_async_tmem_load();
-  ptx::tmem_load_32dp32b<16>(addr + 16, reinterpret_cast<uint32_t*>(high));
-  auto sum_0 = make_float2(0, 0);
-  auto sum_1 = make_float2(0, 0);
-  const auto transform = [&](const float* a, const uint32_t j, const uint32_t base, const float2 sum) {
-    const auto b = make_float2(w[base + j], w[base + j + 1]);
-    if (base + j < kAluHeads)
-      return __ffma2_rn(make_float2(fmaxf(a[j], 0.0f), fmaxf(a[j + 1], 0.0f)), b, sum);
-    return __ffma2_rn(__fadd2_rn(make_float2(a[j], a[j + 1]),
-                               make_float2(fabsf(a[j]), fabsf(a[j + 1]))), b, sum);
-  };
-#pragma unroll
-  for (uint32_t j = 0; j < 16; j += 4) {
-    sum_0 = transform(low, j, 0, sum_0);
-    sum_1 = transform(low, j + 2, 0, sum_1);
-  }
-  asm volatile("tcgen05.wait::ld.sync.aligned;"
-               : "+f"(sum_0.x), "+f"(sum_0.y), "+f"(sum_1.x), "+f"(sum_1.y),
-                 "+f"(high[0]), "+f"(high[1]), "+f"(high[2]), "+f"(high[3]),
-                 "+f"(high[4]), "+f"(high[5]), "+f"(high[6]), "+f"(high[7]),
-                 "+f"(high[8]), "+f"(high[9]), "+f"(high[10]), "+f"(high[11]),
-                 "+f"(high[12]), "+f"(high[13]), "+f"(high[14]), "+f"(high[15]) :: "memory");
   ptx::tcgen05_before_thread_sync();
   empty.arrive();
-#pragma unroll
-  for (uint32_t j = 0; j < 16; j += 4) {
-    sum_0 = transform(high, j, 16, sum_0);
-    sum_1 = transform(high, j + 2, 16, sum_1);
-  }
-  const auto sum = __fadd2_rn(sum_0, sum_1);
-  return (sum.x + sum.y) / 2;
+  return dg_reduce<kAluHeads>(accum, w);
 }
 
 template <int kMode, bool kReuseKV, int kLayout, uint32_t kAluHeads>
@@ -403,6 +382,8 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
   constexpr uint32_t kBlockQ = Traits::kBlockQ;
   constexpr uint32_t kSplitKV = Traits::kSplitKV;
   constexpr uint32_t kNumKVStagesL = Traits::kNumKVStages;
+  // Preserve the shared-scale calibration semantics when kReuseKV is enabled.
+  constexpr bool kDirectScale = (Traits::kBase == 5 or (kLayout == 6 or kLayout == 7)) and not kReuseKV;
 
   const auto warp_idx = cutlass::canonical_warp_idx_sync();
   const auto lane_idx = ptx::get_lane_idx();
@@ -459,7 +440,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
 #pragma unroll
     for (uint32_t i = 0; i < kNumKVStagesL; ++i) {
       smem.full_kv_barriers[i].init(1);
-      smem.empty_kv_barriers[i].init(kNumMathThreads);
+      smem.empty_kv_barriers[i].init(kDirectScale ? 1 : kNumMathThreads);
     }
 #pragma unroll
     for (uint32_t i = 0; i < kNumTmemStages; ++i) {
@@ -528,9 +509,12 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
           const uint32_t kv_tma_offset = kv_base + kv_split_idx * kSplitKV;
           tma::copy<kHeadDim, kSplitKV, 0>(
               &tensor_map_kv, &smem.full_kv_barriers[kv_stage_idx], smem.smem_kv[kv_stage_idx], 0, kv_tma_offset);
-          tma::copy<kSplitKV, 1, 0>(
-              &tensor_map_sf_kv, &smem.full_kv_barriers[kv_stage_idx], smem.smem_sf_kv[kv_stage_idx], kv_tma_offset, 0);
-          smem.full_kv_barriers[kv_stage_idx].arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_SF_KV_SIZE_PER_STAGE);
+          if constexpr (not kDirectScale) {
+            tma::copy<kSplitKV, 1, 0>(
+                &tensor_map_sf_kv, &smem.full_kv_barriers[kv_stage_idx], smem.smem_sf_kv[kv_stage_idx], kv_tma_offset, 0);
+          }
+          smem.full_kv_barriers[kv_stage_idx].arrive_and_expect_tx(
+              SMEM_KV_SIZE_PER_STAGE + (kDirectScale ? 0 : SMEM_SF_KV_SIZE_PER_STAGE));
         }
       }
     }
@@ -547,7 +531,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
         cutlass::float_e4m3_t, cutlass::float_e4m3_t, float, UMMA_M, UMMA_N,
         cute::UMMA::Major::K, cute::UMMA::Major::K>();
     const auto runtime_instr_desc = cute::UMMA::make_runtime_instr_desc(instr_desc);
-    uint32_t fixed_tmem_phase = 0;
+    uint32_t fixed_tmem_tick = 0;
     Scheduler scheduler(params);
     uint32_t q_block_idx, kv_base, num_kv_splits;
     while (scheduler.next_q_block(q_block_idx, kv_base, num_kv_splits)) {
@@ -564,8 +548,8 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
           for (uint32_t i = 0; i < kMmaPerSplit; ++i) {
             uint32_t tmem_stage_idx, tmem_phase;
             if constexpr (Traits::kBase == 5) {
-              tmem_stage_idx = i;
-              tmem_phase = fixed_tmem_phase;
+              tmem_stage_idx = (fixed_tmem_tick & 2u) + i;
+              tmem_phase = (fixed_tmem_tick >> 2) & 1u;
             } else {
               auto state = tmem_pipeline.advance();
               tmem_stage_idx = cute::get<0>(state);
@@ -582,7 +566,13 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
             }
             ptx::umma_arrive_no_elect(smem.full_tmem_barriers[tmem_stage_idx]);
           }
-          if constexpr (Traits::kBase == 5) fixed_tmem_phase ^= 1;
+          if constexpr (kDirectScale) {
+            // This single elected producer's commit completes only after every
+            // preceding MMA has finished reading this KV stage. Consumers no
+            // longer read its scale SMEM, so no consumer arrival is required.
+            ptx::umma_arrive_no_elect(smem.empty_kv_barriers[kv_stage_idx]);
+          }
+          if constexpr (Traits::kBase == 5) fixed_tmem_tick += 2;
         }
         __syncwarp();
       }
@@ -610,10 +600,11 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
     // Each math warp appends to its own sub-list of the row, so the position is a
     // warp-uniform register count plus the ballot prefix: no atomic in the scoring loop.
     // ci: this warp's counter slot for the row (a compile-time index).
-    constexpr uint32_t kCnt = Traits::kBase == 0 ? kBlockQ : (Traits::kBase == 5 ? 1 : kBlockQ / 2);
+    constexpr uint32_t kCnt = Traits::kBase == 0 ? kBlockQ : (Traits::kBase == 5 ? 1 : kBlockQ / Traits::kNumMathWG);
     uint32_t sub_cnt[kFilter ? kCnt : 1] = {};
     // A row is seen by all 8 math warps (layout 0), by its warpgroup's 4 (layouts 1, 2, 5).
-    const uint32_t sub_idx = Traits::kBase == 5 ? warp_idx % 4 : warp_idx;
+    constexpr uint32_t kActiveSubLists = (Traits::kBase == 5 or (kLayout == 6 or kLayout == 7)) ? kNumSubLists5 : kNumMathWarps;
+    const uint32_t sub_idx = kActiveSubLists == kNumSubLists5 ? warp_idx % 4 : warp_idx;
     const auto handle = [&](const uint32_t q_block_idx,
                             const uint32_t li,
                             const uint32_t ci,
@@ -624,7 +615,12 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
                             const float result) {
       const uint32_t row = q_block_idx * kBlockQ + li;
       if constexpr (kMode == kModeLogits) {
-        params.logits[row * static_cast<uint64_t>(params.logits_stride) + kv_offset] = result;
+        if constexpr ((kLayout == 6 or kLayout == 7)) {
+          if (row < params.num_q_tokens and kv_offset < params.num_kv_tokens)
+            params.logits[row * static_cast<uint64_t>(params.logits_stride) + kv_offset] = result;
+        } else {
+          params.logits[row * static_cast<uint64_t>(params.logits_stride) + kv_offset] = result;
+        }
       } else if constexpr (kMode == kModeNoStore) {
         sink_acc += result;
       } else if constexpr (kFilter) {
@@ -637,7 +633,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
           if (take) {
             const uint32_t pos = base + __popc(mask & ((1u << lane_idx) - 1u));
             if (pos < params.cand_sub_cap)
-              params.cand_key[(static_cast<uint64_t>(row) * kNumMathWarps + sub_idx) * params.cand_sub_cap + pos] =
+              params.cand_key[(static_cast<uint64_t>(row) * kActiveSubLists + sub_idx) * params.cand_sub_cap + pos] =
                   (static_cast<uint64_t>(ordered_key(result)) << 32) | static_cast<uint64_t>(~rel);
           }
         }
@@ -650,7 +646,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
         for (uint32_t c = 0; c < kCnt; ++c) {
           const uint32_t row = q_block_idx * kBlockQ + li_base + c;
           if (lane_idx == 0 and row < params.num_q_tokens)
-            params.cand_count[row * kNumMathWarps + sub_idx] = static_cast<int32_t>(sub_cnt[c]);
+            params.cand_count[row * kActiveSubLists + sub_idx] = static_cast<int32_t>(sub_cnt[c]);
           sub_cnt[c] = 0;
         }
       }
@@ -782,7 +778,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
       const uint32_t lane_key = (warp_idx % 4) * 32 + lane_idx;
       const uint32_t my_row = math_warpgroup_idx;
       float weights[kNumHeads];
-      uint32_t fixed_tmem_phase = 0;
+      uint32_t fixed_tmem_tick = 0;
       // Filter: rows past the batch (or past the repair list) take nothing and publish nothing.
       const uint32_t valid_rows = params.num_rows_dev != nullptr
           ? cute::min(params.num_q_tokens, static_cast<uint32_t>(max(*params.num_rows_dev, 0)))
@@ -803,23 +799,23 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
 
       Scheduler scheduler(params);
       uint32_t q_block_idx, kv_base, num_kv_splits;
-      while (scheduler.template next_q_block<kWindowed>(q_block_idx, kv_base, num_kv_splits, seq_k_start, seq_k_end)) {
+      while (scheduler.next_q_block(q_block_idx, kv_base, num_kv_splits)) {
         CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
         smem.full_q_barriers[q_stage_idx].wait(q_phase);
-        load_tau(q_block_idx);
         const uint32_t row = q_block_idx * kBlockQ + my_row;
         uint32_t win_start = 0, win_len = 0;
         float row_tau = 0.0f;
         if constexpr (kWindowed) {
-          // Constant indices only, so the per-row arrays stay in registers.
-#pragma unroll
-          for (uint32_t r = 0; r < kBlockQ; ++r) {
-            if (my_row == r) {
-              win_start = seq_k_start[r];
-              win_len = seq_k_end[r] - seq_k_start[r];
-              if constexpr (kFilter) row_tau = tau[r];
-            }
-          }
+          // A math warpgroup owns one row. Keep only that row's invariants,
+          // preventing the four-array selects from being rematerialized in-loop.
+          const uint32_t bound_row = cute::min(row, params.num_q_tokens - 1);
+          win_start = cute::min((__ldg(params.ks + bound_row) + params.ks_div - 1) / params.ks_div,
+                               params.num_kv_tokens);
+          const uint32_t win_end = cute::min(
+              (__ldg(params.ke + bound_row) + params.ks_div - 1) / params.ks_div, params.num_kv_tokens);
+          win_len = row < valid_rows ? win_end - win_start : 0;
+          if constexpr (kFilter)
+            row_tau = row < valid_rows ? __ldg(params.tau + row) : cute::numeric_limits<float>::infinity();
         }
         // Filter: this warp's count of the row (kModeFilter: may pass the cap, which sends the row
         // to the repair pass); kModeFilterCompact: its sub-list and exact-top-k threshold.
@@ -925,27 +921,43 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
         }
 
         uint32_t kv_offset_base = kv_base + lane_key;
-        for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++kv_split_idx, kv_offset_base += kSplitKV) {
-          CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
+        const float* scale_ptr = params.kv_scale_gmem + kv_offset_base;
+        for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits;
+             ++kv_split_idx, kv_offset_base += kSplitKV, scale_ptr += kSplitKV) {
+          uint32_t kv_stage_idx = 0;
+          if constexpr (not kDirectScale) {
+            const auto kv_state = kv_pipeline.advance();
+            kv_stage_idx = cute::get<0>(kv_state);
+          }
           float scale_kv[kMmaPerSplit];
+          if constexpr (kDirectScale and kMode != kModeNoEpi) {
+#pragma unroll
+            for (uint32_t h = 0; h < kMmaPerSplit; ++h) {
+              // TMA's zero fill is reproduced for the final partial global tile.
+              scale_kv[h] = kv_offset_base + h * UMMA_M < params.num_kv_tokens
+                  ? __ldg(scale_ptr + h * UMMA_M) : 0.0f;
+            }
+          }
           float results[kWindowed ? kMmaPerSplit : 1];
 #pragma unroll
           for (uint32_t h = 0; h < kMmaPerSplit; ++h) {
-            // Both halves use fixed slots. The MMA completion also establishes
+            // Fixed slot pairs rotate 0/1, 2/3; phase flips after both pairs.
+            // The MMA completion also establishes
             // that the KV TMA completed, so a second full-KV wait is redundant.
-            const uint32_t tmem_stage_idx = h;
-            smem.full_tmem_barriers[h].wait(fixed_tmem_phase);
+            const uint32_t tmem_stage_idx = (fixed_tmem_tick & 2u) + h;
+            smem.full_tmem_barriers[tmem_stage_idx].wait((fixed_tmem_tick >> 2) & 1u);
             ptx::tcgen05_after_thread_sync();
-            if (h == 0) {
+            if constexpr (not kDirectScale) {
+              if (h == 0) {
 #pragma unroll
-              for (uint32_t j = 0; j < kMmaPerSplit; ++j)
-                scale_kv[j] = kMode != kModeNoEpi
-                    ? ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + j * UMMA_M + lane_key) : 0.0f;
-            }
-            if (h == kMmaPerSplit - 1) {
-              // Every UMMA of the split has committed: the KV stage is free.
-              cutlass::arch::fence_view_async_shared();
-              smem.empty_kv_barriers[kv_stage_idx].arrive();
+                for (uint32_t j = 0; j < kMmaPerSplit; ++j)
+                  scale_kv[j] = kMode != kModeNoEpi
+                      ? ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + j * UMMA_M + lane_key) : 0.0f;
+              }
+              if (h == kMmaPerSplit - 1) {
+                cutlass::arch::fence_view_async_shared();
+                smem.empty_kv_barriers[kv_stage_idx].arrive();
+              }
             }
             if constexpr (kMode == kModeNoEpi) {
               ptx::tcgen05_before_thread_sync();
@@ -953,14 +965,14 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
               continue;
             }
             const float result = dg_reduce_tmem<kAluHeads>(
-                h * UMMA_N + my_row * kNumHeads, weights, smem.empty_tmem_barriers[h]) * scale_kv[h];
+                tmem_stage_idx * UMMA_N + my_row * kNumHeads, weights, smem.empty_tmem_barriers[tmem_stage_idx]) * scale_kv[h];
             if constexpr (kWindowed) {
               results[h] = result;
             } else {
               handle(q_block_idx, my_row, 0, 0, 0, 0.0f, kv_offset_base + h * UMMA_M, result);
             }
           }
-          fixed_tmem_phase ^= 1;
+          fixed_tmem_tick += 2;
           // Appends after both halves are scored (see the layout-0 path).
 #pragma unroll
           for (uint32_t h = 0; h < kMmaPerSplit; ++h) {
@@ -1029,7 +1041,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
       }
     } else {
       // Thread t of warpgroup g: TMEM lane t (key t of each 128-key MMA), rows kRows*g + r.
-      constexpr uint32_t kRows = kBlockQ / 2;
+      constexpr uint32_t kRows = kBlockQ / Traits::kNumMathWG;
       const uint32_t lane_key = (warp_idx % 4) * 32 + lane_idx;
       const uint32_t row0 = kRows * math_warpgroup_idx;
       float weights[kRows][kNumHeads];
@@ -1037,18 +1049,35 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
 
       Scheduler scheduler(params);
       uint32_t q_block_idx, kv_base, num_kv_splits;
-      while (scheduler.template next_q_block<kFilter>(q_block_idx, kv_base, num_kv_splits, seq_k_start, seq_k_end)) {
+      while (scheduler.template next_q_block<kFilter and kLayout != 7>(
+          q_block_idx, kv_base, num_kv_splits, seq_k_start, seq_k_end)) {
         CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
         smem.full_q_barriers[q_stage_idx].wait(q_phase);
-        load_tau(q_block_idx);
+        if constexpr (kLayout != 7) load_tau(q_block_idx);
         uint32_t win_start[kRows] = {}, win_len[kRows] = {};
         float row_tau[kRows] = {};
         if constexpr (kFilter) {
 #pragma unroll
           for (uint32_t r = 0; r < kRows; ++r) {
-            win_start[r] = pick(seq_k_start, r, kRows);
-            win_len[r] = pick(seq_k_end, r, kRows) - win_start[r];
-            row_tau[r] = pick(tau, r, kRows);
+            if constexpr (kLayout == 7) {
+              // Each of four WGs owns two rows. Load only its row invariants;
+              // the legacy pick() selects only two WGs and is not valid here.
+              const uint32_t row = q_block_idx * kBlockQ + row0 + r;
+              const uint32_t bound_row = cute::min(row, params.num_q_tokens - 1);
+              win_start[r] = cute::min(
+                  (__ldg(params.ks + bound_row) + params.ks_div - 1) / params.ks_div, params.num_kv_tokens);
+              const uint32_t end = cute::min(
+                  (__ldg(params.ke + bound_row) + params.ks_div - 1) / params.ks_div, params.num_kv_tokens);
+              win_len[r] = row < params.num_q_tokens ? end - win_start[r] : 0;
+              row_tau[r] = row < params.num_q_tokens
+                  ? __ldg(params.tau + row) : cute::numeric_limits<float>::infinity();
+            } else {
+              win_start[r] = pick(seq_k_start, r, kRows);
+              win_len[r] = pick(seq_k_end, r, kRows) - win_start[r];
+              if constexpr (kLayout == 6)
+                if (q_block_idx * kBlockQ + row0 + r >= params.num_q_tokens) win_len[r] = 0;
+              row_tau[r] = pick(tau, r, kRows);
+            }
           }
         }
         if constexpr (kMode != kModeNoEpi) {
@@ -1061,23 +1090,37 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
           }
         }
 
-        for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++kv_split_idx) {
-          CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
-          smem.full_kv_barriers[kv_stage_idx].wait(kv_phase);
+        uint32_t kv_offset_base = kv_base + lane_key;
+        const float* scale_ptr = params.kv_scale_gmem + kv_offset_base;
+        for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits;
+             ++kv_split_idx, kv_offset_base += kSplitKV, scale_ptr += kSplitKV) {
+          uint32_t kv_stage_idx = 0;
           float scale_kv[kMmaPerSplit];
+          if constexpr (kDirectScale) {
 #pragma unroll
-          for (uint32_t h = 0; h < kMmaPerSplit; ++h)
-            scale_kv[h] = kMode != kModeNoEpi ? ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + h * UMMA_M + lane_key) : 0.0f;
+            for (uint32_t h = 0; h < kMmaPerSplit; ++h)
+              scale_kv[h] = kMode != kModeNoEpi and kv_offset_base + h * UMMA_M < params.num_kv_tokens
+                  ? __ldg(scale_ptr + h * UMMA_M) : 0.0f;
+          } else {
+            const auto kv_state = kv_pipeline.advance();
+            kv_stage_idx = cute::get<0>(kv_state);
+            smem.full_kv_barriers[kv_stage_idx].wait(cute::get<1>(kv_state));
+#pragma unroll
+            for (uint32_t h = 0; h < kMmaPerSplit; ++h)
+              scale_kv[h] = kMode != kModeNoEpi ? ptx::ld_shared(smem.smem_sf_kv[kv_stage_idx] + h * UMMA_M + lane_key) : 0.0f;
+          }
 
 #pragma unroll
           for (uint32_t h = 0; h < kMmaPerSplit; ++h) {
             CUTE_TIE_DECL(tmem_pipeline.advance(), tmem_stage_idx, tmem_phase);
             smem.full_tmem_barriers[tmem_stage_idx].wait(tmem_phase);
             ptx::tcgen05_after_thread_sync();
-            if (h == kMmaPerSplit - 1) {
-              // Every UMMA of the split has committed: the KV stage is free.
-              cutlass::arch::fence_view_async_shared();
-              smem.empty_kv_barriers[kv_stage_idx].arrive();
+            if constexpr (not kDirectScale) {
+              if (h == kMmaPerSplit - 1) {
+                // Legacy layouts still read scales from this shared stage.
+                cutlass::arch::fence_view_async_shared();
+                smem.empty_kv_barriers[kv_stage_idx].arrive();
+              }
             }
             if constexpr (kMode == kModeNoEpi) {
               ptx::tcgen05_before_thread_sync();
@@ -1085,7 +1128,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
               continue;
             }
             const uint32_t tmem_addr = tmem_stage_idx * UMMA_N + row0 * kNumHeads;
-            const uint32_t kv_offset = kv_base + kv_split_idx * kSplitKV + h * UMMA_M + lane_key;
+            const uint32_t kv_offset = kv_offset_base + h * UMMA_M;
             if constexpr (Traits::kBase == 1) {
               ptx::tmem_load_32dp32b<kNumHeads>(tmem_addr, reinterpret_cast<uint32_t*>(accum[0]));
               ptx::tmem_load_32dp32b<kNumHeads>(tmem_addr + kNumHeads, reinterpret_cast<uint32_t*>(accum[1]));
@@ -1118,10 +1161,15 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
 #pragma unroll
               for (uint32_t r = 0; r < kRows; ++r) {
                 const uint32_t addr = tmem_addr + r * kNumHeads;
-                ptx::tmem_load_32dp32b<kNumHeads / 2>(addr, reinterpret_cast<uint32_t*>(accum[0]));
-                cutlass::arch::fence_view_async_tmem_load();
-                ptx::tmem_load_32dp32b<kNumHeads / 2>(addr + kNumHeads / 2, reinterpret_cast<uint32_t*>(accum[0] + kNumHeads / 2));
-                cutlass::arch::fence_view_async_tmem_load();
+                if constexpr ((kLayout == 6 or kLayout == 7)) {
+                  ptx::tmem_load_32dp32b<kNumHeads>(addr, reinterpret_cast<uint32_t*>(accum[0]));
+                  cutlass::arch::fence_view_async_tmem_load();
+                } else {
+                  ptx::tmem_load_32dp32b<kNumHeads / 2>(addr, reinterpret_cast<uint32_t*>(accum[0]));
+                  cutlass::arch::fence_view_async_tmem_load();
+                  ptx::tmem_load_32dp32b<kNumHeads / 2>(addr + kNumHeads / 2, reinterpret_cast<uint32_t*>(accum[0] + kNumHeads / 2));
+                  cutlass::arch::fence_view_async_tmem_load();
+                }
                 if (r == kRows - 1) {
                   ptx::tcgen05_before_thread_sync();
                   smem.empty_tmem_barriers[tmem_stage_idx].arrive();
@@ -2141,6 +2189,7 @@ inline void score_impl(
   ScoreParams params{};
   params.num_q_tokens = num_q;
   params.num_kv_tokens = num_kv;
+  params.kv_scale_gmem = static_cast<const float*>(kv_scale.data_ptr());
   params.num_q_blocks = (num_q + Traits::kBlockQ - 1) / Traits::kBlockQ;
   params.ks = static_cast<const uint32_t*>(ks.data_ptr());
   params.ke = static_cast<const uint32_t*>(ke.data_ptr());
@@ -2159,7 +2208,7 @@ inline void score_impl(
   }
   if constexpr (kMode == kModeNoStore) params.sink = static_cast<float*>(logits.data_ptr());
   if constexpr (kMode == kModeFilter or kMode == kModeFilterCompact or kMode == kModeFilterColumns) {
-    constexpr uint32_t kSub = Traits::kBase == 5 ? kNumSubLists5 : kNumMathWarps;
+    constexpr uint32_t kSub = (Traits::kBase == 5 or (kLayout == 6 or kLayout == 7)) ? kNumSubLists5 : kNumMathWarps;
     params.tau = static_cast<const float*>(tau.data_ptr());
     RuntimeCheck(cand_key.size(1) == kSub and cand_count.size(1) == kSub,
                  "fstk: candidate buffers must be [T, ", kSub, ", sub_cap] and [T, ", kSub, "]");
@@ -2228,14 +2277,19 @@ inline void score_dispatch(
 #define FSTK_SCORE(M, R) \
   score_impl<M, R, kLayout, kAluHeads>(q, kv, kv_scale, weights, ks, ke, order, logits, tau, cand_key, cand_count, x, num_ctas)
 #if FSTK_SERVING
-  // The serving build instantiates only the threshold, filter and repair passes.
-  sglang::host::RuntimeCheck(
-      mode == kModeTau or mode == kModeFilter or mode == kModeFilterCompact or mode == kModeFilterColumns,
-      "fstk serving: bad mode ", mode);
-  if (mode == kModeTau) return FSTK_SCORE(kModeTau, false);
-  if (mode == kModeFilterCompact) return FSTK_SCORE(kModeFilterCompact, false);
-  if (mode == kModeFilterColumns) return FSTK_SCORE(kModeFilterColumns, false);
-  return FSTK_SCORE(kModeFilter, false);
+  // Layout 6 is an experimental main pass; sample and repair stay on layout 5.
+  if constexpr ((kLayout == 6 or kLayout == 7)) {
+    sglang::host::RuntimeCheck(mode == kModeFilter, "fstk N256 serving: contiguous main filter only");
+    return FSTK_SCORE(kModeFilter, false);
+  } else {
+    sglang::host::RuntimeCheck(
+        mode == kModeTau or mode == kModeFilter or mode == kModeFilterCompact or mode == kModeFilterColumns,
+        "fstk serving: bad mode ", mode);
+    if (mode == kModeTau) return FSTK_SCORE(kModeTau, false);
+    if (mode == kModeFilterCompact) return FSTK_SCORE(kModeFilterCompact, false);
+    if (mode == kModeFilterColumns) return FSTK_SCORE(kModeFilterColumns, false);
+    return FSTK_SCORE(kModeFilter, false);
+  }
 #else
   switch (mode) {
     case kModeLogits:
@@ -2353,11 +2407,22 @@ struct FusedIndexerTopK {
   return score_dispatch<LY, AH>(q, kv, kv_scale, weights, ks, ke, order, logits, tau, cand_key, cand_count, x, mode, reuse_kv, num_ctas)
 #if FSTK_SERVING
     sglang::host::RuntimeCheck(
-        layout == FSTK_SERVING_LAYOUT and alu_heads == 0, "fstk serving: only layout ", FSTK_SERVING_LAYOUT);
+        (layout == FSTK_SERVING_LAYOUT or layout == 6 or layout == 7) and alu_heads == 0,
+        "fstk N256 serving: only layouts 5, 6 and 7");
+    if (layout == 7) FSTK_DISPATCH(7, 0);
+    if (layout == 6) FSTK_DISPATCH(6, 0);
     FSTK_DISPATCH(FSTK_SERVING_LAYOUT, 0);
 #else
     sglang::host::RuntimeCheck(alu_heads == 0 or alu_heads == 16, "fstk: alu_heads must be 0 or 16");
-    sglang::host::RuntimeCheck(layout >= 0 and layout <= 5, "fstk: layout must be 0..5");
+    sglang::host::RuntimeCheck(layout >= 0 and layout <= 7, "fstk: layout must be 0..7");
+    if (layout == 7) {
+      if (alu_heads) FSTK_DISPATCH(7, 16);
+      FSTK_DISPATCH(7, 0);
+    }
+    if (layout == 6) {
+      if (alu_heads) FSTK_DISPATCH(6, 16);
+      FSTK_DISPATCH(6, 0);
+    }
     if (layout == 0) {
       if (alu_heads) FSTK_DISPATCH(0, 16);
       FSTK_DISPATCH(0, 0);

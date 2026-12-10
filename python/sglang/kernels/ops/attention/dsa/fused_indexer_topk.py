@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 MODE_LOGITS, MODE_NO_EPI, MODE_NO_STORE, MODE_FILTER, MODE_TAU, MODE_FILTER_COMPACT = 0, 1, 2, 3, 4, 5
 MODE_FILTER_COLUMNS = 6
 # layout -> (rows per q-block, keys per split); see LayoutTraits in the kernel.
-LAYOUTS = {0: (4, 256), 1: (4, 256), 2: (8, 128), 3: (4, 256), 4: (8, 128), 5: (4, 256)}
-DEFAULT_LAYOUT = 5  # measured fastest for the filter pass (VR, 11-20)
+LAYOUTS = {0: (4, 256), 1: (4, 256), 2: (8, 128), 3: (4, 256), 4: (8, 128), 5: (4, 256), 6: (8, 128), 7: (8, 128)}
+DEFAULT_LAYOUT = 5  # sample and exact repair retain the served layout
+MAIN_LAYOUT = 7  # experimental M128xN256xK32 main scorer, four sub-lists per row
 MATH_WARPS = 8  # candidate sub-lists per row in layouts 0-4: one per math warp of the row's CTA
 SUB_LISTS = 4  # layout 5 (the fused path): one per warp of the row's warpgroup
 SELECT_KEYS, SELECT_REPAIR_KEYS = 8192, 16384  # select kernel shared-memory capacity, in keys
@@ -87,7 +88,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False,
         int(serving),
         int(columns),
         int(sample_keys),
-        1,  # persistent-selector source generation (separate from frozen step3a DSO)
+        8,  # isolated N256 four-WG r104; sample/repair remain layout 5
         cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
         cuda_wrappers=[
             ("score", "fstk::FusedIndexerTopK::score"),
@@ -111,7 +112,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False,
             f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
             f"-DFSTK_SERVING={int(serving)}",
             f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
-            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}_t{int(sample_keys)}_ps1",
+            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}_t{int(sample_keys)}_ps1_b1_n256wg4_r104",
         ],
         extra_include_paths=[dg_root],
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
@@ -288,11 +289,16 @@ def fused_indexer_topk(
     cuh_path: Optional[str] = None,
     serving: bool = False,
     select2: Optional[bool] = None,
-    columns: bool = True,
+    columns: bool = False,
     sample_keys: int = 0,
     persistent_select: Optional[bool] = None,
 ) -> FusedTopKResult:
-    """Exact top-k of every packed row, written to ``out``; no host sync.
+    """Experimental N256 main pass; selected-set exactness requires GPU validation.
+
+    Nonrepair output order matches served when BQ8 and BQ4 KV bases agree modulo
+    128 (normal aligned request windows). Irregular windows may emit a different
+    order until the experimental selector adds a served-base ordering pass.
+    Exact top-k of every packed row, written to ``out``; no host sync.
 
     ``workspace`` (uint8, at least ``rows * scratch_bytes_per_row + workspace_fixed_bytes``)
     holds every scratch buffer, so a call allocates nothing large. ``stats``: optional
@@ -307,6 +313,8 @@ def fused_indexer_topk(
     ``persistent_select`` defaults on for sample1024 columns, scheduling rows across
     4 * SMs CTAs while retaining full-FP32 keys and exact boundary refinement.
     False keeps the step2 one-CTA-per-row selector for an isolated sampling arm."""
+    if columns:
+        raise ValueError("N256 prototype uses contiguous candidates; pass columns=False")
     if sample_keys not in (0, 1024):
         raise ValueError("sample_keys must be 0 (served) or 1024")
     if sample_keys and (sample_stride is not None or rank is not None or
@@ -363,7 +371,7 @@ def fused_indexer_topk(
             sks = (ks + sample_stride - 1) // sample_stride
             sample_order = lpt_order(sks, (ke + sample_stride - 1) // sample_stride, n_s)
     if lpt:
-        order = lpt_order(ks, ke, num_kv)
+        order = lpt_order(ks, ke, num_kv, layout=MAIN_LAYOUT)
     tau = ws.take((rows,), torch.float32, dev)
     score(
         q_fp8, kv_s, sc_s, weights, sample_ks, sample_ke, mode=MODE_TAU,
@@ -380,7 +388,8 @@ def fused_indexer_topk(
     score(
         q_fp8, kv_fp8, kv_scale, weights, ks, ke,
         mode=MODE_FILTER_COLUMNS if use_columns else MODE_FILTER, order=order,
-        tau=tau, cand_key=cand_key, cand_count=cand_count, **common,
+        tau=tau, cand_key=cand_key, cand_count=cand_count,
+        **dict(common, layout=MAIN_LAYOUT),
     )
     # The select kernel writes rows of exactly topk entries.
     dst = out if out is not None and out.is_contiguous() else None
