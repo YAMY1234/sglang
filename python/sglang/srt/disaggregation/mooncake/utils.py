@@ -174,6 +174,8 @@ class TransferWorkerStats:
         pages: int,
         runs: int,
         unresolved: int = 0,
+        held: int = 0,
+        held_released: int = 0,
     ) -> None:
         now = time.monotonic()
         with self._lock:
@@ -184,7 +186,11 @@ class TransferWorkerStats:
             self._samples, self._window_start = [], now
         logger.info(
             format_transfer_worker_stats(
-                samples=samples, span_s=span_s, unresolved=unresolved
+                samples=samples,
+                span_s=span_s,
+                unresolved=unresolved,
+                held=held,
+                held_released=held_released,
             )
         )
 
@@ -194,6 +200,8 @@ def format_transfer_worker_stats(
     samples: List[Tuple[float, float, float, int, int, int]],
     span_s: float,
     unresolved: int = 0,
+    held: int = 0,
+    held_released: int = 0,
 ) -> str:
     # Columns: queue, event and send seconds, KV bytes, pages, contiguous runs.
     table = np.array(samples, dtype=np.float64).reshape(-1, 6)
@@ -213,6 +221,8 @@ def format_transfer_worker_stats(
         f"p90 {np.percentile(gib_per_s, 90):.2f}, "
         f"overall {gib.sum() / max(table[:, 2].sum(), 1e-9):.2f}; "
         f"pages per contiguous run {table[:, 4].sum() / max(table[:, 5].sum(), 1):.1f}"
-        # Cumulative MooncakeKVManager.transfer_unresolved, shown once non-zero.
+        # Cumulative MooncakeKVManager.transfer_unresolved / transfer_held /
+        # transfer_held_released, each part shown once non-zero.
         + (f"; transfer_unresolved {unresolved}" if unresolved else "")
+        + (f"; transfer_held {held} released {held_released}" if held else "")
     )

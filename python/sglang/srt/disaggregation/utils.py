@@ -363,6 +363,8 @@ class _LateWriteInjector(_InjectionGate):
     def __init__(self):
         super().__init__()
         self.armed = 0
+        # Set once this process logged that the Mooncake batch watcher turns it off.
+        self.off_logged = False
 
     def can_arm(self) -> bool:
         return (

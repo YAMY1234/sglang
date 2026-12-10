@@ -282,8 +282,9 @@ class _BatchWatcher:
     """Prefill batch writes on an engine with batch_transfer_check_status, deferred
     decode KV release on. A batch still running past the sync budget does not
     poison its room: it holds the room's drain ack (_hold_acks) until the
-    engine reports the batch ended, and only then acks. No timer releases it.
-    -2 (failed, not drained) also releases the batch handle, so it poisons."""
+    engine reports the batch ended, and acks only if it completed. No timer
+    releases it. A failed batch (-1 or -2) poisons its room: either status frees
+    the batch handle, and on Mooncake master -1 does not always prove a drain."""
 
     def __init__(self, manager: "MooncakeKVManager"):
         self.manager = manager
@@ -319,19 +320,27 @@ class _BatchWatcher:
         while status == 0 and time.monotonic() <= deadline:
             time.sleep(_SEND_POLL_S)
             (status,) = engine.batch_transfer_check_status([batch_id])
-        if status == -2:
-            manager.poison_deferred_ack_room(room)
-        elif status == 0:
+        if status == 0:
             # Held before this send returns, so the worker's drain check cannot ack.
             manager._hold_acks(room)
+            manager._count_held(room)
             self.handoffs.put((room, batch_id))
-        if status in (0, -2):
+        elif status != 1:
+            # Mooncake master also returns -1 when a status query fails and the free
+            # is refused, so a failed batch may still be writing.
+            manager.poison_deferred_ack_room(room)
             manager._count_unresolved(room)
         return 0 if status == 1 else -1
 
     def _watch(self) -> None:
         pending: Dict[int, int] = {}  # batch id -> room
         ended: Set[int] = set()  # held rooms none of whose batches is pending
+        try:
+            self._poll(pending, ended)
+        except Exception:
+            self._fail(pending, ended)
+
+    def _poll(self, pending: Dict[int, int], ended: Set[int]) -> None:
         while True:
             # Read before taking handoffs: a room with no chunk in flight here has
             # already queued every batch it hands over.
@@ -343,6 +352,9 @@ class _BatchWatcher:
                 )
                 while True:
                     if handoff is None:
+                        # Teardown: these holds are never released.
+                        for room in pending.values():
+                            self.manager._count_unresolved(room)
                         return
                     pending[handoff[1]] = handoff[0]
                     handoff = self.handoffs.get_nowait()
@@ -355,11 +367,41 @@ class _BatchWatcher:
                 ids = list(pending)
                 statuses = self.manager.engine.batch_transfer_check_status(ids)
                 for batch_id, status in zip(ids, statuses):
-                    if status == -2:
-                        self.manager.poison_deferred_ack_room(pending[batch_id])
-                    if status != 0:  # the engine has released the handle
-                        ended.add(pending.pop(batch_id))
+                    if status == 0:
+                        continue
+                    # The engine has released the handle.
+                    room = pending.pop(batch_id)
+                    if status == 1:
+                        self.manager._count_held_released()
+                    else:
+                        self.manager.poison_deferred_ack_room(room)
+                        self.manager._count_unresolved(room)
+                    ended.add(room)
                 ended -= set(pending.values())
+
+    def _fail(self, pending: Dict[int, int], ended: Set[int]) -> None:
+        """A raised poll may have lost statuses of batches it freed, so no batch is
+        polled again: every room the watcher holds, now or later, is poisoned (never
+        acked) before its hold is released."""
+        logger.error(
+            "Mooncake batch watcher failed with %d batches pending; their rooms and "
+            "those of later batches past the budget are poisoned and never acked.",
+            len(pending),
+            exc_info=True,
+        )
+        for room in ended:
+            self.manager.poison_deferred_ack_room(room)
+            self.manager._release_acks(room)
+        rooms = list(pending.values())  # one per pending batch
+        while True:
+            for room in rooms:
+                self.manager.poison_deferred_ack_room(room)
+                self.manager._count_unresolved(room)
+                self.manager._release_acks(room)
+            handoff = self.handoffs.get()
+            if handoff is None:
+                return
+            rooms = [handoff[0]]
 
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
@@ -373,8 +415,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Set on prefill when SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL > 0.
     transfer_stats: Optional[TransferWorkerStats] = None
     # Failed sends whose drain ack is withheld because the engine cannot prove
-    # they stopped writing (_poison_unsettled_send).
+    # they stopped writing (poisoned), and batch holds still pending at teardown.
     transfer_unresolved = 0
+    # Batches held past their budget (_BatchWatcher), and of those the ones the
+    # engine later reported completed, which released their hold.
+    transfer_held = 0
+    transfer_held_released = 0
+    # Sending threads, executor tasks and the watcher update the counters.
+    _transfer_count_lock = threading.Lock()
     # Set on prefill when the engine has batch_transfer_check_status (init_engine).
     _batch_watcher: Optional[_BatchWatcher] = None
 
@@ -552,6 +600,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.engine.supports_batch_check_status()
         ):
             self._batch_watcher = _BatchWatcher(self)
+            if (
+                envs.SGLANG_TEST_DISAGG_LATE_WRITE_DELAY_S.get() > 0
+                and envs.SGLANG_TEST_DISAGG_LATE_WRITE_MAX.get() > 0
+                and not late_write_injector.off_logged
+            ):
+                late_write_injector.off_logged = True
+                logger.warning(
+                    "SGLANG_TEST_DISAGG_LATE_WRITE off pid=%d reason=batch_watcher: "
+                    "the engine has batch_transfer_check_status, and no late write "
+                    "is armed while the batch watcher shares the rooms' holds",
+                    os.getpid(),
+                )
 
     def _batch_transfer(
         self, session_id, buffers, peer_buffer_addresses, lengths
@@ -2912,8 +2972,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._count_unresolved(room)
 
     def _count_unresolved(self, room: int) -> None:
-        self.transfer_unresolved += 1
-        if self.transfer_unresolved == 1:
+        with self._transfer_count_lock:
+            self.transfer_unresolved += 1
+            count = self.transfer_unresolved
+        if count == 1:
             logger.warning(
                 "Prefill send for room %s failed without proof that it stopped "
                 "writing (transfer_unresolved=%d): its drain ack is withheld, so "
@@ -2921,8 +2983,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "unless the engine later reports that the send ended. Later cases "
                 "only increment transfer_unresolved.",
                 room,
-                self.transfer_unresolved,
+                count,
             )
+
+    def _count_held(self, room: int) -> None:
+        with self._transfer_count_lock:
+            self.transfer_held += 1
+            count = self.transfer_held
+        if count == 1:
+            logger.warning(
+                "Prefill send for room %s is still writing past its budget "
+                "(transfer_held=%d): its drain ack is held until the engine reports "
+                "that the send ended, and is sent only if the send completed. Later "
+                "cases only increment transfer_held.",
+                room,
+                count,
+            )
+
+    def _count_held_released(self) -> None:
+        with self._transfer_count_lock:
+            self.transfer_held_released += 1
 
     def transfer_worker(
         self,
@@ -3393,6 +3473,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         pages=sent_pages,
                         runs=sent_runs,
                         unresolved=self.transfer_unresolved,
+                        held=self.transfer_held,
+                        held_released=self.transfer_held_released,
                     )
 
                 if self.enable_trace:

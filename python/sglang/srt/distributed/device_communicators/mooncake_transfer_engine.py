@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from sglang.srt.environ import envs
@@ -21,6 +22,16 @@ logger = logging.getLogger(__name__)
 
 # Module-level shared engine instance, set by init_mooncake_transfer_engine().
 _mooncake_transfer_engine: Optional[MooncakeTransferEngine] = None
+
+
+def mooncake_transfer_timeout_s() -> int:
+    """MC_TRANSFER_TIMEOUT as Mooncake's TransferEnginePy constructor reads it:
+    atoi (leading digits, 0 if none), at least 5 seconds; 30 when unset."""
+    value = os.environ.get("MC_TRANSFER_TIMEOUT")
+    if value is None:
+        return 30
+    digits = re.match(r"[ \t\n\v\f\r]*([+-]?[0-9]+)", value)
+    return max(5, int(digits.group(1)) if digits else 0)
 
 
 def parse_ib_device_config(
@@ -126,6 +137,8 @@ class MooncakeTransferEngine:
             ) from e
 
         self.engine = TransferEngine()
+        # Read when TransferEngine() reads it for batch_transfer_sync_write.
+        self.transfer_timeout_base_s = mooncake_transfer_timeout_s()
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -282,8 +295,7 @@ class MooncakeTransferEngine:
     def transfer_timeout_s(self, lengths: List[int]) -> float:
         """batch_transfer_sync_write's wall-clock limit: MC_TRANSFER_TIMEOUT seconds
         (at least 5, default 30) plus 1 ns per byte."""
-        timeout_s = max(5, int(os.environ.get("MC_TRANSFER_TIMEOUT", "30")))
-        return timeout_s + sum(lengths) * 1e-9
+        return self.transfer_timeout_base_s + sum(lengths) * 1e-9
 
     def batch_transfer_async(
         self,
