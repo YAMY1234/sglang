@@ -1,0 +1,90 @@
+{
+  "schema": "local-draft-evidence/1",
+  "drafts": {
+    "normexact": {
+      "run": "final-pairs/results.jsonl",
+      "baseline": "final_norm_served",
+      "candidate": "final_norm_optimized",
+      "smoke": "final-smoke2/results.jsonl",
+      "initial_runs": [
+        "candidates/results.jsonl",
+        "candidates2/results.jsonl"
+      ]
+    },
+    "normapprox": {
+      "run": "candidates2/results.jsonl",
+      "baseline": "kda_norm_fast_exact_no_rstd",
+      "candidate": "kda_norm_fast_rcp_rsqrt"
+    },
+    "convtoken2D": {
+      "run": "conv-tile-final/results.jsonl",
+      "baseline": "kda_conv_ak",
+      "candidate": "conv_tile_t16_c256_w4",
+      "smoke": "conv-tile-smoke/results.jsonl",
+      "code": "benchmarks/kdanorm/conv_tile_impl.py",
+      "revision": "barrier-corrected; initial candidates results are historical only"
+    },
+    "convroll": {
+      "run": "candidates2/results.jsonl",
+      "baseline": "kda_conv_ak second summary",
+      "candidate": "conv_roll16_m64_n256_w4"
+    },
+    "coredecomp": {
+      "run": "candidates/results.jsonl",
+      "baseline": "kda_core_fi_v074_silfix",
+      "candidate": "kda_core_forced_decomp_cpc4"
+    },
+    "bankmx": {
+      "run": "final-pairs/results.jsonl",
+      "baseline": "final_bank_mx_served",
+      "candidate": "final_bank_mx_fused",
+      "physical_capacity": 2,
+      "supersedes_fixture": "candidates capacity 3"
+    },
+    "bankpendingadd": {
+      "run": "final-pairs/results.jsonl",
+      "baseline": "final_bank_add_served",
+      "candidate": "final_bank_add_fused",
+      "smoke": "final-smoke2/results.jsonl",
+      "physical_capacity": 2,
+      "initial_runs": [
+        "bank-corrected/results.jsonl"
+      ]
+    },
+    "corenormfusion": {
+      "run": "core-norm-fusion/results.jsonl",
+      "baseline": "kda_core_then_normq_served",
+      "candidate": "kda_core_normq_fused_epilogue",
+      "code": "benchmarks/kdanorm/core_norm_candidates.py"
+    },
+    "normlut": {
+      "run": "norm-lut/results.jsonl",
+      "baseline": "kda_norm_token_bt32_w4_no_rstd_control",
+      "candidate": "kda_norm_fp32_sigmoid_lut",
+      "additional_reference": "kda_gated_norm_mxfp8_ak",
+      "code": "benchmarks/kdanorm/norm_lut_candidates.py"
+    },
+    "convlaunch": {
+      "run": "final-pairs/results.jsonl",
+      "baseline": "final_conv_served",
+      "candidate": "final_conv_optimized",
+      "sweep": "candidates2/results.jsonl first kda_conv_ak summary",
+      "smoke": "final-smoke2/results.jsonl"
+    },
+    "coreregs": {
+      "run": "final-core/results.jsonl",
+      "baseline": "final_core_served",
+      "candidate": "final_core_optimized",
+      "sweep": "candidates2/results.jsonl",
+      "smoke": "final-smoke2/results.jsonl"
+    },
+    "situ": {
+      "run": "final-pairs/results.jsonl",
+      "baseline": "final_situ_served",
+      "candidate": "final_situ_optimized",
+      "sweep": "situ-candidates/results.jsonl",
+      "smoke": "final-smoke2/results.jsonl"
+    }
+  },
+  "spread_definition": "100*(baseline max-min + candidate max-min)/baseline median; ranges across three trial medians"
+}

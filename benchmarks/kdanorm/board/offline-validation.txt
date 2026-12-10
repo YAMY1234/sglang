@@ -1,0 +1,93 @@
+{
+  "code_commit": "65dce7d2be",
+  "network_used": false,
+  "checked_posts": 12,
+  "passed": true,
+  "drafts": [
+    {
+      "draft": "bankmx.json",
+      "status": "rejected",
+      "code_form": "diff",
+      "code_bytes": 18669,
+      "check_returncode": 0
+    },
+    {
+      "draft": "bankpendingadd.json",
+      "status": "accepted",
+      "code_form": "diff",
+      "code_bytes": 21094,
+      "check_returncode": 0
+    },
+    {
+      "draft": "convlaunch.json",
+      "status": "accepted",
+      "code_form": "files",
+      "code_bytes": 55897,
+      "check_returncode": 0
+    },
+    {
+      "draft": "convroll.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 59236,
+      "check_returncode": 0
+    },
+    {
+      "draft": "convtoken2D.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 13678,
+      "check_returncode": 0
+    },
+    {
+      "draft": "coredecomp.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 15304,
+      "check_returncode": 0
+    },
+    {
+      "draft": "corenormfusion.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 40580,
+      "check_returncode": 0
+    },
+    {
+      "draft": "coreregs.json",
+      "status": "accepted",
+      "code_form": "diff",
+      "code_bytes": 6942,
+      "check_returncode": 0
+    },
+    {
+      "draft": "normapprox.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 15356,
+      "check_returncode": 0
+    },
+    {
+      "draft": "normexact.json",
+      "status": "accepted",
+      "code_form": "files",
+      "code_bytes": 26117,
+      "check_returncode": 0
+    },
+    {
+      "draft": "normlut.json",
+      "status": "rejected",
+      "code_form": "files",
+      "code_bytes": 24785,
+      "check_returncode": 0
+    },
+    {
+      "draft": "situ.json",
+      "status": "accepted",
+      "code_form": "files",
+      "code_bytes": 29462,
+      "check_returncode": 0
+    }
+  ],
+  "attachment_note": "Bank full-file attachment refused pre-existing non-ASCII section-sign comment; used supported multi-file framework diff from 63be424223 to 65dce7d2be. Core register patch uses diff because full baseline exceeds 256 KiB. Remaining posts contain full source files."
+}

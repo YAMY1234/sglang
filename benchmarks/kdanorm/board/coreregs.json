@@ -1,0 +1,73 @@
+{
+ "schema": "idea-board/1",
+ "kind": "success",
+ "status": "accepted",
+ "provenance": {
+  "model": "gpt-6",
+  "role": "design"
+ },
+ "title": "Rebalance persistent delta-rule engine registers without changing CTA total",
+ "problem": "The persistent delta-rule engine assigns fixed per-thread register budgets to two compute groups with different work. At two 8192-token sequences and 96 heads, a small redistribution may help one group without increasing the total register allocation per CTA.",
+ "mechanism": "Change the engine compute-group budgets from 160 and 136 registers per thread to 144 and 168. Eight warps in group 0, four in group 1 and four service warps at 56 registers still request 65536 registers in total. All math, tiles, synchronization, state indexing and output stores remain the same. Pass the engine budget as a compile-time argument and include it in both Python and compiled-device cache keys so off/on specializations cannot alias. The decomposed route retains its original 136-register compute allocation. A default-off switch selects the new engine budget.",
+ "pseudocode": "engine_budget = (144,168) if enabled else (160,136)\ncompiled = cache_by(contract, engine_budget)\nengine group0: setmaxregister(engine_budget[0])  # 8 warps\nengine group1: setmaxregister(engine_budget[1])  # 4 warps\nservice: 56 registers                           # 4 warps\ndecomposed route: keep original register budgets",
+ "category": "kernel",
+ "change_kind": "code",
+ "conditions": {
+  "gpu": {
+   "family": "VR200",
+   "cc": "10.7",
+   "fabric": "single GPU"
+  },
+  "benchmark": {
+   "kind": "standalone_kernel",
+   "cell": {
+    "concurrency": 2,
+    "isl": 8192
+   }
+  },
+  "layout": {
+   "tp": 1,
+   "ep": 1,
+   "dp": 1,
+   "pp": 1,
+   "cp": 1,
+   "nodes": 1,
+   "gpus": 1
+  },
+  "batch_per_gpu": [
+   2,
+   2
+  ],
+  "step_phase": "prefill",
+  "model_traits": {
+   "arch": "moe",
+   "attention": "hybrid",
+   "weight_dtype": "nvfp4",
+   "kv_dtype": "fp8",
+   "draft": "none",
+   "size": "xl",
+   "experts": "gt256"
+  }
+ },
+ "result": {
+  "metric": "other",
+  "gain_pct": 0.640974,
+  "spread_pct": 0.025629,
+  "orders": "AB/BA",
+  "verdict": "accepted: lower kernel latency"
+ },
+ "numerics": {
+  "class": "bitwise",
+  "rel_err": 0.0,
+  "note": "The final actual-serving pair matches every output and final-state byte. Six smoke phases validate served/optimized/served-again repeated extends from nonzero indexed states, untouched state slots, separate cached specializations, and the unchanged decomposed route at 256 tokens. Every phase passed."
+ },
+ "cost": "No additional workspace and no increase in total registers per engine CTA. Each selected budget has a separate compiled specialization. A possible reduction in spills or a better schedule is an unprofiled explanation, not a measured cause.",
+ "did_not_help": "An intermediate 152/152 budget produced a smaller win than 144/168. Forcing the decomposed route regressed substantially. Applying engine budgets to the differently partitioned decomposed route would exceed its allocation contract, so production plumbing explicitly leaves that route unchanged.",
+ "reproduce": "Use two sequences of 8192 tokens, 96 heads, K=V=128, BF16 Q/K/V/gate/beta, safe-gate lower bound -5, FP32 indexed state and no checkpoints. Toggle the actual serving switch before resolving the compiled callable. Run eager CUDA-event timings with one call per unit; compare complete output and state and verify cache isolation outside timing. One VR200 at an observed 2412 MHz SM clock, 4752 MHz memory clock and configured 2300 W power limit. Three interleaved trial rounds in forward, reverse, forward order; one second of warmup and one second of timing per arm per round. Report latency reduction as 100*(baseline-candidate)/baseline. Spread is the sum of both arms' full three-round ranges divided by the baseline median. This is a standalone kernel result; no end-to-end throughput gain is measured.",
+ "code": {
+  "form": "diff",
+  "against": "SGLang 63be424223; CUDA 13.4",
+  "lang": "Python/CUDA",
+  "text": "diff --git a/python/sglang/srt/layers/attention/linear/kernels/flashinfer_kda_v074/kda_chunked_bt16.py b/python/sglang/srt/layers/attention/linear/kernels/flashinfer_kda_v074/kda_chunked_bt16.py\nindex 53d537cea6..19b366b033 100644\n--- a/python/sglang/srt/layers/attention/linear/kernels/flashinfer_kda_v074/kda_chunked_bt16.py\n+++ b/python/sglang/srt/layers/attention/linear/kernels/flashinfer_kda_v074/kda_chunked_bt16.py\n@@ -88,6 +88,7 @@ Reproducing the results::\n \"\"\"\n \n import argparse\n+import os\n import weakref\n from dataclasses import dataclass\n from functools import lru_cache\n@@ -4671,6 +4672,7 @@ def kernel(\n     SAFE_GATE: cutlass.Constexpr,\n     GATE_SCALE_LOG2: cutlass.Constexpr,\n     gate_dtype: cutlass.Constexpr,\n+    register_budget: cutlass.Constexpr,\n ) -> None:\n     \"\"\"BT=16 KDA forward kernel.\n \n@@ -5463,7 +5465,7 @@ def kernel(\n                     O_STAGE_COUNT,\n                 )\n     elif is_compute_group0_warp(warp_idx):\n-        prims.setmaxregister(KDA_CG0_REGS, prims.SetMaxRegisterAction.INCREASE)\n+        prims.setmaxregister(register_budget[0], prims.SetMaxRegisterAction.INCREASE)\n         cg0_warp = warp_idx - ROLES.compute_group0_first\n         cg0_group_id = cg0_warp // CG0_WARPS_PER_GROUP\n         cg0_local_warp = cg0_warp % CG0_WARPS_PER_GROUP\n@@ -5718,7 +5720,7 @@ def kernel(\n                 update_ready_arrive(update_ready_mbar)\n \n     elif is_compute_group1_warp(warp_idx):\n-        prims.setmaxregister(KDA_CG1_REGS, prims.SetMaxRegisterAction.INCREASE)\n+        prims.setmaxregister(register_budget[1], prims.SetMaxRegisterAction.INCREASE)\n         tmem_raw_addr = tmem_ptr_i32.load()\n         # Only CG1 touches recurrent state. Keep the pool lookup outside the\n         # chunk loop and out of producer/MMAs warps.\n@@ -6118,6 +6120,7 @@ def host(\n     GATE_SCALE_LOG2: cutlass.Constexpr,\n     THREADS: cutlass.Constexpr,\n     gate_dtype: cutlass.Constexpr,\n+    register_budget: cutlass.Constexpr,\n ) -> None:\n     packed_batch = q.shape[0]\n     num_sequences = cu_seqlens.shape[0] - 1\n@@ -6241,6 +6244,7 @@ def host(\n         SAFE_GATE,\n         GATE_SCALE_LOG2,\n         gate_dtype,\n+        register_budget,\n     ).launch(\n         grid=(heads, num_sequences, 1),\n         block=(THREADS, 1, 1),\n@@ -9598,6 +9602,7 @@ def host_unified(\n     THREADS: cutlass.Constexpr,\n     MODE: cutlass.Constexpr,\n     gate_dtype: cutlass.Constexpr,\n+    register_budget: cutlass.Constexpr,\n ) -> None:\n     n_seq = cu_seqlens.shape[0] - 1\n     heads = q.shape[2]\n@@ -9715,6 +9720,7 @@ def host_unified(\n             GATE_SCALE_LOG2,\n             THREADS,\n             gate_dtype,\n+            register_budget,\n         )\n \n \n@@ -10007,6 +10013,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:\n                 has_state_indices=want[3],\n                 has_checkpoint_state_indices=want[4],\n                 mode=spec[\"mode\"],\n+                register_budget=spec[\"register_budget\"],\n             )\n             return sibling(\n                 q,\n@@ -10317,7 +10324,6 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:\n     return compiled_call\n \n \n-@lru_cache(maxsize=None)\n def compile(  # noqa: A001\n     dtype: type = cutlass.BFloat16,\n     state_dtype: type = cutlass.Float32,\n@@ -10330,6 +10336,44 @@ def compile(  # noqa: A001\n     has_state_indices: bool = False,\n     has_checkpoint_state_indices: bool = False,\n     mode=None,\n+    register_budget=None,\n+) -> CompiledKDA:\n+    \"\"\"Compile with an engine budget in the Python and CuTe cache keys.\n+\n+    The served FlashInfer resolver calls this adapter on each invocation.\n+    Returned callables and state-specialized siblings retain their own budget;\n+    changing the env selects a separately cached compiled specialization.\n+    The decomp chain always uses its original register allocation: its three\n+    four-warp compute groups cannot use the engine's 144/168 redistribution.\n+    \"\"\"\n+    if register_budget is None:\n+        value = os.environ.get(\"SGLANG_R1210_KDANORM_CORE\", \"0\")\n+        if value not in (\"\", \"0\", \"1\"):\n+            raise ValueError(\"SGLANG_R1210_KDANORM_CORE must be 0 or 1\")\n+        register_budget = (144, 168) if value == \"1\" else (KDA_CG0_REGS, KDA_CG1_REGS)\n+    if register_budget not in ((160, 136), (144, 168)):\n+        raise ValueError(f\"unsupported KDA register budget: {register_budget}\")\n+    return _compile_cached(\n+        dtype, state_dtype, gate_dtype, safe_gate, gate_lower_bound,\n+        has_state_in, has_state_out, has_state_ckpt, has_state_indices,\n+        has_checkpoint_state_indices, mode, register_budget,\n+    )\n+\n+\n+@lru_cache(maxsize=None)\n+def _compile_cached(  # noqa: A001\n+    dtype: type = cutlass.BFloat16,\n+    state_dtype: type = cutlass.Float32,\n+    gate_dtype: type = cutlass.BFloat16,\n+    safe_gate: bool = True,\n+    gate_lower_bound: float = DEFAULT_GATE_LOWER_BOUND,\n+    has_state_in: bool = True,\n+    has_state_out: bool = True,\n+    has_state_ckpt: bool = False,\n+    has_state_indices: bool = False,\n+    has_checkpoint_state_indices: bool = False,\n+    mode=None,\n+    register_budget=None,\n ) -> CompiledKDA:\n     \"\"\"Compile KDA; the returned callable is the single host entry.\n \n@@ -10389,6 +10433,7 @@ def compile(  # noqa: A001\n         THREADS_PER_CTA,\n         mode,  # MODE constexpr (route specialization)\n         gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)\n+        register_budget,  # constexpr: isolates the compiled-device cache too\n         options=\"--enable-tvm-ffi\",\n     )\n     fn = _make_call(\n@@ -10405,8 +10450,10 @@ def compile(  # noqa: A001\n             has_state_indices=has_state_indices,\n             has_checkpoint_state_indices=has_checkpoint_state_indices,\n             mode=mode,\n+            register_budget=register_budget,\n         ),\n     )\n+    fn.register_budget = register_budget\n     # Eager device-module load: keep the module resident from build time with one\n     # tiny decomp launch, so no runtime call pays a lazy cuModuleLoad.  Guarded so\n     # a login-node dry-run (no GPU) still returns the compiled callable.\ndiff --git a/python/sglang/srt/layers/attention/linear/kernels/kda_flashinfer_prefill.py b/python/sglang/srt/layers/attention/linear/kernels/kda_flashinfer_prefill.py\nindex 7f92ebf7a4..f809cec51e 100644\n--- a/python/sglang/srt/layers/attention/linear/kernels/kda_flashinfer_prefill.py\n+++ b/python/sglang/srt/layers/attention/linear/kernels/kda_flashinfer_prefill.py\n@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)\n _BT16 = \"flashinfer.kda_kernels.kda_chunked_bt16\"\n _BT16_V074 = (\n     Path(__file__).with_name(\"flashinfer_kda_v074\") / \"kda_chunked_bt16.py\",\n-    \"53d537cea6113d95750c88c920dc29f2c1e09cfe\",  # v0.7.4 (65837616) + K31 SILFIX\n+    \"19b366b033d1ce35f4a1b92b3124a3b7a8f99d31\",  # v0.7.4 + K31 SILFIX + default-off R1210 registers\n )\n _BT16_BLOBS = {\n     \"38903d429cbcfa05c3363a760f3c32902532e7cf\": \"0.7.2\",\n"
+ }
+}
