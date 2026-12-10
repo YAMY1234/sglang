@@ -91,6 +91,7 @@ Run the task-local lander with explicit config, request output and fresh state.
 It freezes config bytes at grant and reuses n9prep's prepare/stage/launch logic.
 A missing gated port or required real P/D result blocks live launch before any
 srun. A structural native dry does not imply these prerequisites passed.
+After each boot, an invalid window proof stops the sequence and retains the claim.
 
 ```
 /home/yangminl/.local/bin/python3.12 -I -B lander/land.py \

@@ -27,6 +27,9 @@ try:
                 if n['state']=='COMPLETED':
                     if n.get('exit_code')!=0 or n.get('controller_exit_code')!=0 or n.get('leftover_steps')!=[]:
                         raise RuntimeError(f"{b['name']} completion not clean: {n}")
+                    proof=json.loads((folder/'window-read.json').read_text())['windows']
+                    if len(proof)!=1 or not proof[0]['valid']:
+                        raise RuntimeError(f"{b['name']} window proof failed: {proof}; claim kept")
                     state['boots'].append({'name':b['name'],'native':n});save();break
             time.sleep(30)
         else:raise RuntimeError(f"{b['name']} native controller exceeded 75 min; inspect its exact steps; claim kept")

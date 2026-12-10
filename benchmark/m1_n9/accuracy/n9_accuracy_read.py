@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""H8/9-node validity adapter using unchanged i2_read3 numerical routines.
+"""M1 nine-node validity adapter using unchanged I2 numerical routines.
 
-I2's indexer REF0/null-format and eight-rank ENGAGED checks do not describe H8.
-This adapter replaces only those checks with H8 actual-route counters on both
-eight-rank prefill groups; it never pretends a REF0 indexer run was collected.
-Two OFF collections set the floor and two ON collections set PRIMARY/SECOND.
+Both arms keep H8 and the indexer off. Actual dispatch and M1/F2 evidence
+establish the two routes; OFF1/OFF2 set the floor and ON1/ON2 the comparison.
 """
 import argparse
 import importlib.util
@@ -28,7 +26,7 @@ def read(out, logs, flips):
     sys.path.insert(0,str(HERE.parent))
     from m1_window_read import proof
     m1={b:json.loads((out/('m1-'+b+'.json')).read_text()) for b in statuses}
-    summary = {"schema": "n9-accuracy-read/1", "label": "Rubin Rhea 9-node same-claim M1; synthetic needle pack",
+    summary = {"schema": "m1-n9-accuracy-read/1", "label": "Rubin Rhea 9-node same-claim M1; synthetic needle pack",
                "non_gating": True, "primary": "VOID", "second": "VOID", "collections": {}}
     B = {}
     for arm in ("OFF1", "OFF2", "ON1", "ON2"):

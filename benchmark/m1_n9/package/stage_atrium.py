@@ -13,6 +13,9 @@ assert re.fullmatch('[0-9a-f]{40}',a.commit)
 text=READY.read_text();section=text.split('Atrium 3e0e47d93c',1)[-1]
 assert a.commit in section and 'pending' not in section.lower(), 'served-tree port not yet gated in handoff'
 subprocess.run(['git','-C',str(REPO),'merge-base','--is-ancestor','3e0e47d93c',a.commit],check=True)
+for path,token in (('atrium/adapters/sglang/prefill.py','ATRIUM_SGL_P_NATIVE_POST'),('atrium/adapters/sglang/linker.py','native_batches')):
+    source=subprocess.check_output(['git','-C',str(REPO),'show',a.commit+':'+path],text=True)
+    assert token in source, 'requested commit lacks the native-poster implementation'
 target=ROOTS[a.cluster]+'/r1210/m1-n9/atrium-tree/'+a.commit
 cmd='mkdir -p '+shlex.quote(str(Path(target).parent))+' && test ! -e '+shlex.quote(target)+' && mkdir '+shlex.quote(target)+' && tar xf - -C '+shlex.quote(target)+" && echo "+shlex.quote(a.commit)+' > '+shlex.quote(target+'.commit')
 argv=[str(G/'gpool-ssh'),'rhea',cmd] if a.cluster=='rhea' else [str(G/'gpool-exec'),'lhr','--timeout','60','--',cmd]
