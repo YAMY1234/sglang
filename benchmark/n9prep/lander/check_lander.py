@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
@@ -34,4 +35,17 @@ c=json.loads(CFG.read_text()); c['arms'][2]['groups']['1']['SGLANG_DSA_PREFILL_H
 try: config.validate(c)
 except ValueError: report.append({'case':'reject-non-crossover','pass':True})
 else: raise AssertionError('invalid crossover accepted')
+# A retained step id does not make a failed native driver successful.
+for native in ({'state':'FAILED','job_id':'999999.2','exit_code':1,'controller_exit_code':1,'leftover_steps':[]},
+               {'state':'COMPLETED','job_id':'999999.2','exit_code':0,'controller_exit_code':0,'leftover_steps':[]}):
+    with tempfile.TemporaryDirectory() as directory:
+        runner=land.Lander(SimpleNamespace(state=directory,dry_run=True))
+        runner.data.update(claim='face0099',remote_status='/fake/iteration.json')
+        runner.remote=lambda *args: (0,json.dumps(native),'')
+        runner.status=lambda phase, **fields: runner.data.update(phase=phase,**fields)
+        runner.monitor_driver()
+        assert runner.data['driver_terminal'] is True
+        expected='FAILED_CLAIM_KEPT' if native['state']=='FAILED' else 'COMPLETED_CLAIM_KEPT'
+        assert runner.data['phase']==expected and runner.data['auto_retry'] is False
+        report.append({'case':'native-'+native['state'].lower(),'pass':True,'phase':expected})
 print(json.dumps({'status':'PASS','checks':report,'broker_calls':0,'srun_calls':0},indent=2))

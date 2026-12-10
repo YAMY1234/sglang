@@ -121,7 +121,39 @@ class Lander:
                 )):
                     self.status("HOLDER_ENDED", previous_phase=self.data["phase"], released_by_lander=False)
                     return
+            self.monitor_driver()
             time.sleep(600)
+
+    def monitor_driver(self):
+        """Read the native controller's state; never restart a failed driver."""
+        path = self.data.get("remote_status")
+        if not path or self.data.get("driver_terminal"):
+            return
+        rc, out, err = self.remote([SSH, "rhea", "cat " + shlex.quote(path)], "driver-status")
+        if rc:
+            self.status(self.data["phase"], driver_poll_error=f"rc={rc}: {err[-1000:]}")
+            return
+        try:
+            native = json.loads(out)
+            state = native["state"]
+            if state not in ("STARTING", "RUNNING", "COMPLETED", "FAILED"):
+                raise ValueError(f"unexpected native state {state}")
+        except (ValueError, KeyError) as exc:
+            self.status(self.data["phase"], driver_poll_error=str(exc))
+            return
+        write_json(self.state / "driver-status.json", native)
+        terminal = state in ("COMPLETED", "FAILED")
+        failed = state == "FAILED" or (terminal and (
+            native.get("exit_code") != 0 or native.get("controller_exit_code") != 0
+            or native.get("leftover_steps") != []))
+        phase = ("FAILED_CLAIM_KEPT" if failed else "COMPLETED_CLAIM_KEPT") if terminal else (
+            "RUNNING_CLAIM_KEPT" if state == "RUNNING" else "STARTING_DRIVER")
+        self.status(phase, driver_state=state, driver_step=native.get("job_id"),
+                    driver_exit_code=native.get("exit_code"), driver_terminal=terminal,
+                    driver_poll_error=None, auto_retry=False)
+        if terminal and not self.a.dry_run:
+            with RESULT.open("a") as result:
+                result.write(f"\nNative driver {utc()}: {phase}, step {native.get('job_id')}, exit {native.get('exit_code')}. Claim {self.data['claim']} remains held; see {self.state}/driver-status.json.\n")
 
     def failure(self, exc):
         self.status("FAILED_CLAIM_KEPT" if self.data.get("claim") else "FAILED", error=str(exc), auto_retry=False)
@@ -168,6 +200,8 @@ class Lander:
         # No command comes directly from the configurable arms JSON.
         for i, cmd in enumerate(plan["commands"]):
             label = cmd.get("label", cmd.get("name", str(i)))
+            if i == len(plan["commands"]) - 1:
+                self.data["remote_status"] = plan["status_remote"]
             self.status("STAGING" if i < len(plan["commands"]) - 1 else "STARTING_DRIVER", command_index=i, label=label)
             rc, out, err = self.remote(cmd["argv"], "package-" + label)
             if rc:

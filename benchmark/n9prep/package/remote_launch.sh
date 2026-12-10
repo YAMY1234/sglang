@@ -69,18 +69,59 @@ fi
 setsid nohup python holder-launch.py launch --job "$job" --state "$X/holders/$job" --exp "$exp" --seconds 9000 -- "${allocation_plan[@]}" > allocation-launch.log 2> allocation-launch.err < /dev/null &
 pid=$!
 echo "$pid" > holder-controller.pid
-step=
+read_iteration() {
+  state=MISSING step=- exit_code=- controller_exit_code=- leftovers=0
+  [[ -f iteration.json ]] || return 0
+  local snapshot
+  snapshot=$(/usr/bin/python3 -I -B - <<'PY'
+import json
+m = json.load(open('iteration.json'))
+print(m.get('state', 'UNKNOWN'), m.get('job_id') or '-',
+      m.get('exit_code', '-'), m.get('controller_exit_code', '-'),
+      len(m.get('leftover_steps', [])))
+PY
+)
+  read -r state step exit_code controller_exit_code leftovers <<< "$snapshot"
+}
+check_terminal() {
+  case "$state" in
+    FAILED)
+      echo "N9_LAUNCH_FAILED state=$state step=$step exit_code=$exit_code controller_exit_code=$controller_exit_code leftovers=$leftovers; claim kept" >&2
+      exit 4
+      ;;
+    COMPLETED)
+      if [[ $exit_code != 0 || $controller_exit_code != 0 || $leftovers != 0 ]]; then
+        echo "N9_LAUNCH_FAILED inconsistent completion step=$step exit_code=$exit_code controller_exit_code=$controller_exit_code leftovers=$leftovers; claim kept" >&2
+        exit 4
+      fi
+      echo "N9_LAUNCH_COMPLETED pid=$pid claim=$GPOOL_CLAIM job=$job step=$step state=COMPLETED exit_code=0 dir=$exp"
+      exit 0
+      ;;
+    STARTING|RUNNING|MISSING) ;;
+    *)
+      echo "N9_LAUNCH_FAILED unknown iteration state=$state; claim kept" >&2
+      exit 4
+      ;;
+  esac
+}
 for ((i=0; i<60; i++)); do
-  if [[ -f iteration.json ]]; then
-    step=$(/usr/bin/python3 -I -B -c 'import json; print(json.load(open("iteration.json")).get("job_id", ""))')
-  fi
-  [[ -z $step ]] || break
+  read_iteration
+  check_terminal
   if ! kill -0 "$pid" 2>/dev/null; then
-    wait "$pid"
-    echo "N9_LAUNCH_FAILED holder controller exited before its native step entered" >&2
+    controller_rc=0
+    wait "$pid" || controller_rc=$?
+    read_iteration
+    if [[ $controller_rc == 0 ]]; then
+      check_terminal
+    fi
+    echo "N9_LAUNCH_FAILED holder controller exited rc=$controller_rc state=$state step=$step before confirmed startup; claim kept" >&2
     exit 4
+  fi
+  if [[ $state == RUNNING && $step != - ]]; then
+    echo "N9_LAUNCH pid=$pid claim=$GPOOL_CLAIM job=$job step=$step state=RUNNING dir=$exp"
+    exit 0
   fi
   sleep 1
 done
-[[ -n $step ]] || { echo "N9_LAUNCH_PENDING pid=$pid did not enter within 60s; left running, claim kept; inspect allocation-launch.err" >&2; exit 4; }
-echo "N9_LAUNCH pid=$pid claim=$GPOOL_CLAIM job=$job step=$step dir=$exp"
+echo "N9_LAUNCH_PENDING pid=$pid state=$state did not enter within 60s; left running, claim kept; inspect allocation-launch.err" >&2
+exit 4
