@@ -38,6 +38,8 @@ def arguments():
     parser.add_argument("--candidate-module",
                         default="sglang.kernels.ops.attention.dsa.sparse_mla_h8")
     parser.add_argument("--candidate-entry", default="sparse_mla_prefill_h8_physical")
+    parser.add_argument("--runtime-control", action="store_true",
+                        help="Compare file-controlled off/on/off to static off/on")
     return parser.parse_args()
 
 
@@ -118,6 +120,7 @@ def main():
         make_persistent_multi_ctas_kv_counter_buffer,
     )
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.r1210_control import R1210Control
 
     if args.sglang_python is not None:
         Path(dsa.__file__).resolve().relative_to(args.sglang_python.resolve())
@@ -142,6 +145,7 @@ def main():
         "torch": torch.__version__, "rows": rows, "lengths": list(LENGTHS),
         "scale": SCALE, "source": {"backend": source(dsa), "candidate": source(candidate),
                                     "qprep": source(qprep)},
+        "runtime_control": args.runtime_control,
     }
     output_path = args.out / "smoke_backend.json"
 
@@ -222,24 +226,49 @@ def main():
         layer = SimpleNamespace(layer_id=0, is_cross_attention=False, tp_q_head_num=HEADS,
                                 head_dim=LATENT + ROPE, v_head_dim=LATENT,
                                 k_scale_float=None, scaling=SCALE, mla_strided_out_ok=True)
-        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND,
+                                extend_num_tokens=rows,
+                                extend_prefix_lens_cpu=[4096] * requests,
+                                k31_r1210=None)
+        control_path = args.out / "r1210-control.json"
+        control = R1210Control(str(control_path), stage=0, boot_h8=False,
+                               boot_indexer="static")
+        forward_id = 0
 
-        def run(arm, enabled):
-            nonlocal active_arm
+        def run(arm, enabled, runtime=False):
+            nonlocal active_arm, forward_id
             active_arm = arm
             before = dict(counters)
-            with switch_value(enabled), envs.SGLANG_DSA_MLA_PREFILL_STRIDED_OUT.override(True):
+            batch.k31_r1210 = None
+            if runtime:
+                pending = control_path.with_suffix(".tmp")
+                pending.write_text(json.dumps({"arm": arm, SWITCH: str(enabled),
+                                               "SGLANG_K31_IDX_R1210": f"idx-{arm}"}))
+                pending.replace(control_path)
+                forward_id += 1
+                control.begin_forward(batch, forward_id)
+            # Opposite static env proves that the file snapshot selects the path.
+            static_value = 1 - enabled if runtime else enabled
+            with switch_value(static_value), envs.SGLANG_DSA_MLA_PREFILL_STRIDED_OUT.override(True):
                 output = backend.forward_extend(
                     q=q_nope, k=None, v=None, layer=layer, forward_batch=batch,
                     save_kv_cache=False, q_rope=q_rope, k_rope=None,
                     topk_indices=indices, cos_sin_cache=None,
                 )
                 torch.cuda.synchronize(device)
+            if runtime:
+                control.end_forward()
             expected = {"h8": int(bool(enabled)), "flashinfer": int(not enabled), "concat_cast": 1}
             actual = {key: counters[key] - before[key] for key in counters}
             info = {"shape": list(output.shape), "dtype": str(output.dtype),
                     "strides": list(output.stride()), "finite": bool(torch.isfinite(output).all()),
                     "expected_calls": expected, "actual_calls": actual}
+            if runtime:
+                info["engine_snapshot"] = control.snapshot("SMOKE")
+                own = info["engine_snapshot"]["counts"]
+                if (own["forwards"], own["h8_calls"], own["trtllm_calls"]) != (
+                        1, enabled, 1 - enabled):
+                    raise RuntimeError(f"{arm}: wrong engine counters: {own}")
             result.setdefault("arms", {})[arm] = info
             save()
             print(json.dumps({"part": "arm", "arm": arm, **info}), flush=True)
@@ -251,9 +280,11 @@ def main():
                 raise RuntimeError(f"{arm}: unexpected output shape {tuple(output.shape)}")
             return output.reshape(rows, HEADS, LATENT).clone()
 
-        off1 = run("off1", 0)
-        on = run("on", 1)
-        off2 = run("off2", 0)
+        static_off = run("static_off", 0) if args.runtime_control else None
+        static_on = run("static_on", 1) if args.runtime_control else None
+        off1 = run("off1", 0, runtime=args.runtime_control)
+        on = run("on", 1, runtime=args.runtime_control)
+        off2 = run("off2", 0, runtime=args.runtime_control)
 
         def errors(actual, reference):
             a, b = actual.float(), reference.float()
@@ -274,6 +305,15 @@ def main():
 
         def same_bytes(a, b):
             return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+        if args.runtime_control:
+            result["runtime_equals_static"] = {
+                "off1": same_bytes(off1, static_off),
+                "on": same_bytes(on, static_on),
+                "off2": same_bytes(off2, static_off),
+            }
+            if not all(result["runtime_equals_static"].values()):
+                raise RuntimeError("File-controlled outputs differ from static outputs")
 
         result["errors"] = {"on_vs_off1": errors(on, off1), "off2_vs_off1": errors(off2, off1)}
         result["per_length"] = {}

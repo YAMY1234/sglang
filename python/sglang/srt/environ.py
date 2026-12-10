@@ -2556,6 +2556,9 @@ class Envs:
     # Experimental Rubin K3.1 prefill attention. Changes softmax numerics;
     # requires a model accuracy run before enabling in production.
     SGLANG_DSA_PREFILL_H8 = EnvBool(False)
+    # Per-prefill-worker runtime crossover, sampled once per model forward.
+    SGLANG_K31_R1210_CTL_FILE = EnvStr("")
+    SGLANG_K31_IDX_R1210 = EnvStr("")
     # DCP decode top-k: the local top-k selects only the merge's candidates and
     # pushes them itself; the merge skips the local top-2048 and also returns the
     # localized rows (dsa/dsa_dcp_sharded.py).

@@ -125,6 +125,10 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.r1210_control import (
+    r1210_h8_enabled,
+    record_r1210_attention,
+)
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -4262,7 +4266,7 @@ class DeepseekSparseAttnBackend(
         sharded_dcp = self.attn_dcp_size > 1
         use_h8 = (
             is_prefill
-            and envs.SGLANG_DSA_PREFILL_H8.get()
+            and r1210_h8_enabled(forward_batch, envs.SGLANG_DSA_PREFILL_H8.get())
             and not use_prims_ts
             and not forward_batch.forward_mode.is_target_verify()
             and not forward_batch.forward_mode.is_draft_extend_v2()
@@ -4463,12 +4467,14 @@ class DeepseekSparseAttnBackend(
             # The fused indexer and both page-table transforms above produce
             # physical token slots, with -1 in the invalid suffix. H8 consumes
             # those slots directly and keeps the served QK scale and raw FP8 V.
-            return sparse_mla_prefill_h8_physical(
+            output = sparse_mla_prefill_h8_physical(
                 q_all,
                 kv_cache.view(-1, self.kv_cache_dim),
                 page_table_1,
                 bmm1_scale,
             ).unsqueeze(1)
+            record_r1210_attention(forward_batch, h8=True)
+            return output
 
         if use_prims_ts:
             return self._forward_prims_ts(
@@ -4551,6 +4557,8 @@ class DeepseekSparseAttnBackend(
             seq_lens=seq_lens,
             **attention_kwargs,
         )
+        if is_prefill:
+            record_r1210_attention(forward_batch, h8=False)
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :]
             if not (

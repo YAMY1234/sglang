@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import MultimodalInputs, ScheduleBatch
     from sglang.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.r1210_control import R1210ForwardState
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
@@ -665,6 +666,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     dllm_prompt_mask: Optional[torch.Tensor] = None
 
     # For extend
+    k31_r1210: Optional[R1210ForwardState] = None
     extend_num_tokens: Optional[int] = None
     extend_seq_lens: Optional[torch.Tensor] = None
     extend_prefix_lens: Optional[torch.Tensor] = None

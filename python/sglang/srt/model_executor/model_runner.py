@@ -443,6 +443,16 @@ class ModelRunner:
         self.attention_chunk_size = model_config.attention_chunk_size
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
         self.forward_pass_id = 0
+        self.r1210_control = None
+        if envs.SGLANG_K31_R1210_CTL_FILE.get() and not is_draft_worker:
+            from sglang.srt.model_executor.r1210_control import R1210Control
+
+            self.r1210_control = R1210Control(
+                envs.SGLANG_K31_R1210_CTL_FILE.get(),
+                get_parallel().pp_rank,
+                envs.SGLANG_DSA_PREFILL_H8.get(),
+                envs.SGLANG_K31_IDX_R1210.get(),
+            )
         self._pending_elastic_scale_update = None
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
@@ -1925,6 +1935,16 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        r1210_control = self.r1210_control
+        if r1210_control is not None and (
+            forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            r1210_control.begin_forward(forward_batch, self.forward_pass_id)
+        else:
+            r1210_control = None
+            forward_batch.k31_r1210 = None
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:
@@ -1977,6 +1997,8 @@ class ModelRunner:
                     split_forward_count,
                 )
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if r1210_control is not None:
+            r1210_control.end_forward()
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
