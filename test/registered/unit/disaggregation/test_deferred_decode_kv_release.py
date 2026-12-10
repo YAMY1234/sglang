@@ -1799,6 +1799,111 @@ class TestLateWriteDecodeContentCheck(CustomTestCase):
         )
         self.assertEqual(len(self.log.lines), 1)
 
+    def test_check_hook_failure_still_releases_the_rooms_due(self):
+        """A raising d_check (the hashing fails) or an allocator without a page
+        free list does not leave resolve_deferred_releases: a room due in the
+        same call is still reduced and released."""
+        for case in ("hashing_fails", "no_free_list"):
+            with self.subTest(case=case):
+                self.log.lines.clear()
+                self._queue(quarantine=False)
+                self._hold(room=630, slot=1, num_tokens=2 * PAGE)
+                self._resolve_at(100.5)  # timeout arm: released, checked at 120
+                self._hold(room=631, slot=2, num_tokens=PAGE, injected=False, at=120.0)
+                if case == "hashing_fails":
+                    fail = patch.object(
+                        DecodeTransferQueue,
+                        "_late_write_hashes",
+                        side_effect=RuntimeError("hashing failed"),
+                    )
+                else:
+                    fail = patch.object(
+                        self.alloc, "get_all_free_pages", return_value=None
+                    )
+                with (
+                    fail,
+                    patch.object(
+                        decode_mod,
+                        "all_reduce_flags",
+                        wraps=decode_mod.all_reduce_flags,
+                    ) as reduce,
+                ):
+                    self._resolve_at(121.0)  # 630's check is due, 631 times out
+                reduce.assert_called_once()
+                self.assertEqual(reduce.call_args.kwargs["flags"], [True])
+                self.assertEqual(self.released, ["630", "631"])
+                self.assertEqual(self.q._late_write_rooms, {})
+                self.assertEqual(
+                    self.log.lines[1:],
+                    (
+                        ["check hook failed"]
+                        if case == "hashing_fails"
+                        else [
+                            "d_check room=630 arm=timeout changed_while_held=na "
+                            "free=na since_abort=21.00"
+                        ]
+                    ),
+                )
+
+    def test_snapshot_hook_failure_keeps_the_rooms_flag(self):
+        """The room whose snapshot failed still adds its (not ready) flag, so a
+        ready room after it in the same call is paired with its own flag."""
+        self._queue(quarantine=True)
+        self._hold(room=623, slot=1, num_tokens=2 * PAGE)
+        _, generation = self._hold(room=624, slot=2, num_tokens=PAGE)
+        self.mgr.note_abort_ack(624, 0, generation)
+        with (
+            patch.object(
+                DecodeTransferQueue,
+                "_late_write_snapshot",
+                side_effect=RuntimeError("hashing failed"),
+            ),
+            patch.object(
+                decode_mod, "all_reduce_flags", wraps=decode_mod.all_reduce_flags
+            ) as reduce,
+        ):
+            self._resolve_at(100.5)  # 623 quarantined (snapshot fails), 624 drained
+        self.assertEqual(reduce.call_args.kwargs["flags"], [False, True])
+        self.assertEqual(self.released, ["624"])
+        self.assertEqual(self.q._quarantined_rooms, {623})
+        self.assertEqual(
+            [entry[0].req.bootstrap_room for entry in self.q._deferred_releases.items()],
+            [623],
+        )
+        self.assertEqual(self.log.lines, ["snapshot hook failed for room 623"])
+
+    def test_release_hook_hashes_the_pages_before_they_are_freed(self):
+        """The release hook reads the room's pages before _do_release frees them:
+        a release that hands the pages to a new owner (other bytes) shows up at
+        d_check, not at d_release."""
+        self._queue(quarantine=True)
+        pages, generation = self._hold(room=625, slot=1, num_tokens=3 * PAGE)
+        release = self.q.scheduler.request_retirer.release
+
+        def release_and_reuse(req, *, checkpoint):
+            release(req, checkpoint=checkpoint)
+            for buffer in self.buffers:
+                for page in pages:
+                    buffer[page * PAGE : (page + 1) * PAGE] = 0x5A
+
+        self.q.scheduler.request_retirer.release = release_and_reuse
+        self._resolve_at(100.5)  # quarantined: d_snapshot
+        self.mgr.note_abort_ack(625, 0, generation)
+        self._resolve_at(115.5)  # nothing written while held
+        self.assertEqual(self.released, ["625"])
+        self.assertEqual(
+            self.log.lines[1:],
+            ["d_release room=625 changed_while_held=0/3 since_abort=15.50"],
+        )
+        self._resolve_at(120.0)
+        self.assertEqual(
+            self.log.lines[2:],
+            [
+                "d_check room=625 arm=quarantine changed_while_held=0/3 free=3 "
+                "changed_free=3/3 reallocated=0 since_abort=20.00"
+            ],
+        )
+
     def _pages_queue(self, quarantine, pages_dir=None, tp_rank=0):
         """_queue with the pages dir switch set (to a new directory by default);
         returns the file the hook appends to."""

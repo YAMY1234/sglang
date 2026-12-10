@@ -3746,6 +3746,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             del self._late_write_rooms[room]
             hashes, _ = self._late_write_hashes(state["pages"])
             free = self.scheduler.token_to_kv_pool_allocator.get_all_free_pages()
+            if free is None:
+                # This allocator keeps no page free list: free / reallocated unknown.
+                logger.warning(
+                    f"SGLANG_TEST_DISAGG_LATE_WRITE d_check room={room} pid={os.getpid()} "
+                    f"arm={state['arm']} changed_while_held={state['held']} "
+                    f"free=na since_abort={now - state['start']:.2f}"
+                )
+                continue
             index = torch.as_tensor(
                 state["pages"], dtype=free.dtype, device=free.device
             )
@@ -3807,7 +3815,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         """Release drained transfers. Device destinations may also time out,
         unless quarantined: then only the drain ack frees them."""
         if self._late_write_rooms:
-            self._late_write_check()
+            # Test-only hook: a failure must not skip the releases below.
+            try:
+                self._late_write_check()
+            except Exception:
+                logger.exception("SGLANG_TEST_DISAGG_LATE_WRITE check hook failed")
         if not self._deferred_releases:
             return
         now = time.monotonic()
