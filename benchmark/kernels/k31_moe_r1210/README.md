@@ -86,10 +86,32 @@ This bench-only adapter leaves `K31PF_F3HO` unset/0 and the served dispatch
 unchanged. It uses the served token quantizer, restores ordinary scheduler
 functions before each F3ho call, and logs the runner source hashes and split.
 Smoke aligns hybrid FC1 rows back to original token/top-k order before the
-byte/scale comparison. The adapter itself has not established a performance
-or correctness result; inspect its GPU smoke records before timing it.
+byte/scale comparison. Inspect the GPU smoke records before timing any new adapter or kernel revision.
+Final BF16 errors must be reported alongside A/A controls even when FC1 is exact.
 
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
 existing `kern-prefill/m3-real/bin/kp_m2.py` snapshot method. No vLLM code is
 used by this benchmark.
+
+`flag_smoke.py` checks the actual existing, default-off `K31PF_F3HO=1`
+startup and the public `a4w4.run` dispatch in one process. It sets the flag
+before import, replays the served table (or tunes when no table is supplied),
+and requires the first eligible public call to engage the runner without a
+fallback. The off comparisons temporarily clear the installed runner after
+initialization; on comparisons restore it. The environment remains enabled.
+This checks the single-layer dispatch and numerical path, not a full model
+boot, pipeline startup or CUDA graph capture.
+
+```bash
+python3 flag_smoke.py --served-tactics-json /results/served-table.json \
+  --capture-dir /path/to/capture-ids --out /results/flag-smoke.jsonl \
+  --reps 3 --isolate-fc2
+```
+
+The optional isolation check keeps one original top-k weight column and zeros
+the other fifteen, covering all sixteen columns. It compares each weighted
+BF16 contribution with A/A and A/B controls, so nonzero-contribution reduction
+order cannot explain any mismatch. It does not inspect the raw FP32 MMA
+accumulator. Isolation failures are reported separately from the normal
+finite/FC1-byte checks; the script does not invent a final-output tolerance.
