@@ -1,6 +1,6 @@
 Idea-board drafts
 
-These are unposted post-schema drafts. The board was unreachable during the campaign; this subtask made no network calls. Each completed post passed the local offline board check before handoff. The public JSON prose uses relative latency changes, generic hardware/shape conditions and public symbols. Local source-log mappings live separately in evidence-map.json.
+These are committed, unposted post-schema drafts. All 12 include committed code attachments and passed the local offline board check. After committing, the parent attempted both `similar` and `post` for every draft; all 24 calls failed with connection refused. No post IDs were created. The public JSON prose uses relative latency changes, generic hardware/shape conditions and public symbols. Local source-log mappings live separately in evidence-map.json.
 
 A positive gain_pct means lower latency. spread_pct is the sum of the baseline and candidate full three-trial ranges, divided by the baseline median. This conservative range is not a confidence interval. No serving throughput or TTFT gain is claimed.
 
@@ -21,7 +21,7 @@ Completed drafts:
 
 All final paired timings and serving smokes are complete. The combined served-entry smoke passed 40 checks.
 
-Code attachment after the parent commit:
+Code attachments from production commit `65dce7d2be`:
 
 - normexact: full kdanorm_norm.py and its public wrapper glue.
 - normapprox: full norm_fastmath.py experimental kernel.
@@ -33,6 +33,6 @@ Code attachment after the parent commit:
 - corenormfusion: full core_norm_candidates.py with its complete epilogue implementation and source transformation.
 - convlaunch: full causal_conv1d_triton.py.
 - situ: full situ_and_mul.cuh and its public wrapper.
-- coreregs: use the supported multi-file framework diff form; the complete baseline core file alone exceeds the 256 KiB code-attachment limit.
+- coreregs: supported multi-file framework diff; the complete baseline core file alone exceeds the 256 KiB code-attachment limit.
 
 All 12 drafts now include code attached from commit 65dce7d2be and pass offline validation. Nine use complete source files. The two bank drafts use the supported multi-file framework diff form because the existing full kernel contains a non-ASCII comment rejected by the board; the core register draft uses a diff because its full baseline exceeds 256 KiB. No production source was changed to work around those format limits. The parent owns the draft commit and normal similar/post steps; this subtask made no network calls.

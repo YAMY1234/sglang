@@ -1,3 +1,3 @@
-All 12 post drafts have committed code attachments and passed offline validation.
+All 12 measured-design posts include code from `65dce7d2be` and pass offline validation. All measurement and serving-smoke checks are complete, including the final 40-check served-entry smoke.
 
-No measurement, serving-smoke, code-attachment or local-validation checks remain pending. The final combined served-entry smoke passed 40 checks. Parent owns the draft commit, duplicate check and posting; this subtask made no network calls. See offline-validation.txt.
+The parent committed the drafts, then attempted `similar` and `post` for every draft. All 24 calls failed with `board: unreachable: [Errno 111] Connection refused`. No post IDs were created; posting and card suggestions remain pending board availability.
