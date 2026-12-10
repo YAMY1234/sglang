@@ -2,9 +2,10 @@
 
 Build only after served ``ensure_tuned`` and workspace allocation. Explicit
 split arms temporarily override K31PF_F3HO_BSMS during serial construction and
-restore it immediately, including on failure. This module does not change
-a4w4 globals, tactic tables, or runtime code. bench.py enables these separate
-arms only with explicit --with-f3ho.
+restore its exact prior value or absence immediately, including on failure.
+The process environment is preserved outside construction. This module does
+not change a4w4 globals, tactic tables, or runtime code. bench.py enables these
+separate arms only with explicit --with-f3ho.
 
 Example integration, after restoring the ordinary ``served`` variant::
 
@@ -164,10 +165,10 @@ def build(weights, topk, maxT, servedworkspace, *, b_sm_count=None, arm_name="f3
     """Build an isolated existing runner after ordinary served tuning.
 
     Requires the served FlashInfer 0.7.2 file hashes and SM107, as checked by
-    f3ho.unsupported_reason. Honors an explicitly supplied K31PF_F3HO_BSMS
-    without changing it; otherwise the original 150-B-SM split is used. An
-    explicit b_sm_count overrides that variable only while the existing
-    constructor runs. Both vendored FC cache keys include max_active_clusters,
+    f3ho.unsupported_reason. With b_sm_count=None, honors an explicitly supplied
+    K31PF_F3HO_BSMS or uses the original 150-B-SM split when it is absent. An
+    explicit b_sm_count temporarily overrides that variable while the existing
+    constructor runs, then restores it. Both vendored FC cache keys include max_active_clusters,
     so runners with different grid budgets have distinct compiled entries.
     Construct and run benchmark arms serially; this is not a concurrent API.
     """

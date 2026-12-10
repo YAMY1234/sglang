@@ -117,6 +117,11 @@ After inspecting these smoke results, use the same options with `--mode time
 Split changes can change final atomic-combine order; exact FC1 packed bytes
 and scales do not establish final-output equivalence.
 
+Split-screen status (2026-12-10): CPU restoration/argument checks passed.
+The three-repetition GPU smoke and timing screen is running; downloaded
+`smoke4`/`time4` evidence has not yet been audited. No winning split or final
+numerical-equivalence claim is established by this documentation.
+
 The full-duty event/NVML window and captured-route loader are adapted from
 the existing `moe4/bench/km4.py` benchmark; FC1 scale unswizzling follows the
 existing `kern-prefill/m3-real/bin/kp_m2.py` snapshot method. No vLLM code is
