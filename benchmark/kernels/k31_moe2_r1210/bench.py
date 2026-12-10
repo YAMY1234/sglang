@@ -422,7 +422,7 @@ def main():
             if name in ("dieloc", "bucket"):
                 continue
             emit(part="backend_tune_start", backend=name, case=case)
-            with autotune(tune_mode=True):
+            with autotune(tune_mode=True, tuning_buckets=(T,)):
                 mod.run(backend_weights[name], x, ids, route_w, output=out)
             torch.cuda.synchronize()
             emit(part="backend_tune_done", backend=name, case=case)
