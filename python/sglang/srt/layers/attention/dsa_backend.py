@@ -4249,7 +4249,7 @@ class DeepseekSparseAttnBackend(
         is_prefill: bool = False,
         use_prims_ts: bool = False,
     ) -> torch.Tensor:
-        """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts."""
+        """Forward with TRT-LLM sparse MLA, Prims-TS, or opt-in Rubin H8 prefill."""
         import flashinfer.decode
 
         metadata = self.forward_metadata
@@ -4260,6 +4260,15 @@ class DeepseekSparseAttnBackend(
         # KV and return a partial for the merge; prefill attends over the
         # gathered KV.
         sharded_dcp = self.attn_dcp_size > 1
+        use_h8 = (
+            is_prefill
+            and envs.SGLANG_DSA_PREFILL_H8.get()
+            and not use_prims_ts
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        if use_h8 and (sharded_dcp or self.dcp_size > 1):
+            raise ValueError("SGLANG_DSA_PREFILL_H8 requires non-DCP prefill")
         dcp_partial = sharded_dcp and (
             not is_prefill or forward_batch.forward_mode.is_target_verify()
         )
@@ -4290,7 +4299,7 @@ class DeepseekSparseAttnBackend(
             # One fused concat-cast into the (head-padded) fp8 q. The pool casts
             # k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q, q_rope, layer.tp_q_head_num, pad_heads=not (use_prims_ts or use_h8)
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -4445,6 +4454,21 @@ class DeepseekSparseAttnBackend(
         bmm1_scale = q_scale * k_scale * layer.scaling
 
         batch_size, num_heads, head_dim = q_all.shape
+
+        if use_h8:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_h8 import (
+                sparse_mla_prefill_h8_physical,
+            )
+
+            # The fused indexer and both page-table transforms above produce
+            # physical token slots, with -1 in the invalid suffix. H8 consumes
+            # those slots directly and keeps the served QK scale and raw FP8 V.
+            return sparse_mla_prefill_h8_physical(
+                q_all,
+                kv_cache.view(-1, self.kv_cache_dim),
+                page_table_1,
+                bmm1_scale,
+            ).unsqueeze(1)
 
         if use_prims_ts:
             return self._forward_prims_ts(

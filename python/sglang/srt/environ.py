@@ -2553,6 +2553,9 @@ class Envs:
     # Prefill TRT-LLM MLA: hand a head slice of the padded output to a layer that
     # opted in (mla_strided_out_ok) instead of copying it with .contiguous().
     SGLANG_DSA_MLA_PREFILL_STRIDED_OUT = EnvBool(True)
+    # Experimental Rubin K3.1 prefill attention. Changes softmax numerics;
+    # requires a model accuracy run before enabling in production.
+    SGLANG_DSA_PREFILL_H8 = EnvBool(False)
     # DCP decode top-k: the local top-k selects only the merge's candidates and
     # pushes them itself; the merge skips the local top-2048 and also returns the
     # localized rows (dsa/dsa_dcp_sharded.py).
