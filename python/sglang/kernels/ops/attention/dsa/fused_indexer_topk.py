@@ -88,7 +88,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False,
         int(serving),
         int(columns),
         int(sample_keys),
-        8,  # isolated N256 four-WG r104; sample/repair remain layout 5
+        15,  # isolated layout7 math112/spec32; layout5 sample/repair unchanged
         cuda_files=[cuh_path or "dsa/fused_indexer_topk.cuh"],
         cuda_wrappers=[
             ("score", "fstk::FusedIndexerTopK::score"),
@@ -112,7 +112,7 @@ def _jit_module(cuh_path: Optional[str] = None, serving: bool = False,
             f"-DFSTK_DG_LEGACY={int(dg_legacy)}",
             f"-DFSTK_SERVING={int(serving)}",
             f"-DFSTK_SERVING_LAYOUT={DEFAULT_LAYOUT}",
-            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}_t{int(sample_keys)}_ps1_b1_n256wg4_r104",
+            f"-Dfstk=fstk_lean_s{int(serving)}_c{int(columns)}_t{int(sample_keys)}_ps1_b1_n256wg4_r112p32",
         ],
         extra_include_paths=[dg_root],
         extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],

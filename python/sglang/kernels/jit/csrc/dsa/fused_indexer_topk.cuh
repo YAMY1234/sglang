@@ -161,10 +161,10 @@ struct LayoutTraits {
   static constexpr uint32_t kNumMathWG = (kBase == 5 or kLayout == 7) ? 4 : 2;
   static constexpr uint32_t kNumMathThreads = kNumMathWG * 128;
   static constexpr uint32_t kNumThreads = kNumSpecializedThreads + kNumMathThreads;
-  // The CTA's 64K registers: specialized warps keep 56, math warps get the rest (multiples of 8).
-  // Layout7 uses the established four-WG budget: 512*104 +128*56 =60,416.
+  // Layout7 redistributes a 96-register/thread CTA pool: 512*112 +128*32 =61,440.
+  // Other layouts retain their established math/specialized register budgets.
   // setmaxnreg borrows within the CTA allocation, not all unused SM registers.
-  static constexpr uint32_t kNumMathRegisters = kNumMathWG == 2 ? 224 : 104;
+  static constexpr uint32_t kNumMathRegisters = kLayout == 7 ? 112 : (kNumMathWG == 2 ? 224 : 104);
 };
 
 // Snake round-robin over the caller's order: round r gives CTA b the entry
@@ -458,7 +458,7 @@ __global__ __launch_bounds__(LayoutTraits<kLayout>::kNumThreads, 1) void fstk_sc
   RingPipeline<kNumKVStagesL> kv_pipeline;
   RingPipeline<kNumTmemStages> tmem_pipeline;
 
-  constexpr uint32_t kNumSpecializedRegisters = 56;
+  constexpr uint32_t kNumSpecializedRegisters = kLayout == 7 ? 32 : 56;
   constexpr uint32_t kNumMathRegisters = Traits::kNumMathRegisters;
 
   cudaGridDependencySynchronize();
