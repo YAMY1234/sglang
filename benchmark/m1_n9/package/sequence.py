@@ -30,6 +30,7 @@ try:
                     state['boots'].append({'name':b['name'],'native':n});save();break
             time.sleep(30)
         else:raise RuntimeError(f"{b['name']} native controller exceeded 75 min; inspect its exact steps; claim kept")
+    subprocess.run([sys.executable,'-I','-B',str(root/'summarize.py'),str(root),'--out',str(root/'READ.json')],check=True)
     save(state='COMPLETED',exit_code=0,controller_exit_code=0,leftover_steps=[])
 except BaseException as e:
     save(state='FAILED',exit_code=1,controller_exit_code=1,error=repr(e))

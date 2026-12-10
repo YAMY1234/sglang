@@ -43,7 +43,7 @@ def prepare(config,grant,out,dry):
     native.write_json(out/'config.json',config)
     native.write_json(out/'grant.json',grant)
     native.write_json(out/'boots.json',boots)
-    for f in ('sequence.py','launch_sequence.sh','native_dry_all.sh'):
+    for f in ('sequence.py','launch_sequence.sh','native_dry_all.sh','summarize.py'):
         shutil.copy2(Path(__file__).resolve().parent/f,out/f)
     manifest={'schema':'m1-n9-package/1','engine_revision':config['package']['revision'],'atrium':config['atrium'],
               'boots':boots,'srun_executed':False,'dry_run':dry,'claim':grant['id'],

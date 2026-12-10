@@ -1,14 +1,16 @@
 """Focused integration tests: real F2 JSON controls and proof-reader refusal."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
 from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[1]
-SRC=Path('/home/yangminl/Documents/Projects/sglang-r1210-m1-n9')
-old=ROOT.parent/'m1-adapter/tests'
+SRC=Path(os.environ.get('M1_SGLANG_SRC','/home/yangminl/Documents/Projects/sglang-r1210-m1-n9'))
+os.environ['M1_SGLANG_SRC']=str(SRC)
+old=ROOT/'tests/support'
 sys.path.insert(0,str(old))
 import desk_f2 as f2
 sys.path.insert(0,str(ROOT/'package'))

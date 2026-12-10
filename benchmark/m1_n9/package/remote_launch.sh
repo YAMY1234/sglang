@@ -73,7 +73,7 @@ assert a['commit'] and len(a['commit']) == 40, 'Atrium served-tree port not gate
 assert pathlib.Path(a['tree_path']+'.commit').read_text().strip()==a['commit'], 'Atrium tree identity differs'
 assert c['functional_gate']['passed'], 'real native P/D functional check has not passed'
 PY_CHECK
-# Exact AK holder entry; same 150 minute ceiling, holder keeps the final 180s.
+# Exact AK holder entry; a 70-minute per-boot ceiling, holder keeps its final 180s.
 setsid nohup python holder-launch.py launch --job "$job" --state "$X/holders/$job" --exp "$exp" --seconds 4200 -- "${allocation_plan[@]}" > allocation-launch.log 2> allocation-launch.err < /dev/null &
 pid=$!
 echo "$pid" > holder-controller.pid

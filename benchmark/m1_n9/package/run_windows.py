@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AK benchmark callback: standard AgentX clients, one engine boot.
 
-The first three arms share one c960 client/profile phase; the fourth uses c1040.
+M1 runs one c960 window per boot; the generic callback can join equal-concurrency arms.
 Control writes are atomic; effective arms are read later from engine counters.
 """
 import argparse

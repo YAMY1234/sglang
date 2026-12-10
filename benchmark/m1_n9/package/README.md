@@ -74,7 +74,9 @@ tokens by completion / effective seconds / 32 serving GPUs; TTFT uses request
 start. Read stage-1 load-forward gaps separately only if the original diagnostic
 contains an unambiguous load label; all-forward CSVs are not a load-only result.
 Report the three B repeats and four A repeats, median/range, and three bracketed
-deltas; an effect within the A repeat spread is tied. There is no vLLM or kernel
+deltas; an effect within the larger A/B repeat spread is tied.
+`summarize.py` writes the seven-boot `READ.json` with
+per-arm median/min/max/spread and the three bracketed differences. There is no vLLM or kernel
 SOL comparison from this functional check.
 
 Accuracy remains non-gating: A1 collects OFF1/OFF2 and B1 ON1/ON2 (900-second

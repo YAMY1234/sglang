@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Archive the lead's gated served-tree commit without modifying its checkout."""
+import argparse,hashlib,json,os
+from pathlib import Path
+import re,shlex,subprocess,sys
+TASK=Path(__file__).resolve().parents[1]
+REPO=Path('/home/yangminl/Documents/Projects/atrium-m1-load-3e0e47d')
+READY=Path('/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/ATRIUM-M1-READY.txt')
+G=Path('/home/yangminl/Documents/Projects/gpu-pool/bin')
+ROOTS={'rhea':'/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op','lhr':'/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op'}
+p=argparse.ArgumentParser();p.add_argument('--commit',required=True);p.add_argument('--cluster',choices=ROOTS,required=True);a=p.parse_args()
+assert re.fullmatch('[0-9a-f]{40}',a.commit)
+text=READY.read_text();section=text.split('Atrium 3e0e47d93c',1)[-1]
+assert a.commit in section and 'pending' not in section.lower(), 'served-tree port not yet gated in handoff'
+subprocess.run(['git','-C',str(REPO),'merge-base','--is-ancestor','3e0e47d93c',a.commit],check=True)
+target=ROOTS[a.cluster]+'/r1210/m1-n9/atrium-tree/'+a.commit
+cmd='mkdir -p '+shlex.quote(str(Path(target).parent))+' && test ! -e '+shlex.quote(target)+' && mkdir '+shlex.quote(target)+' && tar xf - -C '+shlex.quote(target)+" && echo "+shlex.quote(a.commit)+' > '+shlex.quote(target+'.commit')
+argv=[str(G/'gpool-ssh'),'rhea',cmd] if a.cluster=='rhea' else [str(G/'gpool-exec'),'lhr','--timeout','60','--',cmd]
+archive=subprocess.Popen(['git','-C',str(REPO),'archive',a.commit],stdout=subprocess.PIPE)
+if a.cluster=='rhea':
+    sys.path.insert(0,str(TASK/'lander'));import broker
+    rc=broker.run(argv,None,None,stdin=archive.stdout).returncode
+else:rc=subprocess.run(argv,stdin=archive.stdout).returncode
+archive.stdout.close();assert archive.wait()==0 and rc==0, 'archive staging failed; inspect the new task directory'
+receipt=dict(cluster=a.cluster,commit=a.commit,git_tree=subprocess.check_output(['git','-C',str(REPO),'rev-parse',a.commit+'^{tree}'],text=True).strip(),tree_path=target,ready_sha256=hashlib.sha256(text.encode()).hexdigest())
+(TASK/'evidence'/('atrium-stage-'+a.cluster+'.json')).write_text(json.dumps(receipt,indent=2)+'\n')
+print(json.dumps(receipt))
