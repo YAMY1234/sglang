@@ -21,6 +21,7 @@ import dataclasses
 import functools
 import importlib
 import logging
+import os
 import sys
 import tempfile
 import uuid
@@ -448,6 +449,7 @@ class ServerArgs:
         # surface and won't appear on the argparse Namespace. Skip them so the
         # dataclass default applies.
         attrs = [attr.name for attr in record_fields(cls) if hasattr(args, attr.name)]
+        _l73_creator_hicache(args)
         return cls(**{attr: getattr(args, attr) for attr in attrs})
 
     def get_tokenizer_worker_class(self):
@@ -663,6 +665,25 @@ def _declared_default(name: str):
         for field in msgspec.structs.fields(ServerArgs)
         if field.name == name
     )
+
+
+def _l73_creator_hicache(args: argparse.Namespace) -> None:
+    # L73: workers launched with one shared arg list; the node-shared PLE table is charged to the
+    # creator's memory cgroup, so the creator takes a smaller HiCache (and Mamba share) than attachers.
+    gb = os.environ.get("SGLANG_L73_CREATOR_HICACHE_GB")
+    gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or "0"
+    if (
+        not gb
+        or os.environ.get("SGLANG_L73_PLE_SHARED") != "1"
+        or gpu != os.environ.get("SGLANG_L73_PLE_CREATOR_GPU")
+        or not getattr(args, "hicache_size", 0)
+    ):
+        return
+    mamba = os.environ.get("SGLANG_L73_CREATOR_MAMBA_SIZE_GB")
+    if mamba:
+        os.environ["SGLANG_HICACHE_MAMBA_SIZE_GB"] = mamba
+    logger.info("L73 creator HiCache: hicache-size %s -> %s GB, mamba %s GB", args.hicache_size, gb, mamba)
+    args.hicache_size = int(gb)
 
 
 def prepare_server_args(argv: list[str]) -> ServerArgs:
