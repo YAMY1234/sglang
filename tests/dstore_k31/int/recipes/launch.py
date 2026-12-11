@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tarfile
 
@@ -18,6 +19,64 @@ HERE=Path(__file__).resolve().parent
 GPOOL=Path.home()/"Documents/Projects/gpu-pool/bin/gpool"
 EXEC=GPOOL.with_name("gpool-exec")
 IMAGE="/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh"
+TASK_TAG="lead=kimi31pro-atrium-maxtput;task=ds-int"
+SOURCE_TAG="lead=kimi31pro-atrium-maxtput;task=gbrig"
+
+
+def claim_gpu_ids(claim, claim_id, holder, nodes, actual_nodes):
+    """Require this fixed whole-node shape; translate only gpool's documented node-major encoding."""
+    if (claim.get("id") != claim_id or not claim.get("live") or claim.get("closing")
+            or str(claim.get("job")) != holder or claim.get("nnodes") != 4 or claim.get("partial")):
+        raise ValueError("live whole-four-node claim/holder mismatch")
+    if len(actual_nodes) != 4 or set(actual_nodes) != set(nodes):
+        raise ValueError("provided nodes differ from the live claim")
+    ids = claim.get("gpus")
+    # gpool/aba.py permits whole-node claims in local or node-major form. A subset
+    # is never broadened: all four physical IDs on all four nodes must be granted.
+    if ids not in ([0, 1, 2, 3], list(range(16))):
+        raise ValueError("claim must own physical GPUs 0,1,2,3 on all four GB300 nodes")
+    local = ids if len(ids) == 4 else ids[:4]
+    return ",".join(map(str, local))
+
+
+def attributed_aria(source, target):
+    """Copy small launcher inputs into this task; leave the source lane and large mirrors untouched."""
+    source, target = Path(source).resolve(), Path(target).resolve()
+    if target == source or source in target.parents:
+        raise ValueError("task-local ARIA copy must be outside its source lane")
+    workload = Path("workloads/inferencex/gbrig-lhr")
+    patches = {Path("infra/assets/holder/launch.py"): 2, workload / "workload.env": 1}
+    replacements = {}
+    for relative, count in patches.items():
+        original = (source / relative).read_text()
+        if original.count(SOURCE_TAG) != count:
+            raise ValueError(f"ARIA attribution source changed: {relative}, expected {count} exact tags")
+        replacements[relative] = original.replace(SOURCE_TAG, TASK_TAG)
+    trees = [source / "infra", source / workload]
+    size = sum(p.stat().st_size for tree in trees for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
+    if size >= 50 * 1024 * 1024:
+        raise ValueError("task-local launcher inputs exceed the desktop 50 MiB artifact limit")
+    for tree in trees:
+        shutil.copytree(tree, target / tree.relative_to(source), dirs_exist_ok=True,
+                        symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for relative, content in replacements.items():
+        (target / relative).write_text(content)
+    # The run's logs, histories and experiments start here, not through a source-lane symlink.
+    run = target / "runs/gbrig-lhr"
+    run.mkdir(parents=True, exist_ok=True)
+    for name in ("account", "workload", "server", "model-config.json", "limits.env"):
+        src = source / "runs/gbrig-lhr" / name
+        if src.is_file():
+            shutil.copy2(src, run / name)
+    for name in ("src", "recipes"):
+        src = source / "runs/gbrig-lhr" / name
+        dst = run / name
+        if src.exists() and not dst.exists():
+            dst.symlink_to(src, target_is_directory=True)
+    receipt = {"source": str(source), "task_tag": TASK_TAG, "copied_input_bytes": size,
+               "replacements": {str(path): count for path, count in patches.items()}}
+    (target / "dstore-launcher-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    return target
 
 
 def main():
@@ -41,32 +100,39 @@ def main():
         raise ValueError("exactly four distinct claim nodes required, ordered P,P,D,D")
     root=manifest['artifact_root']
     extension=json.loads((args.rendered/'dstore-lhr.yaml').read_text())['extensions'][0]
+    local_gpus="0,1,2,3"  # fixed required shape in plan-only mode; execution derives it from the fresh grant
+    claim=None
+    if args.execute:
+        claim=json.loads(subprocess.check_output([str(GPOOL),"--cluster","lhr","show",args.claim,"--json"],text=True))
+        actual=subprocess.check_output([str(EXEC),"lhr","--timeout","30","--",
+                                       "scontrol show hostnames "+shlex.quote(claim['nodelist'])],text=True).splitlines()
+        local_gpus=claim_gpu_ids(claim,args.claim,args.holder,nodes,actual)
+    task_aria=args.rendered.resolve()/"aria-ds-int"
     native_cmd=["srun",f"--jobid={args.holder}","--overlap","--nodes=1","--ntasks=1","-w",nodes[0],
-                "--comment=lead=kimi31pro-atrium-maxtput;task=ds-int-native-build",
+                f"--comment={TASK_TAG}",
                 "--export=ALL,GPOOL_CLAIM,GPOOL_GPUS,CUDA_VISIBLE_DEVICES",
                 f"--container-image={IMAGE}","--no-container-entrypoint","--no-container-mount-home",
                 f"--container-mounts={root}:{root}","python3","-B",f"{root}/prepare_native.py",
                 "--artifact-root",root]
-    remote_build="env "+shlex.join([f"GPOOL_CLAIM={args.claim}","GPOOL_GPUS=0,1,2,3","CUDA_VISIBLE_DEVICES=0,1,2,3"])+" "+shlex.join(native_cmd)
-    submit=["bash",str(args.aria_root.resolve()/"infra/submit.sh"),"gbrig-lhr",
+    remote_build="env "+shlex.join([f"GPOOL_CLAIM={args.claim}",f"GPOOL_GPUS={local_gpus}",
+                                     f"CUDA_VISIBLE_DEVICES={local_gpus}","OMP_NUM_THREADS=4"])+" "+shlex.join(native_cmd)
+    submit=["bash",str(task_aria/"infra/submit.sh"),"gbrig-lhr",
             str((args.rendered/"dstore-lhr.yaml").resolve()),args.name,"--claim",args.claim,
             "--nodelist",args.nodes,"--overlay",str(patch.resolve()),
             "--expect","ds-int; own-host D-store PASS mechanism; no injected failures; not y"]
     env={**os.environ,"OMP_NUM_THREADS":"4","ARIA_ITER_WARM":"1","ARIA_ITER_RECORD":"0",
          "ARIA_ITER_WARMUP_PER_LANE":"1","ARIA_AB_DURATION":"600","ARIA_OVERLAY_NODE_LOCAL":"1",
-         "GPOOL_GPUS":"0,1,2,3"}
+         "GPOOL_GPUS":local_gpus,"ARIA_ROOT":str(task_aria),"WORKLOAD":"inferencex/gbrig-lhr",
+         "GBRIG_STRICT_BUDGET":"1"}
     print(json.dumps({"execute":args.execute,"atrium":manifest['atrium_commit'],
                       "sglang":manifest['sglang_commit'],"artifact_root":root,
-                      "native_build":remote_build,"submit":submit},indent=2),flush=True)
+                      "native_build":remote_build,"submit":submit,"task_tag":TASK_TAG,
+                      "aria_source":str(args.aria_root.resolve()),"task_local_aria":str(task_aria),
+                      "claim_gpu_ids":None if claim is None else claim['gpus'],
+                      "node_local_gpu_ids":local_gpus},indent=2),flush=True)
     if not args.execute:
         return
-    claim=json.loads(subprocess.check_output([str(GPOOL),"--cluster","lhr","show",args.claim,"--json"],text=True))
-    if not claim.get('live') or claim.get('closing') or str(claim.get('job'))!=args.holder or claim.get('nnodes')!=4:
-        raise ValueError("live four-node claim/holder mismatch")
-    actual=subprocess.check_output([str(EXEC),"lhr","--timeout","30","--",
-                                   "scontrol show hostnames "+shlex.quote(claim['nodelist'])],text=True).splitlines()
-    if set(actual)!=set(nodes):
-        raise ValueError("provided nodes differ from the live claim")
+    attributed_aria(args.aria_root,task_aria)
     repo=Path(manifest['atrium_repository'])
     source=subprocess.check_output(["git","-C",str(repo),"archive","--format=tar","--prefix=tree/",
                                     manifest['atrium_commit'],"atrium","standalone/dcp_gather","pyproject.toml"])
