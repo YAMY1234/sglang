@@ -1,0 +1,21 @@
+{
+  "classification": "CPU-only dry-render checks",
+  "policy": [
+    {
+      "role": "prefill",
+      "prefill_start": "PASS",
+      "prefill_complete_refusal": "--disaggregation-decode-allocation-policy prefill_complete does not yet support pipeline or attention context parallelism",
+      "source": "63be4242235d8d54a4d2a79ba3b33f38b7f3447a:python/sglang/srt/arg_groups/pd_disaggregation_hook.py:201-280"
+    },
+    {
+      "role": "decode",
+      "prefill_start": "PASS",
+      "prefill_complete_refusal": "--disaggregation-decode-allocation-policy prefill_complete does not yet support pipeline or attention context parallelism, attention tensor parallelism greater than one",
+      "source": "63be4242235d8d54a4d2a79ba3b33f38b7f3447a:python/sglang/srt/arg_groups/pd_disaggregation_hook.py:201-280"
+    }
+  ],
+  "recipe_invariants": "PASS",
+  "cluster_contact": false,
+  "gpu_execution": false,
+  "runtime_or_performance_claim": false
+}

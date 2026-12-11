@@ -1,0 +1,140 @@
+{
+  "ranks": {
+    "synthetic.gen.0": [
+      {
+        "time": 1.0,
+        "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.log:2",
+        "rank": {
+          "claims": 2,
+          "gen_dones": 1,
+          "gen_lost": 0,
+          "landed_ok": 0,
+          "landed_failed": 0,
+          "plan_hit": 0,
+          "plan_miss": 0,
+          "plan_hit_pages": 0
+        },
+        "keeper": {
+          "held_pages": 3,
+          "holds": 0,
+          "adopted": 1,
+          "declined": 0,
+          "dropped_pages": 0,
+          "apply_calls": 1,
+          "apply_us_sum": 20,
+          "apply_us_max": 20,
+          "free_calls": 0,
+          "free_us_sum": 0,
+          "free_us_max": 0,
+          "received_retracted": 0
+        },
+        "mover": null
+      }
+    ]
+  },
+  "native_decode_series": {
+    "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.log:DP0/TP0": [
+      {
+        "time": 1.0,
+        "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.log:1",
+        "reserved_pages": null,
+        "preallocated_usage_rounded": 0.25,
+        "prealloc_requests": 4,
+        "transfer_requests": 2,
+        "running_requests": 2,
+        "retracted_requests": 0,
+        "queue_requests": null
+      }
+    ]
+  },
+  "dreq_landed": [],
+  "warnings": [],
+  "keeper_round_p99_us": null,
+  "native_landing_count": null,
+  "notes": [
+    "apply sum/max cover order handling, not complete Keeper.round; they cannot yield p99",
+    "dreq landed is emitted with CLAIM send, not an independent native-landing receipt",
+    "rounded pre-allocated usage is not exact reserved pages; no percent-to-pages conversion"
+  ],
+  "window": {
+    "start": "1970-01-01T00:00:00Z",
+    "end": "1970-01-01T00:00:02Z",
+    "rule": "[start,end)"
+  },
+  "service": [],
+  "diagnostic": {
+    "keeper": {
+      "SYNTHETIC:1:synthetic-member0": {
+        "n": 1,
+        "median": 100,
+        "min": 100,
+        "max": 100,
+        "spread": 0,
+        "p99_us": 100,
+        "samples": [
+          {
+            "us": 100,
+            "time": 1.0,
+            "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.trace.json:traceEvents[0]",
+            "keeper": {
+              "received": 2,
+              "adopted": 1,
+              "held_pages": 3
+            }
+          }
+        ]
+      }
+    },
+    "reserved_pages_over_time": {
+      "SYNTHETIC:1:synthetic-member0": [
+        {
+          "time": 1.0,
+          "reserved_pages": 3,
+          "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.trace.json:traceEvents[1]",
+          "rank": "synthetic-member0",
+          "allocator_page_tokens": 256,
+          "full_private_tokens": 768,
+          "transfer_requests": 2,
+          "pending_prealloc_requests": 4
+        }
+      ]
+    },
+    "native_landing_counts": {
+      "SYNTHETIC:1:synthetic-member0": 2
+    },
+    "receipts": [
+      {
+        "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.trace.json",
+        "metadata": {
+          "host": "SYNTHETIC",
+          "complete": true,
+          "dropped": 0,
+          "stream_id": "fixture.1",
+          "chunk_index": 0,
+          "final": true,
+          "diagnostic_only": true
+        }
+      }
+    ],
+    "native_landing_events": [
+      {
+        "rank": "SYNTHETIC:1:synthetic-member0",
+        "requests": 2,
+        "rids": [
+          "fixture-r1",
+          "fixture-r2"
+        ],
+        "time": 1.0,
+        "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/harness/fixtures/synthetic.trace.json:traceEvents[2]"
+      }
+    ],
+    "rank_identity": {},
+    "all_expected_members_and_window_covered": null,
+    "label": "instrumented diagnostic only; excluded from no-read TPOT timing arms"
+  },
+  "members": {},
+  "T2_pass": null,
+  "T4_some_exact_page_samples_available": true,
+  "T4_full_test_pass": null,
+  "scheduler_no_new_gpu_sync": null
+}

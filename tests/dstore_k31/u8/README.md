@@ -1,4 +1,24 @@
-# Fixed-S bridge probes
+# Unit U8: fixed-S D-store integration evidence
+
+Base: `63be4242235d8d54a4d2a79ba3b33f38b7f3447a`. This directory contains desk-only audit, recipes, probes and mechanism readers. **No production SGLang patch or completed asynchronous retry is supplied.** Q7 reservation/drain selection remains open; full per-request HOLD/PASS continuation is incomplete engineering work. No GPU or serving measurements were taken.
+
+- [Hook/result/cost matrix](audit/hook-audit.md) and [PP/DCP retry evidence](audit/bridge-patch-notes.md).
+- [Dry GB300 recipe](recipes/README.md), retaining P PP8 and D TP8/attention-DP2/DCP4; unresolved bindings prevent launch.
+- [T2/T4 harness and exact future commands](harness/README.md), including whole-keeper diagnostics and separate no-read A/B/A comparisons.
+- `hook_tests/test_fixed_s_contract.py`: actual registry/signature/deficit/tail-release CPU fixtures.
+
+From the SGLang checkout:
+
+```sh
+OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B tests/dstore_k31/u8/test_bridge.py
+OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B tests/dstore_k31/u8/hook_tests/test_fixed_s_contract.py
+OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B tests/dstore_k31/u8/harness/test_harness.py
+OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B tests/dstore_k31/u8/recipes/render.py --sglang-repo . --out /tmp/u8-recipe-replay
+```
+
+Subdirectory READMEs use the original task working directory for commands. The gbrig planner is an explicitly external dependency; recipe rendering and CPU fixtures are otherwise self-contained given this Git object store and existing PyYAML. Synthetic fixture values are not workload measurements. `T2_pass`, `T4_full_test_pass` and promotion verdicts stay unknown without complete integration evidence.
+
+## Fixed-S bridge probes
 
 Run from the unit directory (no torch import, GPU or dependency install):
 
