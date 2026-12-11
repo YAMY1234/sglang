@@ -74,6 +74,7 @@ def bind(atrium, sglang, out):
         "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_P_HOST_GIB": "16"})
     recipe["roles"]["decode"]["env"].update({
         "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_HOST_GIB": "16",
+        "ATRIUM_DSTORE_SELECTED_CUSTODY": "1",
         "SGLANG_KDA_SNAPSHOT_CAPACITY": "16"})
     directory = next(x for x in recipe["services"] if x["name"] == "atrium-directory")
     argv = directory["command"]

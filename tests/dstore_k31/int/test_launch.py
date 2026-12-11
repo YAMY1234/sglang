@@ -165,6 +165,8 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     assert prefill["env"]["ATRIUM_DSTORE_P_HOST_GIB"] == "16"
     assert prefill["env"]["ATRIUM_SGL_ARENA_GIB"] == "0"
     assert "ATRIUM_DSTORE_P_HOST_GIB" not in recipe["roles"]["decode"]["env"]
+    assert recipe["roles"]["decode"]["env"]["ATRIUM_DSTORE_SELECTED_CUSTODY"] == "1"
+    assert "ATRIUM_DSTORE_SELECTED_CUSTODY" not in prefill["env"]
     assert command[command.index("--expect") + 1] == "16"  # partitions use existing P rank membership
     budgets = contract["mechanism_budgets"]
     ranks_per_node = prefill["gpus"] // prefill["nodes"]
