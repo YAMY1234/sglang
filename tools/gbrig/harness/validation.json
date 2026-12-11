@@ -1,0 +1,21 @@
+{
+  "srun_wrapper": "PASS: exact claim, tags, full GPU list, preserved production env, node restriction; fake srun only",
+  "holder_cancel_refusal": "PASS: bare holder rejected before subprocess",
+  "metrics_fixture": "PASS: official JSON values, total/measured failures, warmup excluded, PP duplication excluded, decode mean",
+  "absent_metrics": "PASS: absent evidence remains null",
+  "syntax": "PASS: AST for launcher, reader, holder; submit.sh bash -n separately passed",
+  "classification": "Offline synthetic verification, no GPU execution, no measured performance numbers",
+  "official_cache_separation": "PASS: official server aggregate cache field is distinct from missing prefill-window metric",
+  "deadline_budget": "Code check: holder end minus420s, reserves300s claim margin and120s cleanup",
+  "aba_budget_preflight": "PASS: fake119-minute claim refused for225-minute three-arm envelope before node query or submission; noGPUcalls",
+  "zero_failure_proof": "Requires positive successful profiling request count plus explicit zero error count; absent counts remain null",
+  "fractional_deadline_fix": "PASS: old capped-budget rejection reproduced; one rounded-down clock read plus10s submission slack admits capped duration while retaining>420s margin; noSlurm/GPUcalls",
+  "actual_group_gpu_numbering": "PASS: actual410ff9e9 show hasglobal0..15; accepted as4 wholeGB300 nodes with localCUDA0..3, then correctlyrefuses225minutebudget",
+  "native_layout_keys": "PASS: attn-dp-size,dcp-size,dcp-comm-backend modifications alter frozen contract",
+  "official_timezone": "PASS: captured-0800 mapsUTC05:00window tolocal21:00 logs; absent timezone leaveswindowmetricsnull",
+  "excerpted_logs": "PASS: any ARIA worker-log excerpt makes cache/batch metrics null; full remote reader executes before slim fetch",
+  "spool_jit_task_isolation": "PASS: cross-job spool retention invocation and stale-stage sweep removed; own-stage cleanup retained; bash -n passes",
+  "bundle_reconstruction": "PASS: prepare_local.py rebuilt fresh isolated ARIA, verified four patched files, and reproduced exact runtime overlay SHA256; no remote work",
+  "generator_reproduction": "PASS: bundle make_native.py reproduced both LHR recipe files byte-for-byte",
+  "bundle_dry_run": "PASS: bundled launcher native/native/native wrote three arms, same nodes/window; task harness/dryrun-bundle-final/plan.json; no remote work"
+}

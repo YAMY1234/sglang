@@ -1,0 +1,50 @@
+[
+  {
+    "arm": "native-a1",
+    "rc": 0,
+    "elapsed_s": 9.65,
+    "argv": [
+      "bash",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+      "gbrig-lhr",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/dryrun-native-both-budget/native-a1.yaml",
+      "gbrig-aba-check-a1",
+      "--overlay",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/package/engine-0ea17cb424.patch",
+      "--check"
+    ],
+    "classification": "production ARIA renderer and srtctl dry-run only; no claim or GPU execution"
+  },
+  {
+    "arm": "atrium-b",
+    "rc": 0,
+    "elapsed_s": 7.02,
+    "argv": [
+      "bash",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+      "gbrig-lhr",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/dryrun-native-both-budget/atrium-b.yaml",
+      "gbrig-aba-check-b",
+      "--overlay",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/package/engine-0ea17cb424.patch",
+      "--check"
+    ],
+    "classification": "production ARIA renderer and srtctl dry-run only; no claim or GPU execution"
+  },
+  {
+    "arm": "native-a2",
+    "rc": 0,
+    "elapsed_s": 6.76,
+    "argv": [
+      "bash",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+      "gbrig-lhr",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/dryrun-native-both-budget/native-a2.yaml",
+      "gbrig-aba-check-a2",
+      "--overlay",
+      "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/package/engine-0ea17cb424.patch",
+      "--check"
+    ],
+    "classification": "production ARIA renderer and srtctl dry-run only; no claim or GPU execution"
+  }
+]

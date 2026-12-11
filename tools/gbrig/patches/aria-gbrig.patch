@@ -1,0 +1,262 @@
+--- a/infra/submit.sh
++++ b/infra/submit.sh
+@@ -227,6 +227,7 @@
+ ws=$1 exp=$2 cap=$3 check=$4 mode=$5 rundir=$6 url=$7 h12=$8 engine=$9 ncap=${10} nodes=${11} ncre=${12} dep=${13} nl=${14}
+ racks=${15} share=${16}  # share: the workload's R42 share (env.sh share_spec, share_guard)
+ allocation=${18:-}
++gbrig_claim=${19:-} gbrig_gpus=${20:-} gbrig_strict_budget=${21:-}
+ nowalk=${17}  # 1: the login node takes no directory walk (env.sh no_walk_cluster; the benchmark's script copies by path)
+ cd "$exp"
+ exec 9> submit.lock; flock -w 60 9 || { echo "another submission of $exp is running"; exit 6; }
+@@ -402,7 +403,8 @@
+   # Native plan already includes all benchmark and image overrides. No sbatch/cap admission here:
+   # the pool owner already owns these allocated nodes, and one grant serializes their ports.
+   export WS="$ws"
+-  nohup python holder-launch.py launch --job "$allocation" --state "$ws/holders/$allocation" --exp "$exp" --seconds "$iteration_seconds" -- "${allocation_plan[@]}" > allocation-launch.log 2>&1 < /dev/null 9>&- &
++  gbrig_budget_args=(); [[ "$gbrig_strict_budget" != 1 ]] || gbrig_budget_args+=(--strict-budget)
++  nohup python holder-launch.py launch --job "$allocation" --claim "$gbrig_claim" --gpus "$gbrig_gpus" "${gbrig_budget_args[@]}" --state "$ws/holders/$allocation" --exp "$exp" --seconds "$iteration_seconds" -- "${allocation_plan[@]}" > allocation-launch.log 2>&1 < /dev/null 9>&- &
+   for ((i=0; i<60; i++)); do
+     [ ! -f iteration.json ] || job=$(python -c 'import json; print(json.load(open("iteration.json")).get("job_id", ""))')
+     [ -z "${job:-}" ] || break
+@@ -489,7 +491,7 @@
+ # One connection: the uploads, then the cluster script (env.sh remote_bundle)
+ rc=0; out=$(remote_bundle "$exp" "$remote" "recipe.yaml point.env ${patch:+overlay.patch} $uploads" "$WS" "$remote" "${MAX_JOBS:-}" \
+   "$check" "$mode" "$WS/runs/$(basename "$RUN_DIR")" "${SOURCE%@*}" "$(cut -c1-12 "$INFRA/HARNESS")" "$ENGINE" \
+-  "${MAX_RUN_NODES:-}" "$nodes" "${NODE_CAP_COMMENT_RE:-}" "$dep" "$nl" "$racks" "$share" "$nowalk" "$allocation" <<< "$cluster_script" 2>&1) || rc=$?
++  "${MAX_RUN_NODES:-}" "$nodes" "${NODE_CAP_COMMENT_RE:-}" "$dep" "$nl" "$racks" "$share" "$nowalk" "$allocation" "$claim_id" "${GPOOL_GPUS:-}" "${GBRIG_STRICT_BUDGET:-}" <<< "$cluster_script" 2>&1) || rc=$?
+ inventory <<< "$out"
+ ((rc == 0)) || {
+   exit_if_logged_out "$out" >&2; echo "$out" | tail -40 >&2
+--- a/infra/assets/holder/launch.py
++++ b/infra/assets/holder/launch.py
+@@ -15,6 +15,18 @@
+ import time
+ 
+ LINKS_MARK = '(: aria-container-store-links;'  # infra/host.py's stage-0 pyxis links (container_store disk)
++STEP_LEDGER = None
++
++
++def recorded_cancel(step, sig):
++    """Record the exact owned numeric step before signaling it; never a holder."""
++    if STEP_LEDGER is None or not re.fullmatch(r'[1-9][0-9]*\.[0-9]+', step):
++        raise ValueError('refuse cancellation without an exact step and task ledger')
++    with STEP_LEDGER.open('a') as f:
++        f.write(json.dumps({'step_id': step, 'signal': sig, 'at': time.time()}) + '\n')
++        f.flush()
++        os.fsync(f.fileno())
++    subprocess.run(['scancel', '--signal=' + sig, '--full', step], check=True, timeout=30)
+ 
+ 
+ def run(argv):
+@@ -62,7 +74,7 @@
+ def stop_steps(job, prefix, sig):
+     steps = own_steps(job, prefix)
+     for step in steps:
+-        subprocess.run(['scancel', '--signal=' + sig, '--full', step], check=True, timeout=30)
++        recorded_cancel(step, sig)
+     return steps
+ 
+ 
+@@ -89,7 +101,7 @@
+         if not mine():
+             return []
+         for sid in mine():
+-            subprocess.run(['scancel', '--signal=' + sig, '--full', sid], check=True, timeout=30)
++            recorded_cancel(sid, sig)
+         deadline = time.monotonic() + 15
+         while mine() and time.monotonic() < deadline:
+             time.sleep(1)
+@@ -135,17 +147,32 @@
+ 
+ 
+ SRUN_PIN = r"""#!/bin/bash
+-# A step in a claim larger than its layout: a nested srun that asks for every selected node by count only (--nodes=N, no
+-# nodelist) runs on the selected nodes; Slurm would take any N nodes of the holder (Hecate 11-20: the NIC preflight landed
+-# on two idle nodes of an 11-node claim and failed the 9-node iteration). Every other srun passes through unchanged.
+-named=0 want= prev=
++# gbrig: preserve production srun payloads; attach this exact claim and task to every step.
++set -eu
++named=0 skip=0 exports=ALL
++args=()
+ for a in "$@"; do
+-  case $prev in -N|--nodes) want=$a ;; esac
+-  case $a in --nodes=*) want=${a#--nodes=} ;; -N?*) want=${a#-N} ;; -w|-w?*|--nodelist|--nodelist=*|-F|-F?*|--nodefile|--nodefile=*) named=1 ;; esac
+-  prev=$a
++  if [ "$skip" = export ]; then exports=$a; skip=0; continue; fi
++  if [ "$skip" = 1 ]; then skip=0; continue; fi
++  case $a in
++    --export) skip=export; continue ;;
++    --export=*) exports=${a#--export=}; continue ;;
++    --jobid|--job-id|--comment) skip=1; continue ;;
++    --jobid=*|--job-id=*|--comment=*) continue ;;
++    -w|-w?*|--nodelist|--nodelist=*|-F|-F?*|--nodefile|--nodefile=*) named=1 ;;
++  esac
++  args+=("$a")
+ done
+-[ $named = 0 ] && [ "$want" = "$ARIA_CLAIM_NNODES" ] && exec "$ARIA_REAL_SRUN" --nodelist="$ARIA_CLAIM_NODELIST" "$@"
+-exec "$ARIA_REAL_SRUN" "$@"
++pin=()
++[ "$named" = 1 ] || pin+=(--nodelist="$ARIA_CLAIM_NODELIST")
++export CUDA_VISIBLE_DEVICES="$GPOOL_GPUS"
++# Keep production per-step variable assignments; GPU list values travel by name
++# because Slurm splits literal comma-containing --export values.
++case $exports in ALL|NONE|NIL) exports=ALL ;; ALL,*) ;; *) exports=ALL,$exports ;; esac
++exec "$ARIA_REAL_SRUN" --jobid="$GPOOL_HOLDER_JOB" --overlap \
++  --comment='lead=kimi31pro-atrium-maxtput;task=gbrig' \
++  --export="$exports,GPOOL_CLAIM=$GPOOL_CLAIM,GPOOL_GPUS,CUDA_VISIBLE_DEVICES" \
++  "${pin[@]}" "${args[@]}"
+ """
+ 
+ 
+@@ -162,9 +189,7 @@
+ 
+ 
+ def srun_pin(exp, nodes, holder_nodes):
+-    """Wrapper lines that put the selected-node srun pin first on PATH; none when the iteration takes the whole holder."""
+-    if len(nodes) >= len(holder_nodes):
+-        return ''
++    """Every production nested step gets gbrig's exact claim, tags and node constraint."""
+     pin = exp / 'claim-bin' / 'srun'
+     pin.parent.mkdir(exist_ok=True)
+     pin.write_text(SRUN_PIN)
+@@ -174,7 +199,18 @@
+ 
+ 
+ def launch(args):
++    global STEP_LEDGER
+     os.umask(0o077)
++    if not re.fullmatch(r'[A-Za-z0-9_.-]+', args.claim) or args.gpus != '0,1,2,3':
++        raise ValueError('gbrig needs an explicit whole-node GB300 claim and --gpus 0,1,2,3')
++    # Commas delimit Slurm --export entries; import the two complete GPU values by name.
++    os.environ.update(GPOOL_CLAIM=args.claim, GPOOL_GPUS=args.gpus,
++                      GPOOL_HOLDER_JOB=args.job, CUDA_VISIBLE_DEVICES=args.gpus)
++    # Arm-specific Atrium variables must come from that arm's explicit recipe.
++    # Login-shell leftovers must not silently activate Atrium on the native arm.
++    for key in list(os.environ):
++        if key.startswith('ATRIUM_'):
++            del os.environ[key]
+     state = Path(args.state).resolve()
+     if state != Path(os.environ['WS']).resolve() / 'holders' / args.job:
+         raise ValueError('grant must use workspace authoritative holders/JOB path')
+@@ -197,6 +233,7 @@
+                 raise ValueError('RAW node receipt drift: ' + node)
+         (state / 'activity').touch()
+         exp = Path(args.exp).resolve()
++        STEP_LEDGER = exp / 'gbrig-steps.jsonl'
+         status = exp / 'iteration.json'
+         if status.exists():
+             raise ValueError('iteration name already used; choose a new experiment')
+@@ -247,9 +284,8 @@
+         # iteration launched from anywhere else on these nodes is left alone and refused; other nodes are not looked at.
+         mine = [l.split()[0] for l in (state / 'prefixes').read_text().splitlines() if l.split()[0] != prefix] if (state / 'prefixes').exists() else []
+         stopped_prior = [sid for sid, name in live_steps(args.job, nodes) if any(name.startswith(p) for p in mine)]
+-        survivors = stop_prior(args.job, mine, nodes) if stopped_prior else []
+-        if survivors:
+-            raise ValueError('earlier iteration steps of this workspace survive TERM and KILL: ' + ' '.join(survivors))
++        if stopped_prior:
++            raise ValueError('prior iteration still has live steps; inspect its own recorded IDs: ' + ' '.join(stopped_prior))
+         foreign = [sid + ' ' + name for sid, name in live_steps(args.job, nodes)
+                    if not any(name.startswith(p) for p in mine) and (not gpool or name.startswith('aria-'))]  # not the pool's own
+         if foreign:
+@@ -264,12 +300,19 @@
+             raise ValueError('holder contains a recipe excluded node')
+         seconds = args.seconds
+         end = int(run(['date', '-d', row['EndTime'], '+%s']))
+-        room = end - int(time.time()) - 180  # 120 s cleanup plus a minute of slack for the launch itself
++        # gpool can end the claim five minutes before the holder. Finish the
++        # iteration and its 120-second cleanup before that claim deadline.
++        # Round the remaining duration down once, with ten seconds for the
++        # controller submission below. Re-reading a fractional clock after
++        # capping seconds to room used to reject the just-capped duration.
++        room = int(end - time.time()) - 430
++        if args.strict_budget and seconds > room:
++            raise ValueError('gbrig ABA strict budget refuses truncation: requested %ds, safe claim room %ds' % (seconds, room))
+         if gpool and seconds > room >= 1200:  # a claim ends with its holder: the iteration takes what is left of it
+             print('iteration cut from %d s to %d s: the claim ends with its holder at %s' % (seconds, room, row['EndTime']), file=sys.stderr)
+             seconds = room
+-        if seconds <= 0 or time.time() + seconds + 120 > end:
+-            raise ValueError('iteration plus 120s cleanup exceeds native holder EndTime')
++        if seconds <= 0 or seconds > room:
++            raise ValueError('iteration plus 120s cleanup exceeds holder EndTime minus 300s claim margin')
+         meta = dict(holder_job_id=args.job, holder=row, holder_nodes=holder_nodes, nodes=nodes,
+                     idle_nodes=[n for n in holder_nodes if n not in nodes],
+                     idle_gpus=(len(holder_nodes) - len(nodes)) * int((resolved.get('resources') or {}).get('gpus_per_node') or 0),
+@@ -291,12 +334,16 @@
+             'SLURM_ACCOUNT': row.get('Account', ''),  # sites whose srun cli_filter demands -A (LHR) for nested steps
+             'ARIA_ITERATION_END_TIME': str(int(time.time()) + seconds),
+             'SLURM_EXPORT_ENV': 'ALL',
++            'GPOOL_CLAIM': args.claim, 'GPOOL_GPUS': args.gpus,
++            'GPOOL_HOLDER_JOB': args.job, 'CUDA_VISIBLE_DEVICES': args.gpus,
+         }.items()) + '\n' + srun_pin(exp, nodes, holder_nodes) + cpu_prelude(prefix, nodes, cpus_per_node(row)) + links_prelude(prefix, nodes, resolved) + '/usr/bin/python3 ' + shlex.quote(str(Path(__file__).resolve())) + ' entered ' + shlex.quote(str(status)) + '\nexport SRTCTL_ITERATION_OUTPUT_ID=\"$SLURM_JOB_ID.$SLURM_STEP_ID\"\nexec bash ' + shlex.quote(str(script)) + '\n')
+         log = (exp / 'iteration.out').open('x')
+         # No --cpus-per-task: a step without one has the whole node, and so have the steps nested in it (one that sets it
+         # gets exactly that many CPUs and hands SLURM_CPUS_PER_TASK / SLURM_TRES_PER_TASK to every nested step)
+         argv = ['srun', '--jobid', args.job, *(['--account=' + row['Account']] if row.get('Account') else []), '--overlap',
+-                '--cpu-bind=none', '--export=ALL', '--nodes=1', '--ntasks=1', '--nodelist=' + nodes[0], '--job-name=' + prefix + 'controller', 'bash', str(wrapper)]
++                '--cpu-bind=none', '--comment=lead=kimi31pro-atrium-maxtput;task=gbrig',
++                '--export=ALL,GPOOL_CLAIM=' + args.claim + ',GPOOL_GPUS,CUDA_VISIBLE_DEVICES',
++                '--nodes=1', '--ntasks=1', '--nodelist=' + nodes[0], '--job-name=' + prefix + 'controller', 'bash', str(wrapper)]
+         child = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+         log.close()
+         rc = 1
+@@ -313,7 +360,7 @@
+                     fields = dict(re.findall(r'(?:^|\s)(StepId|Name|State)=(\S+)', line))
+                     sid = fields.get('StepId', '')
+                     if fields.get('Name') == prefix + 'controller' and re.fullmatch(re.escape(args.job) + r'\.\d+', sid):
+-                        subprocess.run(['scancel', '--signal=TERM', '--full', sid], check=True, timeout=30)
++                        recorded_cancel(sid, 'TERM')
+         old_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+         signal.signal(signal.SIGTERM, terminate)
+         signal.signal(signal.SIGINT, terminate)
+@@ -397,8 +444,10 @@
+ 
+ 
+ def stop(args):
++    global STEP_LEDGER
+     native(args.job, claim=True)
+     exp = Path(args.exp).resolve()
++    STEP_LEDGER = exp / 'gbrig-steps.jsonl'
+     meta = json.loads((exp / 'iteration.json').read_text())
+     prefix = 'aria-' + hashlib.sha256(str(exp).encode()).hexdigest()[:16] + '-'
+     if meta['holder_job_id'] != args.job or meta['prefix'] != prefix or not re.fullmatch(re.escape(args.job) + r'\.\d+', meta['job_id']):
+@@ -409,7 +458,7 @@
+     for line in lines.splitlines():
+         fields = dict(re.findall(r'(?:^|\s)(StepId|Name|State)=(\S+)', line))
+         if fields.get('StepId') == meta['job_id'] and fields.get('Name') == prefix + 'controller':
+-            subprocess.run(['scancel', '--signal=TERM', '--full', meta['job_id']], check=True, timeout=30)
++            recorded_cancel(meta['job_id'], 'TERM')
+     deadline = time.monotonic() + args.wait
+     while time.monotonic() < deadline:
+         if json.loads((exp / 'iteration.json').read_text()).get('state') in ('COMPLETED', 'FAILED'):
+@@ -427,6 +476,9 @@
+     a = sub.add_parser('launch')
+     for key in ('state', 'job', 'exp'):
+         a.add_argument('--' + key, required=True)
++    a.add_argument('--claim', required=True)
++    a.add_argument('--gpus', required=True)
++    a.add_argument('--strict-budget', action='store_true')
+     a.add_argument('--seconds', type=int, required=True)
+     a.add_argument('command', nargs=argparse.REMAINDER)
+     a = sub.add_parser('stop'); a.add_argument('--job', required=True); a.add_argument('--exp', required=True); a.add_argument('--wait', type=int, default=300)
+--- a/infra/assets/spool/spool.sh
++++ b/infra/assets/spool/spool.sh
+@@ -156,7 +156,7 @@
+     exit 1
+   fi
+   chosen="" best="" bestfree=-1 why="" user=$(id -un)
+-  retain "$user"
++  # gbrig is isolated to its own task: never sweep another job's spool.
+   for b in $ARIA_SPOOL_BASES; do  # the first writable root off tmpfs that outlives the job with ARIA_SPOOL_MIN_GB free;
+     # else the roomiest writable one. A root of this user's own (@USER@) is made where its parent is: on LHR's first job
+     # on a node, staging makes /raid/scratch/<user> only after this, and the spool went to tmpfs /tmp (pre-c1b, 701117)
+--- a/infra/assets/jit/jit.sh
++++ b/infra/assets/jit/jit.sh
+@@ -159,7 +159,7 @@
+     chosen=$d; break
+   done
+   c=$chosen/code/$code-$a t=$chosen/tune/$tune-$a
+-  [ -z "$chosen" ] || find "$chosen/code" "$chosen/tune" -maxdepth 1 -name '.stage-*' -mmin +120 -exec rm -rf {} + 2>/dev/null  # a killed pull's
++  # gbrig never sweeps other jobs' .stage-* directories; own-stage cleanup stays local to pull/publish.
+   if [ -n "$chosen" ] && mkdir -p "$c" "$t/xdg" && (cd "$c" && mkdir -p $SUBDIRS) && ln -sfn "$c" "$link" && ln -sfn "$t" "$tlink"; then
+     touch "$c/.used" "$t/.used" "$c/.inuse.$job" "$t/.inuse.$job"  # the last job that used it; in use until teardown
+     pc="" pt=""

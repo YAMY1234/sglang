@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Read official AgentX results and matching prefill/decode log windows.
+
+Missing metrics remain null, never zero. This reports rig smoke, not scored y.
+No server execution, profiling, allocation or external service access occurs.
+"""
+import argparse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import statistics
+
+
+def metric(value, source, definition, **extra):
+    return {'value': value, 'source': source, 'definition': definition, **extra}
+
+
+def nested(value, *path):
+    for part in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def epoch(value, tz):
+    if isinstance(value, (float, int)):
+        return float(value)
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if parsed.tzinfo is None:
+        if tz is None:
+            return None
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed.timestamp()
+
+
+def parse_offset(value):
+    match = re.fullmatch(r'([+-])(\d\d):?(\d\d)', value.strip())
+    if not match or int(match[2]) > 23 or int(match[3]) > 59:
+        raise ValueError('UTC offset must be +HH:MM, -HH:MM, +HHMM or -HHMM')
+    return timezone((1 if match[1] == '+' else -1) * timedelta(hours=int(match[2]), minutes=int(match[3])))
+
+
+def percentile(values, p):
+    values = sorted(values)
+    if not values:
+        return None
+    index = (len(values) - 1) * p / 100
+    lo = int(index)
+    return values[lo] + (values[min(lo + 1, len(values) - 1)] - values[lo]) * (index - lo)
+
+
+def read_arm(name, directory, override, tz):
+    root = Path(directory).resolve()
+    warnings = []
+    timezone_source = 'explicit --log-utc-offset' if tz is not None else None
+    if tz is None:
+        offsets = sorted(root.rglob('agentic_power_timezone_offset.txt'))
+        if len(offsets) == 1:
+            try:
+                tz = parse_offset(offsets[0].read_text())
+                timezone_source = str(offsets[0])
+            except ValueError:
+                warnings.append('captured AgentX timezone offset is invalid')
+        else:
+            warnings.append('one captured AgentX timezone offset is required, or pass --log-utc-offset explicitly')
+    paths = sorted(root.rglob('agentx_c*.json'))
+    if len(paths) > 1:
+        raise ValueError(f'{name}: {len(paths)} AgentX aggregates under {root}; use the individual logs directory')
+    result_path = paths[0] if paths else None
+    result = json.loads(result_path.read_text()) if result_path else {}
+    source = str(result_path) if result_path else None
+    if not result_path:
+        warnings.append('official agentx_c*.json absent: throughput, TTFT and failure verdict unavailable')
+    throughput = nested(result, 'request_metrics', 'throughput', 'per_gpu', 'total_tput_tps')
+    ttft = nested(result, 'request_metrics', 'latency', 'ttft', 'p90')
+    accounting = result.get('request_accounting') or {}
+    all_failed = accounting.get('records_error_dropped')
+    profiled = accounting.get('records_profiled', result.get('num_requests_successful'))
+    measured_failed = None
+    if all(isinstance(accounting.get(k), (int, float)) for k in
+           ('records_total', 'records_warmup_dropped', 'records_profiled')):
+        measured_failed = accounting['records_total'] - accounting['records_warmup_dropped'] - accounting['records_profiled']
+        if measured_failed < 0:
+            warnings.append('negative measured failure accounting; verdict unavailable')
+            measured_failed = None
+    window_source = None
+    start, end = None, None
+    if override:
+        start, end = epoch(override.get('start'), tz), epoch(override.get('end'), tz)
+        window_source = override.get('source', 'explicit per-arm --windows file')
+    else:
+        exports = sorted(root.rglob('profile_export_aiperf.json'))
+        if len(exports) == 1:
+            aggregate = json.loads(exports[0].read_text())
+            start, end = epoch(aggregate.get('start_time'), tz), epoch(aggregate.get('end_time'), tz)
+            window_source = str(exports[0]) + ': start_time/end_time'
+        elif len(exports) > 1:
+            warnings.append('multiple aiperf exports: pass the exact profiling boundaries with --windows')
+    valid_window = tz is not None and start is not None and end is not None and end > start
+    if not valid_window:
+        warnings.append('profiling window unavailable: prefill cache fraction and running batch stay null')
+    timestamp = re.compile(r'\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:[,.]\d+)?([^\]]*)\]')
+    prefill, decode = defaultdict(list), defaultdict(list)
+    consumed = defaultdict(lambda: {'first_line': None, 'last_line': None, 'matched': 0})
+    excerpted = []
+    if valid_window:
+        # Read actual worker logs only; do not double count the controller's copies.
+        worker_paths = sorted({*root.rglob('*_prefill_w*.out'), *root.rglob('*_decode_w*.out')})
+        if not worker_paths:
+            worker_paths = sorted({*root.rglob('prefill*.log'), *root.rglob('decode*.log')})
+        for path in worker_paths:
+            with path.open(errors='replace') as handle:
+                for number, line in enumerate(handle, 1):
+                    if '[aria-op excerpt:' in line:
+                        excerpted.append(str(path))
+                        break
+                    match = timestamp.search(line)
+                    if not match or not start <= epoch(match[1], tz) < end:
+                        continue
+                    key = str(path) + ':' + ('/'.join(re.findall(r'(?:PP|DP|TP|EP)\d+', match[2])) or 'rank-unlabelled')
+                    if 'Prefill batch' in line:
+                        new = re.search(r'#new-token:\s*(\d+)', line)
+                        cached = re.search(r'#cached-token:\s*(\d+)', line)
+                        if not new or not cached:
+                            continue
+                        prefill[key].append((int(new[1]), int(cached[1])))
+                    elif 'Decode batch' in line:
+                        running = re.search(r'#running-req:\s*(\d+)', line)
+                        if not running:
+                            continue
+                        decode[key].append(int(running[1]))
+                    else:
+                        continue
+                    entry = consumed[str(path)]
+                    entry['first_line'] = entry['first_line'] or number
+                    entry['last_line'], entry['matched'] = number, entry['matched'] + 1
+        if excerpted:
+            warnings.append('worker logs are slim-fetch excerpts; run the reader on the complete remote logs')
+            prefill.clear()
+            decode.clear()
+            consumed.clear()
+    # A PP batch appears at multiple stages; stage 0 is the source of token counts.
+    pp_ranks_present = any(re.search(r'(?:^|[:/])PP\d+(?:/|$)', key) for key in prefill)
+    selected = {key: rows for key, rows in prefill.items()
+                if not pp_ranks_present or re.search(r'(?:^|[:/])PP0(?:/|$)', key)}
+    total_new = sum(n for rows in selected.values() for n, _ in rows)
+    total_cached = sum(c for rows in selected.values() for _, c in rows)
+    denominator = total_new + total_cached
+    cache_fraction = total_cached / denominator if denominator else None
+    per_prefill = {}
+    for key, rows in sorted(prefill.items()):
+        n, c = sum(r[0] for r in rows), sum(r[1] for r in rows)
+        per_prefill[key] = {'rows': len(rows), 'new_tokens': n, 'cached_tokens': c,
+                            'cached_fraction': c / (n + c) if n + c else None,
+                            'included_in_fraction': key in selected}
+    per_decode = {key: {'samples': len(values), 'mean': statistics.mean(values),
+                        'median': statistics.median(values), 'p90': percentile(values, 90),
+                        'min': min(values), 'max': max(values)}
+                  for key, values in sorted(decode.items())}
+    if valid_window and not prefill:
+        warnings.append('no prefill batch token counters in the profiling window')
+    if valid_window and not decode:
+        warnings.append('no decode batch counters in the profiling window')
+    return {
+        'arm': name, 'label': 'rig smoke, not y', 'root': str(root),
+        'serving_gpus': metric(result.get('num_gpus'), source, 'official aggregate num_gpus, including P and D'),
+        'tok_s_per_gpu': metric(throughput, source, 'request_metrics.throughput.per_gpu.total_tput_tps; input + output over all serving GPUs'),
+        'ttft_p90_s': metric(ttft, source, 'request_metrics.latency.ttft.p90, seconds'),
+        'failed_requests': metric(all_failed, source, 'request_accounting.records_error_dropped; includes warmup errors'),
+        'failed_measured_requests': metric(measured_failed, source, 'records_total - records_warmup_dropped - records_profiled; ARIA bench.py accounting'),
+        'successful_profiled_requests': metric(profiled, source, 'request_accounting.records_profiled, fallback num_requests_successful'),
+        'zero_failed_requests_proven': (all_failed == 0 and profiled > 0)
+            if isinstance(all_failed, (int, float)) and isinstance(profiled, (int, float)) else None,
+        'official_server_cache_hit_fraction': metric(
+            nested(result, 'server_metrics', 'cache', 'overall_cache_hit_rate'), source,
+            'official server_metrics.cache.overall_cache_hit_rate; server aggregate scope, not guaranteed prefill-only; SGLang adapter uses cached_tokens/prompt_tokens or cache_hit_rate gauge fallback'),
+        'official_cached_tokens_by_source': metric(
+            nested(result, 'server_metrics', 'cache', 'cached_tokens_by_source'), source,
+            'official server_metrics.cache.cached_tokens_by_source; keep separate from scheduler-window token counts'),
+        'prefill_cached_token_fraction': metric(cache_fraction, list(selected),
+            'sum(#cached-token) / sum(#new-token + #cached-token), profiling window, PP0 only when PP is labelled',
+            new_tokens=total_new if selected else None, cached_tokens=total_cached if selected else None),
+        'prefill_per_rank': per_prefill,
+        'decode_running_batch': metric(per_decode or None, list(decode), '#running-req sampled from decode logs within profiling window'),
+        'window': {'start_epoch': start, 'end_epoch': end, 'source': window_source,
+                   'definition': 'AIPerf profiling aggregate boundaries, as consumed by the pinned InferenceX agentic/power_adapter.py build_power_window; warmup records excluded by agentic/artifacts.py',
+                   'log_utc_offset': str(tz) if tz is not None else None,
+                   'log_timezone_source': timezone_source},
+        'log_evidence': dict(consumed), 'excerpted_worker_logs': excerpted, 'warnings': warnings,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arm', action='append', required=True, help='LABEL=individual arm result directory')
+    parser.add_argument('--windows', type=Path, help='JSON mapping LABEL to start/end ISO8601 or epoch and source')
+    parser.add_argument('--log-utc-offset', default='auto',
+                        help='auto reads agentic_power_timezone_offset.txt; or explicit timezone of naive SGLang timestamps')
+    parser.add_argument('--out', type=Path)
+    args = parser.parse_args()
+    tz = None if args.log_utc_offset == 'auto' else parse_offset(args.log_utc_offset)
+    overrides = json.loads(args.windows.read_text()) if args.windows else {}
+    arms = [read_arm(name, path, overrides.get(name), tz)
+            for name, path in (item.split('=', 1) for item in args.arm)]
+    # Only repeated native arms get a descriptive median/range; one Atrium run is
+    # not claimed to establish a speedup or satisfy three repetitions.
+    native = [arm for arm in arms if arm['arm'].startswith('native')]
+    repeated = {}
+    for key in ('tok_s_per_gpu', 'ttft_p90_s'):
+        values = [arm[key]['value'] for arm in native if isinstance(arm[key]['value'], (int, float))]
+        repeated[key] = {'n': len(values), 'median': statistics.median(values) if values else None,
+                         'min': min(values) if values else None, 'max': max(values) if values else None,
+                         'status': 'descriptive only; three repetitions required for a performance claim'}
+    data = {'label': 'rig smoke, not y', 'arms': arms, 'native_repeat_summary': repeated}
+    text = json.dumps(data, indent=2, sort_keys=True) + '\n'
+    if args.out:
+        args.out.write_text(text)
+    else:
+        print(text, end='')
+
+
+if __name__ == '__main__':
+    main()

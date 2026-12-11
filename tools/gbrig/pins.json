@@ -1,0 +1,32 @@
+{
+  "engine_commit": "0ea17cb4247c6b89a144a0445d93219f0b8e3b7e",
+  "image_source_commit": "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae",
+  "image": "lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e",
+  "runtime_overlay_sha256": "5f0a3d84eadb874ecc7848bbbbd0850304a5ef53099a66430299824402e610c4",
+  "runtime_overlay_exclusions": [
+    "python/sglang/kernels/ops/attention/dsa/_indexer_vport/SOURCE.md",
+    "python/sglang/kernels/ops/attention/dsa/_sparse_mla_h8/SOURCE.md"
+  ],
+  "aria_harness": "53a19d44b7f0",
+  "aria_source_infra": "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-lhr-atrium-iter13/infra",
+  "current_isolated_aria_root": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria",
+  "inferencex_commit": "1570a54f18398e742342ae00eda3924774a42959",
+  "source_files": {
+    "submit.sh": {
+      "source_sha256": "640fcb21e59ef884d402c80afa75afd9f91f50d2a06b770636d3dd49ed50b372",
+      "patched_sha256": "1229c878fe2d38fb8a22e4b2ae26d2166fb32b463802cf0607babefa655b86ff"
+    },
+    "assets/holder/launch.py": {
+      "source_sha256": "f2bf5ef58c32ea5cffa366afc3e8ff98ed240cde9886a3dc176289bcd7252635",
+      "patched_sha256": "33c9c65045bb7870edf5bf16290cc4af7ac488b009cb7b41a942beb0a5bcf1c5"
+    },
+    "assets/spool/spool.sh": {
+      "source_sha256": "498ba3bd3e7453b905d4d85778dfe83233f33e66434cab7e08dfd07d85718368",
+      "patched_sha256": "ea61b0680bef74381453c476394bfba7b7b4edd4aec90963bfc08bcb39124375"
+    },
+    "assets/jit/jit.sh": {
+      "source_sha256": "fc6413626ecf2794e35f297b9897317f152b90bcdb90988b011ea441b714e21c",
+      "patched_sha256": "d16b57a6ab2f66a33d85c457d639dfc9d5f11490fbfeb8dba4ffa609c8c24fc1"
+    }
+  }
+}
