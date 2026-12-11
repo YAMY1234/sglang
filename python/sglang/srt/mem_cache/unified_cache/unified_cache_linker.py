@@ -422,6 +422,9 @@ class UnifiedCacheLinkerWrapper:
 
         device_hit_len = hit.device_hit_len
         tail_hashes = hit.tail_hashes
+        reserve = getattr(self.cache_linker, "take_reserved", None)
+        if reserve is not None:
+            return self._load_picked_reservation(req, hit, reserve)
         prefix_len = device_hit_len + len(tail_hashes) * cache.page_size
 
         # Build per-component linker transfers.
@@ -489,6 +492,34 @@ class UnifiedCacheLinkerWrapper:
         self.private_load_indices[req.rid] = full_transfer.device_indices
         self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
+
+    def _load_picked_reservation(self, req, hit, reserve):
+        """Adopt this stage's at-pick KV/state destinations without another allocation.
+
+        The plugin read into native slots before PP request arrival. Ownership
+        transfers here once; normal request retirement frees those same slots.
+        """
+        reserved = reserve(req)
+        if reserved is None:
+            return 0, req.last_node
+        prefix_len, pools = reserved
+        if hit.device_hit_len:
+            raise RuntimeError("picked decode-store restore requires an uncached native prefix")
+        component_transfers = []
+        for component in self._components:
+            name = PoolName.KV if component.component_type == ComponentType.FULL else PoolName.MAMBA
+            if name not in pools or component.component_type not in (ComponentType.FULL, ComponentType.MAMBA):
+                raise RuntimeError("picked decode-store reservation lacks a native component")
+            component_transfers.append((component, PoolTransfer(
+                name=name, device_indices=pools[name], keys=hit.tail_hashes if name == PoolName.KV else hit.tail_hashes[-1:])))
+        full = component_transfers[0][1]
+        if full.name != PoolName.KV or len(full.device_indices) != prefix_len:
+            raise RuntimeError("picked native prefix length and reserved token IDs disagree")
+        self._update_load(ExternalLinkerLoadPhase.PREPARE, req, component_transfers, prefix_len)
+        self.private_load_indices[req.rid] = full.device_indices
+        self.inflight_load_rids.append(req.rid)
+        req.skip_radix_cache_insert = True
+        return prefix_len, req.last_node
 
     def _update_load(
         self,

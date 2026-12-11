@@ -1707,7 +1707,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             seq_len = origin_input_len
 
             def _mamba_payload():
-                return [
+                payload = [
                     self.req_to_token_pool.translate_mamba_indices(
                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
                             decode_req.req.kv.req_pool_idx
@@ -1716,6 +1716,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     .cpu()
                     .numpy()
                 ]
+                bridge = getattr(self.req_to_token_pool, "snapshot_pool", None)
+                if bridge is not None:
+                    req = decode_req.req
+                    # Reuse native's already-CPU transfer ID: no extra device
+                    # readback, sync or allocation is necessary for this bridge.
+                    req._atrium_mamba_logical_slot = bridge.logical_slot_for_physical(
+                        int(payload[0])
+                    )
+                    req._atrium_mamba_request_row = req.kv.req_pool_idx
+                return payload
 
             def _swa_payload():
                 window_size = self.scheduler.sliding_window_size

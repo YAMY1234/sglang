@@ -1638,6 +1638,12 @@ class PrefillAdder:
         )
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         total_tokens = cand_extend_input_len + max_new + self.per_req_token_overhead
+        picked_linker = getattr(getattr(self.tree_cache, "linker", None), "cache_linker", None)
+        picked = getattr(picked_linker, "begin_selected", None)
+        if picked is not None:
+            # The at-pick ring already owns the external prefix capacity. Q3 keeps only
+            # this request's selected compute allowance on a miss; its deficit becomes later chunks.
+            total_tokens -= req.host_hit_length
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Reuse this reservation when committing admission.
         mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
@@ -1695,6 +1701,8 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            picked_attempt = None if picked is None else picked(req, admission.extend_len)
+
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
@@ -1704,7 +1712,7 @@ class PrefillAdder:
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
-                    full_load_tokens = req.host_hit_length
+                    full_load_tokens = 0 if picked_attempt is not None else req.host_hit_length
                     if (
                         self.memory_budget.load_back_needs_full_tokens
                         and isinstance(self.tree_cache, UnifiedRadixCache)
@@ -1741,6 +1749,17 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
+                    if picked_attempt is not None:
+                        budget = picked_linker.commit_selected(req, admission.extend_len)
+                        if budget is not None:
+                            # Q3 preserves this request's selected compute allowance. A shorter
+                            # exact grant moves its overflow to the next chunk without reselection.
+                            req.host_hit_length = budget.resume_tokens - req.prefix_len
+                            is_chunked = budget.end_tokens < len(req.full_untruncated_fill_ids)
+                            admission = _PrefillAdmission(
+                                budget.resume_tokens, budget.compute_tokens,
+                                0 if is_chunked else admission.max_new_tokens, is_chunked,
+                                self._replay_len(req, budget.resume_tokens), admission.branch_split and is_chunked)
                     promised_host_hit = req.host_hit_length
                     loaded = self.tree_cache.init_load_back(
                         InitLoadBackParams(
