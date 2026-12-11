@@ -46,9 +46,9 @@ def _encode_keys(K, S, PT, SRC, DST, LENS, OUT, SF, PT_STRIDE: tl.constexpr,
     tl.store(SF + (db + rows[:, None]) * 4 + tl.arange(0, 4)[None, :], scales, padded[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["PT_STRIDE"])
 def _gather_fp8_keys(K, S, PT, DST, LENS, OUT, SF,
-                     PT_STRIDE: tl.constexpr, BR: tl.constexpr):
+                     PT_STRIDE, BR: tl.constexpr):
     req = tl.program_id(1)
     rows = tl.program_id(0) * BR + tl.arange(0, BR)
     n = tl.load(LENS + req)
@@ -65,9 +65,9 @@ def _gather_fp8_keys(K, S, PT, DST, LENS, OUT, SF,
     tl.store(SF + db + rows, scale, padded)
 
 
-@triton.jit
-def _physical_indices(IN, OUT, RB, PT, T: tl.constexpr, PS: tl.constexpr,
-                      PT_STRIDE: tl.constexpr, OUT_STRIDE: tl.constexpr,
+@triton.jit(do_not_specialize=["PT_STRIDE", "OUT_STRIDE"])
+def _physical_indices(IN, OUT, RB, PT, PS: tl.constexpr,
+                      PT_STRIDE, OUT_STRIDE,
                       B: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * B + tl.arange(0, B)
@@ -104,14 +104,13 @@ class VPortPlan:
             source += n
         self.nk = total
         self.max_keys = max(self.seq_lens)
-        self.dst_bases = torch.tensor(bases, dtype=torch.int64, device=device)
-        self.src_bases = torch.tensor(src, dtype=torch.int64, device=device)
-        self.lengths = torch.tensor(self.seq_lens, dtype=torch.int32, device=device)
         if runs is None:
             runs = [(e, s, i) for i, (e, s) in enumerate(zip(self.extend_lens, self.seq_lens)) if e]
         self.runs = runs
         self.sp = SelectivePlan([r for r, _, _ in runs], [s for _, s, _ in runs],
-                                [bases[i] for _, _, i in runs], device)
+                                [bases[i] for _, _, i in runs], device,
+                                key_metadata=(bases, src, self.seq_lens))
+        self.dst_bases, self.src_bases, self.lengths = self.sp.key_metadata
         # Bound recovery scratch, while keeping the original unified PUBLISH pass.
         recovery_groups = []
         publish_bytes = (self.t + 1) * (pidx.REGION * 4 + pidx.SAMPLES * 2)
@@ -211,7 +210,7 @@ class VPortCall:
                 sp.row_bin[:3*(b-a)].copy_(p.sp.row_bin[3*a:3*b])
             pidx.recover(sp, self.q[a:b], self.qsf[a:b], self.keys,
                          key_scale, self.w[a:b], self.logical[a:b])
-        _physical_indices[(p.t, 4)](self.logical, self.out, self.rb, self.pt, p.t,
+        _physical_indices[(p.t, 4)](self.logical, self.out, self.rb, self.pt,
                                     self.page_size, self.pt.stride(0), self.out.stride(0),
                                     512, num_warps=4)
         return self.out

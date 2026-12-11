@@ -17,11 +17,11 @@ import triton.language as tl
 from . import indexer as record
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["S"])
 def _fill_plan(
     META, ITEMS, ROW_LEN, ROW_BASE, N_ITEMS, CAND_BASE, SAMPLE_IDX,
     S_ITEMS, N_S_ITEMS, S_ROW_LEN, S_ROW_BASE, RANK, ROW_BIN, S_BIN,
-    S: tl.constexpr, TILE: tl.constexpr, BQ: tl.constexpr,
+    S, TILE: tl.constexpr, BQ: tl.constexpr,
     REGION: tl.constexpr, CAP: tl.constexpr, BLOCK: tl.constexpr,
 ):
     req = tl.program_id(1)
@@ -60,7 +60,7 @@ def _fill_plan(
     # FP32 multiply, FP32 divide, then truncate. In particular, do not replace
     # this with a host FP64 formula or combine arithmetic into an FMA.
     midpoint = (i.to(tl.float32) + 0.5) * span.to(tl.float32)
-    pos = tl.div_rn(midpoint, tl.full((), S, tl.float32)).to(tl.int64)
+    pos = tl.div_rn(midpoint, S.to(tl.float32)).to(tl.int64)
     pos = tl.where(last > CAP, pos, 0)
     tl.store(SAMPLE_IDX + req * S + i, key_base + pos, i < S)
 
@@ -94,7 +94,8 @@ def _fill_plan(
 class SelectivePlan:
     """The record SelectivePlan API, with device expansion of row metadata."""
 
-    def __init__(self, row_counts, row_lens_last, key_bases, device, topk=2048):
+    def __init__(self, row_counts, row_lens_last, key_bases, device, topk=2048,
+                 *, key_metadata=None):
         counts = list(map(int, row_counts))
         lasts = list(map(int, row_lens_last))
         keys = list(map(int, key_bases))
@@ -121,9 +122,16 @@ class SelectivePlan:
         work_counts = [(rows + record.BQ - 1) // record.BQ for rows in counts]
         n_items = sum(work_counts)
         item_offset = 4 + len(counts) * 10
-        host = np.empty(item_offset + n_items * 4, dtype=np.int64)
+        plan_words = item_offset + n_items * 4
+        key_offset = (plan_words + 1) // 2 * 2
+        n_keys = len(key_metadata[0]) if key_metadata is not None else 0
+        key_stride = (n_keys + 1) // 2 * 2
+        key_words = 2 * key_stride + (n_keys + 3) // 4 * 2
+        self._host_metadata = torch.empty(key_offset + key_words, dtype=torch.int64,
+                                          device="cpu", pin_memory=True)
+        host = self._host_metadata.numpy()
         host[:4] = t, n_items, scratch_end, len(counts)
-        work = host[item_offset:].reshape(n_items, 4)
+        work = host[item_offset:plan_words].reshape(n_items, 4)
         token = scratch_base = item_start = 0
         for req, (rows, last, kb, pitch, nw) in enumerate(zip(counts, lasts, keys, pitches, work_counts)):
             first = last - rows + 1
@@ -151,8 +159,17 @@ class SelectivePlan:
         # Keep the host tensor alive with the plan: the sole H2D transfer can
         # enqueue without a host synchronization. Output views are disjoint and
         # retain the byte allocation through normal Tensor ownership.
-        self._host_metadata = torch.from_numpy(host)
+        if key_metadata is not None:
+            host[key_offset:key_offset + n_keys] = key_metadata[0]
+            host[key_offset + key_stride:key_offset + key_stride + n_keys] = key_metadata[1]
+            host[key_offset + 2 * key_stride:].view(np.int32)[:n_keys] = key_metadata[2]
         self._metadata = self._host_metadata.to(device=device, non_blocking=True)
+        if key_metadata is not None:
+            self.key_metadata = (
+                self._metadata[key_offset:key_offset + n_keys],
+                self._metadata[key_offset + key_stride:key_offset + key_stride + n_keys],
+                self._metadata[key_offset + 2 * key_stride:].view(torch.int32)[:n_keys],
+            )
         fields = (
             ("items", (n_items, 4), torch.int32),
             ("row_len", (t,), torch.int32),

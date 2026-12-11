@@ -2742,6 +2742,11 @@ class ThrSelect:
 
 @functools.cache
 def _thr_select_kernel(samples=1024):
+    return _thr_select_kernels()[samples]
+
+
+@functools.cache
+def _thr_select_kernels():
     from cutlass.cute.runtime import make_fake_stream
 
     from .host import fake
@@ -2752,7 +2757,10 @@ def _thr_select_kernel(samples=1024):
         fake((cute.sym_int(),), dtype=cutlass.Int32),
         make_fake_stream(),
     )
-    return cute.compile(ThrSelect(samples), *args, options="--enable-tvm-ffi")
+    # Sample counts select unrolled tiles; compile the finite set on first use.
+    sizes = (1024, 2048, 4096) if _SAMPLES_ENV == "auto" else (SAMPLES,)
+    return {n: cute.compile(ThrSelect(n), *args, options="--enable-tvm-ffi")
+            for n in sizes}
 
 
 class RecPlan:
