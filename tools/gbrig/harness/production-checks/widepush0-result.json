@@ -1,0 +1,15 @@
+{
+  "rc": 0,
+  "classification": "production ARIA/srtctl --check only; no claim or GPU execution",
+  "source_recipe": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/package/native-lhr.yaml",
+  "recipe_sha256": "57c83a5a5edc04e0ab79417264eb6e8e7842967211af69e072aca8e893888db5",
+  "change": "decode SGLANG_OPT_K3_SP_TP4_WIDE_PUSH 1 -> 0 only",
+  "render": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/runs/gbrig-lhr/work/check/gbrig-widepush0-check",
+  "stdout": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/production-checks/widepush0.stdout",
+  "stderr": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/production-checks/widepush0.stderr",
+  "dryrun": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/dryrun-widepush0/plan.json",
+  "sources": [
+    "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-lhr-atrium-iter13/recipes/GL300.yaml:203",
+    "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-lhr-atrium-iter/exp/e2e1-gc-offchk208/input.yaml:223"
+  ]
+}

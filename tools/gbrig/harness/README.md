@@ -135,10 +135,17 @@ Historical K3.1 raw `profile_export_aiperf.json` files are not present in the
 local run snapshots, so this is a code-level check rather than an empirical
 cross-check against a prior K3.1 replay's clock.
 
-Production ARIA/srtctl `--check` also passed for all three generated native arm
+Production ARIA/srtctl `--check` also passed for all three initial native arm
 recipes (exit 0 each): `production-checks/results.json` and the per-arm
 stdout/stderr. `checked-final-recipe-sha256.json` proves the latest generated
-recipes are byte-identical to those production-checked inputs. This mode does
+recipes at that point were byte-identical to those production-checked inputs.
+The actual first boot later refused Rubin's inherited decode wide-push launch
+size on GB300. The preserved initial recipe is
+`../package/native-lhr-initial-widepush.yaml`; all four current site recipes now
+set only decode `SGLANG_OPT_K3_SP_TP4_WIDE_PUSH=0`, matching historical GB300
+recipes. `dryrun-widepush0/plan.json` passes native/native/native, and the revised
+native passed one representative production `--check` (exit 0), recorded in
+`production-checks/widepush0-result.json`. This mode does
 not take a claim and therefore renders `jit_cache=false`; actual native
 `exp/native-smoke/job.json` records `jit_cache=true` under claim 410ff9e9.
 `production-checks/live-controller-process.json` verifies the live controller's

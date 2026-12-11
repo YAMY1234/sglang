@@ -1,0 +1,11 @@
+{
+  "change": "decode SGLANG_OPT_K3_SP_TP4_WIDE_PUSH 1 -> 0; GB300 site compatibility only",
+  "initial_native_sha256": "30756f2c33531f740828be007163082b22d1533c46fe0a882824dc43094430b3",
+  "updated_native_sha256": "57c83a5a5edc04e0ab79417264eb6e8e7842967211af69e072aca8e893888db5",
+  "sources": [
+    "parent root native-smoke failure diagnosis: 192 blocks exceed GB300 pushplane capacity",
+    "historical GB300 GL300.yaml:203 and offchk208 input:223 explicitly set 0"
+  ],
+  "initial_recipe": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/package/native-lhr-initial-widepush.yaml",
+  "remote_assets_modified": false
+}

@@ -23,6 +23,8 @@ p=r['roles']['prefill']; d=r['roles']['decode']
 p.update(nodes=2,workers=1,gpus=8)
 d.update(nodes=2,workers=1,gpus=8)
 d['args'].update({'tensor-parallel-size':8,'ep-size':8,'attn-dp-size':2,'max-running-requests':232})
+# GB300 pushplane cannot launch the Rubin 192-block wide-push path.
+d['env']['SGLANG_OPT_K3_SP_TP4_WIDE_PUSH']='0'
 off={'SGLANG_DSA_PREFILL_H8':'0','SGLANG_K31_IDX_R1210':'','SGLANG_M1_LINKER_COW_NO_WAIT':'0','SGLANG_M1_LINKER_FINISH_AT_RESULT':'0','SGLANG_K31_R1210_CTL_FILE':'','SGLANG_PP_F2_CTL_FILE':'','SGLANG_PP_F2_UAF_CHECK':'0'}
 for role in r['roles'].values():
     role['env']={k:v for k,v in role['env'].items() if not k.startswith('ATRIUM_') and k!='PYTHONPATH'}

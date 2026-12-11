@@ -47,6 +47,12 @@ probe. `package/make_native.py --base SERVED_AK_RECIPE --output-root NEW_DIR`
 regenerates the LHR forms and records their diff from the served AK source.
 The checked-in AGA forms preserve the verified AGA paths. Each site's weight,
 draft and mount paths are in its workload and recipe files.
+The initial native boot found that Rubin's inherited decode
+`SGLANG_OPT_K3_SP_TP4_WIDE_PUSH=1` requests a 192-block launch beyond GB300's
+pushplane capacity. The current native and policy recipes set it to `0`, as
+historical GB300 `kimi31pro-lhr-atrium-iter13/recipes/GL300.yaml:203` and
+`kimi31pro-lhr-atrium-iter/exp/e2e1-gc-offchk208/input.yaml:223` do. The original
+failed recipe is preserved as `package/native-lhr-initial-widepush.yaml`.
 
 `harness/aba.py` accepts a future recipe overlay, creates three new arm files,
 and delegates startup and replay to production `submit.sh --claim`. The default
@@ -70,10 +76,14 @@ truncate worker logs on teardown. The official timezone receipt comes from
 InferenceX `benchmark_lib.sh:3472` (`date +%z`); absent or ambiguous offsets leave
 windowed metrics null. The observed LHR logs use UTC−08.
 
-Verification: all three native/native/native recipes passed production
+Verification: all three initial native/native/native recipes passed production
 ARIA/srtctl `--check`, with no allocation or GPU execution, in
 `harness/production-checks/results.json`. The final recipe hashes matched those
-checked inputs. Offline contract, deadline, srun-export and metrics checks are
+checked inputs at that point. After the one-field GB300 wide-push compatibility
+fix, native/native/native dry-run passed again and one representative revised
+native passed production `--check` in
+`harness/production-checks/widepush0-result.json`. Offline contract, deadline,
+srun-export and metrics checks are
 recorded in `harness/validation.json`; they are not performance measurements.
 Full dry-run plans and live evidence remain in the current task's `harness/`
 directory. Boot/smoke success and policy compatibility belong to the task's
