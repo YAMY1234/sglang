@@ -92,6 +92,42 @@ def replay_receipt(root):
     return {**next(iter(receipts.values())), 'status': 'one unambiguous executed official replay command'}
 
 
+def phase_completion_receipts(root):
+    """Credit cancellations need not produce records; use final phase counters."""
+    pattern = re.compile(
+        r'Phase \S+ \((warmup|profiling)\) complete\s*\|\s*'
+        r'completed=([\d,]+),\s*cancelled=([\d,]+),\s*errors=([\d,]+)')
+    phases = {'warmup': {}, 'profiling': {}}
+    for path in sorted(root.rglob('benchmark.out')):
+        with path.open(errors='replace') as handle:
+            for number, line in enumerate(handle, 1):
+                match = pattern.search(line)
+                if not match:
+                    continue
+                values = dict(zip(('completed', 'cancelled', 'errors'),
+                                  (int(value.replace(',', '')) for value in match.groups()[1:])))
+                values['grace_period_timeout_triggered'] = 'grace_period_timeout=True' in line
+                values['was_cancelled'] = 'was_cancelled=True' in line
+                key = json.dumps(values, sort_keys=True)
+                phases[match[1]].setdefault(key, {'value': values, 'source': []})['source'].append(f'{path}:{number}')
+    return {phase: ({**next(iter(receipts.values())), 'status': 'one unambiguous final phase receipt'}
+                    if len(receipts) == 1 else
+                    {'value': None, 'source': [], 'status': f'{len(receipts)} distinct final phase receipts; one required'})
+            for phase, receipts in phases.items()}
+
+
+def zero_failure_verdict(errors, successes, phase_receipts):
+    """Exported errors alone cannot establish zero failures after grace expiry."""
+    if not isinstance(errors, (int, float)) or not isinstance(successes, (int, float)):
+        return None
+    values = [receipt['value'] for receipt in phase_receipts]
+    if any(value is None for value in values):
+        return None
+    return errors == 0 and successes > 0 and all(
+        value['cancelled'] == 0 and value['errors'] == 0 and not value['was_cancelled']
+        for value in values)
+
+
 def read_arm(name, directory, override, tz):
     root = Path(directory).resolve()
     warnings = []
@@ -136,6 +172,13 @@ def read_arm(name, directory, override, tz):
     replay = replay_receipt(root)
     if replay['value'] is None:
         warnings.append('executed AgentX replay settings unavailable or ambiguous')
+    phases = phase_completion_receipts(root)
+    cancelled = {phase: receipt['value']['cancelled'] if receipt['value'] is not None else None
+                 for phase, receipt in phases.items()}
+    all_cancelled = sum(cancelled.values()) if all(value is not None for value in cancelled.values()) else None
+    for phase, receipt in phases.items():
+        if receipt['value'] is None:
+            warnings.append(f'{phase} final cancellation receipt unavailable or ambiguous; zero-failure verdict unavailable')
     window_source = None
     start, end = None, None
     if override:
@@ -219,17 +262,22 @@ def read_arm(name, directory, override, tz):
         'serving_gpus': metric(result.get('num_gpus'), source, 'official aggregate num_gpus, including P and D'),
         'tok_s_per_gpu': metric(throughput, source, 'request_metrics.throughput.per_gpu.total_tput_tps; input + output over all serving GPUs'),
         'ttft_p90_s': metric(ttft, source, 'request_metrics.latency.ttft.p90, seconds'),
-        'failed_requests': metric(all_failed, source, 'request_accounting.records_error_dropped; includes warmup errors'),
-        'failed_measured_requests': metric(measured_failed, source, 'records_total - records_warmup_dropped - records_profiled; ARIA bench.py accounting'),
+        'failed_requests': metric(all_failed, source, 'request_accounting.records_error_dropped; exported warmup + profiling errors; credit cancellations may have no record'),
+        'failed_measured_requests': metric(measured_failed, source, 'records_total - records_warmup_dropped - records_profiled; exported profiling errors; credit cancellations reported separately'),
         'failed_warmup_requests': metric(warmup_failed, source, 'records_error_dropped - failed_measured_requests; errored warmup rows count in both official dropped counters'),
+        'cancelled_requests': metric(all_cancelled, [source for receipt in phases.values() for source in receipt['source']],
+            'sum of final warmup and profiling cancelled credit counters; may be omitted from exported records'),
+        'cancelled_measured_requests': metric(cancelled['profiling'], phases['profiling']['source'],
+            'Phase profiling complete cancelled counter, including benchmark-grace cancellation'),
+        'cancelled_warmup_requests': metric(cancelled['warmup'], phases['warmup']['source'],
+            'Phase warmup complete cancelled counter'),
+        'phase_completion': phases,
         'warmup_requests': metric(warmup_rows, source, 'request_accounting.records_warmup_dropped, including warmup errors'),
         'successful_profiled_requests': metric(profiled, source, 'request_accounting.records_profiled, fallback num_requests_successful'),
-        'zero_failed_requests_proven': (all_failed == 0 and profiled > 0)
-            if isinstance(all_failed, (int, float)) and isinstance(profiled, (int, float)) else None,
-        'zero_failed_measured_requests_proven': (measured_failed == 0 and profiled > 0)
-            if isinstance(measured_failed, (int, float)) and isinstance(profiled, (int, float)) else None,
-        'zero_failed_warmup_requests_proven': (warmup_failed == 0 and warmup_rows > 0)
-            if isinstance(warmup_failed, (int, float)) and isinstance(warmup_rows, (int, float)) else None,
+        'zero_failed_requests_proven': zero_failure_verdict(all_failed, profiled, list(phases.values())),
+        'zero_failed_measured_requests_proven': zero_failure_verdict(measured_failed, profiled, [phases['profiling']]),
+        'zero_failed_warmup_requests_proven': zero_failure_verdict(warmup_failed, warmup_rows, [phases['warmup']]),
+        'zero_failure_verdict_definition': 'requires exported errors=0, nonempty records, and unambiguous final phase errors=0/cancelled=0/was_cancelled=false; missing final receipts yield null',
         'replay_cli': replay,
         'official_server_cache_hit_fraction': metric(
             nested(result, 'server_metrics', 'cache', 'overall_cache_hit_rate'), source,

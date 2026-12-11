@@ -1,0 +1,18 @@
+{
+  "finding": "Grace-expired credit cancellation may emit no profile_export.jsonl record. Exported-record errors and final cancelled credits are distinct.",
+  "source_pin": "1570a54f18398e742342ae00eda3924774a42959+srt-257177eed3af",
+  "source_paths": {
+    "utils/aiperf/src/aiperf/timing/phase/runner.py": "892-913 final cancellation receipt;1093-1110 grace expiry calls cancel_all_credits",
+    "utils/aiperf/src/aiperf/credit/sticky_router.py": "458-485 sends CancelCredits",
+    "utils/aiperf/src/aiperf/workers/worker.py": "787-794 task.cancel;828-839 excludes cancelled credits from failure-record emission;1396-1415 send result only after request returns",
+    "utils/aiperf/src/aiperf/transports/aiohttp_client.py": "286-297 external CancelledError re-raised before record return",
+    "infx/results/agentic/artifacts.py": "33-72 accounting counts exported rows only"
+  },
+  "verification": {
+    "command": "/home/yangminl/.local/bin/python3.12 -I -B harness/test_read_metrics.py",
+    "tests": 6,
+    "exit_code": 0,
+    "gpu_work": false
+  },
+  "scope": "Reader and documentation only; no live configuration or runtime mutation"
+}

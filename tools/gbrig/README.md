@@ -94,3 +94,5 @@ recorded in `harness/validation.json`; they are not performance measurements.
 Full dry-run plans and live evidence remain in the current task's `harness/`
 directory. Boot/smoke success and policy compatibility belong to the task's
 `results/gbrig.md`, not to these dry-run checks.
+
+The reader reports exported-record errors and final phase credit cancellations separately. A zero-error export without unambiguous final cancellation counters cannot prove zero failures. See `harness/cancellation-audit.json` and the six targeted `harness/test_read_metrics.py` fixtures.

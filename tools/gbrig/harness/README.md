@@ -106,7 +106,16 @@ warmup, and every error independently, so warmup errors appear in both dropped
 counters. `request_count`/`num_requests_total` are not mixed into this arithmetic.
 It does **not** subtract successful profiling requests from all requests
 and mistake warmups for failures. Missing data stays `null`, so absent evidence
-never establishes zero failures.
+never establishes zero failures. Final credit cancellations are read separately
+from each `Phase warmup/profiling (...) complete` line in `benchmark.out`, with
+its exact source line. The pinned worker does not emit a result record for
+externally cancelled credits, so benchmark-grace cancellations can be absent
+from all exported error counters. The reader preserves exported errors and
+cancelled credits as separate metrics. Its zero-failure verdict additionally
+requires unambiguous final phase counters with zero errors/cancellations and no
+phase interruption; missing or ambiguous final receipts yield `null`. Progress
+heartbeats never establish final zero cancellations. Focused fixtures are in
+`test_read_metrics.py`; `cancellation-audit.json` records the source chain.
 The official `server_metrics.cache.overall_cache_hit_rate` and cached-token
 source counts are reported separately when present. Their aggregate scope may
 include multiple server roles; they are not substituted for the prefill-only
