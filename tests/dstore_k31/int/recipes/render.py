@@ -63,7 +63,9 @@ def bind(atrium, sglang, out):
         role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": "16",
                            "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
                            "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
+    # One PP8 instance spans both prefill hosts; hostname defaults split its membership.
     recipe["roles"]["prefill"]["env"].update({
+        "ATRIUM_NAME": "dstore-prefill",
         "ATRIUM_DSTORE_GATHER_LIBRARY": "/aria-atrium/native/libdcp_gather.so",
         "ATRIUM_DSTORE_STAGE_BLOCKS": "1536", "ATRIUM_DSTORE_STAGE_SLOTS": "2",
         "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_P_HOST_GIB": "16"})
@@ -76,6 +78,9 @@ def bind(atrium, sglang, out):
     argv += ["--set", "dstore=1", "--set", "state_pool_slots=16",
              "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
              "--set", "lost_main_handover=1"]
+    directory["placement"] = {"node": "head"}
+    directory["command"] = ["bash", "-c", 'mkdir -p /logs/atrium && exec "$@"',
+                            "atrium-directory", *argv]
     recipe["sbatch_directives"] = {
         "comment": "lead=kimi31pro-atrium-maxtput;task=ds-phost-mechanism", "qos": "short"}
     recipe["slurm"] = {"time_limit": "01:50:00"}
