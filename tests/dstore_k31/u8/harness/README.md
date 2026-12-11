@@ -90,6 +90,8 @@ These are future launch commands, not commands run in this no-GPU unit. Continue
 
 For T2/T4 postprocessing, `LOGS` is a directory of **complete** collected native and timestamped Atrium logs; `TRACES` contains every `trace.*.json` chunk for all expected workers, including each final chunk. `MEMBERS` maps each DCP group to four exact Atrium rank names from startup/hello receipts, e.g. `{"group-id":["member0-name","member1-name","member2-name","member3-name"]}`; do not infer membership by sorting TP names. Do not combine normal worker stdout and copied controller stdout.
 
+For the int2 interim VOID rule, include original P rank sidecars with `dstore_role=ctx`. The reader prints and saves `void_count`, `failed_transfer_count`, `verdict_waits` and `verdict_wait_us`, keyed by rank and `dstore_fetch_stage`. It takes each rank's latest timestamped cumulative snapshot in the selected window and never sums duplicate prefill/rank sources or independent pipeline stages. Any observed positive failed-transfer count marks the arm `FAILED_TRANSFER`, even if counters later reset. Missing counters remain null/`UNKNOWN`; explicit zeros do not establish clean completion or T2 PASS. Decode (`dstore_role=gen`) counters are excluded from this P verdict summary.
+
 ```bash
 read_args=()
 for file in "$LOGS"/*_decode_w*.out "$LOGS"/rank-*.log; do

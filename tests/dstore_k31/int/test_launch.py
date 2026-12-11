@@ -68,9 +68,9 @@ def test_plan_only_contacts_nothing_and_names_attributed_task_copy(tmp_path, mon
     plan = json.loads(capsys.readouterr().out)
     assert plan["task_tag"] == launch.TASK_TAG and plan["claim_gpu_ids"] is None
     assert plan["node_local_gpu_ids"] == "0,1,2,3"
-    assert plan["submit"][1] == str(rendered / "aria-ds-int/infra/submit.sh")
+    assert plan["submit"][1] == str(rendered / "aria-ds-int2/infra/submit.sh")
     assert "--comment=" + launch.TASK_TAG in plan["native_build"]
-    assert not (rendered / "aria-ds-int").exists()
+    assert not (rendered / "aria-ds-int2").exists()
 
 
 def aria_source(root):
@@ -123,6 +123,45 @@ def test_workspace_binding_keeps_artifact_identity_and_records_exact_sources():
                                        "destination": render.REMOTE + "/packages/pkg/module"}]
     with pytest.raises(ValueError):
         render.bind_workspace({"extensions": [{"file": "/unexpected/ext.so"}]})
+
+
+def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkeypatch):
+    atrium, sglang = tmp_path / "atrium", Path(__file__).resolve().parents[3]
+
+    def git(repo, *args):
+        if args == ("branch", "--show-current"):
+            return "k31-dstore-int2" if repo == atrium else "r1210-dstore-int2"
+        if args == ("rev-parse", "HEAD"):
+            return "atrium-sha" if repo == atrium else "sglang-sha"
+        if args[0] == "rev-parse":
+            return "source-identity"
+        if args[0] in ("status", "diff"):
+            return ""
+        pytest.fail(f"unexpected git call: {args}")
+
+    def check_output(argv, **kwargs):
+        if argv[3] == "show":
+            return (sglang / argv[4].split(":", 1)[1]).read_text()
+        assert argv[3:] == ["diff", render.IMAGE_BASE, "--", "python/sglang"]
+        return b"source patch"
+
+    def run(argv, **kwargs):
+        assert argv[3:5] == ["merge-base", "--is-ancestor"]
+
+    monkeypatch.setattr(render, "git", git)
+    monkeypatch.setattr(render.subprocess, "check_output", check_output)
+    monkeypatch.setattr(render.subprocess, "run", run)
+    recipe, contract = render.bind(atrium, sglang, tmp_path / "rendered")
+    command = next(service["command"] for service in recipe["services"]
+                   if service["name"] == "atrium-directory")
+    settings = [command[i + 1] for i, value in enumerate(command) if value == "--set"]
+    assert settings.count("lost_main_handover=1") == 1
+    assert not any(value == "lost_main_handover=0" for value in settings)
+    for role in recipe["roles"].values():
+        assert role["env"]["ATRIUM_SGL_P_VERDICT"] == "1"
+        assert role["env"]["ATRIUM_SGL_EXPORT_EPOCH"] == "1"
+    assert contract["ready_to_boot"]
+    assert contract["requirements"]["lost_main_handover"].startswith("required:")
 
 
 def test_workspace_owns_mutable_state_and_rewrites_only_package_path(tmp_path, monkeypatch):

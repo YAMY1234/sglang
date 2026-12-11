@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Small CPU fixtures; run with python3.12 -I -B harness/test_harness.py."""
+import contextlib
 import importlib.util
+import io
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -8,6 +10,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 def module(name):
@@ -51,6 +54,79 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(result["keeper_round_p99_us"])
         self.assertIsNone(result["native_landing_count"])
         self.assertIsNone(row["time"])
+
+    def verdict_log(self, body, stamp="2026-12-11T10:00:01", rank="p.pp3"):
+        return f"{stamp} [ATRIUM_SGL] {rank} stats dstore_role=ctx {body}\n"
+
+    def verdict_result(self, text):
+        path = self.write("verdict.log", text)
+        start = reader.instant("2026-12-11T10:00:00Z")
+        result = reader.read_logs([path], start, start + 60, reader.offset("+00:00"))
+        return reader.verdict_summary(result)
+
+    def test_verdict_counters_report_exact_stage_and_failed_arm(self):
+        result = self.verdict_result(self.verdict_log(
+            "dstore_fetch_stage=3 void_count=2 failed_transfer_count=1 verdict_waits=5 verdict_wait_us=900"))
+        stage = result["per_rank_stage"]["p.pp3"]
+        self.assertEqual([stage[key] for key in reader.VERDICT_KEYS], [2, 1, 5, 900])
+        self.assertEqual(stage["stage"], 3)
+        self.assertEqual(result["status"], "FAILED_TRANSFER")
+        self.assertTrue(result["failed_transfer_observed"])
+        self.assertEqual(result["failed_transfer_ranks"], ["p.pp3"])
+
+    def test_verdict_explicit_zero_is_distinct_from_missing(self):
+        result = self.verdict_result(self.verdict_log(
+            "dstore_fetch_stage=0 void_count=0 failed_transfer_count=0 verdict_waits=0 verdict_wait_us=0"))
+        self.assertFalse(result["failed_transfer_observed"])
+        missing = self.verdict_result(self.verdict_log("dstore_fetch_stage=0 dstore_void=0"))
+        self.assertIsNone(missing["failed_transfer_observed"])
+        self.assertEqual(missing["status"], "UNKNOWN")
+        self.assertEqual(missing["missing_counter_ranks"], ["p.pp3"])
+        self.assertTrue(all(missing["per_rank_stage"]["p.pp3"][key] is None for key in reader.VERDICT_KEYS))
+
+    def test_verdict_untimed_and_outside_window_never_supply_zero(self):
+        body = "dstore_fetch_stage=0 void_count=0 failed_transfer_count=0 verdict_waits=0 verdict_wait_us=0"
+        result = self.verdict_result(self.verdict_log(body, stamp="") + self.verdict_log(body, stamp="2026-12-11T09:59:59"))
+        self.assertIsNone(result["failed_transfer_observed"])
+        self.assertFalse(result["per_rank_stage"])
+
+    def test_verdict_multiple_groups_stay_separate_and_reset_cannot_hide_failure(self):
+        body = "dstore_fetch_stage=3 void_count=1 failed_transfer_count=1 verdict_waits=0 verdict_wait_us=0"
+        zero = "dstore_fetch_stage=3 void_count=0 failed_transfer_count=0 verdict_waits=0 verdict_wait_us=0"
+        result = self.verdict_result(self.verdict_log(zero, stamp="2026-12-11T10:00:02") +
+                                     self.verdict_log(body) + self.verdict_log(zero, rank="other.pp3"))
+        self.assertEqual(len(result["per_rank_stage"]), 2)
+        self.assertEqual(result["per_rank_stage"]["p.pp3"]["void_count"], 0)
+        self.assertTrue(result["failed_transfer_observed"])
+        self.assertEqual(result["failed_transfer_ranks"], ["p.pp3"])
+
+    def test_verdict_decode_rank_is_not_a_prefill_stage(self):
+        result = self.verdict_result(self.verdict_log(
+            "dstore_fetch_stage=0 void_count=0 failed_transfer_count=0 verdict_waits=0 verdict_wait_us=0").replace(
+                "dstore_role=ctx", "dstore_role=gen"))
+        self.assertFalse(result["per_rank_stage"])
+        self.assertIsNone(result["failed_transfer_observed"])
+
+    def test_verdict_cli_prints_counters_and_writes_readout(self):
+        log = self.write("p.log", self.verdict_log(
+            "dstore_fetch_stage=3 void_count=1 failed_transfer_count=1 verdict_waits=2 verdict_wait_us=30"))
+        target = self.root / "readout.json"
+        argv = ["read_mechanism", "logs", "--rank-log", str(log),
+                "--start", "2026-12-11T10:00:00Z", "--end", "2026-12-11T10:01:00Z",
+                "--log-utc-offset=+00:00", "--out", str(target)]
+        out = io.StringIO()
+        with patch("sys.argv", argv), contextlib.redirect_stdout(out):
+            reader.main()
+        printed = json.loads(out.getvalue())["verdict_counters"]
+        saved = json.loads(target.read_text())
+        self.assertEqual(saved["verdict_counters"], printed)
+        self.assertEqual(printed["status"], "FAILED_TRANSFER")
+        self.assertIsNone(saved["T2_pass"])
+
+    def test_verdict_bad_numeric_counter_is_refused(self):
+        for field in ("void_count=-1", "verdict_waits=0.5", "verdict_wait_us=1e999"):
+            with self.assertRaises(ValueError):
+                self.verdict_result(self.verdict_log(field))
 
     def test_native_rounded_usage_remains_nonexact(self):
         path = self.write("d.out", "[2026-12-11 00:00:01 DP0 TP0] Decode batch, #running-req: 2, pre-allocated usage: 0.93, #prealloc-req: 91, #transfer-req: 13, #retracted-req: 0\n")

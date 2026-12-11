@@ -16,6 +16,9 @@ import re
 import statistics
 
 
+VERDICT_KEYS = ("void_count", "failed_transfer_count", "verdict_waits", "verdict_wait_us")
+
+
 RANK_KEYS = ("claims", "gen_dones", "gen_lost", "landed_ok", "landed_failed",
              "plan_hit", "plan_miss", "plan_hit_pages")
 KEEPER_KEYS = ("held_pages", "holds", "adopted", "declined", "dropped_pages",
@@ -87,6 +90,46 @@ def fields(section):
             for k, v in KV.findall(section)}
 
 
+def verdict_fields(raw, source, role):
+    """Explicit zeros are evidence; absent counters from an older emitter are unknown."""
+    result = {key: raw.get(key) for key in VERDICT_KEYS}
+    result["stage"] = raw.get("dstore_fetch_stage")
+    for key, value in result.items():
+        if value is not None:
+            number(value, source + " " + key)
+            if int(value) != value:
+                raise ValueError(f"{source}: {key} must be an integer")
+    result["role"] = role
+    return result
+
+
+def verdict_summary(log_result):
+    """Show stage-local cumulative snapshots, never add the same request across P stages."""
+    stages, failed = {}, []
+    for rank, rows in log_result["ranks"].items():
+        # Untimed snapshots are kept by read_logs, but do not prove any window's counters.
+        timed = [row for row in rows if row["time"] is not None]
+        if not timed:
+            continue
+        row = max(timed, key=lambda value: value["time"])
+        values = row.get("verdict", {**dict.fromkeys(VERDICT_KEYS), "stage": None})
+        if values.get("role") != "ctx":
+            continue
+        stages[rank] = {**values, "time": row["time"], "source": row["source"]}
+        # Preserve a failure even if a later snapshot follows a process counter reset.
+        counts = [item.get("verdict", {}).get("failed_transfer_count") for item in timed]
+        if any(count is not None and count > 0 for count in counts):
+            failed.append(rank)
+    missing = [rank for rank, row in stages.items() if any(row[key] is None for key in (*VERDICT_KEYS, "stage"))]
+    status = "FAILED_TRANSFER" if failed else "UNKNOWN"
+    if stages and not missing and not failed:
+        status = "NO_FAILED_TRANSFER_IN_OBSERVED_SNAPSHOTS"
+    return {"status": status, "failed_transfer_observed": True if failed else (False if stages and not missing else None),
+            "failed_transfer_ranks": failed, "missing_counter_ranks": missing, "per_rank_stage": stages,
+            "scope": "latest timestamped cumulative snapshot per rank inside [start,end); not window deltas",
+            "qualification": "any failed transfer marks this arm; zero snapshots alone do not establish clean completion or T2 PASS"}
+
+
 def read_logs(paths, start, end, tz):
     ranks, native, landings, warnings = defaultdict(list), defaultdict(list), [], []
     for path in paths:
@@ -112,8 +155,10 @@ def read_logs(paths, start, end, tz):
                 # but a missing keeper/mover section means no evidence.
                 mover = ({k: raw["mover"].get(k, 0) for k in ("loads", "load_bytes", "load_xfers")}
                          if "mover" in raw else None)
+                role = re.search(r"\bdstore_role=(ctx|gen)\b", body)
                 ranks[m[1]].append({"time": t, "source": src, "rank": rank_values,
-                                    "keeper": keeper, "mover": mover})
+                                    "keeper": keeper, "mover": mover,
+                                    "verdict": verdict_fields(raw["rank"], src, role[1] if role else None)})
             m = re.search(r"\[ATRIUM_SGL\]\s+(\S+)\s+dreq landed rid=(\S+) pages=(\d+) t=(" + NUM + r")", line)
             if m and start <= float(m[4]) < end:
                 landings.append({"rank": m[1], "rid": m[2], "pages": int(m[3]),
@@ -435,11 +480,14 @@ def main():
             result["service"] = read_service(args.service_stats, start, end)
             result["diagnostic"] = read_trace(args.trace, start, end)
             result["members"] = compare_members(json.loads(Path(args.members).read_text()), result) if args.members else {}
+            result["verdict_counters"] = verdict_summary(result)
             result["T2_pass"] = None
             result["T4_some_exact_page_samples_available"] = bool(result["diagnostic"]["reserved_pages_over_time"])
             result["T4_full_test_pass"] = None
             result["scheduler_no_new_gpu_sync"] = None
         Path(args.out).write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        if args.command == "logs":
+            print(json.dumps({"verdict_counters": result["verdict_counters"]}, indent=2, allow_nan=False))
     except (ValueError, KeyError, TypeError, OSError) as exc:
         parser.error(str(exc))
 

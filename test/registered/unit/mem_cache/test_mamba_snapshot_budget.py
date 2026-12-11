@@ -1,14 +1,44 @@
-"""A fixed snapshot budget must not consume native active state capacity."""
+"""A fixed snapshot budget must not consume native active state capacity.
 
+Execute the actual sizing method without importing the GPU runtime: this test
+only needs configuration accessors and checks the separate persistent budget.
+"""
+
+import __future__
+import ast
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
-from sglang.srt import runtime_context as rc
-from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-from sglang.srt.runtime_context import get_schedule
-from sglang.test.ci.ci_register import register_cpu_ci
+REPO = Path(__file__).resolve().parents[4]
 
+
+def source_function(path, name, namespace, *, owner=None):
+    path = REPO / path
+    tree = ast.parse(path.read_text(), filename=str(path))
+    body = tree.body
+    if owner is not None:
+        body = next(
+            node.body
+            for node in body
+            if isinstance(node, ast.ClassDef) and node.name == owner
+        )
+    function = next(
+        node
+        for node in body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    module = ast.Module(body=[function], type_ignores=[])
+    exec(
+        compile(module, str(path), "exec", flags=__future__.annotations.compiler_flag),
+        namespace,
+    )
+    return namespace[name]
+
+
+register_cpu_ci = source_function(
+    "python/sglang/test/ci/ci_register.py", "register_cpu_ci", {}
+)
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
@@ -27,19 +57,41 @@ class TestMambaSnapshotBudget(unittest.TestCase):
         )
 
         def remaining(capacity):
-            with (
-                envs.SGLANG_KDA_SNAPSHOT_CAPACITY.override(capacity),
-                rc.get_context().override_server_args(
-                    disable_radix_cache=True,
-                    max_mamba_cache_size=3,
-                    max_running_requests=3,
-                    enable_linear_replayssm_spec=False,
-                    enable_unified_memory=False,
+            schedule = SimpleNamespace(max_mamba_cache_size=3, max_running_requests=3)
+            memory = SimpleNamespace(
+                disable_radix_cache=True, enable_unified_memory=False
+            )
+            execution = SimpleNamespace(
+                mamba=SimpleNamespace(enable_linear_replayssm_spec=False)
+            )
+            overrides = []
+
+            def override(scope, **values):
+                overrides.append((scope, values))
+                vars(schedule).update(values)
+
+            namespace = {
+                "envs": SimpleNamespace(
+                    SGLANG_KDA_SNAPSHOT_CAPACITY=SimpleNamespace(get=lambda: capacity)
                 ),
-            ):
-                result = KVCacheConfigurator._handle_max_mamba_cache(fake, 1.0)
-                self.assertEqual(get_schedule().max_mamba_cache_size, 3)
-                return result
+                "get_schedule": lambda: schedule,
+                "get_memory": lambda: memory,
+                "get_exec": lambda: execution,
+                "get_context": lambda: SimpleNamespace(override=override),
+            }
+            handle_max_mamba_cache = source_function(
+                "python/sglang/srt/mem_cache/kv_cache_configurator.py",
+                "_handle_max_mamba_cache",
+                namespace,
+                owner="KVCacheConfigurator",
+            )
+            result = handle_max_mamba_cache(fake, 1.0)
+            self.assertEqual(schedule.max_mamba_cache_size, 3)
+            self.assertEqual(
+                overrides,
+                [("mamba_pool.per_dp_shard", {"max_mamba_cache_size": 3})],
+            )
+            return result
 
         self.assertEqual((remaining(0) - remaining(2)) * (1 << 30), 8 << 20)
 

@@ -12,8 +12,9 @@ HERE = Path(__file__).resolve().parent
 U8 = HERE.parents[1] / "u8" / "recipes"
 IMAGE_BASE = "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
 S_BASE = "63be4242235d8d54a4d2a79ba3b33f38b7f3447a"
+NO7_BASE = "f74586a8b"
 RUST_PIN = "18f0ac81a20ff6e5fa5798729e29eef53777155d"
-REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-int"
+REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-int2"
 INHERITED_REMOTE = REMOTE.rsplit("/", 1)[0] + "/gbrig"
 
 
@@ -41,8 +42,9 @@ def bind(atrium, sglang, out):
     u8 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(u8)
     a, s = git(atrium, "rev-parse", "HEAD"), git(sglang, "rev-parse", "HEAD")
-    assert git(atrium, "branch", "--show-current") == "k31-dstore-int"
-    assert git(sglang, "branch", "--show-current") == "r1210-dstore-int"
+    assert git(atrium, "branch", "--show-current") == "k31-dstore-int2"
+    assert git(sglang, "branch", "--show-current") == "r1210-dstore-int2"
+    subprocess.run(["git", "-C", str(atrium), "merge-base", "--is-ancestor", NO7_BASE, a], check=True)
     subprocess.run(["git", "-C", str(sglang), "merge-base", "--is-ancestor", S_BASE, s], check=True)
     u8.SOURCE = s
     policy = u8.validate_native_policy(sglang)
@@ -53,13 +55,14 @@ def bind(atrium, sglang, out):
     dirty = {"atrium": bool(git(atrium, "status", "--porcelain")),
              "sglang": bool(git(sglang, "status", "--porcelain"))}
     artifact = f"{REMOTE}/artifacts/{a}"
-    recipe["name"] = "ds-int-gb300-mechanism"
+    recipe["name"] = "ds-int2-gb300-mechanism"
     recipe["extra_mount"] = [f"{artifact}/tree:/aria-atrium/tree:ro",
                              f"{artifact}/plugin_site:/aria-atrium/plugin_site:ro",
                              f"{artifact}/native:/aria-atrium/native:ro"]
     for role in recipe["roles"].values():
         role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": "16",
-                           "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1"})
+                           "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
+                           "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
     recipe["roles"]["prefill"]["env"].update({
         "ATRIUM_DSTORE_GATHER_LIBRARY": "/aria-atrium/native/libdcp_gather.so",
         "ATRIUM_DSTORE_STAGE_BLOCKS": "1536", "ATRIUM_DSTORE_STAGE_SLOTS": "2"})
@@ -70,9 +73,10 @@ def bind(atrium, sglang, out):
     argv = directory["command"]
     argv[argv.index("--expect") + 1] = "16"
     argv += ["--set", "dstore=1", "--set", "state_pool_slots=16",
-             "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1"]
+             "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
+             "--set", "lost_main_handover=1"]
     recipe["sbatch_directives"] = {
-        "comment": "lead=kimi31pro-atrium-maxtput;task=ds-int-mechanism", "qos": "short"}
+        "comment": "lead=kimi31pro-atrium-maxtput;task=ds-int2-mechanism", "qos": "short"}
     recipe["slurm"] = {"time_limit": "01:50:00"}
     # The existing extension's entire crate, build inputs and Python binding are unchanged.
     # This proves source ABI identity; the launcher still verifies the inherited binary SHA.
@@ -92,8 +96,8 @@ def bind(atrium, sglang, out):
     contract.update({
         "schema": "dstore-int-recipe-contract/1", "classification": "desk-qualified mechanism recipe; no runtime measurement",
         "ready_to_boot": not any(dirty.values()), "working_tree_dirty": dirty,
-        "atrium_branch": "k31-dstore-int", "atrium_commit": a, "atrium_repository": str(atrium.resolve()),
-        "sglang_branch": "r1210-dstore-int", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
+        "atrium_branch": "k31-dstore-int2", "atrium_no7_base": git(atrium, "rev-parse", NO7_BASE), "atrium_commit": a, "atrium_repository": str(atrium.resolve()),
+        "sglang_branch": "r1210-dstore-int2", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
         "sglang_overlay": "sglang-image-to-int.patch", "overlay_base": IMAGE_BASE,
         "overlay_sha256": hashlib.sha256(patch).hexdigest(), "artifact_root": artifact,
         "workspace": workspace,
@@ -101,12 +105,17 @@ def bind(atrium, sglang, out):
                                   "crate_tree": git(sglang,"rev-parse",s+":rust/sglang-radix-tree")},
         "mechanism_budgets": {"state_hbm_slots_per_D_member":16,"host_GiB_per_D_member":16,
                               "P_staging_blocks":1536,"P_staging_slots":2},
-        "open_seams": {"RETRY": "U7 retry/park and SGLang U8b held; VOID keeps base handling and increments dstore_void",
+        "open_seams": {"RETRY": "Q7 reopened; U7 retry/park and SGLang U8b held; pipeline P VOID fails only that request transfer, counted, with no requeue",
                        "SECOND_HOST_TIER": "first mechanism uses own D host only; P passive host NIC WRITE is outside this recipe",
                        "RUNTIME": "GPU correctness, actual registration capacity, NIC ABI and measured costs require the next GB300 run"},
     })
     contract["requirements"]["demotion"] = ["D HBM -> own D host (completed idle units, by value)"]
-    contract["requirements"]["generation_scope"] = "all four DCP members and immutable state"
+    contract["requirements"]["generation_scope"] = "all four DCP members and immutable state; per-member export epochs remain on"
+    contract["requirements"]["void_rule"] = "failed P read fails that request transfer; peers proceed; nothing requeued"
+    contract["requirements"]["run_counters"] = ["void_count", "failed_transfer_count", "verdict_waits", "verdict_wait_us"]
+    contract["requirements"]["lost_main_handover"] = "required: preserve leased host copies past a lost decode chain cut"
+    contract["cost_ledger"] = {"P_VERDICT_and_epochs": "possible normal-path cost; no zero-cost claim",
+                             "PP_late_wait": "PP late wait present, measured 0 waits on GB300 PP4 (Atrium lead)"}
     checks = {"recipe_invariants":"PASS","policy":policy,"rust_source_abi":"PASS",
               "cluster_contact":False,"gpu_execution":False,"runtime_or_performance_claim":False}
     for name, value in (("dstore-lhr.yaml",recipe),("native-lhr.yaml",native),
@@ -118,7 +127,7 @@ def bind(atrium, sglang, out):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--atrium-repo", type=Path, required=True)
+    ap.add_argument("--atrium-repo", type=Path, default=Path.home() / "Documents/Projects/atrium-k31-int2")
     ap.add_argument("--sglang-repo", type=Path, default=HERE.parents[3])
     ap.add_argument("--out", type=Path, required=True)
     args=ap.parse_args()
