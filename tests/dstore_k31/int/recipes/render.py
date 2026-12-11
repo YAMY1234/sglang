@@ -63,7 +63,9 @@ def bind(atrium, sglang, out):
         role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": "16",
                            "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
                            "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
+    # One PP8 instance spans both prefill hosts; hostname defaults split its membership.
     recipe["roles"]["prefill"]["env"].update({
+        "ATRIUM_NAME": "dstore-prefill",
         "ATRIUM_DSTORE_GATHER_LIBRARY": "/aria-atrium/native/libdcp_gather.so",
         "ATRIUM_DSTORE_STAGE_BLOCKS": "1536", "ATRIUM_DSTORE_STAGE_SLOTS": "2"})
     recipe["roles"]["decode"]["env"].update({
