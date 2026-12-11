@@ -1,0 +1,19 @@
+# Fixed-S bridge probes
+
+Run from the unit directory (no torch import, GPU or dependency install):
+
+```sh
+SGLANG_BRIDGE_ROOT=/home/yangminl/Documents/Projects/sglang-k31-dstore-u8 OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B bridge_tests/test_bridge.py
+```
+
+The committed copy lives at `tests/dstore_k31/u8/test_bridge.py`. From that checkout:
+
+```sh
+OMP_NUM_THREADS=4 /home/yangminl/.local/bin/python3.12 -I -B tests/dstore_k31/u8/test_bridge.py
+```
+
+The fixture extracts actual functions from the selected checkout with the Python AST and supplies small host-only collaborators. It does not duplicate the functions under test or import the serving stack.
+
+The tests establish outer early-send suppression, native result side effects before the ordinary sender gate, host-only selective result views for the no-optional-payload case, positional DCP cursor behavior, terminal sender refusal, state left by native retract, and queued transfer ownership absent from the dequeued-work counter.
+
+These are contract probes, not an implementation of request-local retry or a full partial-result continuation. They do not establish PP consensus, cancellation of in-flight DMA, D reservation reuse, optional result payload slicing, memory generations, or no-read TPOT. The native counter fixture executes the real Mooncake enqueue method and FastQueue, but does not run a transfer worker or CUDA event.
