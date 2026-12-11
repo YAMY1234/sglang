@@ -165,5 +165,32 @@ class ReadWindowsTest(unittest.TestCase):
         self.assertEqual(native['dp_streams']['0']['covered_seconds'],300)
         self.assertEqual(native['dp_streams']['0']['coverage_fraction'],1)
 
+    def test_phase_cancellations_omitted_from_export_stay_outside_arm_cohorts(self):
+        # Actual retained gbrig native-smoke phase-complete line: JSONL contains
+        # 654 profiling successes but none of these 589 cancelled credits.
+        raw='23:09:25.492 NOTICE   Phase profiling (profiling) complete | completed=654, cancelled=589, errors=0 | sessions: completed=4, cancelled=4 | elapsed=640.00s | grace_period_timeout=True (runner.py:1162)'
+        (self.root/'benchmark.out').write_text(raw+'\n')
+        self.request(1000,1002)
+        self.write_client()
+        result=self.read()
+        official=result['official_client_phase_totals']['phases'][0]
+        self.assertEqual(official['successful'],654)
+        self.assertEqual(official['failed'],0)
+        self.assertEqual(official['cancelled'],589)
+        self.assertEqual(official['elapsed_s'],640)
+        self.assertEqual(official['source']['raw'],raw)
+        self.assertEqual(official['source']['line'],1)
+        coverage=result['client_export_coverage']['by_phase']['profiling']
+        self.assertEqual(coverage['cancelled_not_represented'],589)
+        self.assertEqual(coverage['all_outcome_export_fraction'],1/1243)
+        self.assertEqual(result['windows'][0]['client']['start_cohort']['cancelled'],0)
+        self.assertEqual(result['windows'][0]['client']['completion_cohort']['errors'],0)
+        # Credit completed includes errors; parse comma counts, not session counts.
+        (self.root/'benchmark.out').write_text('Phase warmup (warmup) complete | completed=1,010, cancelled=2, errors=10 | sessions: completed=3, cancelled=1 | elapsed=100.20s\n')
+        official=self.read()['official_client_phase_totals']['phases'][0]
+        self.assertEqual(official['successful'],1000)
+        self.assertEqual(official['failed'],10)
+        self.assertEqual(official['cancelled'],2)
+
 
 if __name__=='__main__':unittest.main()

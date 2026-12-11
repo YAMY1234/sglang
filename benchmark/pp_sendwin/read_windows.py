@@ -260,7 +260,7 @@ def read_client(logs,windows,as_of,paths=None):
         # A compressed/uncompressed duplicate is not two independent clients.
         paths += [p for p in sorted(logs.rglob('profile_export.jsonl.gz')) if not p.with_suffix('').exists()]
     for path in paths:
-        path=Path(path); counts=Counter(); phases=Counter(); last_line=0
+        path=Path(path); counts=Counter(); phases=Counter(); outcomes=defaultdict(Counter); last_line=0
         first_start=last_end=None
         opener=gzip.open if path.suffix=='.gz' else open
         with opener(path,'rt') as stream:
@@ -272,23 +272,76 @@ def read_client(logs,windows,as_of,paths=None):
                 md=row.get('metadata') or {}
                 if not isinstance(md,dict): counts['malformed_metadata']+=1; continue
                 phase=md.get('benchmark_phase','unknown'); phases[str(phase)]+=1
-                if phase != 'profiling': continue
                 s,e=number(md.get('request_start_ns')),number(md.get('request_end_ns'))
                 s=s/1e9 if s is not None else None
                 e=e/1e9 if e is not None else None
-                if s is not None: first_start=s if first_start is None else min(first_start,s)
-                if e is not None: last_end=e if last_end is None else max(last_end,e)
+                if phase == 'profiling':
+                    if s is not None: first_start=s if first_start is None else min(first_start,s)
+                    if e is not None: last_end=e if last_end is None else max(last_end,e)
                 if s is not None and e is not None and e < s:
                     counts['negative_lifetime']+=1; continue
                 if (s is not None and s >= as_of) or (e is not None and e > as_of):
                     counts['future_records']+=1; continue
+                error,cancel=truth(row.get('error')),truth(md.get('was_cancelled'))
+                outcome=outcomes[str(phase)]
+                outcome['records']+=1
+                outcome['successful']+=not error and not cancel
+                outcome['errors']+=error
+                outcome['cancelled']+=cancel
+                outcome['noncancelled']+=not cancel
+                if phase != 'profiling': continue
                 if s is None: counts['missing_start']+=1
                 if e is None: counts['missing_end']+=1
                 for w in windows:
                     w.client.add(row,path,last_line,w.contains(s),w.contains(e),as_of)
         sources.append(dict(path=str(path),bytes=path.stat().st_size,lines=last_line,counts=dict(counts),
-                            phases=dict(phases),first_start_epoch=first_start,last_end_epoch=last_end))
+                            phases=dict(phases),exported_outcomes_by_phase={k:dict(v) for k,v in outcomes.items()},
+                            first_start_epoch=first_start,last_end_epoch=last_end))
     return sources
+
+
+def read_phase_summaries(logs):
+    """Whole-phase credit totals; omitted cancellations have no arm timestamps."""
+    path=logs/'benchmark.out'
+    pattern=re.compile(r'Phase (?P<name>\S+) \((?P<kind>warmup|profiling)\) complete \| '
+        r'completed=(?P<completed>[\d,]+), cancelled=(?P<cancelled>[\d,]+), errors=(?P<errors>[\d,]+)'
+        r'.*?\| elapsed=(?P<elapsed>[\d.]+)s')
+    rows=[];last_line=0
+    if path.exists():
+        with path.open(errors='replace') as stream:
+            for last_line,line in enumerate(stream,1):
+                match=pattern.search(line)
+                if not match: continue
+                completed,errors,cancelled=(int(match[k].replace(',','')) for k in ('completed','errors','cancelled'))
+                rows.append(dict(phase_name=match['name'],phase_kind=match['kind'],
+                    completed=completed,successful=completed-errors,failed=errors,cancelled=cancelled,
+                    elapsed_s=float(match['elapsed']),grace_period_timeout='grace_period_timeout=True' in line,
+                    source=dict(path=str(path),line=last_line,raw=line.rstrip('\n'))))
+    return dict(scope='Whole-phase credit totals from benchmark.out; not arm cohorts and not clipped to as_of.',
+        status='observed' if rows else 'not_observed',phases=rows,
+        source=dict(path=str(path),lines=last_line,bytes=path.stat().st_size if path.exists() else None),
+        completed_semantics='AIPerf completed includes successes and errors, excludes cancelled; successful = completed - errors.')
+
+
+def export_coverage(client_sources,phase_summaries):
+    exported=defaultdict(Counter)
+    for source in client_sources:
+        for phase,counts in source['exported_outcomes_by_phase'].items(): exported[phase].update(counts)
+    official=defaultdict(list)
+    for phase in phase_summaries['phases']: official[phase['phase_kind']].append(phase)
+    result={}
+    for phase in sorted(exported.keys() | official.keys()):
+        counts=dict(exported[phase]) if phase in exported else None
+        complete=official[phase][0] if len(official[phase])==1 else None
+        result[phase]=dict(exported=counts,official_summary_count=len(official[phase]),
+            official_completed=complete['completed'] if complete else None,
+            official_cancelled=complete['cancelled'] if complete else None,
+            noncancelled_export_fraction=ratio(counts.get('noncancelled',0),complete['completed']) if counts and complete else None,
+            all_outcome_export_fraction=ratio(counts.get('records',0),complete['completed']+complete['cancelled']) if counts and complete else None,
+            cancelled_not_represented=complete['cancelled']-counts.get('cancelled',0) if counts and complete else None)
+    return dict(status='exports_present' if client_sources else 'exports_unavailable',by_phase=result,
+        qualification='Arm errors/cancelled count exported records only. In-flight cancellations can be absent from JSONL; whole-phase credit totals remain separate. Start-cohort TTFT is completion/export-censored until drain. Live records can lag buffered export; whole-phase totals may be recorded after as_of. No missing record is assigned to an arm.',
+        fraction_scope='Fractions compare all supplied exports through as_of with a single completed phase of that kind; null if no unique phase summary or export. Counts are not inferred from fractions.')
 
 
 
@@ -381,6 +434,7 @@ def read(logs,manifest_path=None,as_of=None,arms=None,baseline_only=False,client
     main,windows,rejected=build_windows(manifest,as_of,arms,baseline_only)
     pp_sources=read_pp(logs,windows,as_of)
     client_sources=read_client(logs,windows,as_of,client_paths)
+    phase_summaries=read_phase_summaries(logs)
     native_sources,native=read_native_rates(logs,windows,as_of,decode_timezone_offset)
     results=[]
     for w,blocks in main:
@@ -410,12 +464,13 @@ def read(logs,manifest_path=None,as_of=None,arms=None,baseline_only=False,client
             threshold_ms=5,send_commit_ms_per_forward=gate,gate_ms_per_forward=components,
             largest_gate_component=max(known,key=known.get) if known else None),
         windows=results,comparison=arm_comparison(results),rejected_manifest_windows=rejected,
+        official_client_phase_totals=phase_summaries,client_export_coverage=export_coverage(client_sources,phase_summaries),
         probe_exact=manifest.get('probe_exact'),sources=dict(prefill=pp_sources,client=client_sources,native_decode_logs=native_sources),
         methodology={
             'boundaries':'Manifest epoch seconds; [start,end), clipped to as_of. Future windows and future-timestamped records are never credited.',
             'prefill':'Count each stage separately; PP0 is useful new-token rate, never sum the same tokens over all PP stages. Stage 0 requires matching arm; other stages use window timestamps because their control label remains boot.',
             'duty':'sum(fwd_ms)/(sum(fwd_ms)+sum(gap_cpu_ms)+sum(gap_dep_ms)); null if any required gap is unavailable. wall_busy=sum(fwd_ms)/(observed window seconds*1000). Events are selected by launch wall time, so boundaries can shift by a forward span.',
-            'client':'TTFT p50/p90 linear interpolation in successful start cohort; output tokens credit successful end cohort. Errors and cancelled records counted separately and can overlap. Missing metrics yield null, with observed-value counts.',
+            'client':'TTFT p50/p90 linear interpolation in successful start cohort; output tokens credit successful end cohort. Errors and cancelled count exported records only and can overlap. Whole-phase credit cancellations are separate because omitted records have no cohort timestamps. Missing metrics yield null, with observed-value counts.',
             'partial':'Partial rates divide by elapsed observed span and are labelled partial; completion-export delay can undercount current live windows. Start-cohort TTFT can remain incomplete until request drain.',
             'normalization':'No GPU-count normalization, clock correction, workload reweighting or warmup inference.',
         })
