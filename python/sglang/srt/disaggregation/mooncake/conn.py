@@ -15,7 +15,7 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, KVTransferMetric, StateType
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
     ABORT_TAG,
@@ -4014,6 +4014,152 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+    # Read-free requests pay only the send-entry check; no per-request setup.
+    _atrium_send_blocked = False
+    _atrium_read_attempt = None
+
+    def _assert_atrium_unsent(self) -> None:
+        # Zero dequeued work alone cannot prove quiet: descriptors may be queued.
+        # Native send advances these fields before posting its first descriptor.
+        if (
+            self.curr_idx != 0
+            or self._last_chunk_time is not None
+            or self._transfer_start_time is not None
+            or self._transfer_num_kv_indices != 0
+            or self._transfer_num_state_indices != 0
+            or self.kv_mgr._staging_outstanding.get(self.bootstrap_room, 0) != 0
+        ):
+            raise RuntimeError("Atrium Q7 requires a sender that has never posted KV")
+
+    def begin_atrium_read(self, attempt) -> None:
+        """Arm before any send, including the next chunk's cached-prefix send.
+
+        The scheduler owns this sender. It must hold outer send bookkeeping too;
+        this final guard prevents a direct sender call from posting descriptors.
+        """
+        if attempt is None:
+            raise ValueError("Atrium read attempt must have a non-None identity")
+        if self._atrium_read_attempt == attempt:
+            return
+        if self._atrium_send_blocked:
+            raise RuntimeError("An Atrium read attempt is already pending")
+        self._assert_atrium_unsent()
+        self._atrium_read_attempt = attempt
+        self._atrium_read_passed = None
+        self._atrium_send_blocked = True
+        # prefill_start may have started this clock at reservation. A held read
+        # has no transport to time; the first post-verdict poll starts it again.
+        self._inflight_since = None
+
+    def resolve_atrium_read(self, attempt, passed: bool) -> bool:
+        """Open on PASS; MISS stays closed until restart. Ignore stale verdicts."""
+        if attempt != self._atrium_read_attempt:
+            return False
+        if self._atrium_read_passed is not None:
+            if self._atrium_read_passed != passed:
+                raise RuntimeError("Atrium read verdict cannot change after resolution")
+            return True
+        self._atrium_read_passed = passed
+        self._atrium_send_blocked = not passed
+        return True
+
+    def restart_atrium_attempt(self, attempt) -> bool:
+        """Restart a failed, never-posted read using the same decode reservation.
+
+        No drain/wait is needed: the closed send gate kept descriptors out of the
+        native queue. Already-posted or terminal rooms violate Q7 and are refused.
+        The caller first retires the attempt's GPU work and outer send records.
+        """
+        if attempt != self._atrium_read_attempt:
+            return False
+        if not self._atrium_send_blocked or self._atrium_read_passed is not False:
+            raise RuntimeError("Atrium sender restart requires a MISS verdict")
+        self._assert_atrium_unsent()
+        status = self.kv_mgr.request_status.get(self.bootstrap_room)
+        if not self._owns_bootstrap_room or status not in (
+            KVPoll.Bootstrapping,
+            KVPoll.WaitingForInput,
+        ):
+            raise RuntimeError("Atrium retry cannot reuse a released decode reservation")
+
+        self.curr_idx = 0
+        self.conclude_state = None
+        self._last_chunk_time = None
+        self._inflight_since = None
+        self._transfer_start_time = None
+        self._prefill_complete_time = None
+        self._early_send_wait_event = None
+        self.init_time = time.time()
+        self._transfer_metric = KVTransferMetric()
+        self._transfer_num_kv_indices = 0
+        self._transfer_num_state_indices = 0
+        self._transfer_state_bytes = 0
+        self._atrium_read_attempt = None
+        self._atrium_read_passed = None
+        self._atrium_send_blocked = False
+        return True
+
+    def _atrium_held_status(self) -> KVPoll:
+        # Preserve native bootstrap readiness using only this stage's local
+        # status. A held read must not look bootstrapped or start timeout work.
+        status = self.kv_mgr.request_status.get(self.bootstrap_room, KVPoll.Failed)
+        if status in (KVPoll.Bootstrapping, KVPoll.Failed):
+            return status
+        return KVPoll.WaitingForInput
+
+    def poll(self) -> KVPoll:
+        if self._atrium_read_attempt is not None:
+            # Local Success must not conclude a sender ahead of PP consensus.
+            return self.poll_pp_consensus()
+        return self._poll_with_status(self.kv_mgr.check_status)
+
+    def own_status(self) -> KVPoll:
+        if self._atrium_read_attempt is not None:
+            # Disable stage-local early release for this read attempt. The
+            # existing PP consensus relay still releases it on actual Success.
+            return self._atrium_held_status()
+        # Keep the native body to avoid an extra dispatch on read-free polls.
+        if self.conclude_state is not None:
+            return self.conclude_state
+        if self.bootstrap_room not in self.kv_mgr.request_status:
+            return KVPoll.Failed
+        status = self.kv_mgr.check_status(self.bootstrap_room)
+        if status == KVPoll.Success and (
+            self.kv_mgr._staging_outstanding.get(self.bootstrap_room, 0) > 0
+            or (
+                self.kv_mgr.defer_decode_allocation
+                and self.bootstrap_room in self.kv_mgr._staging_outstanding
+            )
+        ):
+            return KVPoll.Transferring
+        return status
+
+    def poll_pp_consensus(self) -> KVPoll:
+        # A held result is not a transport timeout: do not start/poll its clock.
+        if self._atrium_read_attempt is not None:
+            if self._atrium_send_blocked:
+                # The local PP0 replica suffices and real peer failure needs
+                # progress. Reuse its cache lock; no communication or new wait.
+                if (
+                    self.kv_mgr.pp_size > 1
+                    and self.kv_mgr.pp_rank == 0
+                    and self.kv_mgr.check_status_pp_consensus(self.bootstrap_room)
+                    == KVPoll.Failed
+                ):
+                    return KVPoll.Failed
+                return self._atrium_held_status()
+            if self.kv_mgr.pp_size == 1:
+                # PP1 uses a plain dict, which has no collect().
+                if self._inflight_since is None:
+                    self._inflight_since = time.perf_counter()
+                return self._poll_with_status(self.kv_mgr.check_status)
+            if self.kv_mgr.pp_rank != 0:
+                # Only PP0 owns replicated peer statuses. A local optimistic
+                # poll on another stage must not conclude/cache local Success.
+                return CommonKVSender.own_status(self)
+        if self._inflight_since is None:
+            self._inflight_since = time.perf_counter()
+        return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
@@ -4024,6 +4170,8 @@ class MooncakeKVSender(CommonKVSender):
         indices_event: Optional[object] = None,
         send_aux: bool = True,
     ):
+        if self._atrium_send_blocked:
+            return
         super().send(
             kv_indices=kv_indices,
             state_indices=state_indices,

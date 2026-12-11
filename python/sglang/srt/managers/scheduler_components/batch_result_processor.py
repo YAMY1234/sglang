@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import copy
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -91,6 +92,212 @@ def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     if stride is None or stride < 1:
         raise RuntimeError("speculative result is missing a positive output row stride")
     return stride
+
+
+@dataclass(slots=True)
+class _AtriumPrefillRow:
+    """Original result coordinates plus the row's local continuation state."""
+
+    i: int
+    req: Req
+    attempt: object
+    attempt_id: object
+    final: bool
+    still_chunking: bool
+    end_idx: int
+    logprob_pt: int
+    output_start: int
+    state: str = "NEW"
+    accounted: bool = False
+    inflight_enqueued: bool = False
+    auxiliary_notified: bool = False
+
+
+class AtriumPrefillResult:
+    """Resume individual read-bearing prefill rows using the native row body.
+
+    Constructed only by the Atrium result bridge. Preparation and original row
+    coordinates are retained; no result tensor or batch is filtered on replay.
+    Scheduler progress only reads local verdict state and never waits for it.
+    """
+
+    def __init__(self, batch, result, blocked):
+        # Keep full original alignment even if native scheduling reuses batch.
+        self.batch = copy(batch)
+        self.batch.reqs = list(batch.reqs)
+        self.result = result
+        self.blocked = blocked
+        self.prepared = None
+        self.rows = []
+        self.commits = []
+        self.auxiliary_consumed = False
+
+    def prepare(self, sched, prepared=None, **kwargs):
+        """Save the native, once-materialized host payload and row coordinates."""
+        if self.prepared is not None:
+            return
+        prepared = prepared if prepared is not None else kwargs
+        # Native batch filtering/merging rebinds Eagle's tensor attributes.
+        # Retain the original row tensors without copying device data or adding
+        # a GPU wait; hidden/DSA payloads below are already native host copies.
+        if prepared.get("draft_input") is not None:
+            prepared["draft_input"] = copy(prepared["draft_input"])
+        tokens = prepared["next_token_ids"]
+        assert len(tokens) == len(self.batch.reqs)
+        lengths = prepared.get("extend_input_len_per_req")
+        starts = prepared.get("extend_logprob_start_len_per_req")
+        output_starts = prepared.get("auxiliary_output_starts")
+        rows = []
+        logprob_pt = 0
+        for i, req in enumerate(self.batch.reqs):
+            rows.append(
+                _AtriumPrefillRow(
+                    i=i,
+                    req=req,
+                    attempt=getattr(req, "_atrium_attempt", None),
+                    attempt_id=getattr(
+                        getattr(req, "cache_request_handle", None), "attempt_id", None
+                    ),
+                    final=req.inflight_middle_chunks <= 0,
+                    still_chunking=sched.chunked_req is req
+                    or (
+                        req.extend_end is not None
+                        and req.extend_end >= len(req.origin_input_ids)
+                    ),
+                    end_idx=req.tmp_end_idx,
+                    logprob_pt=logprob_pt,
+                    output_start=(
+                        output_starts[i]
+                        if output_starts is not None
+                        else SchedulerBatchResultProcessor._visible_output_len(req)
+                    ),
+                )
+            )
+            if req.return_logprob and lengths is not None and starts[i] < lengths[i]:
+                logprob_pt += lengths[i] - starts[i]
+        self.prepared = prepared
+        self.rows = rows
+        self.commits = [None] * len(rows)
+
+    def rows_to_process(self):
+        """Original indices survive skipped peers and ragged logprob payloads."""
+        tokens = self.prepared["next_token_ids"]
+        for i, row in enumerate(self.rows):
+            if row.state in ("NEW", "HOLD"):
+                yield i, (row.req, tokens[i])
+
+    def _status(self, row):
+        req = row.req
+        if getattr(req, "_atrium_transfer_failed", False):
+            return "MISS"
+        current_attempt_id = getattr(
+            getattr(req, "cache_request_handle", None), "attempt_id", None
+        )
+        if current_attempt_id != row.attempt_id:
+            return "STALE"
+        if row.attempt is not None:
+            if getattr(req, "_atrium_attempt", None) is not row.attempt:
+                return "STALE"
+            status = row.attempt.status
+            return status() if callable(status) else status
+        # A blocked row needs an attempt gate before it can be accepted. The
+        # bridge must install that gate before constructing this continuation.
+        return "PENDING" if req.rid in self.blocked else "PASS"
+
+    def enter(self, sched, i):
+        """Account one native result, then accept only a local PASS verdict."""
+        row = self.rows[i]
+        if row.state not in ("NEW", "HOLD"):
+            return False
+        status = self._status(row)
+        if status == "STALE":
+            if row.state == "HOLD" and row.attempt is not None:
+                row.attempt.held_rows -= 1
+            row.state = "MISS"
+            return False
+        if not row.accounted:
+            if not row.final:
+                row.req.inflight_middle_chunks -= 1
+            row.accounted = True
+        if status in ("PENDING", "HOLD"):
+            if row.state != "HOLD" and row.attempt is not None:
+                row.attempt.held_rows += 1
+            row.state = "HOLD"
+            if row.final and not row.inflight_enqueued:
+                if not getattr(row.req, "_atrium_inflight_slot", False):
+                    sched.disagg_prefill_inflight_queue.append(row.req)
+                row.inflight_enqueued = True
+                row.req._atrium_inflight_slot = True
+            return False
+        if row.state == "HOLD" and row.attempt is not None:
+            row.attempt.held_rows -= 1
+        if status == "MISS":
+            # Retry owns ordered inflight removal and physical KV retirement.
+            if row.final and not row.inflight_enqueued:
+                if not getattr(row.req, "_atrium_inflight_slot", False):
+                    sched.disagg_prefill_inflight_queue.append(row.req)
+                row.inflight_enqueued = True
+                row.req._atrium_inflight_slot = True
+            row.state = "MISS"
+            return False
+        if status != "PASS":
+            raise ValueError(f"unknown Atrium result verdict {status!r}")
+        if row.attempt is not None:
+            row.req.disagg_kv_sender.resolve_atrium_read(row.attempt.identity, True)
+            if not row.attempt.held_rows:
+                active = getattr(sched, "_atrium_active_attempts", None)
+                if active is not None:
+                    active.pop(id(row.req), None)
+        row.state = "PROCESSING"
+        return True
+
+    @property
+    def pending(self):
+        return any(row.state in ("NEW", "HOLD") for row in self.rows)
+
+    @property
+    def complete(self):
+        return self.prepared is not None and all(
+            row.state in ("DONE", "MISS") for row in self.rows
+        )
+
+    def finish_pass(self, sched):
+        """Freeze original-row commits and publish only this pass's new rows.
+
+        Native ``consume(batch, commits)`` accepts only newly visible tokens:
+        the batch keeps its full original alignment, None marks no new tokens,
+        and each token is supplied exactly once across calls. Composite outputs
+        forward these sparse commits through the same native protocol.
+        """
+        for i, row in enumerate(self.rows):
+            if row.state != "PROCESSING":
+                continue
+            output_end = SchedulerBatchResultProcessor._visible_output_len(row.req)
+            if output_end < row.output_start:
+                raise RuntimeError("committed output length moved backwards")
+            if output_end > row.output_start:
+                self.commits[i] = CommittedTokens(
+                    output_index=row.output_start,
+                    token_ids=tuple(row.req.output_ids[row.output_start:output_end]),
+                )
+            row.state = "DONE"
+        complete = self.complete
+        output = self.prepared.get("auxiliary_output")
+        if output is not None:
+            newly_terminal = [
+                i
+                for i, row in enumerate(self.rows)
+                if row.state in ("DONE", "MISS") and not row.auxiliary_notified
+            ]
+            if newly_terminal:
+                commits = [None] * len(self.rows)
+                for i in newly_terminal:
+                    commits[i] = self.commits[i]
+                output.consume(self.batch, tuple(commits))
+                for i in newly_terminal:
+                    self.rows[i].auxiliary_notified = True
+            self.auxiliary_consumed = complete
+        return complete
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)

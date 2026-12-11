@@ -156,6 +156,39 @@ def _send_before_checkpoint(req: Req, cache: object) -> bool:
     )
 
 
+def _atrium_read_identity(read):
+    if isinstance(read, dict):
+        return str(read["ref"]), int(read["attempt"])
+    if hasattr(read, "ref"):
+        return str(read.ref), int(read.attempt)
+    return str(read[0]), int(read[1])
+
+
+class _AtriumPrefillAttempt:
+    """Scheduler-owned state, allocated only for an actual external read.
+
+    PASS means the *whole pipeline's* verdict, not one stage's local success.
+    Once PASS permits a write it cannot be converted into a cache-read MISS.
+    """
+
+    def __init__(self, read):
+        self.identity = _atrium_read_identity(read)
+        self.reads = [(read, "PENDING")]
+        self.pending_forwards = 0
+        self.held_rows = 0
+        self.retry_begun = False
+        self.sealed = False
+        self.reset_done = False
+
+    @property
+    def status(self):
+        if self.retry_begun or any(status == "MISS" for _, status in self.reads):
+            return "MISS"
+        if any(status == "PENDING" for _, status in self.reads):
+            return "PENDING"
+        return "PASS"
+
+
 def _transfer_start_layer(*, pool, hf_text_config) -> int:
     # Hybrid pools count all layers in start_layer, but peer KV lists contain only
     # full-attention layers, so translate to a full-attention-relative offset.
@@ -691,6 +724,298 @@ class PrefillBootstrapQueue:
 
 
 class SchedulerDisaggregationPrefillMixin:
+    # Class defaults keep the native no-read path to constant checks; no queues,
+    # events, locks or per-request retry state are allocated at scheduler boot.
+    _atrium_active_attempts = None
+    _atrium_forwards = None
+    _atrium_results = None
+    _atrium_resuming = False
+    _atrium_failed_results = None
+
+    def configure_atrium_bridge(self, *, read_quiet) -> None:
+        """Bind U7's local read/DMA completion query once, before arming reads."""
+        self._atrium_read_quiet = read_quiet
+
+    def arm_atrium_read(self, req: Req, read) -> None:
+        """U7 calls at pick, BEFORE cached-prefix, chunk or PP early sends.
+
+        All participating stages must arm the attempt before any can publish a
+        PASS verdict. A later chunk inherits the gate even if it reads nothing.
+        """
+        identity = _atrium_read_identity(read)
+        if req.cache_request_handle.attempt_id != identity[1]:
+            raise ValueError("Atrium read does not name the current request attempt")
+        if not callable(getattr(self, "_atrium_read_quiet", None)):
+            raise RuntimeError("configure_atrium_bridge(read_quiet=...) is required")
+        state = getattr(req, "_atrium_attempt", None)
+        if state is not None and state.identity == identity:
+            if any(key == read for key, _ in state.reads):
+                return
+            if state.status != "PENDING":
+                raise RuntimeError("cannot add a read after the attempt verdict")
+            state.reads.append((read, "PENDING"))
+            return
+        if state is not None and not state.reset_done:
+            raise RuntimeError("the previous Atrium attempt is still live")
+        req.disagg_kv_sender.begin_atrium_read(identity)
+        req._atrium_attempt = _AtriumPrefillAttempt(read)
+        if self._atrium_active_attempts is None:
+            self._atrium_active_attempts = {}
+            self._atrium_forwards = {}
+        self._atrium_active_attempts[id(req)] = req
+
+    def resolve_atrium_read(self, req: Req, read, status: str) -> bool:
+        """Publish a terminal all-stage verdict; stale notices are harmless.
+
+        A stage-local PASS is insufficient: another stage may still reject the
+        same attempt. U7 owns that verdict aggregation and the ordered retry relay.
+        """
+        if status not in ("PENDING", "PASS", "MISS"):
+            raise ValueError(f"unknown Atrium verdict: {status}")
+        if getattr(req, "_atrium_transfer_failed", False):
+            return False
+        state = getattr(req, "_atrium_attempt", None)
+        if state is None or state.identity != _atrium_read_identity(read) or state.reset_done:
+            return False
+        for i, (key, previous) in enumerate(state.reads):
+            if key != read:
+                continue
+            if status == "PENDING":
+                return True
+            if previous != "PENDING" and previous != status:
+                raise RuntimeError("Atrium terminal verdict changed")
+            state.reads[i] = (key, status)
+            if state.status == "MISS":
+                self.begin_atrium_retry(req, read)
+            elif state.status == "PASS" and not state.held_rows:
+                req.disagg_kv_sender.resolve_atrium_read(state.identity, True)
+                self._atrium_active_attempts.pop(id(req), None)
+            return True
+        raise ValueError("Atrium verdict names a read that was not armed")
+
+    def record_atrium_forward(self, batch: ScheduleBatch) -> None:
+        """Track only gated requests, using the existing forward/result identity."""
+        rows = []
+        for req in batch.reqs:
+            if id(req) not in self._atrium_active_attempts:
+                continue
+            state = req._atrium_attempt
+            if state.sealed:
+                raise RuntimeError("an old Atrium forward crossed the PP retry cutoff")
+            state.pending_forwards += 1
+            rows.append((req, state))
+        if rows:
+            self._atrium_forwards[batch.forward_iter] = rows
+
+    def _complete_atrium_forward(self, batch: ScheduleBatch) -> None:
+        # Only way? No new fence: use native result completion. Necessary before
+        # page reuse; better than a new wait because the existing result owns it.
+        for _, state in self._atrium_forwards.pop(batch.forward_iter, ()):
+            state.pending_forwards -= 1
+
+    def defer_atrium_result(self, batch, result, blocked):
+        """U7 BEFORE-hook boundary; preserve the ORIGINAL batch and result.
+
+        ``blocked`` maps rid to ReadKeys. The native row loop holds each row's
+        irreversible work and keeps PP's ordered final-request membership.
+        """
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            AtriumPrefillResult,
+        )
+
+        if getattr(result, "_atrium_prefill_result", None) is None:
+            for req in batch.reqs:
+                if req.rid in blocked and getattr(req, "_atrium_attempt", None) is None:
+                    raise RuntimeError("Atrium must arm the attempt before its forward")
+            continuation = AtriumPrefillResult(batch, result, blocked)
+            result._atrium_prefill_result = continuation
+            if self._atrium_results is None:
+                self._atrium_results = []
+            self._atrium_results.append(continuation)
+        return batch, result
+
+    def resume_atrium_results(self) -> None:
+        """One nonblocking pass; U7 also calls this after publishing verdicts."""
+        if self._atrium_resuming or not self._atrium_results:
+            return
+        self._atrium_resuming = True
+        try:
+            for continuation in tuple(self._atrium_results):
+                if continuation.prepared is not None:
+                    placeholder = self._pp_pd_local_placeholder
+                    self._pp_pd_local_placeholder = continuation.prepared[
+                        "pp_pd_local_placeholder"
+                    ]
+                    try:
+                        self.process_batch_result_disagg_prefill(
+                            continuation.batch, continuation.result
+                        )
+                    finally:
+                        self._pp_pd_local_placeholder = placeholder
+            self._atrium_results[:] = [
+                item for item in self._atrium_results if not item.complete
+            ]
+            self.tree_cache.flush_pending_backups()
+        finally:
+            self._atrium_resuming = False
+
+    def begin_atrium_retry(self, req: Req, read) -> None:
+        """Invalidate only this attempt. No D notification, free or requeue."""
+        state = getattr(req, "_atrium_attempt", None)
+        if state is None or state.identity != _atrium_read_identity(read) or state.reset_done:
+            return
+        if state.retry_begun:
+            return
+        req.disagg_kv_sender.resolve_atrium_read(state.identity, False)
+        state.retry_begun = True
+        self._drop_atrium_early_sends(req)
+
+    def _drop_atrium_early_sends(self, req: Req) -> None:
+        pending = getattr(self, "disagg_prefill_early_send_pending", None)
+        if pending:
+            kept = []
+            for forward_iter, ready, first_tokens, rows in pending:
+                rows = [(i, other) for i, other in rows if other is not req]
+                if rows:
+                    kept.append((forward_iter, ready, first_tokens, rows))
+            pending.clear()
+            pending.extend(kept)
+        self.disagg_prefill_early_sent_rids.discard(req.rid)
+        self.clear_pending_chunk_send(req)
+
+    def seal_atrium_retry(self, req: Req, read) -> None:
+        """U7 calls at the ordered PP cutoff: no more old-attempt launches.
+
+        Local read completion is NOT a pipeline scheduling cutoff. Stage zero
+        must stop scheduling this request and relay the cutoff to every stage.
+        Already-launched results continue draining through their native slots.
+        """
+        state = getattr(req, "_atrium_attempt", None)
+        if state is None or state.identity != _atrium_read_identity(read) or state.reset_done:
+            return
+        if not state.retry_begun:
+            raise RuntimeError("Atrium retry must begin before its PP cutoff")
+        state.sealed = True
+
+    def try_finish_atrium_retry(self, req: Req, read) -> bool:
+        """Report local readiness while keeping the old attempt send-blocked.
+
+        U7 gathers readiness from every stage before its shared retry commit.
+        True does not reset the sender or make old inflight slots sendable.
+        """
+        state = getattr(req, "_atrium_attempt", None)
+        if getattr(req, "_atrium_transfer_failed", False):
+            return False
+        if state is None or state.identity != _atrium_read_identity(read):
+            return False
+        if state.reset_done:
+            return True
+        if not state.retry_begun or not state.sealed or state.pending_forwards:
+            return False
+        # Only way? Local acquire queries suffice. Necessary for own DMA lifetime;
+        # better than native settling: return False, never wait on the scheduler.
+        if not all(self._atrium_read_quiet(key) for key, _ in state.reads):
+            return False
+        self.resume_atrium_results()
+        if state.held_rows:
+            return False
+        return True
+
+    def commit_atrium_retry(self, req: Req, read) -> bool:
+        """Reset at U7's shared PP commit, immediately before cleanup/requeue.
+
+        U7 first gathers every stage's local readiness, then commits, removes
+        the old ordered final slot, releases P KV and queues the stage-zero
+        miss without an intervening scheduler pass. It keeps the sender, room,
+        metadata row and native decode prefix.
+        """
+        if not self.try_finish_atrium_retry(req, read):
+            return False
+        state = req._atrium_attempt
+        if state.reset_done:
+            return True
+        self._drop_atrium_early_sends(req)
+        if not req.disagg_kv_sender.restart_atrium_attempt(state.identity):
+            return False
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.tmp_end_idx = -1
+        req.early_send_prefix_end = None
+        req.disagg_settle_deferred = False
+        # There were no native writes; any deferred checkpoint frees belong to
+        # this attempt and are safe now, after its forwards and read DMA settled.
+        self._apply_deferred_frees(req)
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.time_stats.reset_prefill_retry_time()
+        # U7 removes the old final slot at this shared PP retry commit on
+        # every stage before it enqueues the successor attempt.
+        req._atrium_inflight_slot = False
+        req._atrium_recompute_pending = False
+        state.reset_done = True
+        self._atrium_active_attempts.pop(id(req), None)
+        return True
+
+    def _defer_atrium_transfer_failure(
+        self, req: Req, *, detached_slot: bool = False, stream_output: bool = True
+    ) -> None:
+        """Detach a consensus-failed slot without reusing live read destinations.
+
+        This is a real transport/client abort, never an Atrium read MISS. The
+        ordered native PP release removes the slot on every stage now; only
+        local physical retirement is deferred until its own work is quiet.
+        """
+        if detached_slot:
+            req._atrium_inflight_slot = False
+        if getattr(req, "_atrium_transfer_failed", False):
+            if not stream_output:
+                req._atrium_failure_stream_output = False
+            return
+        req._atrium_transfer_failed = True
+        req._atrium_failure_stream_output = stream_output
+        if stream_output:
+            prepare_abort(
+                req,
+                "Prefill transfer failed while an Atrium result was pending",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+        if self._atrium_failed_results is None:
+            self._atrium_failed_results = []
+        self._atrium_failed_results.append(req)
+
+    def _finish_atrium_transfer_failures(self) -> None:
+        """Observe local completion once; never wait for a failed peer's read."""
+        remaining = []
+        retired = []
+        for req in self._atrium_failed_results:
+            state = req._atrium_attempt
+            # Necessary before physical reuse. Existing native result completion
+            # plus U7's local DMA query suffice; no new fence or scheduler wait.
+            if state.pending_forwards or not all(
+                self._atrium_read_quiet(key) for key, _ in state.reads
+            ):
+                remaining.append(req)
+                continue
+            self.resume_atrium_results()
+            if state.held_rows:
+                remaining.append(req)
+                continue
+            if self._retire_aborted_prefill_result(req):
+                req.time_stats.set_completion_time()
+                if req._atrium_failure_stream_output:
+                    retired.append(req)
+                else:
+                    # The client-abort path already sent its native response;
+                    # retire its non-KV ownership now, without another response.
+                    req.release_mm_inputs_on_abort()
+                    if req.session is not None and req.session.streaming:
+                        req.session.abort_req()
+            self._atrium_active_attempts.pop(id(req), None)
+        self._atrium_failed_results = remaining
+        if retired:
+            self.output_streamer.stream_output(
+                retired, any(req.return_logprob for req in retired)
+            )
+
     """
     Mixin for Scheduler to handle disaggregation prefill
     """
@@ -723,6 +1048,8 @@ class SchedulerDisaggregationPrefillMixin:
         if prefetch is None:
             return
         for req in batch.reqs:
+            if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+                continue
             room = getattr(req, "bootstrap_room", None)
             if room is not None and room in kv_mgr.transfer_infos:
                 prefetch(room)
@@ -730,6 +1057,11 @@ class SchedulerDisaggregationPrefillMixin:
     def checkpoint_disagg_prefill(
         self: Scheduler, req: Req, defer_frees: bool = False
     ) -> None:
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            # A later chunk may use its private KV, but cannot publish or free
+            # anything derived from an unresolved read.
+            req.prefix_len = req.extend_end
+            return
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
@@ -1069,57 +1401,101 @@ class SchedulerDisaggregationPrefillMixin:
         Transfer kv for prefill completed requests and add it into disagg_prefill_inflight_queue
         Adapted from process_batch_result_prefill
         """
-        (
-            logits_output,
-            next_token_ids,
-            extend_input_len_per_req,
-            extend_logprob_start_len_per_req,
-            copy_done,
-        ) = (
-            result.logits_output,
-            result.next_token_ids,
-            result.extend_input_len_per_req,
-            result.extend_logprob_start_len_per_req,
-            result.copy_done,
-        )
+        continuation = getattr(result, "_atrium_prefill_result", None)
+        replay = continuation is not None and continuation.prepared is not None
+        if not replay:
+            if self._atrium_results and not self._atrium_resuming:
+                self.resume_atrium_results()
+            if self._atrium_forwards:
+                blocked = {
+                    req.rid: tuple(read for read, _ in state.reads)
+                    for req, state in self._atrium_forwards.get(batch.forward_iter, ())
+                    if state.status != "PASS"
+                }
+                if blocked and continuation is None:
+                    self.defer_atrium_result(batch, result, blocked)
+                    continuation = result._atrium_prefill_result
+        if replay:
+            logits_output = continuation.prepared["logits_output"]
+            next_token_ids = continuation.prepared["next_token_ids"]
+            extend_input_len_per_req = continuation.prepared["extend_input_len_per_req"]
+            extend_logprob_start_len_per_req = continuation.prepared["extend_logprob_start_len_per_req"]
+            auxiliary_output_starts = continuation.prepared["auxiliary_output_starts"]
+            auxiliary_output = continuation.prepared["auxiliary_output"]
+            draft_input = continuation.prepared["draft_input"]
+            draft_hidden_states_cpu = continuation.prepared["draft_hidden_states_cpu"]
+            draft_dsa_topk_indices_cpu = continuation.prepared["draft_dsa_topk_indices_cpu"]
+        else:
+            (
+                logits_output,
+                next_token_ids,
+                extend_input_len_per_req,
+                extend_logprob_start_len_per_req,
+                copy_done,
+            ) = (
+                result.logits_output,
+                result.next_token_ids,
+                result.extend_input_len_per_req,
+                result.extend_logprob_start_len_per_req,
+                result.copy_done,
+            )
 
-        if copy_done is not None:
-            copy_done.synchronize()
-        auxiliary_output_starts = (
-            self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
-        )
-        auxiliary_output = result.auxiliary_host_output
-        if result.routed_experts_output is not None:
-            result.routed_experts_output.finalize()
-            result.routed_experts_output = None
-        if result.indexer_topk_output is not None:
-            result.indexer_topk_output.finalize()
-            result.indexer_topk_output = None
+            # Reuse native host completion, necessary for payload access. No
+            # stronger fence: replay consumes prepared data without another wait.
+            if copy_done is not None:
+                copy_done.synchronize()
+            auxiliary_output_starts = (
+                self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
+            )
+            auxiliary_output = result.auxiliary_host_output
+            if result.routed_experts_output is not None:
+                result.routed_experts_output.finalize()
+                result.routed_experts_output = None
+            if result.indexer_topk_output is not None:
+                result.indexer_topk_output.finalize()
+                result.indexer_topk_output = None
+
+            assert batch.spec_info is result.next_draft_input
+            draft_input = result.next_draft_input
+            draft_hidden_states_cpu = None
+            draft_dsa_topk_indices_cpu = None
+            if self.spec_algorithm.is_eagle() and draft_input is not None:
+                draft_hidden_states_cpu = draft_input.hidden_states.to(
+                    "cpu", non_blocking=False
+                )
+                if batch.spec_info.dsa_topk_indices is not None:
+                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                        "cpu", non_blocking=False
+                    )
+            # Transfer kv for prefill completed requests and add it into disagg_prefill_inflight_queue
+            next_token_ids = result.next_token_ids.tolist()
+            self.batch_result_processor.move_logprobs_to_cpu(
+                batch=batch,
+                logits_output=logits_output,
+            )
+            if logits_output is not None and logits_output.sampling_mask_output is not None:
+                self.batch_result_processor.materialize_sampling_mask_output(
+                    batch.reqs, logits_output
+                )
+
+            if self._atrium_forwards:
+                self._complete_atrium_forward(batch)
+            if continuation is not None:
+                continuation.prepare(self, {
+                    "logits_output": logits_output,
+                    "next_token_ids": next_token_ids,
+                    "extend_input_len_per_req": extend_input_len_per_req,
+                    "extend_logprob_start_len_per_req": extend_logprob_start_len_per_req,
+                    "auxiliary_output_starts": auxiliary_output_starts,
+                    "auxiliary_output": auxiliary_output,
+                    "draft_input": draft_input,
+                    "draft_hidden_states_cpu": draft_hidden_states_cpu,
+                    "draft_dsa_topk_indices_cpu": draft_dsa_topk_indices_cpu,
+                    "pp_pd_local_placeholder": self._pp_pd_local_placeholder,
+                })
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
-        assert batch.spec_info is result.next_draft_input
-        draft_input = result.next_draft_input
-        draft_hidden_states_cpu = None
-        draft_dsa_topk_indices_cpu = None
-        if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
-                    "cpu", non_blocking=False
-                )
-        # Transfer kv for prefill completed requests and add it into disagg_prefill_inflight_queue
-        next_token_ids = result.next_token_ids.tolist()
-        self.batch_result_processor.move_logprobs_to_cpu(
-            batch=batch,
-            logits_output=logits_output,
-        )
-        if logits_output is not None and logits_output.sampling_mask_output is not None:
-            self.batch_result_processor.materialize_sampling_mask_output(
-                batch.reqs, logits_output
-            )
 
         def advance_logprob_pt(i: int, req: Req) -> None:
             nonlocal logprob_pt
@@ -1130,10 +1506,26 @@ class SchedulerDisaggregationPrefillMixin:
             if extend_logprob_start_len < extend_input_len:
                 logprob_pt += extend_input_len - extend_logprob_start_len
 
-        for i, (req, next_token_id) in enumerate(
-            zip(batch.reqs, next_token_ids, strict=True)
-        ):
-            if req.inflight_middle_chunks <= 0:
+        rows = (
+            continuation.rows_to_process()
+            if continuation is not None
+            else enumerate(zip(batch.reqs, next_token_ids, strict=True))
+        )
+        for i, (req, next_token_id) in rows:
+            if continuation is not None:
+                if not continuation.enter(self, i):
+                    continue
+                row = continuation.rows[i]
+                logprob_pt = row.logprob_pt
+            if (row.final if continuation is not None else req.inflight_middle_chunks <= 0):
+                # A read-bearing final keeps its native ordered PP slot even
+                # when this stage already knows PASS and another still holds.
+                if getattr(req, "_atrium_attempt", None) is not None:
+                    if not getattr(req, "_atrium_inflight_slot", False):
+                        self.disagg_prefill_inflight_queue.append(req)
+                        req._atrium_inflight_slot = True
+                    if continuation is not None:
+                        row.inflight_enqueued = True
                 req.time_stats.set_prefill_finished_time()
 
                 # Its KV never landed: abort instead of sending it to decode.
@@ -1195,7 +1587,14 @@ class SchedulerDisaggregationPrefillMixin:
                 send_first = _send_before_checkpoint(req, self.tree_cache)
                 if not send_first:
                     self.checkpoint_disagg_prefill(req)
-                self.disagg_prefill_inflight_queue.append(req)
+                if not getattr(req, "_atrium_inflight_slot", False) and (
+                    continuation is None or not row.inflight_enqueued
+                ):
+                    self.disagg_prefill_inflight_queue.append(req)
+                    if continuation is not None:
+                        row.inflight_enqueued = True
+                if getattr(req, "_atrium_recompute_pending", False):
+                    req._atrium_recompute_pending = False
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
                     req.output_topk_index = draft_input.topk_index[i]
@@ -1241,15 +1640,20 @@ class SchedulerDisaggregationPrefillMixin:
 
             else:
                 # being chunked reqs' prefill is not finished
-                req.inflight_middle_chunks -= 1
+                if continuation is None:
+                    req.inflight_middle_chunks -= 1
 
                 # Still chunking iff its next chunk was launched: either it is
                 # still self.chunked_req, or its final chunk (extend_end
                 # reaching the end of the input) is in flight. A yielded req
                 # is neither, so do its deferred release here.
-                still_chunking = self.chunked_req is req or (
-                    req.extend_end is not None
-                    and req.extend_end >= len(req.origin_input_ids)
+                still_chunking = (
+                    row.still_chunking if continuation is not None else (
+                        self.chunked_req is req or (
+                            req.extend_end is not None
+                            and req.extend_end >= len(req.origin_input_ids)
+                        )
+                    )
                 )
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
@@ -1288,10 +1692,15 @@ class SchedulerDisaggregationPrefillMixin:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
-                    self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+                    self.send_kv_chunk(
+                        req, last_chunk=False,
+                        end_idx=row.end_idx if continuation is not None else req.tmp_end_idx,
+                    )
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
-        if auxiliary_output is not None:
+        if continuation is not None:
+            continuation.finish_pass(self)
+        elif auxiliary_output is not None:
             self.batch_result_processor.consume_auxiliary_output(
                 batch,
                 auxiliary_output,
@@ -1304,6 +1713,8 @@ class SchedulerDisaggregationPrefillMixin:
                 any(req.return_logprob for req in aborted_reqs),
             )
 
+        if replay:
+            return
         can_run_cuda_graph = result.can_run_cuda_graph
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -1324,6 +1735,10 @@ class SchedulerDisaggregationPrefillMixin:
         rids_to_check: For PP, on rank > 0, check the rids from the previous rank has consensus with the current rank.
         pp_consensus_polls: For PP, PP0's polls over every stage, in queue order.
         """
+        if self._atrium_results:
+            self.resume_atrium_results()
+        if self._atrium_failed_results:
+            self._finish_atrium_transfer_failures()
         if len(self.disagg_prefill_inflight_queue) == 0:
             return []
 
@@ -1365,6 +1780,28 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
 
+            if getattr(req, "_atrium_result_retired", False):
+                # Native abort already freed/streamed this local row. Keep its
+                # tombstone until the same authoritative PP release as peers.
+                if poll in (KVPoll.Success, KVPoll.Failed):
+                    req._atrium_inflight_slot = False
+                else:
+                    undone_reqs.append(req)
+                continue
+            if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+                if poll == KVPoll.Failed:
+                    self._defer_atrium_transfer_failure(req, detached_slot=True)
+                else:
+                    undone_reqs.append(req)
+                continue
+            if getattr(req, "_atrium_recompute_pending", False):
+                if poll == KVPoll.Failed:
+                    self.handle_inflight_transfer_failure(req)
+                    done_reqs.append(req)
+                else:
+                    undone_reqs.append(req)
+                continue
+
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1388,6 +1825,8 @@ class SchedulerDisaggregationPrefillMixin:
                     # slot so they can prefill, including peers still waiting
                     # for a metadata buffer in the bootstrap queue.
                     self.optimistic_release_and_requeue(req)
+                    if getattr(req, "_atrium_recompute_pending", False):
+                        undone_reqs.append(req)
                 elif poll != KVPoll.Failed:
                     undone_reqs.append(req)
                 continue
@@ -1426,6 +1865,8 @@ class SchedulerDisaggregationPrefillMixin:
                 )
 
         for req in done_reqs:
+            if getattr(req, "_atrium_inflight_slot", False):
+                req._atrium_inflight_slot = False
             req.time_stats.set_completion_time()
 
         for req in done_reqs:
@@ -1578,6 +2019,8 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
+        if getattr(req, "_atrium_inflight_slot", False):
+            req._atrium_result_retired = True
         self._settle_early_sent_last_chunk(req, forget=True)
         self.clear_pending_chunk_send(req)
         owns_resources = (
@@ -1612,6 +2055,11 @@ class SchedulerDisaggregationPrefillMixin:
         return True
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            # A real bootstrap failure does not make the destination of a
+            # previously picked read safe to reuse. Retire it on local progress.
+            self._defer_atrium_transfer_failure(req)
+            return
         self.clear_pending_chunk_send(req)
         error_message = (
             f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
@@ -1700,6 +2148,11 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     != "prefill_complete"
                     and self.has_bootstrapped_waiting_req()
+                    and not getattr(req.disagg_kv_sender, "_atrium_send_blocked", False)
+                    and (
+                        getattr(req, "_atrium_attempt", None) is None
+                        or self._atrium_optimistic_retry_ready(req)
+                    )
                 ):
                     # optimistic request yields to waiting requests
                     self.chunked_req = None
@@ -1733,6 +2186,8 @@ class SchedulerDisaggregationPrefillMixin:
     def maybe_send_cached_prefix_chunk(
         self: Scheduler, req: Req, allow_send: bool = True
     ) -> None:
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            return
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
 
@@ -1796,6 +2251,8 @@ class SchedulerDisaggregationPrefillMixin:
         """Whether req's chunk in the just-launched micro-batch is its last one and
         its last KV chunk can leave before the result: bootstrapped, not aborted,
         and its aux carries only the first token besides what scheduling set."""
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            return False
         return (
             req is not self.chunked_req
             and req.extend_end >= len(req.origin_input_ids)
@@ -1889,6 +2346,8 @@ class SchedulerDisaggregationPrefillMixin:
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
     ) -> None:
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            return
         if wait_event is not None:
             # Consumed by the first transfer chunk; the worker waits before reading.
             req.disagg_kv_sender._early_send_wait_event = wait_event
@@ -2025,6 +2484,8 @@ class SchedulerDisaggregationPrefillMixin:
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
     ) -> None:
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            return
         if last_chunk and getattr(req, "disagg_settle_deferred", False):
             self.disagg_prefill_early_sent_rids.discard(req.rid)
             return  # Sent at forward completion; its frees wait in the inflight queue.
@@ -2071,6 +2532,8 @@ class SchedulerDisaggregationPrefillMixin:
         first_output_id / send_aux: a last chunk sent before the result appends the
         first token (see _pp_pd_early_send_last_chunks).
         """
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            return
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2360,8 +2823,32 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
 
+    def _atrium_optimistic_retry_ready(self, req: Req) -> bool:
+        state = req._atrium_attempt
+        sender = req.disagg_kv_sender
+        return (
+            state.status == "PASS"
+            and not state.held_rows
+            and not state.pending_forwards
+            and sender._atrium_read_attempt == state.identity
+            and sender._atrium_read_passed is True
+        )
+
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if getattr(req.disagg_kv_sender, "_atrium_send_blocked", False):
+            # Q7 owns unresolved-read retirement. Keep the current native owner;
+            # process_prefill_chunk must not drop its slot before this guard.
+            return
+        atrium_attempt = getattr(req, "_atrium_attempt", None)
+        if atrium_attempt is not None:
+            if not self._atrium_optimistic_retry_ready(req):
+                return
+            req.disagg_kv_sender._assert_atrium_unsent()
+        if getattr(req, "_atrium_inflight_slot", False):
+            # Preserve PP's ordered slot while the native retry recomputes;
+            # its successor final result reuses and reactivates this slot.
+            req._atrium_recompute_pending = True
         max_attempts = get_disagg().optimistic_prefill_attempts
         uses_write_through_cache = _uses_write_through_cache(self.tree_cache)
         if not uses_write_through_cache:
@@ -2395,6 +2882,14 @@ class SchedulerDisaggregationPrefillMixin:
         req.pending_bootstrap = True
         req.time_stats.reset_prefill_retry_time()
         req.advance_cache_request_handle()
+        if atrium_attempt is not None:
+            # Native optimistic retry has now advanced the attempt. No old
+            # forward/result or posted send remains; its successor may arm anew.
+            req.disagg_kv_sender._atrium_read_attempt = None
+            req.disagg_kv_sender._atrium_read_passed = None
+            req._atrium_attempt = None
+            if self._atrium_active_attempts:
+                self._atrium_active_attempts.pop(id(req), None)
         # A fresh lookup budget for the new attempt, as after a retraction.
         req.storage_prefetch_retry_attempts = 0
         req.storage_prefetch_last_match_len = yielded_prefix_len or None

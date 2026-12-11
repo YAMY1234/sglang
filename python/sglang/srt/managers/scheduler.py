@@ -4275,6 +4275,20 @@ class Scheduler(
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+        if (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and getattr(req.disagg_kv_sender, "_atrium_send_blocked", False)
+        ):
+            # Own read DMA/result completion must precede reuse; a local deferred
+            # retirement suffices. No new fence or scheduler wait is necessary.
+            self.chunked_req = None
+            self._pending_chunked_abort_req = None
+            self._defer_atrium_transfer_failure(req, stream_output=False)
+            finished_reason = req.discard_output_reason and reason.to_json()
+            self.send_abort_output(
+                _make_abort_req(req, finished_reason=finished_reason), req
+            )
+            return
         req.to_finish = None
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.clear_pending_chunk_send(req)
@@ -5159,6 +5173,8 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
+        if self._atrium_active_attempts:
+            self.record_atrium_forward(batch)
         if self.gc_freezer is not None:
             self.gc_freezer.on_batch(self.forward_ct)
         if pmicro_hoststats.ON and self.enable_hierarchical_cache:
