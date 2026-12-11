@@ -669,15 +669,36 @@ class PrefillBootstrapQueue:
         if now >= self._reserve_log_at:
             self._reserve_log_at = now + 30.0
             pending = sum(1 for r in waiting_queue if r.pending_bootstrap)
+            held_req = next(
+                (
+                    r
+                    for r in order
+                    if not r.pending_bootstrap or r.disagg_reserve_asked
+                ),
+                None,
+            )
+            held_room = getattr(held_req, "bootstrap_room", None)
+            sender = getattr(held_req, "disagg_kv_sender", None)
+            gate = getattr(getattr(sender, "kv_mgr", None), "reserve_gate", None)
+            room = gate.rooms.get(held_room) if gate is not None else None
+            # Diagnostic snapshot only: the gate owns lifetime/synchronization.
+            # Its endpoint list is append-only while a room is held. No lock or
+            # protocol change is needed to identify the actual decode target.
+            endpoints = tuple(room.endpoints) if room is not None else ()
             logger.info(
                 "PD prefill_start: waiting %d (reserved %d, pending %d), held %d of "
-                "lookahead %d, asks %d",
+                "lookahead %d, asks %d, held_rid %s, prompt_tokens %d, "
+                "bootstrap_room %s, target_decode_endpoints %s",
                 len(waiting_queue),
                 len(waiting_queue) - pending,
                 pending,
                 held,
                 self.reserve_lookahead,
                 self._reserve_asks,
+                held_req.rid if held_req is not None else None,
+                len(held_req.origin_input_ids) if held_req is not None else 0,
+                held_room,
+                endpoints,
             )
 
     def release_memory_occupation(self):
