@@ -1,0 +1,2 @@
+[1970-01-01 00:00:01 DP0 TP0] Decode batch, #running-req: 2, pre-allocated usage: 0.25, #prealloc-req: 4, #transfer-req: 2, #retracted-req: 0
+1970-01-01T00:00:01 [ATRIUM_SGL] synthetic.gen.0 stats claims=2 gen_dones=1 admit_plan_ms p50=1 p99=3 keeper held_pages=3 adopted=1 apply_calls=1 apply_us_sum=20 apply_us_max=20 mover
