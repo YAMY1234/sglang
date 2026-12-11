@@ -68,9 +68,9 @@ def test_plan_only_contacts_nothing_and_names_attributed_task_copy(tmp_path, mon
     plan = json.loads(capsys.readouterr().out)
     assert plan["task_tag"] == launch.TASK_TAG and plan["claim_gpu_ids"] is None
     assert plan["node_local_gpu_ids"] == "0,1,2,3"
-    assert plan["submit"][1] == str(rendered / "aria-ds-int2/infra/submit.sh")
+    assert plan["submit"][1] == str(rendered / "aria-ds-phost/infra/submit.sh")
     assert "--comment=" + launch.TASK_TAG in plan["native_build"]
-    assert not (rendered / "aria-ds-int2").exists()
+    assert not (rendered / "aria-ds-phost").exists()
 
 
 def aria_source(root):
@@ -130,7 +130,7 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
 
     def git(repo, *args):
         if args == ("branch", "--show-current"):
-            return "k31-dstore-int2" if repo == atrium else "r1210-dstore-int2"
+            return "yangminl/k31-dstore-phost" if repo == atrium else "r1210-dstore-phost"
         if args == ("rev-parse", "HEAD"):
             return "atrium-sha" if repo == atrium else "sglang-sha"
         if args[0] == "rev-parse":
@@ -161,6 +161,26 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
         assert role["env"]["ATRIUM_SGL_P_VERDICT"] == "1"
         assert role["env"]["ATRIUM_SGL_EXPORT_EPOCH"] == "1"
     assert contract["ready_to_boot"]
+    prefill = recipe["roles"]["prefill"]
+    assert prefill["env"]["ATRIUM_DSTORE_P_HOST_GIB"] == "16"
+    assert prefill["env"]["ATRIUM_SGL_ARENA_GIB"] == "0"
+    assert "ATRIUM_DSTORE_P_HOST_GIB" not in recipe["roles"]["decode"]["env"]
+    assert command[command.index("--expect") + 1] == "16"  # partitions use existing P rank membership
+    budgets = contract["mechanism_budgets"]
+    ranks_per_node = prefill["gpus"] // prefill["nodes"]
+    assert budgets["P_ranks_per_node"] == ranks_per_node
+    assert budgets["passive_host_GiB_per_P_node"] == 16 * ranks_per_node
+    assert budgets["legacy_host_GiB_per_P_rank"] == 0
+    assert "SECOND_HOST_TIER" not in contract["open_seams"]
+    assert contract["requirements"]["host_to_host_relay"] is False
+    assert "direct NIC WRITE" in contract["requirements"]["demotion"][1]
+    assert "most free space" in contract["requirements"]["demotion"][1]
+    assert contract["requirements"]["p_retain"] is False
+    assert contract["requirements"]["p_offload"] is False
+    assert "boot-registered" in contract["P_host_budget_source"]["scope"]
+    assert contract["P_host_budget_source"]["setting"] == "ATRIUM_DSTORE_P_HOST_GIB"
+    assert {"dstore_p_host_demotions", "dstore_p_host_write_failures", "state_p_host_reads",
+            "state_p_host_node_<node>_used_bytes"} <= set(contract["requirements"]["run_counters"])
     assert contract["requirements"]["lost_main_handover"].startswith("required:")
     assert [item["commit"] for item in contract["atrium_followup_provenance"]] == ["d3dc42a07", "3015ae102"]
     assert contract["cost_ledger"]["PP_late_wait"].startswith("removed for PP8 TP1")
