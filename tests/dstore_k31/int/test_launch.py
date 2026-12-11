@@ -162,6 +162,9 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
         assert role["env"]["ATRIUM_SGL_EXPORT_EPOCH"] == "1"
     assert contract["ready_to_boot"]
     assert contract["requirements"]["lost_main_handover"].startswith("required:")
+    assert [item["commit"] for item in contract["atrium_followup_provenance"]] == ["d3dc42a07", "3015ae102"]
+    assert contract["cost_ledger"]["PP_late_wait"].startswith("removed for PP8 TP1")
+    assert contract["cost_ledger"]["historical_PP_late_wait"].startswith("before removal:")
 
 
 def test_workspace_owns_mutable_state_and_rewrites_only_package_path(tmp_path, monkeypatch):

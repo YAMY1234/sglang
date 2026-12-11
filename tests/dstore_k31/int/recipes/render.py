@@ -97,6 +97,9 @@ def bind(atrium, sglang, out):
         "schema": "dstore-int-recipe-contract/1", "classification": "desk-qualified mechanism recipe; no runtime measurement",
         "ready_to_boot": not any(dirty.values()), "working_tree_dirty": dirty,
         "atrium_branch": "k31-dstore-int2", "atrium_no7_base": git(atrium, "rev-parse", NO7_BASE), "atrium_commit": a, "atrium_repository": str(atrium.resolve()),
+        "atrium_followup_provenance": [
+            {"commit": "d3dc42a07", "change": "defer FA GPU drops under open grants"},
+            {"commit": "3015ae102", "change": "remove PP late wait for one-attention-rank stages"}],
         "sglang_branch": "r1210-dstore-int2", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
         "sglang_overlay": "sglang-image-to-int.patch", "overlay_base": IMAGE_BASE,
         "overlay_sha256": hashlib.sha256(patch).hexdigest(), "artifact_root": artifact,
@@ -114,8 +117,12 @@ def bind(atrium, sglang, out):
     contract["requirements"]["void_rule"] = "failed P read fails that request transfer; peers proceed; nothing requeued"
     contract["requirements"]["run_counters"] = ["void_count", "failed_transfer_count", "verdict_waits", "verdict_wait_us"]
     contract["requirements"]["lost_main_handover"] = "required: preserve leased host copies past a lost decode chain cut"
-    contract["cost_ledger"] = {"P_VERDICT_and_epochs": "possible normal-path cost; no zero-cost claim",
-                             "PP_late_wait": "PP late wait present, measured 0 waits on GB300 PP4 (Atrium lead)"}
+    contract["cost_ledger"] = {
+        "P_VERDICT_and_epochs": "possible normal-path cost; no zero-cost claim",
+        "GPU_read_dependency": "data/reconstruction/counter dependency remains before GPU consumers; no cost measurement in this desk task",
+        "PP_late_wait": "removed for PP8 TP1 by 3015ae102; multi-rank-stage fallback remains outside this recipe",
+        "PP_step_check": "one empty late-batch deque test per step (Atrium lead source audit)",
+        "historical_PP_late_wait": "before removal: PP late wait present, measured 0 waits on GB300 PP4 (Atrium lead)"}
     checks = {"recipe_invariants":"PASS","policy":policy,"rust_source_abi":"PASS",
               "cluster_contact":False,"gpu_execution":False,"runtime_or_performance_claim":False}
     for name, value in (("dstore-lhr.yaml",recipe),("native-lhr.yaml",native),
