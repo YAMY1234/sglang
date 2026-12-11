@@ -483,6 +483,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result."""
+        if getattr(self, "external_component_sizes", None):
+            raise RuntimeError("external cache must release its allocations before tree reset")
         # End suspended walks while their session-cursor sentinels still
         # belong to the old LRUs, clearing any pending internal victim.
         for component in self.components:
@@ -508,6 +510,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self.component_evictable_size_ = {ct: 0 for ct in self.component_types}
         self.component_protected_size_ = {ct: 0 for ct in self.component_types}
+        self.external_component_sizes = {}
 
         self.lru_lists = {
             ct: UnifiedLRUList(
@@ -3119,6 +3122,28 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         else:
             self.component_evictable_size_[component_type] += ledger
 
+    def set_external_component_sizes(self, owner, evictable, protected):
+        """Account an external cache at ownership changes, using the native counters.
+
+        The scheduler owns this operation. Its external cache must participate
+        in allocation-pressure eviction and return all its allocations before
+        the tree is reset. Transfers belong in protected; completed copies that
+        can be discarded immediately belong in evictable. Counts use the same
+        component units as native tree values. Ordinary size reads are unchanged.
+        """
+        old_evictable, old_protected = self.external_component_sizes.get(owner, ({}, {}))
+        for counts in (evictable, protected):
+            if any(ct not in self.component_types or int(n) != n or n < 0
+                   for ct, n in counts.items()):
+                raise ValueError("invalid external component sizes")
+        for ct in self.component_types:
+            self.component_evictable_size_[ct] += evictable.get(ct, 0) - old_evictable.get(ct, 0)
+            self.component_protected_size_[ct] += protected.get(ct, 0) - old_protected.get(ct, 0)
+        if any(evictable.values()) or any(protected.values()):
+            self.external_component_sizes[owner] = (dict(evictable), dict(protected))
+        else:
+            self.external_component_sizes.pop(owner, None)
+
     def adjust_component_size(
         self, node_id: NodeId, component_type: ComponentType, delta: int
     ) -> None:
@@ -3350,8 +3375,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # ── PART 4: Size Accounting ──
         for ct in self.component_types:
-            evictable = 0
-            protected = 0
+            evictable = sum(e.get(ct, 0) for e, _ in self.external_component_sizes.values())
+            protected = sum(p.get(ct, 0) for _, p in self.external_component_sizes.values())
             for n in all_nodes:
                 if n is self.root_node:
                     continue
