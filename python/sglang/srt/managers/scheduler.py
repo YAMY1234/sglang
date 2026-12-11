@@ -6048,11 +6048,15 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+            if self.tree_cache.external_linker_finishes_itself:
+                # Nothing waits for the loads here: the result reads them.
+                self.tree_cache.forget_started_external_loads()
+            else:
+                failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
+                if self.chunked_req in failed:
+                    # Result processing finishes the others; a chunked one is
+                    # released like a client abort so its next chunk never runs.
+                    self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
 

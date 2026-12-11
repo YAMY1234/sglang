@@ -5325,6 +5325,26 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is None:
             return []
         failed_rids = set(self.linker.finish_loads())
+        return self._discard_failed_loads(reqs, failed_rids)
+
+    @property
+    def external_linker_finishes_itself(self) -> bool:
+        return self.linker is not None and self.linker.finishes_itself
+
+    def forget_started_external_loads(self) -> None:
+        """A linker that finishes itself: the batch's forward is launched;
+        nothing waits for its loads here."""
+        self.linker.forget_started_loads()
+
+    def drop_failed_external_loads(self, reqs: list[Req]) -> list[Req]:
+        """A linker that finishes itself: at the batch's result, after its
+        forward completed and before any of its KV is sent, the requests whose
+        load failed, marked as :meth:`finish_external_linker_loads` marks them.
+        No wait: the linker answers from its loads' recorded outcome."""
+        failed_rids = set(self.linker.failed_loads([req.rid for req in reqs]))
+        return self._discard_failed_loads(reqs, failed_rids)
+
+    def _discard_failed_loads(self, reqs: list[Req], failed_rids) -> list[Req]:
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT

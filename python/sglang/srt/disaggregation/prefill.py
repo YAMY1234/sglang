@@ -1307,6 +1307,16 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.external_linker_finishes_itself
+        ):
+            # The forward is past its layer waits (PP synchronized on its event
+            # before this call): a failed load is known now, before any of the
+            # batch's KV goes to decode.
+            failed = self.tree_cache.drop_failed_external_loads(batch.reqs)
+            if self.chunked_req in failed:
+                self._pending_chunked_abort_req = self.chunked_req
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )
@@ -2041,6 +2051,9 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
+        if req.discard_output_reason is not None:
+            # An external load of its KV failed: nothing goes to decode.
+            return
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer

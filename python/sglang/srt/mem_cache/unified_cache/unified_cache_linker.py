@@ -204,6 +204,10 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    # True: the linker reports its loads off the scheduler thread. The
+    # scheduler never calls finish_layer_wise_loading; at a batch's result it
+    # asks load_failed per request instead.
+    finishes_itself = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -269,6 +273,13 @@ class UnifiedCacheLinker(ABC):
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
+
+    def load_failed(self, rid: str) -> bool:
+        """With ``finishes_itself``: at the result of a batch ``rid`` ran in,
+        once its forward completed (so it is past every layer wait), whether a
+        load of ``rid`` failed. A field read, never a wait: a failed load
+        keeps the forward's layer waits until nothing writes its pages."""
+        return False
 
     @abstractmethod
     def offload(
@@ -382,6 +393,9 @@ class UnifiedCacheLinkerWrapper:
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
+        # finishes_itself: started loads whose outcome no result has read as a
+        # success yet (a failed one stays until the request is released).
+        self.unverified_load_rids: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
@@ -1047,6 +1061,45 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
         return self.inflight_load_index
 
+    @property
+    def finishes_itself(self) -> bool:
+        return self.cache_linker.finishes_itself
+
+    def forget_started_loads(self) -> None:
+        """``finishes_itself``: after the batch's forward is launched, what
+        ``finish_loads`` clears there, without waiting for the loads."""
+        rids, self.inflight_load_rids = self.inflight_load_rids, []
+        self.inflight_load_index = -1
+        for rid in rids:
+            self.private_load_indices.pop(rid, None)
+        self.unverified_load_rids.update(rids)
+
+    def failed_loads(self, rids: list[str]) -> list[str]:
+        """``finishes_itself``, at a batch's result after its forward: the rids
+        of ``rids`` whose load failed, identically on every rank (reduced as
+        ``finish_loads`` reduces, only for a batch with a started load)."""
+        rids = [rid for rid in rids if rid in self.unverified_load_rids]
+        if not rids:
+            return []
+        failed = torch.tensor(
+            [int(self.cache_linker.load_failed(rid)) for rid in rids],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(failed, torch.distributed.ReduceOp.MAX)
+        out = []
+        for rid, bad in zip(rids, failed.tolist()):
+            if bad:
+                out.append(rid)
+            else:
+                self.unverified_load_rids.discard(rid)
+        if out:
+            logger.error(
+                "External linker load failed; aborting %d request(s): %s",
+                len(out),
+                out,
+            )
+        return out
+
     def finish_loads(self) -> list[str]:
         """Wait for the loads of the batch that just ran; return the rids whose
         KV did not land, identically on every rank.
@@ -1106,6 +1159,7 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self.unverified_load_rids.clear()
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
@@ -1118,6 +1172,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.unverified_load_rids.discard(rid)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
