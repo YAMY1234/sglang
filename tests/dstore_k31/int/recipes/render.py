@@ -14,10 +14,10 @@ IMAGE_BASE = "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
 S_BASE = "63be4242235d8d54a4d2a79ba3b33f38b7f3447a"
 NO7_BASE = "f74586a8b"
 RUST_PIN = "18f0ac81a20ff6e5fa5798729e29eef53777155d"
-# State slots per D member host tier / P passive partition. Sized from bytes (12-11 GB300 B10 boot): D state
-# 118 MB/slot/rank (conv 0.53 + ssm 15.06 GB over 132 mamba slots), warmup mean unit 227 MB, 16 GiB host -> 75.
-STATE_SLOTS = "75"
-REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-phost"
+# Passive P holder capacity is independent of D own-host byte allocation.
+PASSIVE_HOLDER_SLOTS = "75"
+D_HOST_GIB = "16"
+REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-bytepool2"
 INHERITED_REMOTE = REMOTE.rsplit("/", 1)[0] + "/gbrig"
 
 
@@ -45,8 +45,8 @@ def bind(atrium, sglang, out):
     u8 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(u8)
     a, s = git(atrium, "rev-parse", "HEAD"), git(sglang, "rev-parse", "HEAD")
-    assert git(atrium, "branch", "--show-current") == "yangminl/k31-dstore-phost"
-    assert git(sglang, "branch", "--show-current") == "r1210-dstore-phost"
+    assert git(atrium, "branch", "--show-current") == "yangminl/k31-dstore-m3"
+    assert git(sglang, "branch", "--show-current") == "r1210-dstore-m3"
     subprocess.run(["git", "-C", str(atrium), "merge-base", "--is-ancestor", NO7_BASE, a], check=True)
     subprocess.run(["git", "-C", str(sglang), "merge-base", "--is-ancestor", S_BASE, s], check=True)
     u8.SOURCE = s
@@ -58,34 +58,35 @@ def bind(atrium, sglang, out):
     dirty = {"atrium": bool(git(atrium, "status", "--porcelain")),
              "sglang": bool(git(sglang, "status", "--porcelain"))}
     artifact = f"{REMOTE}/artifacts/{a}"
-    recipe["name"] = "ds-phost-gb300-mechanism"
+    recipe["name"] = "ds-bytepool2-gb300-mechanism"
     recipe["extra_mount"] = [f"{artifact}/tree:/aria-atrium/tree:ro",
                              f"{artifact}/plugin_site:/aria-atrium/plugin_site:ro",
                              f"{artifact}/native:/aria-atrium/native:ro"]
     for role in recipe["roles"].values():
-        role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": STATE_SLOTS,
+        role["env"].update({"ATRIUM_DSTORE": "1",
                            "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
                            "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
     # One PP8 instance spans both prefill hosts; hostname defaults split its membership.
     recipe["roles"]["prefill"]["env"].update({
         "ATRIUM_NAME": "dstore-prefill",
+        "ATRIUM_DSTORE_STATE_POOL_SLOTS": PASSIVE_HOLDER_SLOTS,
         "ATRIUM_DSTORE_GATHER_LIBRARY": "/aria-atrium/native/libdcp_gather.so",
         "ATRIUM_DSTORE_STAGE_BLOCKS": "1536", "ATRIUM_DSTORE_STAGE_SLOTS": "2",
         "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_P_HOST_GIB": "16"})
     recipe["roles"]["decode"]["env"].update({
-        "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_HOST_GIB": "16",
+        "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_HOST_GIB": D_HOST_GIB,
         "SGLANG_KDA_SNAPSHOT_CAPACITY": "16"})
     directory = next(x for x in recipe["services"] if x["name"] == "atrium-directory")
     argv = directory["command"]
     argv[argv.index("--expect") + 1] = "16"
-    argv += ["--set", "dstore=1", "--set", f"state_pool_slots={STATE_SLOTS}",
+    argv += ["--set", "dstore=1",
              "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
              "--set", "lost_main_handover=1"]
     directory["placement"] = {"node": "head"}
     directory["command"] = ["bash", "-c", 'mkdir -p /logs/atrium && exec "$@"',
                             "atrium-directory", *argv]
     recipe["sbatch_directives"] = {
-        "comment": "lead=kimi31pro-atrium-maxtput;task=ds-phost-mechanism", "qos": "short"}
+        "comment": "lead=kimi31pro-atrium-maxtput;task=ds-bytepool2-mechanism", "qos": "short"}
     recipe["slurm"] = {"time_limit": "01:50:00"}
     # The existing extension's entire crate, build inputs and Python binding are unchanged.
     # This proves source ABI identity; the launcher still verifies the inherited binary SHA.
@@ -105,20 +106,28 @@ def bind(atrium, sglang, out):
     contract.update({
         "schema": "dstore-int-recipe-contract/1", "classification": "desk-qualified mechanism recipe; no runtime measurement",
         "ready_to_boot": not any(dirty.values()), "working_tree_dirty": dirty,
-        "atrium_branch": "yangminl/k31-dstore-phost", "atrium_no7_base": git(atrium, "rev-parse", NO7_BASE), "atrium_commit": a, "atrium_repository": str(atrium.resolve()),
+        "atrium_branch": "yangminl/k31-dstore-m3", "atrium_no7_base": git(atrium, "rev-parse", NO7_BASE), "atrium_commit": a, "atrium_repository": str(atrium.resolve()),
         "atrium_followup_provenance": [
             {"commit": "d3dc42a07", "change": "defer FA GPU drops under open grants"},
             {"commit": "3015ae102", "change": "remove PP late wait for one-attention-rank stages"}],
-        "sglang_branch": "r1210-dstore-phost", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
+        "sglang_branch": "r1210-dstore-m3", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
         "sglang_overlay": "sglang-image-to-int.patch", "overlay_base": IMAGE_BASE,
         "overlay_sha256": hashlib.sha256(patch).hexdigest(), "artifact_root": artifact,
         "workspace": workspace,
         "native_rust_extension": {"commit": RUST_PIN, "compatibility_with_required_sglang": "identical crate/build/binding sources",
                                   "crate_tree": git(sglang,"rev-parse",s+":rust/sglang-radix-tree")},
-        "mechanism_budgets": {"state_hbm_slots_per_D_member":16,"host_GiB_per_D_member":16,
+        "mechanism_budgets": {"state_hbm_slots_per_D_member":16,"host_GiB_per_D_member":int(D_HOST_GIB),
+                              "host_bytes_per_D_member":int(D_HOST_GIB) * (1 << 30),
+                              "passive_holder_slots_per_P_rank":int(PASSIVE_HOLDER_SLOTS),
                               "P_staging_blocks":1536,"P_staging_slots":2,
                               "passive_host_GiB_per_P_rank":16,"passive_host_GiB_per_P_node":64,
                               "P_ranks_per_node":4,"legacy_host_GiB_per_P_rank":0},
+        "D_host_budget_source": {
+            "setting": "ATRIUM_DSTORE_HOST_GIB", "scope": "each D member's boot-registered byte pool",
+            "allocation": "state and KV/index share page-sized chunks; complete units consume rounded bytes",
+            "holders": "metadata capacity derived from bytes and available packed holder words; no fixed state region",
+            "native_state": "SGLANG_KDA_SNAPSHOT_CAPACITY controls HBM snapshots independently",
+            "watermark": "own-host used and reserved bytes before passive P-host fallback"},
         "P_host_budget_source": {
             "setting": "ATRIUM_DSTORE_P_HOST_GIB", "scope": "each P rank's boot-registered flat host partition",
             "selection": "explicit 16 GiB mechanism budget per rank, four ranks on each P node",
@@ -130,7 +139,7 @@ def bind(atrium, sglang, out):
                        "RUNTIME": "GPU correctness, actual registration capacity, NIC ABI and measured costs require the next GB300 run"},
     })
     contract["requirements"]["demotion"] = [
-        "D HBM -> own D host (completed idle units, by value; first tier)",
+        "D HBM -> own D host byte pool (state and KV share capacity; completed idle units, by value; first tier)",
         "D HBM -> P passive host with most free space by direct NIC WRITE (own-host high watermark; second tier)"]
     contract["requirements"]["P_host_role"] = "passive D-owned storage only; P never retains its own prefills"
     contract["requirements"]["host_to_host_relay"] = False
@@ -164,7 +173,7 @@ def bind(atrium, sglang, out):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--atrium-repo", type=Path, default=Path.home() / "Documents/Projects/atrium-k31-phost")
+    ap.add_argument("--atrium-repo", type=Path, default=Path.home() / "Documents/Projects/atrium-k31-bytepool")
     ap.add_argument("--sglang-repo", type=Path, default=HERE.parents[3])
     ap.add_argument("--out", type=Path, required=True)
     args=ap.parse_args()

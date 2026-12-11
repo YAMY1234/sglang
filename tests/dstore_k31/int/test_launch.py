@@ -68,9 +68,9 @@ def test_plan_only_contacts_nothing_and_names_attributed_task_copy(tmp_path, mon
     plan = json.loads(capsys.readouterr().out)
     assert plan["task_tag"] == launch.TASK_TAG and plan["claim_gpu_ids"] is None
     assert plan["node_local_gpu_ids"] == "0,1,2,3"
-    assert plan["submit"][1] == str(rendered / "aria-ds-phost/infra/submit.sh")
+    assert plan["submit"][1] == str(rendered / "aria-ds-bytepool2/infra/submit.sh")
     assert "--comment=" + launch.TASK_TAG in plan["native_build"]
-    assert not (rendered / "aria-ds-phost").exists()
+    assert not (rendered / "aria-ds-bytepool2").exists()
 
 
 def aria_source(root):
@@ -130,7 +130,7 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
 
     def git(repo, *args):
         if args == ("branch", "--show-current"):
-            return "yangminl/k31-dstore-phost" if repo == atrium else "r1210-dstore-phost"
+            return "yangminl/k31-dstore-m3" if repo == atrium else "r1210-dstore-m3"
         if args == ("rev-parse", "HEAD"):
             return "atrium-sha" if repo == atrium else "sglang-sha"
         if args[0] == "rev-parse":
@@ -166,7 +166,19 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     assert prefill["env"]["ATRIUM_SGL_ARENA_GIB"] == "0"
     assert "ATRIUM_DSTORE_P_HOST_GIB" not in recipe["roles"]["decode"]["env"]
     assert command[command.index("--expect") + 1] == "16"  # partitions use existing P rank membership
+    decode_env = recipe["roles"]["decode"]["env"]
+    assert decode_env["ATRIUM_DSTORE_HOST_GIB"] == "16"
+    assert "ATRIUM_DSTORE_STATE_POOL_SLOTS" not in decode_env
+    assert decode_env["SGLANG_KDA_SNAPSHOT_CAPACITY"] == "16"
+    assert prefill["env"]["ATRIUM_DSTORE_STATE_POOL_SLOTS"] == "75"
+    assert not any(setting.startswith("state_pool_slots=") for setting in settings)
+    host_budget = contract["D_host_budget_source"]
+    assert host_budget["setting"] == "ATRIUM_DSTORE_HOST_GIB"
+    assert "share page-sized chunks" in host_budget["allocation"]
+    assert "available packed holder words" in host_budget["holders"]
     budgets = contract["mechanism_budgets"]
+    assert budgets["host_bytes_per_D_member"] == 16 * (1 << 30)
+    assert budgets["passive_holder_slots_per_P_rank"] == 75
     ranks_per_node = prefill["gpus"] // prefill["nodes"]
     assert budgets["P_ranks_per_node"] == ranks_per_node
     assert budgets["passive_host_GiB_per_P_node"] == 16 * ranks_per_node
