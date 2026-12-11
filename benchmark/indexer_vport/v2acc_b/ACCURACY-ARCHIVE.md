@@ -47,6 +47,11 @@ only in task directories.
   `pull_evidence.py` record the task's progress/evidence collection helpers.
 - `validation.json` and `engine-identity.json` are provenance receipts, not new
   runtime settings. All step-1 scripts remain beside this archive.
+- `vehicle/{c37_complete.py,render_fragment.py}` are the final CPU-only reporting
+  helpers. They consume the finalized same-run evidence and retain the initial
+  incomplete-log NO READ separately. The official reader, requests and thresholds
+  remain byte-identical. Their original task-relative evidence paths are retained;
+  use the recorded task directory layout when reproducing the report.
 
 The executed cluster layout mounts the task root as `/v2acc` and the immutable
 engine as `/v2acc-engine`. Stage `vehicle/` scripts under the task's `vehicle/`

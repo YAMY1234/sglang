@@ -241,6 +241,23 @@
       "prior_task_sha256": "9527459343d0c5657fec69db3a733987f369d71fe465de9610d318545473005f",
       "unchanged_from_prior_task": true,
       "also_committed_at": "benchmark/n9prep/accuracy/acc_tok_client.py"
+    },
+    {
+      "path": "vehicle/render_fragment.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/render_fragment.py",
+      "sha256": "578e443cadd2ced78d8c7b7d98e5a888616b67ca84bd2d37b180ed1b9ac7ae77",
+      "bytes": 14269,
+      "copy": "byte-identical",
+      "scope": "Final CPU reporting helper, no generation or decision-rule changes"
+    },
+    {
+      "path": "vehicle/c37_complete.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/c37_complete.py",
+      "sha256": "f4aafe12688f0391cc3bb6dccb089e4d09476c8ea3c1b151b1b6fd0a11b78e59",
+      "bytes": 1458,
+      "copy": "byte-identical",
+      "scope": "Final CPU reporting helper, no generation or decision-rule changes"
     }
-  ]
+  ],
+  "reporting_helpers_archived_utc": "2026-12-11T02:07:33.275475+00:00"
 }
