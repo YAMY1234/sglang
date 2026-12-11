@@ -96,3 +96,5 @@ directory. Boot/smoke success and policy compatibility belong to the task's
 `results/gbrig.md`, not to these dry-run checks.
 
 The reader reports exported-record errors and final phase credit cancellations separately. A zero-error export without unambiguous final cancellation counters cannot prove zero failures. See `harness/cancellation-audit.json` and the six targeted `harness/test_read_metrics.py` fixtures.
+
+A/B/A now validates each actual production boot cache receipt: warm compiled kernels and the active role’s exact tactics key on every node, with identical code/model tuning build keys. Missing, cold or private-cache receipts block the comparison. Offline dry-runs explicitly leave this runtime validation pending. See `harness/boot-cache-audit.json`.

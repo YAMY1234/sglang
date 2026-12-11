@@ -39,9 +39,31 @@ profile` command from `benchmark.out`, including source path and line numbers.
 The launcher refuses missing/ambiguous receipts, a pin mismatch, or any replay
 setting differing from A1. Trace selection/start settings and the relative
 profiling window are identical; completed turns can differ with server speed.
-Node-local JIT/autotune caches remain enabled by the copied workload. Compare the
-retained cache warm/cold receipts; a cold first boot is not assumed to equal later
-warm boots. Use the proven native smoke to prime before a measured comparison.
+Node-local JIT/autotune caches remain enabled by the copied workload. Every arm
+must report warm compiled kernels and warm tactics for the role actually running
+on each node in its production `host_setup_<node>.out` receipt. Aggregate tactics
+warmth is insufficient: an active role's own environment-keyed directory must be
+warm. The launcher compares code/model tuning build keys with A1, rejects missing,
+ambiguous, fallback/private-cache or cold active-role receipts, and records the
+exact node, role, key and source line. A future recipe overlay may change a role's
+tactics key; that exact new key needs its own warm receipt. An unused role's cold
+cache on a node does not affect the active role's check. Receipt `warm` means the
+production cache has files, not proof that every possible kernel is compiled.
+
+The gate runs on each completed arm's full remote logs before admitting its result
+or starting the next arm. A mismatch leaves the A/B/A status blocked with the
+concrete receipt; the launcher never silently primes or reboots a variant. Warm
+each variant's exact configuration before the comparison when necessary. The
+source overlay's bytes are checked before every submit and against the returned
+production overlay identity; all arms keep the same ordered nodes. Offline
+`--dry-run` explicitly reports `boot_conditions_verified=false` and runtime cache
+validation pending. The latest native/native/native plan is
+`dryrun-boot-cache/plan.json`; five focused cache fixtures and a replay of the
+actual native receipts are recorded in `boot-cache-audit.json`.
+
+The native smoke `native-smoke-gb300` began with warm compiled kernels and warm
+prefill tactics, but its new `decode-d79b32fb` tactics key was cold on the decode
+nodes. It is boot/serve evidence, not a validated all-warm A/B/A first arm.
 
 `--arm-budget-minutes` is an explicit **estimate**, default 75 minutes per arm,
 including 120 seconds of cleanup. The generated recipes therefore have the same

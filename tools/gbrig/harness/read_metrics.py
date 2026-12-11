@@ -128,6 +128,39 @@ def zero_failure_verdict(errors, successes, phase_receipts):
         for value in values)
 
 
+def boot_cache_receipts(root):
+    """Read production host-setup state, including each role's own tactics key."""
+    pattern = re.compile(r'jit cache on ([^:]+): kernels (\S+) \((warm|cold)[^)]*\), '
+                         r'tactics (\S+) \((warm|cold)([^)]*)\), ([^,]+), at ')
+    nodes = {}
+    for path in sorted(root.rglob('host_setup_*.out')):
+        with path.open(errors='replace') as handle:
+            for number, line in enumerate(handle, 1):
+                node_match = re.search(r'jit cache on ([^:]+):', line)
+                if not node_match:
+                    continue
+                entry = nodes.setdefault(node_match[1], {'receipts': {}, 'issues': []})
+                source = f'{path}:{number}'
+                if 'private copy' in line or 'no local root' in line:
+                    entry['issues'].append({'source': source, 'receipt': line.strip()})
+                match = pattern.search(line)
+                if not match:
+                    continue
+                roles = {key: state for key, state in re.findall(
+                    r'\b([\w.-]+-[0-9a-f]{8}) (warm|cold)\b', match[6])}
+                values = {'kernel_path': match[2], 'kernel_state': match[3],
+                          'tactics_path': match[4], 'tactics_state': match[5],
+                          'filesystem': match[7], 'role_tactics': roles}
+                key = json.dumps(values, sort_keys=True)
+                receipt = entry['receipts'].setdefault(key, {'value': values, 'source': [], 'receipt': line.strip()})
+                receipt['source'].append(source)
+    return {node: ({**next(iter(entry['receipts'].values())), 'issues': entry['issues']}
+                  if len(entry['receipts']) == 1 else
+                  {'value': None, 'source': [], 'issues': entry['issues'],
+                   'status': f'{len(entry["receipts"])} distinct boot-cache receipts; one required'})
+            for node, entry in nodes.items()}
+
+
 def read_arm(name, directory, override, tz):
     root = Path(directory).resolve()
     warnings = []
@@ -279,6 +312,7 @@ def read_arm(name, directory, override, tz):
         'zero_failed_warmup_requests_proven': zero_failure_verdict(warmup_failed, warmup_rows, [phases['warmup']]),
         'zero_failure_verdict_definition': 'requires exported errors=0, nonempty records, and unambiguous final phase errors=0/cancelled=0/was_cancelled=false; missing final receipts yield null',
         'replay_cli': replay,
+        'boot_cache': boot_cache_receipts(root),
         'official_server_cache_hit_fraction': metric(
             nested(result, 'server_metrics', 'cache', 'overall_cache_hit_rate'), source,
             'official server_metrics.cache.overall_cache_hit_rate; server aggregate scope, not guaranteed prefill-only; SGLang adapter uses cached_tokens/prompt_tokens or cache_hit_rate gauge fallback'),

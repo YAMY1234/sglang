@@ -1,0 +1,25 @@
+{
+  "classification": "read-only validation of actual production boot receipts, not a GPU measurement",
+  "source": "harness/production-checks/live-boot-cache-receipts.txt",
+  "source_lines": [
+    5,
+    6,
+    7,
+    8
+  ],
+  "parsed_nodes": 4,
+  "verdict": "REJECT: active decode tactics cold",
+  "refusal": "boot-cache mismatch on nvl72d058-t09/decode/decode-d79b32fb: kernels=warm, tactics=warm, role=cold; receipt={'value': {'kernel_path': '/raid/scratch/aria-op-yangminl/jit/code/551c0168c798e932-sm103', 'kernel_state': 'warm', 'tactics_path': '/raid/scratch/aria-op-yangminl/jit/tune/26c9a2606a534883-sm103', 'tactics_state': 'warm', 'filesystem': 'ext4', 'role_tactics': {'decode-d79b32fb': 'cold', 'prefill-b14a5d46': 'warm'}}, 'source': ['[replayed-production-receipts]/host_setup_nvl72d058-t09.out:1'], 'receipt': \"jit cache on nvl72d058-t09: kernels /raid/scratch/aria-op-yangminl/jit/code/551c0168c798e932-sm103 (warm, 1434 files, 151 MB; the store's 1434 files held already), tactics /raid/scratch/aria-op-yangminl/jit/tune/26c9a2606a534883-sm103 (warm, 16 files, 1 MB; the store's 16 files held already, decode-d79b32fb cold, prefill-b14a5d46 warm, 1 files, 1 MB), ext4, at /tmp/aria-op-jit-1136175-aria-c8ff0033d0cc182c- and /tmp/aria-op-tune-1136175-aria-c8ff0033d0cc182c-\", 'issues': []}",
+  "checks": {
+    "synthetic_cache_fixtures": 5,
+    "cancellation_fixtures": 6,
+    "exit_codes": [
+      0,
+      0
+    ]
+  },
+  "code_sources": {
+    "aria/infra/host.py": "377-435 cache build and role key definitions",
+    "aria/infra/assets/jit/jit.sh": "145-178 production warm/cold setup receipts"
+  }
+}

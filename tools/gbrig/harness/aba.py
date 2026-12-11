@@ -136,6 +136,33 @@ def claim_preflight(args, env, out, remaining_arms):
     return claim
 
 
+def validate_boot_cache(receipts, node_roles, first=None):
+    """Admit only warm production boots for each node's active role."""
+    contract = {}
+    for node, role in node_roles.items():
+        receipt = receipts.get(node, {})
+        value = receipt.get('value')
+        if value is None or receipt.get('issues'):
+            raise ValueError(f'boot-cache mismatch on {node}/{role}: missing, ambiguous or private cache; receipt={receipt}')
+        variants = {key: state for key, state in value['role_tactics'].items()
+                    if key.rsplit('-', 1)[0] == role}
+        if len(variants) != 1:
+            raise ValueError(f'boot-cache mismatch on {node}/{role}: one active role key required; receipt={receipt}')
+        role_key, role_state = next(iter(variants.items()))
+        if (value['kernel_state'], value['tactics_state'], role_state) != ('warm', 'warm', 'warm'):
+            raise ValueError(f'boot-cache mismatch on {node}/{role}/{role_key}: '
+                             f'kernels={value["kernel_state"]}, tactics={value["tactics_state"]}, '
+                             f'role={role_state}; receipt={receipt}')
+        contract[node] = {'role': role, 'kernel_key': Path(value['kernel_path']).name,
+                          'tactics_key': Path(value['tactics_path']).name,
+                          'role_key': role_key, 'state': 'warm', 'source': receipt['source']}
+        if first is not None and any(contract[node][key] != first[node][key]
+                                     for key in ('role', 'kernel_key', 'tactics_key', 'state')):
+            raise ValueError(f'boot-cache build mismatch on {node}/{role}/{role_key}: '
+                             f'first={first[node]}; actual={contract[node]}; receipt={receipt}')
+    return contract
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--aria-root', type=Path, required=True)
@@ -176,6 +203,12 @@ def main():
                    for r in native['roles'].values())
     if len(nodes) != expected or len(set(nodes)) != len(nodes):
         raise ValueError(f'need exactly {expected} unique granted nodes, got {nodes}')
+    if set(native['roles']) != {'prefill', 'decode'}:
+        raise ValueError('gbrig boot-cache validation requires the fixed prefill/decode role layout')
+    # Production P/D placement assigns the ordered prefill nodes before decode.
+    node_roles = dict(zip(nodes, [role for role in ('prefill', 'decode')
+                                 for _ in range(int(native['roles'][role].get('nodes', 1)) *
+                                                int(native['roles'][role].get('workers', 1)))]))
     if args.gpus != '0,1,2,3' or not args.holder.isdigit():
         raise ValueError('need a numeric holder and whole-node GB300 GPU IDs 0,1,2,3')
     if args.arm_budget_minutes * 60 <= args.duration + 120:
@@ -215,7 +248,12 @@ def main():
             'overlay_sha256': sha(args.atrium_overlay),
             'source_overlay': str(args.source_overlay.resolve()) if args.source_overlay else None,
             'source_overlay_sha256': sha(args.source_overlay) if args.source_overlay else None,
-            'contract': frozen(native), 'replay_contract': replay_contract, 'arms': []}
+            'contract': frozen(native), 'replay_contract': replay_contract,
+            'boot_cache_contract': {
+                'node_roles': node_roles, 'required_state': 'warm kernels and warm active-role tactics on every node',
+                'same_build_keys': True, 'changed_role_key': 'allowed only with an actual warm receipt for that exact key',
+                'validation': 'pending actual host_setup receipts; offline dry-run cannot establish matching boot state'},
+            'arms': []}
     for label, recipe in (('native-a1', native), ('atrium-b', arm_b), ('native-a2', native)):
         arm = copy.deepcopy(recipe)
         arm['name'] = args.name_prefix + '-' + label
@@ -238,13 +276,18 @@ def main():
     if args.dry_run:
         print(json.dumps({'status': 'DRY_RUN_PASS', 'plan': str(out / 'plan.json'),
                           'arms': 3, 'same_nodes': True, 'same_replay': True,
+                          'boot_conditions_verified': False,
+                          'boot_validation': 'pending runtime host_setup receipts',
                           'native_as_both_arms': native == arm_b}))
         return
     status = {'status': 'RUNNING', 'started_at': time.time(), 'arms': []}
     first_replay = None
+    first_boot = None
     write_json(out / 'status.json', status)
     try:
         for index, arm in enumerate(plan['arms']):
+            if args.source_overlay and sha(args.source_overlay) != plan['source_overlay_sha256']:
+                raise ValueError('source overlay bytes changed between arms; comparison refused')
             claim_preflight(args, env, out, len(plan['arms']) - index)
             local_exp = root / 'runs' / args.run / 'exp' / arm['name']
             if local_exp.exists():
@@ -254,6 +297,9 @@ def main():
             job = json.loads((local_exp / 'job.json').read_text())
             if str(job.get('allocation_job_id')) != args.holder or job.get('claim') != args.claim:
                 raise ValueError('production submit returned a different holder/claim')
+            if args.source_overlay and (not job.get('overlay') or
+                                        not plan['source_overlay_sha256'].startswith(job['overlay'])):
+                raise ValueError('production source overlay identity differs from the pinned bytes')
             remote_status = str(Path(job['remote_dir']) / 'iteration.json')
             while True:
                 raw = invoke(['bash', str(root / 'infra/on-cluster'), args.run,
@@ -280,6 +326,10 @@ def main():
             invoke(['bash', str(root / 'infra/fetch.sh'), args.run, arm['name']], env, log)
             if current.get('state') != 'COMPLETED' or current.get('exit_code') != 0 or current.get('leftover_steps'):
                 raise ValueError(f'{arm["arm"]} did not finish cleanly; next arm not started')
+            actual_boot = validate_boot_cache(metrics['arms'][0].get('boot_cache', {}), node_roles, first_boot)
+            write_json(out / (arm['arm'] + '.boot-cache.json'), actual_boot)
+            if first_boot is None:
+                first_boot = actual_boot
             actual = metrics['arms'][0]['replay_cli']['value']
             if actual is None or any(actual.get(key) != value for key, value in replay_contract.items()):
                 raise ValueError(f'{arm["arm"]} executed replay does not match the pinned trace-start/window contract')
