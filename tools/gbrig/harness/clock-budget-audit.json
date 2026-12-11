@@ -1,0 +1,41 @@
+{
+  "budget_verification": {
+    "available_export_wait_after_observed_profile_s": 830.6404728889465,
+    "classification": "estimate from observed native plus existing wait/reserve; not a guarantee",
+    "configured_artifact_wait_s": 720,
+    "default_arm_minutes": 110,
+    "future_claim_requirement": "at least331minutes before renew_until, same whole4nodes",
+    "iteration_runtime_cap_s": 6480,
+    "observed_profile_result_arrival_s": 4749.3595271110535,
+    "own_cleanup_s": 120,
+    "production_reserve_s": 900,
+    "source": "aria/runs/gbrig-lhr/exp/native-smoke-gb300/result.json: iteration.started_at and stats.result_wait.first_at",
+    "sum_minutes": 108.15599211851756,
+    "three_arm_plus_dispatch_s": 19860,
+    "watcher_cutoff_s_after_iteration_start": 5580
+  },
+  "dry_run": {
+    "boot_conditions_verified": false,
+    "native_as_both_arms": true,
+    "plan": "dryrun-final-clock-budget/plan.json",
+    "real_claim_used": false,
+    "runtime_cache_validation": "pending actual host_setup receipts",
+    "status": "PASS"
+  },
+  "reader_verification": {
+    "automatic_result": "evidence/native-smoke-metrics-auto-clock.json",
+    "automatic_vs_verified_explicit": "identical cache fraction, batch samples, throughput, TTFT, errors and cancellations",
+    "fixture": "fixtures/native-final-clock.json",
+    "remote_read_exit": 0,
+    "tests": "PASS: seven focused checks, including actual final-native clock and mismatched end refusal",
+    "window": {
+      "definition": "AIPerf profiling aggregate boundaries, as consumed by the pinned InferenceX agentic/power_adapter.py build_power_window; warmup records excluded by agentic/artifacts.py",
+      "end_epoch": 1796972965.4919322,
+      "log_timezone_source": "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/gbrig/runs/gbrig-lhr/native-smoke-gb300/output/1136175.136/logs/benchmark.out:1790; matched /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/gbrig/runs/gbrig-lhr/native-smoke-gb300/output/1136175.136/logs/agentic/aiperf_artifacts/profile_export_aiperf.json: start_time/end_time",
+      "log_utc_offset": "UTC-08:00",
+      "source": "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/gbrig/runs/gbrig-lhr/native-smoke-gb300/output/1136175.136/logs/benchmark.out:1790; matched /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/gbrig/runs/gbrig-lhr/native-smoke-gb300/output/1136175.136/logs/agentic/aiperf_artifacts/profile_export_aiperf.json: start_time/end_time; profiling start_ns/requests_end_ns",
+      "start_epoch": 1796972325.4905372
+    }
+  },
+  "runtime_config_changes": false
+}

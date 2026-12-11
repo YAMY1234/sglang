@@ -46,6 +46,43 @@ def parse_offset(value):
     return timezone((1 if match[1] == '+' else -1) * timedelta(hours=int(match[2]), minutes=int(match[3])))
 
 
+def profile_clock_receipt(root, aggregate, export_path):
+    """Recover the clock only when both export endpoints match one phase's ns."""
+    try:
+        local = [datetime.fromisoformat(aggregate[key]) for key in ('start_time', 'end_time')]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if any(value.tzinfo is not None for value in local):
+        return None
+    receipts = {}
+    for path in sorted(root.rglob('benchmark.out')):
+        with path.open(errors='replace') as handle:
+            for number, line in enumerate(handle, 1):
+                if 'PhaseRecordsStats(phase=CreditPhase.PROFILING,' not in line:
+                    continue
+                start = re.search(r'\bstart_ns=(\d+)', line)
+                end = re.search(r'\brequests_end_ns=(\d+)', line)
+                if start and end:
+                    receipts.setdefault((int(start[1]), int(end[1])), []).append(f'{path}:{number}')
+    if len(receipts) != 1:
+        return None
+    nanoseconds, sources = next(iter(receipts.items()))
+    start, end = (value / 1e9 for value in nanoseconds)
+    if end <= start:
+        return None
+    walls = [value.replace(tzinfo=timezone.utc).timestamp() for value in local]
+    offset = round((walls[0] - start) / 60) * 60
+    # Export rounds ns to microseconds. Both endpoints must independently agree
+    # within 1 ms, including the duration; never infer a zone from cluster name.
+    if abs((walls[1] - walls[0]) - (end - start)) > .001:
+        return None
+    if abs(offset) >= 86400 or any(abs(wall - instant - offset) > .001
+                                for wall, instant in zip(walls, (start, end))):
+        return None
+    source = ', '.join(sources) + f'; matched {export_path}: start_time/end_time'
+    return timezone(timedelta(seconds=offset)), start, end, source
+
+
 def percentile(values, p):
     values = sorted(values)
     if not values:
@@ -174,7 +211,7 @@ def read_arm(name, directory, override, tz):
             except ValueError:
                 warnings.append('captured AgentX timezone offset is invalid')
         else:
-            warnings.append('one captured AgentX timezone offset is required, or pass --log-utc-offset explicitly')
+            warnings.append('captured AgentX timezone offset absent or ambiguous; checking profiling clock receipt')
     paths = sorted(root.rglob('agentx_c*.json'))
     if len(paths) > 1:
         raise ValueError(f'{name}: {len(paths)} AgentX aggregates under {root}; use the individual logs directory')
@@ -223,6 +260,13 @@ def read_arm(name, directory, override, tz):
             aggregate = json.loads(exports[0].read_text())
             start, end = epoch(aggregate.get('start_time'), tz), epoch(aggregate.get('end_time'), tz)
             window_source = str(exports[0]) + ': start_time/end_time'
+            if tz is None:
+                receipt = profile_clock_receipt(root, aggregate, exports[0])
+                if receipt is not None:
+                    tz, start, end, timezone_source = receipt
+                    window_source = timezone_source + '; profiling start_ns/requests_end_ns'
+                    warnings = [warning for warning in warnings
+                                if warning != 'captured AgentX timezone offset absent or ambiguous; checking profiling clock receipt']
         elif len(exports) > 1:
             warnings.append('multiple aiperf exports: pass the exact profiling boundaries with --windows')
     valid_window = tz is not None and start is not None and end is not None and end > start

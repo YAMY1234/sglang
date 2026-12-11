@@ -17,7 +17,7 @@ GPOOL_GPUS=0,1,2,3 /home/yangminl/.local/bin/python3.12 -I -B harness/aba.py \
   --claim CLAIM_ID --holder HOLDER_JOB_ID \
   --nodes PREFILL_NODE_0,PREFILL_NODE_1,DECODE_NODE_0,DECODE_NODE_1 \
   --duration 600 --warmup-per-lane 1 --concurrency 480 \
-  --arm-budget-minutes 75 --cluster lhr \
+  --arm-budget-minutes 110 --cluster lhr \
   --name-prefix gbrig-aba-UNIQUE --out /path/to/new-output-directory
 ```
 
@@ -58,22 +58,28 @@ source overlay's bytes are checked before every submit and against the returned
 production overlay identity; all arms keep the same ordered nodes. Offline
 `--dry-run` explicitly reports `boot_conditions_verified=false` and runtime cache
 validation pending. The latest native/native/native plan is
-`dryrun-boot-cache/plan.json`; five focused cache fixtures and a replay of the
+`dryrun-final-clock-budget/plan.json`; five focused cache fixtures and a replay of the
 actual native receipts are recorded in `boot-cache-audit.json`.
 
 The native smoke `native-smoke-gb300` began with warm compiled kernels and warm
 prefill tactics, but its new `decode-d79b32fb` tactics key was cold on the decode
 nodes. It is boot/serve evidence, not a validated all-warm A/B/A first arm.
 
-`--arm-budget-minutes` is an explicit **estimate**, default 75 minutes per arm,
+`--arm-budget-minutes` is an explicit **estimate**, default 110 minutes per arm,
 including 120 seconds of cleanup. The generated recipes therefore have the same
-73-minute runtime cap; the 600-second replay remains unchanged. Three arms need
-225 minutes plus a 60-second dispatch reserve before the claim's `renew_until`.
+108-minute runtime cap; the 600-second replay remains unchanged. Three arms need
+330 minutes plus a 60-second dispatch reserve before the claim's `renew_until`.
+The estimate is the observed approximately 79.2 minutes until profile results,
+plus the configured 12-minute artifact wait, the production watcher's 15-minute
+reserve, and 2-minute cleanup: approximately 108.2 minutes, rounded up to 110.
+The resulting watcher cutoff is 93 minutes after controller start, leaving the
+full 12-minute wait after the observed profile result. This is not a completion
+guarantee; slower boot/warmup or export requires a larger declared budget.
 Before A1 and before every later arm, the launcher reads a fresh
 `gpool --cluster CLUSTER show CLAIM --json`, verifies the exact grant, and refuses
 to start if the remaining declared budget does not fit. A usual 119-minute short
-holder cannot fit this default envelope. An existing normal four-hour holder
-may fit if enough time remains. A/B/A enables the holder's strict-budget mode:
+holder and a four-hour holder cannot fit this default envelope. The existing
+claim needs at least 331 minutes remaining. A/B/A enables the holder's strict-budget mode:
 it refuses a shorter timeout instead of truncating an arm. No long claim is
 allocated by this launcher. Choose the envelope from the measured boot and
 warmup evidence when available; the initial native rig smoke can use its own
@@ -154,17 +160,22 @@ labelled, with per-rank evidence retained. Decode batch reports each rank's
 sample count, mean, median, p90 and range. All outputs say **rig smoke, not y**;
 the A/B/A run is not silently treated as three repeats per arm.
 
-Timezone defaults to the official client's `agentic_power_timezone_offset.txt`:
-the pinned `benchmarks/benchmark_lib.sh:3472` records `date +%z` at replay launch,
-and official `power_adapter.py` consumes it for naive timestamps. If that receipt
-is absent or ambiguous, provide the verified server offset explicitly; the
-reader leaves log-window metrics null instead of guessing UTC. LHR's startup
-timestamps in this run use Pacific local time, so assuming UTC would select the
-wrong server-log window.
+Timezone first uses the official client's `agentic_power_timezone_offset.txt`.
+The pinned `benchmarks/benchmark_lib.sh:3469–3472` writes it only when a power
+measurement path is active. Without it, the reader accepts one unambiguous
+profiling `PhaseRecordsStats` receipt only when its absolute `start_ns` and
+`requests_end_ns` both match the export's naive start/end using the same
+whole-minute UTC offset (1 ms rounding tolerance). This checks the duration too.
+The native final receipts establish UTC−08 this way; no cluster-name or desktop
+timezone assumption is used. Missing or inconsistent evidence leaves window
+metrics null. A verified explicit `--log-utc-offset` remains available. The
+actual native fixture in `fixtures/native-final-clock.json` checks success and
+rejection of a mismatching end; the remote automatic read matches the explicit
+verified-offset result in `clock-budget-audit.json`.
 
 Offline native-as-both-arms verification is in
 `dryrun-native-both-final/plan.json` (fake claim, holder and nodes explicitly
-marked; 225-minute envelope classified as an estimate). The earlier
+marked; its old 225-minute envelope is superseded by the final 330-minute plan). The earlier
 `dryrun-native-both/plan.json` is retained as the first offline draft.
 `validation.json` records syntax checks and synthetic checks of environment/tag
 propagation, holder-cancel refusal, metric schema, window exclusion, PP

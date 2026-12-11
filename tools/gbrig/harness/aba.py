@@ -179,7 +179,7 @@ def main():
     parser.add_argument('--concurrency', type=int, default=480)
     parser.add_argument('--duration', type=int, default=600, help='post-warmup replay seconds per arm')
     parser.add_argument('--warmup-per-lane', type=int, default=1)
-    parser.add_argument('--arm-budget-minutes', type=int, default=75,
+    parser.add_argument('--arm-budget-minutes', type=int, default=110,
                         help='estimated envelope per arm, including 120s cleanup; same runtime cap for all arms')
     parser.add_argument('--name-prefix', default='gbrig-aba')
     parser.add_argument('--out', type=Path, required=True)

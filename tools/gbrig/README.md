@@ -56,9 +56,13 @@ failed recipe is preserved as `package/native-lhr-initial-widepush.yaml`.
 
 `harness/aba.py` accepts a future recipe overlay, creates three new arm files,
 and delegates startup and replay to production `submit.sh --claim`. The default
-estimated envelope is 75 minutes per arm; it refuses a claim whose remaining
+estimated envelope is 110 minutes per arm; it refuses a claim whose remaining
 `renew_until` cannot fit all three identical windows. A 119-minute short holder
-therefore cannot fit the default A/B/A. The launcher takes an existing claim;
+therefore cannot fit the default A/B/A, which needs 331 minutes left including
+dispatch. This estimate combines the observed 79.2 minutes to profile results,
+the configured 12-minute artifact wait, 15-minute production reserve and 2-minute
+cleanup. Longer export or warmup times may still need more time.
+The launcher takes an existing claim;
 it never allocates, releases, or cancels a holder. Cleanup is limited to its
 recorded numeric step IDs. Node order and per-node CUDA IDs stay fixed.
 The plan pins the official seed 42, trajectory-start range 0.25–0.75, K3's
@@ -78,9 +82,11 @@ After each arm, the reader runs read-only against full shared cluster logs and
 returns a small metrics JSON before the production slim fetch. Local excerpted
 logs never produce cache/batch metrics. Worker logs are regular shared files;
 the production spool redirects only frontend/client output and does not
-truncate worker logs on teardown. The official timezone receipt comes from
-InferenceX `benchmark_lib.sh:3472` (`date +%z`); absent or ambiguous offsets leave
-windowed metrics null. The observed LHR logs use UTC−08.
+truncate worker logs on teardown. The official timezone receipt is written by
+InferenceX only when power measurement is active. If absent, one profiling
+phase's absolute ns receipt must match both naive export endpoints with the
+same whole-minute UTC offset; otherwise window metrics stay null. The actual
+native final receipt establishes UTC−08 and is retained as a targeted fixture.
 
 Verification: all three initial native/native/native recipes passed production
 ARIA/srtctl `--check`, with no allocation or GPU execution, in
@@ -95,6 +101,6 @@ Full dry-run plans and live evidence remain in the current task's `harness/`
 directory. Boot/smoke success and policy compatibility belong to the task's
 `results/gbrig.md`, not to these dry-run checks.
 
-The reader reports exported-record errors and final phase credit cancellations separately. A zero-error export without unambiguous final cancellation counters cannot prove zero failures. See `harness/cancellation-audit.json` and the six targeted `harness/test_read_metrics.py` fixtures.
+The reader reports exported-record errors and final phase credit cancellations separately. A zero-error export without unambiguous final cancellation counters cannot prove zero failures. See `harness/cancellation-audit.json` and the seven targeted `harness/test_read_metrics.py` checks, including the final-native clock fixture. The final default-budget dry-run and read-only remote clock verification are recorded in `harness/clock-budget-audit.json`.
 
 A/B/A now validates each actual production boot cache receipt: warm compiled kernels and the active role’s exact tactics key on every node, with identical code/model tuning build keys. Missing, cold or private-cache receipts block the comparison. Offline dry-runs explicitly leave this runtime validation pending. See `harness/boot-cache-audit.json`.

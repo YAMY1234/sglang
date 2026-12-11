@@ -1,0 +1,17 @@
+{
+  "source": "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/gbrig/runs/gbrig-lhr/native-smoke-gb300/output/1136175.136/logs",
+  "source_lines": {"benchmark.out": [1221, 1760, 1790], "agentic/aiperf_artifacts/profile_export_aiperf.json": [339, 340]},
+  "conditions": "Actual final native LHR GB300 P8+D8/c480/600s smoke; selected receipts only; no timezone file was emitted because the multinode power contract was absent.",
+  "profile_export": {
+    "start_time": "2026-12-10T22:58:45.490537",
+    "end_time": "2026-12-10T23:09:25.491932"
+  },
+  "aggregate": {
+    "request_accounting": {"records_total": 1644, "records_warmup_dropped": 990, "records_profiled": 654, "records_error_dropped": 0}
+  },
+  "benchmark_lines": [
+    "22:58:45.291 NOTICE   Phase warmup (warmup) complete | completed=990, cancelled=0, errors=0 | sessions: completed=18, cancelled=0 | elapsed=3084.77s",
+    "23:09:25.492 NOTICE   Phase profiling (profiling) complete | completed=654, cancelled=589, errors=0 | sessions: completed=4, cancelled=4 | elapsed=640.00s | grace_period_timeout=True",
+    "23:09:25.495 INFO     Received CREDIT_PHASE_COMPLETE message, Phase complete: PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, profiling_index=0, phase_name='profiling', phase_kind='profiling', start_ns=1796972325490537271, sent_end_ns=1796972925490818561, requests_end_ns=1796972965491932138, baseline_start_ns=1796972325490508343, baseline_end_ns=1796972965491954474, total_expected_requests=None, expected_duration_sec=None, expected_num_sessions=None, expected_grace_period_sec=None, final_requests_sent=None, final_requests_completed=654, final_requests_cancelled=589, final_request_errors=0, final_sent_sessions=None, final_completed_sessions=None, final_cancelled_sessions=None, timeout_triggered=True, grace_period_timeout_triggered=True, was_cancelled=False, records_end_ns=None, success_records=654, error_records=0)"
+  ]
+}
