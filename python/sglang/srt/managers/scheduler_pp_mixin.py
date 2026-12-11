@@ -373,6 +373,19 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.maybe_log()
                     diag.phase("ingest")
+                if self._pp_sendwin_control is not None:
+                    self._pp_reread_sendwin_control()
+                if diag is not None:
+                    diag.begin_sendwin_pass(
+                        self._pp_sendwin_arm,
+                        self._pp_sendwin_late_admission,
+                        windows.proxy.bound if windows.proxy is not None else 0,
+                    )
+                if self._pp_sendwin_late_admission:
+                    # Retire the same previous send as at launch, before ingest:
+                    # arrivals/bootstrap completions during the wait can join
+                    # this batch. PP0 needs no input proxy receive to do this.
+                    self._pp_commit_proxy_send_work()
                 if self._pp_host_lead_file is not None:
                     self._pp_reread_host_lead_max()
                 if self._pp_host_lead_max:
@@ -417,6 +430,11 @@ class SchedulerPPMixin:
                     batch = prefill_plan.batch_to_run
                     if diag is not None:
                         diag.end_pass((batch.extend_num_tokens or 0) if batch else 0)
+                        diag.note_batch_formed(
+                            (batch.extend_num_tokens or 0) if batch else 0,
+                            len(batch.reqs) if batch else 0,
+                            get_parallel().pp_max_micro_batch_size,
+                        )
                         diag.phase("build")
                     self.running_batch = prefill_plan.running_batch
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
@@ -444,8 +462,11 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                self._pp_commit_proxy_send_work()
+                if not self._pp_sendwin_late_admission:
+                    self._pp_commit_proxy_send_work()
                 if cur_batch:
+                    if diag is not None:
+                        diag.note_launch_queue(len(self.waiting_queue))
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
                     result, self.launch_event = self._pp_launch_batch(
@@ -819,6 +840,9 @@ class SchedulerPPMixin:
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
 
+        self._pp_sendwin_control = None
+        self._pp_sendwin_arm = "boot"
+        self._pp_sendwin_late_admission = False
         self._pp_host_lead_max = envs.SGLANG_PP_HOST_LEAD_MAX.get()
         self._pp_launch_events: deque[torch.Event] = deque()
         self._pp_host_lead_file = envs.SGLANG_DEBUG_PP_HOST_LEAD_MAX_FILE.get()
@@ -842,6 +866,11 @@ class SchedulerPPMixin:
         bound = envs.SGLANG_PP_DECOUPLE_SEND_WINDOW.get() or self.pp_loop_size
         tensor_bound = envs.SGLANG_PP_DECOUPLE_TENSOR_WINDOW.get() or bound
         self.pp_send_windows = PPSendWindows.create(bound, tensor_bound)
+        sendwin_file = envs.SGLANG_PP_SENDWIN_CTL_FILE.get()
+        if sendwin_file and self.pp_group.is_first_rank:
+            self._pp_sendwin_control = pp_decouple.PPSendWindowControl(
+                sendwin_file, tensor_bound
+            )
         if (
             envs.SGLANG_PP_CE_PUSH.get()
             and self.pp_comm_stream is not None
@@ -857,6 +886,8 @@ class SchedulerPPMixin:
             )
             if self._pp_ce is not None:
                 self._pp_ce.log_extra = self._pp_mem_stats
+                if self.pp_bubble_diag is not None:
+                    self._pp_ce.gate_wait_diag = True
                 self._pp_launch_credit = self._pp_ce.credit_k
         pp_rank = get_parallel().pp_rank
         # Proxy and output dicts from the previous stage (PP0: outputs from the last);
@@ -964,6 +995,27 @@ class SchedulerPPMixin:
             if isinstance(work, pp_ce_push.PushWork):
                 return work.work.event
         return self.launch_event
+
+    def _pp_reread_sendwin_control(self: Scheduler) -> None:
+        ctl = self._pp_sendwin_control
+        if not ctl.poll():
+            return
+        # Only PP0's proxy retention changes. Landing slots/credit addresses and
+        # every other stage's sequence modulus remain fixed for the whole boot.
+        with self.pp_comm_stream_ctx:
+            retired = self.pp_send_windows.proxy.set_bound(ctl.window)
+        if retired and self._pp_ce is not None and self.pp_bubble_diag is not None:
+            # Resize is an arm-transition drain, not a forward's send commit.
+            # Its wait samples must not leak into the next measured forward.
+            self._pp_ce.take_gate_wait_stats()
+        self._pp_sendwin_arm = ctl.arm
+        self._pp_sendwin_late_admission = ctl.late_admission
+        logger.info(
+            "PP sendwin ACK arm=%s stage=0 late_admission=%s tensor_window=%d "
+            "retired=%d forward_ct=%d ctl=%s wall=%.6f",
+            ctl.arm, ctl.late_admission, ctl.window, retired,
+            self.forward_ct, ctl.path, time.time(),
+        )
 
     def _pp_reread_host_lead_max(self: Scheduler) -> None:
         now = time.monotonic()
@@ -1373,6 +1425,9 @@ class SchedulerPPMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_commit_proxy_send_work(self: Scheduler) -> None:
+        diag = self.pp_bubble_diag
+        if diag is not None:
+            commit_start = time.perf_counter_ns()
         fence = self.send_proxy_requires_forward_fence
         self._pp_commit_comm_work(
             self.send_proxy_work,
@@ -1381,6 +1436,11 @@ class SchedulerPPMixin:
             window=None if fence else self.pp_send_windows.proxy,
         )
         self.send_proxy_requires_forward_fence = False
+        if diag is not None:
+            diag.note_proxy_commit(
+                (time.perf_counter_ns() - commit_start) / 1e6,
+                self._pp_ce.take_gate_wait_stats() if self._pp_ce is not None else {},
+            )
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
         self.forward_stream.wait_stream(self.schedule_stream)

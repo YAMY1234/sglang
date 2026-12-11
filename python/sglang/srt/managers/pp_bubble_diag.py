@@ -36,7 +36,16 @@ TICKET_CALLER = "_check_pp_prefetch_progress"
 _MAX_PENDING_FORWARDS = 256
 # A forward counts as full when it carries this share of the chunk budget.
 _FULL_SHARE = 0.95
-FWD_CSV_HEADER = "wall_s,fwd_ms,gap_cpu_ms,gap_dep_ms,new_tokens,cached_tokens,has_load,queue_len\n"
+_SENDWIN_COLUMNS = (
+    "arm", "late_admission", "tensor_window", "formation_new_tokens",
+    "launch_queue_len", "batch_requests", "microbatch_cap", "cap_hit",
+    "send_commit_ms", "gate_ready_ms", "gate_slot_ms", "gate_queue_ms",
+    "gate_enqueue_ms", "gate_wake_ms", "gate_wait_ms", "gate_wait_n",
+)
+FWD_CSV_HEADER = (
+    "wall_s,fwd_ms,gap_cpu_ms,gap_dep_ms,new_tokens,cached_tokens,has_load,queue_len,"
+    + ",".join(_SENDWIN_COLUMNS) + "\n"
+)
 _NULL = nullcontext()
 
 
@@ -219,6 +228,7 @@ class PPBubbleDiag:
         self._it_ns: dict[str, int] = defaultdict(int)
         self._it_t0 = self._t
         self._it_walls: deque = deque(maxlen=64)
+        self._sendwin = {}
         self._reset()
 
     def _reset(self) -> None:
@@ -235,6 +245,7 @@ class PPBubbleDiag:
         self.admitted_tokens = 0
         self.fwd_n = 0
         self.fwd_ms = 0.0
+        self.sendwin_totals: dict[str, float] = defaultdict(float)
         self.gap_n = 0
         self.gap_cpu_ms = 0.0
         self.gap_dep_ms = 0.0
@@ -354,6 +365,42 @@ class PPBubbleDiag:
         if self._pass_skips:
             self.skip_passes += 1
 
+    # ---- send-window admission/launch diagnostics (scheduler thread only) ----
+
+    def begin_sendwin_pass(self, arm: str, late_admission: bool, window: int) -> None:
+        # Empty passes can retire sends too. Carry their blocking time to the
+        # next launched forward instead of losing it at the next pass boundary.
+        carried = {
+            key: value for key, value in self._sendwin.items()
+            if key == "send_commit_ms" or key.startswith("gate_")
+        }
+        self._sendwin = {
+            **carried,
+            "arm": arm,
+            "late_admission": int(late_admission),
+            "tensor_window": window,
+        }
+
+    def note_batch_formed(self, new_tokens: int, requests: int, cap: int) -> None:
+        self._sendwin.update(
+            formation_new_tokens=new_tokens,
+            batch_requests=requests,
+            microbatch_cap=cap,
+            cap_hit=int(bool(cap) and requests >= cap),
+        )
+
+    def note_launch_queue(self, queue_len: int) -> None:
+        # waiting_queue is scheduler-owned and does not ingest arriving socket
+        # messages while the send blocks. This reports the actual admitted queue,
+        # not an estimate of unread ingress or pending bootstrap completions.
+        self._sendwin["launch_queue_len"] = queue_len
+
+    def note_proxy_commit(self, elapsed_ms: float, gate: dict) -> None:
+        self._sendwin["send_commit_ms"] = self._sendwin.get("send_commit_ms", 0.0) + elapsed_ms
+        for key, value in gate.items():
+            name = "gate_" + key
+            self._sendwin[name] = self._sendwin.get(name, 0) + value
+
     # ---- GPU forward timing ----
 
     def forward_event(self):
@@ -380,8 +427,13 @@ class PPBubbleDiag:
                 cached_tokens,
                 has_load,
                 time.time(),
+                self._sendwin.copy(),
             )
         )
+        self._sendwin = {
+            key: value for key, value in self._sendwin.items()
+            if key != "send_commit_ms" and not key.startswith("gate_")
+        }
         self._prev_end = end
         self._drain_events()
         lead = len(self._pending)
@@ -391,12 +443,15 @@ class PPBubbleDiag:
 
     def _drain_events(self) -> None:
         while self._pending and self._pending[0][3].query():
-            prev_end, pre, start, end, q, new, cached, has_load, wall = (
+            prev_end, pre, start, end, q, new, cached, has_load, wall, sendwin = (
                 self._pending.popleft()
             )
             fwd = start.elapsed_time(end)
             self.fwd_n += 1
             self.fwd_ms += fwd
+            for key, value in sendwin.items():
+                if key not in ("arm", "late_admission", "tensor_window", "microbatch_cap"):
+                    self.sendwin_totals[key] += value
             if self.chunk_budget and new >= _FULL_SHARE * self.chunk_budget:
                 if has_load:
                     self.full_load_n += 1
@@ -420,7 +475,14 @@ class PPBubbleDiag:
             if self._fwd_file is not None:
                 self._fwd_file.write(
                     f"{wall:.3f},{fwd:.3f},{cpu:.3f},{dep:.3f},{new},{cached},"
-                    f"{int(has_load)},{q}\n"
+                    f"{int(has_load)},{q},"
+                    + ",".join(
+                        str(round(sendwin.get(key, 0), 6))
+                        if isinstance(sendwin.get(key, 0), float)
+                        else str(sendwin.get(key, "boot" if key == "arm" else 0))
+                        for key in _SENDWIN_COLUMNS
+                    )
+                    + "\n"
                 )
 
     # ---- interval log ----
@@ -436,6 +498,10 @@ class PPBubbleDiag:
             "calls": {k: v for k, v in sorted(self.calls.items())},
             "fwd_n": self.fwd_n,
             "fwd_ms": r(self.fwd_ms),
+            "fwd_duty": round(
+                self.fwd_ms / max(1e-9, self.fwd_ms + self.gap_cpu_ms + self.gap_dep_ms), 6
+            ),
+            "sendwin": {k: r(v) for k, v in self.sendwin_totals.items()},
             "gap_n": self.gap_n,
             "gap_cpu_ms": r(self.gap_cpu_ms),
             "gap_dep_ms": r(self.gap_dep_ms),

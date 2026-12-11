@@ -12,6 +12,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import socket
 import queue
 import threading
 from collections import defaultdict, deque
@@ -53,6 +55,20 @@ class PPSendWindow:
             waited += 1
         return waited
 
+    @property
+    def bound(self) -> int:
+        return self._bound
+
+    def set_bound(self, bound: int) -> int:
+        """Change retention at a scheduler boundary; shrinking retires old works.
+
+        The same native work.wait() used by push preserves tensor lifetime. No
+        ring storage or sequence numbers change, and growing never waits.
+        """
+        assert bound >= 0, bound
+        self._bound = bound
+        return self.push(())
+
     def drain(self) -> int:
         waited = len(self._rounds)
         while self._rounds:
@@ -66,6 +82,65 @@ class PPSendWindow:
     def take_peak(self) -> int:
         peak, self._peak = self._peak, len(self._rounds)
         return peak
+
+
+class PPSendWindowControl:
+    """Opt-in, scheduler-pass JSON control, matching R1210's stat/atomic-replace
+    protocol. PP0 owns these switches; no collectives or device operations.
+
+    Use a separate file from R1210's kernel control, whose parser rejects
+    additional fields. Missing switch keys restore the boot settings.
+    """
+
+    LATE = "SGLANG_PP_SENDWIN_LATE_ADMISSION"
+    WINDOW = "SGLANG_PP_DECOUPLE_TENSOR_WINDOW"
+
+    def __init__(self, path: str, boot_window: int):
+        self.path = path.replace("{hostname}", socket.gethostname().split(".")[0])
+        self.boot_window = boot_window
+        self.arm, self.late_admission, self.window = "boot", False, boot_window
+        self._signature = None
+        self._error = None
+
+    def poll(self) -> bool:
+        try:
+            stat = os.stat(self.path)
+            signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if signature == self._signature:
+                return False
+            self._signature = signature
+            with open(self.path, encoding="utf-8") as stream:
+                text = stream.read(16385)
+            if len(text) > 16384:
+                raise ValueError("control exceeds 16 KiB")
+            obj = json.loads(text)
+            if not isinstance(obj, dict) or set(obj) - {"arm", self.LATE, self.WINDOW}:
+                raise ValueError("control must contain only arm and send-window keys")
+            arm = obj.get("arm")
+            if (not isinstance(arm, str) or not arm or len(arm) > 128
+                    or any(not (c.isalnum() or c in "_.-") for c in arm)):
+                raise ValueError("arm must be an alphanumeric name (plus _, ., -)")
+            late = obj.get(self.LATE, "0")
+            if late not in ("0", "1"):
+                raise ValueError(f"{self.LATE} must be the string 0 or 1")
+            window = obj.get(self.WINDOW, str(self.boot_window))
+            if not isinstance(window, str) or not window.isdecimal():
+                raise ValueError(f"{self.WINDOW} must be a positive integer string")
+            window = int(window)
+            if window < 2:
+                raise ValueError("gated CE send-window experiments require a window >= 2")
+        except (OSError, ValueError) as error:
+            detail = f"{type(error).__name__}: {error}"
+            if detail != self._error:
+                logger.warning("PP sendwin control rejected: %s (%s)", detail, self.path)
+                self._error = detail
+            return False
+        self._error = None
+        state = (arm, late == "1", window)
+        if state == (self.arm, self.late_admission, self.window):
+            return False
+        self.arm, self.late_admission, self.window = state
+        return True
 
 
 class PPSendWindows(msgspec.Struct, frozen=True):
