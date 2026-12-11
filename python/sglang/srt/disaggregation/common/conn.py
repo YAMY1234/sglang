@@ -118,6 +118,18 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
+# State pools whose transfer rows both roles take from the request's own pages,
+# prefill at its last send and decode when it reserves KV, so deferring that
+# reservation leaves the transfer layout unchanged. SWA sends the window tail,
+# which prefill keeps until the transfer succeeds.
+PREFILL_COMPLETE_STATE_TYPES = frozenset({StateType.DSA, StateType.SWA})
+
+
+def prefill_complete_unsupported_states(state_types) -> List[StateType]:
+    """The state pools prefill_complete cannot defer with the KV."""
+    return [s for s in state_types if s not in PREFILL_COMPLETE_STATE_TYPES]
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -491,9 +503,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            unsupported_states = prefill_complete_unsupported_states(args.state_types)
+            if unsupported_states:
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete currently supports full-attention, DSA and "
+                    "sliding-window KV pools only; got "
+                    f"{[state.value for state in unsupported_states]}"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
