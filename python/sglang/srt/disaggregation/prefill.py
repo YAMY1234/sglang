@@ -834,6 +834,14 @@ class SchedulerDisaggregationPrefillMixin:
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
             return
+        if (
+            self.enable_unified_cache_external_linker
+            and req.rid in cache.linker.unverified_load_rids
+        ):
+            # Its external load is read at its batch's result, after this
+            # stash: until then its pages stay out of the tree.
+            req.prefix_len = req.extend_end
+            return
 
         checkpoint_kv_cache(req, cache)
 
