@@ -125,7 +125,8 @@ def test_workspace_binding_keeps_artifact_identity_and_records_exact_sources():
         render.bind_workspace({"extensions": [{"file": "/unexpected/ext.so"}]})
 
 
-def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("byte_pool", [None, False, True], ids=["default", "off", "on"])
+def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkeypatch, byte_pool):
     atrium, sglang = tmp_path / "atrium", Path(__file__).resolve().parents[3]
 
     def git(repo, *args):
@@ -151,7 +152,8 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     monkeypatch.setattr(render, "git", git)
     monkeypatch.setattr(render.subprocess, "check_output", check_output)
     monkeypatch.setattr(render.subprocess, "run", run)
-    recipe, contract = render.bind(atrium, sglang, tmp_path / "rendered")
+    arm = {} if byte_pool is None else {"byte_pool": byte_pool}
+    recipe, contract = render.bind(atrium, sglang, tmp_path / "rendered", **arm)
     command = next(service["command"] for service in recipe["services"]
                    if service["name"] == "atrium-directory")
     settings = [command[i + 1] for i, value in enumerate(command) if value == "--set"]
@@ -160,6 +162,9 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     for role in recipe["roles"].values():
         assert role["env"]["ATRIUM_SGL_P_VERDICT"] == "1"
         assert role["env"]["ATRIUM_SGL_EXPORT_EPOCH"] == "1"
+        if not byte_pool:
+            assert "ATRIUM_DSTORE_BYTE_POOL" not in role["env"]
+            assert role["env"]["ATRIUM_DSTORE_STATE_POOL_SLOTS"] == "75"
     assert contract["ready_to_boot"]
     prefill = recipe["roles"]["prefill"]
     assert prefill["env"]["ATRIUM_DSTORE_P_HOST_GIB"] == "16"
@@ -168,14 +173,26 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     assert command[command.index("--expect") + 1] == "16"  # partitions use existing P rank membership
     decode_env = recipe["roles"]["decode"]["env"]
     assert decode_env["ATRIUM_DSTORE_HOST_GIB"] == "16"
-    assert "ATRIUM_DSTORE_STATE_POOL_SLOTS" not in decode_env
     assert decode_env["SGLANG_KDA_SNAPSHOT_CAPACITY"] == "16"
     assert prefill["env"]["ATRIUM_DSTORE_STATE_POOL_SLOTS"] == "75"
-    assert not any(setting.startswith("state_pool_slots=") for setting in settings)
+    assert "ATRIUM_DSTORE_BYTE_POOL" not in prefill["env"]
+    assert not any(setting.startswith("dstore_byte_pool=") for setting in settings)
+    assert contract["D_host_switch"] == {"env": "ATRIUM_DSTORE_BYTE_POOL", "default": 0,
+                                        "enabled": bool(byte_pool)}
     host_budget = contract["D_host_budget_source"]
     assert host_budget["setting"] == "ATRIUM_DSTORE_HOST_GIB"
-    assert "share page-sized chunks" in host_budget["allocation"]
-    assert "available packed holder words" in host_budget["holders"]
+    if byte_pool:
+        assert decode_env["ATRIUM_DSTORE_BYTE_POOL"] == "1"
+        assert "ATRIUM_DSTORE_STATE_POOL_SLOTS" not in decode_env
+        assert not any(setting.startswith("state_pool_slots=") for setting in settings)
+        assert "share page-sized chunks" in host_budget["allocation"]
+        assert "available packed holder words" in host_budget["holders"]
+    else:
+        assert settings.count("state_pool_slots=75") == 1
+        assert "fixed state region" in host_budget["allocation"]
+        assert host_budget["holders"] == "ATRIUM_DSTORE_STATE_POOL_SLOTS=75; directory state_pool_slots=75"
+        assert contract["requirements"]["demotion"][0] == (
+            "D HBM -> own D host (completed idle units, by value; first tier)")
     budgets = contract["mechanism_budgets"]
     assert budgets["host_bytes_per_D_member"] == 16 * (1 << 30)
     assert budgets["passive_holder_slots_per_P_rank"] == 75
@@ -197,6 +214,17 @@ def test_render_requires_handover_and_per_member_verdict_epochs(tmp_path, monkey
     assert [item["commit"] for item in contract["atrium_followup_provenance"]] == ["d3dc42a07", "3015ae102"]
     assert contract["cost_ledger"]["PP_late_wait"].startswith("removed for PP8 TP1")
     assert contract["cost_ledger"]["historical_PP_late_wait"].startswith("before removal:")
+
+
+@pytest.mark.parametrize("byte_pool", [False, True], ids=["default", "on"])
+def test_render_cli_byte_pool_is_opt_in(tmp_path, monkeypatch, byte_pool):
+    calls = []
+    monkeypatch.setattr(render, "bind", lambda *args, **kwargs: calls.append((args, kwargs)))
+    argv = ["render", "--out", str(tmp_path)] + (["--byte-pool"] if byte_pool else [])
+    monkeypatch.setattr(sys, "argv", argv)
+    render.main()
+    assert calls == [((Path.home() / "Documents/Projects/atrium-k31-bytepool", render.HERE.parents[3], tmp_path),
+                      {"byte_pool": byte_pool})]
 
 
 def test_workspace_owns_mutable_state_and_rewrites_only_package_path(tmp_path, monkeypatch):

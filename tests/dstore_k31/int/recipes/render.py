@@ -16,6 +16,7 @@ NO7_BASE = "f74586a8b"
 RUST_PIN = "18f0ac81a20ff6e5fa5798729e29eef53777155d"
 # Passive P holder capacity is independent of D own-host byte allocation.
 PASSIVE_HOLDER_SLOTS = "75"
+D_FIXED_STATE_SLOTS = "75"
 D_HOST_GIB = "16"
 REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-bytepool2"
 INHERITED_REMOTE = REMOTE.rsplit("/", 1)[0] + "/gbrig"
@@ -40,7 +41,7 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
-def bind(atrium, sglang, out):
+def bind(atrium, sglang, out, *, byte_pool=False):
     spec = importlib.util.spec_from_file_location("u8_recipe", U8 / "render.py")
     u8 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(u8)
@@ -66,6 +67,8 @@ def bind(atrium, sglang, out):
         role["env"].update({"ATRIUM_DSTORE": "1",
                            "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
                            "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
+        if not byte_pool:
+            role["env"]["ATRIUM_DSTORE_STATE_POOL_SLOTS"] = D_FIXED_STATE_SLOTS
     # One PP8 instance spans both prefill hosts; hostname defaults split its membership.
     recipe["roles"]["prefill"]["env"].update({
         "ATRIUM_NAME": "dstore-prefill",
@@ -76,11 +79,15 @@ def bind(atrium, sglang, out):
     recipe["roles"]["decode"]["env"].update({
         "ATRIUM_SGL_ARENA_GIB": "0", "ATRIUM_DSTORE_HOST_GIB": D_HOST_GIB,
         "SGLANG_KDA_SNAPSHOT_CAPACITY": "16"})
+    if byte_pool:
+        recipe["roles"]["decode"]["env"]["ATRIUM_DSTORE_BYTE_POOL"] = "1"
     directory = next(x for x in recipe["services"] if x["name"] == "atrium-directory")
     argv = directory["command"]
     argv[argv.index("--expect") + 1] = "16"
-    argv += ["--set", "dstore=1",
-             "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
+    argv += ["--set", "dstore=1"]
+    if not byte_pool:
+        argv += ["--set", f"state_pool_slots={D_FIXED_STATE_SLOTS}"]
+    argv += ["--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
              "--set", "lost_main_handover=1"]
     directory["placement"] = {"node": "head"}
     directory["command"] = ["bash", "-c", 'mkdir -p /logs/atrium && exec "$@"',
@@ -114,6 +121,8 @@ def bind(atrium, sglang, out):
         "sglang_overlay": "sglang-image-to-int.patch", "overlay_base": IMAGE_BASE,
         "overlay_sha256": hashlib.sha256(patch).hexdigest(), "artifact_root": artifact,
         "workspace": workspace,
+        "D_host_switch": {"env": "ATRIUM_DSTORE_BYTE_POOL", "default": 0,
+                          "enabled": byte_pool},
         "native_rust_extension": {"commit": RUST_PIN, "compatibility_with_required_sglang": "identical crate/build/binding sources",
                                   "crate_tree": git(sglang,"rev-parse",s+":rust/sglang-radix-tree")},
         "mechanism_budgets": {"state_hbm_slots_per_D_member":16,"host_GiB_per_D_member":int(D_HOST_GIB),
@@ -123,10 +132,13 @@ def bind(atrium, sglang, out):
                               "passive_host_GiB_per_P_rank":16,"passive_host_GiB_per_P_node":64,
                               "P_ranks_per_node":4,"legacy_host_GiB_per_P_rank":0},
         "D_host_budget_source": {
-            "setting": "ATRIUM_DSTORE_HOST_GIB", "scope": "each D member's boot-registered byte pool",
-            "allocation": "state and KV/index share page-sized chunks; complete units consume rounded bytes",
-            "holders": "metadata capacity derived from bytes and available packed holder words; no fixed state region",
-            "native_state": "SGLANG_KDA_SNAPSHOT_CAPACITY controls HBM snapshots independently",
+            "setting": "ATRIUM_DSTORE_HOST_GIB",
+            "scope": "each D member's boot-registered " + ("byte pool" if byte_pool else "fixed state/KV regions"),
+            "allocation": ("state and KV/index share page-sized chunks; complete units consume rounded bytes" if byte_pool
+                           else "fixed state region plus the remaining host capacity for KV/index, as in m1"),
+            "holders": ("metadata capacity derived from bytes and available packed holder words; no fixed state region" if byte_pool
+                        else f"ATRIUM_DSTORE_STATE_POOL_SLOTS={D_FIXED_STATE_SLOTS}; directory state_pool_slots={D_FIXED_STATE_SLOTS}"),
+            "native_state": "SGLANG_KDA_SNAPSHOT_CAPACITY controls HBM snapshots",
             "watermark": "own-host used and reserved bytes before passive P-host fallback"},
         "P_host_budget_source": {
             "setting": "ATRIUM_DSTORE_P_HOST_GIB", "scope": "each P rank's boot-registered flat host partition",
@@ -139,7 +151,8 @@ def bind(atrium, sglang, out):
                        "RUNTIME": "GPU correctness, actual registration capacity, NIC ABI and measured costs require the next GB300 run"},
     })
     contract["requirements"]["demotion"] = [
-        "D HBM -> own D host byte pool (state and KV share capacity; completed idle units, by value; first tier)",
+        ("D HBM -> own D host byte pool (state and KV share capacity; completed idle units, by value; first tier)" if byte_pool
+         else "D HBM -> own D host (completed idle units, by value; first tier)"),
         "D HBM -> P passive host with most free space by direct NIC WRITE (own-host high watermark; second tier)"]
     contract["requirements"]["P_host_role"] = "passive D-owned storage only; P never retains its own prefills"
     contract["requirements"]["host_to_host_relay"] = False
@@ -176,8 +189,10 @@ def main():
     ap.add_argument("--atrium-repo", type=Path, default=Path.home() / "Documents/Projects/atrium-k31-bytepool")
     ap.add_argument("--sglang-repo", type=Path, default=HERE.parents[3])
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--byte-pool", action="store_true",
+                    help="enable ATRIUM_DSTORE_BYTE_POOL=1; default keeps the m1 fixed state region")
     args=ap.parse_args()
-    bind(args.atrium_repo,args.sglang_repo,args.out)
+    bind(args.atrium_repo,args.sglang_repo,args.out,byte_pool=args.byte_pool)
 
 
 if __name__=="__main__":
