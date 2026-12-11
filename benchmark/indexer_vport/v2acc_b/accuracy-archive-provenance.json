@@ -1,0 +1,246 @@
+{
+  "scope": "Byte-identical accuracy vehicle and registered protocol archive; no raw outputs, prompts, tensors or binaries",
+  "archived_utc": "2026-12-11T01:56:48.499471+00:00",
+  "runtime_commit": "4e035abb31300d5d97efb7356e6c0d9c616a3c77",
+  "rubin_reference_commit": "be44afa628d0aa893010987b5103edef2c20ff0a",
+  "frozen_config_sha256": "f440380559db20ea55266db29a7c48de8ae2bc831fa6cf4456ae32b9442afb2d",
+  "frozen_protocol_sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+  "derived_prompt_sha256": "8fc635e67fa7d07ba1d0b8b92743811286ea6db9ca1e822100639d3db6705bde",
+  "derived_metadata_sha256": "95ba90d51465dafc128b39bafc8bc3850a644ad3ac8ecafd3d12812237821f87",
+  "files": [
+    {
+      "path": "vehicle/launch.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/launch.py",
+      "sha256": "faca0c3e9260a863cc226651d99b00ec0c2bdaa588111f4cbbb38f106a37371a",
+      "bytes": 6420,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/launch.py",
+      "prior_task_sha256": "c6517432ab66cd19f70a746a8fa3422f50f96f3be78edf3a25ccea3dd10459db",
+      "unchanged_from_prior_task": false
+    },
+    {
+      "path": "vehicle/node.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/node.py",
+      "sha256": "a18cc2047e80f6d82de878f1622351248f394e51607bb7691dd98725c727cdc8",
+      "bytes": 6979,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/node.py",
+      "prior_task_sha256": "a18cc2047e80f6d82de878f1622351248f394e51607bb7691dd98725c727cdc8",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/wait_and_drive.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/wait_and_drive.py",
+      "sha256": "341376808e7e8d4e9812e0fcd07cd1fff3c53e01f5b74d7c278709c5d9c1dbf3",
+      "bytes": 1241,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/wait_and_drive.py",
+      "prior_task_sha256": "341376808e7e8d4e9812e0fcd07cd1fff3c53e01f5b74d7c278709c5d9c1dbf3",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/config.json",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/config.json",
+      "sha256": "f440380559db20ea55266db29a7c48de8ae2bc831fa6cf4456ae32b9442afb2d",
+      "bytes": 8833,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/config.json",
+      "prior_task_sha256": "f440380559db20ea55266db29a7c48de8ae2bc831fa6cf4456ae32b9442afb2d",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/README.md",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/README.md",
+      "sha256": "256edf273203b7c16acffba04e7fe2b50f5e503b9db97e14f390461d78590a27",
+      "bytes": 1647,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/README.md",
+      "prior_task_sha256": "67e114a08ce98238cbe40be8e7c4932733f6c7914b312fc845e9c03b028d66f2",
+      "unchanged_from_prior_task": false
+    },
+    {
+      "path": "vehicle/validation.json",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/validation.json",
+      "sha256": "d2c825b4cbdcf419898459eca7e0f9ceb380192230b0f9d271ca75b365cd6b9e",
+      "bytes": 893,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/vehicle/validation.json",
+      "prior_task_sha256": "d301f81121a8e0e117cf0e1d2b7908ef8cf97e745f2c64f0fb82ca75fab4e93f",
+      "unchanged_from_prior_task": false
+    },
+    {
+      "path": "vehicle/engine-identity.json",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/engine-identity.json",
+      "sha256": "7b4881c6efe82e39a001328f6da2a31f84422f5ab1c60936665a4a3af7ae8432",
+      "bytes": 958,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/read_progress.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/read_progress.py",
+      "sha256": "12f49315b72ee34fd11c1c1898dd5c5591133c47f91b4d094caa1a40c9804445",
+      "bytes": 2113,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/early_engagement.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/early_engagement.py",
+      "sha256": "61dd6bab14cb964583861f1e18e707c1db39c67e391022aca23b95979527d04a",
+      "bytes": 1490,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/pull_evidence.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/pull_evidence.py",
+      "sha256": "8c6bc86459a128e900212eb22c8ebce0735b53685f2cf9dd4142fcdaf3e5d768",
+      "bytes": 2276,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/run-read.sh",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/run-read.sh",
+      "sha256": "05ea9ea6c13c03130d7007fa4ad9927530a58a5c65847d38fabe8e19e0dd7398",
+      "bytes": 561,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/poll.sh",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/poll.sh",
+      "sha256": "64d4ef6d8be6f40d9ca9ffdcf506e2263bd5ea0b94da4e73df7d6bfd5c795b0a",
+      "bytes": 552,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/start-client.sh",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/start-client.sh",
+      "sha256": "7dcf6a1a89b4e1ed31bc21096cea2dcf30bfb40d2fe56393f715ea8c04721868",
+      "bytes": 1459,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "lead-ruling.md",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/lead-ruling.md",
+      "sha256": "697e71fa0e55f9354d06870668f50d10126a310fb9b578f621bbf99b486ed73a",
+      "bytes": 751,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "frozen-protocol.md",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/frozen-protocol.md",
+      "sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+      "bytes": 7835,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/frozen-protocol.md",
+      "prior_task_sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "original-preregistration-receipt.json",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/original-preregistration-receipt.json",
+      "sha256": "8da3f632fc9007c69acbe7e7aa98e752ad1c1bd9e46f5dfa00b36aaf45fd6c94",
+      "bytes": 780,
+      "copy": "byte-identical"
+    },
+    {
+      "path": "vehicle/accuracy/README.md",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/README.md",
+      "sha256": "9d9318eaaf701c127ce843dd7e06211366149fc57c86d226055e994b8d275af0",
+      "bytes": 4638,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/README.md",
+      "prior_task_sha256": "9d9318eaaf701c127ce843dd7e06211366149fc57c86d226055e994b8d275af0",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/RULES.md",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/RULES.md",
+      "sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+      "bytes": 7835,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/RULES.md",
+      "prior_task_sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/compare.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/compare.py",
+      "sha256": "34c5ed2624994e4c76e35b67a9f4de02f5433dce01de0a29db28c34e98da2e37",
+      "bytes": 21886,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/compare.py",
+      "prior_task_sha256": "34c5ed2624994e4c76e35b67a9f4de02f5433dce01de0a29db28c34e98da2e37",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/drive.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/drive.py",
+      "sha256": "517c9d76af96885d412d1ad249271f7d44596f6e2edb5192ef1d0d6e501b28d3",
+      "bytes": 7183,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/drive.py",
+      "prior_task_sha256": "517c9d76af96885d412d1ad249271f7d44596f6e2edb5192ef1d0d6e501b28d3",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/prepare.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/prepare.py",
+      "sha256": "348822ca758f043b9df3d0abab3b60f03a2ae2499962c5560ee05779f7034e96",
+      "bytes": 2790,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/prepare.py",
+      "prior_task_sha256": "348822ca758f043b9df3d0abab3b60f03a2ae2499962c5560ee05779f7034e96",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/read_c37.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/read_c37.py",
+      "sha256": "6c72d374146ffd33fa40f262d26dd47170dfb95e1a7a1a61dda8ba5bbce6377f",
+      "bytes": 3766,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/read_c37.py",
+      "prior_task_sha256": "6c72d374146ffd33fa40f262d26dd47170dfb95e1a7a1a61dda8ba5bbce6377f",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/selftest_compare.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/selftest_compare.py",
+      "sha256": "08fd598184da3f05f1ac874b79512cf4edd92219e5753831bc6a87a7c0290470",
+      "bytes": 7983,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/selftest_compare.py",
+      "prior_task_sha256": "08fd598184da3f05f1ac874b79512cf4edd92219e5753831bc6a87a7c0290470",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/selftest_drive.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/selftest_drive.py",
+      "sha256": "5ffadd5719341b918b7170d51abed7fdd64ca362da3de7c9c98d17a8f4d01712",
+      "bytes": 3934,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/selftest_drive.py",
+      "prior_task_sha256": "5ffadd5719341b918b7170d51abed7fdd64ca362da3de7c9c98d17a8f4d01712",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/source/acc_compare_pd_idx4a3.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/source/acc_compare_pd_idx4a3.py",
+      "sha256": "a9414e2c1fa78af55194df36649bc4a8e837adee17f0f028f8db26a69b695c22",
+      "bytes": 76664,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/source/acc_compare_pd_idx4a3.py",
+      "prior_task_sha256": "a9414e2c1fa78af55194df36649bc4a8e837adee17f0f028f8db26a69b695c22",
+      "unchanged_from_prior_task": true
+    },
+    {
+      "path": "vehicle/accuracy/source/acc_tok_client.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/vehicle/accuracy/source/acc_tok_client.py",
+      "sha256": "9527459343d0c5657fec69db3a733987f369d71fe465de9610d318545473005f",
+      "bytes": 20957,
+      "copy": "byte-identical",
+      "prior_task_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc/accuracy/source/acc_tok_client.py",
+      "prior_task_sha256": "9527459343d0c5657fec69db3a733987f369d71fe465de9610d318545473005f",
+      "unchanged_from_prior_task": true,
+      "also_committed_at": "benchmark/n9prep/accuracy/acc_tok_client.py"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "registered_utc": "2026-12-11T00:50:01.894675Z",
+  "before_any_v2_data": true,
+  "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v1acc/accuracy/RULES.md",
+  "source_sha256": "d4cdfabe91d1e28e2176a65668d473c45ef48ba4af25e726e847cfec963cac0b",
+  "frozen_protocol_sha256": "ab01423ec071844635d712e0ac31acb97c31cd0043861a8cb0584d3f0f568fb6",
+  "only_protocol_change": "V1 -> V2",
+  "step1_formula": "FP8 Q/K dequant as served; V2 BF16 head math exact operation order; smaller logical key index boundary tie rule; exact same 24 v1acc captures",
+  "derived_prompts_sha256": "8fc635e67fa7d07ba1d0b8b92743811286ea6db9ca1e822100639d3db6705bde",
+  "derived_metadata_sha256": "95ba90d51465dafc128b39bafc8bc3850a644ad3ac8ecafd3d12812237821f87"
+}
