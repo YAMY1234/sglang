@@ -36,6 +36,11 @@ from .primitives import (
     asm,
 )
 
+GB300_PORT = (
+    os.environ.get("SGLANG_K31_IDX_V2_GB300") == "1"
+    and torch.cuda.get_device_capability() == (10, 3)
+)
+
 HEADS = 32
 DIM = 128
 TILE = 128  # keys per MMA tile (M)
@@ -49,7 +54,10 @@ TOK_WG = BQ // EPI_WG  # tokens per epilogue warpgroup
 PRODUCER = 4 * EPI_WG
 MMA_WARP = PRODUCER + 1
 THREADS = 32 * (MMA_WARP + 1)
-TMEM_COLS = 576  # retain record SM107 exclusive allocation and accumulator layout
+# FP8 uses two 256-column accumulator stages and no scale-factor TMEM. Keep
+# the same tiles and arithmetic on GB300, within its nonexclusive 512 columns.
+TMEM_COLS = 512 if GB300_PORT else 576
+TMEM_EXCLUSIVE = not GB300_PORT
 
 
 # --------------------------------------------------------------------------
@@ -535,7 +543,7 @@ class IndexerScore:
             nvvm.tcgen05_alloc(
                 st.tmem_hold.ptr,
                 TMEM_COLS,
-                is_exclusive=True,
+                is_exclusive=TMEM_EXCLUSIVE,
                 group=nvvm.CTAGroup.CTA_1,
             )
             nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
@@ -685,7 +693,7 @@ class IndexerScore:
             nvvm.tcgen05_dealloc(
                 nvvm.make_tmem_ptr(Int32(ld_shared_u32(st.tmem_hold.ptr.toint())), cutlass.Int8),
                 TMEM_COLS,
-                is_exclusive=True,
+                is_exclusive=TMEM_EXCLUSIVE,
                 group=nvvm.CTAGroup.CTA_1,
             )
 

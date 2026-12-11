@@ -49,6 +49,32 @@ def precompile_gb300_v1():
     )
 
 
+@functools.cache
+def precompile_gb300_v2():
+    """Prepare V2's symbolic CuTe factories without launches or score data."""
+    if os.environ.get("SGLANG_K31_IDX_V2_GB300") != "1":
+        return
+    device = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(device) != (10, 3):
+        return
+    from ._indexer_vport import indexer_fp8 as pidx
+
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    pidx._score_kernel(sms, pidx.STORE, 2048, 0, False)
+    pidx._score_kernel(sms, pidx.PUBLISH, 2048, 0, False)
+    pidx._score_kernel(sms, 0, 2048, 0, True)
+    pidx._thr_select_kernel(pidx.samples_for(pidx.CAP + 1, 2048))
+    pidx._cand_select2_kernel(2048, pidx.CS2_CTAS_PER_SM * sms, False, None, False)
+    pidx._rec_plan_kernel()
+    pidx._split_kernels(sms, 2048)
+    pidx._select_kernels(sms * 4, 2048)
+    logging.getLogger(__name__).info(
+        "[k31-v2acc-precompile] pid=%d device=%d sms=%d kernels=11 "
+        "compile_only=1 scoring_calls=0",
+        os.getpid(), device, sms,
+    )
+
+
 @triton.jit
 def _encode_keys(K, S, PT, SRC, DST, LENS, OUT, SF, PT_STRIDE: tl.constexpr,
                  PAGE: tl.constexpr, PAGED: tl.constexpr, BR: tl.constexpr):
@@ -275,8 +301,15 @@ class VPort2Call(VPortCall):
     def __init__(self, plan, q_fp8, weights, k, scale, row_to_batch,
                  page_table, key_page_table, out=None):
         from ._indexer_vport import indexer_fp8
-        if torch.cuda.get_device_capability(q_fp8.device) != (10, 7):
-            raise RuntimeError('vport2 requires Rubin SM107 exclusive 576-column TMEM')
+        capability = torch.cuda.get_device_capability(q_fp8.device)
+        if capability != (10, 7) and not (
+            capability == (10, 3)
+            and os.environ.get('SGLANG_K31_IDX_V2_GB300') == '1'
+        ):
+            raise RuntimeError(
+                'vport2 requires Rubin SM107; GB300 SM103 accuracy testing '
+                'requires SGLANG_K31_IDX_V2_GB300=1'
+            )
         if q_fp8.shape != (plan.t, 32, 128) or q_fp8.dtype != torch.float8_e4m3fn:
             raise ValueError('vport2 requires served E4M3 Q [rows,32,128]')
         if not q_fp8.is_contiguous():

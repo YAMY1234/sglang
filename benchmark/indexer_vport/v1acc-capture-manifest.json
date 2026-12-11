@@ -1,0 +1,222 @@
+{
+  "source": "V1 GB300 frozen successful proof, 2026-12-10T20:24:54.766953Z",
+  "v1_evidence_sha256": "aba0faa8a97511f668d4eaea8b962aaa03493393c53a79a3acc3a403f8c9620c",
+  "captures": [
+    {
+      "name": "L03-000000.pt",
+      "sha256": "2d8dd33ba6191f6a319650f88e2aafc75848e409cd0ef57f06236fccc9e35ce3",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L03-000000.pt"
+      ]
+    },
+    {
+      "name": "L07-000000.pt",
+      "sha256": "cd243d6febe68a4fcd4c6956ddf54bb10c86124b23c0b19d6b3ca88b63e5104f",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L07-000000.pt"
+      ]
+    },
+    {
+      "name": "L11-000000.pt",
+      "sha256": "46f9bfcb2673a52f868cdb0438214aae9f620bd6e9bd5dd8c1f1ddbbfe1b0f08",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L11-000000.pt"
+      ]
+    },
+    {
+      "name": "L15-000000.pt",
+      "sha256": "553871adbc43c89e8d7701a20343df735035b429c987ac0b0a6f002d2334e26f",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L15-000000.pt"
+      ]
+    },
+    {
+      "name": "L19-000000.pt",
+      "sha256": "5166d0679ec935b3b089e4b8fb2b3d3c8c46974655e2b2d369bfdb1f49c0140b",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L19-000000.pt"
+      ]
+    },
+    {
+      "name": "L23-000000.pt",
+      "sha256": "1e07263cdf0b01ab17c9dbc67366849eedde07d5f3ac5093b5646aaaf6a9d4af",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L23-000000.pt"
+      ]
+    },
+    {
+      "name": "L27-000000.pt",
+      "sha256": "47e79f0d7ff30ad7d247ce0f0def05024a7a91bb60dc88da75417bac5b88a3d4",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L27-000000.pt"
+      ]
+    },
+    {
+      "name": "L31-000000.pt",
+      "sha256": "87bd1b7b646f3c804c16cfdaea289bf4864eee8b518280244bedccaa607cfef8",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L31-000000.pt"
+      ]
+    },
+    {
+      "name": "L35-000000.pt",
+      "sha256": "fd8a03572e8aa3b46ef3bb888e8571d1c79f21ef0401596eecc93045502420a1",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L35-000000.pt"
+      ]
+    },
+    {
+      "name": "L39-000000.pt",
+      "sha256": "554f29b0f1f986617a4029667122b9e84032e0d776a3d263a24742bad78670ec",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L39-000000.pt"
+      ]
+    },
+    {
+      "name": "L43-000000.pt",
+      "sha256": "0d27327a05b2a9b244091709dd6d0076f1d8d58ecb0369d623d9124eea7eda27",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L43-000000.pt"
+      ]
+    },
+    {
+      "name": "L47-000000.pt",
+      "sha256": "0a271fc961cac2ff515adfbad61a98219648a4e73a1027db767b01e24c759b0c",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L47-000000.pt"
+      ]
+    },
+    {
+      "name": "L51-000000.pt",
+      "sha256": "c03cb71c8565f075feee92e09c35b0104f29747ad53bf951e0d4479f66c7ede8",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L51-000000.pt"
+      ]
+    },
+    {
+      "name": "L55-000000.pt",
+      "sha256": "519da651371a67ddd279332c2681669db0bd5a748f0b35452a7c1fc965cc2b15",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L55-000000.pt"
+      ]
+    },
+    {
+      "name": "L59-000000.pt",
+      "sha256": "e8a069dfc63dffa1b9f51e271eaf24d747de242a9e8b322397e2d278c70e285c",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L59-000000.pt"
+      ]
+    },
+    {
+      "name": "L63-000000.pt",
+      "sha256": "80d54f35176e9117b5600d401eba61605b4f305f01b2b66ee772d46e3878d5db",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L63-000000.pt"
+      ]
+    },
+    {
+      "name": "L67-000000.pt",
+      "sha256": "4b70acc844c52bf13e2d518bd068fdf67b379630e5e7aea117d61621978987b0",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L67-000000.pt"
+      ]
+    },
+    {
+      "name": "L71-000000.pt",
+      "sha256": "5cd6e4e06696a616f3b5f844078aaf14ad8ee9ce81d9c7960e4db2665d7eff05",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L71-000000.pt"
+      ]
+    },
+    {
+      "name": "L75-000000.pt",
+      "sha256": "58d7d9812283d38eafdf13002e0b0406cdd803041cbd06eae86bb83062371122",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L75-000000.pt"
+      ]
+    },
+    {
+      "name": "L79-000000.pt",
+      "sha256": "2233c6a1c074449088ff5c309ddb9e0ed56f677391c2e7b59b151e6657abe8d8",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L79-000000.pt"
+      ]
+    },
+    {
+      "name": "L83-000000.pt",
+      "sha256": "f8e3b6a607a5514215da2bf72898d9ddcdb48fedc817cd1120404262ac97abbc",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L83-000000.pt"
+      ]
+    },
+    {
+      "name": "L87-000000.pt",
+      "sha256": "3918c73d9b56422ae0e38bba5699b8374d60cb32671477a0ed3f6cafe427dd1f",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L87-000000.pt"
+      ]
+    },
+    {
+      "name": "L91-000000.pt",
+      "sha256": "5da9c4e5219ee74c7f436c3e81af3ae9d7276571fd159bb0eec548bd7c8e3342",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L91-000000.pt"
+      ]
+    },
+    {
+      "name": "L92-000000.pt",
+      "sha256": "2249d0841d1ae0c40eea3345a43dfecc4c19e766110a369f02b8e0ccc1ddeb96",
+      "keys": 16384,
+      "rows": 192,
+      "history": [
+        "L92-000000.pt"
+      ]
+    }
+  ]
+}
