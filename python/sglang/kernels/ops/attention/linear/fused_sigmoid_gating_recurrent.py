@@ -155,6 +155,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     o,
     h0_source,
     h0_indices,
+    ring_state_indices,
     stride_h0_source,
     cu_seqlens,
     # Parameters for target_verify support (unused for decode)
@@ -376,7 +377,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # ring; the overflow steps are past the committable prefix, so drop them
         # (writing them would smash the next slot's ring).
         if CACHE_RING:
-            ring_slot = tl.load(h0_indices + i_n).to(tl.int64)
+            ring_slot = tl.load(ring_state_indices + i_n).to(tl.int64)
             if ring_slot >= 0 and step_idx < MAX_CACHE_LEN:
                 tl.store(
                     replayssm_rawv
@@ -566,6 +567,7 @@ def fused_sigmoid_gating_delta_rule_update(
     replayssm_rawk: Optional[torch.Tensor] = None,
     replayssm_g: Optional[torch.Tensor] = None,
     replayssm_beta: Optional[torch.Tensor] = None,
+    ring_state_indices: Optional[torch.Tensor] = None,
     # Reproduce FlashInfer's `recurrent_kda` CuTe DSL decode kernel step for
     # step: `b` is then the already-sigmoided FP32 beta, the gate is formed in
     # base 2 with ex2/lg2.approx, Q/K norms reduce lane-striped, the state
@@ -709,6 +711,9 @@ def fused_sigmoid_gating_delta_rule_update(
         o=o,
         h0_source=initial_state_source,
         h0_indices=initial_state_indices,
+        ring_state_indices=(
+            initial_state_indices if ring_state_indices is None else ring_state_indices
+        ),
         # Envelope-strided state pools (page-major / unified memory) have a
         # per-slot pitch != HV*K*V; contiguous pools pass exactly HV*K*V.
         stride_h0_source=(

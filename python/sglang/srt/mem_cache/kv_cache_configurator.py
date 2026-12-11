@@ -3394,6 +3394,16 @@ class KVCacheConfigurator:
         )
         stage_per_req = int(per_req * pp_layer_scale)
 
+        snapshot_capacity = envs.SGLANG_KDA_SNAPSHOT_CAPACITY.get()
+        if snapshot_capacity:
+            if snapshot_capacity < 0 or self.hybrid_kda_config is None:
+                raise ValueError("KDA snapshot capacity needs a nonnegative KDA pool")
+            if get_memory().enable_unified_memory:
+                raise ValueError("KDA snapshot capacity needs the separate state pool")
+            # This is a separate persistent budget, not additional native slots
+            # or ReplaySSM scratch. Deduct it before sizing active state and KV.
+            total_rest_memory -= snapshot_capacity * stage_per_req / (1 << 30)
+
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
         # no longer reserves the (1 + D/ratio) intermediate factor -- the whole

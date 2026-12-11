@@ -291,6 +291,7 @@ def kda_decode_mtp_kernel(
     smem_qk_layout: cute.Layout,
     smem_state_layout: cute.Layout,
     ssm_state_indices: cute.Tensor,
+    ring_state_indices: cute.Tensor,
     cu_seqlens: cute.Tensor,
     scale: cutlass.Constexpr[float],
     NUM_SPEC: cutlass.Constexpr[int],
@@ -298,6 +299,7 @@ def kda_decode_mtp_kernel(
     P2_LANES_K: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     CACHE_RING: cutlass.Constexpr[bool],
+    SEPARATE_RING_INDICES: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
     fold_pend: cute.Tensor,
@@ -449,6 +451,9 @@ def kda_decode_mtp_kernel(
 
     # int64: `slot * stride` overflows int32 on envelope-strided pools.
     slot = cutlass.Int64(slot)
+    ring_slot = slot
+    if cutlass.const_expr(SEPARATE_RING_INDICES):
+        ring_slot = cutlass.Int64(ring_state_indices[i_n])
 
     # q/k/g each run on P1_JOB_WARPS warps split by token parity and the v-conv
     # takes the rest. Each token's conv is an independent window over globals,
@@ -488,7 +493,7 @@ def kda_decode_mtp_kernel(
     n_pend = cutlass.Int32(0)
     if cutlass.const_expr(FOLD_PENDING):
         # Written by the previous step's commit (older than this layer's inputs).
-        n_pend = cutlass.min(cutlass.Int32(fold_pend[slot]), T_LOOP)
+        n_pend = cutlass.min(cutlass.Int32(fold_pend[ring_slot]), T_LOOP)
         # Copy T_LOOP ring rows unconditionally (no dependency on n_pend), as the
         # first commit group: rawk / g / rawv rows of 16-byte chunks, then beta.
         RK_C = T_LOOP * (HEAD_DIM // 8)
@@ -504,7 +509,7 @@ def kda_decode_mtp_kernel(
                 _cp_async16(
                     sPK.iterator + t * HEAD_DIM + ch,
                     ring_rawk.iterator
-                    + cute.crd2idx((slot, i_hv, t, ch), ring_rawk.layout),
+                    + cute.crd2idx((ring_slot, i_hv, t, ch), ring_rawk.layout),
                 )
             elif c < RK_C + RG_C:
                 cg = c - RK_C
@@ -512,7 +517,7 @@ def kda_decode_mtp_kernel(
                 ch = (cg % (HEAD_DIM // 4)) * 4
                 _cp_async16(
                     sPG.iterator + t * HEAD_DIM + ch,
-                    ring_g.iterator + cute.crd2idx((slot, i_hv, t, ch), ring_g.layout),
+                    ring_g.iterator + cute.crd2idx((ring_slot, i_hv, t, ch), ring_g.layout),
                 )
             elif c < 2 * RK_C + RG_C:
                 cv = c - RK_C - RG_C
@@ -521,14 +526,14 @@ def kda_decode_mtp_kernel(
                 _cp_async16(
                     sPV.iterator + t * HEAD_DIM + ch,
                     ring_rawv.iterator
-                    + cute.crd2idx((slot, i_hv, t, ch), ring_rawv.layout),
+                    + cute.crd2idx((ring_slot, i_hv, t, ch), ring_rawv.layout),
                 )
             elif c < RING_C:
                 cb = (c - 2 * RK_C - RG_C) * 4
                 _cp_async16(
                     sPB.iterator + cb,
                     ring_beta.iterator
-                    + cute.crd2idx((slot, i_hv, cb), ring_beta.layout),
+                    + cute.crd2idx((ring_slot, i_hv, cb), ring_beta.layout),
                 )
         cute.arch.cp_async_commit_group()
 
@@ -712,7 +717,7 @@ def kda_decode_mtp_kernel(
                             elif cutlass.const_expr(CACHE_RING):
                                 for i in range(VEC_SIZE):
                                     k_idx = i * WARP_SIZE + in_warp_tid
-                                    ring_rawk[slot, i_hv, i_t, k_idx] = (
+                                    ring_rawk[ring_slot, i_hv, i_t, k_idx] = (
                                         cutlass.BFloat16(r_k[i])
                                     )
                             sum_k = 0.0
@@ -743,7 +748,7 @@ def kda_decode_mtp_kernel(
                                 if cutlass.const_expr(
                                     CACHE_RING and not (FOLD_OPT & FOLD_OPT_RING_DEFER)
                                 ):
-                                    ring_beta[slot, i_hv, i_t] = sBeta[i_t]
+                                    ring_beta[ring_slot, i_hv, i_t] = sBeta[i_t]
                         else:
                             # Gate warps do not otherwise use r_q in this phase.
                             for i in range(VEC_SIZE):
@@ -770,7 +775,7 @@ def kda_decode_mtp_kernel(
                                 if cutlass.const_expr(FOLD_OPT & FOLD_OPT_RING_DEFER):
                                     sRG[i_t * HEAD_DIM + k_idx] = r_gk
                                 elif cutlass.const_expr(CACHE_RING):
-                                    ring_g[slot, i_hv, i_t, k_idx] = r_gk
+                                    ring_g[ring_slot, i_hv, i_t, k_idx] = r_gk
                         if cutlass.const_expr(_job == 0):
                             for i in range(VEC_SIZE):
                                 k_idx = i * 32 + in_warp_tid
@@ -872,7 +877,7 @@ def kda_decode_mtp_kernel(
                 if cutlass.const_expr(
                     CACHE_RING and not (FOLD_OPT & FOLD_OPT_RING_DEFER)
                 ):
-                    ring_rawv[slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
+                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
                 for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
                     intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
                         cutlass.BFloat16(_win[_t + 1 + _w])
@@ -1121,7 +1126,7 @@ def kda_decode_mtp_kernel(
                         cute.autovec_copy(
                             r_fl,
                             cute.local_tile(
-                                ring_rawk[(slot, i_hv, fl_t, None)], (8,), (fl_ch // 8,)
+                                ring_rawk[(ring_slot, i_hv, fl_t, None)], (8,), (fl_ch // 8,)
                             ),
                         )
                     elif fl_c < FL_K + FL_G:
@@ -1132,7 +1137,7 @@ def kda_decode_mtp_kernel(
                         cute.autovec_copy(
                             r_flg,
                             cute.local_tile(
-                                ring_g[(slot, i_hv, fl_t, None)], (4,), (fl_ch // 4,)
+                                ring_g[(ring_slot, i_hv, fl_t, None)], (4,), (fl_ch // 4,)
                             ),
                         )
                     elif fl_c < 2 * FL_K + FL_G:
@@ -1146,12 +1151,12 @@ def kda_decode_mtp_kernel(
                         cute.autovec_copy(
                             r_fl,
                             cute.local_tile(
-                                ring_rawv[(slot, i_hv, fl_t, None)], (8,), (fl_ch // 8,)
+                                ring_rawv[(ring_slot, i_hv, fl_t, None)], (8,), (fl_ch // 8,)
                             ),
                         )
                     elif fl_c < FL_N:
                         for fl_bt in cutlass.range_constexpr(T_LOOP):
-                            ring_beta[slot, i_hv, fl_bt] = sBeta[fl_bt]
+                            ring_beta[ring_slot, i_hv, fl_bt] = sBeta[fl_bt]
 
         for i_t in cutlass.range(T_LOOP):
             if cutlass.const_expr(STREAM_STATE):
@@ -1296,6 +1301,7 @@ def _run_kda_decode_mtp_dspark(
     intermediate_conv_k: cute.Tensor,
     intermediate_conv_v: cute.Tensor,
     ssm_state_indices: cute.Tensor,
+    ring_state_indices: cute.Tensor,
     cu_seqlens: cute.Tensor,
     ring_rawv: cute.Tensor,
     ring_rawk: cute.Tensor,
@@ -1311,6 +1317,7 @@ def _run_kda_decode_mtp_dspark(
     BLOCK_THREADS: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     CACHE_RING: cutlass.Constexpr[bool],
+    SEPARATE_RING_INDICES: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
     FOLD_PENDING: cutlass.Constexpr[bool],
@@ -1403,6 +1410,7 @@ def _run_kda_decode_mtp_dspark(
         smem_qk_layout,
         smem_state_layout,
         ssm_state_indices,
+        ring_state_indices,
         cu_seqlens,
         scale,
         NUM_SPEC,
@@ -1410,6 +1418,7 @@ def _run_kda_decode_mtp_dspark(
         p2_lanes,
         lower_bound,
         CACHE_RING,
+        SEPARATE_RING_INDICES,
         APPLY_ONORM,
         onorm_eps,
         fold_pend,
@@ -1527,6 +1536,7 @@ def fused_kda_decode_mtp_dspark(
     cu_seqlens,
     lower_bound,
     scale=None,
+    ring_state_indices=None,
     replayssm_rawv=None,
     replayssm_rawk=None,
     replayssm_g=None,
@@ -1663,6 +1673,9 @@ def fused_kda_decode_mtp_dspark(
         raise ValueError("fold_opt needs replayssm_pending")
     if fold_opt & ~FOLD_OPT_ALL:
         raise ValueError(f"unknown fold_opt bits {fold_opt:#x}")
+    separate_ring_indices = ring_state_indices is not None
+    if ring_state_indices is None:
+        ring_state_indices = ssm_state_indices
     block_threads = _block_threads(H=H, N=N)
     out = torch.empty_like(x_v)
     args = (
@@ -1687,6 +1700,7 @@ def fused_kda_decode_mtp_dspark(
         intermediate_conv_k,
         intermediate_conv_v,
         ssm_state_indices,
+        ring_state_indices,
         cu_seqlens,
         # ReplaySSM rings; same placeholder trick when CACHE_RING is off.
         replayssm_rawv if cache_ring else intermediate_conv_q,
@@ -1705,6 +1719,7 @@ def fused_kda_decode_mtp_dspark(
         num_spec,
         block_threads,
         cache_ring,
+        separate_ring_indices,
         apply_onorm,
         float(onorm_eps) if apply_onorm else 0.0,
         fold_pending,
@@ -1730,6 +1745,7 @@ def fused_kda_decode_mtp_dspark(
             BLOCK_THREADS=block_threads,
             lower_bound=float(lower_bound),
             CACHE_RING=cache_ring,
+            SEPARATE_RING_INDICES=separate_ring_indices,
             APPLY_ONORM=apply_onorm,
             onorm_eps=float(onorm_eps) if apply_onorm else 0.0,
             FOLD_PENDING=fold_pending,

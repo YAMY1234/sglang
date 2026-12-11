@@ -31,6 +31,12 @@ class ForwardMetadata:
     # int64 copy of query_start_loc for extend kernels that need it; None otherwise.
     query_start_loc_i64: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
+    # Native logical slots for ReplaySSM rings when state slots are remapped.
+    # Like mamba_cache_indices, graph replay refreshes a stable device buffer.
+    mamba_ring_indices: Optional[torch.Tensor] = None
+    # Physical commit destinations gathered in the existing fused replay prep.
+    # None in eager/unsupported prep paths, which retain direct map lookup.
+    mamba_write_indices: Optional[torch.Tensor] = None
     conv_block_table: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     mamba_cache_indices_gdn: Optional[torch.Tensor] = None

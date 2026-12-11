@@ -13,16 +13,19 @@ __device__ __forceinline__ v4 ldnc(const v4* p) {
   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.a), "=r"(r.b), "=r"(r.c), "=r"(r.d) : "l"(p) : "memory");  // memory: keep every load ahead of the stores (V x 16 B in flight)
   return r;
 }
-template <int NT, int V, int MUT>
+template <int NT, int V, int MUT, bool MAP, bool PUBLISH>
 __device__ __forceinline__ void c4_body(const v4* __restrict__ src, v4* __restrict__ dst, const int* __restrict__ dst_idx, const int* __restrict__ step_idx,
                                         const int* __restrict__ src_idx, long long s_layer, long long s_req, long long s_step, long long d_layer, long long d_req,
-                                        int src_req_size, int src_step_size, int dst_req_size) {
+                                        int src_req_size, int src_step_size, int dst_req_size,
+                                        const long long* dst_map, long long* read_map, const int* logical_idx) {
   // strides in 16 B units; entry = NT * V vectors
   const int r = blockIdx.x;
   const long long l = blockIdx.y;
   long long st = step_idx[r];
   if (st < 0) return;
-  const long long di = dst_idx[r], si = src_idx[r];
+  const long long logical = dst_idx[r], si = src_idx[r];
+  if (MAP && logical < 0) return;
+  const long long di = MAP ? dst_map[logical] : dst_idx[r];
   if (!(di >= 0 && di < dst_req_size && si < src_req_size && st < src_step_size)) return;
   if (MUT && st + 1 < src_step_size) st += 1;  // MUTANT: the window of the next step (must FAIL the bitwise check)
   const v4* s = src + l * s_layer + si * s_req + st * s_step + threadIdx.x;
@@ -32,14 +35,25 @@ __device__ __forceinline__ void c4_body(const v4* __restrict__ src, v4* __restri
   for (int k = 0; k < V; k++) x[k] = ldnc(s + k * NT);
 #pragma unroll
   for (int k = 0; k < V; k++) d[k * NT] = x[k];
+  if constexpr (MAP || PUBLISH) {
+    // The next forward follows this whole grid on the native stream.
+    if (read_map != nullptr && l == 0 && threadIdx.x == 0) {
+      const long long publish_slot = PUBLISH ? logical_idx[r] : logical;
+      if (publish_slot > 0) read_map[publish_slot] = di;
+    }
+  }
 }
-#define C4ENT(name, NT, V, MUT)                                                                                                                       \
+#define C4ENT(name, NT, V, MUT, MAP, PUBLISH)                                                                                                                       \
   extern "C" __global__ void __launch_bounds__(NT) name(const v4* src, v4* dst, const int* dst_idx, const int* step_idx, const int* src_idx,      \
                                                         long long s_layer, long long s_req, long long s_step, long long d_layer, long long d_req,  \
-                                                        int src_req_size, int src_step_size, int dst_req_size) {                                   \
-    c4_body<NT, V, MUT>(src, dst, dst_idx, step_idx, src_idx, s_layer, s_req, s_step, d_layer, d_req, src_req_size, src_step_size, dst_req_size); \
+                                                        int src_req_size, int src_step_size, int dst_req_size, const long long* dst_map, long long* read_map, const int* logical_idx) {                                   \
+    c4_body<NT, V, MUT, MAP, PUBLISH>(src, dst, dst_idx, step_idx, src_idx, s_layer, s_req, s_step, d_layer, d_req, src_req_size, src_step_size, dst_req_size, dst_map, read_map, logical_idx); \
   }
-C4ENT(c4_384, 384, 9, 0)
-C4ENT(c4_384_mut, 384, 9, 1)
-C4ENT(c4_192, 192, 9, 0)
-C4ENT(c4_192_mut, 192, 9, 1)
+C4ENT(c4_384, 384, 9, 0, false, false)
+C4ENT(c4_384_mut, 384, 9, 1, false, false)
+C4ENT(c4_192, 192, 9, 0, false, false)
+C4ENT(c4_192_mut, 192, 9, 1, false, false)
+C4ENT(c4_384_map, 384, 9, 0, true, false)
+C4ENT(c4_192_map, 192, 9, 0, true, false)
+C4ENT(c4_384_publish, 384, 9, 0, false, true)
+C4ENT(c4_192_publish, 192, 9, 0, false, true)

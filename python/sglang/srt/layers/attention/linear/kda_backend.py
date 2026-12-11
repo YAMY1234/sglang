@@ -1353,6 +1353,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         seq_len = mixed_qkv.shape[0]
         query_start_loc = fm.query_start_loc
         cache_indices = fm.mamba_cache_indices
+        ring_state_indices = getattr(fm, "mamba_ring_indices", None)
         retrieve_next_token = fm.retrieve_next_token
         retrieve_next_sibling = fm.retrieve_next_sibling
         retrieve_parent_token = fm.retrieve_parent_token
@@ -1387,6 +1388,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             replayssm_beta = mamba_cache_params.replayssm_beta
             ring_kwargs = dict(
                 cache_ring=True,
+                ring_state_indices=ring_state_indices,
                 replayssm_rawv=replayssm_rawv,
                 replayssm_rawk=replayssm_rawk,
                 replayssm_g=replayssm_g,
@@ -1433,6 +1435,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_g=mamba_cache_params.replayssm_g,
                 replayssm_beta=mamba_cache_params.replayssm_beta,
                 replayssm_pending=self.req_to_token_pool.mamba_pool.kda_fold_pending,
+                ring_state_indices=ring_state_indices,
             )
         if self.req_to_token_pool.mamba_pool.kda_fold_pending is not None:
             # Only the CuTe verify folds pending rows; another verify would read a
@@ -1533,6 +1536,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
             activation="silu",
             conv_state_indices=cache_indices[:batch_size],
             intermediate_conv_window=intermediate_conv_window_cache.transpose(-1, -2),
+            # Verify keeps the landed prompt immutable; commit installs its selected
+            # candidate window in the separately reserved live destination.
+            **({"write_conv_state": False} if ring_state_indices is not None else {}),
             intermediate_state_indices=intermediate_state_indices[:batch_size],
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
@@ -1946,6 +1952,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_g: Optional[torch.Tensor] = None,
         replayssm_beta: Optional[torch.Tensor] = None,
         replayssm_pending: Optional[torch.Tensor] = None,
+        ring_state_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         pending_kwargs = {}
         if replayssm_pending is not None:
@@ -2038,6 +2045,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             intermediate_conv_k=ic_k,
             intermediate_conv_v=ic_v,
             ssm_state_indices=cache_indices.to(torch.int32),
+            ring_state_indices=ring_state_indices,
             cu_seqlens=query_start_loc.to(torch.int32),
             lower_bound=float(layer.lower_bound),
             scale=layer.head_q_dim**-0.5,

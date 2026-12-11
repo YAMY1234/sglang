@@ -181,7 +181,7 @@ class _FvrArgs(ctypes.Structure):  # = struct FvrArgs in kda_fvr_t6.cu (field or
                 ("ga_ld", _i64), ("bb", _vp), ("bb_ld", _i64), ("og", _vp), ("og_ld", _i64), ("conv", _vp), ("conv_slot", _i64), ("conv_tap", _i64),
                 ("convw", _vp), ("alog", _vp), ("dtb", _vp), ("onw", _vp), ("icw", _vp), ("icw_row", _i64), ("icw_t", _i64), ("icw_tap", _i64),
                 ("rawv", _vp), ("rawk", _vp), ("rg", _vp), ("rbeta", _vp), ("ring_slot", _i64), ("beta_slot", _i64), ("L", _i32), ("out", _vp),
-                ("qdim", _i32), ("H", _i32), ("N", _i32), ("scale", _f32), ("lb", _f32), ("eps", _f32), ("stamp", _vp), ("icwmap", _vp)]
+                ("qdim", _i32), ("H", _i32), ("N", _i32), ("scale", _f32), ("lb", _f32), ("eps", _f32), ("stamp", _vp), ("icwmap", _vp), ("ring_slots", _vp)]
 
 
 def _tmap(state):
@@ -267,7 +267,7 @@ def _btmaps(x_q, g, cs_q, w_q, dt_bias, qd, T=6):
 def fvr_try(*, x_q, x_k, x_v, w_q, w_k, w_v, cs_q, cs_k, cs_v, g, beta, A_log, dt_bias, recurrent_state, intermediate_ssm, intermediate_state_indices,
             intermediate_conv_q, intermediate_conv_k, intermediate_conv_v, ssm_state_indices, cu_seqlens, lower_bound, scale=None,
             replayssm_rawv=None, replayssm_rawk=None, replayssm_g=None, replayssm_beta=None, onorm_gate=None, onorm_weight=None, onorm_eps=None,
-            replayssm_pending=None, fold_opt=0):
+            replayssm_pending=None, fold_opt=0, ring_state_indices=None):
     """Same keyword contract as fused_kda_decode_mtp_dspark. Returns o [1, T_tot, H, 128] BF16, or None (decline: the caller runs his kernel)."""
     if not enabled():
         return None
@@ -315,6 +315,9 @@ def fvr_try(*, x_q, x_k, x_v, w_q, w_k, w_v, cs_q, cs_k, cs_v, g, beta, A_log, d
         replayssm_g.stride() == replayssm_rawv.stride() and tuple(replayssm_beta.stride()[1:]) == (replayssm_beta.shape[2], 1),
         replayssm_rawv.shape[2] >= T,
         ssm_state_indices.dtype == torch.int32 and cu_seqlens.dtype == torch.int32,
+        ring_state_indices is None or (ring_state_indices.dtype == torch.int32
+            and ring_state_indices.device == dev and ring_state_indices.is_contiguous()
+            and ring_state_indices.numel() == N),
         intermediate_conv_q.data_ptr() % 16 == 0 and all(s_ % 8 == 0 for s_ in (intermediate_conv_q.stride(0), intermediate_conv_q.stride(1), intermediate_conv_q.stride(3))),
         intermediate_conv_q.stride(3) >= 3 * qd,  # v1.6: the 3 vectors of a tap stay inside its row (the map's vec dim steps by qdim)
         intermediate_conv_q.shape[1] >= T,  # v1.6.1 F1(a): the map's T extent covers every store (else the TMA clips them silently)
@@ -362,6 +365,7 @@ def fvr_try(*, x_q, x_k, x_v, w_q, w_k, w_v, cs_q, cs_k, cs_v, g, beta, A_log, d
     a.lb, a.eps = float(lower_bound), float(onorm_eps)
     a.stamp = _STAMP["ptr"]
     a.icwmap = im.data_ptr()
+    a.ring_slots = None if ring_state_indices is None else ring_state_indices.data_ptr()
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = min(N * H, sms), 1, 1

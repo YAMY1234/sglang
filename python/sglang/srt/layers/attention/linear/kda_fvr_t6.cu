@@ -94,6 +94,7 @@ struct FvrArgs {
   int qdim; int H; int N; float scale; float lb; float eps;
   unsigned long long* stamp;                         // [grid][16][8] clocks (approximate) or null
   const void* icwmap;                                // v1.6 IT: CUtensorMap (global) of icw as 5D (qdim, 3 vec, 3 tap, T, rows) BF16, box (128, 3, 3, 1, 1)
+  const int* ring_slots;  // optional logical slots; state/conv slots stay physical
 };
 
 struct alignas(64) TMapRaw {  // v1.6.6 BST-T: one CUtensorMap (128 B opaque, 64 B aligned)
@@ -736,7 +737,8 @@ __device__ __forceinline__ void fvr_body(const FvrArgs& A, const BtMaps* MP = nu
           float t0 = wq[0]; wq[0] = wq[3]; wq[3] = t0; t0 = wq[1]; wq[1] = wq[2]; wq[2] = t0;
           t0 = wk[0]; wk[0] = wk[3]; wk[3] = t0; t0 = wk[1]; wk[1] = wk[2]; wk[2] = t0;
         }
-        const long long rbase = (long long)sl * A.ring_slot + (long long)h * A.L * 128;
+        const int ring_sl = A.ring_slots ? A.ring_slots[n] : sl;
+        const long long rbase = (long long)ring_sl * A.ring_slot + (long long)h * A.L * 128;
         float E = 1.f;
 #pragma unroll
         for (int t = 0; t < T; t++) {
@@ -770,7 +772,7 @@ __device__ __forceinline__ void fvr_body(const FvrArgs& A, const BtMaps* MP = nu
         if (c < T) {
           const float bt = sigm(tbeta);
           sts1(scal + 4u * (88 + c), bt);
-          if (!pad) A.rbeta[(long long)sl * A.beta_slot + (long long)h * A.L + c] = bt;
+          if (!pad) A.rbeta[(long long)ring_sl * A.beta_slot + (long long)h * A.L + c] = bt;
         }
       }
       if (stamp && c == 0 && j < 16) stamp[j * 16 + 10] = clock64();
