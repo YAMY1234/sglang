@@ -19,10 +19,10 @@ HERE=Path(__file__).resolve().parent
 GPOOL=Path.home()/"Documents/Projects/gpu-pool/bin/gpool"
 EXEC=GPOOL.with_name("gpool-exec")
 IMAGE="/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh"
-TASK_TAG="lead=kimi31pro-atrium-maxtput;task=ds-phost"
+TASK_TAG="lead=kimi31pro-atrium-maxtput;task=ds-bytepool2"
 SOURCE_TAG="lead=kimi31pro-atrium-maxtput;task=gbrig"
 SOURCE_WS="WS=/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/$CLUSTER_USER/aria-op/r1210/gbrig"
-TASK_WS=SOURCE_WS.rsplit("/", 1)[0]+"/ds-phost"
+TASK_WS=SOURCE_WS.rsplit("/", 1)[0]+"/ds-bytepool2"
 
 
 def claim_gpu_ids(claim, claim_id, holder, nodes, actual_nodes):
@@ -98,7 +98,7 @@ def main():
     ap.add_argument("--claim",required=True)
     ap.add_argument("--holder",required=True)
     ap.add_argument("--nodes",required=True)
-    ap.add_argument("--name",default="ds-phost-mechanism")
+    ap.add_argument("--name",default="ds-bytepool2-mechanism")
     ap.add_argument("--execute",action="store_true")
     args=ap.parse_args()
     manifest=json.loads((args.rendered/"integration-contract.json").read_text())
@@ -115,11 +115,11 @@ def main():
     local_gpus="0,1,2,3"  # fixed required shape in plan-only mode; execution derives it from the fresh grant
     claim=None
     if args.execute:
-        claim=json.loads(subprocess.check_output([str(GPOOL),"--cluster","lhr","show",args.claim,"--json"],text=True))
+        claim=json.loads(subprocess.check_output([str(GPOOL),"--cluster","lhr","show",args.claim,"--json"],text=True,stdin=subprocess.DEVNULL))
         actual=subprocess.check_output([str(EXEC),"lhr","--timeout","30","--",
-                                       "scontrol show hostnames "+shlex.quote(claim['nodelist'])],text=True).splitlines()
+                                       "scontrol show hostnames "+shlex.quote(claim['nodelist'])],text=True,stdin=subprocess.DEVNULL).splitlines()
         local_gpus=claim_gpu_ids(claim,args.claim,args.holder,nodes,actual)
-    task_aria=args.rendered.resolve()/"aria-ds-phost"
+    task_aria=args.rendered.resolve()/"aria-ds-bytepool2"
     native_cmd=["srun",f"--jobid={args.holder}","--account=coreai_comparch_inferencex","--overlap","--nodes=1","--ntasks=1","-w",nodes[0],
                 f"--comment={TASK_TAG}",
                 "--export=ALL,GPOOL_CLAIM,GPOOL_GPUS,CUDA_VISIBLE_DEVICES",
@@ -131,7 +131,7 @@ def main():
     submit=["bash",str(task_aria/"infra/submit.sh"),"gbrig-lhr",
             str((args.rendered/"dstore-lhr.yaml").resolve()),args.name,"--claim",args.claim,
             "--nodelist",args.nodes,"--overlay",str(patch.resolve()),
-            "--expect","ds-phost; own-host and passive P-host D-store PASS mechanism; no injected failures; not y"]
+            "--expect","ds-bytepool2; own-host and passive P-host D-store PASS mechanism; no injected failures; not y"]
     env={**os.environ,"OMP_NUM_THREADS":"4","ARIA_ITER_WARM":"1","ARIA_ITER_RECORD":"0",
          "ARIA_ITER_WARMUP_PER_LANE":"1","ARIA_AB_DURATION":"600","ARIA_OVERLAY_NODE_LOCAL":"1",
          "GPOOL_GPUS":local_gpus,"ARIA_ROOT":str(task_aria),"WORKLOAD":"inferencex/gbrig-lhr",
@@ -164,11 +164,11 @@ def main():
     remote_unpack="mkdir -p "+shlex.quote(root)+" && tar -xzf - -C "+shlex.quote(root)
     subprocess.run([str(EXEC),"lhr","--timeout","120","--",remote_unpack],input=bundle.getvalue(),check=True)
     prepare=shlex.join(["python3","-B",f"{root}/prepare_workspace.py","--plan",f"{root}/workspace-plan.json"])
-    subprocess.run([str(EXEC),"lhr","--timeout","120","--",prepare],check=True)
+    subprocess.run([str(EXEC),"lhr","--timeout","120","--",prepare],check=True,stdin=subprocess.DEVNULL)
     verify="printf '%s  %s\\n' "+shlex.join([extension['sha256'],extension['file']])+" | sha256sum -c -"
-    subprocess.run([str(EXEC),"lhr","--timeout","30","--",verify],check=True)
-    subprocess.run([str(EXEC),"lhr","--timeout","600","--",remote_build],check=True)
-    subprocess.run(submit,env=env,check=True)
+    subprocess.run([str(EXEC),"lhr","--timeout","30","--",verify],check=True,stdin=subprocess.DEVNULL)
+    subprocess.run([str(EXEC),"lhr","--timeout","600","--",remote_build],check=True,stdin=subprocess.DEVNULL)
+    subprocess.run(submit,env=env,check=True,stdin=subprocess.DEVNULL)
 
 
 if __name__=="__main__":
