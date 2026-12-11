@@ -52,6 +52,11 @@ only in task directories.
   incomplete-log NO READ separately. The official reader, requests and thresholds
   remain byte-identical. Their original task-relative evidence paths are retained;
   use the recorded task directory layout when reproducing the report.
+- `audit/{audit_accuracy.py,audit_receipt_integrity.py}` independently recomputes
+  the registered metrics and verifies traffic, engagement, source hashes and
+  downloaded receipt integrity. These CPU-only helpers consume retained evidence
+  through explicit command-line paths; they do not import or modify the official
+  accuracy reader and cannot initiate generation.
 
 The executed cluster layout mounts the task root as `/v2acc` and the immutable
 engine as `/v2acc-engine`. Stage `vehicle/` scripts under the task's `vehicle/`

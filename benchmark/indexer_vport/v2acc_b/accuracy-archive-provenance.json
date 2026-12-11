@@ -257,7 +257,24 @@
       "bytes": 1458,
       "copy": "byte-identical",
       "scope": "Final CPU reporting helper, no generation or decision-rule changes"
+    },
+    {
+      "path": "audit/audit_accuracy.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/audit/audit_accuracy.py",
+      "sha256": "d69a47caa54d65a976e6a43097c496a5ae452afca4d7eebe5f30d499caa14f24",
+      "bytes": 18405,
+      "copy": "byte-identical",
+      "scope": "Independent CPU-only audit of retained accuracy receipts; no generation or official-reader edits"
+    },
+    {
+      "path": "audit/audit_receipt_integrity.py",
+      "source_path": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/v2acc-b/audit/audit_receipt_integrity.py",
+      "sha256": "dbce0a16930cb29f2781b8af08f5e1a3692694157e3f64330baedc853617b4a0",
+      "bytes": 4767,
+      "copy": "byte-identical",
+      "scope": "Independent CPU-only audit of retained accuracy receipts; no generation or official-reader edits"
     }
   ],
-  "reporting_helpers_archived_utc": "2026-12-11T02:07:33.275475+00:00"
+  "reporting_helpers_archived_utc": "2026-12-11T02:07:33.275475+00:00",
+  "independent_audits_archived_utc": "2026-12-11T02:08:16.994497+00:00"
 }
