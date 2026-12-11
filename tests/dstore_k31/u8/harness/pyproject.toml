@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dstore-mechanism-probe"
+version = "0.1.0"
+description = "Opt-in CPU trace capture for K31 D-store T2/T4 diagnostics"
+requires-python = ">=3.10"
+
+[project.entry-points."sglang.srt.plugins"]
+dstore_mechanism_probe = "dstore_probe:install"
+
+[tool.setuptools]
+py-modules = ["dstore_probe"]

@@ -1,0 +1,211 @@
+{
+  "arms": [
+    {
+      "arm": "native-a1",
+      "name": "u8-dstore-dry-native-a1",
+      "recipe": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/native-a1.yaml",
+      "recipe_sha256": "ea3a3138d1e7d05eedaf5f999648a04c3efb5ebbc83cdaa833b315a984da2839",
+      "submit_argv": [
+        "bash",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+        "gbrig-lhr",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/native-a1.yaml",
+        "u8-dstore-dry-native-a1",
+        "--claim",
+        "DRY-U8-NO-CLAIM",
+        "--nodelist",
+        "dry-p0,dry-p1,dry-d0,dry-d1",
+        "--expect",
+        "gbrig; rig-ready-for-1210-design-AB; rig smoke, not y"
+      ]
+    },
+    {
+      "arm": "atrium-b",
+      "name": "u8-dstore-dry-atrium-b",
+      "recipe": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/atrium-b.yaml",
+      "recipe_sha256": "7639b743f28ff9f18d8dffcb08cdd41b6f512ed1b43a19072afadd21e22935ed",
+      "submit_argv": [
+        "bash",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+        "gbrig-lhr",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/atrium-b.yaml",
+        "u8-dstore-dry-atrium-b",
+        "--claim",
+        "DRY-U8-NO-CLAIM",
+        "--nodelist",
+        "dry-p0,dry-p1,dry-d0,dry-d1",
+        "--expect",
+        "gbrig; rig-ready-for-1210-design-AB; rig smoke, not y"
+      ]
+    },
+    {
+      "arm": "native-a2",
+      "name": "u8-dstore-dry-native-a2",
+      "recipe": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/native-a2.yaml",
+      "recipe_sha256": "0a8b649cf8dde33710b4849117025745cc644fa055629828176472f5661a207f",
+      "submit_argv": [
+        "bash",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria/infra/submit.sh",
+        "gbrig-lhr",
+        "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/gbrig-dry/native-a2.yaml",
+        "u8-dstore-dry-native-a2",
+        "--claim",
+        "DRY-U8-NO-CLAIM",
+        "--nodelist",
+        "dry-p0,dry-p1,dry-d0,dry-d1",
+        "--expect",
+        "gbrig; rig-ready-for-1210-design-AB; rig smoke, not y"
+      ]
+    }
+  ],
+  "boot_cache_contract": {
+    "changed_role_key": "allowed only with an actual warm receipt for that exact key",
+    "node_roles": {
+      "dry-d0": "decode",
+      "dry-d1": "decode",
+      "dry-p0": "prefill",
+      "dry-p1": "prefill"
+    },
+    "required_state": "warm kernels and warm active-role tactics on every node",
+    "same_build_keys": true,
+    "validation": "pending actual host_setup receipts; offline dry-run cannot establish matching boot state"
+  },
+  "budget": {
+    "capacity_check": "fresh gpool renew_until before each arm; refuse truncation",
+    "classification": "estimate, not measured boot/warmup time",
+    "dispatch_reserve_s": 60,
+    "per_arm_minutes_including_cleanup": 110,
+    "runtime_cap_s": 6480,
+    "total_three_arms_s": 19800
+  },
+  "claim": "DRY-U8-NO-CLAIM",
+  "contract": {
+    "benchmark": {
+      "colocate_with_frontend": true,
+      "command": "bash /infmax-workspace/benchmarks/srt_agentic.sh",
+      "d_warmup": {
+        "dp": 2
+      },
+      "env": {
+        "AIPERF_HTTP_TCP_USER_TIMEOUT": "900000",
+        "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID": "true",
+        "AIPERF_MAX_CONTEXT_LENGTH": "996579",
+        "AIPERF_REQUIRED_SERVER_METRIC_PREFIX": "sglang:",
+        "AIPERF_UNSAFE_OVERRIDE": "true",
+        "CONC": "480",
+        "MODEL": "moonshotai/Kimi-K3.1-Pro"
+      },
+      "placement": {
+        "node": "last_decode"
+      },
+      "type": "custom"
+    },
+    "engine": "sglang",
+    "frontend_placement": {
+      "node": "first_decode"
+    },
+    "model": {
+      "container": "lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e",
+      "path": "hf:moonshotai/Kimi-K3.1-Pro",
+      "precision": "fp4"
+    },
+    "resources": {
+      "gpu_type": "gb300",
+      "gpus_per_node": 4
+    },
+    "roles": {
+      "decode": {
+        "gpus": 8,
+        "nodes": 2,
+        "placement": null,
+        "pp_partition": null,
+        "shape_args": {
+          "attn-dp-size": 2,
+          "dcp-comm-backend": "fi_a2a",
+          "dcp-size": 4,
+          "decode-context-parallel-size": null,
+          "decode-cp-size": null,
+          "dp-size": null,
+          "enable-dp-attention": null,
+          "enable-dp-lm-head": true,
+          "ep-size": 8,
+          "kv-cache-dtype": "fp8_e4m3",
+          "max-running-requests": 232,
+          "pipeline-parallel-size": null,
+          "speculative-algorithm": "DFLASH",
+          "speculative-draft-model-path": "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/k31-gb300-devrig/models-src/kimi-k3.1-dflash2-preview-v2-hf-cc84366",
+          "speculative-num-draft-tokens": 6,
+          "speculative-use-block-verification": true,
+          "tensor-parallel-size": 8
+        },
+        "workers": 1
+      },
+      "prefill": {
+        "gpus": 8,
+        "nodes": 2,
+        "placement": null,
+        "pp_partition": "12,12,12,12,12,12,12,9",
+        "shape_args": {
+          "attn-dp-size": null,
+          "dcp-comm-backend": null,
+          "dcp-size": null,
+          "decode-context-parallel-size": null,
+          "decode-cp-size": null,
+          "dp-size": null,
+          "enable-dp-attention": null,
+          "enable-dp-lm-head": null,
+          "ep-size": 1,
+          "kv-cache-dtype": "fp8_e4m3",
+          "max-running-requests": 56,
+          "pipeline-parallel-size": 8,
+          "speculative-algorithm": "DFLASH",
+          "speculative-draft-model-path": "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/k31-gb300-devrig/models-src/kimi-k3.1-dflash2-preview-v2-hf-cc84366",
+          "speculative-num-draft-tokens": 6,
+          "speculative-use-block-verification": true,
+          "tensor-parallel-size": 1
+        },
+        "workers": 1
+      }
+    }
+  },
+  "dry_run": true,
+  "environment": {
+    "ARIA_AB_DURATION": "600",
+    "ARIA_ITER_RECORD": "0",
+    "ARIA_ITER_WARM": "1",
+    "ARIA_ITER_WARMUP_PER_LANE": "1",
+    "ARIA_OVERLAY_NODE_LOCAL": "1",
+    "ARIA_ROOT": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/aria",
+    "GBRIG_STRICT_BUDGET": "1",
+    "GPOOL_GPUS": "0,1,2,3",
+    "OMP_NUM_THREADS": "4"
+  },
+  "gpus_per_node": "0,1,2,3",
+  "holder": "999999",
+  "label": "rig smoke, not y",
+  "native_sha256": "57c83a5a5edc04e0ab79417264eb6e8e7842967211af69e072aca8e893888db5",
+  "native_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/source-native-lhr.yaml",
+  "nodes": [
+    "dry-p0",
+    "dry-p1",
+    "dry-d0",
+    "dry-d1"
+  ],
+  "overlay_sha256": "9d6118a57e1015654e1ad0c588cfaff2fb1bd5fbe279d9ea08af2777dd451296",
+  "overlay_source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/ds-u8/recipes/rendered/dstore-lhr.dry.yaml",
+  "replay_contract": {
+    "benchmark_duration": "600",
+    "burst_phase_starts": false,
+    "concurrency": "480",
+    "ignore_trace_delays": false,
+    "num_dataset_entries": "393",
+    "public_dataset": "semianalysis_cc_traces_weka_062126",
+    "random_seed": "42",
+    "scenario": "inferencex-agentx-mvp",
+    "trajectory_start_max_ratio": "0.75",
+    "trajectory_start_min_ratio": "0.25",
+    "warmup_requests_per_lane": "1"
+  },
+  "source_overlay": null,
+  "source_overlay_sha256": null
+}
