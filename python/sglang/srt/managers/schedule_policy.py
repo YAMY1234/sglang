@@ -1701,9 +1701,21 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            picked_attempt = None if picked is None else picked(req, admission.extend_len)
-
             if req.needs_host_load_back():
+                if picked is not None and req.host_hit_length and (
+                    has_chunked_req or self.new_chunked_req is not None
+                ):
+                    # A shorter picked grant preserves compute, so even a whole
+                    # advised hit may need a continuation. Reserve the single
+                    # chunk owner before starting its lease or asynchronous read.
+                    if self.kv_shard_scratch_spec is not None:
+                        self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
+                            scratch_mark
+                        )
+                    return AddReqResult.OTHER
+                picked_attempt = (
+                    None if picked is None else picked(req, admission.extend_len)
+                )
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
