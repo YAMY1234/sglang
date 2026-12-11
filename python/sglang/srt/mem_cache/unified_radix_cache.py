@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import threading
 import time
 import zlib
@@ -72,6 +73,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     SidecarPoolSpec,
     merge_source_transfers,
+    sidecar_transfers_complete,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -89,6 +91,17 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
+from sglang.srt.mem_cache import hicache_miss_trace as miss_trace
+from sglang.srt.mem_cache import hicache_hit_wait
+from sglang.srt.mem_cache import hicache_l3_touch
+from sglang.srt.mem_cache import hicache_sidecar_trim
+from sglang.srt.mem_cache import hicache_ppmin
+from sglang.srt.mem_cache import hicache_l3_excl
+from sglang.srt.mem_cache import hicache_l3_refresh
+_W20_DIAG = os.getenv("SGLANG_W20_DIAG", "0") == "1"
+# w20 hcap: a hybrid (SWA) L3 hit that does not fit the host loads a shorter prefix
+# ending at a rank-agreed SWA restore point instead of dropping the whole hit.
+_W20_HCAP_PARTIAL = os.getenv("SGLANG_HICACHE_HCAP_PARTIAL", "0") == "1"
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -378,6 +391,23 @@ class UnifiedRadixCache(BasePrefixCache):
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
         self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
+        self._w19_hce_round = 0
+        self._w19_ack_seen = {}
+        self._w19_write_ack_min_age = (
+            int(os.environ.get("SGLANG_HICACHE_PP_WRITE_ACK_MIN_AGE", "0") or 0)
+            if params.pp_size > 1
+            else 0
+        )
+        if self._w19_write_ack_min_age > 0:
+            logger.info(
+                "SGLANG_HICACHE_PP_WRITE_ACK_MIN_AGE=%d (pp_rank=%s)",
+                self._w19_write_ack_min_age,
+                params.pp_rank,
+            )
+        self._w19_evict_stats = (
+            [0, 0, 0, 0] if os.environ.get("SGLANG_W19_HOST_EVICT_STATS", "") == "1" else None
+        )
+        self._w19_evict_t = 0.0
         self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
 
         # HiCache D↔H defaults (overridden by init_hicache)
@@ -394,6 +424,24 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker_attachment: Optional[LinkerAttachment] = None
         self.prefetch_stop_policy = "best_effort"
         self.prefetch_threshold = 256
+        # w15: bounded admission wait for live L3 prefetches (default off).
+        self._hit_wait: Optional[hicache_hit_wait.HitWait] = (
+            hicache_hit_wait.HitWait(self.pp_rank, self.pp_size)
+            if hicache_hit_wait.enabled_by_env()
+            else None
+        )
+        # w20: refresh L3 recency of a reused prefix chain (default off).
+        self._w20_touch_mode = hicache_l3_touch.mode_from_env()
+        self._w20_toucher = None
+        # w21 sctrim: drop superseded SWA/draft sidecar windows from L3 (default off).
+        self._sct_on = hicache_sidecar_trim.enabled_by_env()
+        self._sct = None
+        # w19 excl: exclusive L2/L3 -- write to L3 on host spill, not on write-through (default off).
+        self._ex_on = hicache_l3_excl.enabled_by_env()
+        self._ex = None
+        # w26 F1: keep the write_through put, re-write / refresh L3 on host demotion (default off).
+        self._dr_on = hicache_l3_refresh.enabled_by_env() and not self._ex_on
+        self._dr = None
         self.prefetch_timeout_base = 1.0
         self.prefetch_timeout_per_page = 0.25
         self.hicache_storage_pass_prefix_keys = False
@@ -431,6 +479,17 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Init Unified Radix Cache. Components: {self.tree_components}. "
             f"Tree Core: {type(self.tree_core).__name__}"
         )
+        if envs.SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY.get():
+            if not getattr(self.tree_core, "swa_backup_endpoints_only", False):
+                raise ValueError(
+                    "SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY is implemented in the "
+                    "Python TreeCore only; set SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"
+                    f"=python (got {type(self.tree_core).__name__})."
+                )
+            logger.info(
+                "HiCache SWA host backup at request endpoints and SWA branch "
+                "points only (SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY)."
+            )
 
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
         reduced = False
@@ -1707,6 +1766,20 @@ class UnifiedRadixCache(BasePrefixCache):
             req.kv.req_pool_idx, : len(token_ids)
         ]
 
+        # A later request resumes where this one's computed fill ends (its
+        # last prefill chunk, or its finish) or at an SWA branch point; a
+        # chunked prefill's intermediate checkpoint is none of these. Marking
+        # the last chunk here, not at finish, keeps disagg prefill's window
+        # backup off the race with that chunk's pending Full write-through.
+        branching = req.swa_branching_seqlen
+        swa_endpoint = (
+            is_finished
+            or up_to >= len(req.full_untruncated_fill_ids)
+            or (
+                branching is not None
+                and up_to == branching + int(self.tree_core.is_eagle)
+            )
+        )
         # components prepare insert data + return effective cache_len
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
@@ -1714,6 +1787,7 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=req.priority or 0,
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
+            swa_endpoint=swa_endpoint,
         )
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:
@@ -2011,7 +2085,26 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
-        return result.tracker.get(component_type, 0)
+        freed = result.tracker.get(component_type, 0)
+        if (
+            freed < num_tokens
+            and self._ex is not None
+            and component_type == BASE_COMPONENT_TYPE
+            and self._ex.drop_for(num_tokens - freed) > 0
+        ):
+            # w19 excl: spills lagged; drop the oldest unwritten leaves (plain LRU).
+            result = self.tree_core.drive_host_eviction(component_type, num_tokens - freed)
+            self._apply_eviction_result(result)
+            freed += result.tracker.get(component_type, 0)
+        if self._dr is not None and component_type == BASE_COMPONENT_TYPE:
+            self._dr.note_host_evicted(freed)  # w26 F1: walk-coverage bookkeeping
+        if self._w19_evict_stats is not None:
+            st = self._w19_evict_stats
+            st[0] += 1
+            st[1] += num_tokens
+            st[2] += freed
+            st[3] += 1 if freed < num_tokens else 0
+        return freed
 
     # ---- Decode retraction ----
 
@@ -2448,8 +2541,73 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
+            ex = self._ex_get() if self._ex_on else None
             for node_id in publish_node_ids:
-                self.write_backup_storage(node_id)
+                if ex is not None:
+                    ex.on_write_through_ack(node_id)  # w19 excl: pin, spill later
+                else:
+                    self.write_backup_storage(node_id)
+
+    def _ex_get(self):
+        """w19 excl manager (lazy: needs tree_core + cache_controller)."""
+        if self._ex is None and self._ex_on:
+            try:
+                self._ex = hicache_l3_excl.L3Exclusive(self, BASE_COMPONENT_TYPE, IncLockRefResult)
+            except Exception as e:
+                self._ex_on = False
+                logger.warning("[w19-excl] init failed, excl off: %r", e, exc_info=True)
+        return self._ex
+
+    def _dr_get(self):
+        """w26 F1 demote-refresh manager (lazy: needs tree_core + cache_controller)."""
+        if self._dr is None and self._dr_on:
+            try:
+                self._dr = hicache_l3_refresh.DemoteRefresh(self, BASE_COMPONENT_TYPE)
+            except Exception as e:
+                self._dr_on = False
+                logger.warning("[w26-dr] init failed, demote refresh off: %r", e, exc_info=True)
+        return self._dr
+
+    def _dr_write_backup(self, node_id: NodeId, kv_only: bool = False):
+        """w26 F1: write_backup_storage for a demote refresh. Same op, lock and ack path;
+        kv_only drops the component/sidecar transfers (sct-trimmed superseded windows stay trimmed)."""
+        if not self.enable_storage or self.cache_controller is None:
+            return None
+        spec = self.tree_core.build_storage_backup_spec(
+            node_id, self.hicache_storage_pass_prefix_keys
+        )
+        if spec is None:
+            return None
+        comp_xfers = {} if kv_only else spec.comp_xfers
+        kv_xfer = PoolTransfer(
+            name=PoolName.KV,
+            host_indices=spec.host_value,
+            keys=spec.hash_value,
+        )
+        sidecar_xfers = (
+            []
+            if kv_only
+            else self._build_sidecar_transfers(
+                CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
+            )
+        )
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+        aux_xfers.extend(sidecar_xfers)
+        operation_id = self.cache_controller.write_storage(
+            spec.host_value,
+            spec.token_ids,
+            spec.hash_value,
+            spec.prefix_keys,
+            extra_pools=aux_xfers or None,
+        )
+        self.ongoing_backup[operation_id] = (
+            node_id,
+            self.inc_host_lock_ref(node_id).to_dec_params(),
+        )
+        self._backup_requested_tokens[operation_id] = (
+            len(spec.hash_value) * self.page_size
+        )
+        return operation_id
 
     def load_back(
         self,
@@ -2691,6 +2849,25 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        if self._w20_touch_mode != "off":
+            self._w20_touch_submit(node_id)
+        return operation_id
+
+    def _w20_touch_submit(self, node_id: NodeId) -> None:
+        """Queue a leasing exist over node_id's prefix chain (w20, see hicache_l3_touch)."""
+        toucher = self._w20_toucher
+        if toucher is None:
+            backend = getattr(self.cache_controller, "storage_backend", None)
+            if backend is None or not hasattr(backend, "batch_exists"):
+                return
+            toucher = self._w20_toucher = hicache_l3_touch.L3PrefixToucher(
+                backend, self._w20_touch_mode, tag=f" pp{self.pp_rank}"
+            )
+        try:
+            chain = self.tree_core.get_prefix_hash_values(node_id)
+        except Exception:
+            return
+        toucher.submit(chain)
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -2824,6 +3001,8 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         req_id = request.rid
+        if self._w16_pin_on() and request in self._w16_pins:
+            self._w16_release(request, 2)
         self.storage_prefetch_retries.cancel(req_id)
         wait = self._storage_prefetch_wait.get(request)
         if wait is not None and wait.expired:
@@ -2887,8 +3066,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
+            miss_trace.note(req_id, "rate_limited")
             # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+            self.storage_prefetch_retries.poll_miss(
+                req_id, storage_hit_end, rate_limited=True
+            )
             return
 
         # Buffer mode holds no tree state during the fetch: buffers are
@@ -2959,6 +3141,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return submission.decision
 
         stats["issued"] += 1
+        miss_trace.note(req_id, "issued", prefetch_length)
         if operation.assume_stored:
             stats["issued_assumed_stored"] += 1
         # Keep the requested span stable for the wait budget and miss accounting;
@@ -3203,6 +3386,19 @@ class UnifiedRadixCache(BasePrefixCache):
             return staged.matched_len, staged.matched_len + staged.num_tokens
         return None
 
+    def _hit_wait_for_policy(self) -> Optional["hicache_hit_wait.HitWait"]:
+        """w15 hit-wait applies to best_effort cache-mode storage prefetch only."""
+        hw = self._hit_wait
+        if (
+            hw is None
+            or not self.enable_storage
+            or self.prefetch_stop_policy != "best_effort"
+            or self.host_memory_mode == "buffer_only"
+            or self.linker is not None
+        ):
+            return None
+        return hw if hw.active() else None
+
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         if self.linker is not None and self.linker.load_mode == "prefetch":
@@ -3210,7 +3406,16 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._is_pp_ticketed(request):
             return self._check_pp_prefetch_progress(request)
 
+        hit_wait = self._hit_wait_for_policy()
+        if hit_wait is not None and hit_wait.remote_says_wait(request.rid):
+            # Stage k>0: stage 0 kept this request waiting in the mirrored pass.
+            return False
+
         if request not in self.ongoing_prefetch:
+            if hit_wait is not None and self.pp_rank == 0:
+                waited = hit_wait.release(request.rid)
+                if waited is not None:
+                    miss_trace.note(request.rid, "hit_wait_done", int(waited * 1000))
             return True
 
         operation = self.ongoing_prefetch[request].operation
@@ -3219,6 +3424,27 @@ class UnifiedRadixCache(BasePrefixCache):
             if not self._can_terminate_prefetch(operation):
                 self._start_storage_prefetch_wait(operation)
                 return False
+            if hit_wait is not None and self.pp_rank == 0:
+                hit_tokens = (
+                    operation.storage_hit_count
+                    if operation.host_indices is not None
+                    else 0
+                )
+                # w21: the L3 span still to gain (known hit, else the requested span).
+                gain_tokens = (
+                    hit_tokens
+                    if operation.host_indices is not None
+                    else int(getattr(operation, "stats_requested_tokens", 0) or 0)
+                )
+                if hit_wait.should_wait(request.rid, hit_tokens, gain_tokens=gain_tokens):
+                    miss_trace.note(request.rid, "hit_wait")
+                    return False
+                miss_trace.note(
+                    request.rid,
+                    "hit_wait_small"
+                    if hit_wait.min_tokens > 0 and gain_tokens < hit_wait.min_tokens
+                    else "hit_wait_expired",
+                )
             if self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
 
@@ -3227,6 +3453,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if operation.deadline_expired:
                 self._finish_storage_prefetch(request, 0, reason="deadline")
             else:
+                miss_trace.note(request.rid, "l3_no_hit")
                 self.storage_prefetch_retries.poll_miss(request.rid)
             self.revoke_pending_prefetch(request)
         else:
@@ -3330,11 +3557,42 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, insert_result.prefix_len, reason="already_cached"
             )
 
+        pinned = False
+        if (
+            self._w16_pin_on()
+            and loaded_from_storage > 0
+            and not insert_result.host_insert_dropped
+            and insert_result.inserted_host_node is not None
+        ):
+            self._w16_release(request, 2)  # defensive: a stale pin of this request
+            self._w16_pins[request] = (
+                insert_result.inserted_host_node,
+                self.inc_host_lock_ref(insert_result.inserted_host_node).to_dec_params(),
+                self._w16_step,
+                len(prefetch_key),
+            )
+            self._w16_stats[0] += 1
+            pinned = True
+        if self._w16_diag_flag and loaded_from_storage > 0:
+            self._w16_inserted[request] = insert_result.inserted_host_node
+            logger.info(
+                "[w16] commit req=%s completed=%d prefix=%d inserted=%s pinned=%d chain=%s",
+                request.rid,
+                completed_tokens,
+                insert_result.prefix_len,
+                insert_result.inserted_host_node,
+                int(pinned),
+                self._w16_chain(insert_result.inserted_host_node)
+                if insert_result.inserted_host_node is not None
+                else "NONE",
+            )
         self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[request]
-        self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
+        if not pinned:
+            self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
+        miss_trace.note(request.rid, "l3_loaded", loaded_from_storage)
         if loaded_from_storage > 0:
             self.prefetch_loaded_storage_start_by_reqid[request] = (
                 operation.storage_start + insert_result.prefix_len
@@ -3393,10 +3651,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # must cover the same fetched prefix. If any pool falls short the whole
         # prefetch result is unusable, so discard it and release everything.
         expected_tokens = len(hash_value) * self.page_size
-        all_succeeded = completed_tokens == expected_tokens and all(
-            transfer.keys is not None and count == len(transfer.keys)
-            for transfer, count in zip(pool_transfers, pool_hit_pages)
-        )
+        # The reduced ACK's verdict: a PP stage checking only its own pools
+        # would keep a prefix another stage drops, and the stages' batches split.
+        sidecars_complete = operation.pool_transfers_complete
+        if sidecars_complete is None:
+            sidecars_complete = sidecar_transfers_complete(pool_transfers, hit_pages)
+        all_succeeded = completed_tokens == expected_tokens and sidecars_complete
         if pool_transfers and not all_succeeded:
             # Drop each pool's beliefs beyond what it served (KV and its
             # sidecars beyond the completed span); the next insert re-writes
@@ -3565,6 +3825,59 @@ class UnifiedRadixCache(BasePrefixCache):
         self.revoke_pending_prefetch(request)
         self.storage_prefetch_retries.refetch(request.rid, storage_hit_end)
 
+    # ---- w20 hcap: partial hybrid L3 load at an SWA restore point ----------------
+    def _w20_hcap_vote(self, ops) -> list:
+        """Rank-agreed host room (tokens) per drained hit, in drain order. One
+        MIN collective per drain; every rank drains the same ops (n is agreed).
+        Room is the KV host pool's free space after evicting up to the hit,
+        less what earlier hits of this drain will take."""
+        cc = self.cache_controller
+        caps, reserved = [], 0
+        for op in ops:
+            need = int(op.storage_hit_count)
+            cap = need
+            info = self.ongoing_prefetch.get(op.handle)
+            if (
+                info is not None
+                and info.comp_xfers
+                and not op.is_terminated()
+                and need >= self.prefetch_threshold
+            ):
+                avail = int(cc.mem_pool_host.available_size()) - reserved
+                if avail < need:
+                    self.evict_host(need - max(avail, 0))
+                    avail = int(cc.mem_pool_host.available_size()) - reserved
+                cap = max(0, min(need, avail))
+                reserved += cap
+            caps.append(cap)
+        votes = torch.tensor(caps or [0], dtype=torch.int64)
+        self._all_reduce_storage_drain(votes)
+        return votes.tolist()
+
+    def _w20_hcap_shorten(self, operation, info, cap: int) -> None:
+        """Cut a hybrid hit that exceeds the agreed host room back to the longest
+        rank-agreed restore point (SWA window present on every rank) within it."""
+        need = int(operation.storage_hit_count)
+        if cap >= need or not info.comp_xfers:
+            return
+        agreed = getattr(operation, "w20_agreed_restorable_pages", None) or ()
+        cap_pages = cap // self.page_size
+        best = max((p for p in agreed if 0 < p <= cap_pages), default=0)
+        target = best * self.page_size
+        if target < self.prefetch_threshold or target >= need:
+            return
+        request = operation.handle
+        miss_trace.note(request.rid, "host_capacity_partial", target)
+        if _W20_DIAG:
+            logger.info(
+                "[w20] host_capacity_partial req=%s hit=%d loaded=%d cap=%d",
+                request.rid, need, target, cap,
+            )
+        self._resolve_storage_prefetch_tokens(
+            request, need - target, reason="host_capacity"
+        )
+        operation.storage_hit_count = target
+
     def _log_storage_prefetch_deferred(self, num_tokens: int, reason: str) -> None:
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             self.storage_metrics_collector.log_storage_prefetch_deferred_tokens(
@@ -3575,14 +3888,145 @@ class UnifiedRadixCache(BasePrefixCache):
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
         return self.prefetch_loaded_tokens_by_reqid.pop(request, 0)
 
+    # ---- w16: SGLANG_HICACHE_PREFETCH_PIN / SGLANG_W16_DIAG ----------------------
+    # A completed cache-mode L3 prefetch is inserted into the tree as a host-only
+    # node and its anchor lock is dropped at once. Until its request is admitted
+    # nothing holds it, so the next prefetch's host allocation (or a write-through
+    # backup) evicts it from L2 and the request is admitted with no hit although
+    # the L3 read succeeded (w16 rig: 16/42 completed prefetches gone at admission).
+    # With the pin, the inserted node keeps a host lock and its span stays counted
+    # in prefetch_tokens_occupied (so the limiter throttles new lookups instead of
+    # evicting finished ones) until the admission poll pops the loaded span; the
+    # lock is dropped at the next check_hicache_events, after the admission pass.
+    # All transitions happen at rank-lockstep points (ACK-reduced completion,
+    # replayed admission order, per-step event poll), so trees stay identical.
+    def _w16_init(self) -> None:
+        import os as _os
+
+        env = _os.environ.get
+        self._w16_pin_flag = env("SGLANG_HICACHE_PREFETCH_PIN", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._w16_diag_flag = env("SGLANG_W16_DIAG", "0").strip() == "1"
+        self._w16_pin_ttl = int(env("SGLANG_HICACHE_PREFETCH_PIN_TTL_STEPS", "20000"))
+        self._w16_pins = {}
+        self._w16_unpin_next = []
+        self._w16_inserted = {}
+        self._w16_step = 0
+        # pinned, released at admission, released on abandon/reissue, released by TTL
+        self._w16_stats = [0, 0, 0, 0]
+        if self._w16_pin_flag:
+            logger.info(
+                "HiCache prefetch pin on (SGLANG_HICACHE_PREFETCH_PIN): completed L3 "
+                "prefetches stay host-locked until admission, ttl=%d steps",
+                self._w16_pin_ttl,
+            )
+
+    def _w16_pin_on(self) -> bool:
+        if not hasattr(self, "_w16_pin_flag"):
+            self._w16_init()
+        return self._w16_pin_flag
+
+    def _w16_diag_on(self) -> bool:
+        if not hasattr(self, "_w16_diag_flag"):
+            self._w16_init()
+        return self._w16_diag_flag
+
+    def _w16_release(self, request, why: int) -> None:
+        pin = self._w16_pins.pop(request, None)
+        if pin is None:
+            return
+        node_id, params, _, tokens = pin
+        self.dec_host_lock_ref(node_id, params)
+        cc = self.cache_controller
+        cc.prefetch_tokens_occupied = max(0, cc.prefetch_tokens_occupied - tokens)
+        self._w16_stats[why] += 1
+
+    def _w16_tick(self) -> None:
+        """Once per check_hicache_events (every rank, same step)."""
+        if not self._w16_pin_on():
+            return
+        self._w16_step += 1
+        if self._w16_unpin_next:
+            deferred, self._w16_unpin_next = self._w16_unpin_next, []
+            for request in deferred:
+                self._w16_release(request, 1)
+        if self._w16_pins and self._w16_pin_ttl > 0:
+            stale = [
+                r
+                for r, pin in self._w16_pins.items()
+                if self._w16_step - pin[2] > self._w16_pin_ttl
+            ]
+            for request in stale:
+                self._w16_release(request, 3)
+        if self._w16_step % 2000 == 0 and self.pp_rank == 0:
+            logger.info(
+                "[w16-pin] step=%d live=%d pinned=%d rel_admit=%d rel_abandon=%d rel_ttl=%d occupied=%d",
+                self._w16_step,
+                len(self._w16_pins),
+                *self._w16_stats,
+                self.cache_controller.prefetch_tokens_occupied,
+            )
+
+    def _w16_chain(self, node_id) -> str:
+        try:
+            node = self.tree_core.node_by_id(node_id)
+        except Exception:
+            return "GONE"
+        root = self.tree_core.root_node
+        parts = []
+        total = 0
+        n = node
+        while n is not None and n is not root:
+            f = n.component_data[BASE_COMPONENT_TYPE]
+            sw = ""
+            for comp in self._components_tuple:
+                if comp.component_type == BASE_COMPONENT_TYPE:
+                    continue
+                cd = n.component_data[comp.component_type]
+                sw += ("d" if cd.value is not None else "-") + (
+                    "h%d" % len(cd.host_value) if cd.host_value is not None else "-"
+                )
+            parts.append(
+                "%d:%s%s:%s"
+                % (
+                    len(n.key),
+                    "D" if f.value is not None else "-",
+                    "H" if f.host_value is not None else "-",
+                    sw,
+                )
+            )
+            total += len(n.key)
+            n = n.parent
+        if n is None:
+            parts.append("NOROOT")
+        return "len=%d n=%d [%s]" % (total, len(parts), " ".join(parts[:24]))
+
     def pop_prefetch_loaded_span(
         self, request: CacheRequestHandle
     ) -> tuple[int, Optional[int]]:
         """Pop the loaded L3 token count and its absolute prefix start."""
-        return (
+        out = (
             self.prefetch_loaded_tokens_by_reqid.pop(request, 0),
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
+        if self._w16_pin_on() and request in self._w16_pins:
+            # Keep the lock through this admission pass (rematch + load-back).
+            self._w16_unpin_next.append(request)
+        if self._w16_diag_flag:
+            nid = self._w16_inserted.pop(request, None)
+            if out[0] > 0 and nid is not None:
+                logger.info(
+                    "[w16] admit req=%s loaded=%d node=%s chain=%s",
+                    request.rid,
+                    out[0],
+                    nid,
+                    self._w16_chain(nid),
+                )
+        return out
 
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
@@ -3596,6 +4040,8 @@ class UnifiedRadixCache(BasePrefixCache):
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:
         rid = request.rid
+        if self._w16_pin_on():
+            self._w16_release(request, 2)
         self._storage_prefetch_wait.pop(request, None)
         if self.linker is not None:
             self.linker.release_request(request)
@@ -3891,6 +4337,13 @@ class UnifiedRadixCache(BasePrefixCache):
         log_metrics: bool,
     ) -> None:
         cc = self.cache_controller
+        _ppm = getattr(self, "_ppmin", None)
+        if _ppm and n_storage_hit is not None:
+            _xr = extra_release_counts or {}
+            _ppm.note_drained(
+                [n_storage_hit, n_ack_prefetch, n_backup, n_release,
+                 *(_xr.get(name) for name in getattr(cc, "extra_host_mem_release_queues", {}))]
+            )
 
         def _drain_queue(q: Queue[T], n: Optional[int]) -> Iterator[T]:
             """If n is None, consume all items from the queue.
@@ -4004,6 +4457,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 ),
             )
             if host_indices is None:
+                # w20: a hybrid (SWA) hit cannot load partially, so a host pool
+                # without hit_tokens of evictable room drops a full L3 hit; the
+                # miss trace then looked like an empty L3 (issued, no l3_no_hit).
+                miss_trace.note(request.rid, "host_capacity", int(hit_tokens))
+                if _W20_DIAG:
+                    logger.info(
+                        "[w20] host_capacity req=%s hit=%d alloc_len=%d host_avail=%s",
+                        request.rid, hit_tokens, alloc_len,
+                        cc.mem_pool_host.available_size(),
+                    )
                 self._finish_storage_prefetch(
                     request, fulfilled_tokens=0, reason="host_capacity"
                 )
@@ -4017,6 +4480,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 return True
             if not self._alloc_prefetch_aux_staging(info, aux_hit_tokens):
                 # Same outcome as a KV shortfall: nothing stays staged.
+                miss_trace.note(request.rid, "host_capacity_aux", int(hit_tokens))
                 cc.append_host_mem_release(host_indices=host_indices)
                 self._finish_storage_prefetch(
                     request, fulfilled_tokens=0, reason="host_capacity"
@@ -4050,10 +4514,26 @@ class UnifiedRadixCache(BasePrefixCache):
                     if not _try_alloc_storage_hit(parked[0]):
                         break
                     parked.popleft()
-            for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
+            hit_ops = list(_drain_queue(cc.prefetch_hit_queue, n_storage_hit))
+            hcap_caps = (
+                self._w20_hcap_vote(hit_ops)
+                if _W20_HCAP_PARTIAL and not buffer_mode and n_storage_hit
+                else None
+            )
+            for op_idx, operation in enumerate(hit_ops):
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
+                if _W20_DIAG:
+                    logger.info(
+                        "[w20] hitq req=%s requested=%s start=%s hit=%d pools=%s terminated=%d",
+                        request.rid,
+                        getattr(operation, "stats_requested_tokens", None),
+                        getattr(operation, "storage_start", None),
+                        hit_tokens,
+                        getattr(operation, "query_pool_hit_pages", None),
+                        int(operation.is_terminated()),
+                    )
                 info = self.ongoing_prefetch.get(request)
                 if info is None:
                     if hit_tokens > 0:
@@ -4095,6 +4575,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 parked_ahead = buffer_mode and bool(
                     self.buffer_pipeline.pending_hit_allocs
                 )
+                if hcap_caps is not None:
+                    self._w20_hcap_shorten(operation, info, hcap_caps[op_idx])
                 if parked_ahead or not _try_alloc_storage_hit(operation):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
@@ -4114,6 +4596,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         operation.pool_storage_result.update_extra_pool_hit_pages(
                             ack.pool_hits
                         )
+                        operation.pool_transfers_complete = ack.pool_transfers_complete
                         operation.pool_transfers_done = True
                 if ack.completed_req:
                     if is_current:
@@ -4262,8 +4745,16 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
+            if self._ex is not None:
+                self._ex.on_backup_ack(operation.id)
+            if self._dr is not None:
+                self._dr.on_backup_ack(
+                    operation.id, entry[0] if entry is not None else None, short
+                )
             if entry is not None:
                 node_id, lock_params = entry
+                if self._sct_on and not short:
+                    self._sct_on_backup_ack(node_id, operation)
                 self.dec_host_lock_ref(node_id, lock_params)
         if short:
             logger.warning(
@@ -4290,6 +4781,40 @@ class UnifiedRadixCache(BasePrefixCache):
                 collector.log_storage_backup_failed_tokens(
                     requested_tokens - agreed_tokens
                 )
+
+    def _sct_on_backup_ack(self, node_id: NodeId, operation) -> None:
+        """w21 sctrim: after a full storage write, remove superseded sidecar windows
+        on the node's path from L3 (see hicache_sidecar_trim). Never raises."""
+        try:
+            trimmer = self._sct
+            if trimmer is None:
+                backend = getattr(self.cache_controller, "storage_backend", None)
+                if backend is None or not hasattr(
+                    backend, "_get_hybrid_page_component_keys"
+                ):
+                    self._sct_on = False
+                    logger.warning("[sct] storage backend has no hybrid keys; trim off")
+                    return
+                window_pages = max(
+                    [
+                        int(getattr(c, "full_window_pages", 0) or 0)
+                        for c in self._components_tuple
+                    ]
+                    or [0]
+                )
+                if window_pages <= 0:
+                    self._sct_on = False
+                    logger.warning("[sct] no window component; trim off")
+                    return
+                trimmer = self._sct = hicache_sidecar_trim.SidecarTrimmer(
+                    backend, self.page_size, window_pages, tag=f" pp{self.pp_rank}"
+                )
+            trimmer.record_and_trim(self.tree_core.node_by_id(node_id), operation)
+        except Exception as e:
+            n = getattr(self, "_sct_err", 0) + 1
+            self._sct_err = n
+            if n <= 5:
+                logger.warning("[sct] trim hook error: %r", e)
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
@@ -4397,10 +4922,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- HiCache: Async Event Management ----
 
-    def _count_ready_acks(self, ack_queue) -> int:
+    def _count_ready_acks(self, ack_queue, min_age: int = 0) -> int:
+        if min_age <= 0:
+            ready_count = 0
+            for ack in ack_queue:
+                if not ack.finish_event.query():
+                    break
+                ready_count += 1
+            return ready_count
+        # Keyed by id(ack); the value holds the ack itself, so a tracked ack stays
+        # alive (its id cannot be reused) and an id match is confirmed with `is`.
+        rnd = self._w19_hce_round
+        old = self._w19_ack_seen
+        seen = {}
+        for ack in ack_queue:
+            prev = old.get(id(ack))
+            seen[id(ack)] = (ack, prev[1] if prev is not None and prev[0] is ack else rnd)
+        self._w19_ack_seen = seen
         ready_count = 0
         for ack in ack_queue:
-            if not ack.finish_event.query():
+            if rnd - seen[id(ack)][1] < min_age or not ack.finish_event.query():
                 break
             ready_count += 1
         return ready_count
@@ -4411,6 +4952,22 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = tuple(extra_release_queues) if self.enable_storage else ()
+        _ppm = hicache_ppmin.get(self) if (self.enable_storage and cc is not None) else None
+        if (
+            _ppm is not None
+            and self.host_memory_mode != "buffer_only"
+            and cc.prefetch_hit_queue is not None
+        ):
+            _ppm_local = (
+                cc.prefetch_hit_queue.qsize(),
+                cc.ack_prefetch_queue.qsize(),
+                cc.ack_backup_queue.qsize(),
+                cc.host_mem_release_queue.qsize(),
+                *(extra_release_queues[name].qsize() for name in extra_pool_names),
+            )
+            _ppm_out = _ppm.adjust(_ppm_local)
+        else:
+            _ppm_out = None
         if cc is None or (self.pp_rank > 0 and self.host_memory_mode != "buffer_only"):
             write_acks = 0
             load_acks = 0
@@ -4421,7 +4978,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
             )
         else:
-            write_acks = self._count_ready_acks(cc.ack_write_queue)
+            write_acks = self._count_ready_acks(
+                cc.ack_write_queue, self._w19_write_ack_min_age
+            )
             load_acks = self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
                 (
@@ -4434,6 +4993,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 if self.enable_storage
                 else ()
             )
+            if _ppm_out is not None and self.pp_rank == 0:
+                storage_queue_sizes = _ppm_out
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
@@ -4591,6 +5152,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
             finish_count -= 1
+        if self._ex_on and self.enable_storage:
+            ex = self._ex_get()
+            if ex is not None:
+                ex.maybe_spill()  # w19 excl: same cadence on every PP rank
+        if self._dr_on and self.enable_storage:
+            dr = self._dr_get()
+            if dr is not None:
+                dr.maybe_refresh()  # w26 F1: same synced cadence on every PP rank
 
     def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
         """Record D->H backup volume and duration for a completed write ack."""
@@ -4805,6 +5374,23 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if self.enable_storage:
             self._raise_if_storage_workers_died()
+            self._w16_tick()
+        self._w19_hce_round += 1
+        if self._w19_evict_stats is not None:
+            import time as _w19t
+            now = _w19t.monotonic()
+            if now - self._w19_evict_t >= 30.0:
+                self._w19_evict_t = now
+                st = self._w19_evict_stats
+                cc = self.cache_controller
+                logger.info(
+                    "[w19-hev] pp_rank=%s evict_host calls=%d req=%d freed=%d short=%d "
+                    "ongoing_wt=%d ack_wq=%d ack_lq=%d",
+                    self.pp_rank, st[0], st[1], st[2], st[3],
+                    len(getattr(self, "ongoing_write_through", ()) or ()),
+                    len(getattr(cc, "ack_write_queue", ()) or ()) if cc is not None else -1,
+                    len(getattr(cc, "ack_load_queue", ()) or ()) if cc is not None else -1,
+                )
         self._bound_async_work()
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
@@ -5283,3 +5869,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def dfs_weight_order(self, node_handles: Sequence[NodeId]) -> list[int]:
         return self.tree_core.dfs_weight_order(node_handles)
+
+
+# w26 overlay-dr: optional measurement hooks for the rig (w19/overlay-l3p hicache_wbpol.py, only when
+# that module is mounted; changes no cache decision; SGLANG_WBPOL_STATS=0 disables it).
+try:
+    import importlib.util as _w26_ilu
+
+    if _w26_ilu.find_spec("sglang.srt.mem_cache.hicache_wbpol") is not None:
+        from sglang.srt.mem_cache import hicache_wbpol as _w24_wbpol
+
+        _w24_wbpol.install(UnifiedRadixCache, BASE_COMPONENT_TYPE)
+except Exception as _w24_e:  # pragma: no cover
+    logger.warning("[wbpol] install failed: %r", _w24_e)

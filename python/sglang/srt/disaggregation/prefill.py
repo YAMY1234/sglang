@@ -498,6 +498,14 @@ class PrefillBootstrapQueue:
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
 
+        muse_kv_layout = (
+            getattr(
+                getattr(self.scheduler.model_config, "hf_text_config", None),
+                "model_type",
+                None,
+            )
+            == "muse_spark_text"
+        )
         setup_state_kv_args(
             kv_args,
             storage,
@@ -506,6 +514,7 @@ class PrefillBootstrapQueue:
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
+            label_swa_model_ids=muse_kv_layout,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -538,9 +547,20 @@ class PrefillBootstrapQueue:
                 num_draft_entries=num_draft_entries,
                 kv_pool=kv_pool,
                 draft_kv_pool=draft_kv_pool,
+                num_hidden_layers=(
+                    self.scheduler.model_config.num_hidden_layers
+                    if muse_kv_layout
+                    else None
+                ),
             )
             if staging_slots is not None:
                 k_buffers, v_buffers, slot_layer_ids = staging_slots
+                if muse_kv_layout and get_parallel().pp_size > 1:
+                    from sglang.srt.disaggregation.common.staging_buffer import (
+                        validate_staging_buffers,
+                    )
+
+                    validate_staging_buffers(k_buffers, v_buffers)
                 kv_manager.set_kv_buffer_tensors(
                     k_buffers,
                     v_buffers,
@@ -676,6 +696,15 @@ class PrefillBootstrapQueue:
 
     def can_prefill_before_bootstrap(self, req: Req) -> bool:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
+        if (
+            envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get()
+            and get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            # Decode allocates only after prefill signals readiness: a request
+            # that may not prefill first would wait for a bootstrap that never
+            # comes. advance_unpublished_req checkpoints its SWA branch itself.
+            return True
         return (
             req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
             or get_disagg().disaggregation_decode_allocation_policy
@@ -1796,7 +1825,12 @@ class SchedulerDisaggregationPrefillMixin:
         the pack buffer, which only decode's transfer info tells."""
         kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
         return (
-            get_parallel().pp_size == 1
+            # Under PP each stage queues its own layers' held send when decode's
+            # transfer info reaches it, as with PP1; only the bookkeeping waits
+            # for the cross-stage poll (finish_bootstrap_after_send), which PP0
+            # decides for every stage. Without it, the send waits for that
+            # lagged poll: seconds per request when PP iterations are slow.
+            (get_parallel().pp_size == 1 or envs.SGLANG_DISAGG_PP_EAGER_SEND.get())
             and not get_memory().enable_unified_memory
             and kv_manager._dcp_pack_max_tokens is None
         )
@@ -1896,6 +1930,13 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            if req.kv_sent_on_transfer_info:
+                # Its send was queued when the transfer info arrived (eager PP
+                # send): only the bookkeeping is left, and the transfer queue
+                # handles it from here, a failure included.
+                if poll != KVPoll.Bootstrapping:
+                    self.finish_bootstrap_after_send(req)
+                continue
             if self.handle_pending_bootstrap(req, poll):
                 self.send_kv(req)
 
