@@ -113,7 +113,7 @@ def main():
                 if 'Phase profiling (profiling) started' in line:
                     start = time.time()
                     manifest.update(status='A1', profiling_marker=line, marker_observed_epoch=start,
-                                    marker_uncertainty_seconds=1, probe_endpoint=endpoint)
+                                    poll_interval_seconds=1, marker_flush_delay_verified=False, probe_endpoint=endpoint)
                     save()
                     break
         time.sleep(1)
@@ -123,8 +123,11 @@ def main():
         manifest['windows'].append(dict(name=name, arm=name, start=start+lo, end=start+hi))
     save()
     def wait_until(offset):
-        while time.time() < start+offset:
-            time.sleep(min(1, start+offset-time.time()))
+        while True:
+            remaining = start+offset-time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(1, remaining))
     wait_until(120)
     probe_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     probe_a = probe_pool.submit(probes, endpoint, 'A1', logs) if endpoint else None
