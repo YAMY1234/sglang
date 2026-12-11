@@ -75,6 +75,9 @@ def bind(atrium, sglang, out):
     argv += ["--set", "dstore=1", "--set", "state_pool_slots=16",
              "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
              "--set", "lost_main_handover=1"]
+    directory["placement"] = {"node": "head"}
+    directory["command"] = ["bash", "-c", 'mkdir -p /logs/atrium && exec "$@"',
+                            "atrium-directory", *argv]
     recipe["sbatch_directives"] = {
         "comment": "lead=kimi31pro-atrium-maxtput;task=ds-int2-mechanism", "qos": "short"}
     recipe["slurm"] = {"time_limit": "01:50:00"}

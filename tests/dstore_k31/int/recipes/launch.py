@@ -120,7 +120,7 @@ def main():
                                        "scontrol show hostnames "+shlex.quote(claim['nodelist'])],text=True).splitlines()
         local_gpus=claim_gpu_ids(claim,args.claim,args.holder,nodes,actual)
     task_aria=args.rendered.resolve()/"aria-ds-int2"
-    native_cmd=["srun",f"--jobid={args.holder}","--overlap","--nodes=1","--ntasks=1","-w",nodes[0],
+    native_cmd=["srun",f"--jobid={args.holder}","--account=coreai_comparch_inferencex","--overlap","--nodes=1","--ntasks=1","-w",nodes[0],
                 f"--comment={TASK_TAG}",
                 "--export=ALL,GPOOL_CLAIM,GPOOL_GPUS,CUDA_VISIBLE_DEVICES",
                 f"--container-image={IMAGE}","--no-container-entrypoint","--no-container-mount-home",
