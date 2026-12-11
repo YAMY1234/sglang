@@ -12,8 +12,9 @@ import triton.language as tl
 from ._indexer_vport.quant import _fp32x2_to_fp4x2, _mxfp4_q_quant_kernel
 
 
-@triton.jit
-def _encode_keys(K, S, PT, SRC, DST, LENS, OUT, SF, PT_STRIDE: tl.constexpr,
+# Page-table stride follows batch geometry; keep it runtime to reuse the kernel.
+@triton.jit(do_not_specialize=["PT_STRIDE"])
+def _encode_keys(K, S, PT, SRC, DST, LENS, OUT, SF, PT_STRIDE,
                  PAGE: tl.constexpr, PAGED: tl.constexpr, BR: tl.constexpr):
     req = tl.program_id(1)
     rows = tl.program_id(0) * BR + tl.arange(0, BR)
