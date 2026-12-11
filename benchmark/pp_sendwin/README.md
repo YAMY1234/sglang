@@ -40,7 +40,15 @@ intersection and unchanged wait behavior.
 `run_oneboot.py` is a diagnostic controller for an existing continuous native
 AgentX run. It observes the official profiling marker, requires a 600-second A
 baseline with at least 5 ms/forward commit wait, then writes B and A2 controls.
-It preserves 600-second measurement windows with transition exclusions. A
-small identical fixed probe set runs in each arm. Three 200-second subdivisions
+Offsets from the observed profiling marker are A1 `[0,600)`, B `[640,1240)` and
+A2 `[1255,1855)` seconds. The full baseline is read at 612 seconds after its CSV
+flush; B is written at 630 seconds, with the candidate decision read at that
+boundary, and A2 is written at 1245 seconds. The 10-second exclusions after the
+writes are experimental exclusions, not measured settling guarantees. Observed
+arm acknowledgements and per-stage CSV must establish that each measurement
+window is settled; elapsed time alone does not establish this.
+
+A small identical fixed probe set starts at offsets 120, 760 and 1375 seconds
+in A1, B and A2 respectively. Three 200-second subdivisions
 are variation estimates, not three independent B runs. Raw results and output
 exactness must be evaluated separately; no performance result is asserted here.

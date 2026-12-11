@@ -117,8 +117,9 @@ def main():
                     save()
                     break
         time.sleep(1)
-    # Fixed >=600s windows; 60s transition after each arm write, separate probes.
-    plan = [('A1', 0, 600), ('B', 690, 1290), ('A2', 1380, 1980)]
+    # Fixed 600s windows. The 10s post-write exclusions are experimental:
+    # observed arm acknowledgements and stage CSV must confirm settling.
+    plan = [('A1', 0, 600), ('B', 640, 1240), ('A2', 1255, 1855)]
     for name, lo, hi in plan:
         manifest['windows'].append(dict(name=name, arm=name, start=start+lo, end=start+hi))
     save()
@@ -144,23 +145,23 @@ def main():
         return
     # Root can atomically set candidate=window before this boundary after reading A.
     choice = args.ctl.parent/'decision.json'
+    wait_until(630)
     candidate = json.loads(choice.read_text()).get('candidate', 'late') if choice.exists() else 'late'
     if candidate not in ('late', 'window'): raise ValueError('candidate must be late or window')
-    wait_until(630)
     arm('B', candidate)
     manifest.update(status='B', candidate=candidate)
     save()
-    wait_until(810)
+    wait_until(760)
     probe_b = probe_pool.submit(probes, endpoint, 'B', logs) if endpoint else None
-    wait_until(1290)
+    wait_until(1240)
     if probe_b: manifest['probes_B'] = probe_b.result()
-    wait_until(1320)
+    wait_until(1245)
     arm('A2')
     manifest['status'] = 'A2'
     save()
-    wait_until(1500)
+    wait_until(1375)
     probe_a2 = probe_pool.submit(probes, endpoint, 'A2', logs) if endpoint else None
-    wait_until(1980)
+    wait_until(1855)
     if probe_a2: manifest['probes_A2'] = probe_a2.result()
     probe_pool.shutdown()
     manifest['status'] = 'ARMS_COMPLETE'
