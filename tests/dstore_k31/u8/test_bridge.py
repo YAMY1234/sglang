@@ -131,6 +131,43 @@ class RetryCursorTests(unittest.TestCase):
                 self.send(sender, [10, 11])
                 self.assertEqual(sender.curr_idx, 0)
 
+    def test_native_dcp_worker_propagates_reset_cursor_and_native_prefix(self):
+        """Real worker call + DCP entry method; descriptor-plan builder is observed."""
+        path = "disaggregation/mooncake/conn.py"
+        tree = ast.parse((SRT / path).read_text())
+        manager_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MooncakeKVManager")
+        worker = next(n for n in manager_class.body if isinstance(n, ast.FunctionDef) and n.name == "transfer_worker")
+        call = next(n for n in ast.walk(worker) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "send_kvcache_dcp")
+        expr = compile(ast.Expression(body=call), str(SRT / path), "eval")
+        planned = []
+        def plan(*args, **kwargs):
+            planned.append(kwargs)
+            return NS(empty=lambda: True)
+        envs = NS(SGLANG_DISAGG_DCP_VECTORIZED_BLOCKS=NS(get=lambda: False), SGLANG_DISAGG_DCP_SEND_STATS_INTERVAL=NS(get=lambda: 0))
+        send_dcp = method(path, "MooncakeKVManager", "send_kvcache_dcp", envs=envs,
+            contiguous_runs=None, group_concurrent_contiguous=None,
+            build_dcp_token_transfer_plan=plan)
+        manager = NS(kv_args=NS(page_size=64, kv_layer_ids=[], kv_data_ptrs=[1000], num_draft_entries=0),
+            get_mla_kv_ptrs_with_pp=lambda src, dst: (src, dst, None), dsa_index_k_dcp_entries=lambda info: None)
+        manager.send_kvcache_dcp = lambda *a, **kw: send_dcp(manager, *a, **kw)
+        info = NS(dst_kv_ptrs=[2000], dst_dcp_size=4, dst_dcp_rank=2,
+            dst_kv_layer_ids=[], dst_kv_item_lens=None, dst_draft_rows_dcp_collapsed=False,
+            dst_tp_rank=2, dst_attn_tp_size=4)
+        sender = NS(curr_idx=4, num_kv_indices=20, kv_mgr=NS(kv_shard_size=1, enable_all_cp_ranks_for_transfer=False, is_dummy_cp_rank=False))
+        for cursor in (4, 0):
+            sender.curr_idx = cursor
+            pages, index, _, _ = self.prepare(sender, [88])
+            context = dict(self=manager, req=NS(mooncake_session_id="peer", decode_prefix_len=256),
+                kv_chunk=NS(prefill_kv_indices=pages, index_slice=index, num_kv_tokens=64),
+                target_rank_registration_info=info, chunked_dst_kv_indice=[50, 51],
+                dcp_token_item_lens=[1], executor=None, pack_buffer=None, dcp_pack_cache={})
+            self.assertEqual(eval(expr, context), 0)
+        self.assertEqual([p["src_page_offset"] for p in planned], [4, 0])
+        self.assertEqual([p["decode_prefix_len"] for p in planned], [256, 256])
+        self.assertEqual([p["dcp_size"] for p in planned], [4, 4])
+        self.assertEqual([p["physical_page_size"] for p in planned], [64, 64])
+        self.assertEqual([p["num_kv_tokens"] for p in planned], [64, 64])
+
     def test_native_request_reset_keeps_early_and_sender_state(self):
         sender = NS(curr_idx=4, conclude_state=Poll.Success, _last_chunk_time=1.0, _inflight_since=2.0, _early_send_wait_event=object())
         req = NS(retraction_count=0, kv=NS(holds_kv=False), input_embeds=None, disagg_kv_sender=sender, disagg_settle_deferred=True, start_send_idx=512, disagg_decode_prefix_len=256)
