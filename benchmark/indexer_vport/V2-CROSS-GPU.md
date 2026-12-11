@@ -41,3 +41,51 @@ double rounding in conversion to BF16. These do not change the native gate. The 
 native and formula top-2048 outputs and causal ends; JSONL also records per-row
 native-set hashes, per-capture formula differences and boundary ties. This is
 untimed correctness evidence, with no performance or SOL claim.
+
+## Recorded execution and scalar reproduction
+
+The unchanged-source comparison on 2026-12-11 passed all 24 captures / 4,608
+native top-2048 sets, with identical encoded Q/K/weight/scale hashes. Each GPU's
+formula model matched 4,607/4,608 sets. On L59 row 103, Rubin and GB300 both
+scored key 7521 as 0.263671875, versus formula 0.287109375; all three scored key
+6494 as 0.26953125. These are single-call, untimed correctness observations on
+Rhea VR200 and LHR GB300, not performance measurements. Canonical result:
+`r1210/tasks/v2acc-b/evidence/rubin/step1/compare.json` in the task evidence.
+
+`v2acc_b/` contains the executed cluster launchers and source-staging script.
+They record the claim/holder/host assignments of this run. A future run needs
+its own allocation and corresponding launcher fields. The recorded commands
+used the following layouts:
+
+- Rhea: `$X/r1210/v2acc-b/{rubin-engine,checker,captures,step1-rubin/data}`;
+  run `bash launch_rubin.sh python3 "$R/checker/verify_v2_cross_gpu.py" run
+  --arm rubin --capture-dir "$R/captures" --out "$R/step1-rubin/data"`.
+- LHR: `$HA/r1210/v2acc-b/{engine,checker,step1-gb300/data}`; the launcher reads
+  the original frozen captures at `$HA/r1210/v1acc/fresh-captures`.
+- Transfer the completed GB300 export directory to the corresponding Rhea
+  `step1-gb300/data` directory, then run `compare_rubin.sh`. Individual capture
+  archives are below the broker's 16 MiB output limit; the comparator validates
+  every transferred archive digest before comparing sets.
+
+The archived `transfer_captures.py` reads the colocated committed capture
+manifest, uses pairs of captures per broker upload, spaces Rhea calls by at
+least 31 seconds, and checks both uploaded hashes. Relative to the executed
+task copy, it replaces the previous-task SHA file dependency with the same
+committed JSON manifest and chains both hash checks with `&&`. The native
+runner independently verified all 24 capture hashes before either GPU run.
+
+Run the exact CPU diagnostic against either exported `L59-row103.json`:
+
+```
+python exact_bf16_diagnostic.py --selftest
+python exact_bf16_diagnostic.py --input /step1-rubin/data/L59-row103.json \
+  --out /evidence/exact-rubin.json
+```
+
+It uses rational arithmetic and direct ties-to-even rounding to reproduce
+both exact BF16 FMA and the original FP32-then-BF16 formula. It also examines
+nearby BF16 dot-product midpoints and records counterfactual score changes.
+These are scalar diagnostics from saved operands; the native MMA accumulator
+was not instrumented. A matching counterfactual identifies a plausible
+rounding mechanism without proving the tensor core's internal accumulation
+order. The native equality gate and registered accuracy protocol are unchanged.
