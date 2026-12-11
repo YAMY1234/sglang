@@ -1770,6 +1770,27 @@ class TestPPPrefillStartBootstrap(CustomTestCase):
     """prefill_start: requests decode has not reserved wait in the waiting queue; every
     stage resolves them from PP0's relayed polls, and only PP0 asks for reservations."""
 
+    def test_reservation_wait_log_identifies_held_request_and_decode_endpoint(self):
+        req = _start_req("held-rid", KVPoll.Bootstrapping)
+        req.bootstrap_room = 17
+        req.disagg_kv_sender.kv_mgr = SimpleNamespace(
+            reserve_gate=SimpleNamespace(
+                rooms={17: SimpleNamespace(endpoints=[("decode-dp1", 9001)])}
+            )
+        )
+        queue = _start_queue(0, 1, defaultdict(deque), [req], [], lookahead=1)
+        with (
+            patch("sglang.srt.disaggregation.prefill.time.monotonic", return_value=10),
+            patch("sglang.srt.disaggregation.prefill.logger.info") as log,
+        ):
+            queue.ask_reservations([req])
+            message = log.call_args.args[0] % log.call_args.args[1:]
+            self.assertIn("held_rid held-rid, prompt_tokens 8", message)
+            self.assertIn("bootstrap_room 17", message)
+            self.assertIn("target_decode_endpoints (('decode-dp1', 9001),)", message)
+            queue.ask_reservations([req])
+            self.assertEqual(log.call_count, 1)
+
     def test_stages_resolve_pending_requests_alike_and_pp0_asks_within_lookahead(self):
         ready, fail, wait = KVPoll.WaitingForInput, KVPoll.Failed, KVPoll.Bootstrapping
         # PP0 sees a ready, f failed, w and n unreserved; stage 1's local view differs.
