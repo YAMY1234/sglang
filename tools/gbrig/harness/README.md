@@ -30,6 +30,15 @@ must stay identical. Offload output metadata may differ. All arms explicitly
 select the same ordered node list and use the same 600-second post-warmup replay
 and one warmup request per lane. The recipe retains
 `AIPERF_UNSAFE_OVERRIDE=true` because this diagnostic window is below 900 seconds.
+The pinned official client sets random seed 42 and trajectory start ratios
+0.25–0.75, uses the dated unfiltered `semianalysis_cc_traces_weka_062126` corpus
+for K3, and preserves recorded lane phase offsets without burst starts. The
+plan records those exact settings plus the concurrency, warmup and profile
+duration. After each arm, the reader extracts the actual executed `aiperf
+profile` command from `benchmark.out`, including source path and line numbers.
+The launcher refuses missing/ambiguous receipts, a pin mismatch, or any replay
+setting differing from A1. Trace selection/start settings and the relative
+profiling window are identical; completed turns can differ with server speed.
 Node-local JIT/autotune caches remain enabled by the copied workload. Compare the
 retained cache warm/cold receipts; a cold first boot is not assumed to equal later
 warm boots. Use the proven native smoke to prime before a measured comparison.
@@ -88,7 +97,14 @@ Read each arm independently, or all three at once:
 The reader uses the official `agentx_c*.json` fields for total input+output
 tok/s/GPU, TTFT p90 in seconds, and request failures. GPU normalization includes
 both serving roles. Failed warmup requests and failed measured requests are
-separate. It does **not** subtract successful profiling requests from all requests
+separate, with explicit zero-failure proof fields for each phase. It uses only
+the official `request_accounting.records_*` counters: measured errors are
+`records_total - records_warmup_dropped - records_profiled`, and warmup errors
+are `records_error_dropped - measured_errors`. The pinned
+`artifacts.py:33–72` counts every row once in total, every non-profiling row as
+warmup, and every error independently, so warmup errors appear in both dropped
+counters. `request_count`/`num_requests_total` are not mixed into this arithmetic.
+It does **not** subtract successful profiling requests from all requests
 and mistake warmups for failures. Missing data stays `null`, so absent evidence
 never establishes zero failures.
 The official `server_metrics.cache.overall_cache_hit_rate` and cached-token
@@ -152,6 +168,11 @@ not take a claim and therefore renders `jit_cache=false`; actual native
 exact srun comment, claim export and local `0,1,2,3` device visibility. The fresh
 whole-group claim receipt enumerates global slots `0..15`; the launcher accepts
 that complete four-node grant while keeping per-node device IDs local.
+`dryrun-replay-pinned/plan.json` is the final offline plan including the explicit
+replay contract. `production-checks/live-failure-accounting-source.txt` and
+`live-replay-pin-excerpt.txt` record the audited pinned sources. Running the
+reader read-only against the active full shared logs succeeded; its pre-result
+receipt `live-reader-before-results.json` correctly leaves failure verdicts null.
 
 Sources reused: historical
 `kimi31pro-lhr-atrium-iter13/infra/submit.sh`, `infra/assets/holder/launch.py`,

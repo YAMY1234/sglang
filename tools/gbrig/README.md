@@ -61,6 +61,12 @@ estimated envelope is 75 minutes per arm; it refuses a claim whose remaining
 therefore cannot fit the default A/B/A. The launcher takes an existing claim;
 it never allocates, releases, or cancels a holder. Cleanup is limited to its
 recorded numeric step IDs. Node order and per-node CUDA IDs stay fixed.
+The plan pins the official seed 42, trajectory-start range 0.25–0.75, K3's
+062126 public dataset, lane count, warmup and profile window. After each arm it
+checks the actual replay CLI from `benchmark.out` against that contract and A1;
+the metric output retains the CLI source path and line numbers. Warmup and
+measured failures have separate counts and zero-failure proof fields, derived
+only from official `request_accounting.records_*` counters.
 
 The ARIA patch propagates claim/device/task fields to every srun, preserves
 production per-step exports, reserves the claim's early deadline plus cleanup,

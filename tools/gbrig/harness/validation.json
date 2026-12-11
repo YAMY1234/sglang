@@ -18,5 +18,8 @@
   "bundle_reconstruction": "PASS: prepare_local.py rebuilt fresh isolated ARIA, verified four patched files, and reproduced exact runtime overlay SHA256; no remote work",
   "generator_reproduction": "PASS: bundle make_native.py reproduced both LHR recipe files byte-for-byte",
   "bundle_dry_run": "PASS: bundled launcher native/native/native wrote three arms, same nodes/window; task harness/dryrun-bundle-final/plan.json; no remote work",
-  "widepush0_site_fix": "PASS: decode WIDE_PUSH0 in four recipes; initialnative preserved; generatorreproduces bothLHR forms; offline native/native/native and one production --check pass"
+  "widepush0_site_fix": "PASS: decode WIDE_PUSH0 in four recipes; initialnative preserved; generatorreproduces bothLHR forms; offline native/native/native and one production --check pass",
+  "replay_contract": "PASS: fixed officialseed42/start0.25-0.75/corpus062126/window; reader extracts actualCLI withsourcepath:line; ABA comparespinnedfields and allsettings toA1; conflictingCLI receipts refused",
+  "phase_failure_accounting": "PASS: officialartifacts.py33-72 audited; no request_count mixing; warmup2/measured0 and warmup1/measured1 fixturecases correct",
+  "remote_full_log_reader": "PASS: read-only run against active native-smoke-gb300 fullsharedlogs succeeds; pre-result nullverdicts preserved"
 }

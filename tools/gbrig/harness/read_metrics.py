@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import shlex
 import statistics
 
 
@@ -54,6 +55,43 @@ def percentile(values, p):
     return values[lo] + (values[min(lo + 1, len(values) - 1)] - values[lo]) * (index - lo)
 
 
+def replay_receipt(root):
+    """Read the executed official CLI, not intermediate REPLAY_CMD assignments."""
+    fields = ('scenario', 'public-dataset', 'random-seed', 'trajectory-start-min-ratio',
+              'trajectory-start-max-ratio', 'trace-idle-gap-cap-seconds',
+              'warmup-requests-per-lane', 'concurrency', 'benchmark-duration',
+              'num-dataset-entries', 'max-context-length', 'tokenizer')
+    receipts = {}
+    for path in sorted(root.rglob('benchmark.out')):
+        with path.open(errors='replace') as handle:
+            for number, line in enumerate(handle, 1):
+                if 'aiperf profile ' not in line or 'REPLAY_CMD=' in line:
+                    continue
+                try:
+                    words = shlex.split(line)
+                except ValueError:
+                    continue
+                positions = [i for i, word in enumerate(words[:-1])
+                             if Path(word).name == 'aiperf' and words[i + 1] == 'profile']
+                if not positions:
+                    continue
+                words = words[positions[-1] + 2:]
+                flags = {}
+                for field in fields:
+                    flag = '--' + field
+                    values = [words[i + 1] for i, word in enumerate(words[:-1]) if word == flag]
+                    flags[field.replace('-', '_')] = values[-1] if values else None
+                if any(flags[key] is None for key in ('scenario', 'random_seed', 'benchmark_duration')):
+                    continue
+                for field in ('burst-phase-starts', 'ignore-trace-delays'):
+                    flags[field.replace('-', '_')] = '--' + field in words
+                key = json.dumps(flags, sort_keys=True)
+                receipts.setdefault(key, {'value': flags, 'source': []})['source'].append(f'{path}:{number}')
+    if len(receipts) != 1:
+        return {'value': None, 'source': [], 'status': f'{len(receipts)} distinct replay commands; one required'}
+    return {**next(iter(receipts.values())), 'status': 'one unambiguous executed official replay command'}
+
+
 def read_arm(name, directory, override, tz):
     root = Path(directory).resolve()
     warnings = []
@@ -88,6 +126,16 @@ def read_arm(name, directory, override, tz):
         if measured_failed < 0:
             warnings.append('negative measured failure accounting; verdict unavailable')
             measured_failed = None
+    warmup_failed = None
+    warmup_rows = accounting.get('records_warmup_dropped')
+    if isinstance(all_failed, (int, float)) and isinstance(measured_failed, (int, float)):
+        warmup_failed = all_failed - measured_failed
+        if warmup_failed < 0:
+            warnings.append('total failure count is smaller than measured failures; phase verdicts unavailable')
+            warmup_failed = measured_failed = None
+    replay = replay_receipt(root)
+    if replay['value'] is None:
+        warnings.append('executed AgentX replay settings unavailable or ambiguous')
     window_source = None
     start, end = None, None
     if override:
@@ -173,9 +221,16 @@ def read_arm(name, directory, override, tz):
         'ttft_p90_s': metric(ttft, source, 'request_metrics.latency.ttft.p90, seconds'),
         'failed_requests': metric(all_failed, source, 'request_accounting.records_error_dropped; includes warmup errors'),
         'failed_measured_requests': metric(measured_failed, source, 'records_total - records_warmup_dropped - records_profiled; ARIA bench.py accounting'),
+        'failed_warmup_requests': metric(warmup_failed, source, 'records_error_dropped - failed_measured_requests; errored warmup rows count in both official dropped counters'),
+        'warmup_requests': metric(warmup_rows, source, 'request_accounting.records_warmup_dropped, including warmup errors'),
         'successful_profiled_requests': metric(profiled, source, 'request_accounting.records_profiled, fallback num_requests_successful'),
         'zero_failed_requests_proven': (all_failed == 0 and profiled > 0)
             if isinstance(all_failed, (int, float)) and isinstance(profiled, (int, float)) else None,
+        'zero_failed_measured_requests_proven': (measured_failed == 0 and profiled > 0)
+            if isinstance(measured_failed, (int, float)) and isinstance(profiled, (int, float)) else None,
+        'zero_failed_warmup_requests_proven': (warmup_failed == 0 and warmup_rows > 0)
+            if isinstance(warmup_failed, (int, float)) and isinstance(warmup_rows, (int, float)) else None,
+        'replay_cli': replay,
         'official_server_cache_hit_fraction': metric(
             nested(result, 'server_metrics', 'cache', 'overall_cache_hit_rate'), source,
             'official server_metrics.cache.overall_cache_hit_rate; server aggregate scope, not guaranteed prefill-only; SGLang adapter uses cached_tokens/prompt_tokens or cache_hit_rate gauge fallback'),

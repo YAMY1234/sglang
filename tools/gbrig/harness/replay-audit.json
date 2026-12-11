@@ -1,0 +1,20 @@
+{
+  "classification": "offline dry-run and pinned-client source audit; no GPU work",
+  "plan": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/dryrun-replay-pinned/plan.json",
+  "replay_contract": {
+    "benchmark_duration": "600",
+    "burst_phase_starts": false,
+    "concurrency": "480",
+    "ignore_trace_delays": false,
+    "num_dataset_entries": "393",
+    "public_dataset": "semianalysis_cc_traces_weka_062126",
+    "random_seed": "42",
+    "scenario": "inferencex-agentx-mvp",
+    "trajectory_start_max_ratio": "0.75",
+    "trajectory_start_min_ratio": "0.25",
+    "warmup_requests_per_lane": "1"
+  },
+  "source_code_evidence": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/production-checks/live-replay-pin-excerpt.txt",
+  "failure_accounting_evidence": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/production-checks/live-failure-accounting-source.txt",
+  "remote_reader_receipt": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/r1210/tasks/gbrig/harness/production-checks/live-reader-before-results.json"
+}

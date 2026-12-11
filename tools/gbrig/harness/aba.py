@@ -188,6 +188,18 @@ def main():
         'GBRIG_STRICT_BUDGET': '1',
     }
     env = {**os.environ, **harness_env}
+    # These defaults are explicit in the pinned official benchmark_lib.sh.
+    # The reader also compares all emitted replay fields between completed arms.
+    replay_contract = {
+        'scenario': 'inferencex-agentx-mvp', 'random_seed': '42',
+        'trajectory_start_min_ratio': '0.25', 'trajectory_start_max_ratio': '0.75',
+        'public_dataset': native['benchmark']['env'].get(
+            'WEKA_LOADER_OVERRIDE', 'semianalysis_cc_traces_weka_062126'),
+        'concurrency': str(args.concurrency), 'benchmark_duration': str(args.duration),
+        'warmup_requests_per_lane': str(args.warmup_per_lane),
+        'num_dataset_entries': '393', 'burst_phase_starts': False,
+        'ignore_trace_delays': False,
+    }
     plan = {'label': 'rig smoke, not y', 'dry_run': args.dry_run,
             'claim': args.claim, 'holder': args.holder, 'nodes': nodes,
             'gpus_per_node': args.gpus, 'environment': harness_env,
@@ -203,7 +215,7 @@ def main():
             'overlay_sha256': sha(args.atrium_overlay),
             'source_overlay': str(args.source_overlay.resolve()) if args.source_overlay else None,
             'source_overlay_sha256': sha(args.source_overlay) if args.source_overlay else None,
-            'contract': frozen(native), 'arms': []}
+            'contract': frozen(native), 'replay_contract': replay_contract, 'arms': []}
     for label, recipe in (('native-a1', native), ('atrium-b', arm_b), ('native-a2', native)):
         arm = copy.deepcopy(recipe)
         arm['name'] = args.name_prefix + '-' + label
@@ -229,6 +241,7 @@ def main():
                           'native_as_both_arms': native == arm_b}))
         return
     status = {'status': 'RUNNING', 'started_at': time.time(), 'arms': []}
+    first_replay = None
     write_json(out / 'status.json', status)
     try:
         for index, arm in enumerate(plan['arms']):
@@ -262,10 +275,17 @@ def main():
                                   '--arm', arm['arm'] + '=' + remote_logs])
             raw_metrics = invoke(['bash', str(root / 'infra/on-cluster'), args.run, command],
                                  env, log, capture=True)
-            write_json(out / (arm['arm'] + '.metrics.json'), json.loads(raw_metrics))
+            metrics = json.loads(raw_metrics)
+            write_json(out / (arm['arm'] + '.metrics.json'), metrics)
             invoke(['bash', str(root / 'infra/fetch.sh'), args.run, arm['name']], env, log)
             if current.get('state') != 'COMPLETED' or current.get('exit_code') != 0 or current.get('leftover_steps'):
                 raise ValueError(f'{arm["arm"]} did not finish cleanly; next arm not started')
+            actual = metrics['arms'][0]['replay_cli']['value']
+            if actual is None or any(actual.get(key) != value for key, value in replay_contract.items()):
+                raise ValueError(f'{arm["arm"]} executed replay does not match the pinned trace-start/window contract')
+            if first_replay is not None and actual != first_replay:
+                raise ValueError(f'{arm["arm"]} replay settings differ from native-a1; comparison refused')
+            first_replay = actual
         status.update(status='DONE', ended_at=time.time())
     except BaseException as exc:
         # Production holder launcher owns its already-started steps and deadline.
