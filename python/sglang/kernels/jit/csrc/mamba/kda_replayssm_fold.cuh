@@ -37,6 +37,8 @@ struct Params {
   const float* __restrict__ g;       // [layers, slots, HV, L, K]
   const float* __restrict__ beta;    // [layers, slots, HV, L]
   const void* slot_idx;              // [B] int32 / int64
+  const void* dst_idx;               // [B] optional physical output slot
+  const void* ring_idx;              // [B] optional logical ReplaySSM slot
   const void* accept;                // [B]
   const void* track_idx;             // [B]
   const void* track_step;            // [B]
@@ -46,13 +48,14 @@ struct Params {
   int64_t g_layer, g_slot;
   int64_t beta_layer, beta_slot;
   int64_t slot_idx_stride, accept_stride, track_idx_stride, track_step_stride;
+  int64_t dst_idx_stride, ring_idx_stride;
   int64_t null_block_id;
   int64_t num_items;
   int32_t layer_heads;  // layers * HV
   int32_t HV;
   int32_t heads_per_k;  // HV / H
   int32_t L;
-  int32_t idx64_mask;  // bit 0 slot_idx, 1 accept, 2 track_idx, 3 track_step
+  int32_t idx64_mask;  // bit 0 slot_idx, 1 accept, 2 track_idx, 3 track_step, 4 dst_idx, 5 ring_idx
 };
 
 SGL_DEVICE int64_t load_idx(const void* p, int64_t i, bool is64) {
@@ -228,6 +231,8 @@ SGL_DEVICE void fold_rows(
 
 struct Item {
   int64_t slot;
+  int64_t dst_slot;
+  int64_t ring_slot;
   int64_t track_slot;
   int64_t layer;
   int32_t n_commit;  // 0: nothing to fold
@@ -235,7 +240,7 @@ struct Item {
   int32_t hv, h, tile;
 };
 
-template <int kRows, bool kHasTrack>
+template <int kRows, bool kHasTrack, bool kHasDst, bool kHasRing, bool kDstMap>
 SGL_DEVICE Item load_item(const Params& p, int64_t item) {
   constexpr int kTiles = kD / kRows;
   Item it{};
@@ -253,6 +258,17 @@ SGL_DEVICE Item load_item(const Params& p, int64_t item) {
   it.slot = load_idx(p.slot_idx, n * p.slot_idx_stride, p.idx64_mask & 1);
   int n_commit = static_cast<int>(load_idx(p.accept, n * p.accept_stride, p.idx64_mask & 2));
   if (it.slot <= p.null_block_id || n_commit <= 0) return it;
+  it.dst_slot = it.slot;
+  it.ring_slot = it.slot;
+  if constexpr (kHasRing) {
+    it.ring_slot = load_idx(p.ring_idx, n * p.ring_idx_stride, p.idx64_mask & 32);
+    if (it.ring_slot < 0) return it;
+  }
+  if constexpr (kHasDst) {
+    const int64_t dst_row = kDstMap ? it.ring_slot : n;
+    it.dst_slot = load_idx(p.dst_idx, dst_row * p.dst_idx_stride, p.idx64_mask & 16);
+    if (it.dst_slot <= p.null_block_id) return it;
+  }
   it.n_commit = n_commit < p.L ? n_commit : p.L;
   if constexpr (kHasTrack) {
     it.track_slot = load_idx(p.track_idx, n * p.track_idx_stride, p.idx64_mask & 4);
@@ -272,7 +288,7 @@ struct StageLayout {
   }
 };
 
-template <int kRows, int kStages, int kMaxTok, int kThreads, bool kHasTrack>
+template <int kRows, int kStages, int kMaxTok, int kThreads, bool kHasTrack, bool kHasDst, bool kHasRing, bool kDstMap>
 __global__ __launch_bounds__(kThreads, 1) void kda_replayssm_fold_kernel(const Params __grid_constant__ p) {
   constexpr int kRowsPerPass = kThreads / kLanesPerRow;
   constexpr int kWarps = kThreads / 32;
@@ -303,10 +319,10 @@ __global__ __launch_bounds__(kThreads, 1) void kda_replayssm_fold_kernel(const P
   auto ring = [&](const Item& it) {
     const int64_t hv = it.hv;
     return std::make_tuple(
-        p.rawk + it.layer * p.rawk_layer + it.slot * p.rawk_slot + static_cast<int64_t>(it.h) * L * kD,
-        p.g + it.layer * p.g_layer + it.slot * p.g_slot + hv * L * kD,
-        p.rawv + it.layer * p.rawv_layer + it.slot * p.rawv_slot + hv * L * kD + it.tile * kRows,
-        p.beta + it.layer * p.beta_layer + it.slot * p.beta_slot + hv * L);
+        p.rawk + it.layer * p.rawk_layer + it.ring_slot * p.rawk_slot + static_cast<int64_t>(it.h) * L * kD,
+        p.g + it.layer * p.g_layer + it.ring_slot * p.g_slot + hv * L * kD,
+        p.rawv + it.layer * p.rawv_layer + it.ring_slot * p.rawv_slot + hv * L * kD + it.tile * kRows,
+        p.beta + it.layer * p.beta_layer + it.ring_slot * p.beta_slot + hv * L);
   };
 
   // Issue the cp.asyncs of one item into stage s (one commit group per item).
@@ -335,13 +351,13 @@ __global__ __launch_bounds__(kThreads, 1) void kda_replayssm_fold_kernel(const P
   const int64_t stride = gridDim.x;
   int64_t item = blockIdx.x;
 #pragma unroll
-  for (int s = 0; s < kStages - 1; ++s) issue(load_item<kRows, kHasTrack>(p, item + s * stride), s);
-  Item next = load_item<kRows, kHasTrack>(p, item + (kStages - 1) * stride);
+  for (int s = 0; s < kStages - 1; ++s) issue(load_item<kRows, kHasTrack, kHasDst, kHasRing, kDstMap>(p, item + s * stride), s);
+  Item next = load_item<kRows, kHasTrack, kHasDst, kHasRing, kDstMap>(p, item + (kStages - 1) * stride);
 
   for (int k = 0; item < p.num_items; ++k, item += stride) {
     const int s = k % kStages;
     issue(next, (k + kStages - 1) % kStages);
-    next = load_item<kRows, kHasTrack>(p, item + kStages * stride);
+    next = load_item<kRows, kHasTrack, kHasDst, kHasRing, kDstMap>(p, item + kStages * stride);
     cp_async_wait<kStages - 1>();
     __syncthreads();
 
@@ -387,7 +403,7 @@ __global__ __launch_bounds__(kThreads, 1) void kda_replayssm_fold_kernel(const P
         fold_rows<kRows, kRowsPerPass, kHasTrack>(
             st, s_kn, s_e, stage_v(s), stage_beta(s), n, it.track_step - t0, track_tile, j, rg);
       }
-      float* out = p.state + it.layer * p.state_layer + it.slot * p.state_slot + tile_off;
+      float* out = p.state + it.layer * p.state_layer + it.dst_slot * p.state_slot + tile_off;
 #pragma unroll
       for (int r = 0; r < kRowsPerThread; ++r) {
         float* row = out + static_cast<int64_t>(r * kRowsPerPass + rg) * kD + 4 * j;
@@ -400,9 +416,9 @@ __global__ __launch_bounds__(kThreads, 1) void kda_replayssm_fold_kernel(const P
   cp_async_wait<0>();
 }
 
-template <int kRows, int kStages, int kMaxTok, int kThreads, bool kHasTrack>
+template <int kRows, int kStages, int kMaxTok, int kThreads, bool kHasTrack, bool kHasDst = false, bool kHasRing = false, bool kDstMap = false>
 struct KdaReplayFold {
-  static constexpr auto kernel = kda_replayssm_fold_kernel<kRows, kStages, kMaxTok, kThreads, kHasTrack>;
+  static constexpr auto kernel = kda_replayssm_fold_kernel<kRows, kStages, kMaxTok, kThreads, kHasTrack, kHasDst, kHasRing, kDstMap>;
 
   static int64_t idx64(const tvm::ffi::TensorView t) {
     using namespace host;
@@ -419,6 +435,8 @@ struct KdaReplayFold {
       const tvm::ffi::TensorView g,
       const tvm::ffi::TensorView beta,
       const tvm::ffi::TensorView slot_idx,
+      const tvm::ffi::TensorView dst_idx,
+      const tvm::ffi::TensorView ring_idx,
       const tvm::ffi::TensorView accept,
       const tvm::ffi::TensorView track_idx,
       const tvm::ffi::TensorView track_step,
@@ -449,6 +467,8 @@ struct KdaReplayFold {
     RuntimeCheck(H > 0 && HV % H == 0, "HV must be a multiple of H");
     const int64_t B = slot_idx.size(0);
     RuntimeCheck(accept.size(0) >= B, "accept_lens shorter than the state indices");
+    if constexpr (kHasDst && !kDstMap) RuntimeCheck(dst_idx.size(0) >= B, "destination indices shorter than the state indices");
+    if constexpr (kHasRing) RuntimeCheck(ring_idx.size(0) >= B, "ring indices shorter than the state indices");
     if (B == 0) return;
 
     Params params{};
@@ -458,6 +478,8 @@ struct KdaReplayFold {
     params.g = static_cast<const float*>(g.data_ptr());
     params.beta = static_cast<const float*>(beta.data_ptr());
     params.slot_idx = slot_idx.data_ptr();
+    params.dst_idx = dst_idx.data_ptr();
+    params.ring_idx = ring_idx.data_ptr();
     params.accept = accept.data_ptr();
     params.track_idx = track_idx.data_ptr();
     params.track_step = track_step.data_ptr();
@@ -472,6 +494,8 @@ struct KdaReplayFold {
     params.beta_layer = beta.stride(0);
     params.beta_slot = beta.stride(1);
     params.slot_idx_stride = slot_idx.stride(0);
+    params.dst_idx_stride = dst_idx.stride(0);
+    params.ring_idx_stride = ring_idx.stride(0);
     params.accept_stride = accept.stride(0);
     params.track_idx_stride = track_idx.stride(0);
     params.track_step_stride = track_step.stride(0);
@@ -484,6 +508,8 @@ struct KdaReplayFold {
     if constexpr (kHasTrack) {
       params.idx64_mask |= static_cast<int32_t>((idx64(track_idx) << 2) | (idx64(track_step) << 3));
     }
+    if constexpr (kHasDst) params.idx64_mask |= static_cast<int32_t>(idx64(dst_idx) << 4);
+    if constexpr (kHasRing) params.idx64_mask |= static_cast<int32_t>(idx64(ring_idx) << 5);
     params.num_items = B * layers * HV * (D / kRows);
 
     const std::size_t smem = static_cast<std::size_t>(StageLayout<kRows, kMaxTok>::smem(kStages));

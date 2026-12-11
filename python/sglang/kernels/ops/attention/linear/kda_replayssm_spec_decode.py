@@ -111,12 +111,16 @@ def _fast_fold_eligible(
 
 
 @functools.lru_cache(maxsize=None)
-def _jit_fast_fold(rows: int, stages: int, max_tok: int, threads: int, has_track: bool):
+def _jit_fast_fold(
+    rows: int, stages: int, max_tok: int, threads: int, has_track: bool,
+    has_dst: bool = False, has_ring: bool = False, dst_is_map: bool = False,
+):
     from sglang.kernels.jit.utils import load_jit
 
     cls = (
         f"sglang::kda_fold::KdaReplayFold<{rows}, {stages}, {max_tok}, {threads}, "
-        f"{str(has_track).lower()}>"
+        f"{str(has_track).lower()}, {str(has_dst).lower()}, {str(has_ring).lower()}, "
+        f"{str(dst_is_map).lower()}>"
     )
     return load_jit(
         "kda_replayssm_fold",
@@ -125,6 +129,9 @@ def _jit_fast_fold(rows: int, stages: int, max_tok: int, threads: int, has_track
         str(max_tok),
         str(threads),
         str(int(has_track)),
+        str(int(has_dst)),
+        str(int(has_ring)),
+        str(int(dst_is_map)),
         cuda_files=["mamba/kda_replayssm_fold.cuh"],
         cuda_wrappers=[("run", f"{cls}::run")],
     )
@@ -141,6 +148,9 @@ def _commit_fast_fold(
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
     null_block_id: int,
+    dst_state_indices: torch.Tensor | None = None,
+    ring_state_indices: torch.Tensor | None = None,
+    dst_state_map: torch.Tensor | None = None,
 ) -> None:
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     device_index = checkpoint_state.device.index
@@ -150,6 +160,9 @@ def _commit_fast_fold(
         KDA_FAST_FOLD_MAX_TOK,
         KDA_FAST_FOLD_THREADS,
         has_track,
+        dst_state_indices is not None or dst_state_map is not None,
+        ring_state_indices is not None,
+        dst_state_map is not None,
     )
     _log_once(
         "fast_fold",
@@ -169,6 +182,10 @@ def _commit_fast_fold(
         gk_cache,
         beta_cache,
         ssm_state_indices,
+        (dst_state_map if dst_state_map is not None else dst_state_indices)
+        if dst_state_map is not None or dst_state_indices is not None
+        else ssm_state_indices,
+        ring_state_indices if ring_state_indices is not None else ssm_state_indices,
         accept_lens,
         mamba_track_indices if has_track else ssm_state_indices,
         mamba_steps_to_track if has_track else accept_lens,
@@ -213,6 +230,14 @@ def kda_replayssm_exact_fold_kernel(
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
+    dst_state_indices=None,
+    stride_dst_indices: tl.constexpr = 0,
+    HAS_DST: tl.constexpr = False,
+    ring_state_indices=None,
+    stride_ring_indices: tl.constexpr = 0,
+    HAS_RING: tl.constexpr = False,
+    dst_state_map=None,
+    DST_IS_MAP: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -264,10 +289,22 @@ def kda_replayssm_exact_fold_kernel(
     )
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
-    p_k = rawk_cache + state_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
-    p_v = rawv_cache + state_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V + o_v
-    p_g = gk_cache + state_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K + o_k
-    p_b = beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
+    ring_idx = state_idx
+    if HAS_RING:
+        ring_idx = tl.load(ring_state_indices + i_n * stride_ring_indices).to(tl.int64)
+        if ring_idx < 0:
+            return
+    dst_idx = state_idx
+    if DST_IS_MAP:
+        dst_idx = tl.load(dst_state_map + ring_idx).to(tl.int64)
+    elif HAS_DST:
+        dst_idx = tl.load(dst_state_indices + i_n * stride_dst_indices).to(tl.int64)
+    if (DST_IS_MAP or HAS_DST) and dst_idx <= NULL_BLOCK_ID:
+        return
+    p_k = rawk_cache + ring_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
+    p_v = rawv_cache + ring_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V + o_v
+    p_g = gk_cache + ring_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K + o_k
+    p_b = beta_cache + ring_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
     nxt_k = tl.load(p_k, mask=mask_k, other=0.0)
     nxt_v = tl.load(p_v, mask=mask_v, other=0.0)
     nxt_g = tl.load(p_g, mask=mask_k, other=0.0)
@@ -304,6 +341,8 @@ def kda_replayssm_exact_fold_kernel(
                     mask=mask_h,
                 )
 
+    if HAS_DST or DST_IS_MAP:
+        p_h0 += (dst_idx - state_idx) * stride_state_slot
     tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
 
@@ -321,6 +360,9 @@ def commit_kda_replayssm_spec(
     mamba_steps_to_track: torch.Tensor | None = None,  # [B] crossing step (or -1)
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
+    dst_state_indices: torch.Tensor | None = None,
+    ring_state_indices: torch.Tensor | None = None,
+    dst_state_map: torch.Tensor | None = None,
 ) -> None:
     """Replay each request's accepted window into its fp32 checkpoint in place.
 
@@ -380,6 +422,14 @@ def commit_kda_replayssm_spec(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        dst_state_indices=dst_state_indices,
+        stride_dst_indices=(dst_state_indices.stride(0) if dst_state_indices is not None else 0),
+        HAS_DST=dst_state_indices is not None,
+        ring_state_indices=ring_state_indices,
+        stride_ring_indices=(ring_state_indices.stride(0) if ring_state_indices is not None else 0),
+        HAS_RING=ring_state_indices is not None,
+        dst_state_map=dst_state_map,
+        DST_IS_MAP=dst_state_map is not None,
         num_warps=1,
         num_stages=3,
     )
@@ -396,7 +446,8 @@ _K31HT_FOLD_FORM = "f6"  # the F6 form the word runs (the unit's must-fail plant
 
 
 def _k31ht_fold_f6(
-    st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads, tidx, tstep, l2norm, null_id
+    st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads, tidx, tstep, l2norm, null_id,
+    dst_state_indices=None, ring_state_indices=None, dst_state_map=None,
 ) -> bool:
     """Launch the F6 fold on the current stream and return True; False = the caller runs its own fold."""
     if ring_len != 8:
@@ -409,7 +460,9 @@ def _k31ht_fold_f6(
     from sglang.kernels.ops.attention.linear.k31ht_kda_fold_f6 import try_fold_f6
 
     return try_fold_f6(
-        _K31HT_FOLD_FORM, st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads, tidx, tstep, l2norm, null_id, None, 16
+        _K31HT_FOLD_FORM, st, rv, rk, gk, be, idx, acc, ring_len, num_k_heads,
+        tidx, tstep, l2norm, null_id, ring_state_indices, 16, dst_state_indices,
+        dst_state_map,
     )
 
 
@@ -427,6 +480,9 @@ def commit_kda_replayssm_spec_all_layers(
     mamba_steps_to_track: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
+    dst_state_indices: torch.Tensor | None = None,
+    ring_state_indices: torch.Tensor | None = None,
+    dst_state_map: torch.Tensor | None = None,
 ) -> None:
     """Fold every layer's accepted window in a single launch.
 
@@ -451,6 +507,9 @@ def commit_kda_replayssm_spec_all_layers(
         mamba_steps_to_track,
         use_qk_l2norm_in_kernel,
         null_block_id,
+        dst_state_indices,
+        ring_state_indices,
+        dst_state_map,
     ):
         return
     if use_qk_l2norm_in_kernel and _fast_fold_eligible(
@@ -467,6 +526,9 @@ def commit_kda_replayssm_spec_all_layers(
             mamba_track_indices,
             mamba_steps_to_track,
             null_block_id,
+            dst_state_indices,
+            ring_state_indices,
+            dst_state_map,
         )
         return
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
@@ -519,6 +581,14 @@ def commit_kda_replayssm_spec_all_layers(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        dst_state_indices=dst_state_indices,
+        stride_dst_indices=(dst_state_indices.stride(0) if dst_state_indices is not None else 0),
+        HAS_DST=dst_state_indices is not None,
+        ring_state_indices=ring_state_indices,
+        stride_ring_indices=(ring_state_indices.stride(0) if ring_state_indices is not None else 0),
+        HAS_RING=ring_state_indices is not None,
+        dst_state_map=dst_state_map,
+        DST_IS_MAP=dst_state_map is not None,
         num_warps=1,
         num_stages=3,
     )
@@ -549,6 +619,10 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     pending: torch.Tensor | None = None,
+    dst_state_batch_indices: torch.Tensor | None = None,
+    ring_state_batch_indices: torch.Tensor | None = None,
+    dst_state_map: torch.Tensor | None = None,
+    commit_read_map: torch.Tensor | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
@@ -561,6 +635,10 @@ def commit_kda_replayssm_after_verify(
     lives in the per-slot ring (written during verify); the fold replays the
     accepted prefix into the fp32 checkpoint, so `temporal` stays current. Conv
     still needs its usual accept-rollback.
+
+    ``dst_state_batch_indices`` preserves the source checkpoint and writes the
+    existing fold/scatter traffic into another persistent slot. The caller must
+    keep source slots read-only during verify and transfer ownership after commit.
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
@@ -571,6 +649,21 @@ def commit_kda_replayssm_after_verify(
             fused_conv_window_scatter_with_mask
         )
 
+    if pending is not None and (
+        dst_state_batch_indices is not None or dst_state_map is not None
+    ):
+        raise ValueError("KDA pending fold does not support separate state destinations")
+    if dst_state_map is not None and dst_state_batch_indices is not None:
+        raise ValueError("choose a state destination vector or map, not both")
+    if commit_read_map is not None and dst_state_map is None and (
+        dst_state_batch_indices is None or ring_state_batch_indices is None
+    ):
+        raise ValueError("commit_read_map requires a destination map or destination/logical vectors")
+    dst_indices = (
+        state_batch_indices
+        if dst_state_batch_indices is None
+        else dst_state_batch_indices
+    )
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
     if pending is not None and mamba_track_indices is None:
@@ -591,6 +684,9 @@ def commit_kda_replayssm_after_verify(
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             null_block_id=null_block_id,
+            dst_state_indices=dst_state_batch_indices,
+            ring_state_indices=ring_state_batch_indices,
+            dst_state_map=dst_state_map,
         )
         if pending is not None:
             reset_kda_pending(pending=pending, slots=state_batch_indices)
@@ -603,9 +699,16 @@ def commit_kda_replayssm_after_verify(
         fused_conv_window_scatter_with_mask(
             conv_states,
             interm_conv,
-            state_batch_indices,
+            (ring_state_batch_indices if ring_state_batch_indices is not None else state_batch_indices)
+            if dst_state_map is not None else dst_indices,
             last_correct_step_indices,
             src_indices_raw,
+            dst_state_map=dst_state_map,
+            commit_read_map=commit_read_map,
+            logical_state_indices=(
+                ring_state_batch_indices
+                if commit_read_map is not None and dst_state_map is None else None
+            ),
         )
         if mamba_track_indices is not None and mamba_steps_to_track is not None:
             fused_conv_window_scatter_with_mask(

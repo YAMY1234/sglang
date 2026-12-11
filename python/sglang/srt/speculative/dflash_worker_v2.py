@@ -2968,6 +2968,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 model=model_runner.model,
                 req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
             )
+            snapshot_pool = getattr(model_runner.req_to_token_pool, "snapshot_pool", None)
+            if snapshot_pool is not None:
+                snapshot_pool.complete_commit(batch.reqs)
 
     def _draft_block_embeds(
         self, *, block_ids: torch.Tensor, embed_module, bs: int

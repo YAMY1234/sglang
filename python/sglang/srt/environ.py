@@ -2105,6 +2105,9 @@ class Envs:
     # KDA ReplaySSM spec commit: record the accepted ring rows per slot and fold
     # them inside the next P1_HOIST verify (bit-identical); off by default.
     SGLANG_OPT_KDA_PENDING_FOLD = EnvBool(False)
+    # Decode-only persistent checkpoint capacity; native active/scratch capacity
+    # is unchanged. Read before state registration and CUDA graph construction.
+    SGLANG_KDA_SNAPSHOT_CAPACITY = EnvInt(0)
     # With SGLANG_OPT_KDA_PENDING_FOLD: schedule the in-verify fold so its ring wait,
     # barriers and state write-back overlap other work (bit-identical); off by default.
     SGLANG_OPT_KDA_PENDING_FOLD_OVERLAP = EnvBool(False)

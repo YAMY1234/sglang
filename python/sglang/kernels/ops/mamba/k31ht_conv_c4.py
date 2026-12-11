@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_HERE, "k31ht_conv_c4.cu")
 _ENTRIES = {55296: ("c4_384", 384), 27648: ("c4_192", 192)}  # entry bytes -> (kernel, threads); each kernel moves 9 x 16 B a thread
-_NAMES = ("c4_384", "c4_384_mut", "c4_192", "c4_192_mut")
+_NAMES = ("c4_384", "c4_384_mut", "c4_192", "c4_192_mut", "c4_384_map", "c4_192_map", "c4_384_publish", "c4_192_publish")
 _ST = {"fns": None, "failed": None, "said": set(), "wrapped": {}}
 _CNT = {"eng": 0, "dec": 0, "cap_eng": 0, "cap_dec": 0, "by_reason": {}, "n": 0, "keys": set()}
 _EVERY = int(os.environ.get("K31HT_CONV_C4_STATS_EVERY", "2000") or 2000)
@@ -113,7 +113,7 @@ def _rows(src_idx, steps):  # = mamba_state_scatter_triton._prepare_src_rows (it
     return src_idx.to(torch.int32).contiguous()
 
 
-def c4_try(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None):
+def c4_try(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None, *, dst_state_map=None, commit_read_map=None, logical_state_indices=None):
     """True when the CUDA copy ran (dst written as the original would); False -> the caller runs the original."""
     n = int(step_indices_raw.shape[0]) if step_indices_raw.ndim >= 1 else -1
     nl = int(dst.shape[0]) if dst.ndim >= 1 else -1
@@ -142,21 +142,32 @@ def c4_try(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None):
         return _decline("index", mode, n, nl)
     if not (0 < n < 2 ** 31 and 0 < nl < 65536):
         return _decline("grid", mode, n, nl)
+    if any(t is not None and (t.dtype != torch.int64 or t.ndim != 1 or not t.is_contiguous() or t.device != dst.device)
+           for t in (dst_state_map, commit_read_map)):
+        return _decline("state_map", mode, n, nl)
     if _ST["fns"] is None and _ST["failed"] is None and mode == "cap":
         return _decline("capture_first", mode, n, nl)  # the cubin loads on an eager call only
     fns = _load()
     if fns is None:
         return _decline("load", mode, n, nl)
     name, nt = _ENTRIES[entry]
+    if dst_state_map is not None:
+        name += "_map"
+    elif logical_state_indices is not None and commit_read_map is not None:
+        name += "_publish"
     from cuda.bindings import driver as cu
     di = dst_indices_raw.to(torch.int32).contiguous()
     st = step_indices_raw.to(torch.int32).contiguous()
     si = _rows(src_indices_raw, st)
+    li = None if logical_state_indices is None else logical_state_indices.to(torch.int32).contiguous()
     v = 8  # BF16 per 16 B
     args = [ctypes.c_void_p(src.data_ptr()), ctypes.c_void_p(dst.data_ptr()), ctypes.c_void_p(di.data_ptr()), ctypes.c_void_p(st.data_ptr()),
             ctypes.c_void_p(si.data_ptr()), ctypes.c_longlong(src.stride(0) // v), ctypes.c_longlong(src.stride(1) // v),
             ctypes.c_longlong(src.stride(2) // v), ctypes.c_longlong(dst.stride(0) // v), ctypes.c_longlong(dst.stride(1) // v),
-            ctypes.c_int(src.shape[1]), ctypes.c_int(src.shape[2]), ctypes.c_int(dst.shape[1])]
+            ctypes.c_int(src.shape[1]), ctypes.c_int(src.shape[2]), ctypes.c_int(dst.shape[1]),
+            ctypes.c_void_p(dst_state_map.data_ptr() if dst_state_map is not None else 0),
+            ctypes.c_void_p(commit_read_map.data_ptr() if commit_read_map is not None else 0),
+            ctypes.c_void_p(li.data_ptr() if li is not None else 0)]
     pp = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     _chk(cu.cuLaunchKernel(fns[name], n, nl, 1, nt, 1, 1, 0, torch.cuda.current_stream(dst.device).cuda_stream, ctypes.addressof(pp), 0))  # params copied at launch
     _count(True, mode, n, nl)
@@ -171,11 +182,15 @@ def wrap(orig):
     if w is not None:
         return w
 
-    def k31ht_conv_c4_commit(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None):
+    def k31ht_conv_c4_commit(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None, *, dst_state_map=None, commit_read_map=None, logical_state_indices=None):
         if enabled() and step_indices_raw.shape[0] != 0 and dst.numel() != 0:
-            if c4_try(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw):
+            if c4_try(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw,
+                      dst_state_map=dst_state_map, commit_read_map=commit_read_map,
+                      logical_state_indices=logical_state_indices):
                 return None
-        return orig(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
+        return orig(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw,
+                    dst_state_map=dst_state_map, commit_read_map=commit_read_map,
+                    logical_state_indices=logical_state_indices)
 
     _ST["wrapped"][id(orig)] = k31ht_conv_c4_commit
     return k31ht_conv_c4_commit

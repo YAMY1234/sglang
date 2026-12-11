@@ -432,6 +432,12 @@ def _fused_conv_window_scatter_with_mask_kernel(
     src_step_size,
     dst_req_size,
     BLOCK_SIZE: tl.constexpr,
+    dst_state_map=None,
+    commit_read_map=None,
+    HAS_DST_MAP: tl.constexpr = False,
+    COMMIT_READ_MAP: tl.constexpr = False,
+    logical_state_indices=None,
+    HAS_LOGICAL_INDICES: tl.constexpr = False,
 ):
     """Scatter accepted conv windows from the deduplicated sliding-window source.
 
@@ -451,7 +457,12 @@ def _fused_conv_window_scatter_with_mask_kernel(
     if step_idx < 0:
         return
 
-    dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
+    logical_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
+    dst_idx = logical_idx
+    if HAS_DST_MAP:
+        if logical_idx < 0:
+            return
+        dst_idx = tl.load(dst_state_map + logical_idx).to(tl.int64)
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
     if not (
@@ -482,6 +493,14 @@ def _fused_conv_window_scatter_with_mask_kernel(
 
     data = tl.load(src_ptr + src_off, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_off, data, mask=mask)
+    if COMMIT_READ_MAP:
+        if pid_layer == 0 and pid_block == 0:
+            if HAS_LOGICAL_INDICES:
+                logical_idx = tl.load(logical_state_indices + pid_req).to(tl.int64)
+            if logical_idx > 0:
+                # The next native forward is stream-ordered after this whole grid;
+                # rebinding here adds no kernel, wait, or persistent-state copy.
+                tl.store(commit_read_map + logical_idx, dst_idx)
 
 
 def fused_conv_window_scatter_with_mask(
@@ -490,6 +509,10 @@ def fused_conv_window_scatter_with_mask(
     dst_indices_raw: torch.Tensor,  # [total_requests]
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
+    *,
+    dst_state_map: torch.Tensor | None = None,
+    commit_read_map: torch.Tensor | None = None,
+    logical_state_indices: torch.Tensor | None = None,
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
@@ -499,6 +522,12 @@ def fused_conv_window_scatter_with_mask(
     ``(dim, win)`` elements through the view's strides instead of flat-copying.
     ``dst`` (the real conv-state pool) is the usual contiguous
     ``[layers, cache, dim, K-1]``.
+
+    With ``dst_state_map``, destination indices name logical slots. The accepted
+    copy writes the mapped physical slot and can rebind the persistent read map
+    in this same launch after the preceding ReplaySSM fold.
+    A precomputed physical destination vector uses ``logical_state_indices``
+    only for that publication, avoiding a per-block destination-map gather.
     """
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
@@ -564,6 +593,12 @@ def fused_conv_window_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        dst_state_map=dst_state_map,
+        commit_read_map=commit_read_map,
+        HAS_DST_MAP=dst_state_map is not None,
+        COMMIT_READ_MAP=commit_read_map is not None,
+        logical_state_indices=logical_state_indices,
+        HAS_LOGICAL_INDICES=logical_state_indices is not None,
     )
 
 

@@ -82,7 +82,8 @@ def fused_kda_conv_gating_verify_kernel(
     softplus_beta,
     softplus_threshold,
     h0_source,  # [slots, HV, V, K] fp32 ssm states
-    h0_indices,  # [B]
+    h0_indices,  # [B], physical temporal state
+    ring_state_indices,  # [B], native logical ring slot
     inter_states,  # [lines, cache_steps, HV, V, K] fp32
     o,  # [seq_len, HV, V]
     scale,
@@ -124,6 +125,7 @@ def fused_kda_conv_gating_verify_kernel(
     stride_beta_slot: tl.constexpr = 0,
     MAX_CACHE_LEN: tl.constexpr = 0,
     CACHE_RING: tl.constexpr = False,
+    SEPARATE_RING_INDICES: tl.constexpr = False,
 ):
     # PDL: overlap prologue with the tail of the producer qkv-projection GEMM;
     # every global load (conv_state_indices, mixed_qkv, weights) happens after
@@ -340,6 +342,8 @@ def fused_kda_conv_gating_verify_kernel(
         if CACHE_RING:
             if h0_idx >= 0 and t < MAX_CACHE_LEN:
                 ring_slot = h0_idx.to(tl.int64)
+                if SEPARATE_RING_INDICES:
+                    ring_slot = tl.load(ring_state_indices + i_n).to(tl.int64)
                 tl.store(
                     replayssm_rawv
                     + ring_slot * stride_rawv_slot
@@ -455,6 +459,7 @@ def fused_kda_conv_gating_verify(
     replayssm_rawk: Optional[torch.Tensor] = None,
     replayssm_g: Optional[torch.Tensor] = None,
     replayssm_beta: Optional[torch.Tensor] = None,
+    ring_state_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Chain-verify fast path. Returns ``o`` of shape [1, seq_len, HV, V],
     matching the unfused ``target_verify`` output layout."""
@@ -580,6 +585,9 @@ def fused_kda_conv_gating_verify(
         softplus_threshold=softplus_threshold,
         h0_source=ssm_states,
         h0_indices=cache_indices,
+        ring_state_indices=(
+            cache_indices if ring_state_indices is None else ring_state_indices
+        ),
         inter_states=(
             intermediate_states_buffer
             if intermediate_states_buffer is not None
@@ -622,6 +630,7 @@ def fused_kda_conv_gating_verify(
         stride_beta_slot=stride_beta_slot,
         MAX_CACHE_LEN=max_cache_len,
         CACHE_RING=cache_ring,
+        SEPARATE_RING_INDICES=ring_state_indices is not None,
         # num_warps=1 matches the reference kernels' reduction order exactly;
         # higher values must be re-validated for bit-exactness before use.
         num_warps=num_warps,

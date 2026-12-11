@@ -505,6 +505,7 @@ class ReqToTokenPool:
 
 class MambaPool:
     host_capacity_tokens: Optional[int] = None
+    snapshot_pool = None
 
     # Axis of each two-dimensional conv state that represents the sliding window.
     # Upstream states use (dim, K-1); subclasses may preserve another layout.
@@ -701,6 +702,7 @@ class MambaPool:
         linear_replayssm_cache_len: int = 16,
         envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
+        persistent_state_capacity: int = 0,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -713,6 +715,21 @@ class MambaPool:
         self.mamba_layer_ids = list(mamba_layer_ids)
 
         self.size = size
+        if persistent_state_capacity < 0:
+            raise ValueError("persistent_state_capacity must be nonnegative")
+        if persistent_state_capacity and (
+            not cache_params.is_kda
+            or not enable_linear_replayssm_spec
+            or enable_linear_replayssm
+            or envelope_layout
+            or envs.SGLANG_OPT_KDA_PENDING_FOLD.get()
+        ):
+            raise ValueError(
+                "KDA snapshots need dense KDA ReplaySSM speculative state, "
+                "without decode ReplaySSM or pending fold"
+            )
+        self.persistent_state_capacity = persistent_state_capacity
+        persistent_size = size + persistent_state_capacity
         self.device = device
         self.debug_memory_pool = envs.SGLANG_DEBUG_MEMORY_POOL.get()
         self.enable_linear_replayssm = enable_linear_replayssm
@@ -772,7 +789,7 @@ class MambaPool:
             else:
                 conv_state = [
                     torch.zeros(
-                        size=(num_mamba_layers, size + 1) + conv_shape,
+                        size=(num_mamba_layers, persistent_size + 1) + conv_shape,
                         dtype=conv_dtype,
                         device=device,
                     )
@@ -798,7 +815,7 @@ class MambaPool:
                     conv_state = _init_amx_conv_state(conv_state)
 
                 temporal_state = torch.zeros(
-                    size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                    size=(num_mamba_layers, persistent_size + 1) + temporal_state_shape,
                     dtype=ssm_dtype,
                     device=device,
                 )
@@ -1444,6 +1461,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
     """A memory pool that maps a request to its token locations."""
 
     mamba_pool_cls = MambaPool
+    snapshot_pool = None
+    mamba_snapshot_pool = None
     # (src, dst, mamba layer ids not yet copied) of a per-layer COW in flight; class-level
     # defaults because subclasses (the PD decode pool) skip this __init__.
     _pending_cow = None
@@ -1534,6 +1553,20 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
     ):
+        persistent_state_capacity = envs.SGLANG_KDA_SNAPSHOT_CAPACITY.get()
+        if persistent_state_capacity:
+            from sglang.srt.runtime_context import get_memory
+            from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+
+            memory = get_memory()
+            if not memory.disable_radix_cache or memory.enable_hierarchical_cache:
+                raise ValueError("KDA snapshot exchange needs radix and HiCache disabled")
+            if megakernel_enabled():
+                raise ValueError("KDA snapshot exchange does not support NVIDIA megakernel")
+        if persistent_state_capacity and (
+            enable_mamba_extra_buffer or short_conv_layer_ids or ngram_context_len
+        ):
+            raise ValueError("KDA snapshot exchange does not support extra slot states")
         self.mamba_pool = self.mamba_pool_cls(
             size=mamba_size,
             spec_state_size=mamba_spec_state_size,
@@ -1547,6 +1580,11 @@ class HybridReqToTokenPool(ReqToTokenPool):
             linear_replayssm_cache_len=linear_replayssm_cache_len,
             envelope_layout=mamba_envelope_layout,
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
+            **(
+                {"persistent_state_capacity": persistent_state_capacity}
+                if persistent_state_capacity
+                else {}
+            ),
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,
@@ -1620,6 +1658,27 @@ class HybridReqToTokenPool(ReqToTokenPool):
                     device=self.device,
                 )
             )
+        self.snapshot_pool = self.mamba_snapshot_pool = None
+        if persistent_state_capacity:
+            self.enable_snapshot_pool(persistent_state_capacity)
+
+    def enable_snapshot_pool(self, capacity: int):
+        """Bind the capacity allocated at boot, before registration/graphs.
+
+        Set SGLANG_KDA_SNAPSHOT_CAPACITY on decode workers before construction;
+        this method never replaces a tensor whose pointer may be registered.
+        """
+        if capacity <= 0 or capacity != self.mamba_pool.persistent_state_capacity:
+            raise ValueError("snapshot capacity must match the boot allocation")
+        if self.mamba_ckpt_pool is not None:
+            raise ValueError("KDA snapshot exchange does not support int8 checkpoints")
+        if self.snapshot_pool is None:
+            from sglang.srt.mem_cache.mamba_snapshot_pool import MambaSnapshotPool
+
+            bridge = MambaSnapshotPool(self.mamba_pool, capacity)
+            self.snapshot_pool = self.mamba_snapshot_pool = bridge
+            self.mamba_pool.snapshot_pool = bridge
+        return self.snapshot_pool
 
     def clone_with_new_mamba(
         self,
@@ -1734,7 +1793,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
     def mamba_v2p_table(self) -> Optional[torch.Tensor]:
         """The mamba virtual->physical slot table, or None when the ids this
         pool hands out are already physical."""
-        return None
+        bridge = getattr(self, "snapshot_pool", None)
+        return bridge.read_map if bridge is not None else None
 
     @property
     def mamba_translate_is_fusable(self) -> bool:
@@ -1758,7 +1818,17 @@ class HybridReqToTokenPool(ReqToTokenPool):
         unified memory pool, where mamba slot ids are virtual. Callers translate
         before calling the pool's physical-id state ops (copy_from / clear_slots
         / get_cpu_copy / load_cpu_copy)."""
+        bridge = getattr(self, "snapshot_pool", None)
+        if bridge is not None:
+            return bridge.read_map[mamba_indices]
         return mamba_indices
+
+    def translate_mamba_write_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
+        """Commit destinations; ring indices remain native logical IDs."""
+        bridge = getattr(self, "snapshot_pool", None)
+        if bridge is not None:
+            return bridge.write_map[mamba_indices]
+        return self.translate_mamba_indices(mamba_indices)
 
     def mamba2_layer_index(self, layer_id: int) -> int:
         """Pool-side index of ``layer_id``'s state, gated on its HiCache transfer.
@@ -1956,6 +2026,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
     def free_mamba_cache(
         self, req: Req, mamba_ping_pong_track_buffer_to_keep: Optional[int] = None
     ):
+        if self.snapshot_pool is not None:
+            self.snapshot_pool.before_free(req)
         mamba_index = req.kv.mamba_pool_idx
         assert mamba_index is not None, "double free? mamba_index is None"
         self.mamba_allocator.free(mamba_index.unsqueeze(0))
@@ -1992,6 +2064,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     def clear(self):
         logger.info("Reset HybridReqToTokenPool")
+        if self.snapshot_pool is not None:
+            self.snapshot_pool.before_reset()
         super().clear()
         self.mamba_allocator.clear()
         self.short_conv_pool.clear()

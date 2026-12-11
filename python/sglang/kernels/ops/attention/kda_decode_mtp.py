@@ -159,6 +159,7 @@ def kda_decode_mtp_kernel(
     smem_qk_layout: cute.Layout,
     smem_state_layout: cute.Layout,
     ssm_state_indices: cute.Tensor,
+    ring_state_indices: cute.Tensor,
     cu_seqlens: cute.Tensor,
     scale: cutlass.Constexpr[float],
     NUM_SPEC: cutlass.Constexpr[int],
@@ -166,6 +167,7 @@ def kda_decode_mtp_kernel(
     P2_LANES_K: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     CACHE_RING: cutlass.Constexpr[bool],
+    SEPARATE_RING_INDICES: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
 ):
@@ -282,6 +284,9 @@ def kda_decode_mtp_kernel(
 
     # int64: `slot * stride` overflows int32 on envelope-strided pools.
     slot = cutlass.Int64(slot)
+    ring_slot = slot
+    if cutlass.const_expr(SEPARATE_RING_INDICES):
+        ring_slot = cutlass.Int64(ring_state_indices[i_n])
 
     # q/k/g each run on P1_JOB_WARPS warps split by token parity and the v-conv
     # takes the rest. Each token's conv is an independent window over globals,
@@ -469,7 +474,7 @@ def kda_decode_mtp_kernel(
                     if cutlass.const_expr(CACHE_RING):
                         for i in range(VEC_SIZE):
                             k_idx = i * WARP_SIZE + in_warp_tid
-                            ring_rawk[slot, i_hv, i_t, k_idx] = cutlass.BFloat16(r_k[i])
+                            ring_rawk[ring_slot, i_hv, i_t, k_idx] = cutlass.BFloat16(r_k[i])
                     sum_k = 0.0
                     for i in range(VEC_SIZE):
                         sum_k += r_k[i] * r_k[i]
@@ -496,7 +501,7 @@ def kda_decode_mtp_kernel(
                             + cute.math.exp(-r_b_raw, fastmath=True)
                         )
                         if cutlass.const_expr(CACHE_RING):
-                            ring_beta[slot, i_hv, i_t] = sBeta[i_t]
+                            ring_beta[ring_slot, i_hv, i_t] = sBeta[i_t]
                 else:
                     # Issue the independent channel loads before any ring store.
                     # Gate warps do not otherwise use r_q in this phase.
@@ -522,7 +527,7 @@ def kda_decode_mtp_kernel(
                             qk_j % 4,
                         ] = cute.math.exp(r_gk, fastmath=True)
                         if cutlass.const_expr(CACHE_RING):
-                            ring_g[slot, i_hv, i_t, k_idx] = r_gk
+                            ring_g[ring_slot, i_hv, i_t, k_idx] = r_gk
                 if p1_job == 0:
                     for i in range(VEC_SIZE):
                         k_idx = i * 32 + in_warp_tid
@@ -610,7 +615,7 @@ def kda_decode_mtp_kernel(
                         cutlass.Float32(1.0) + cute.math.exp(-gate_raw, fastmath=True)
                     )
                 if cutlass.const_expr(CACHE_RING):
-                    ring_rawv[slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
+                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
                 for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
                     intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
                         cutlass.BFloat16(_win[_t + 1 + _w])
@@ -807,6 +812,7 @@ def _run_kda_decode_mtp_dspark(
     intermediate_conv_k: cute.Tensor,
     intermediate_conv_v: cute.Tensor,
     ssm_state_indices: cute.Tensor,
+    ring_state_indices: cute.Tensor,
     cu_seqlens: cute.Tensor,
     ring_rawv: cute.Tensor,
     ring_rawk: cute.Tensor,
@@ -821,6 +827,7 @@ def _run_kda_decode_mtp_dspark(
     BLOCK_THREADS: cutlass.Constexpr[int],
     lower_bound: cutlass.Constexpr[float],
     CACHE_RING: cutlass.Constexpr[bool],
+    SEPARATE_RING_INDICES: cutlass.Constexpr[bool],
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
     stream: cuda.CUstream,
@@ -903,6 +910,7 @@ def _run_kda_decode_mtp_dspark(
         smem_qk_layout,
         smem_state_layout,
         ssm_state_indices,
+        ring_state_indices,
         cu_seqlens,
         scale,
         NUM_SPEC,
@@ -910,6 +918,7 @@ def _run_kda_decode_mtp_dspark(
         p2_lanes,
         lower_bound,
         CACHE_RING,
+        SEPARATE_RING_INDICES,
         APPLY_ONORM,
         onorm_eps,
     ).launch(
@@ -1015,6 +1024,7 @@ def fused_kda_decode_mtp_dspark(
     cu_seqlens,
     lower_bound,
     scale=None,
+    ring_state_indices=None,
     replayssm_rawv=None,
     replayssm_rawk=None,
     replayssm_g=None,
@@ -1127,6 +1137,9 @@ def fused_kda_decode_mtp_dspark(
             raise ValueError(f"expected output-norm weight shape {(TILE_K,)}")
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
+    separate_ring_indices = ring_state_indices is not None
+    if ring_state_indices is None:
+        ring_state_indices = ssm_state_indices
     block_threads = _block_threads(H=H, N=N)
     out = torch.empty_like(x_v)
     args = (
@@ -1151,6 +1164,7 @@ def fused_kda_decode_mtp_dspark(
         intermediate_conv_k,
         intermediate_conv_v,
         ssm_state_indices,
+        ring_state_indices,
         cu_seqlens,
         # ReplaySSM rings; same placeholder trick when CACHE_RING is off.
         replayssm_rawv if cache_ring else intermediate_conv_q,
@@ -1168,6 +1182,7 @@ def fused_kda_decode_mtp_dspark(
         num_spec,
         block_threads,
         cache_ring,
+        separate_ring_indices,
         apply_onorm,
         float(onorm_eps) if apply_onorm else 0.0,
         float(scale),
@@ -1191,6 +1206,7 @@ def fused_kda_decode_mtp_dspark(
             BLOCK_THREADS=block_threads,
             lower_bound=float(lower_bound),
             CACHE_RING=cache_ring,
+            SEPARATE_RING_INDICES=separate_ring_indices,
             APPLY_ONORM=apply_onorm,
             onorm_eps=float(onorm_eps) if apply_onorm else 0.0,
             stream=stream,

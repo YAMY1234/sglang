@@ -1309,11 +1309,23 @@ def commit_mamba_states_after_verify(
             accept_index[req_idx, (accept_lens - 1).to(torch.int64)]
             - accept_indices_offset
         )
+        snapshot_pool = getattr(req_pool, "snapshot_pool", None)
+        snapshot_kwargs = {}
+        if snapshot_pool is not None:
+            logical_indices = state_batch_indices
+            state_batch_indices = req_pool.translate_mamba_indices(logical_indices)
+            snapshot_kwargs = dict(
+                dst_state_map=snapshot_pool.write_map,
+                commit_read_map=snapshot_pool.read_map,
+                ring_state_batch_indices=logical_indices,
+            )
         # extra_buffer: the interval-crossing step whose state must snapshot into
         # the track ping-pong slot (mirrors the regular commit's
         # mamba_steps_to_track); commit_kda_replayssm_spec folds it in one pass, so
         # `temporal` stays current and no device-side force-flush is needed.
         mamba_track_indices = batch.mamba_track_indices
+        if snapshot_pool is not None and mamba_track_indices is not None:
+            mamba_track_indices = req_pool.translate_mamba_indices(mamba_track_indices)
         mamba_steps_to_track = None
         if mamba_track_indices is not None:
             ti = mamba_track_grid(batch.tree_cache.page_size)
@@ -1338,7 +1350,10 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             pending=mamba_pool.kda_fold_pending,
+            **snapshot_kwargs,
         )
+        if snapshot_pool is not None:
+            snapshot_pool.complete_commit(batch.reqs)
         return
 
     attn_backend = model_runner.attn_backend

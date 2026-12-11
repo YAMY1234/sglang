@@ -8,7 +8,9 @@
 // partial sum equals the stock one), delta, rank-1 update; explicit .rn arithmetic (no contraction), as the stock SASS.
 // Index arrays: flags bit 0 = state indices int64 (else int32), bit 1 = accept lens int64, bit 2 = separate ring indices present
 // (negative = padding row, skipped), bit 3 = ring indices int64, bit 4 = track indices int32 (else int64), bit 5 = track steps int32
-// (else int64). Every index array is contiguous (the host wrapper checks). n_commit > 8 traps (the wrapper engages only at
+// (else int64), bit 7 = destination indices int64. Separate _dst / _map symbols
+// select per-batch destinations / a destination table indexed by logical ring slot.
+// Every index array is contiguous (the host wrapper checks). n_commit > 8 traps (the wrapper engages only at
 // max_cache_len 8 or 16; L only addresses the ring).
 // wkda f6x (11-23): + f6w8b / f6p4b (W8 / P4 with __launch_bounds__(256, 2)) and f6x8 (two items a 256-thread block, every warp one V-tile
 // of each item, foldk6_x2); knobs K31HT_KDA_FOLD=f6w8b | f6p4b | f6x8. Natural / f6w8 / f6p4 kernels unchanged.
@@ -41,9 +43,9 @@ __device__ __forceinline__ long long ld_index(u64 p, long long i, bool is64) {
 // its own records / stages at shared offset h * (records + W stages)). The half's records barrier is a per-half named barrier (unaligned
 // barrier.sync, id 1 + h, 32 W threads): the two halves run different ids, and a null / padding half returns before it. Natural forms: PAIR
 // false, every expression as before.
-template <int W, bool TRACK, bool MUT, bool PAIR = false>
+template <int W, bool TRACK, bool MUT, bool PAIR = false, int DST = 0>
 __device__ __forceinline__ void foldk6_body(
-    u64 p_h0, u64 p_rawv, u64 p_rawk, u64 p_gk, u64 p_beta, u64 p_idx, u64 p_acc, u64 p_tidx, u64 p_tstep, u64 p_ring,
+    u64 p_h0, u64 p_rawv, u64 p_rawk, u64 p_gk, u64 p_beta, u64 p_idx, u64 p_acc, u64 p_tidx, u64 p_tstep, u64 p_ring, u64 p_dst,
     long long s_state_slot, long long s_rawv_slot, long long s_rawk_slot, long long s_gk_slot, long long s_beta_slot,
     long long s_state_layer, long long s_rawv_layer, long long s_rawk_layer, long long s_gk_layer, long long s_beta_layer,
     long long HV, long long H, long long L, long long null_id, long long flags) {
@@ -78,6 +80,9 @@ __device__ __forceinline__ void foldk6_body(
     ring_idx = ld_index(p_ring, i_n, (flags & 8) != 0);
     if (ring_idx < 0) return;  // padding row (stock SEPARATE_RING_INDEX)
   }
+  const long long dst_row = DST == 2 ? ring_idx : i_n;
+  const long long dst_idx = DST ? ld_index(p_dst, dst_row, (flags & 128) != 0) : state_idx;
+  if (dst_idx <= null_id) return;
   const int n_commit = (int)ld_index(p_acc, i_n, (flags & 2) != 0);
   if (n_commit <= 0) return;
   if (n_commit > MAXT) __trap();
@@ -229,7 +234,7 @@ __device__ __forceinline__ void foldk6_body(
         }
       }
     }
-    float* gtile = gbase + (long long)tile * BV * K;
+    float* gtile = h0 + dst_idx * s_state_slot + i_hv * V * K + (long long)tile * BV * K;
 #pragma unroll
     for (int j = 0; j < CPL; j++)
 #pragma unroll
@@ -245,9 +250,9 @@ __device__ __forceinline__ void foldk6_body(
 // zero-commit row is skipped; those values are block-uniform, so every thread reaches the one __syncthreads (the block returns before it only
 // when both items are skipped, also block-uniform). Per column: the same body, bytes and arithmetic order as foldk6_body.
 // XMUT (unit / probe only, must FAIL): item B computes with item A's records.
-template <int W, bool TRACK, bool XMUT>
+template <int W, bool TRACK, bool XMUT, int DST = 0>
 __device__ __forceinline__ void foldk6_x2(
-    u64 p_h0, u64 p_rawv, u64 p_rawk, u64 p_gk, u64 p_beta, u64 p_idx, u64 p_acc, u64 p_tidx, u64 p_tstep, u64 p_ring,
+    u64 p_h0, u64 p_rawv, u64 p_rawk, u64 p_gk, u64 p_beta, u64 p_idx, u64 p_acc, u64 p_tidx, u64 p_tstep, u64 p_ring, u64 p_dst,
     long long s_state_slot, long long s_rawv_slot, long long s_rawk_slot, long long s_gk_slot, long long s_beta_slot,
     long long s_state_layer, long long s_rawv_layer, long long s_rawk_layer, long long s_gk_layer, long long s_beta_layer,
     long long HV, long long H, long long L, long long null_id, long long flags, long long nb) {
@@ -268,11 +273,11 @@ __device__ __forceinline__ void foldk6_x2(
   const bf16_t* rawk = reinterpret_cast<const bf16_t*>(p_rawk) + i_layer * s_rawk_layer;
   const float* gk = reinterpret_cast<const float*>(p_gk) + i_layer * s_gk_layer;
   const float* beta = reinterpret_cast<const float*>(p_beta) + i_layer * s_beta_layer;
-  long long sidx[NI], ridx[NI], tidx[NI], tstp[NI];
+  long long sidx[NI], didx[NI], ridx[NI], tidx[NI], tstp[NI];
   int ncm[NI];
 #pragma unroll
   for (int ii = 0; ii < NI; ii++) {
-    ncm[ii] = 0; sidx[ii] = 0; ridx[ii] = 0; tidx[ii] = null_id; tstp[ii] = -1;
+    ncm[ii] = 0; sidx[ii] = 0; didx[ii] = 0; ridx[ii] = 0; tidx[ii] = null_id; tstp[ii] = -1;
     const long long i_n = NI * (long long)blockIdx.x + ii;
     if (i_n >= nb) continue;  // padding item (request count not a multiple of NI)
     const long long s = ld_index(p_idx, i_n, (flags & 1) != 0);
@@ -282,10 +287,13 @@ __device__ __forceinline__ void foldk6_x2(
       rg = ld_index(p_ring, i_n, (flags & 8) != 0);
       if (rg < 0) continue;  // padding row (stock SEPARATE_RING_INDEX)
     }
+    const long long dst_row = DST == 2 ? rg : i_n;
+    const long long d = DST ? ld_index(p_dst, dst_row, (flags & 128) != 0) : s;
+    if (d <= null_id) continue;
     const int n = (int)ld_index(p_acc, i_n, (flags & 2) != 0);
     if (n <= 0) continue;
     if (n > MAXT) __trap();
-    sidx[ii] = s; ridx[ii] = rg; ncm[ii] = n;
+    sidx[ii] = s; didx[ii] = d; ridx[ii] = rg; ncm[ii] = n;
     if (TRACK) {
       tidx[ii] = ld_index(p_tidx, i_n, (flags & 16) == 0);
       tstp[ii] = (int)ld_index(p_tstep, i_n, (flags & 32) == 0);
@@ -446,7 +454,7 @@ __device__ __forceinline__ void foldk6_x2(
           }
         }
       }
-      float* gtile = gbase + (long long)tile * BV * K;
+      float* gtile = h0 + didx[ii] * s_state_slot + i_hv * V * K + (long long)tile * BV * K;
 #pragma unroll
       for (int j = 0; j < CPL; j++)
 #pragma unroll
@@ -456,10 +464,10 @@ __device__ __forceinline__ void foldk6_x2(
   }
 }
 
-#define FK_ARGS u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8, u64 a9, long long b0, long long b1, long long b2, \
+#define FK_ARGS u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8, u64 a9, u64 a10, long long b0, long long b1, long long b2, \
   long long b3, long long b4, long long b5, long long b6, long long b7, long long b8, long long b9, long long HV, long long H, long long L, long long nid, \
   long long flags
-#define FK_PASS a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, HV, H, L, nid, flags
+#define FK_PASS a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, HV, H, L, nid, flags
 #define FK6_INST(NAME, W, T) extern "C" __global__ void __launch_bounds__(32 * W) NAME(FK_ARGS) { foldk6_body<W, T, false>(FK_PASS); }
 FK6_INST(kda_fold_f6_w2_t0, 2, false)
 FK6_INST(kda_fold_f6_w2_t1, 2, true)
@@ -487,3 +495,44 @@ FK6X_INST(kda_fold_f6_x8_t0, 8, false, false)  // two items a 256-thread block, 
 FK6X_INST(kda_fold_f6_x8_t1, 8, true, false)
 FK6X_INST(kda_fold_f6_x8m_t0, 8, false, true)  // must-fail mutant (unit / probe only): item B folds with item A's records
 FK6X_INST(kda_fold_f6_x8m_t1, 8, true, true)
+
+// Separate symbols keep the original in-place body free of destination loads.
+#define FK6_DST(NAME, W, T) \
+  extern "C" __global__ void __launch_bounds__(32 * W) NAME##_dst(FK_ARGS) { foldk6_body<W, T, false, false, 1>(FK_PASS); } \
+  extern "C" __global__ void __launch_bounds__(32 * W) NAME##_map(FK_ARGS) { foldk6_body<W, T, false, false, 2>(FK_PASS); }
+#define FK6P_DST(NAME, W, T) \
+  extern "C" __global__ void __launch_bounds__(64 * W) NAME##_dst(FK_ARGS, long long nb) { \
+    if (2LL * (long long)blockIdx.x + (long long)(threadIdx.x / (32 * W)) >= nb) return; \
+    foldk6_body<W, T, false, true, 1>(FK_PASS); } \
+  extern "C" __global__ void __launch_bounds__(64 * W) NAME##_map(FK_ARGS, long long nb) { \
+    if (2LL * (long long)blockIdx.x + (long long)(threadIdx.x / (32 * W)) >= nb) return; \
+    foldk6_body<W, T, false, true, 2>(FK_PASS); }
+#define FK6B_DST(NAME, W, T) \
+  extern "C" __global__ void __launch_bounds__(32 * W, 2) NAME##_dst(FK_ARGS) { foldk6_body<W, T, false, false, 1>(FK_PASS); } \
+  extern "C" __global__ void __launch_bounds__(32 * W, 2) NAME##_map(FK_ARGS) { foldk6_body<W, T, false, false, 2>(FK_PASS); }
+#define FK6PB_DST(NAME, W, T) \
+  extern "C" __global__ void __launch_bounds__(64 * W, 2) NAME##_dst(FK_ARGS, long long nb) { \
+    if (2LL * (long long)blockIdx.x + (long long)(threadIdx.x / (32 * W)) >= nb) return; \
+    foldk6_body<W, T, false, true, 1>(FK_PASS); } \
+  extern "C" __global__ void __launch_bounds__(64 * W, 2) NAME##_map(FK_ARGS, long long nb) { \
+    if (2LL * (long long)blockIdx.x + (long long)(threadIdx.x / (32 * W)) >= nb) return; \
+    foldk6_body<W, T, false, true, 2>(FK_PASS); }
+#define FK6X_DST(NAME, W, T, XM) \
+  extern "C" __global__ void __launch_bounds__(32 * W, 2) NAME##_dst(FK_ARGS, long long nb) { foldk6_x2<W, T, XM, 1>(FK_PASS, nb); } \
+  extern "C" __global__ void __launch_bounds__(32 * W, 2) NAME##_map(FK_ARGS, long long nb) { foldk6_x2<W, T, XM, 2>(FK_PASS, nb); }
+FK6_DST(kda_fold_f6_w2_t0, 2, false)
+FK6_DST(kda_fold_f6_w2_t1, 2, true)
+FK6_DST(kda_fold_f6_w4_t0, 4, false)
+FK6_DST(kda_fold_f6_w4_t1, 4, true)
+FK6_DST(kda_fold_f6_w8_t0, 8, false)
+FK6_DST(kda_fold_f6_w8_t1, 8, true)
+FK6P_DST(kda_fold_f6_p4_t0, 4, false)
+FK6P_DST(kda_fold_f6_p4_t1, 4, true)
+FK6B_DST(kda_fold_f6_w8b_t0, 8, false)
+FK6B_DST(kda_fold_f6_w8b_t1, 8, true)
+FK6PB_DST(kda_fold_f6_p4b_t0, 4, false)
+FK6PB_DST(kda_fold_f6_p4b_t1, 4, true)
+FK6X_DST(kda_fold_f6_x8_t0, 8, false, false)
+FK6X_DST(kda_fold_f6_x8_t1, 8, true, false)
+FK6X_DST(kda_fold_f6_x8m_t0, 8, false, true)
+FK6X_DST(kda_fold_f6_x8m_t1, 8, true, true)

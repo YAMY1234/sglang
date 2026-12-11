@@ -100,6 +100,8 @@ class MambaAttnBackendBase(AttentionBackend):
         )
         self.forward_metadata: ForwardMetadata = None
         self.state_indices_list = []
+        self.ring_state_indices_list = None
+        self.write_state_indices_list = None
         # Static (max_bs,) track-dest buffer captured by pointer, refreshed in-place
         # each replay; the captured track-save reads this, not the InputBuffer slot.
         self.mamba_track_indices_buf = None
@@ -188,6 +190,11 @@ class MambaAttnBackendBase(AttentionBackend):
         # padding slot 0 in both the static and the unified pool.
         mamba_cache_indices = self.req_to_token_pool.get_mamba_indices(
             forward_batch.req_pool_indices
+        )
+        mamba_ring_indices = (
+            mamba_cache_indices
+            if getattr(self.req_to_token_pool, "snapshot_pool", None) is not None
+            else None
         )
         mamba_cache_indices = self._translate_mamba_indices(mamba_cache_indices)
         if forward_batch.mamba_track_indices is not None:
@@ -344,6 +351,7 @@ class MambaAttnBackendBase(AttentionBackend):
             logical_num_tokens=logical_num_tokens,
             mamba_track_mask_indices=track_mask_indices,
             mamba_cache_indices=mamba_cache_indices,
+            mamba_ring_indices=mamba_ring_indices,
             # Physical track destinations (None when tracking off); cuda-graph
             # supplies this via the static backend buffer in _replay_metadata.
             mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
@@ -615,7 +623,15 @@ class MambaAttnBackendBase(AttentionBackend):
         draft_token_num = max_num_tokens // max_bs
         # Per-bs static write-cursor / force-flush buffers, captured by pointer +
         # refreshed in-place each replay; sized like state_indices_list. None when off.
+        self.ring_state_indices_list = (
+            [] if getattr(self.req_to_token_pool, "snapshot_pool", None) is not None else None
+        )
         self.replayssm_write_pos_list = [] if self._replayssm_enabled() else None
+        self.write_state_indices_list = (
+            [] if self.ring_state_indices_list is not None
+            and self._fused_state_indices_ok
+            and self.replayssm_write_pos_list is None else None
+        )
         self.replayssm_force_flush_list = [] if self._replayssm_enabled() else None
         # int64 to match DecodeInputBuffers.mamba_track_indices + the track-save
         # kernel's int64 index load. Refreshed in-place by _replay_metadata.
@@ -628,6 +644,18 @@ class MambaAttnBackendBase(AttentionBackend):
                     (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
                 )
             )
+            if self.ring_state_indices_list is not None:
+                self.ring_state_indices_list.append(
+                    torch.full(
+                        (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                    )
+                )
+            if self.write_state_indices_list is not None:
+                self.write_state_indices_list.append(
+                    torch.full(
+                        (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                    )
+                )
             if self.replayssm_write_pos_list is not None:
                 self.replayssm_write_pos_list.append(
                     torch.zeros((i + 1,), dtype=torch.int32, device=self.device)
@@ -707,6 +735,12 @@ class MambaAttnBackendBase(AttentionBackend):
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
+        if self.ring_state_indices_list is not None:
+            self.ring_state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        if self.write_state_indices_list is not None:
+            self.write_state_indices_list[bs - 1][: len(mamba_indices)].copy_(
+                self.req_to_token_pool.translate_mamba_write_indices(mamba_indices)
+            )
         # Captured Mamba kernels read state_indices_list as PHYSICAL ids; translate
         # before copying (no-op for non-unified pool).
         mamba_indices = self._translate_mamba_indices(mamba_indices)
@@ -730,6 +764,14 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_ring_indices=(
+                    self.ring_state_indices_list[bs - 1]
+                    if self.ring_state_indices_list is not None else None
+                ),
+                mamba_write_indices=(
+                    self.write_state_indices_list[bs - 1]
+                    if self.write_state_indices_list is not None else None
+                ),
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
@@ -740,6 +782,14 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_ring_indices=(
+                    self.ring_state_indices_list[bs - 1]
+                    if self.ring_state_indices_list is not None else None
+                ),
+                mamba_write_indices=(
+                    self.write_state_indices_list[bs - 1]
+                    if self.write_state_indices_list is not None else None
+                ),
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
@@ -774,11 +824,27 @@ class MambaAttnBackendBase(AttentionBackend):
                 valid_bs=bs - int(num_padding),
                 total_bs=bs,
                 v2p=self.req_to_token_pool.mamba_v2p_table,
+                out_ring_indices=(
+                    self.ring_state_indices_list[bs - 1]
+                    if self.ring_state_indices_list is not None else None
+                ),
+                out_write_indices=(
+                    self.write_state_indices_list[bs - 1]
+                    if self.write_state_indices_list is not None else None
+                ),
+                write_map=(
+                    self.req_to_token_pool.snapshot_pool.write_map
+                    if self.write_state_indices_list is not None else None
+                ),
             )
         else:
             # Make sure forward metadata is correctly handled for padding reqs
             req_pool_indices[bs - num_padding :] = 0
             mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
+            if self.ring_state_indices_list is not None:
+                ring_indices = self.ring_state_indices_list[bs - 1]
+                ring_indices[: len(mamba_indices)].copy_(mamba_indices)
+                ring_indices[bs - num_padding :].fill_(-1)
             # Translate using the LIVE v2p table BEFORE the padding sentinel below;
             # captured Mamba kernels read state_indices_list as PHYSICAL ids.
             mamba_indices = self._translate_mamba_indices(mamba_indices)
@@ -792,7 +858,9 @@ class MambaAttnBackendBase(AttentionBackend):
                 mamba_indices.detach().cpu(),
                 valid_bs=valid_bs,
                 total_bs=bs,
-                num_state_slots=self.req_to_token_pool.mamba_pool.size + 1,
+                num_state_slots=(
+                    self.req_to_token_pool.mamba_pool.mamba_cache.temporal.shape[1]
+                ),
                 pad_slot_id=self.pad_slot_id,
             )
         # Refresh the static track-dest buffer in-place (translated); the captured
@@ -926,6 +994,14 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_ring_indices=(
+                    self.ring_state_indices_list[bs - 1]
+                    if self.ring_state_indices_list is not None else None
+                ),
+                mamba_write_indices=(
+                    self.write_state_indices_list[bs - 1]
+                    if self.write_state_indices_list is not None else None
+                ),
                 mamba_track_indices=track_buf,
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
@@ -937,6 +1013,14 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_ring_indices=(
+                    self.ring_state_indices_list[bs - 1]
+                    if self.ring_state_indices_list is not None else None
+                ),
+                mamba_write_indices=(
+                    self.write_state_indices_list[bs - 1]
+                    if self.write_state_indices_list is not None else None
+                ),
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
@@ -1562,6 +1646,30 @@ class HybridLinearAttnBackend(AttentionBackend):
                 commit_kda_replayssm_after_verify,
             )
 
+            snapshot_pool = getattr(req_pool, "snapshot_pool", None)
+            snapshot_kwargs = {}
+            if snapshot_pool is not None:
+                logical_indices = (
+                    req_pool.get_mamba_indices(req_pool_indices[:request_number])
+                    if src_indices_raw is not None
+                    else self.linear_attn_backend.forward_metadata.mamba_ring_indices[
+                        :request_number
+                    ]
+                )
+                write_indices = (
+                    self.linear_attn_backend.forward_metadata.mamba_write_indices
+                    if src_indices_raw is None else None
+                )
+                snapshot_kwargs = dict(
+                    commit_read_map=snapshot_pool.read_map,
+                    ring_state_batch_indices=logical_indices,
+                )
+                if write_indices is None:
+                    snapshot_kwargs["dst_state_map"] = snapshot_pool.write_map
+                else:
+                    snapshot_kwargs["dst_state_batch_indices"] = write_indices[
+                        :request_number
+                    ]
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
@@ -1572,6 +1680,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 pending=mamba_pool.kda_fold_pending,
+                **snapshot_kwargs,
             )
             return
 

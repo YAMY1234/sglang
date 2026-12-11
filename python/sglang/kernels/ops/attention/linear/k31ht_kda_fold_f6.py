@@ -67,7 +67,8 @@ def _module(dev):
 
     code = open(_SRC).read()
     stems = ("w2", "w4", "w8", "p4", "w8b", "p4b", "x8", "x8m")
-    names = [f"kda_fold_f6_{st}_t{t}" for st in stems for t in (0, 1)]
+    names = [f"kda_fold_f6_{st}_t{t}{suffix}" for st in stems for t in (0, 1)
+             for suffix in ("", "_dst", "_map")]
     with cp.cuda.Device(dev):
         try:
             mod, backend = cp.RawModule(code=code, options=("-std=c++17",)), "nvrtc"
@@ -80,8 +81,9 @@ def _module(dev):
                 mod.get_function(n)
         for st in stems:
             for t in (0, 1):
-                fn = mod.get_function(f"kda_fold_f6_{st}_t{t}")
-                fn.max_dynamic_shared_size_bytes = _smem(st)
+                for suffix in ("", "_dst", "_map"):
+                    fn = mod.get_function(f"kda_fold_f6_{st}_t{t}{suffix}")
+                    fn.max_dynamic_shared_size_bytes = _smem(st)
     _MODS[dev] = (mod, backend)
     STATS["backend"] = backend
     return _MODS[dev]
@@ -91,7 +93,7 @@ def _int_vec(t):
     return t is not None and t.dim() == 1 and t.dtype in (torch.int32, torch.int64) and (t.numel() <= 1 or t.stride(0) == 1)
 
 
-def _check(st, rv, rk, gk, be, idx, acc, L, H, tidx, tstep, l2norm, ring, bv):
+def _check(st, rv, rk, gk, be, idx, acc, L, H, tidx, tstep, l2norm, ring, bv, dst=None, dst_map=None):
     if not l2norm:
         return "use_qk_l2norm_in_kernel is False"
     if bv != 16:
@@ -131,10 +133,14 @@ def _check(st, rv, rk, gk, be, idx, acc, L, H, tidx, tstep, l2norm, ring, bv):
         return "state indices / accept lens not contiguous int32 / int64 vectors of one length"
     if ring is not None and (not _int_vec(ring) or ring.numel() != idx.numel()):
         return "ring indices"
+    if dst is not None and (not _int_vec(dst) or dst.numel() != idx.numel()):
+        return "destination state indices"
+    if dst_map is not None and not _int_vec(dst_map):
+        return "destination state map"
     if tidx is not None and (not _int_vec(tidx) or not _int_vec(tstep) or tidx.numel() != idx.numel() or tstep.numel() != idx.numel()):
         return "track indices / steps"
     devs = {t.device for t in (st, rv, rk, gk, be, idx, acc) if t is not None}
-    devs |= {t.device for t in (ring, tidx, tstep) if t is not None}
+    devs |= {t.device for t in (ring, tidx, tstep, dst, dst_map) if t is not None}
     if len(devs) != 1 or st.device.type != "cuda":
         return "tensors not on one CUDA device"
     if nl * hv > 65535:
@@ -143,13 +149,14 @@ def _check(st, rv, rk, gk, be, idx, acc, L, H, tidx, tstep, l2norm, ring, bv):
 
 
 def try_fold_f6(knob, checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache, ssm_state_indices, accept_lens, max_cache_len,
-                num_k_heads, mamba_track_indices, mamba_steps_to_track, use_qk_l2norm_in_kernel, null_block_id, ring_indices, block_v):
+                num_k_heads, mamba_track_indices, mamba_steps_to_track, use_qk_l2norm_in_kernel, null_block_id, ring_indices, block_v,
+                dst_state_indices=None, dst_state_map=None):
     stem, w, ni, nthr = _FORMS[knob]
     mut = knob == "f6x8" and os.environ.get("K31HT_KDA_FOLD_F6X_TEST_MUT", "0").strip() == "1"  # unit / probe must-fail mutant
     tidx = mamba_track_indices if (mamba_track_indices is not None and mamba_steps_to_track is not None) else None
     tstep = mamba_steps_to_track if tidx is not None else None
     reason = _check(checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache, ssm_state_indices, accept_lens, max_cache_len,
-                    num_k_heads, tidx, tstep, use_qk_l2norm_in_kernel, ring_indices, block_v)
+                    num_k_heads, tidx, tstep, use_qk_l2norm_in_kernel, ring_indices, block_v, dst_state_indices, dst_state_map)
     dev = checkpoint_state.device.index
     if reason is None and dev not in _MODS and torch.cuda.is_current_stream_capturing():
         reason = "first call under CUDA graph capture (module not built)"
@@ -165,6 +172,10 @@ def try_fold_f6(knob, checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_c
 
     mod, backend = _module(dev)
     kname = f"kda_fold_f6_{stem}{'m' if mut else ''}_t{int(tidx is not None)}"
+    if dst_state_map is not None:
+        kname += "_map"
+    elif dst_state_indices is not None:
+        kname += "_dst"
     fn = mod.get_function(kname)
     st, rv, rk, gk, be = checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_cache
     flags = (int(ssm_state_indices.dtype == torch.int64) | (int(accept_lens.dtype == torch.int64) << 1))
@@ -172,13 +183,20 @@ def try_fold_f6(knob, checkpoint_state, rawv_cache, rawk_cache, gk_cache, beta_c
     if ring_indices is not None:
         flags |= 4 | (int(ring_indices.dtype == torch.int64) << 3)
         ring = ring_indices
+    dst = ssm_state_indices
+    if dst_state_map is not None:
+        flags |= int(dst_state_map.dtype == torch.int64) << 7
+        dst = dst_state_map
+    elif dst_state_indices is not None:
+        flags |= int(dst_state_indices.dtype == torch.int64) << 7
+        dst = dst_state_indices
     t_i = tidx if tidx is not None else ssm_state_indices
     t_s = tstep if tstep is not None else accept_lens
     if tidx is not None:
         flags |= (int(tidx.dtype == torch.int32) << 4) | (int(tstep.dtype == torch.int32) << 5)
     u, i = np.uint64, np.int64
     args = (u(st.data_ptr()), u(rv.data_ptr()), u(rk.data_ptr()), u(gk.data_ptr()), u(be.data_ptr()), u(ssm_state_indices.data_ptr()),
-            u(accept_lens.data_ptr()), u(t_i.data_ptr()), u(t_s.data_ptr()), u(ring.data_ptr()),
+            u(accept_lens.data_ptr()), u(t_i.data_ptr()), u(t_s.data_ptr()), u(ring.data_ptr()), u(dst.data_ptr()),
             i(st.stride(1)), i(rv.stride(1)), i(rk.stride(1)), i(gk.stride(1)), i(be.stride(1)),
             i(st.stride(0)), i(rv.stride(0)), i(rk.stride(0)), i(gk.stride(0)), i(be.stride(0)),
             i(st.shape[2]), i(num_k_heads), i(max_cache_len), i(null_block_id), i(flags))

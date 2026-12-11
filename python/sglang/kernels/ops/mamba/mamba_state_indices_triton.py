@@ -26,17 +26,27 @@ def _fused_replay_state_indices_kernel(
     req_pool_indices_ptr,  # (total_bs,) int64 — static replay buffer
     mamba_map_ptr,  # (req_pool_size,) int32 — req_index_to_mamba_index_mapping
     out_ptr,  # (total_bs,) int32 — state_indices_list[bs - 1]
+    ring_out_ptr,  # optional native logical ring indices, same padded rows
     v2p_ptr,  # (num_slots + 1,) int64 — mamba virtual->physical, or unused
+    write_out_ptr,  # optional physical commit destinations, same padded rows
+    write_map_ptr,  # logical -> next physical commit destination
     valid_bs,
     total_bs,
     BS_UPPER: tl.constexpr,
     HAS_V2P: tl.constexpr,
+    HAS_RING_OUT: tl.constexpr,
+    HAS_WRITE_OUT: tl.constexpr,
 ):
     offs = tl.arange(0, BS_UPPER)
     in_range = offs < total_bs
     valid = offs < valid_bs
     req = tl.load(req_pool_indices_ptr + offs, mask=valid, other=0)
     idx = tl.load(mamba_map_ptr + req, mask=valid, other=0)
+    if HAS_RING_OUT:
+        tl.store(ring_out_ptr + offs, tl.where(valid, idx, -1), mask=in_range)
+    if HAS_WRITE_OUT:
+        dst = tl.load(write_map_ptr + idx, mask=valid, other=0)
+        tl.store(write_out_ptr + offs, tl.where(valid, dst, -1), mask=in_range)
     if HAS_V2P:
         # Must gather before the padding sentinel, as the reference chain does.
         idx = tl.load(v2p_ptr + idx, mask=valid, other=0)
@@ -57,6 +67,9 @@ def fused_replay_state_indices(
     valid_bs: int,
     total_bs: int,
     v2p: Optional[torch.Tensor] = None,
+    out_ring_indices: Optional[torch.Tensor] = None,
+    out_write_indices: Optional[torch.Tensor] = None,
+    write_map: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fill the captured replay state-indices buffer in one launch.
 
@@ -72,16 +85,25 @@ def fused_replay_state_indices(
     allocator runs the mamba sub-pool at page_size 1, so its translate is a
     plain table gather and folds into this launch.
 
+    Snapshot pools can also fill ``out_write_indices`` from ``write_map`` in
+    this launch. Commit then loads a physical destination directly, without
+    repeating the logical-slot map dependency in every layer/head block.
+
     Returns the filled ``out_state_indices[:total_bs]`` view.
     """
     _fused_replay_state_indices_kernel[(1,)](
         req_pool_indices,
         mamba_index_mapping,
         out_state_indices,
+        out_ring_indices,
         v2p,
+        out_write_indices,
+        write_map,
         valid_bs,
         total_bs,
         BS_UPPER=triton.next_power_of_2(total_bs),
         HAS_V2P=v2p is not None,
+        HAS_RING_OUT=out_ring_indices is not None,
+        HAS_WRITE_OUT=out_write_indices is not None,
     )
     return out_state_indices[:total_bs]
