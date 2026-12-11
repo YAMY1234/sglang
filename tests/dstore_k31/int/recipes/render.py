@@ -14,6 +14,9 @@ IMAGE_BASE = "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
 S_BASE = "63be4242235d8d54a4d2a79ba3b33f38b7f3447a"
 NO7_BASE = "f74586a8b"
 RUST_PIN = "18f0ac81a20ff6e5fa5798729e29eef53777155d"
+# State slots per D member host tier / P passive partition. Sized from bytes (12-11 GB300 B10 boot): D state
+# 118 MB/slot/rank (conv 0.53 + ssm 15.06 GB over 132 mamba slots), warmup mean unit 227 MB, 16 GiB host -> 75.
+STATE_SLOTS = "75"
 REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-phost"
 INHERITED_REMOTE = REMOTE.rsplit("/", 1)[0] + "/gbrig"
 
@@ -60,7 +63,7 @@ def bind(atrium, sglang, out):
                              f"{artifact}/plugin_site:/aria-atrium/plugin_site:ro",
                              f"{artifact}/native:/aria-atrium/native:ro"]
     for role in recipe["roles"].values():
-        role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": "16",
+        role["env"].update({"ATRIUM_DSTORE": "1", "ATRIUM_DSTORE_STATE_POOL_SLOTS": STATE_SLOTS,
                            "ATRIUM_SGL_STATS_S": "5", "ATRIUM_SGL_D_REQ_LOG": "1",
                            "ATRIUM_SGL_P_VERDICT": "1", "ATRIUM_SGL_EXPORT_EPOCH": "1"})
     # One PP8 instance spans both prefill hosts; hostname defaults split its membership.
@@ -75,7 +78,7 @@ def bind(atrium, sglang, out):
     directory = next(x for x in recipe["services"] if x["name"] == "atrium-directory")
     argv = directory["command"]
     argv[argv.index("--expect") + 1] = "16"
-    argv += ["--set", "dstore=1", "--set", "state_pool_slots=16",
+    argv += ["--set", "dstore=1", "--set", f"state_pool_slots={STATE_SLOTS}",
              "--set", "lease_at_pick=1", "--set", "dstore_demote_finished=1",
              "--set", "lost_main_handover=1"]
     directory["placement"] = {"node": "head"}
