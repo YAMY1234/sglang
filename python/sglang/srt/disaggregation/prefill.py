@@ -1554,15 +1554,14 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
-        if req.finished_reason is None:
-            req.finished_reason = FINISH_LENGTH(length=0)
-        # unlock the tree
-        release_kv_cache(req, self.tree_cache, checkpoint=True)
-        self._release_aborted_request(req)
         if not isinstance(req.finished_reason, FINISH_ABORT):
             prepare_abort(
                 req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
+        # The session's claim hook runs before the radix checkpoint gate. It
+        # must see the terminal abort before considering retaining this row.
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._release_aborted_request(req)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
         return exc
