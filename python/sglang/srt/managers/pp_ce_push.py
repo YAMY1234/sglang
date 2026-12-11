@@ -180,6 +180,67 @@ class _GatedWork:
         torch.cuda.current_stream().wait_event(self.event.done)
 
 
+class _GateWaitTrace:
+    """Host phase boundaries, published by the existing landing Event.set().
+
+    The gate can finish most of its wait before the scheduler visits this work.
+    Only the intersection with the scheduler's Event.wait is blocking time.
+    """
+
+    def __init__(self) -> None:
+        self.start = self.ready = self.slot = self.enqueued = 0
+
+    def blocking_stats(self, begin: int, end: int) -> Dict[str, float]:
+        def overlap(lo: int, hi: int) -> float:
+            return max(0, min(end, hi) - max(begin, lo)) / 1e6
+
+        return {
+            "wait_n": 1,
+            "wait_ms": (end - begin) / 1e6,
+            "queue_ms": overlap(begin, self.start),
+            "ready_ms": overlap(self.start, self.ready),
+            "slot_ms": overlap(self.ready, self.slot),
+            "enqueue_ms": overlap(self.slot, self.enqueued),
+            "wake_ms": overlap(self.enqueued, end),
+        }
+
+
+class _DiagnosedGatedLanding(_GatedLanding):
+    def __init__(self) -> None:
+        super().__init__()
+        self.trace = _GateWaitTrace()
+
+    def set(self, done: torch.cuda.Event) -> None:
+        self.trace.enqueued = time.perf_counter_ns()
+        super().set(done)
+
+
+class _DiagnosedGateReady:
+    """Observe the gate's existing ready wait without adding a wait."""
+
+    def __init__(self, ready: Optional[torch.cuda.Event], trace: _GateWaitTrace) -> None:
+        self.ready, self.trace = ready, trace
+
+    def synchronize(self) -> None:
+        self.trace.start = time.perf_counter_ns()
+        if self.ready is not None:
+            self.ready.synchronize()
+        self.trace.ready = time.perf_counter_ns()
+
+
+class _DiagnosedGatedWork(_GatedWork):
+    def __init__(self, landing: _DiagnosedGatedLanding, record: Callable) -> None:
+        super().__init__(landing)
+        self.record = record
+
+    def wait(self) -> None:
+        begin = time.perf_counter_ns()
+        self.event.enqueued.wait()
+        end = time.perf_counter_ns()
+        torch.cuda.current_stream().wait_event(self.event.done)
+        self.record(self.event.trace.blocking_stats(begin, end))
+
+
 class PushWork:
     def __init__(self, work, sources: List[torch.Tensor]) -> None:
         self.work = work
@@ -315,6 +376,10 @@ class PPCEPush:
         self._gate_lock = threading.Lock()
         self._gate_pending = 0
         self._gate_thread: Optional[threading.Thread] = None
+        # Opt-in scheduler diagnostic; the ordinary gate path has no extra clock
+        # reads, synchronization or locks. Counters are owned by the scheduler.
+        self._gate_wait_diag = False
+        self._gate_wait_stats: Dict[str, float] = {}
         # Local staging words for signal(): [0] the push stream's full flags, [1] the release's free flags.
         self._scratch = torch.zeros(64, dtype=torch.int32, device=f"cuda:{device_id}")
         # Launch credit (0: off): the first stage's word with the last stage's forward count, the last stage's view
@@ -450,6 +515,32 @@ class PPCEPush:
         self.fallbacks = self.max_bytes = 0
         return stats
 
+    def _record_gate_wait(self, stats: Dict[str, float]) -> None:
+        for name, value in stats.items():
+            self._gate_wait_stats[name] = self._gate_wait_stats.get(name, 0) + value
+
+    def take_gate_wait_stats(self) -> Dict[str, float]:
+        """Consume scheduler Event.wait attribution since the previous call.
+
+        Call after proxy-send commit for per-launch fields. ready_ms / slot_ms
+        are scheduler blocking overlap, not the gate worker's full elapsed time.
+        queue_ms remains separate: it may include an older gate item's wait.
+        """
+        stats, self._gate_wait_stats = self._gate_wait_stats, {}
+        return stats
+
+    @property
+    def gate_wait_diag(self) -> bool:
+        return self._gate_wait_diag
+
+    @gate_wait_diag.setter
+    def gate_wait_diag(self, enabled: bool) -> None:
+        if enabled != self._gate_wait_diag:
+            self._gate_wait_diag = enabled
+            # Select once, outside the hot path. In particular, disabled push()
+            # and _GatedWork.wait() retain their original implementation.
+            self.push = self._push_with_gate_diag if enabled else PPCEPush.push.__get__(self)
+
     def push(
         self, tensors: Dict[str, torch.Tensor], ready_event: Optional[torch.cuda.Event]
     ) -> Tuple[List[Tuple[str, object]], PushWork]:
@@ -478,6 +569,39 @@ class PPCEPush:
         sources = list(tensors.values())
         done = self._enqueue_push(seq, slot, layout, tensors, ready_event)
         return meta, PushWork(_EventWork(done), sources)
+
+    def _push_with_gate_diag(
+        self, tensors: Dict[str, torch.Tensor], ready_event: Optional[torch.cuda.Event]
+    ) -> Tuple[List[Tuple[str, object]], PushWork]:
+        if not self._gating():
+            return PPCEPush.push(self, tensors, ready_event)
+        # Keep the ordinary push above untouched: instrumentation is selected
+        # once when enabled and costs no extra per-push branch when disabled.
+        others = [(k, v) for k, v in tensors.items() if not isinstance(v, torch.Tensor)]
+        tensors = {k: v for k, v in tensors.items() if isinstance(v, torch.Tensor)}
+        seq = self.send_seq
+        self.send_seq += 1
+        slot = slot_of(seq, self.slots)
+        layout, _ = pack_layout(
+            [(k, t.dtype, tuple(t.shape), t.numel() * t.element_size()) for k, t in tensors.items()]
+        )
+        meta: List[Tuple[str, object]] = list(layout) + others
+        meta.append((CE_KEY, (slot, seq)))
+        if self.gated >= 2 and self.has_prev:
+            tensors, ready_event = self._copy_out_of_input_slot(tensors, ready_event)
+        landing = _DiagnosedGatedLanding()
+
+        def enqueue() -> None:
+            landing.trace.slot = time.perf_counter_ns()
+            landing.set(self._enqueue_push(seq, slot, layout, tensors, ready_event))
+
+        self._gate_submit(
+            enqueue,
+            (slot, free_target(seq, self.slots), _DiagnosedGateReady(self._wake_event(ready_event), landing.trace)),
+        )
+        return meta, PushWork(
+            _DiagnosedGatedWork(landing, self._record_gate_wait), list(tensors.values())
+        )
 
     def _enqueue_push(self, seq, slot, layout, tensors, ready_event) -> torch.cuda.Event:
         with torch.cuda.stream(self.stream):
