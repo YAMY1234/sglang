@@ -14,6 +14,22 @@ IMAGE_BASE = "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
 S_BASE = "63be4242235d8d54a4d2a79ba3b33f38b7f3447a"
 RUST_PIN = "18f0ac81a20ff6e5fa5798729e29eef53777155d"
 REMOTE = "/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/r1210/ds-int"
+INHERITED_REMOTE = REMOTE.rsplit("/", 1)[0] + "/gbrig"
+
+
+def bind_workspace(recipe):
+    """Keep immutable artifact identities, with task-owned paths and package records."""
+    bindings = {"root": REMOTE, "inherited_root": INHERITED_REMOTE,
+                "extensions": [], "packages": []}
+    for section, field, entries in (("extensions", "file", "extensions"),
+                                    ("python_packages", "path", "packages")):
+        for item in recipe.get(section, []):
+            source = item[field]
+            relative = Path(source).relative_to(INHERITED_REMOTE)
+            destination = str(Path(REMOTE) / relative)
+            bindings[entries].append({"source": source, "destination": destination})
+            item[field] = destination
+    return bindings
 
 
 def git(repo, *args):
@@ -31,6 +47,9 @@ def bind(atrium, sglang, out):
     u8.SOURCE = s
     policy = u8.validate_native_policy(sglang)
     recipe, contract = u8.build()
+    workspace = bind_workspace(recipe)
+    native = u8.read_yaml(U8 / "source-native-lhr.yaml")
+    bind_workspace(native)  # dry-planner companion: identical native science, task-owned artifact paths
     dirty = {"atrium": bool(git(atrium, "status", "--porcelain")),
              "sglang": bool(git(sglang, "status", "--porcelain"))}
     artifact = f"{REMOTE}/artifacts/{a}"
@@ -77,6 +96,7 @@ def bind(atrium, sglang, out):
         "sglang_branch": "r1210-dstore-int", "sglang_commit": s, "sglang_repository": str(sglang.resolve()),
         "sglang_overlay": "sglang-image-to-int.patch", "overlay_base": IMAGE_BASE,
         "overlay_sha256": hashlib.sha256(patch).hexdigest(), "artifact_root": artifact,
+        "workspace": workspace,
         "native_rust_extension": {"commit": RUST_PIN, "compatibility_with_required_sglang": "identical crate/build/binding sources",
                                   "crate_tree": git(sglang,"rev-parse",s+":rust/sglang-radix-tree")},
         "mechanism_budgets": {"state_hbm_slots_per_D_member":16,"host_GiB_per_D_member":16,
@@ -89,7 +109,8 @@ def bind(atrium, sglang, out):
     contract["requirements"]["generation_scope"] = "all four DCP members and immutable state"
     checks = {"recipe_invariants":"PASS","policy":policy,"rust_source_abi":"PASS",
               "cluster_contact":False,"gpu_execution":False,"runtime_or_performance_claim":False}
-    for name, value in (("dstore-lhr.yaml",recipe),("integration-contract.json",contract),("checks.json",checks)):
+    for name, value in (("dstore-lhr.yaml",recipe),("native-lhr.yaml",native),
+                        ("integration-contract.json",contract),("checks.json",checks)):
         (out/name).write_text(json.dumps(value,indent=2)+"\n")
     print(f"PASS: integrated recipe, PP8/TP1 + TP8/DP2/DCP4, native64/logical256; ready_to_boot={contract['ready_to_boot']}")
     return recipe, contract

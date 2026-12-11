@@ -21,6 +21,8 @@ EXEC=GPOOL.with_name("gpool-exec")
 IMAGE="/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh"
 TASK_TAG="lead=kimi31pro-atrium-maxtput;task=ds-int"
 SOURCE_TAG="lead=kimi31pro-atrium-maxtput;task=gbrig"
+SOURCE_WS="WS=/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/$CLUSTER_USER/aria-op/r1210/gbrig"
+TASK_WS=SOURCE_WS.rsplit("/", 1)[0]+"/ds-int"
 
 
 def claim_gpu_ids(claim, claim_id, holder, nodes, actual_nodes):
@@ -52,6 +54,16 @@ def attributed_aria(source, target):
         if original.count(SOURCE_TAG) != count:
             raise ValueError(f"ARIA attribution source changed: {relative}, expected {count} exact tags")
         replacements[relative] = original.replace(SOURCE_TAG, TASK_TAG)
+        if relative == workload / "workload.env":
+            if original.count(SOURCE_WS) != 1:
+                raise ValueError("ARIA source workspace changed: expected one exact task workspace")
+            replacements[relative] = replacements[relative].replace(SOURCE_WS, TASK_WS)
+    submit_source = (source / "infra/submit.sh").read_text()
+    remote_entry = 'cd "$exp"\n'
+    if submit_source.count(remote_entry) != 1:
+        raise ValueError("ARIA submission source changed: expected one remote experiment entry")
+    replacements[Path("infra/submit.sh")] = submit_source.replace(
+        remote_entry, 'export PYTHONDONTWRITEBYTECODE=1\n' + remote_entry)
     trees = [source / "infra", source / workload]
     size = sum(p.stat().st_size for tree in trees for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
     if size >= 50 * 1024 * 1024:
@@ -123,7 +135,7 @@ def main():
     env={**os.environ,"OMP_NUM_THREADS":"4","ARIA_ITER_WARM":"1","ARIA_ITER_RECORD":"0",
          "ARIA_ITER_WARMUP_PER_LANE":"1","ARIA_AB_DURATION":"600","ARIA_OVERLAY_NODE_LOCAL":"1",
          "GPOOL_GPUS":local_gpus,"ARIA_ROOT":str(task_aria),"WORKLOAD":"inferencex/gbrig-lhr",
-         "GBRIG_STRICT_BUDGET":"1"}
+         "GBRIG_STRICT_BUDGET":"1","PYTHONDONTWRITEBYTECODE":"1"}
     print(json.dumps({"execute":args.execute,"atrium":manifest['atrium_commit'],
                       "sglang":manifest['sglang_commit'],"artifact_root":root,
                       "native_build":remote_build,"submit":submit,"task_tag":TASK_TAG,
@@ -133,6 +145,8 @@ def main():
     if not args.execute:
         return
     attributed_aria(args.aria_root,task_aria)
+    workspace={**manifest['workspace'], "harness": (task_aria/'infra/HARNESS').read_text().strip()[:12],
+               "image": IMAGE, "source_commit": manifest['overlay_base']}
     repo=Path(manifest['atrium_repository'])
     source=subprocess.check_output(["git","-C",str(repo),"archive","--format=tar","--prefix=tree/",
                                     manifest['atrium_commit'],"atrium","standalone/dcp_gather","pyproject.toml"])
@@ -142,11 +156,15 @@ def main():
             for info in src:
                 dst.addfile(info,src.extractfile(info) if info.isfile() else None)
         for name,data in (("prepare_native.py",(HERE/'prepare_native.py').read_bytes()),
+                          ("prepare_workspace.py",(HERE/'prepare_workspace.py').read_bytes()),
+                          ("workspace-plan.json",json.dumps(workspace,indent=2).encode()),
                           ("integration-contract.json",json.dumps(manifest,indent=2).encode())):
             info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o644
             dst.addfile(info,io.BytesIO(data))
     remote_unpack="mkdir -p "+shlex.quote(root)+" && tar -xzf - -C "+shlex.quote(root)
     subprocess.run([str(EXEC),"lhr","--timeout","120","--",remote_unpack],input=bundle.getvalue(),check=True)
+    prepare=shlex.join(["python3","-B",f"{root}/prepare_workspace.py","--plan",f"{root}/workspace-plan.json"])
+    subprocess.run([str(EXEC),"lhr","--timeout","120","--",prepare],check=True)
     verify="printf '%s  %s\\n' "+shlex.join([extension['sha256'],extension['file']])+" | sha256sum -c -"
     subprocess.run([str(EXEC),"lhr","--timeout","30","--",verify],check=True)
     subprocess.run([str(EXEC),"lhr","--timeout","600","--",remote_build],check=True)
