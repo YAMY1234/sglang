@@ -259,6 +259,32 @@ class ResultBoundaryTests(unittest.TestCase):
         self.assertEqual(sched.disagg_prefill_inflight_queue, [batch.reqs[1]])
         self.assertEqual(result.next_token_ids, [17, 23])
 
+    def test_stage_local_selective_result_views_break_native_release_alignment(self):
+        """Independent stage readiness changes the native ordered queue contract."""
+        stage0, batch0, result0, *_ = self.fixture()
+        self.process(stage0, batch0, result0)
+        stage1, batch1, result1, *_ = self.fixture()
+        batch_view, result_view = copy(batch1), copy(result1)
+        batch_view.reqs = [batch1.reqs[1]]
+        result_view.next_token_ids = HostIds([result1.next_token_ids[1]])
+        self.process(stage1, batch_view, result_view)
+        relayed = [req.rid for req in stage0.disagg_prefill_inflight_queue]
+        polls = [Poll.Transferring] * len(relayed)
+        release = method("managers/scheduler_pp_mixin.py", "SchedulerPPMixin", "_pp_pd_relay_prefill_release_polls",
+            pp_sync_polls=lambda *a, **k: (relayed, polls),
+            get_parallel=lambda: NS(pp_rank=1, pp_size=8),
+            P2PTag=NS(DISAGG_RELEASE_PP_SYNC="release"), pp_sync_window=lambda: 1)
+        stage1.pp_group = NS(is_first_rank=False)
+        stage1.pp_release_sync_work_list = []
+        stage1._pp_stage_release = False
+        with self.assertRaisesRegex(AssertionError, "inflight queue differs"):
+            release(stage1)
+
+        # Only an alignment check: preserving the pending slot makes this native
+        # boundary accept the queue, but says nothing about safe send/release.
+        stage1.disagg_prefill_inflight_queue.insert(0, batch1.reqs[0])
+        self.assertEqual(release(stage1), polls)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
