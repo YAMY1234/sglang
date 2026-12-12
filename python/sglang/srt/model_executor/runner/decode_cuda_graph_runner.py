@@ -1605,11 +1605,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             fb_view.mamba_track_indices = self._verify_checkpoint_ids[:bs]
         self._glue_draft_inputs(fb_view, num_tokens)
         self.device_module.synchronize()
-        with self._prep_attention_variant(attention_variant):
-            for _ in range(self._metadata_glue.NUM_WARMUP + 1):
-                if self._metadata_glue.disabled:
-                    break
-                self._metadata_glue.run(attn_backend, fb_view, glue_key)
+        for _ in range(self._metadata_glue.NUM_WARMUP + 1):
+            if self._metadata_glue.disabled:
+                break
+            self._metadata_glue.run(attn_backend, fb_view, glue_key)
         self.device_module.synchronize()
 
     def _init_capture_attn_metadata(self, attn_backend, forward_batch) -> None:
