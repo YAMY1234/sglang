@@ -568,11 +568,12 @@ class SchedulePolicy:
         rematch = self._prefix_rematch_this_pass
         for req in waiting_queue:
             # Chunk headroom locks last_node before the admission re-match.
-            # A skipped match can name an evicted node. Re-match candidates
-            # by the shared pass selection, never by rank-local node liveness:
-            # the external linker may exchange one verdict per match call.
+            # A skipped match can name an evicted node. Stop at the shared
+            # refresh boundary: re-matching here would let stage-local
+            # headroom exits change external-linker match ordinals. Admission
+            # still re-matches; this scan only reserves the fresh queue prefix.
             if rematch is not None and req.rid not in rematch:
-                match_kv_cache(req, self.tree_cache)
+                break
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
             if work >= remaining or reserved + charge > budget - keep:

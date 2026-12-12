@@ -418,14 +418,19 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
                     calls.append([c.args[0].rid for c in match.call_args_list])
                 self.assertTrue(all(order == calls[0] for order in calls))
 
-    def test_chunk_limit_refreshes_evicted_skipped_node_before_real_lock(self):
+    def test_chunk_limit_stops_before_evicted_skipped_node(self):
         # Real unified tree NodeIds, eviction and production headroom/lock path;
         # the dummy allocator owns no KV storage, only CPU index tensors.
-        self.tree = UnifiedRadixCache(CacheInitParams(
-            disable=False, req_to_token_pool=None,
-            token_to_kv_pool_allocator=None, page_size=1,
-            tree_components=(ComponentType.FULL,), tree_core_backend="python",
-        ))
+        self.tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=1,
+                tree_components=(ComponentType.FULL,),
+                tree_core_backend="python",
+            )
+        )
         self.tree.token_to_kv_pool_allocator = SimpleNamespace(
             free_segment=lambda *args, **kwargs: None
         )
@@ -446,19 +451,119 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
             chunk.full_untruncated_fill_ids = chunk.origin_input_ids
             chunk.prefix_len = 0
             adder = SimpleNamespace(
-                reserve_chunked_tail=True, tree_cache=self.tree,
-                rem_total_tokens=1 << 20, per_req_token_overhead=0,
+                reserve_chunked_tail=True,
+                tree_cache=self.tree,
+                rem_total_tokens=1 << 20,
+                per_req_token_overhead=0,
                 _chunked_tail_tokens=lambda req, start: 0,
             )
             adder._lock_node = MethodType(PrefillAdder._lock_node, adder)
-            adder.chunked_tail_headroom = MethodType(PrefillAdder.chunked_tail_headroom, adder)
-            with patch.object(
-                schedule_policy, "match_kv_cache", wraps=match_kv_cache
-            ) as match:
-                limit = policy.shortest_prefill_chunk_limit(chunk, queue, 1024, 1, adder)
-            self.assertEqual([c.args[0].rid for c in match.call_args_list], ["r0", "r2", "r3"])
-            self.assertEqual(limit, 1024 - (4 + 24 + 24 + 32))
+            adder.chunked_tail_headroom = MethodType(
+                PrefillAdder.chunked_tail_headroom, adder
+            )
+            with (
+                patch.object(
+                    schedule_policy, "match_kv_cache", wraps=match_kv_cache
+                ) as match,
+                patch.object(self.tree, "lock", wraps=self.tree.lock) as lock,
+            ):
+                limit = policy.shortest_prefill_chunk_limit(
+                    chunk, queue, 1024, 1, adder
+                )
+            match.assert_not_called()
+            lock.assert_called_once_with(queue[0].last_node)
+            self.assertEqual(limit, 1024 - 4)
+            self.assertEqual(victim.last_node, old_node)
             self.assertEqual(self.tree.protected_size(), 0)
+            # Admission still refreshes the skipped request before any lock.
+            match_kv_cache(victim, self.tree)
+            self.assertNotEqual(victim.last_node, old_node)
+            with adder._lock_node(victim.last_node):
+                pass
+            self.assertEqual(self.tree.protected_size(), 0)
+
+    def test_chunk_limit_preserves_match_order_with_stage_local_headroom(self):
+        # A skipped R has newly available advice. Refreshing it inside the
+        # scan lets only the roomier stage reach S and shifts S's later match.
+        for cap, passes in ((0, 3), (1, 0), (1, 3)):
+            with (
+                self.subTest(cap=cap, passes=passes),
+                patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_SPF_MATCH_MAX_PER_PASS": str(cap),
+                        "SGLANG_SPF_MATCH_REFRESH_PASSES": str(passes),
+                        "SGLANG_SPF_AGE_TOKENS": "0",
+                    },
+                ),
+            ):
+                traces, limits, hits = [], [], []
+                for headroom in (8319, 8191):
+                    queue = [
+                        _make_req(
+                            rid,
+                            "",
+                            range(i * 10000, i * 10000 + 8192),
+                            SamplingParams(max_new_tokens=1),
+                        )
+                        for i, rid in enumerate(("R", "S", "T"))
+                    ]
+                    for i, req in enumerate(queue):
+                        req.time_stats.wait_queue_entry_time = i
+                    policy = self._policy()
+                    policy._prefix_match_passes = 3
+                    policy._prefix_matched_at = {"R": 1, "S": 2, "T": 0}
+                    calls = []
+                    admission = False
+
+                    def external_match(req, *args):
+                        calls.append(req.rid)
+                        exact = (
+                            7936
+                            if req.rid == "R" or (req.rid == "S" and admission)
+                            else 0
+                        )
+                        req.host_hit_length = req.num_matched_prefix_tokens = exact
+
+                    chunk = SimpleNamespace(
+                        full_untruncated_fill_ids=range(1536),
+                        prefix_len=1024,
+                    )
+                    with patch.object(
+                        schedule_policy, "match_kv_cache", side_effect=external_match
+                    ):
+                        policy.calc_priority(queue)
+                        self.assertEqual(policy._prefix_rematch_this_pass, {"T"})
+                        self.assertEqual([req.rid for req in queue], ["R", "S", "T"])
+                        limit = policy.shortest_prefill_chunk_limit(
+                            chunk,
+                            queue,
+                            1024,
+                            64,
+                            SimpleNamespace(chunked_tail_headroom=lambda *_: headroom),
+                        )
+                        admission = True
+                        # R's picked reservation can defer; S then gets its
+                        # normal fresh admission match in the same pass.
+                        external_match(queue[0])
+                        external_match(queue[1])
+                    traces.append(calls)
+                    limits.append(limit)
+                    hits.append(queue[1].host_hit_length)
+                self.assertEqual(traces[0], traces[1])
+                self.assertEqual(traces, [["T", "R", "S"], ["T", "R", "S"]])
+                self.assertEqual(limits, [None, None])
+                self.assertEqual(hits, [7936, 7936])
+
+    def test_chunk_limit_stops_at_first_skipped_request_without_headroom(self):
+        policy = self._policy()
+        queue = [_make_req(rid, "", range(64)) for rid in ("fresh", "stale", "later")]
+        policy._prefix_rematch_this_pass = {"fresh", "later"}
+        chunk = SimpleNamespace(full_untruncated_fill_ids=range(4096), prefix_len=0)
+        with patch.object(schedule_policy, "match_kv_cache") as match:
+            limit = policy.shortest_prefill_chunk_limit(chunk, queue, 1024, 64)
+        match.assert_not_called()
+        self.assertEqual(limit, 960)
 
 
 class TestWaitingPrefixWork(CustomTestCase):
