@@ -251,6 +251,47 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.rem_chunk_tokens, 0)
         self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_ignore_eos_preserves_unfinished_chunk_ownership(self):
+        adder = self.create_shortest_prefill_adder()
+        self.mock_tree_cache.disable = True
+        continuation = self.create_shared_req("continuation")
+        continuation.full_untruncated_fill_ids = list(range(16384))
+        adder.chunked_req_limit = 2560
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        waiting = self.create_shared_req("waiting")
+        waiting.sampling_params.ignore_eos = True
+        waiting.origin_input_ids = list(range(8192))
+        waiting.full_untruncated_fill_ids = waiting.origin_input_ids
+        remaining = adder.rem_chunk_tokens
+
+        result = adder.add_one_req(
+            waiting, has_chunked_req=True, truncation_align_size=None
+        )
+
+        self.assertEqual(result, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [continuation])
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertIsNone(waiting.extend_end)
+        self.assertEqual(adder.rem_chunk_tokens, remaining)
+
+    def test_ignore_eos_complete_request_can_share_a_continuation(self):
+        adder = self.create_shortest_prefill_adder()
+        self.mock_tree_cache.disable = True
+        continuation = self.create_shared_req("continuation")
+        continuation.full_untruncated_fill_ids = list(range(16384))
+        adder.chunked_req_limit = 2560
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        waiting = self.create_shared_req("waiting")
+        waiting.sampling_params.ignore_eos = True
+        waiting.origin_input_ids = list(range(512))
+        waiting.full_untruncated_fill_ids = waiting.origin_input_ids
+
+        adder.add_one_req(waiting, has_chunked_req=True, truncation_align_size=None)
+
+        self.assertEqual(adder.can_run_list, [continuation, waiting])
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertEqual(waiting.extend_end, 512)
+
     def test_branch_split_never_opens_a_second_chunked_request(self):
         # SGLANG_MAMBA_BRANCH_TRACK_SPLIT cuts a request that would finish in one
         # forward, but not while the continuation's chunked prefill is unfinished.
