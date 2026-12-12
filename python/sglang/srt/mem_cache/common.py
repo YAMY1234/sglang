@@ -260,7 +260,11 @@ def match_kv_cache(
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = (
+            req.origin_input_ids + req.output_ids
+            if req.output_ids
+            else req.origin_input_ids
+        )
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(

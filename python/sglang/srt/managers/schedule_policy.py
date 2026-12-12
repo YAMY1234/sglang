@@ -227,6 +227,7 @@ class SchedulePolicy:
         self._waiting_prefix_refresh_calls = 0
         self._prefix_match_passes = 0
         self._prefix_matched_at: Dict[str, int] = {}
+        self._prefix_rematch_this_pass: Optional[Set[str]] = None
         self._prefix_match_seconds = 0.0
         self._spf_processed_tokens = 0
         self._spf_aged_promotions = 0
@@ -397,9 +398,10 @@ class SchedulePolicy:
             _teardown_radix_tree(self.waiting_queue_radix_tree.root_node)
         self.waiting_queue_radix_tree.reset()
         rematch = self._prefix_rematch_rids(waiting_queue, policy)
+        self._prefix_rematch_this_pass = rematch
 
         for r in waiting_queue:
-            if rematch is not None and not r.output_ids:
+            if not r.output_ids:
                 prefix_ids = r.origin_input_ids
             else:
                 prefix_ids = r.origin_input_ids + r.output_ids
@@ -417,14 +419,18 @@ class SchedulePolicy:
             # threshold means we cannot use in-batch prefix caching for short prefixes.
             # It is kind of common when the engine is long running (e.g., imagine the prefix "the").
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                # Only the threshold predicate is used below. A longer key
+                # cannot change it, but would copy/walk the entire prompt and
+                # build prompt-sized dummy values on every scheduling pass.
+                waiting_key = RadixKey(
+                    token_ids=prefix_ids[
+                        : max(0, IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD)
+                    ],
+                    extra_key=extra_key,
+                    cache_salt=cache_salt,
+                )
                 match_result = self.waiting_queue_radix_tree.match_prefix(
-                    MatchPrefixParams(
-                        key=RadixKey(
-                            token_ids=prefix_ids,
-                            extra_key=extra_key,
-                            cache_salt=cache_salt,
-                        )
-                    )
+                    MatchPrefixParams(key=waiting_key)
                 )
                 if envs.SGLANG_RADIX_FORCE_MISS.get():
                     match_result = zero_match_result(
@@ -439,12 +445,8 @@ class SchedulePolicy:
                     # Insert with a dummy key
                     self.waiting_queue_radix_tree.insert(
                         InsertParams(
-                            key=RadixKey(
-                                token_ids=prefix_ids,
-                                extra_key=extra_key,
-                                cache_salt=cache_salt,
-                            ),
-                            value=torch.empty(len(prefix_ids), dtype=torch.bool),
+                            key=waiting_key,
+                            value=torch.empty(len(waiting_key), dtype=torch.bool),
                         )
                     )
         return temporary_deprioritized
@@ -452,11 +454,22 @@ class SchedulePolicy:
     def _prefix_rematch_rids(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Optional[Set[str]]:
-        """With SGLANG_SPF_MATCH_REFRESH_PASSES=N under shortest-prefill-first,
-        the rids to match this pass: new requests plus the ceil(len/N) whose last
-        match is oldest. None matches every request. Admission re-matches anyway."""
+        """Refresh arrivals and the oldest matches, in the same order on all ranks.
+
+        N passes sets a proportional budget; a positive MAX_PER_PASS caps it
+        (or supplies the budget alone). A stable queue is covered within
+        ceil(queue_size / budget) passes. Admission always re-matches.
+        """
         refresh_passes = envs.SGLANG_SPF_MATCH_REFRESH_PASSES.get()
-        if refresh_passes <= 0 or policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+        max_per_pass = envs.SGLANG_SPF_MATCH_MAX_PER_PASS.get()
+        if (
+            policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            or (refresh_passes <= 0 and max_per_pass <= 0)
+        ):
+            return None
+        # A short queue uses the native all-match path, without refresh maps.
+        if refresh_passes <= 0 and len(waiting_queue) <= max_per_pass:
+            self._prefix_matched_at.clear()
             return None
         this_pass = self._prefix_match_passes
         self._prefix_match_passes += 1
@@ -468,7 +481,13 @@ class SchedulePolicy:
             key=lambda r: matched_at[r.rid],
         )
         rematch = {r.rid for r in waiting_queue if r.rid not in matched_at}
-        budget = -(-len(waiting_queue) // refresh_passes)
+        budget = (
+            -(-len(waiting_queue) // refresh_passes)
+            if refresh_passes > 0
+            else max_per_pass
+        )
+        if max_per_pass > 0:
+            budget = min(budget, max_per_pass)
         rematch.update(r.rid for r in seen[:budget])
         self._prefix_matched_at = {
             r.rid: this_pass if r.rid in rematch else matched_at[r.rid]
@@ -546,7 +565,14 @@ class SchedulePolicy:
             keep = max(page_size, int(budget * share) // page_size * page_size)
         reserved = 0
         reserved_kv = 0
+        rematch = self._prefix_rematch_this_pass
         for req in waiting_queue:
+            # Chunk headroom locks last_node before the admission re-match.
+            # A skipped match can name an evicted node. Re-match candidates
+            # by the shared pass selection, never by rank-local node liveness:
+            # the external linker may exchange one verdict per match call.
+            if rematch is not None and req.rid not in rematch:
+                match_kv_cache(req, self.tree_cache)
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
             if work >= remaining or reserved + charge > budget - keep:

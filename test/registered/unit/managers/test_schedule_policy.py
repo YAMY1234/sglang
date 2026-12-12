@@ -1,15 +1,20 @@
 import os
 import unittest
 from array import array
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.managers import schedule_policy
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.managers.schedule_policy import CacheAwarePolicy, PrefillAdder, SchedulePolicy
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -368,6 +373,138 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
         for _ in range(3):
             order, _ = self._run(policy, queue, "3")
         self.assertEqual(order[0], "r5")
+
+    def test_fixed_cap_matches_arrivals_plus_oldest_and_bounds_order_lag(self):
+        policy, queue = self._policy(), list(self.reqs)
+        env = {"SGLANG_SPF_MATCH_MAX_PER_PASS": "2", "SGLANG_SPF_MATCH_REFRESH_PASSES": "0"}
+        with patch.dict(os.environ, env):
+            _, matched = self._run(policy, queue, None)
+            self.assertEqual(matched, {r.rid for r in queue})
+            self._cache([5 * 100000 + t for t in range(3992)])
+            seen = set()
+            for _ in range(3):
+                order, matched = self._run(policy, queue, None)
+                self.assertEqual(len(matched), 2)
+                seen |= matched
+            self.assertEqual(seen, {r.rid for r in queue})
+            self.assertEqual(order[0], "r5")
+            arrival = self._req(6, 4000, 4010)
+            queue.append(arrival)
+            _, matched = self._run(policy, queue, None)
+            self.assertIn("r6", matched)
+            self.assertEqual(len(matched), 3)
+
+    def test_short_queue_uses_fresh_matches_on_every_pass(self):
+        policy, queue = self._policy(), list(self.reqs)
+        with patch.dict(os.environ, {"SGLANG_SPF_MATCH_MAX_PER_PASS": "16"}):
+            for _ in range(3):
+                _, matched = self._run(policy, queue, None)
+                self.assertEqual(matched, {r.rid for r in queue})
+                self.assertIsNone(policy._prefix_rematch_this_pass)
+
+    def test_refresh_call_order_is_independent_of_tp_width(self):
+        policies = [self._policy() for _ in range(4)]
+        queues = [list(self.reqs) for _ in policies]
+        with patch.dict(os.environ, {"SGLANG_SPF_MATCH_MAX_PER_PASS": "2"}):
+            for _ in range(4):
+                calls = []
+                for rank, (policy, queue) in enumerate(zip(policies, queues)):
+                    # TP width must not change the ordered match calls.
+                    policy.tree_cache.tp_world_size = 1 if rank < 2 else 8
+                    with patch.object(
+                        schedule_policy, "match_kv_cache", wraps=match_kv_cache
+                    ) as match:
+                        policy.calc_priority(queue)
+                    calls.append([c.args[0].rid for c in match.call_args_list])
+                self.assertTrue(all(order == calls[0] for order in calls))
+
+    def test_chunk_limit_refreshes_evicted_skipped_node_before_real_lock(self):
+        # Real unified tree NodeIds, eviction and production headroom/lock path;
+        # the dummy allocator owns no KV storage, only CPU index tensors.
+        self.tree = UnifiedRadixCache(CacheInitParams(
+            disable=False, req_to_token_pool=None,
+            token_to_kv_pool_allocator=None, page_size=1,
+            tree_components=(ComponentType.FULL,), tree_core_backend="python",
+        ))
+        self.tree.token_to_kv_pool_allocator = SimpleNamespace(
+            free_segment=lambda *args, **kwargs: None
+        )
+        queue = [self._req(i, 16, total) for i, total in enumerate((24, 20, 40, 48))]
+        policy = self._policy()
+        with patch.dict(os.environ, {"SGLANG_SPF_MATCH_REFRESH_PASSES": "4"}):
+            policy.calc_priority(queue)
+            self.assertEqual([r.rid for r in queue], ["r1", "r0", "r2", "r3"])
+            victim = next(r for r in queue if r.rid == "r0")
+            old_node = victim.last_node
+            self.tree.evict(EvictParams(num_tokens=16))
+            with self.assertRaises(KeyError):
+                self.tree.tree_core.is_full_device_evicted(old_node)
+            policy.calc_priority(queue)
+            self.assertEqual(victim.last_node, old_node)
+            self.assertEqual(policy._prefix_rematch_this_pass, {"r1"})
+            chunk = _make_req("chunk", "", range(4096))
+            chunk.full_untruncated_fill_ids = chunk.origin_input_ids
+            chunk.prefix_len = 0
+            adder = SimpleNamespace(
+                reserve_chunked_tail=True, tree_cache=self.tree,
+                rem_total_tokens=1 << 20, per_req_token_overhead=0,
+                _chunked_tail_tokens=lambda req, start: 0,
+            )
+            adder._lock_node = MethodType(PrefillAdder._lock_node, adder)
+            adder.chunked_tail_headroom = MethodType(PrefillAdder.chunked_tail_headroom, adder)
+            with patch.object(
+                schedule_policy, "match_kv_cache", wraps=match_kv_cache
+            ) as match:
+                limit = policy.shortest_prefill_chunk_limit(chunk, queue, 1024, 1, adder)
+            self.assertEqual([c.args[0].rid for c in match.call_args_list], ["r0", "r2", "r3"])
+            self.assertEqual(limit, 1024 - (4 + 24 + 24 + 32))
+            self.assertEqual(self.tree.protected_size(), 0)
+
+
+class TestWaitingPrefixWork(CustomTestCase):
+    def test_immutable_prompt_is_borrowed_and_output_tokens_still_participate(self):
+        tree = RadixCache.create_simulated()
+        req = _make_req("r", "", range(100))
+        with patch.object(tree, "match_prefix", wraps=tree.match_prefix) as match:
+            match_kv_cache(req, tree)
+            self.assertIs(match.call_args.args[0].key.token_ids, req.origin_input_ids)
+            req.output_ids.extend([100, 101])
+            match_kv_cache(req, tree)
+            self.assertEqual(match.call_args.args[0].key.token_ids, array("q", range(102)))
+        self.assertEqual(req.origin_input_ids, array("q", range(100)))
+
+    def test_threshold_tree_has_identical_deprioritization_to_full_keys(self):
+        # Long shared prefixes, divergence below/at the threshold, short keys,
+        # and separate namespaces; compare with the original full-key algorithm.
+        prompts = [list(range(256)), list(range(255)) + [999],
+                   list(range(31)) + [998], list(range(32)) + [997],
+                   list(range(10)), list(range(10)), list(range(256))]
+        for threshold in (-1, 0, 1, 32, 33, 300):
+            for force_miss in (False, True):
+                with self.subTest(threshold=threshold, force_miss=force_miss):
+                    queue = [_make_req(str(i), "", ids) for i, ids in enumerate(prompts)]
+                    queue[-1].cache_salt = "separate"
+                    reference = RadixCache.create_simulated()
+                    expected = set()
+                    for req in queue:
+                        key = RadixKey(req.origin_input_ids, cache_salt=req.cache_salt)
+                        result = reference.match_prefix(MatchPrefixParams(key=key))
+                        length = 0 if force_miss else result.device_prefix_len
+                        if length >= threshold:
+                            expected.add(req.rid)
+                        else:
+                            reference.insert(InsertParams(key=key, value=torch.empty(len(key), dtype=torch.bool)))
+                    policy = SchedulePolicy("shortest-prefill-first", RadixCache.create_simulated(), False, False, False)
+                    with patch.object(schedule_policy, "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", threshold), patch.dict(
+                        os.environ, {"SGLANG_RADIX_FORCE_MISS": str(int(force_miss))}
+                    ):
+                        actual = policy._compute_prefix_matches(queue, CacheAwarePolicy.SHORTEST_PREFILL_FIRST)
+                    self.assertEqual(actual, expected)
+                    stack = [policy.waiting_queue_radix_tree.root_node]
+                    while stack:
+                        node = stack.pop()
+                        self.assertLessEqual(len(node.key), max(0, threshold))
+                        stack.extend(node.children.values())
 
 
 if __name__ == "__main__":
