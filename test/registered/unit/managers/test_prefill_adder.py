@@ -426,6 +426,9 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(adder.can_run_list, [])
                 self.assertIsNone(req.extend_end)
                 picker.begin_selected.assert_not_called()
+                picker.guard_deferred.assert_called_once_with(
+                    req, has_chunked, None if has_chunked else owner
+                )
                 self.mock_tree_cache.init_load_back.assert_not_called()
 
     def test_picked_host_miss_can_open_first_chunk(self):
@@ -444,6 +447,7 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(req, False, None)
 
         picker.begin_selected.assert_called_once()
+        picker.guard_deferred.assert_not_called()
         picker.commit_selected.assert_called_once()
         self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(adder.can_run_list, [req])

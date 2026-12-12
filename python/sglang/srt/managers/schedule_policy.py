@@ -1714,6 +1714,9 @@ class PrefillAdder:
                     and not req.prefix_len
                     and (has_chunked_req or self.new_chunked_req is not None)
                 ):
+                    guard_deferred = getattr(picked_linker, "guard_deferred", None)
+                    if guard_deferred is not None:
+                        guard_deferred(req, has_chunked_req, self.new_chunked_req)
                     return AddReqResult.OTHER
                 picked_attempt = None if picked is None else picked(req, admission.extend_len)
                 load_max_new = min(max_new, admission.max_new_tokens)
