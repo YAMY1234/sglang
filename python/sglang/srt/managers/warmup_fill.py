@@ -174,7 +174,6 @@ class WarmupFill:
         self._skip_now = False
         self._template = _Template()
         self._poll_at = 0.0
-        self._sent = set()
         self._log_at = time.monotonic() + _STATS_LOG_S
         self._kv_rows: Optional[List[Tuple[torch.Tensor, int]]] = None
 
@@ -241,9 +240,9 @@ class WarmupFill:
         if now < self._poll_at:
             return reqs
         self._poll_at = now + self.poll_s
-        for kind, path in (("arm", self.arm_file), ("off", self.off_file)):
-            if path and kind not in self._sent and os.path.exists(path):
-                self._sent.add(kind)
+        # Re-sent each poll until this rank's own state shows it (a skipped receive drops local_reqs).
+        for kind, path, done in (("arm", self.arm_file, self.armed), ("off", self.off_file, self.off)):
+            if path and not done and os.path.exists(path):
                 reqs = [*reqs, WarmupFillCtl(kind=kind, reason=path)]
         return reqs
 
@@ -406,7 +405,7 @@ class WarmupFill:
         return rows
 
     def _zero_fill(self, forward_batch) -> None:
-        loc = forward_batch.out_cache_loc
+        loc = forward_batch.out_cache_loc.to(torch.int64)
         page_loc = None
         for rows, unit in self._kv_zero_rows():
             if unit == 1:
