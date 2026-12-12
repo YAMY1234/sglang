@@ -833,8 +833,19 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        self.init_warmup_fill()
+
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def init_warmup_fill(self) -> None:
+        if (
+            os.environ.get("SGLANG_WARMUP_FILL") == "1"
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
+            from sglang.srt.managers.warmup_fill import install
+
+            install(self)
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
