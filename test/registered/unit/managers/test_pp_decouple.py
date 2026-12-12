@@ -986,5 +986,343 @@ class TestHiCacheLoadRing(CustomTestCase):
         self.assertEqual(len(counter.events), 9)
         self.assertEqual([counter.update_producer() for _ in range(10)], list(range(9)) + [0])
 
+
+class _FillCounter:
+    def __init__(self, num_layers):
+        self.num_layers = num_layers
+        self.consumer_index = 0
+        self.waits = []
+
+    def wait_until(self, layer):
+        self.waits.append(layer)
+
+
+class _FillMambaPool:
+    def __init__(self):
+        self.cleared = []
+
+    def clear_slots(self, indices):
+        self.cleared.append(indices.tolist())
+
+
+class _FillKVPool:
+    def __init__(self, tokens, page_size, counter):
+        self.kv_buffer = [torch.randn(tokens + page_size, 1, 8) for _ in range(2)]
+        self.index_k_with_scale_buffer = [torch.randint(1, 255, (tokens // page_size + 1, 12), dtype=torch.uint8)]
+        self.layer_transfer_counter = counter
+
+    def get_contiguous_buf_infos(self):
+        return [b.data_ptr() for b in self.kv_buffer], None, None
+
+    def get_state_buf_infos(self):
+        return [b.data_ptr() for b in self.index_k_with_scale_buffer], None, None
+
+
+class _FillReqPool:
+    def __init__(self, counter):
+        self.mamba_pool = _FillMambaPool()
+        self.layer_transfer_counter = counter
+        self.flushed = 0
+
+    def flush_pending_cow(self):
+        self.flushed += 1
+
+    def get_mamba_indices(self, req_pool_indices):
+        return req_pool_indices + 100
+
+    def translate_mamba_indices(self, slots):
+        return slots
+
+    def translate_mamba_write_indices(self, slots):
+        return slots
+
+
+class _FillRunner:
+    def __init__(self, log, last, hidden=6):
+        from sglang.srt.model_executor.model_runner import ModelRunnerOutput
+
+        self._out = ModelRunnerOutput
+        self.log, self.last, self.hidden, self.page_size = log, last, hidden, 4
+        self.kv_index_translator = SimpleNamespace(is_translating=False)
+        self.hisparse_coordinator = None
+        self.model_config = SimpleNamespace(vocab_size=11)
+        counter = _FillCounter(3)
+        self.token_to_kv_pool = _FillKVPool(64, self.page_size, counter)
+        self.req_to_token_pool = _FillReqPool(counter)
+
+    def _maybe_execute_deferred_mamba_cow_and_clear(self, fb):
+        self.log.append("mamba_cow")
+
+    def _forward_raw(self, fb, pp_proxy_tensors, *args, **kwargs):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        self.log.append("model_forward")
+        self.req_to_token_pool.mamba_pool.cleared.append("forward")
+        t, bs = fb.input_ids.shape[0], fb.batch_size
+        if self.last:
+            ret = LogitsProcessorOutput(next_token_logits=torch.randn(bs, 11), hidden_states=torch.randn(t, 2 * self.hidden))
+        else:
+            ret = PPProxyTensors({"hidden_states": torch.randn(t, self.hidden), "residual": torch.randn(3, t, self.hidden)})
+        return self._out(logits_output=ret, can_run_graph=False)
+
+
+class _FillGen:
+    pass
+
+
+class _FillSched:
+    """run_batch stands in for the scheduler work around the forward: allocation, radix insert, KV send."""
+
+    def __init__(self, first, last, log):
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.utils import TypeBasedDispatcher
+
+        self.log = log
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.pp_group = SimpleNamespace(is_first_rank=first, is_last_rank=last, rank_in_group=0 if first else 1)
+        self.tp_worker = SimpleNamespace(model_runner=_FillRunner(log, last))
+        self.queued = []
+        self._request_dispatcher = TypeBasedDispatcher([(_FillGen, self.queued.append)])
+        self.sent = []
+
+    def _poll_timeout_aborts(self):
+        return []
+
+    def run_batch(self, batch, pp_proxy_tensors=None):
+        self.log.append("alloc")
+        out = self.tp_worker.model_runner._forward_raw(batch.fb, pp_proxy_tensors)
+        self.log.extend(["radix_insert", "kv_transfer"])
+        self.sent.append(batch.fb.out_cache_loc.tolist())
+        if self.pp_group.is_last_rank:
+            ids = out.logits_output.next_token_logits.argmax(-1)
+            return SimpleNamespace(next_token_ids=ids, pp_hidden_states_proxy_tensors=None)
+        return SimpleNamespace(pp_hidden_states_proxy_tensors=out.logits_output)
+
+
+def _fill_batch(tokens, bs, max_new_tokens=1, start=0):
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    fb = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.zeros(tokens, dtype=torch.int64),
+        batch_size=bs,
+        out_cache_loc=torch.arange(start, start + tokens, dtype=torch.int64),
+        req_pool_indices=torch.arange(bs, dtype=torch.int64),
+        mamba_track_indices=torch.arange(bs, dtype=torch.int64) + 200,
+        mamba_track_mask=torch.tensor([True] + [False] * (bs - 1)),
+    )
+    reqs = [SimpleNamespace(sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens)) for _ in range(bs)]
+    return SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND, return_logprob=False, reqs=reqs, extend_num_tokens=tokens, fb=fb
+    )
+
+
+class TestWarmupFill(CustomTestCase):
+    def _fill(self, first=True, last=False, off_file="", arm_file="", max_reqs=0, token=7, before_install=None):
+        from sglang.srt.managers.warmup_fill import WarmupFill
+
+        log = []
+        sched = _FillSched(first, last, log)
+        if before_install is not None:
+            before_install(sched)
+        fill = WarmupFill(sched, off_file=off_file, token=token, arm_file=arm_file, max_reqs=max_reqs)
+        fill.install()
+        return sched, fill, log
+
+    def _learn(self, sched):
+        # Two real extend batches of different sizes teach the stage its output layout.
+        sched.run_batch(_fill_batch(10, 2, max_new_tokens=4))
+        sched.run_batch(_fill_batch(14, 4, max_new_tokens=4))
+
+    def test_skip_runs_the_same_scheduler_calls_as_normal_without_the_model_forward(self):
+        sched, fill, log = self._fill()
+        self._learn(sched)
+        log.clear()
+        sched.run_batch(_fill_batch(16, 2, max_new_tokens=4))
+        normal = list(log)
+        log.clear()
+        result = sched.run_batch(_fill_batch(16, 2))
+        self.assertEqual(normal, ["alloc", "model_forward", "radix_insert", "kv_transfer"])
+        self.assertEqual(log, ["alloc", "mamba_cow", "radix_insert", "kv_transfer"])
+        self.assertEqual(sched.sent[-1], sched.sent[-2])
+        tensors = result.pp_hidden_states_proxy_tensors.tensors
+        self.assertEqual(tensors.pop("__warmup_fill__"), 1)
+        self.assertEqual(tuple(tensors["hidden_states"].shape), (16, 6))
+        self.assertEqual(tuple(tensors["residual"].shape), (3, 16, 6))
+        self.assertTrue(all(bool((t == 0).all()) for t in tensors.values()))
+        self.assertEqual((fill.skipped_batches, fill.skipped_tokens), (1, 16))
+        # Every layer wait the forward would make, once per distinct counter, and the pending COW flushed.
+        self.assertEqual(sched.tp_worker.model_runner.token_to_kv_pool.layer_transfer_counter.waits[-3:], [0, 1, 2])
+        self.assertEqual(sched.tp_worker.model_runner.req_to_token_pool.flushed, 1)
+
+    def test_skip_zero_fills_new_kv_rows_index_pages_and_state_slots_only(self):
+        sched, fill, _ = self._fill()
+        self._learn(sched)
+        runner = sched.tp_worker.model_runner
+        kv = runner.token_to_kv_pool
+        before = [b.clone() for b in kv.kv_buffer]
+        index_before = kv.index_k_with_scale_buffer[0].clone()
+        mamba = runner.req_to_token_pool.mamba_pool
+        mamba.cleared.clear()
+        sched.run_batch(_fill_batch(8, 2, start=16))
+        for buf, old in zip(kv.kv_buffer, before):
+            self.assertTrue(bool((buf[16:24] == 0).all()))
+            self.assertTrue(torch.equal(buf[:16], old[:16]) and torch.equal(buf[24:], old[24:]))
+        index = kv.index_k_with_scale_buffer[0]
+        self.assertTrue(bool((index[4:6] == 0).all()))
+        self.assertTrue(torch.equal(index[:4], index_before[:4]) and torch.equal(index[6:], index_before[6:]))
+        # Working slots 100, 101, the one tracked slot 200 (masked-off rows fall back to the working slot).
+        self.assertEqual(mamba.cleared, [[100, 101, 200, 101]] * 2)
+
+    def test_unsupported_layouts_refuse_at_install(self):
+        def untransferable(sched):
+            sched.tp_worker.model_runner.token_to_kv_pool.get_contiguous_buf_infos = lambda: ([123], None, None)
+
+        def translating(sched):
+            sched.tp_worker.model_runner.kv_index_translator.is_translating = True
+
+        with self.assertRaisesRegex(RuntimeError, "no zero-fill rule"):
+            self._fill(before_install=untransferable)
+        with self.assertRaisesRegex(RuntimeError, "directly"):
+            self._fill(before_install=translating)
+        with self.assertRaisesRegex(ValueError, "outside the vocabulary"):
+            self._fill(token=11)
+
+    def test_template_needs_two_batches_differing_in_tokens_and_requests(self):
+        sched, fill, _ = self._fill()
+        # residual's fixed dim 3 equals bs here; a same-bs pair must not mark it per-request.
+        sched.run_batch(_fill_batch(10, 3, max_new_tokens=4))
+        sched.run_batch(_fill_batch(14, 3, max_new_tokens=4))
+        self.assertFalse(fill._template.ready)
+        # The bs=3 capture disagrees with the next one and is dropped; two clean captures are needed.
+        sched.run_batch(_fill_batch(18, 2, max_new_tokens=4))
+        self.assertFalse(fill._template.ready)
+        sched.run_batch(_fill_batch(22, 4, max_new_tokens=4))
+        self.assertTrue(fill._template.ready)
+        out = sched.run_batch(_fill_batch(16, 5))
+        self.assertEqual(tuple(out.pp_hidden_states_proxy_tensors.tensors["residual"].shape), (3, 16, 6))
+
+    def test_later_stages_follow_pp0_and_the_last_stage_emits_the_fixed_token(self):
+        pp0, fill0, _ = self._fill(first=True, last=False)
+        pp1, fill1, log1 = self._fill(first=False, last=True)
+        for tokens, bs in ((10, 2), (14, 4)):
+            batch = _fill_batch(tokens, bs, max_new_tokens=4)
+            out = pp0.run_batch(batch)
+            pp1.run_batch(batch, out.pp_hidden_states_proxy_tensors)
+        for max_new in (1, 4, 1):
+            batch = _fill_batch(16, 2, max_new_tokens=max_new)
+            out = pp0.run_batch(batch)
+            log1.clear()
+            res = pp1.run_batch(batch, out.pp_hidden_states_proxy_tensors)
+            self.assertEqual("model_forward" in log1, max_new != 1)
+            if max_new == 1:
+                self.assertEqual(res.next_token_ids.tolist(), [7, 7])
+        self.assertEqual((fill0.skipped_batches, fill1.skipped_batches), (2, 2))
+        self.assertEqual((fill1.decision_mismatch, fill1.after_off_skips), (0, 0))
+
+    def test_switch_off_is_relayed_in_band_and_final(self):
+        import os
+        import tempfile
+
+        from sglang.srt.managers.warmup_fill import WarmupFillCtl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            off = os.path.join(tmp, "off")
+            pp0, fill0, log0 = self._fill(first=True, last=False, off_file=off)
+            pp1, fill1, _ = self._fill(first=False, last=True)
+            self._learn(pp0)
+            self.assertEqual(pp0._poll_timeout_aborts(), [])
+            open(off, "w").close()
+            fill0._poll_at = 0.0
+            reqs = pp0._poll_timeout_aborts()
+            self.assertEqual([(r.kind, type(r)) for r in reqs], [("off", WarmupFillCtl)])
+            # Each stage processes the same relayed request list before its next batch.
+            for sched in (pp0, pp1):
+                for req in reqs:
+                    sched._request_dispatcher(req)
+            self.assertFalse(fill0.active or fill1.active)
+            self.assertNotIn("_forward_raw", vars(pp0.tp_worker.model_runner))
+            self.assertNotIn("_poll_timeout_aborts", vars(pp0))
+            os.remove(off)
+            fill0.on_ctl(WarmupFillCtl(kind="arm", reason="re-arm must not reopen"))
+            fill0.on_ctl(WarmupFillCtl(kind="off", reason="again"))
+            log0.clear()
+            out = pp0.run_batch(_fill_batch(16, 2))
+            self.assertIn("model_forward", log0)
+            self.assertNotIn("__warmup_fill__", out.pp_hidden_states_proxy_tensors.tensors)
+            self.assertFalse(fill0.active)
+            # A tag that arrives after this stage's latch is a violation, counted, never silent.
+            proxy = out.pp_hidden_states_proxy_tensors
+            proxy.tensors["__warmup_fill__"] = 1
+            pp1.run_batch(_fill_batch(16, 2), proxy)
+            self.assertEqual((fill1.after_off_skips, fill1.decision_mismatch), (1, 1))
+            self.assertEqual(fill0.stats()["after_off_skips"], 0)
+
+    def test_arm_file_then_request_count_latch_off_on_every_stage_alike(self):
+        import os
+        import tempfile
+
+        from unittest import mock
+
+        from sglang.srt.managers import warmup_fill
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(warmup_fill, "_GENERATE_TYPES", (_FillGen,)):
+            arm = os.path.join(tmp, "arm")
+            stages = [self._fill(first=i == 0, last=i == 1, arm_file=arm, max_reqs=3) for i in range(2)]
+            (pp0, fill0, _), (pp1, fill1, _) = stages
+            self.assertFalse(fill0.active or fill1.active)
+            self._learn(pp0)
+            self.assertEqual(fill0.skipped_batches, 0)
+            open(arm, "w").close()
+            fill0._poll_at = 0.0
+            relay = pp0._poll_timeout_aborts()
+            self.assertEqual([r.kind for r in relay], ["arm"])
+            gen = [_FillGen() for _ in range(4)]
+            for g in gen:
+                g.rid = "req"
+            health = _FillGen()
+            health.rid = "HEALTH_CHECK_1"
+            for sched in (pp0, pp1):
+                for req in relay + gen[:2] + [health] + gen[2:3]:
+                    sched._request_dispatcher(req)
+            self.assertTrue(fill0.active and fill1.active)
+            out = pp0.run_batch(_fill_batch(16, 2))
+            self.assertIn("__warmup_fill__", out.pp_hidden_states_proxy_tensors.tensors)
+            # Request 4 > SGLANG_WARMUP_FILL_MAX_REQS latches every stage off before it is queued.
+            for sched, fill in ((pp0, fill0), (pp1, fill1)):
+                sched._request_dispatcher(gen[3])
+                self.assertFalse(fill.active)
+                # The health check is queued but never counted.
+                self.assertEqual((fill.reqs_after_arm, len(sched.queued)), (4, 5))
+            self.assertNotIn("_forward_raw", vars(pp1.tp_worker.model_runner))
+            self.assertEqual(fill0.off_reason, "generate request 4 > SGLANG_WARMUP_FILL_MAX_REQS")
+
+    def test_class_level_hook_installed_after_fill_still_runs_underneath(self):
+        from unittest import mock
+
+        sched, fill, log = self._fill()
+        orig = _FillSched.run_batch
+
+        def around(self_, batch, pp_proxy_tensors=None):
+            log.append("plugin_around")
+            return orig(self_, batch, pp_proxy_tensors)
+
+        with mock.patch.object(_FillSched, "run_batch", around):
+            sched.run_batch(_fill_batch(10, 2, max_new_tokens=4))
+        self.assertEqual(log[0], "plugin_around")
+
+    def test_fill_off_installs_nothing(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.scheduler import Scheduler
+
+        sched = _FillSched(True, False, [])
+        with envs.SGLANG_WARMUP_FILL.override(False):
+            Scheduler.init_warmup_fill(sched)
+        self.assertIsNone(sched.warmup_fill)
+        self.assertNotIn("run_batch", vars(sched))
+        self.assertNotIn("_forward_raw", vars(sched.tp_worker.model_runner))
+        self.assertEqual(len(sched._request_dispatcher._mapping), 1)
+
 if __name__ == "__main__":
     unittest.main()
