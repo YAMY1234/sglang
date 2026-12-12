@@ -27,6 +27,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -362,12 +363,20 @@ class BaseModelLoader(ABC):
 def _validate_default_loader_extra_config(
     *, extra_config: dict, load_format: LoadFormat
 ) -> None:
+    if "enable_rank_local_load" in extra_config:
+        if not isinstance(extra_config["enable_rank_local_load"], bool):
+            raise ValueError("enable_rank_local_load must be a boolean")
+        if extra_config["enable_rank_local_load"] and load_format not in (
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+        ):
+            raise ValueError("enable_rank_local_load requires AUTO or SAFETENSORS")
     if load_format == LoadFormat.INSTANTTENSOR:
         # Pass extra config directly to InstantTensor and let it report invalid
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
+    allowed_keys = {"enable_multithread_load", "num_threads", "enable_rank_local_load"}
     if load_format == LoadFormat.FASTSAFETENSORS:
         allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
@@ -419,6 +428,9 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        weight_name_filter_factory: Optional[Callable] = None
+        """Build a checkpoint-name predicate from the constructed model."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -430,6 +442,9 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "allow_patterns_overrides", None
                 ),
                 model_config=model_config,
+                weight_name_filter_factory=getattr(
+                    model, "get_weight_name_filter", None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -631,6 +646,40 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
 
+        weight_name_filter = None
+        if extra_config.get("enable_rank_local_load", False):
+            factory = source.weight_name_filter_factory
+            if factory is None:
+                # Draft architectures have separate loading rules; do not apply
+                # the target's ownership predicate to a draft checkpoint.
+                if (
+                    source.model_config is None
+                    or not source.model_config.is_draft_model
+                ):
+                    raise ValueError("Model does not support enable_rank_local_load")
+            else:
+                if not use_safetensors:
+                    raise ValueError("Rank-local loading requires safetensors")
+                if (
+                    get_model().weight_loader_prefetch_checkpoints
+                    or startup_prefetch_started
+                    or startup_prefetch_active
+                ):
+                    raise ValueError(
+                        "Rank-local loading requires no whole-file prefetch"
+                    )
+                keep = factory()
+                draft_idx = self.load_config.draft_model_idx
+
+                def weight_name_filter(name):
+                    if draft_idx is not None:
+                        match = self._MTP_PATTERN.match(name)
+                        if match is not None:
+                            if int(match.group(1)) != draft_idx:
+                                return False
+                            name = name.replace(match.group(), "model.mtp.layers.0.")
+                    return keep(source.prefix + name)
+
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -705,6 +754,11 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    **(
+                        {"weight_name_filter": weight_name_filter}
+                        if weight_name_filter is not None
+                        else {}
+                    ),
                 )
             else:
                 weights_iterator = safetensors_weights_iterator(
@@ -713,6 +767,11 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    **(
+                        {"weight_name_filter": weight_name_filter}
+                        if weight_name_filter is not None
+                        else {}
+                    ),
                 )
 
         else:

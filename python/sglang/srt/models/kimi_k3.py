@@ -4557,6 +4557,99 @@ class KimiK3LinearForCausalLM(nn.Module):
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
         )
 
+    def get_weight_name_filter(self):
+        """Snapshot rank ownership before safetensors materializes any weights.
+
+        Dense/stacked tensors still use their native TP loaders. In particular,
+        FP4 packing, block scales and replicated/shared experts are unchanged.
+        Unknown expert implementations are kept in full; EPLB uses its CPU map.
+        """
+        from sglang.srt.eplb.expert_location import (
+            get_global_expert_location_metadata,
+        )
+
+        params = dict(self.named_parameters())
+        expert_mapping = {
+            entry[1]: entry
+            for entry in FusedMoE.make_expert_params_mapping(
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+                num_experts=self.config.num_experts or 0,
+            )
+        }
+        local_experts = {}
+        for layer_id in range(self.model.start_layer, self.model.end_layer):
+            experts = getattr(self.model.layers[layer_id].mlp, "experts", None)
+            if not isinstance(experts, FusedMoE):
+                continue
+            metadata = (
+                get_global_expert_location_metadata()
+                if experts.uses_expert_location
+                else None
+            )
+            if (
+                metadata is None
+                or layer_id >= metadata.physical_to_logical_map_cpu.shape[0]
+            ):
+                local_experts[layer_id] = frozenset(
+                    i
+                    for i in range(self.config.num_experts or 0)
+                    if experts._map_global_expert_id_to_local_expert_id(i) != -1
+                )
+            else:
+                # The native loader fills every physical replica in this
+                # storage rank's routed interval, not just dispatch candidates.
+                first = experts._expert_storage_rank * experts._num_local_routed
+                local_experts[layer_id] = frozenset(
+                    metadata.physical_to_logical_map_cpu[
+                        layer_id, first : first + experts._num_local_routed
+                    ].tolist()
+                )
+
+        def keep(name):
+            layer_id = get_layer_id(name)
+            if layer_id is not None and not (
+                self.model.start_layer <= layer_id < self.model.end_layer
+                and layer_id < self.config.num_hidden_layers
+            ):
+                return False
+            if any(
+                suffix in name
+                for suffix in (
+                    "rotary_emb.inv_freq",
+                    "rotary_emb.cos_cached",
+                    "rotary_emb.sin_cached",
+                )
+            ):
+                return False
+            match = _EXPERT_WEIGHT_NAME.search(name)
+            if match is not None and layer_id in local_experts:
+                entry = expert_mapping.get(match.group(0))
+                if entry is not None:
+                    param_name, weight_name, expert_id, _ = entry
+                    mapped = name.replace(weight_name, param_name)
+                    if not _is_npu:
+                        mapped = mapped.replace("weight_packed", "weight")
+                    param = params.get(mapped)
+                    if param is None:
+                        return False
+                    if not getattr(param, "_sglang_require_global_experts", False):
+                        return expert_id in local_experts[layer_id]
+            # PP endpoint weights are unstacked; all other names are left to
+            # load_weights, including quantization aliases and fused projections.
+            if name in (
+                "model.embed_tokens.weight",
+                "model.norm.weight",
+                "model.output_attn_res_norm.weight",
+                "model.output_attn_res_proj.weight",
+                "lm_head.weight",
+            ):
+                return name in params
+            return True
+
+        return keep
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         use_full_rank_gate = bool(
             (self.config.linear_attn_config or {}).get("use_full_rank_gate", False)
@@ -5340,6 +5433,32 @@ class KimiK3ForConditionalGeneration(nn.Module):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         return hidden_states
+
+    def get_weight_name_filter(self):
+        mapper = getattr(self, "hf_to_sglang_mapper", None)
+        language_filter = (
+            self.language_model.get_weight_name_filter()
+            if self.language_model is not None
+            else None
+        )
+        vision_params = (
+            set()
+            if self.config.language_only
+            else set(dict(self.named_parameters(remove_duplicate=False)))
+        )
+
+        def keep(name):
+            if mapper is not None:
+                name = mapper._map_name(name)
+                if name is None:
+                    return False
+            if "vision_tower" in name or "mm_projector" in name:
+                return name in vision_params
+            return language_filter is not None and language_filter(
+                name.replace("language_model.", "")
+            )
+
+        return keep
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         mapper = getattr(self, "hf_to_sglang_mapper", None)

@@ -12,6 +12,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import struct
@@ -1143,14 +1144,72 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _filtered_safetensors_weights_without_mmap(
+    st_file: str, weight_name_filter: Callable[[str], bool]
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Read selected tensor ranges without mmap, pinned memory or a second copy.
+
+    Validate the complete header's shape/offset coverage before reading data,
+    including skipped tensors. Read directly into ordinary owning CPU tensors.
+    """
+    with open(st_file, "rb", buffering=0) as f:
+        file_size = os.fstat(f.fileno()).st_size
+        header_size = struct.unpack("<Q", f.read(8))[0]
+        if header_size > 100_000_000 or header_size + 8 > file_size:
+            raise ValueError(f"Invalid safetensors header size in {st_file}")
+        header = json.loads(f.read(header_size))
+        header.pop("__metadata__", None)
+        data_start = 8 + header_size
+        names = sorted(header, key=lambda name: header[name]["data_offsets"])
+        offset = 0
+        for name in names:
+            info = header[name]
+            start, end = info["data_offsets"]
+            shape = info["shape"]
+            dtype = safetensors.torch._getdtype(info["dtype"])
+            if (
+                any(type(dim) is not int or dim < 0 for dim in shape)
+                or start != offset
+                or end - start != math.prod(shape) * dtype.itemsize
+            ):
+                raise ValueError(f"Invalid safetensors tensor metadata: {name}")
+            offset = end
+        if data_start + offset != file_size:
+            raise ValueError(f"Safetensors payload size mismatch in {st_file}")
+
+        # Preserve the native single-thread loader's name order. Multi-thread
+        # loading also yields sorted names after its per-file buffer is filled.
+        for name in sorted(header):
+            if not weight_name_filter(name):
+                continue
+            info = header[name]
+            start, end = info["data_offsets"]
+            dtype = safetensors.torch._getdtype(info["dtype"])
+            if start == end:
+                yield name, torch.empty(info["shape"], dtype=dtype, device="cpu")
+                continue
+            data = torch.empty(end - start, dtype=torch.uint8, device="cpu")
+            view = memoryview(data.numpy())
+            f.seek(data_start + start)
+            while view:
+                size = f.readinto(view)
+                if not size:
+                    raise EOFError(f"Truncated safetensors tensor {name} in {st_file}")
+                view = view[size:]
+            yield name, data.view(dtype).reshape(info["shape"])
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    weight_name_filter: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
+    if weight_name_filter is not None and prefetch:
+        raise ValueError("Rank-local loading requires no whole-file prefetch")
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1168,7 +1227,11 @@ def safetensors_weights_iterator(
         bar_format=BAR_FORMAT,
         position=tqdm._get_free_pos(),
     ):
-        if disable_mmap:
+        if disable_mmap and weight_name_filter is not None:
+            yield from _filtered_safetensors_weights_without_mmap(
+                st_file, weight_name_filter
+            )
+        elif disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
@@ -1176,7 +1239,8 @@ def safetensors_weights_iterator(
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
-                    yield name, f.get_tensor(name)
+                    if weight_name_filter is None or weight_name_filter(name):
+                        yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
@@ -1330,6 +1394,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    weight_name_filter: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1337,6 +1402,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
     """
+    if weight_name_filter is not None and prefetch:
+        raise ValueError("Rank-local loading requires no whole-file prefetch")
     prefetch_handle = None
     if prefetch and not disable_mmap:
         prefetch_handle = _prefetch_all_checkpoints(
@@ -1347,12 +1414,20 @@ def buffered_multi_thread_safetensors_weights_iterator(
     )
 
     def _load_file(st_file: str):
-        if disable_mmap:
+        if disable_mmap and weight_name_filter is not None:
+            result = dict(
+                _filtered_safetensors_weights_without_mmap(st_file, weight_name_filter)
+            )
+        elif disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
+                result = {
+                    k: f.get_tensor(k)
+                    for k in f.keys()
+                    if weight_name_filter is None or weight_name_filter(k)
+                }
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.
