@@ -1406,6 +1406,9 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     )
                 if sampling_mask_finish_reason is not None:
+                    if self._recover_failed_external_result(req):
+                        advance_logprob_pt(i, req)
+                        continue
                     req.request_finish(sampling_mask_finish_reason)
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
@@ -1421,6 +1424,11 @@ class SchedulerDisaggregationPrefillMixin:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
+                        if self._recover_failed_external_result(
+                            req, unaccepted_token=True
+                        ):
+                            advance_logprob_pt(i, req)
+                            continue
                         error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
                         prepare_abort(
                             req,
@@ -2384,6 +2392,81 @@ class SchedulerDisaggregationPrefillMixin:
                     num_kv_tokens=seg_end - seg_start,
                 )
         req.start_send_idx = end_idx
+
+    def _recover_failed_external_result(
+        self: Scheduler, req: Req, *, unaccepted_token: bool = False
+    ) -> bool:
+        """Park an invalid output whose linker coordinates pipeline recovery.
+
+        Only an existing result-error branch calls this. A later stage may
+        discover a failed read after an earlier stage receives its invalid
+        sampled token. Keep that request's schedule until all stages retry it.
+        """
+        if not self.enable_unified_cache_external_linker:
+            return False
+        handle = self.tree_cache.linker.cache_linker.handle_failed_result
+        if handle is None or not handle(req):
+            return False
+        if unaccepted_token:
+            # Grammar did not accept this token; retry must not roll it back.
+            req.output_ids.pop()
+        req.skip_radix_cache_insert = True
+        self.checkpoint_disagg_prefill(req)
+        move([req], self.disagg_prefill_transfer_queue)
+        if (
+            get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            req.disagg_kv_sender.mark_prefill_complete()
+        req.time_stats.set_prefill_transfer_queue_entry_time()
+        return True
+
+    def requeue_failed_load(
+        self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False
+    ) -> None:
+        """Retry a failed external read without changing the decode handshake.
+
+        Called only after the pipeline has no step in flight for this request
+        and any earlier stage's send has released its pages. ``src`` is accepted
+        for callers shared with the source-list queue API; this tree's move
+        finds the owner directly. A stage already complete at decode keeps its
+        sender's cursor and conclusion; the caller withholds its retry's sends.
+        """
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if req.output_ids:
+            if req.grammar is not None:
+                req.grammar.rollback(len(req.output_ids))
+                req.grammar.finished = False
+            if req.return_logprob:
+                req.logprob.output_token_logprobs_val.clear()
+                req.logprob.output_token_logprobs_idx.clear()
+                req.logprob.output_top_logprobs_val.clear()
+                req.logprob.output_top_logprobs_idx.clear()
+                req.logprob.output_token_ids_logprobs_val.clear()
+                req.logprob.output_token_ids_logprobs_idx.clear()
+            if req.return_sampling_mask:
+                req.sampling_mask_rows.take()
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.customized_info = None
+        if not kept_at_decode:
+            req.disagg_kv_sender.curr_idx = 0
+            req.kv_sent_on_transfer_info = False
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.end_send_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.clear_requested_finish()
+        req.discard_output_reason = None
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        move([req], self.waiting_queue, at=0)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

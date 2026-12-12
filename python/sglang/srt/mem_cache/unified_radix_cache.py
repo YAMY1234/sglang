@@ -5349,13 +5349,19 @@ class UnifiedRadixCache(BasePrefixCache):
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
 
+            handle = self.linker.cache_linker.handle_failed_load
+            aborted = []
             for req in failed:
                 req.skip_radix_cache_insert = True
+                if handle is not None and handle(req):
+                    continue
                 req.request_discard(
                     FINISH_ABORT(
                         "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
                     )
                 )
+                aborted.append(req)
+            return aborted
         return failed
 
     def _raise_if_storage_workers_died(self) -> None:

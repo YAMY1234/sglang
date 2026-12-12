@@ -208,6 +208,13 @@ class UnifiedCacheLinker(ABC):
     # scheduler never calls finish_layer_wise_loading; at a batch's result it
     # asks load_failed per request instead.
     finishes_itself = False
+    # Optional failure-only handoff. True keeps the request in its pipeline
+    # schedule while the backend coordinates a miss/recompute on every stage.
+    # The backend must withhold sends and eventually requeue the request.
+    handle_failed_load: Optional[Callable[[Req], bool]] = None
+    # An invalid sampled result may be downstream of another stage's failed
+    # read before its notice arrives. The backend may recover this round too.
+    handle_failed_result: Optional[Callable[[Req], bool]] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -1094,7 +1101,11 @@ class UnifiedCacheLinkerWrapper:
                 self.unverified_load_rids.discard(rid)
         if out:
             logger.error(
-                "External linker load failed; aborting %d request(s): %s",
+                (
+                    "External linker load failed for %d request(s): %s"
+                    if self.cache_linker.handle_failed_load is not None
+                    else "External linker load failed; aborting %d request(s): %s"
+                ),
                 len(out),
                 out,
             )
