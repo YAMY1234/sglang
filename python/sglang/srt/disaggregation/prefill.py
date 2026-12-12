@@ -1445,6 +1445,15 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
             if poll in (KVPoll.Retry, KVPoll.RetryReady):
+                if (
+                    getattr(req, "_atrium_read_retry", None) is None
+                    and getattr(req, "_atrium_read_attempt", 0) > 0
+                ):
+                    # PP status replication can still contain the old attempt's
+                    # Retry/Ready after cold replay has reached this queue.
+                    # Atrium never adopts another selected read for this RID.
+                    undone_reqs.append(req)
+                    continue
                 # The existing PP release relay carries one decision to every
                 # stage. Reuse that boundary; no new collective or queue scan.
                 self.begin_atrium_read_retry(req, "pipeline peer read failure")

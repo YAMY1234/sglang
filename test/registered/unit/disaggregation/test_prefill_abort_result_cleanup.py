@@ -518,6 +518,29 @@ class TestSelectedReadRetry(CustomTestCase):
         self.assertEqual(req._atrium_read_attempt, 1)
         self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
 
+    def test_relay_ignores_old_retry_states_after_cold_replay(self):
+        for stale_poll in (KVPoll.Retry, KVPoll.RetryReady):
+            with self.subTest(stale_poll=stale_poll):
+                scheduler = _Scheduler()
+                req = self.request()
+                req.pending_bootstrap = False
+                scheduler.begin_atrium_read_retry(req, "counter")
+                del req._atrium_read_retry
+                del req._atrium_read_retry_ready
+                scheduler._atrium_read_retries.clear()
+                scheduler.disagg_prefill_inflight_queue = [req]
+                scheduler.finish_atrium_read_retry = Mock()
+                scheduler.process_disagg_prefill_inflight_queue(
+                    pp_consensus_polls=[stale_poll]
+                )
+                req.disagg_kv_sender.begin_atrium_retry.assert_called_once_with(1, "counter")
+                req.disagg_kv_sender.mark_atrium_retry_ready.assert_not_called()
+                scheduler.finish_atrium_read_retry.assert_not_called()
+                self.assertEqual(req._atrium_read_attempt, 1)
+                self.assertFalse(hasattr(req, "_atrium_read_retry"))
+                self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+                self.assertTrue(req.kv.holds_kv)
+
     @patch("sglang.srt.disaggregation.prefill.release_kv_cache", side_effect=_free_req)
     def test_cold_restart_clears_prior_output_and_preserves_metadata(self, release):
         scheduler = _Scheduler()
@@ -810,6 +833,19 @@ class TestSelectedReadRetry(CustomTestCase):
                         if req.grammar is not None:
                             self.assertIsNone(req.grammar.current_token)
                         scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+                    if relay:
+                        for stale_poll in (KVPoll.Retry, KVPoll.RetryReady):
+                            # Remote PP status delivery lags the completed retry;
+                            # the real consensus poll must not begin attempt 2.
+                            with patch.object(
+                                managers[0].request_status, "collect",
+                                return_value=[KVPoll.Transferring] * 7 + [stale_poll],
+                            ):
+                                release_pass()
+                            self.assertTrue(all(r._atrium_read_attempt == 1 for r in requests))
+                            self.assertTrue(all(not hasattr(r, "_atrium_read_retry") for r in requests))
+                            self.assertTrue(all(s.disagg_prefill_inflight_queue == [r] for s, r in zip(schedulers, requests)))
+                            self.assertEqual(freed, list(range(8)))
                     fixture._run_queued(managers[7])
                     deliver()
                     for stage in range(7):
