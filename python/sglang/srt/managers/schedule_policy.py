@@ -236,6 +236,7 @@ class SchedulePolicy:
             )
         )
         self._prefix_rematch_this_pass: Optional[Set[str]] = None
+        self.prefix_values_from_events = False
         self._prefix_match_seconds = 0.0
         self._spf_processed_tokens = 0
         self._spf_aged_promotions = 0
@@ -459,6 +460,18 @@ class SchedulePolicy:
                     )
         return temporary_deprioritized
 
+    def use_event_prefix_values(self) -> bool:
+        """For an external cache that keeps no KV in the local tree and marks
+        every change to a waiting request's hit (mark_prefix_dirty, same RIDs on
+        every rank): SPF matches a request on arrival and when marked, so the
+        values of skipped requests stay exact. Call once, before serving."""
+        if self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            return False
+        self.prefix_values_from_events = self.prefix_rematch_enabled = True
+        self._prefix_matched_at.clear()
+        self._prefix_match_dirty.clear()
+        return True
+
     def mark_prefix_dirty(self, rids) -> None:
         """Accept shared external-cache changes from the existing request envelope.
 
@@ -478,6 +491,14 @@ class SchedulePolicy:
         ceil(queue_size / budget) passes. Shared external changes bypass that
         budget on the next pass. Admission always re-matches.
         """
+        if self.prefix_values_from_events:
+            # Reset requests (arrival, retraction, requeue) have no last_node.
+            dirty = self._prefix_match_dirty
+            rematch = {
+                r.rid for r in waiting_queue if r.last_node is None or r.rid in dirty
+            }
+            dirty.clear()
+            return rematch
         refresh_passes = envs.SGLANG_SPF_MATCH_REFRESH_PASSES.get()
         max_per_pass = envs.SGLANG_SPF_MATCH_MAX_PER_PASS.get()
         if (
@@ -587,7 +608,8 @@ class SchedulePolicy:
             keep = max(page_size, int(budget * share) // page_size * page_size)
         reserved = 0
         reserved_kv = 0
-        rematch = self._prefix_rematch_this_pass
+        # Event-maintained values are current, and their last_node is the root.
+        rematch = None if self.prefix_values_from_events else self._prefix_rematch_this_pass
         for req in waiting_queue:
             # Chunk headroom locks last_node before the admission re-match.
             # A skipped match can name an evicted node. Stop at the shared

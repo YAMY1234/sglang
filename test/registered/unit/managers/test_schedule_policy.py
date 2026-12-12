@@ -646,6 +646,70 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
         match.assert_not_called()
         self.assertEqual(limit, 960)
 
+    def _event_policy(self):
+        policy = self._policy()
+        self.assertTrue(policy.use_event_prefix_values())
+        return policy
+
+    def test_event_values_match_arrivals_once_then_only_marked_waiters(self):
+        # The bounded-refresh settings do not apply to event-maintained values.
+        for cap, passes in ((0, 0), (2, 0), (0, 3)):
+            with self.subTest(cap=cap, passes=passes), patch.dict(os.environ, {
+                "SGLANG_SPF_MATCH_MAX_PER_PASS": str(cap),
+                "SGLANG_SPF_MATCH_REFRESH_PASSES": str(passes),
+            }):
+                self.setUp()
+                policy, queue = self._event_policy(), list(self.reqs)
+                order, matched = self._run(policy, queue, None)
+                self.assertEqual((order, matched), (self.SPF_ORDER, {r.rid for r in self.reqs}))
+                for _ in range(3):
+                    order, matched = self._run(policy, queue, None)
+                    self.assertEqual((order, matched), (self.SPF_ORDER, set()))
+                # The cache publishes r5's new hit; one pass later it leads.
+                self._cache([5 * 100000 + t for t in range(3992)])
+                policy.mark_prefix_dirty(("r5", "retired", "r5"))
+                queue.append(self._req(6, 4000, 4010))
+                order, matched = self._run(policy, queue, None)
+                self.assertEqual(matched, {"r5", "r6"})
+                self.assertEqual(order[:2], ["r5", "r6"])
+                self.assertEqual(policy._prefix_match_dirty, set())
+                self.assertEqual(self._run(policy, queue, None)[1], set())
+
+    def test_event_values_rematch_a_reset_request_with_the_same_rid(self):
+        policy, queue = self._event_policy(), list(self.reqs)
+        self._run(policy, queue, None)
+        self.assertEqual(queue[0].rid, "r0")
+        queue[0].reset_for_retract()  # retraction and optimistic requeue
+        reused = next(i for i, r in enumerate(queue) if r.rid == "r4")
+        queue[reused] = self._req(4, 2048, 2600)  # a new request object, same RID
+        order, matched = self._run(policy, queue, None)
+        self.assertEqual((order, matched), (self.SPF_ORDER, {"r0", "r4"}))
+
+    def test_event_values_stay_off_for_native_and_other_policies(self):
+        other = SchedulePolicy("hrrn", self.tree, True, False, False)
+        self.assertFalse(other.use_event_prefix_values())
+        self.assertFalse(other.prefix_values_from_events)
+        policy, queue = self._policy(), list(self.reqs)
+        self.assertFalse(policy.prefix_values_from_events)
+        for _ in range(3):
+            self.assertEqual(self._run(policy, queue, None), (self.SPF_ORDER, {r.rid for r in self.reqs}))
+            self.assertIsNone(policy._prefix_rematch_this_pass)
+
+    def test_event_values_chunk_limit_reads_every_current_waiter(self):
+        native, event = self._policy(), self._event_policy()
+        queues = [list(self.reqs), list(self.reqs)]
+        chunk = SimpleNamespace(full_untruncated_fill_ids=range(8192), prefix_len=0)
+        for _ in range(2):
+            self._run(native, queues[0], None)
+            self._run(event, queues[1], None)
+        self.assertEqual(event._prefix_rematch_this_pass, set())
+        with patch.object(schedule_policy, "match_kv_cache") as match:
+            limits = [p.shortest_prefill_chunk_limit(chunk, q, 4096, 64)
+                      for p, q in ((native, queues[0]), (event, queues[1]))]
+        match.assert_not_called()
+        self.assertEqual(limits[1], limits[0])
+        self.assertLess(limits[0], 4096 - 64)
+
 
 class TestWaitingPrefixWork(CustomTestCase):
     def test_immutable_prompt_is_borrowed_and_output_tokens_still_participate(self):
