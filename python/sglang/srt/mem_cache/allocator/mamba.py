@@ -22,7 +22,7 @@ free-slot bookkeeping.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Iterator, Optional
 
 import torch
 
@@ -34,10 +34,8 @@ class MambaSlotAllocator:
     def __init__(self, size: int, device: str):
         self.size = size
         self.device = device
-        # Set by alloc_group_begin(); alloc(1) takes its next slot until alloc_group_end().
-        # A cursor, not split(1): an admission pass pays per slot taken, not per waiter.
-        self._group: Optional[torch.Tensor] = None
-        self._group_used = 0
+        # Set by alloc_group_begin(); alloc(1) drains it until alloc_group_end().
+        self._alloc_iter: Optional[Iterator] = None
         self.clear()
 
     def available_size(self) -> int:
@@ -50,22 +48,25 @@ class MambaSlotAllocator:
 
     def alloc_group_begin(self, num_reqs: int):
         """Pre-allocate a batch of slots for match_prefix to amortize overhead."""
-        self._group, self._group_used = None, 0
+        self._alloc_iter = None
         if num_reqs > 0:
-            self._group = self._do_alloc(num_reqs)
+            result = self._do_alloc(num_reqs)
+            if result is not None:
+                self._alloc_iter = iter(result.split(1))
 
     def alloc_group_end(self):
         """Return any unused pre-allocated slots from the current group."""
-        group, used = self._group, self._group_used
-        if group is not None and used < len(group):
-            self.free(group[used:])
-        self._group = None
+        if self._alloc_iter is not None:
+            remaining = list(self._alloc_iter)
+            if remaining:
+                self.free(torch.cat(remaining))
+        self._alloc_iter = None
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
-        group, used = self._group, self._group_used
-        if group is not None and need_size == 1 and used < len(group):
-            self._group_used = used + 1
-            return group[used : used + 1]
+        if self._alloc_iter is not None and need_size == 1:
+            slot = next(self._alloc_iter, None)
+            if slot is not None:
+                return slot
         return self._do_alloc(need_size)
 
     def _do_alloc(self, need_size: int) -> Optional[torch.Tensor]:
