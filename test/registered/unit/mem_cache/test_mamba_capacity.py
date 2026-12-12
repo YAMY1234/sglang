@@ -187,6 +187,22 @@ class TestMambaCapacity(unittest.TestCase):
                 else:
                     cache.evict_for_alloc.assert_not_called()
 
+    def test_group_slots_and_surplus_match_per_slot_draws(self):
+        alloc = MambaSlotAllocator(8, "cpu")
+        alloc.alloc_group_begin(4)
+        taken = [alloc.alloc(1).tolist() for _ in range(2)]
+        alloc.alloc_group_end()
+        self.assertEqual(taken, [[1], [2]])
+        self.assertEqual(alloc.free_slots.tolist(), [5, 6, 7, 8, 3, 4])
+        alloc.alloc_group_begin(9)  # more than free: no group, each draw is direct
+        self.assertEqual(alloc.alloc(1).tolist(), [5])
+        alloc.alloc_group_end()
+        self.assertEqual(alloc.available_size(), 5)
+        alloc.alloc_group_begin(1)  # a spent group falls back to direct draws
+        self.assertEqual([alloc.alloc(1).tolist(), alloc.alloc(1).tolist()], [[6], [7]])
+        alloc.alloc_group_end()
+        self.assertEqual(alloc.free_slots.tolist(), [8, 3, 4])
+
     def test_tracking_buffer_settings(self):
         pool, held = make_pool(1, lazy=True)
         cache = make_cache(pool, held, 1)
