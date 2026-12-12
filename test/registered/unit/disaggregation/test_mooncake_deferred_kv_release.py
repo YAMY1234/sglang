@@ -4,6 +4,7 @@ The bootstrap thread records the ACK target while a transfer is outstanding.
 Only the transfer worker can send that ACK after its write has drained.
 """
 
+import queue
 import threading
 import unittest
 from collections import defaultdict
@@ -18,7 +19,7 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
+from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.disaggregation.utils import DisaggregationMode
@@ -102,6 +103,8 @@ class TestMooncakeAbortNotification(
         """Wire transfer_worker to num_dsts decode ranks that all need the room."""
         manager.enable_trace = False
         manager.enable_staging = False
+        manager.settle_diag = None
+        manager._xt_interval = 0
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.bootstrap_port = 8998
@@ -264,6 +267,186 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.maybe_send_extra.assert_called_once()
         manager.send_aux.assert_not_called()
         self.assertEqual(manager.request_status[ROOM], KVPoll.Success)
+
+
+class TestMooncakeSelectedReadRetry(CustomTestCase):
+    def _retry_manager(self, queues=1):
+        manager = _manager(status=KVPoll.Transferring)
+        TestMooncakeAbortNotification._prepare_worker(self, manager)
+        manager.local_ip, manager.rank_port = "10.0.0.1", 5000
+        manager.settle_diag = None
+        manager._xt_interval = 0
+        manager.transfer_queues = [queue.Queue() for _ in range(queues)]
+        return manager
+
+    def _run_queued(self, manager, index=0):
+        tasks = manager.transfer_queues[index]
+        worker_queue = MagicMock()
+        worker_queue.put.side_effect = tasks.put
+        worker_queue.get.side_effect = lambda: (
+            tasks.get_nowait() if not tasks.empty() else None
+        )
+        manager.transfer_worker(worker_queue, MagicMock())
+
+    def _ack(self, manager, attempt=1):
+        return manager.handle_atrium_retry_message([
+            b"ATRIUM_RETRY_ACK", str(ROOM).encode(), str(attempt).encode(),
+            DECODE_IP.encode(), str(DECODE_PORT).encode(),
+        ])
+
+    def test_queued_chunks_are_dropped_before_decode_reset(self):
+        manager = self._retry_manager()
+        manager.transfer_queues[0].put(_chunk())
+        manager.begin_atrium_retry(ROOM, 1, "generation changed")
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        self._run_queued(manager)
+        manager.send_kvcache.assert_not_called()
+        self.assertEqual(manager._staging_outstanding.get(ROOM, 0), 0)
+        self.assertEqual(manager._send_multipart_locked.call_count, 1)
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        self._ack(manager, attempt=0)
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        self._ack(manager)
+        self.assertTrue(manager.atrium_retry_ready(ROOM, 1))
+
+    def test_active_send_keeps_pages_owned_until_native_completion_and_ack(self):
+        manager = self._retry_manager()
+        entered, complete = threading.Event(), threading.Event()
+
+        def transfer(*args, **kwargs):
+            entered.set()
+            if not complete.wait(5):
+                raise RuntimeError("test did not complete native transfer")
+            return 0
+
+        manager.send_kvcache.side_effect = transfer
+        tasks = manager.transfer_queues[0]
+        tasks.put(_chunk())
+        worker = threading.Thread(
+            target=manager.transfer_worker, args=(tasks, MagicMock())
+        )
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            manager.begin_atrium_retry(ROOM, 1, "consumer rejected")
+            self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+            manager._send_multipart_locked.assert_not_called()
+            tasks.put(None)
+        finally:
+            complete.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        self._ack(manager)
+        self.assertTrue(manager.atrium_retry_ready(ROOM, 1))
+
+    def test_deferred_chunk_behind_fence_still_has_to_drain(self):
+        manager = self._retry_manager()
+        manager.begin_atrium_retry(ROOM, 1, "cancelled landing")
+        # The worker's staging defer can put its already-counted chunk behind
+        # the first fence. A second queue turn must drop that chunk first.
+        chunk = _chunk()
+        chunk.staging_counted = True
+        manager._staging_outstanding[ROOM] = 1
+        manager.transfer_queues[0].put(chunk)
+        self._run_queued(manager)
+        manager.send_kvcache.assert_not_called()
+        self.assertEqual(manager._staging_outstanding.get(ROOM, 0), 0)
+        self.assertEqual(manager._send_multipart_locked.call_count, 1)
+        self._ack(manager)
+        self.assertTrue(manager.atrium_retry_ready(ROOM, 1))
+
+    def test_all_native_worker_queues_must_pass_the_fence(self):
+        manager = self._retry_manager(queues=2)
+        manager.begin_atrium_retry(ROOM, 1, "raw transport failed")
+        self._run_queued(manager, 0)
+        manager._send_multipart_locked.assert_not_called()
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        self._run_queued(manager, 1)
+        self.assertEqual(manager._send_multipart_locked.call_count, 1)
+
+    def test_absent_decode_allocation_waits_for_native_bootstrap(self):
+        manager = self._retry_manager()
+        infos = manager.transfer_infos.pop(ROOM)
+        manager.begin_atrium_retry(ROOM, 1, "counter mismatch")
+        self._run_queued(manager)
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        manager._send_multipart_locked.assert_not_called()
+        manager.transfer_infos[ROOM] = infos
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        manager._send_multipart_locked.assert_not_called()
+        manager._atrium_retry_metadata_arrived(ROOM)
+        self.assertEqual(manager._send_multipart_locked.call_count, 1)
+        self._ack(manager)
+        self.assertTrue(manager.atrium_retry_ready(ROOM, 1))
+
+    def test_partial_bootstrap_does_not_publish_or_finalize_a_retry(self):
+        manager = self._retry_manager()
+        TestMooncakeAbortNotification._prepare_worker(self, manager, num_dsts=2)
+        key, info = manager.transfer_infos[ROOM].popitem()
+        sender = CommonKVSender.__new__(CommonKVSender)
+        sender.kv_mgr, sender.bootstrap_room = manager, ROOM
+        manager.begin_atrium_retry(ROOM, 1, "read failed before allocation")
+        self._run_queued(manager)
+        self.assertFalse(sender.atrium_retry_bootstrapped(1))
+        manager._send_multipart_locked.assert_not_called()
+        manager.transfer_infos[ROOM][key] = info
+        self.assertTrue(sender.atrium_retry_bootstrapped(1))
+        manager._atrium_retry_metadata_arrived(ROOM)
+        self.assertEqual(manager._send_multipart_locked.call_count, 2)
+
+    def test_unsettled_native_dma_never_claims_a_drain(self):
+        manager = self._retry_manager()
+        manager.enable_deferred_decode_kv_release = False
+        manager._poison_unsettled_send(ROOM)
+        manager.begin_atrium_retry(ROOM, 1, "read failed")
+        self._run_queued(manager)
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        manager._send_multipart_locked.assert_not_called()
+
+    def test_scheduler_readiness_never_locks_or_sends(self):
+        manager = self._retry_manager()
+        manager.begin_atrium_retry(ROOM, 1, "read failed")
+        state = manager._atrium_retries[ROOM]
+        state.lock = MagicMock()
+        state.lock.__enter__.side_effect = AssertionError("scheduler locked")
+        self.assertFalse(manager.atrium_retry_ready(ROOM, 1))
+        state.ready = True
+        self.assertTrue(manager.atrium_retry_ready(ROOM, 1))
+        state.lock.__enter__.assert_not_called()
+        manager._send_multipart_locked.assert_not_called()
+
+    def test_completed_peer_keeps_destinations_for_later_pp_retry(self):
+        manager = self._retry_manager()
+        manager.transfer_queues[0].put(_last_chunk())
+        self._run_queued(manager)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Success)
+        self.assertIn(ROOM, manager.transfer_infos)
+        manager.begin_atrium_retry(ROOM, 1, "peer stage read failed")
+        self._run_queued(manager)
+        self.assertEqual(manager._send_multipart_locked.call_count, 1)
+
+    def test_sender_reopens_only_after_reset_ack(self):
+        manager = self._retry_manager()
+        sender = CommonKVSender.__new__(CommonKVSender)
+        sender.kv_mgr, sender.bootstrap_room = manager, ROOM
+        sender.curr_idx = 99
+        sender.conclude_state = KVPoll.Success
+        sender.begin_atrium_retry(1, "owner changed")
+        self.assertIsNone(sender.conclude_state)
+        sender.send(np.array([1], dtype=np.int32))
+        self.assertEqual(sender.curr_idx, 99)
+        with self.assertRaisesRegex(RuntimeError, "before decode reset"):
+            sender.finish_atrium_retry(1)
+        self._run_queued(manager)
+        self._ack(manager)
+        sender.mark_atrium_retry_ready(1)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.RetryReady)
+        sender.finish_atrium_retry(1)
+        self.assertEqual(sender.curr_idx, 0)
+        self.assertEqual(manager._atrium_attempts[ROOM], 1)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.WaitingForInput)
+        self.assertFalse(sender._atrium_retrying)
 
 
 if __name__ == "__main__":

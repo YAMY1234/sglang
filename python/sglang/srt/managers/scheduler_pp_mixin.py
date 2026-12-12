@@ -1161,6 +1161,8 @@ class SchedulerPPMixin:
                 True,
                 [KVPoll.Success, KVPoll.Failed],
             )
+            if getattr(self, "_atrium_read_retries", None):
+                transferred_rids = self._pp_prefill_retry_consensus(transferred_rids)
         # if other ranks, do intersection with the previous rank's transferred rids
         else:
             # 2 (Release): Receive the transferred rids from the previous rank
@@ -1173,10 +1175,51 @@ class SchedulerPPMixin:
                 [KVPoll.Success, KVPoll.Failed],
             )
             # 3. new consensus rids = intersection(previous consensus rids, transfer finished rids)
-            transferred_rids = list(
-                set(prev_transferred_rids) & set(curr_transferred_rids)
-            )
+            if isinstance(prev_transferred_rids, dict) or getattr(
+                self, "_atrium_read_retries", None
+            ):
+                transferred_rids = self._pp_prefill_retry_consensus(
+                    curr_transferred_rids, prev_transferred_rids
+                )
+            else:
+                transferred_rids = list(
+                    set(prev_transferred_rids) & set(curr_transferred_rids)
+                )
         return transferred_rids
+
+    def _pp_prefill_retry_consensus(self: Scheduler, done, previous=None):
+        """Failure-only payload on the existing legacy PP transfer/release ring.
+
+        A failure is a union: every stage must quarantine that request. A cold
+        restart is an intersection: every stage must own its final result and
+        have proved its old sends and read landing quiet. A failure first seen
+        midway through the ring cannot be ready until the next complete pass.
+        """
+        inflight = {req.rid for req in self.disagg_prefill_inflight_queue}
+        active = {
+            rid: req for rid, req in getattr(self, "_atrium_read_retries", {}).items()
+            if rid in inflight
+        }
+        retry = {rid: req._atrium_read_retry[0] for rid, req in active.items()}
+        ready = {
+            rid for rid, req in active.items() if req._atrium_read_retry_ready
+        }
+        if previous is not None:
+            if isinstance(previous, dict):
+                done = list(set(previous["done"]) & set(done))
+                ready.intersection_update(previous["ready"])
+                for rid, attempt in previous["retry"].items():
+                    if rid in retry and retry[rid] != attempt:
+                        raise RuntimeError(f"PP retry attempt differs for {rid}")
+                    retry[rid] = attempt
+            else:
+                done = list(set(previous) & set(done))
+                ready.clear()
+        return {
+            "done": [rid for rid in done if rid not in retry],
+            "retry": retry,
+            "ready": list(ready),
+        }
 
     @scheduler_stage_method(SCHEDULER_STAGE_PD_CONSENSUS)
     def _pp_pd_relay_prefill_release_polls(self: Scheduler) -> List[int]:
@@ -1242,6 +1285,11 @@ class SchedulerPPMixin:
         self._pp_stage_release = (
             envs.SGLANG_PP_PD_STAGE_RELEASE.get() and release_relay and not prefill_complete
         )
+        if self._pp_stage_release and getattr(self, "_atrium_read_recovery", False):
+            raise RuntimeError(
+                "selected-read recovery requires all-stage PP release; "
+                "SGLANG_PP_PD_STAGE_RELEASE bypasses that decision"
+            )
         if envs.SGLANG_PP_PD_STAGE_RELEASE.get() and not self._pp_stage_release:
             logger.warning(
                 "SGLANG_PP_PD_STAGE_RELEASE needs SGLANG_PP_PD_PREFILL_RELEASE_RELAY and a decode allocation "

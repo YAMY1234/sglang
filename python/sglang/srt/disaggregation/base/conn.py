@@ -133,6 +133,10 @@ class KVPoll:
     WaitingForInput = 2
     Transferring = 3
     Success = 4
+    # A selected cache read was rejected. These are recovery states, not
+    # terminal transport failures; PP consensus combines them explicitly.
+    Retry = -2
+    RetryReady = -1
 
 
 class BaseKVManager(ABC):

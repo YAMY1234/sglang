@@ -107,6 +107,25 @@ class FailedSessionProbe:
     interval: float
 
 
+@dataclasses.dataclass
+class _AtriumRetryFence:
+    room: int
+    attempt: int
+
+
+@dataclasses.dataclass
+class _AtriumRetrySend:
+    attempt: int
+    reason: str
+    fences: int
+    drained: bool = False
+    ready: bool = False
+    targets: Optional[set] = None
+    acknowledgements: set = dataclasses.field(default_factory=set)
+    # Failure-only worker/control coordination; no successful send takes it.
+    lock: object = dataclasses.field(default_factory=threading.Lock)
+
+
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -2440,22 +2459,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         data: bytes,
     ):
         na = NetworkAddress(remote, dst_port)
-        self._send_multipart_locked(
-            na.to_tcp(),
-            [
-                MooncakeKVManager.AUX_DATA_HEADER,
-                str(room).encode("ascii"),
-                str(buffer_index).encode("ascii"),
-                str(aux_index).encode("ascii"),
-                struct.pack(">I", len(data)),
-                data,
-            ],
-            is_ipv6=na.is_ipv6,
-        )
+        parts = [
+            MooncakeKVManager.AUX_DATA_HEADER,
+            str(room).encode("ascii"),
+            str(buffer_index).encode("ascii"),
+            str(aux_index).encode("ascii"),
+            struct.pack(">I", len(data)),
+            data,
+        ]
+        if self._atrium_attempts:
+            attempt = self._atrium_attempts.get(room, 0)
+            if attempt:
+                parts.append(str(attempt).encode("ascii"))
+        self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
 
     def _handle_aux_data(self, msg: List[bytes]):
         """Handle AUX_DATA messages received by the decode thread."""
         room = int(msg[1].decode("ascii"))
+        if self._atrium_attempts or len(msg) > 6:
+            attempt = int(msg[6]) if len(msg) > 6 else 0
+            if attempt != (self._atrium_attempts or {}).get(room, 0):
+                return
+            if attempt:
+                retry = (self._atrium_retries or {}).get(room)
+                if retry is not None and not retry["acked"]:
+                    return
         buffer_index = int(msg[2].decode("ascii"))
         aux_index = int(msg[3].decode("ascii"))
         data_length = struct.unpack(">I", msg[4])[0]
@@ -3116,8 +3144,169 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
-        if self.enable_deferred_decode_kv_release:
-            self.poison_deferred_ack_room(room)
+        # The native error may precede a selected-read retry. Preserve its
+        # evidence even when deferred abort ACKs are disabled, so a later
+        # queue fence cannot mistake a lost DMA handle for a drained write.
+        self.poison_deferred_ack_room(room)
+
+    def begin_atrium_retry(self, room: int, attempt: int, reason: str) -> None:
+        """Failure-only FIFO drain. Every queue has exactly one transfer worker.
+
+        No queued-byte counter is added to the normal send path. A fence follows
+        all accepted chunks, including the synchronous KV/state/aux transfers.
+        A chunk deferred behind a fence remains counted and causes another
+        fence turn; Retry prevents it from issuing another transfer.
+        """
+        if self._atrium_retries is None:
+            self._atrium_retries = {}
+            self._atrium_attempts = {}
+        previous = self._atrium_retries.get(room)
+        if previous is not None:
+            if previous.attempt != attempt:
+                raise RuntimeError("overlapping selected-read retry attempts")
+            return
+        if attempt != self._atrium_attempts.get(room, 0) + 1:
+            raise RuntimeError("nonconsecutive selected-read retry attempt")
+        self._atrium_retries[room] = _AtriumRetrySend(
+            attempt, reason, len(self.transfer_queues)
+        )
+        self.request_status[room] = KVPoll.Retry
+        for queue in self.transfer_queues:
+            queue.put(_AtriumRetryFence(room, attempt))
+
+    def _consume_atrium_retry_fence(self, fence: _AtriumRetryFence) -> None:
+        state = self._atrium_retries.get(fence.room)
+        if state is None or state.attempt != fence.attempt:
+            return
+        again = False
+        with state.lock:
+            state.fences -= 1
+            if state.fences:
+                return
+            if fence.room in self._deferred_ack_poisoned_rooms:
+                # A native backend error that cannot prove DMA quiet never
+                # authorizes page reuse. In particular zero queued tasks alone
+                # is not proof after batch_transfer_sync returned an error.
+                return
+            if self._staging_outstanding.get(fence.room, 0) > 0:
+                state.fences = len(self.transfer_queues)
+                again = True
+            else:
+                state.drained = True
+        if again:
+            for queue in self.transfer_queues:
+                queue.put(_AtriumRetryFence(fence.room, fence.attempt))
+        else:
+            self._publish_atrium_retry_drain(fence.room, state)
+
+    def _publish_atrium_retry_drain(self, room: int, state) -> None:
+        infos = self.transfer_infos.get(room)
+        if not infos or len(infos) < next(iter(infos.values())).required_dst_info_num:
+            # prefill_complete can allocate D only after the failed forward's
+            # final result. The control worker publishes when that ordinary
+            # bootstrap has supplied the destinations.
+            return
+        if self.enable_staging and not (
+            self.is_mla_backend or self.is_hybrid_mla_backend
+        ):
+            for session, info in infos.items():
+                if info.is_dummy:
+                    continue
+                peer = self.decode_kv_args_table[session]
+                if self.attn_tp_size != peer.dst_attn_tp_size and (
+                    peer.staging_base_ptr or peer.staging_total_size
+                ):
+                    raise RuntimeError(
+                        "selected-read retry requires direct KV transfer; "
+                        "staged scatter retry is not supported"
+                    )
+        with state.lock:
+            if not state.drained or state.targets is not None:
+                return
+            state.targets = set(self._room_notify_targets(room))
+            targets = tuple(state.targets)
+            state.ready = not targets
+        parts = [
+            b"ATRIUM_RETRY_DRAINED",
+            str(room).encode("ascii"),
+            str(state.attempt).encode("ascii"),
+            str(self._prefill_unique_rank()).encode("ascii"),
+            self.local_ip.encode("ascii"),
+            str(self.rank_port).encode("ascii"),
+        ]
+        for endpoint, port in targets:
+            na = NetworkAddress(endpoint, port)
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+
+    def atrium_retry_ready(self, room: int, attempt: int) -> bool:
+        state = (self._atrium_retries or {}).get(room)
+        # Scheduler read only: publication/ACK mutation is entirely on native
+        # transfer and control workers. No lock, wait, or socket call here.
+        return state is not None and state.attempt == attempt and state.ready
+
+    def _atrium_retry_metadata_arrived(self, room: int) -> None:
+        state = (self._atrium_retries or {}).get(room)
+        if state is not None:
+            self._publish_atrium_retry_drain(room, state)
+
+    def handle_atrium_retry_message(self, msg: List[bytes]) -> bool:
+        if not msg or msg[0] not in (
+            b"ATRIUM_RETRY_DRAINED", b"ATRIUM_RETRY_ACK"
+        ):
+            return False
+        room, attempt = int(msg[1]), int(msg[2])
+        if room not in self.request_status:
+            return True
+        if msg[0] == b"ATRIUM_RETRY_ACK":
+            state = (self._atrium_retries or {}).get(room)
+            if state is not None and state.attempt == attempt:
+                target = (msg[3].decode("ascii"), int(msg[4]))
+                with state.lock:
+                    if state.targets is not None and target in state.targets:
+                        state.acknowledgements.add(target)
+                        state.ready = (
+                            state.drained and state.acknowledgements == state.targets
+                        )
+            return True
+
+        rank = int(msg[3])
+        target = (msg[4].decode("ascii"), int(msg[5]))
+        if self._atrium_retries is None:
+            self._atrium_retries = {}
+            self._atrium_attempts = {}
+        state = self._atrium_retries.get(room)
+        current = self._atrium_attempts.get(room, 0)
+        if state is None or state["attempt"] != attempt:
+            if attempt != current + 1:
+                return True
+            if self.request_status[room] in (KVPoll.Success, KVPoll.Failed):
+                return True
+            handler = self._staging_handler
+            if handler is not None and handler.is_staging_room(room):
+                raise RuntimeError("selected-read retry cannot reset a staging room")
+            state = {"attempt": attempt, "ranks": {}, "acked": False}
+            self._atrium_retries[room] = state
+            self._atrium_attempts[room] = attempt
+            self.prefill_response_tracker[room] = set()
+            self.request_status[room] = KVPoll.Transferring
+            if self.dec_tl_first_resp is not None:
+                self.dec_tl_first_resp.pop(room, None)
+        state["ranks"][rank] = target
+        required = self.required_prefill_response_num_table.get(room)
+        if required is None or len(state["ranks"]) < required or state["acked"]:
+            return True
+        state["acked"] = True
+        # Each marker follows that rank's old TCP metadata/status and all its
+        # RDMA writes. No new attempt is allowed to write before every marker.
+        parts = [
+            b"ATRIUM_RETRY_ACK", str(room).encode("ascii"),
+            str(attempt).encode("ascii"), self.local_ip.encode("ascii"),
+            str(self.rank_port).encode("ascii"),
+        ]
+        for endpoint, port in set(state["ranks"].values()):
+            na = NetworkAddress(endpoint, port)
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+        return True
 
     def transfer_worker(
         self,
@@ -3143,6 +3332,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if isinstance(kv_chunk, _AtriumRetryFence):
+                    self._consume_atrium_retry_fence(kv_chunk)
+                    continue
                 deq_t = time.perf_counter() if kv_chunk.enqueued_at else 0.0
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
@@ -3174,7 +3366,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.wait_event is not None:
                     if (
                         kv_chunk.room in self.request_status
-                        and self.check_status(kv_chunk.room) != KVPoll.Failed
+                        and self.check_status(kv_chunk.room) not in (
+                            KVPoll.Failed, KVPoll.Retry, KVPoll.RetryReady
+                        )
                     ):
                         _wait_cuda_bounded(
                             self, kv_chunk.wait_event, kv_chunk.room, "wait_event"
@@ -3191,7 +3385,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                 if (
                     kv_chunk.room not in self.request_status
-                    or self.check_status(kv_chunk.room) == KVPoll.Failed
+                    or self.check_status(kv_chunk.room) in (
+                        KVPoll.Failed, KVPoll.Retry, KVPoll.RetryReady
+                    )
                 ):
                     logger.debug(
                         f"Skipping chunk for room {kv_chunk.room} because it has already failed or been aborted"
@@ -3202,7 +3398,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                             thread_finish_flag=True,
                         )
-                    self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._staging_outstanding[kv_chunk.room] -= 1
+                    if self._staging_outstanding[kv_chunk.room] == 0:
+                        self._staging_outstanding.pop(kv_chunk.room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
@@ -3529,9 +3727,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(kv_chunk.room) == KVPoll.Failed
                     )
                 ):
-                    if kv_chunk.room in self.transfer_infos:
-                        self.transfer_infos.pop(kv_chunk.room)
-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+                    # Keep destinations until sender.clear(), after the PP
+                    # release consensus. Another stage may still reject its
+                    # selected prefix after this stage sent its final chunk.
                     if self.enable_staging:
                         # Purge prefetch bookkeeping for the finished room.
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -3633,6 +3831,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
+                if self.handle_atrium_retry_message(waiting_req_bytes):
+                    continue
                 room = waiting_req_bytes[0].decode("ascii")
                 # Staging: decode reports consumption watermark back to prefill
                 if room == "WATERMARK":
@@ -3700,6 +3900,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             0,
                         )
                         self.update_status(room, KVPoll.WaitingForInput)
+                        if self._atrium_retries:
+                            self._atrium_retry_metadata_arrived(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
@@ -3712,6 +3914,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             while not self._stopped:
                 msg = recv()
                 if msg is None:
+                    continue
+                if self.handle_atrium_retry_message(msg):
                     continue
                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
                     self._handle_aux_data(msg)
@@ -3729,6 +3933,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if self.handle_abort_ack_message(msg):
                     continue
 
+                attempt = 0
+                if msg[0] == b"ATRIUM_RETRY_STATUS":
+                    attempt, msg = int(msg[1]), msg[2:]
                 parsed = self.parse_kv_status_message(msg)
                 if parsed is None:
                     continue
@@ -3738,6 +3945,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     status=status,
                     prefill_rank=prefill_rank,
                     failure_reason=reason,
+                    attempt=attempt,
                 )
 
         t = threading.Thread(target=decode_thread, daemon=True)
@@ -3770,7 +3978,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         if (
             bootstrap_room not in self.request_status
-            or self.check_status(bootstrap_room) == KVPoll.Failed
+            or self.check_status(bootstrap_room) in (
+                KVPoll.Failed, KVPoll.Retry, KVPoll.RetryReady
+            )
         ):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room

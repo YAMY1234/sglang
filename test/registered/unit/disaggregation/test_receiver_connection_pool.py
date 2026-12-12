@@ -176,6 +176,7 @@ class TestReceiverControlMessages(CustomTestCase):
             state_item_lens=[[32]],
             state_dim_per_tensor=[[4]],
             state_layer_ids=[[7]],
+            draft_rows_dcp_collapsed=False,
             engine_rank=0,
             gpu_id=0,
         )
@@ -237,6 +238,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"0",
                 b"",
                 struct.pack("Q", 16),
+                b"0",
             ],
             "nixl": [
                 b"NixlMsgGuard",
@@ -264,6 +266,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"1",
                 b"0",
                 struct.pack("<IIQ", 1, 8, 512),
+                b"0",
             ],
             "mori": [
                 b"MoriMsgGuard",
@@ -466,6 +469,113 @@ class TestCommonReceiverLifecycle(CustomTestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(result, [None])
         self.assertEqual(manager.prefill_response_tracker, {})
+
+
+class TestSelectedReadRetryReceiver(CustomTestCase):
+    def _decode(self):
+        manager = _manager(MooncakeKVManager)
+        manager.request_status[17] = KVPoll.Transferring
+        manager.prefill_response_tracker[17] = set(range(7))
+        manager.required_prefill_response_num_table[17] = 8
+        manager._staging_handler = None
+        manager.local_ip, manager.rank_port = "10.0.0.2", 6000
+        manager._send_multipart_locked = Mock()
+        return manager
+
+    def _drained(self, manager, rank, attempt=1):
+        return manager.handle_atrium_retry_message([
+            b"ATRIUM_RETRY_DRAINED", b"17", str(attempt).encode(),
+            str(rank).encode(), b"10.0.0.1", str(5000 + rank).encode(),
+        ])
+
+    def test_old_completion_marks_cannot_complete_the_cold_attempt(self):
+        manager = self._decode()
+        self._drained(manager, 0)
+        self.assertEqual(manager.prefill_response_tracker[17], set())
+        # The fix7 counterexample: seven OLD ranks plus only a NEW rank 7 must
+        # never finish decode. Old marks and early new marks are both ignored.
+        for attempt in (0, 1):
+            manager.apply_prefill_status(
+                bootstrap_room=17, status=KVPoll.Success,
+                prefill_rank=7, attempt=attempt,
+            )
+        self.assertEqual(manager.prefill_response_tracker[17], set())
+        self.assertEqual(manager.request_status[17], KVPoll.Transferring)
+        manager._send_multipart_locked.assert_not_called()
+        for rank in range(1, 8):
+            self._drained(manager, rank)
+        self.assertEqual(manager._send_multipart_locked.call_count, 8)
+        for rank in range(7):
+            manager.apply_prefill_status(
+                bootstrap_room=17, status=KVPoll.Success, prefill_rank=rank,
+            )
+        manager.apply_prefill_status(
+            bootstrap_room=17, status=KVPoll.Success, prefill_rank=7, attempt=1,
+        )
+        self.assertEqual(manager.prefill_response_tracker[17], {7})
+        self.assertEqual(manager.request_status[17], KVPoll.Transferring)
+        for rank in range(7):
+            manager.apply_prefill_status(
+                bootstrap_room=17, status=KVPoll.Success,
+                prefill_rank=rank, attempt=1,
+            )
+        self.assertEqual(manager.request_status[17], KVPoll.Success)
+
+    def test_retry_metadata_rejects_the_old_attempt(self):
+        manager = self._decode()
+        self._drained(manager, 0)
+        manager.kv_args = object()
+        native = [b"AUX_DATA", b"17", b"0", b"9", struct.pack(">I", 3), b"old"]
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.AuxDataCodec.deserialize_data_to_buffer"
+        ) as write:
+            manager._handle_aux_data(native)
+            write.assert_not_called()
+            for rank in range(1, 8):
+                self._drained(manager, rank)
+            manager._handle_aux_data(native[:-1] + [b"new", b"1"])
+            write.assert_called_once_with(manager.kv_args, 0, 9, b"new")
+
+    def test_no_retry_keeps_native_status_and_metadata_frames(self):
+        manager = self._decode()
+        manager._prefill_unique_rank = lambda: 3
+        self.assertEqual(manager._encode_kv_status_message(
+            bootstrap_room=17, status=KVPoll.Success, failure_reason=None,
+        ), [b"17", str(KVPoll.Success).encode(), b"3"])
+        manager.send_aux_data_to_endpoint("10.0.0.2", 6000, 17, 0, 9, b"abc")
+        self.assertEqual(manager._send_multipart_locked.call_args.args[1], [
+            b"AUX_DATA", b"17", b"0", b"9", struct.pack(">I", 3), b"abc",
+        ])
+        manager._atrium_attempts = {17: 1}
+        self.assertEqual(manager._encode_kv_status_message(
+            bootstrap_room=17, status=KVPoll.Success, failure_reason=None,
+        ), [b"ATRIUM_RETRY_STATUS", b"1", b"17", str(KVPoll.Success).encode(), b"3"])
+
+    def test_duplicate_drain_does_not_reset_new_attempt_progress(self):
+        manager = self._decode()
+        for rank in range(8):
+            self._drained(manager, rank)
+        manager.apply_prefill_status(
+            bootstrap_room=17, status=KVPoll.Success, prefill_rank=0, attempt=1,
+        )
+        self._drained(manager, 3)
+        self.assertEqual(manager.prefill_response_tracker[17], {0})
+        self.assertEqual(manager._send_multipart_locked.call_count, 8)
+
+    def test_direct_mla_retry_allows_staging_feature_flag(self):
+        manager = self._decode()
+        manager.enable_staging = True
+        manager._staging_handler = Mock(is_staging_room=Mock(return_value=False))
+        for rank in range(8):
+            self._drained(manager, rank)
+        self.assertEqual(manager._send_multipart_locked.call_count, 8)
+
+    def test_actual_staging_room_cannot_be_reset_as_direct_transfer(self):
+        manager = self._decode()
+        manager._staging_handler = Mock(is_staging_room=Mock(return_value=True))
+        with self.assertRaisesRegex(RuntimeError, "staging room"):
+            self._drained(manager, 0)
+        manager._send_multipart_locked.assert_not_called()
 
 
 if __name__ == "__main__":

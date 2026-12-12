@@ -288,6 +288,10 @@ _KV_POLL_NAMES = {v: k for k, v in vars(KVPoll).items() if isinstance(v, int)}
 
 
 class CommonKVManager(BaseKVManager):
+    # Allocated only by a selected-read retry. Attempt zero keeps the native
+    # status/aux wire format and the native transfer queue ownership.
+    _atrium_attempts = None
+    _atrium_retries = None
     defer_decode_allocation: bool = False
     transfer_timeout_any_state: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
@@ -648,7 +652,14 @@ class CommonKVManager(BaseKVManager):
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
-        return min(statuses)
+        status = min(statuses)
+        if status == KVPoll.RetryReady:
+            return (
+                KVPoll.RetryReady
+                if all(value == KVPoll.RetryReady for value in statuses)
+                else KVPoll.Retry
+            )
+        return status
 
     def check_peer_aux_buffer_count(self, peer: str, num_remote: int) -> None:
         """Aux (metadata) buffers pair up positionally, so a peer that
@@ -716,6 +727,10 @@ class CommonKVManager(BaseKVManager):
         if current == KVPoll.Failed:
             # Failed is terminal. It also sorts lowest, so the max() below would
             # happily promote it back to Transferring or Success.
+            return
+        if current in (KVPoll.Retry, KVPoll.RetryReady):
+            # Bootstrap arrival and an old worker's Success cannot reopen a
+            # request whose selected prefix is being discarded.
             return
         self.request_status[bootstrap_room] = max(current, status)
 
@@ -802,6 +817,10 @@ class CommonKVManager(BaseKVManager):
             parts.append((failure_reason or "").encode("utf-8"))
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
+        if self._atrium_attempts:
+            attempt = self._atrium_attempts.get(bootstrap_room, 0)
+            if attempt:
+                parts = [b"ATRIUM_RETRY_STATUS", str(attempt).encode("ascii")] + parts
         return parts
 
     def parse_kv_status_message(
@@ -920,6 +939,8 @@ class CommonKVManager(BaseKVManager):
             # re-create it in request_status and leave a failure record that a
             # request reusing this bootstrap_room would adopt as its own.
             return None
+        if self._atrium_retries and bootstrap_room in self._atrium_retries:
+            return None
         if status == KVPoll.Success:
             with self.failure_lock:
                 recorded = self.failure_records.get(bootstrap_room)
@@ -978,6 +999,7 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        attempt: int = 0,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
@@ -986,6 +1008,13 @@ class CommonKVManager(BaseKVManager):
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
+        attempts = getattr(self, "_atrium_attempts", None)
+        if attempt != (attempts.get(bootstrap_room, 0) if attempts else 0):
+            return
+        if attempt:
+            retry = (self._atrium_retries or {}).get(bootstrap_room)
+            if retry is not None and not retry["acked"]:
+                return
         if status == KVPoll.WaitingForInput and self.decode_waits_for_prefill:
             # The policy currently requires one authoritative prefill rank.
             # Do not mix this notification into the transfer-success counter.
@@ -2217,6 +2246,7 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _atrium_retrying = False
     # Last chunk's enqueue time; SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT counts from it.
     _last_chunk_time: Optional[float] = None
     # First release-relay poll on PP0 (SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT_ANY_STATE).
@@ -2337,6 +2367,39 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
 
+    def begin_atrium_retry(self, attempt: int, reason: str) -> None:
+        """Close this attempt's sends; the backend drains them asynchronously."""
+        self._atrium_retrying = True
+        self.conclude_state = None
+        self.kv_mgr.begin_atrium_retry(self.bootstrap_room, attempt, reason)
+
+    def atrium_retry_bootstrapped(self, attempt: int) -> bool:
+        infos = self.kv_mgr.transfer_infos.get(self.bootstrap_room)
+        return bool(infos) and len(infos) >= next(
+            iter(infos.values())
+        ).required_dst_info_num
+
+    def atrium_retry_ready(self, attempt: int) -> bool:
+        return self.kv_mgr.atrium_retry_ready(self.bootstrap_room, attempt)
+
+    def mark_atrium_retry_ready(self, attempt: int) -> None:
+        if not self.atrium_retry_ready(attempt):
+            raise RuntimeError("selected-read retry marked ready before send drain")
+        self.kv_mgr.request_status[self.bootstrap_room] = KVPoll.RetryReady
+
+    def finish_atrium_retry(self, attempt: int) -> None:
+        if not self.atrium_retry_ready(attempt):
+            raise RuntimeError("selected-read retry reopened before decode reset")
+        self.kv_mgr._atrium_attempts[self.bootstrap_room] = attempt
+        self.kv_mgr._atrium_retries.pop(self.bootstrap_room)
+        self.kv_mgr.request_status[self.bootstrap_room] = KVPoll.WaitingForInput
+        self.conclude_state = None
+        self.curr_idx = 0
+        self._last_chunk_time = None
+        self._inflight_since = None
+        self._early_send_wait_event = None
+        self._atrium_retrying = False
+
     def can_request_reservation(self) -> bool:
         """prefill_start: decode has registered this room here, so an ask reaches it."""
         gate = self.kv_mgr.reserve_gate
@@ -2451,7 +2514,7 @@ class CommonKVSender(BaseKVSender):
         indices_event: Optional[object] = None,
         send_aux: bool = True,
     ):
-        if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+        if self._atrium_retrying or self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
         kv_indices, index_slice, is_last_chunk, should_skip = (
@@ -2665,6 +2728,10 @@ class CommonKVSender(BaseKVSender):
                 status=KVPoll.Failed if failed else KVPoll.Success,
                 failure_reason="Prefill bootstrap failed" if failed else None,
             )
+        if self.kv_mgr._atrium_attempts:
+            self.kv_mgr._atrium_attempts.pop(self.bootstrap_room, None)
+        if self.kv_mgr._atrium_retries:
+            self.kv_mgr._atrium_retries.pop(self.bootstrap_room, None)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
@@ -3161,6 +3228,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr._atrium_attempts:
+            self.kv_mgr._atrium_attempts.pop(self.bootstrap_room, None)
+        if self.kv_mgr._atrium_retries:
+            self.kv_mgr._atrium_retries.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

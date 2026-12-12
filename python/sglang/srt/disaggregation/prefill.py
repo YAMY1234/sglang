@@ -751,6 +751,9 @@ class SchedulerDisaggregationPrefillMixin:
     def checkpoint_disagg_prefill(
         self: Scheduler, req: Req, defer_frees: bool = False
     ) -> None:
+        if getattr(req, "_atrium_read_retry", None) is not None:
+            req.prefix_len = req.extend_end
+            return
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
@@ -1154,6 +1157,17 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            if getattr(req, "_atrium_read_retry", None) is not None:
+                # Keep every already scheduled PP chunk in its native slot.
+                # Only this request's result is discarded; no token, grammar,
+                # checkpoint or transfer from the rejected attempt is committed.
+                if req.inflight_middle_chunks > 0:
+                    req.inflight_middle_chunks -= 1
+                    req.time_stats.set_last_chunked_prefill_finish_time()
+                else:
+                    self._park_atrium_read_retry_result(req)
+                advance_logprob_pt(i, req)
+                continue
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
 
@@ -1184,6 +1198,12 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     )
                 if sampling_mask_finish_reason is not None:
+                    reason = "consumer rejection: sampling mask"
+                    if self.atrium_read_result_rejected(req, reason):
+                        self.begin_atrium_read_retry(req, reason)
+                        self._park_atrium_read_retry_result(req)
+                        advance_logprob_pt(i, req)
+                        continue
                     req.to_finish = sampling_mask_finish_reason
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
@@ -1199,6 +1219,15 @@ class SchedulerDisaggregationPrefillMixin:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
+                        reason = "consumer rejection: grammar"
+                        if self.atrium_read_result_rejected(req, reason):
+                            # accept_token rejected this token; only successfully
+                            # accepted peer outputs belong to the replay rollback.
+                            req.output_ids.pop()
+                            self.begin_atrium_read_retry(req, reason)
+                            self._park_atrium_read_retry_result(req)
+                            advance_logprob_pt(i, req)
+                            continue
                         error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
                         prepare_abort(
                             req,
@@ -1348,6 +1377,12 @@ class SchedulerDisaggregationPrefillMixin:
         if len(self.disagg_prefill_inflight_queue) == 0:
             return []
 
+        retry_consensus = None
+        if isinstance(rids_to_check, dict):
+            # The legacy two-pass PP ring keeps its normal list payload. Only
+            # recovery carries a retry union and an all-stage ready intersection.
+            retry_consensus = rids_to_check
+            rids_to_check = retry_consensus["done"]
         done_reqs = []
         self._pp_stage_release_deadline = None
 
@@ -1366,8 +1401,29 @@ class SchedulerDisaggregationPrefillMixin:
         undone_reqs: List[Req] = []
         # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
+            if retry_consensus is not None and req.rid in retry_consensus["retry"]:
+                decision_attempt = retry_consensus["retry"][req.rid]
+                active = getattr(req, "_atrium_read_retry", None)
+                if (
+                    active is None
+                    and getattr(req, "_atrium_read_attempt", 0) >= decision_attempt
+                ) or (active is not None and active[0] > decision_attempt):
+                    # The two-pass ring may still contain the old recovery
+                    # decision after this RID has begun its cold attempt.
+                    undone_reqs.append(req)
+                    continue
+                poll = (
+                    KVPoll.RetryReady
+                    if req.rid in retry_consensus["ready"]
+                    else KVPoll.Retry
+                )
+            elif rids_to_check is not None and poll == KVPoll.RetryReady:
+                # Local quiet is not the legacy ring's all-stage decision.
+                poll = KVPoll.Retry
             if rids_to_check is not None:
-                if req.rid not in rids_to_check:
+                if req.rid not in rids_to_check and poll not in (
+                    KVPoll.Retry, KVPoll.RetryReady
+                ):
                     undone_reqs.append(req)
                     continue
 
@@ -1378,6 +1434,8 @@ class SchedulerDisaggregationPrefillMixin:
                 if poll not in (
                     KVPoll.Success,
                     KVPoll.Failed,
+                    KVPoll.Retry,
+                    KVPoll.RetryReady,
                 ):
                     logger.warning_once(
                         f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
@@ -1385,6 +1443,28 @@ class SchedulerDisaggregationPrefillMixin:
                     )
                     undone_reqs.append(req)
                     continue
+
+            if poll in (KVPoll.Retry, KVPoll.RetryReady):
+                # The existing PP release relay carries one decision to every
+                # stage. Reuse that boundary; no new collective or queue scan.
+                self.begin_atrium_read_retry(req, "pipeline peer read failure")
+                attempt, _ = req._atrium_read_retry
+                sender = req.disagg_kv_sender
+                if req.pending_bootstrap:
+                    if not sender.atrium_retry_bootstrapped(attempt):
+                        undone_reqs.append(req)
+                        continue
+                    if not self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req):
+                        undone_reqs.append(req)
+                        continue
+                if poll == KVPoll.RetryReady:
+                    self.finish_atrium_read_retry(req)
+                else:
+                    if self.atrium_read_retry_ready(req) and sender.atrium_retry_ready(attempt):
+                        sender.mark_atrium_retry_ready(attempt)
+                        req._atrium_read_retry_ready = True
+                    undone_reqs.append(req)
+                continue
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
@@ -1483,6 +1563,119 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_inflight_queue = undone_reqs
 
         return done_reqs
+
+    def begin_atrium_read_retry(self: Scheduler, req: Req, reason: str) -> int:
+        """Quarantine a rejected read without changing native PP scheduling.
+
+        Atrium invokes this only on a rejected selected read; peers enter here
+        from the existing transfer-status relay. Already launched chunks finish
+        normally, but their results and sends are discarded until cold replay.
+        """
+        active = getattr(req, "_atrium_read_retry", None)
+        if active is not None:
+            return active[0]
+        attempt = getattr(req, "_atrium_read_attempt", 0) + 1
+        req._atrium_read_attempt = attempt
+        req._atrium_read_retry = (attempt, reason)
+        req._atrium_read_retry_ready = False
+        if not hasattr(self, "_atrium_read_retries"):
+            self._atrium_read_retries = {}
+        self._atrium_read_retries[req.rid] = req
+        req.skip_radix_cache_insert = True
+        req.disagg_kv_sender.begin_atrium_retry(attempt, reason)
+        return attempt
+
+    def atrium_read_retry_ready(self: Scheduler, req: Req) -> bool:
+        """Failure-only extension point for an external read's quiet ownership.
+
+        The caller owns the final native result already. Atrium additionally
+        requires its landing DMA and consumer bookkeeping to have retired.
+        """
+        return True
+
+    def atrium_read_result_rejected(self: Scheduler, req: Req, reason: str) -> bool:
+        """Failure-only extension identifying an adopted selected-read result.
+
+        A peer's bad prefix can corrupt this stage's sampled result before its
+        retry status is relayed. Treat that result as a read consumer rejection,
+        preserving native grammar/sampling errors for requests without a read.
+        """
+        return False
+
+    def _park_atrium_read_retry_result(self: Scheduler, req: Req) -> None:
+        self.disagg_prefill_inflight_queue.append(req)
+        if get_disagg().disaggregation_decode_allocation_policy == "prefill_complete":
+            # Allocation admission is still needed for the drain/reset protocol.
+            # This never marks KV success or publishes the rejected result.
+            req.disagg_kv_sender.mark_prefill_complete()
+        req.time_stats.set_prefill_transfer_queue_entry_time()
+
+    def finish_atrium_read_retry(self: Scheduler, req: Req) -> None:
+        """Apply the relayed all-stage drain decision and enqueue a cold attempt."""
+        attempt, _ = req._atrium_read_retry
+        # RetryReady means all old P sends and D writes drained, and decode
+        # acknowledged invalidating the old completion marks. Never checkpoint
+        # the rejected attempt while returning its request-owned pages.
+        self._apply_deferred_frees(req)
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if req.grammar is not None:
+            if req.output_ids:
+                req.grammar.rollback(len(req.output_ids))
+            req.grammar.finished = False
+            req.grammar.current_token = None
+        if req.return_logprob:
+            lp = req.logprob
+            for name in (
+                "input_token_logprobs_val", "input_token_logprobs_idx",
+                "input_top_logprobs_val", "input_top_logprobs_idx",
+                "input_top_logprobs_val_flat", "input_top_logprobs_idx_flat",
+                "input_top_logprobs_flat_null_prefix",
+                "input_token_ids_logprobs_val", "input_token_ids_logprobs_idx",
+            ):
+                setattr(lp, name, None)
+            for name in (
+                "output_token_logprobs_val", "output_token_logprobs_idx",
+                "output_top_logprobs_val", "output_top_logprobs_idx",
+                "output_token_ids_logprobs_val", "output_token_ids_logprobs_idx",
+            ):
+                values = getattr(lp, name)
+                if values is not None:
+                    values.clear()
+        if req.return_sampling_mask:
+            req.sampling_mask_rows.take()
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.to_finish = None
+        req.finished_reason = None
+        req.finished_len = None
+        req.discard_output_reason = None
+        req.input_logprob_sent = False
+        req.send_output_token_logprobs_offset = 0
+        req.customized_info = None
+        req.hidden_states = []
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.output_topk_p = None
+        req.output_topk_index = None
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.tmp_end_idx = -1
+        req.early_send_prefix_end = None
+        req.disagg_settle_deferred = False
+        self.clear_pending_chunk_send(req)
+        if req.rid in self.disagg_prefill_early_sent_rids:
+            self.disagg_prefill_early_sent_rids.discard(req.rid)
+        req.disagg_kv_sender.finish_atrium_retry(attempt)
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        del req._atrium_read_retry
+        del req._atrium_read_retry_ready
+        self._atrium_read_retries.pop(req.rid)
+        self.waiting_queue.insert(0, req)
 
     def _pp_fence_drain_room(self: Scheduler, req: Req) -> None:
         """SGLANG_PP_PD_FENCE_TRANSFER_READS: before a room's rows are freed, wait until the transfer engine has no
@@ -1684,6 +1877,10 @@ class SchedulerDisaggregationPrefillMixin:
         Returns True if bootstrap is finished."""
         if not req.pending_bootstrap:
             return True
+        if getattr(req, "_atrium_read_retry", None) is not None:
+            # The failed attempt keeps its PP chunks but sends no KV. Its
+            # final result still asks decode to allocate for the cold replay.
+            return False
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender],
             self.attn_cp_cpu_group,
@@ -2005,6 +2202,11 @@ class SchedulerDisaggregationPrefillMixin:
         wait until this stage's transfer of it ends (see _pp_pd_settle_early_sends)."""
         if req.rid not in self.disagg_prefill_early_sent_rids:
             return False
+        if getattr(req, "_atrium_read_retry", None) is not None:
+            # Recovery owns these pages until the asynchronous all-stage drain.
+            # The ordinary early-send settle waits for Success/Failed and must
+            # not wait on a request which deliberately suppresses Success.
+            return True
         if forget:
             self.disagg_prefill_early_sent_rids.discard(req.rid)
         kv_mgr = req.disagg_kv_sender.kv_mgr
