@@ -418,6 +418,87 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
                     calls.append([c.args[0].rid for c in match.call_args_list])
                 self.assertTrue(all(order == calls[0] for order in calls))
 
+    def test_dirty_waiter_is_refreshed_next_pass_in_addition_to_oldest_cap(self):
+        env = {"SGLANG_SPF_MATCH_MAX_PER_PASS": "2", "SGLANG_SPF_MATCH_REFRESH_PASSES": "0"}
+        with patch.dict(os.environ, env):
+            policy, queue = self._policy(), list(self.reqs)
+            self._run(policy, queue, None)
+            # This is the last waiter, outside the next pass's oldest two.
+            self._cache([5 * 100000 + t for t in range(3992)])
+            policy.mark_prefix_dirty(("r5",))
+            arrival = self._req(6, 4000, 4010)
+            queue.append(arrival)
+            order, matched = self._run(policy, queue, None)
+            self.assertEqual(matched, {"r0", "r2", "r5", "r6"})
+            self.assertEqual(order[:2], ["r5", "r6"])
+            _, next_matched = self._run(policy, queue, None)
+            self.assertEqual(next_matched, {"r3", "r4"})
+
+    def test_dirty_union_is_deduplicated_one_pass_and_keeps_flag_budgets(self):
+        for cap, passes, budget in ((0, 3, 2), (2, 0, 2), (2, 6, 1)):
+            with self.subTest(cap=cap, passes=passes), patch.dict(
+                os.environ,
+                {"SGLANG_SPF_MATCH_MAX_PER_PASS": str(cap),
+                 "SGLANG_SPF_MATCH_REFRESH_PASSES": str(passes)},
+            ):
+                policy, queue = self._policy(), list(self.reqs)
+                self._run(policy, queue, None)
+                policy.mark_prefix_dirty(("r5", "retired", "r5"))
+                policy.mark_prefix_dirty(("r4", "r0"))
+                _, matched = self._run(policy, queue, None)
+                expected = {"r0", "r4", "r5"}
+                if budget == 2:
+                    expected.add("r2")
+                self.assertEqual(matched, expected)
+                self.assertNotIn("retired", policy._prefix_matched_at)
+                _, matched = self._run(policy, queue, None)
+                self.assertEqual(len(matched), budget)
+                self.assertNotIn("r5", matched)
+
+    def test_empty_dirty_updates_preserve_cap_only_matches_and_order(self):
+        with patch.dict(os.environ, {
+            "SGLANG_SPF_MATCH_MAX_PER_PASS": "2", "SGLANG_SPF_MATCH_REFRESH_PASSES": "0"
+        }):
+            control, notified = self._policy(), self._policy()
+            queues = [list(self.reqs), list(self.reqs)]
+            for _ in range(7):
+                notified.mark_prefix_dirty(())
+                expected = self._run(control, queues[0], None)
+                actual = self._run(notified, queues[1], None)
+                self.assertEqual(actual, expected)
+
+    def test_disabled_policy_ignores_dirty_and_short_queue_consumes_it(self):
+        with patch.dict(os.environ, {
+            "SGLANG_SPF_MATCH_MAX_PER_PASS": "0", "SGLANG_SPF_MATCH_REFRESH_PASSES": "0"
+        }):
+            policy = self._policy()
+            policy.mark_prefix_dirty(("r5",))
+            self.assertFalse(policy.prefix_rematch_enabled)
+            self.assertEqual(policy._prefix_match_dirty, set())
+            self.assertIsNone(policy._prefix_rematch_rids(
+                self.reqs, CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            ))
+        with patch.dict(os.environ, {
+            "SGLANG_SPF_MATCH_MAX_PER_PASS": "2", "SGLANG_SPF_MATCH_REFRESH_PASSES": "0"
+        }):
+            other = SchedulePolicy("hrrn", self.tree, True, False, False)
+            other.mark_prefix_dirty(("r5",))
+            self.assertFalse(other.prefix_rematch_enabled)
+            self.assertEqual(other._prefix_match_dirty, set())
+            policy = self._policy()
+            short_queue = self.reqs[-2:]
+            policy.mark_prefix_dirty(("r5",))
+            self.assertIsNone(policy._prefix_rematch_rids(
+                short_queue, CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            ))
+            self.assertEqual(policy._prefix_match_dirty, set())
+            # Queue growth keeps the boot configuration unchanged. A prior
+            # short-queue full match cannot leave stale dirty membership.
+            policy._prefix_matched_at = {r.rid: 0 for r in self.reqs}
+            self.assertEqual(policy._prefix_rematch_rids(
+                self.reqs, CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            ), {"r0", "r1"})
+
     def test_chunk_limit_stops_before_evicted_skipped_node(self):
         # Real unified tree NodeIds, eviction and production headroom/lock path;
         # the dummy allocator owns no KV storage, only CPU index tensors.

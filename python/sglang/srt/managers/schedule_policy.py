@@ -227,6 +227,14 @@ class SchedulePolicy:
         self._waiting_prefix_refresh_calls = 0
         self._prefix_match_passes = 0
         self._prefix_matched_at: Dict[str, int] = {}
+        self._prefix_match_dirty: Set[str] = set()
+        self.prefix_rematch_enabled = (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and (
+                envs.SGLANG_SPF_MATCH_REFRESH_PASSES.get() > 0
+                or envs.SGLANG_SPF_MATCH_MAX_PER_PASS.get() > 0
+            )
+        )
         self._prefix_rematch_this_pass: Optional[Set[str]] = None
         self._prefix_match_seconds = 0.0
         self._spf_processed_tokens = 0
@@ -451,6 +459,15 @@ class SchedulePolicy:
                     )
         return temporary_deprioritized
 
+    def mark_prefix_dirty(self, rids) -> None:
+        """Accept shared external-cache changes from the existing request envelope.
+
+        The producer must supply the same RIDs on every rank, before priority
+        matching. Local readiness must never choose hook-bearing match calls.
+        """
+        if self.prefix_rematch_enabled:
+            self._prefix_match_dirty.update(rids)
+
     def _prefix_rematch_rids(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Optional[Set[str]]:
@@ -458,7 +475,8 @@ class SchedulePolicy:
 
         N passes sets a proportional budget; a positive MAX_PER_PASS caps it
         (or supplies the budget alone). A stable queue is covered within
-        ceil(queue_size / budget) passes. Admission always re-matches.
+        ceil(queue_size / budget) passes. Shared external changes bypass that
+        budget on the next pass. Admission always re-matches.
         """
         refresh_passes = envs.SGLANG_SPF_MATCH_REFRESH_PASSES.get()
         max_per_pass = envs.SGLANG_SPF_MATCH_MAX_PER_PASS.get()
@@ -470,6 +488,7 @@ class SchedulePolicy:
         # A short queue uses the native all-match path, without refresh maps.
         if refresh_passes <= 0 and len(waiting_queue) <= max_per_pass:
             self._prefix_matched_at.clear()
+            self._prefix_match_dirty.clear()
             return None
         this_pass = self._prefix_match_passes
         self._prefix_match_passes += 1
@@ -489,6 +508,9 @@ class SchedulePolicy:
         if max_per_pass > 0:
             budget = min(budget, max_per_pass)
         rematch.update(r.rid for r in seen[:budget])
+        if self._prefix_match_dirty:
+            rematch.update(r.rid for r in seen if r.rid in self._prefix_match_dirty)
+            self._prefix_match_dirty.clear()
         self._prefix_matched_at = {
             r.rid: this_pass if r.rid in rematch else matched_at[r.rid]
             for r in waiting_queue
