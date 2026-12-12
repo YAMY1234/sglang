@@ -1705,9 +1705,17 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            picked_attempt = None if picked is None else picked(req, admission.extend_len)
-
             if req.needs_host_load_back():
+                # An external grant may become a miss and need another chunk.
+                # Preserve the existing owner before taking any read lease.
+                if (
+                    picked is not None
+                    and req.host_hit_length
+                    and not req.prefix_len
+                    and (has_chunked_req or self.new_chunked_req is not None)
+                ):
+                    return AddReqResult.OTHER
+                picked_attempt = None if picked is None else picked(req, admission.extend_len)
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.

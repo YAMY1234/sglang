@@ -86,6 +86,7 @@ class TestPrefillAdder(CustomTestCase):
             lock is not None and tree_cache.dec_lock_ref(lock.node, lock.receipt)
         )
         tree_cache.buffer_pipeline = None
+        tree_cache.linker = None
         return tree_cache
 
     def create_token_allocator(
@@ -399,6 +400,54 @@ class TestPrefillAdder(CustomTestCase):
             AddReqResult.NO_TOKEN,
         )
         self.assertEqual(adder.can_run_list, [])
+
+    def test_picked_host_miss_preserves_existing_chunk_owner(self):
+        # The hint fits, but the selected grant can become a miss whose fixed
+        # compute allowance would open a second unfinished chunk.
+        for has_chunked in (True, False):
+            with self.subTest(has_chunked=has_chunked):
+                adder = self._create_delayer_adder(
+                    available_tokens=100_000, delayer=None, rem_chunk_tokens=8
+                )
+                owner = object()
+                adder.new_chunked_req = None if has_chunked else owner
+                req = self._create_host_hit_req(host_hit=24, tail=8)
+                picker = MagicMock()
+                picker.begin_selected.return_value = 0
+                picker.commit_selected.return_value = SimpleNamespace(
+                    resume_tokens=0, compute_tokens=8, end_tokens=8
+                )
+                self.mock_tree_cache.linker = SimpleNamespace(cache_linker=picker)
+
+                result = adder.add_one_req(req, has_chunked, None)
+
+                self.assertIs(result, AddReqResult.OTHER)
+                self.assertIs(adder.new_chunked_req, None if has_chunked else owner)
+                self.assertEqual(adder.can_run_list, [])
+                self.assertIsNone(req.extend_end)
+                picker.begin_selected.assert_not_called()
+                self.mock_tree_cache.init_load_back.assert_not_called()
+
+    def test_picked_host_miss_can_open_first_chunk(self):
+        adder = self._create_delayer_adder(
+            available_tokens=100_000, delayer=None, rem_chunk_tokens=8
+        )
+        req = self._create_host_hit_req(host_hit=24, tail=8)
+        picker = MagicMock()
+        picker.begin_selected.return_value = 0
+        picker.commit_selected.return_value = SimpleNamespace(
+            resume_tokens=0, compute_tokens=8, end_tokens=8
+        )
+        self.mock_tree_cache.linker = SimpleNamespace(cache_linker=picker)
+        self.mock_tree_cache.init_load_back.return_value = (0, req.last_node)
+
+        adder.add_one_req(req, False, None)
+
+        picker.begin_selected.assert_called_once()
+        picker.commit_selected.assert_called_once()
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, 8)
 
     def test_hisparse_short_prompts_reserve_full_buffers_and_scratch(self):
         """Short prompts and chunks must fit persistent buffers plus one scratch."""
