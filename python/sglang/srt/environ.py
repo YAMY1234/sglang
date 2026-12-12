@@ -956,6 +956,13 @@ class Envs:
     # PP PD prefill: every proxy message carries its micro-batch's identity (request count, new
     # tokens, a hash of the rids) and the next stage asserts it is the batch it is about to run.
     SGLANG_PP_CHECK_PROXY_BATCH = EnvBool(False)
+    # Mechanism tests only: a PD prefill skips the target forward of all-max_tokens=1 prefill batches
+    # (zero KV/state, fixed first token) between the arm and off controls; see managers/warmup_fill.py.
+    SGLANG_WARMUP_FILL = EnvBool(False)
+    SGLANG_WARMUP_FILL_OFF_FILE = EnvStr(None)
+    SGLANG_WARMUP_FILL_ARM_FILE = EnvStr(None)
+    SGLANG_WARMUP_FILL_MAX_REQS = EnvInt(0)
+    SGLANG_WARMUP_FILL_TOKEN = EnvInt(0)
     # Under SGLANG_PP_DECOUPLE_HOST: hand activations to the next stage by copy-engine push into its
     # input ring (CUDA VMM FABRIC memory, stream wait/write value) instead of NCCL; no kernel stays
     # resident while a side waits. A message larger than a slot falls back to NCCL.

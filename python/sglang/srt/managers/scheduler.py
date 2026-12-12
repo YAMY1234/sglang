@@ -765,8 +765,18 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        self.init_warmup_fill()
+
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def init_warmup_fill(self) -> None:
+        """SGLANG_WARMUP_FILL: wrap run_batch and the target forward at init; nothing is installed when off."""
+        self.warmup_fill = None
+        if envs.SGLANG_WARMUP_FILL.get():
+            from sglang.srt.managers import warmup_fill
+
+            self.warmup_fill = warmup_fill.install(self)
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
