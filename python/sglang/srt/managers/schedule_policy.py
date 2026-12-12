@@ -253,6 +253,8 @@ class SchedulePolicy:
         bootstrap_queue: List[Req] = [],
         chunked_req: Optional[Req] = None,
     ) -> None:
+        if self.prefix_values_from_events and self._spf_unchanged(waiting_queue):
+            return
         policy = self._determine_active_policy(waiting_queue)
 
         # Cache-agnostic policies sort without matching; match anyway so the load
@@ -293,6 +295,8 @@ class SchedulePolicy:
                 self._spf_processed_tokens = processed_tokens
                 if chunked_req is None:
                     self._promote_aged_prefill(waiting_queue, temporary_deprioritized)
+                if self.prefix_values_from_events:
+                    self._note_spf_pass(waiting_queue)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     # prefix_match_ms: mean prefix-match time per pass since the last line.
@@ -470,7 +474,44 @@ class SchedulePolicy:
         self.prefix_values_from_events = self.prefix_rematch_enabled = True
         self._prefix_matched_at.clear()
         self._prefix_match_dirty.clear()
+        # Aging reorders by pass count; without it an unchanged queue keeps its order.
+        self._spf_skip_unchanged = envs.SGLANG_SPF_AGE_TOKENS.get() <= 0
+        self._spf_last_pass = None
         return True
+
+    def _spf_unchanged(self, waiting_queue: List[Req]) -> bool:
+        """The last pass's requests, order and sort inputs, and no marked change:
+        a pass would match nothing and return this order."""
+        last = self._spf_last_pass
+        if self._prefix_match_dirty or last is None or len(last) != len(waiting_queue):
+            return False
+        for r, (req, matched, prefix_len, outputs, entered) in zip(waiting_queue, last):
+            if (
+                r is not req
+                or r.last_node is None
+                or r.num_matched_prefix_tokens != matched
+                or r.prefix_len != prefix_len
+                or len(r.output_ids) != outputs
+                or r.time_stats.wait_queue_entry_time != entered
+            ):
+                return False
+        return True
+
+    def _note_spf_pass(self, waiting_queue: List[Req]) -> None:
+        self._spf_last_pass = (
+            [
+                (
+                    r,
+                    r.num_matched_prefix_tokens,
+                    r.prefix_len,
+                    len(r.output_ids),
+                    r.time_stats.wait_queue_entry_time,
+                )
+                for r in waiting_queue
+            ]
+            if self._spf_skip_unchanged
+            else None
+        )
 
     def mark_prefix_dirty(self, rids) -> None:
         """Accept shared external-cache changes from the existing request envelope.

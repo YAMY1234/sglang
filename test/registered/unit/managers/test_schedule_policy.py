@@ -695,6 +695,44 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
             self.assertEqual(self._run(policy, queue, None), (self.SPF_ORDER, {r.rid for r in self.reqs}))
             self.assertIsNone(policy._prefix_rematch_this_pass)
 
+    def test_event_values_skip_a_pass_that_cannot_change_the_order(self):
+        policy, queue = self._event_policy(), list(self.reqs)
+
+        def run():
+            calls = policy._shortest_prefill_calls
+            order, matched = self._run(policy, queue, None)
+            return policy._shortest_prefill_calls - calls, order, matched
+
+        self.assertEqual(run(), (1, self.SPF_ORDER, {r.rid for r in self.reqs}))
+        self.assertEqual(run(), (0, self.SPF_ORDER, set()))
+        queue[0], queue[1] = queue[1], queue[0]
+        self.assertEqual(run(), (1, self.SPF_ORDER, set()))
+        queue.pop(0)  # admitted
+        self.assertEqual(run(), (1, self.SPF_ORDER[1:], set()))
+        self.assertEqual(run()[0], 0)
+        # An admission-time match, a published hit change, an arrival and a reset.
+        changes = (
+            lambda: queue[0].output_ids.append(7),
+            lambda: policy.mark_prefix_dirty(("r5",)),
+            lambda: queue.append(self._req(6, 4000, 4010)),
+            lambda: queue[0].reset_for_retract(),
+        )
+        for change, rematch in zip(changes, (set(), {"r5"}, {"r6"}, None)):
+            change()
+            head = queue[0].rid
+            passes, _, matched = run()
+            self.assertEqual((passes, matched), (1, rematch if rematch is not None else {head}))
+            self.assertEqual(run()[0], 0)
+
+    def test_event_values_with_aging_run_every_pass(self):
+        with patch.dict(os.environ, {"SGLANG_SPF_AGE_TOKENS": "1"}):
+            policy = self._event_policy()
+        queue = list(self.reqs)
+        for matched in ({r.rid for r in self.reqs}, set(), set()):
+            calls = policy._shortest_prefill_calls
+            self.assertEqual(self._run(policy, queue, None), (self.SPF_ORDER, matched))
+            self.assertEqual(policy._shortest_prefill_calls - calls, 1)
+
     def test_event_values_chunk_limit_reads_every_current_waiter(self):
         native, event = self._policy(), self._event_policy()
         queues = [list(self.reqs), list(self.reqs)]
@@ -702,7 +740,8 @@ class TestShortestPrefillMatchRefresh(CustomTestCase):
         for _ in range(2):
             self._run(native, queues[0], None)
             self._run(event, queues[1], None)
-        self.assertEqual(event._prefix_rematch_this_pass, set())
+            event.mark_prefix_dirty(("r1",))
+        self.assertEqual(event._prefix_rematch_this_pass, {"r1"})
         with patch.object(schedule_policy, "match_kv_cache") as match:
             limits = [p.shortest_prefill_chunk_limit(chunk, q, 4096, 64)
                       for p, q in ((native, queues[0]), (event, queues[1]))]
