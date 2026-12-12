@@ -1046,9 +1046,16 @@ class _FillRunner:
         self.kv_index_translator = SimpleNamespace(is_translating=False)
         self.hisparse_coordinator = None
         self.model_config = SimpleNamespace(vocab_size=11)
+        self.dtype = torch.float32
+        self.model = self
         counter = _FillCounter(3)
         self.token_to_kv_pool = _FillKVPool(64, self.page_size, counter)
         self.req_to_token_pool = _FillReqPool(counter)
+
+    def get_warmup_fill_output_specs(self, dtype, capture_hidden_mode):
+        if self.last:
+            return {"next_token_logits": (("B", 11), dtype), "hidden_states": (("T", 2 * self.hidden), dtype)}
+        return {"hidden_states": (("T", self.hidden), dtype), "residual": ((3, "T", self.hidden), dtype)}
 
     def _maybe_execute_deferred_mamba_cow_and_clear(self, fb):
         self.log.append("mamba_cow")
@@ -1101,12 +1108,14 @@ class _FillSched:
 
 
 def _fill_batch(tokens, bs, max_new_tokens=1, start=0):
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardMode
 
     fb = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         input_ids=torch.zeros(tokens, dtype=torch.int64),
         batch_size=bs,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        mm_input_embeds=None,
         out_cache_loc=torch.arange(start, start + tokens, dtype=torch.int64),
         req_pool_indices=torch.arange(bs, dtype=torch.int64),
         mamba_track_indices=torch.arange(bs, dtype=torch.int64) + 200,
@@ -1116,6 +1125,47 @@ def _fill_batch(tokens, bs, max_new_tokens=1, start=0):
     return SimpleNamespace(
         forward_mode=ForwardMode.EXTEND, return_logprob=False, reqs=reqs, extend_num_tokens=tokens, fb=fb
     )
+
+
+def _fill_k3_model(rank, hidden=7168, vocab=163840):
+    """Run K3's actual boot declaration without importing/constructing GPU layers.
+
+    Only the declaration methods and their integer ceil-div helper are extracted;
+    the shapes below are model config, not copied implementations of the methods.
+    """
+    import ast
+    from pathlib import Path
+
+    import sglang
+
+    path = Path(sglang.__file__).parent / "srt/models/kimi_k3.py"
+    tree = ast.parse(path.read_text())
+    nodes = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_cdiv":
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name in (
+            "KimiK3LinearForCausalLM", "KimiK3ForConditionalGeneration"
+        ):
+            node.bases = []
+            node.body = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "get_warmup_fill_output_specs"]
+            nodes.append(node)
+    # These are TP1 metadata fixtures; no distributed process group is created.
+    namespace = {"torch": torch, "get_parallel": lambda: SimpleNamespace(tp_size=1)}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    model = namespace["KimiK3LinearForCausalLM"]()
+    model.config = SimpleNamespace(hidden_size=hidden, vocab_size=vocab, attn_res_block_size=12)
+    model.model = SimpleNamespace(
+        attn_bank=object(), end_layer=min(12 * (rank + 1), 93),
+        # Synthetic taps include stage boundaries and the final layer.
+        dspark_layers_to_capture=[11, 23, 47, 59, 83, 92],
+    )
+    model.pp_group = SimpleNamespace(is_last_rank=rank == 7)
+    model.capture_aux_hidden_states = True
+    model.logits_processor = SimpleNamespace(keep_last_hidden_states=False)
+    wrapper = namespace["KimiK3ForConditionalGeneration"]()
+    wrapper.language_model = model
+    return wrapper
 
 
 class TestWarmupFill(CustomTestCase):
@@ -1131,7 +1181,7 @@ class TestWarmupFill(CustomTestCase):
         return sched, fill, log
 
     def _learn(self, sched):
-        # Two real extend batches of different sizes teach the stage its output layout.
+        # An optional real prelude; templates are already ready at install.
         sched.run_batch(_fill_batch(10, 2, max_new_tokens=4))
         sched.run_batch(_fill_batch(14, 4, max_new_tokens=4))
 
@@ -1182,26 +1232,127 @@ class TestWarmupFill(CustomTestCase):
         def translating(sched):
             sched.tp_worker.model_runner.kv_index_translator.is_translating = True
 
+        def undeclared(sched):
+            sched.tp_worker.model_runner.model = object()
+
         with self.assertRaisesRegex(RuntimeError, "no zero-fill rule"):
             self._fill(before_install=untransferable)
         with self.assertRaisesRegex(RuntimeError, "directly"):
             self._fill(before_install=translating)
         with self.assertRaisesRegex(ValueError, "outside the vocabulary"):
             self._fill(token=11)
+        with self.assertRaisesRegex(RuntimeError, "no exact output layout declaration"):
+            self._fill(before_install=undeclared)
 
-    def test_template_needs_two_batches_differing_in_tokens_and_requests(self):
+    def test_template_is_ready_at_boot_and_constant_equal_to_batch_stays_constant(self):
         sched, fill, _ = self._fill()
-        # residual's fixed dim 3 equals bs here; a same-bs pair must not mark it per-request.
+        self.assertTrue(fill._template.ready)
+        # residual's fixed dim 3 equals bs here; it must never become per-request.
         sched.run_batch(_fill_batch(10, 3, max_new_tokens=4))
         sched.run_batch(_fill_batch(14, 3, max_new_tokens=4))
-        self.assertFalse(fill._template.ready)
-        # The bs=3 capture disagrees with the next one and is dropped; two clean captures are needed.
-        sched.run_batch(_fill_batch(18, 2, max_new_tokens=4))
-        self.assertFalse(fill._template.ready)
-        sched.run_batch(_fill_batch(22, 4, max_new_tokens=4))
-        self.assertTrue(fill._template.ready)
+        self.assertEqual(fill._template.specs["residual"][0], (3, "T", 6))
         out = sched.run_batch(_fill_batch(16, 5))
         self.assertEqual(tuple(out.pp_hidden_states_proxy_tensors.tensors["residual"].shape), (3, 16, 6))
+
+    def test_k3_declared_shapes_match_all_stages_and_constant_axes_never_become_symbols(self):
+        from sglang.srt.managers.warmup_fill import _Template
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+
+        # ds-m23 dimensions, with synthetic taps exercising boundary deferral.
+        capture_counts = [0, 1, 2, 2, 3, 4, 4]
+        for rank in range(8):
+            model = _fill_k3_model(rank)
+            tmpl = _Template(model.get_warmup_fill_output_specs(torch.bfloat16, CaptureHiddenMode.FULL))
+            self.assertTrue(tmpl.ready)
+            for tokens, bs in ((16384, 1), (16377, 2), (1, 1), (7168, 7168)):
+                with self.subTest(rank=rank, tokens=tokens, bs=bs):
+                    outputs = {k: tmpl.zeros(k, tokens, bs, "meta") for k in tmpl.specs}
+                    if rank < 7:
+                        expected = {"hidden_states": (tokens, 7168), "attn_res_bank": (tokens, rank + 1, 7168)}
+                        if capture_counts[rank]:
+                            expected["dspark_hidden_states"] = (tokens, capture_counts[rank] * 7168)
+                        self.assertEqual(tmpl.specs["attn_res_bank"][0], ("T", rank + 1, 7168))
+                    else:
+                        expected = {"next_token_logits": (bs, 163840), "hidden_states": (tokens, 43008)}
+                        self.assertEqual(outputs["next_token_logits"].dtype, torch.float32)
+                    self.assertEqual({k: tuple(v.shape) for k, v in outputs.items()}, expected)
+
+    def test_b1_only_prelude_then_b1_b2_stream_has_templates_before_arm_on_all_eight_stages(self):
+        from sglang.srt.managers.warmup_fill import WarmupFillCtl
+
+        stages = []
+        for rank in range(8):
+            def configure(sched, rank=rank):
+                sched.pp_group.rank_in_group = rank
+                sched.tp_worker.model_runner.model = _fill_k3_model(rank, hidden=6, vocab=11)
+
+            with self.assertLogs("sglang.srt.managers.warmup_fill", level="INFO") as logs:
+                stage = self._fill(first=rank == 0, last=rank == 7, arm_file="not-armed", before_install=configure)
+            self.assertTrue(any(f"output template PP{rank} source=KimiK3ForConditionalGeneration.get_warmup_fill_output_specs" in line for line in logs.output))
+            self.assertTrue(stage[1]._template.ready)
+            self.assertFalse(stage[1].active)
+            stages.append(stage)
+
+        # Same B=1-only prelude length as ds-m23. Small CPU tensors; full-size
+        # metadata (including T=16384/16377) is checked in the preceding test.
+        for i in range(312):
+            batch, proxy = _fill_batch(16 if i % 2 == 0 else 13, 1), None
+            for sched, fill, _ in stages:
+                out = sched.run_batch(batch, proxy)
+                proxy = out.pp_hidden_states_proxy_tensors
+                self.assertTrue(fill._template.ready)
+                self.assertEqual(fill.skipped_batches, 0)
+        for _, fill, _ in stages:
+            fill.on_ctl(WarmupFillCtl(kind="arm", reason="B1-only prelude complete"))
+        for i in range(2000):
+            tokens, bs = (16, 1) if i % 2 == 0 else (13, 2)
+            batch, proxy = _fill_batch(tokens, bs), None
+            for rank, (sched, _, _) in enumerate(stages):
+                out = sched.run_batch(batch, proxy)
+                proxy = out.pp_hidden_states_proxy_tensors
+                if rank < 7:
+                    self.assertEqual(tuple(proxy.tensors["attn_res_bank"].shape), (tokens, rank + 1, 6))
+                else:
+                    self.assertEqual(out.next_token_ids.tolist(), [7] * bs)
+        self.assertEqual([fill.stats()["no_template_batches"] for _, fill, _ in stages], [0] * 8)
+        self.assertEqual([fill.skipped_batches for _, fill, _ in stages], [2000] * 8)
+        self.assertEqual([fill.skipped_tokens for _, fill, _ in stages], [29000] * 8)
+        self.assertEqual([log.count("model_forward") for _, _, log in stages], [312] * 8)
+
+    def test_k3_last_stage_capture_mode_selects_output_rows_without_learning(self):
+        from sglang.srt.managers.warmup_fill import _Template
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+
+        model = _fill_k3_model(7)
+        model.language_model.logits_processor.keep_last_hidden_states = True
+        for mode, hidden_shape in ((CaptureHiddenMode.NULL, None), (CaptureHiddenMode.LAST, (2, 43008)), (CaptureHiddenMode.FULL, (17, 43008))):
+            tmpl = _Template(model.get_warmup_fill_output_specs(torch.bfloat16, mode))
+            self.assertEqual("hidden_states" in tmpl.specs, hidden_shape is not None)
+            self.assertEqual("last_hidden_states" in tmpl.specs, mode.is_full())
+            if hidden_shape is not None:
+                self.assertEqual(tuple(tmpl.zeros("hidden_states", 17, 2, "meta").shape), hidden_shape)
+        model.language_model.capture_aux_hidden_states = False
+        model.language_model.model.dspark_layers_to_capture = None
+        specs = model.get_warmup_fill_output_specs(torch.bfloat16, CaptureHiddenMode.FULL)
+        self.assertEqual(specs["hidden_states"][0], ("T", 7168))
+        self.assertNotIn("last_hidden_states", specs)
+
+        # Exercise the installed forward's mode selection, not only the specs.
+        def configure(sched):
+            model = _fill_k3_model(7, hidden=6, vocab=11)
+            model.language_model.logits_processor.keep_last_hidden_states = True
+            sched.tp_worker.model_runner.model = model
+
+        _, fill, _ = self._fill(last=True, before_install=configure)
+        fb = _fill_batch(17, 2).fb
+        fb.mm_input_embeds = torch.zeros(17, 6)
+        for mode, expected in ((CaptureHiddenMode.NULL, None), (CaptureHiddenMode.LAST, (2, 36)), (CaptureHiddenMode.FULL, (17, 36))):
+            fb.capture_hidden_mode = mode
+            output = fill.fake_forward_raw(fb).logits_output
+            self.assertEqual(None if output.hidden_states is None else tuple(output.hidden_states.shape), expected)
+            self.assertIs(output.mm_input_embeds, fb.mm_input_embeds)
+            self.assertEqual(output.last_hidden_states is not None, mode.is_full())
+            self.assertEqual(output.next_token_logits.argmax(-1).tolist(), [7, 7])
 
     def test_later_stages_follow_pp0_and_the_last_stage_emits_the_fixed_token(self):
         pp0, fill0, _ = self._fill(first=True, last=False)

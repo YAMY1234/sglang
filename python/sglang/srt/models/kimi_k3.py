@@ -4435,6 +4435,46 @@ class KimiK3LinearForCausalLM(nn.Module):
             layer < self.model.start_layer - 1 for layer in layers
         )
 
+    def get_warmup_fill_output_specs(self, dtype, capture_hidden_mode):
+        """Declare the TP1 prefill output at boot; no forward or shape inference.
+
+        KimiK3LinearModel.forward owns the bank/capture layout. T is the
+        forward batch's input_ids length and B its batch_size. This declaration
+        deliberately does not cover TP/CP padding or the non-bank residual path.
+        """
+        if get_parallel().tp_size != 1 or self.model.attn_bank is None:
+            raise RuntimeError("Warmup fill: K3 output declaration requires TP1 and the attention-residual bank")
+        hidden = self.config.hidden_size
+        captures = self.model.dspark_layers_to_capture
+        if not self.pp_group.is_last_rank:
+            # forward folds the stream before to_pp, so there is no residual.
+            # AttnResidual allocates [T, ceil(end_layer / block_size), H].
+            blocks = _cdiv(self.model.end_layer, self.config.attn_res_block_size)
+            specs = {
+                "hidden_states": (("T", hidden), dtype),
+                "attn_res_bank": (("T", blocks, hidden), dtype),
+            }
+            # A tap at the stage's final layer is captured by the next stage.
+            captured = sum(c < self.model.end_layer - 1 for c in (captures or ()))
+            if captured:
+                specs["dspark_hidden_states"] = (("T", captured * hidden), dtype)
+            return specs
+
+        # LogitsProcessor: one sampled row per request, cropped to vocab_size,
+        # converted to float32. Its capture mode selects all or last-token rows.
+        specs = {"next_token_logits": (("B", self.config.vocab_size), torch.float32)}
+        if capture_hidden_mode.need_capture():
+            width = len(captures) * hidden if self.capture_aux_hidden_states else hidden
+            rows = "T" if capture_hidden_mode.is_full() else "B"
+            specs["hidden_states"] = ((rows, width), dtype)
+            if (
+                self.capture_aux_hidden_states
+                and self.logits_processor.keep_last_hidden_states
+                and capture_hidden_mode.is_full()
+            ):
+                specs["last_hidden_states"] = (("T", hidden), dtype)
+        return specs
+
     def get_aux_hidden_states_width(self) -> int:
         if not self.model.packs_aux_hidden_states:
             return 0
@@ -5152,6 +5192,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return 0
         return self.language_model.get_pp_proxy_dspark_hidden_size()
+
+    def get_warmup_fill_output_specs(self, dtype, capture_hidden_mode):
+        return self.language_model.get_warmup_fill_output_specs(dtype, capture_hidden_mode)
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         if self.language_model is None:

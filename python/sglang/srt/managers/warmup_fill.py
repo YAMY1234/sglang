@@ -19,7 +19,6 @@ only when SGLANG_WARMUP_FILL is on; nothing changes otherwise.
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import os
 import time
@@ -31,7 +30,7 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import BatchTokenizedGenerateReqInput, TokenizedGenerateReqInput
 from sglang.srt.managers.utils import is_health_check_generate_req
-from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, PPProxyTensors
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -46,25 +45,6 @@ _GENERATE_TYPES = (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
 class WarmupFillCtl(msgspec.Struct):
     kind: str  # "arm" or "off"
     reason: str
-
-
-def _shape_spec(t: torch.Tensor, num_tokens: int, bs: int) -> Optional[Tuple]:
-    if num_tokens == bs:
-        return None
-    return tuple("T" if d == num_tokens else "B" if d == bs else d for d in t.shape)
-
-
-def _merge_spec(a: Tuple, b: Tuple) -> Optional[Tuple]:
-    """Two captures from batches with different sizes: a dim is symbolic only if both say so."""
-    if len(a) != len(b):
-        return None
-    out = []
-    for x, y in zip(a, b):
-        if x == y:
-            out.append(x)
-        else:
-            return None
-    return tuple(out)
 
 
 def _wrap(obj, name: str, wrapper):
@@ -89,54 +69,18 @@ def _unwrap(obj, name: str, orig) -> None:
 
 
 class _Template:
-    """Per-stage output layout of the real forward, learned from two real extend batches of different size."""
+    """Output axes declared by the stage: T = input tokens, B = requests.
 
-    def __init__(self):
-        self.specs: Optional[Dict[str, Tuple[Tuple, torch.dtype]]] = None
-        self.extras: Dict[str, Any] = {}
-        self._first: Optional[Tuple[Dict, int, int]] = None
+    Integer axes are constants even when they happen to equal T or B. No
+    observations, calibration forwards, or tensor values participate.
+    """
+
+    def __init__(self, specs=None):
+        self.specs: Optional[Dict[str, Tuple[Tuple, torch.dtype]]] = specs
 
     @property
     def ready(self) -> bool:
         return self.specs is not None
-
-    def observe(self, ret, num_tokens: int, bs: int) -> None:
-        if self.ready:
-            return
-        specs, extras = {}, {}
-        if isinstance(ret, PPProxyTensors):
-            items = ret.tensors.items()
-        else:
-            items = ((f.name, getattr(ret, f.name)) for f in dataclasses.fields(ret))
-        for key, value in items:
-            if isinstance(value, torch.Tensor):
-                spec = _shape_spec(value, num_tokens, bs)
-                if spec is None:
-                    return
-                specs[key] = (spec, value.dtype)
-            elif value is not None:
-                extras[key] = value
-        # A fixed dim equal to T or B in one batch must differ from it in the other, so both must change.
-        if self._first is None or self._first[1] == num_tokens or self._first[2] == bs:
-            self._first = (specs, num_tokens, bs)
-            return
-        prev = self._first[0]
-        if prev.keys() != specs.keys():
-            self._first = (specs, num_tokens, bs)
-            return
-        merged = {}
-        for key, (spec, dtype) in specs.items():
-            m = _merge_spec(prev[key][0], spec)
-            if m is None or prev[key][1] != dtype:
-                self._first = (specs, num_tokens, bs)
-                return
-            merged[key] = (m, dtype)
-        self.specs, self.extras = merged, extras
-        logger.info(
-            "Warmup fill: output template %s%s",
-            {k: (s, str(d)) for k, (s, d) in merged.items()},
-            f", non-tensor fields left unset: {sorted(extras)}" if extras else "",
-        )
 
     def zeros(self, key: str, num_tokens: int, bs: int, device) -> torch.Tensor:
         spec, dtype = self.specs[key]
@@ -197,6 +141,25 @@ class WarmupFill:
 
     def install(self) -> None:
         self._check_supported()
+        provider = getattr(self.runner.model, "get_warmup_fill_output_specs", None)
+        if provider is None:
+            raise RuntimeError("Warmup fill: model has no exact output layout declaration")
+        # Build every capture mode before installing the hooks or accepting ARM.
+        # The model's taps have already been configured by the speculative worker.
+        self._templates = {
+            mode: _Template(provider(self.runner.dtype, mode)) for mode in CaptureHiddenMode
+        }
+        self._template = self._templates[CaptureHiddenMode.FULL]
+        layouts = {
+            mode.name: {k: (s, str(d)) for k, (s, d) in tmpl.specs.items()}
+            for mode, tmpl in self._templates.items()
+        }
+        logger.info(
+            "Warmup fill: output template PP%d source=%s %s",
+            self.pp_group.rank_in_group,
+            provider.__qualname__,
+            layouts if self.pp_group.is_last_rank else layouts["FULL"],
+        )
         sched = self.sched
         self._orig_run_batch = _wrap(sched, "run_batch", self.run_batch)
         self._orig_forward_raw = _wrap(self.runner, "_forward_raw", self.forward_raw)
@@ -348,12 +311,7 @@ class WarmupFill:
 
     def forward_raw(self, forward_batch, pp_proxy_tensors, *args, **kwargs):
         if not self._skip_now:
-            ret = self._orig_forward_raw(forward_batch, pp_proxy_tensors, *args, **kwargs)
-            if not self._template.ready and forward_batch.forward_mode.is_extend():
-                self._template.observe(
-                    ret.logits_output, forward_batch.input_ids.shape[0], forward_batch.batch_size
-                )
-            return ret
+            return self._orig_forward_raw(forward_batch, pp_proxy_tensors, *args, **kwargs)
         return self.fake_forward_raw(forward_batch)
 
     # ---- the skipped forward -------------------------------------------------------------------
@@ -371,7 +329,7 @@ class WarmupFill:
         self._zero_fill(forward_batch)
         num_tokens, bs = forward_batch.input_ids.shape[0], forward_batch.batch_size
         device = forward_batch.input_ids.device
-        tmpl = self._template
+        tmpl = self._templates[forward_batch.capture_hidden_mode]
         if not self.pp_group.is_last_rank:
             ret = PPProxyTensors({k: tmpl.zeros(k, num_tokens, bs, device) for k in tmpl.specs})
         else:
@@ -379,7 +337,7 @@ class WarmupFill:
             logits = fields["next_token_logits"]
             logits.fill_(-1e4)
             logits[:, self.token] = 0
-            ret = LogitsProcessorOutput(**fields)
+            ret = LogitsProcessorOutput(**fields, mm_input_embeds=forward_batch.mm_input_embeds)
         return ModelRunnerOutput(logits_output=ret, can_run_graph=False)
 
     def _wait_layers(self) -> None:
