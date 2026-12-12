@@ -30,6 +30,7 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import BatchTokenizedGenerateReqInput, TokenizedGenerateReqInput
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
 if TYPE_CHECKING:
@@ -93,7 +94,7 @@ class _Template:
     def __init__(self):
         self.specs: Optional[Dict[str, Tuple[Tuple, torch.dtype]]] = None
         self.extras: Dict[str, Any] = {}
-        self._first: Optional[Tuple[Dict, int]] = None
+        self._first: Optional[Tuple[Dict, int, int]] = None
 
     @property
     def ready(self) -> bool:
@@ -115,18 +116,19 @@ class _Template:
                 specs[key] = (spec, value.dtype)
             elif value is not None:
                 extras[key] = value
-        if self._first is None or self._first[1] == num_tokens:
-            self._first = (specs, num_tokens)
+        # A fixed dim equal to T or B in one batch must differ from it in the other, so both must change.
+        if self._first is None or self._first[1] == num_tokens or self._first[2] == bs:
+            self._first = (specs, num_tokens, bs)
             return
         prev = self._first[0]
         if prev.keys() != specs.keys():
-            self._first = (specs, num_tokens)
+            self._first = (specs, num_tokens, bs)
             return
         merged = {}
         for key, (spec, dtype) in specs.items():
             m = _merge_spec(prev[key][0], spec)
             if m is None or prev[key][1] != dtype:
-                self._first = (specs, num_tokens)
+                self._first = (specs, num_tokens, bs)
                 return
             merged[key] = (m, dtype)
         self.specs, self.extras = merged, extras
@@ -178,7 +180,23 @@ class WarmupFill:
         self._kv_rows: Optional[List[Tuple[torch.Tensor, int]]] = None
 
     # ---- install / uninstall -------------------------------------------------------------------
+    def _check_supported(self) -> None:
+        """Fail at boot, before any GPU time is spent on a warmup, where the zero-fill has no exact rule."""
+        runner = self.runner
+        if runner.kv_index_translator.is_translating or runner.hisparse_coordinator is not None:
+            raise RuntimeError("Warmup fill: out_cache_loc must index the KV pool directly (no unified pool / hisparse)")
+        if getattr(runner.req_to_token_pool, "mamba_ckpt_pool", None) is not None:
+            raise RuntimeError("Warmup fill: Mamba checkpoint pools are not zero-filled")
+        inner = getattr(runner.token_to_kv_pool, "full_kv_pool", None) or runner.token_to_kv_pool
+        if any(t.numel() for t in getattr(inner, "_compress_tail_k", None) or ()):
+            raise RuntimeError("Warmup fill: DSA compress-tail buffers are not zero-filled")
+        vocab = runner.model_config.vocab_size
+        if not 0 <= self.token < vocab:
+            raise ValueError(f"SGLANG_WARMUP_FILL_TOKEN={self.token} outside the vocabulary [0, {vocab})")
+        self._kv_zero_rows()
+
     def install(self) -> None:
+        self._check_supported()
         sched = self.sched
         self._orig_run_batch = _wrap(sched, "run_batch", self.run_batch)
         self._orig_forward_raw = _wrap(self.runner, "_forward_raw", self.forward_raw)
@@ -249,7 +267,9 @@ class WarmupFill:
     def _counting(self, handler):
         def handle(recv_req):
             if self.active:
-                self.reqs_after_arm += len(recv_req) if isinstance(recv_req, BatchTokenizedGenerateReqInput) else 1
+                # Health checks are dispatched or dropped by each stage's own idleness: never counted.
+                reqs = recv_req.batch if isinstance(recv_req, BatchTokenizedGenerateReqInput) else [recv_req]
+                self.reqs_after_arm += sum(not is_health_check_generate_req(r) for r in reqs)
                 if self.reqs_after_arm > self.max_reqs:
                     self._latch_off(f"generate request {self.reqs_after_arm} > SGLANG_WARMUP_FILL_MAX_REQS")
             return handler(recv_req)
@@ -366,7 +386,8 @@ class WarmupFill:
         seen = set()
         for pool in (self.runner.token_to_kv_pool, self.runner.req_to_token_pool):
             counter = getattr(pool, "layer_transfer_counter", None)
-            if counter is None or id(counter) in seen or getattr(counter, "consumer_index", -1) < 0:
+            # The pools call wait_until unconditionally; each counter gates on its own consumer.
+            if counter is None or id(counter) in seen:
                 continue
             seen.add(id(counter))
             for layer in range(counter.num_layers):

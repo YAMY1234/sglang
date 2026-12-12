@@ -1043,6 +1043,9 @@ class _FillRunner:
 
         self._out = ModelRunnerOutput
         self.log, self.last, self.hidden, self.page_size = log, last, hidden, 4
+        self.kv_index_translator = SimpleNamespace(is_translating=False)
+        self.hisparse_coordinator = None
+        self.model_config = SimpleNamespace(vocab_size=11)
         counter = _FillCounter(3)
         self.token_to_kv_pool = _FillKVPool(64, self.page_size, counter)
         self.req_to_token_pool = _FillReqPool(counter)
@@ -1116,12 +1119,14 @@ def _fill_batch(tokens, bs, max_new_tokens=1, start=0):
 
 
 class TestWarmupFill(CustomTestCase):
-    def _fill(self, first=True, last=False, off_file="", arm_file="", max_reqs=0):
+    def _fill(self, first=True, last=False, off_file="", arm_file="", max_reqs=0, token=7, before_install=None):
         from sglang.srt.managers.warmup_fill import WarmupFill
 
         log = []
         sched = _FillSched(first, last, log)
-        fill = WarmupFill(sched, off_file=off_file, token=7, arm_file=arm_file, max_reqs=max_reqs)
+        if before_install is not None:
+            before_install(sched)
+        fill = WarmupFill(sched, off_file=off_file, token=token, arm_file=arm_file, max_reqs=max_reqs)
         fill.install()
         return sched, fill, log
 
@@ -1170,12 +1175,33 @@ class TestWarmupFill(CustomTestCase):
         # Working slots 100, 101, the one tracked slot 200 (masked-off rows fall back to the working slot).
         self.assertEqual(mamba.cleared, [[100, 101, 200, 101]] * 2)
 
-    def test_untransferable_kv_buffer_refuses_to_skip(self):
-        sched, _, _ = self._fill()
-        self._learn(sched)
-        sched.tp_worker.model_runner.token_to_kv_pool.get_contiguous_buf_infos = lambda: ([123], None, None)
+    def test_unsupported_layouts_refuse_at_install(self):
+        def untransferable(sched):
+            sched.tp_worker.model_runner.token_to_kv_pool.get_contiguous_buf_infos = lambda: ([123], None, None)
+
+        def translating(sched):
+            sched.tp_worker.model_runner.kv_index_translator.is_translating = True
+
         with self.assertRaisesRegex(RuntimeError, "no zero-fill rule"):
-            sched.run_batch(_fill_batch(8, 2))
+            self._fill(before_install=untransferable)
+        with self.assertRaisesRegex(RuntimeError, "directly"):
+            self._fill(before_install=translating)
+        with self.assertRaisesRegex(ValueError, "outside the vocabulary"):
+            self._fill(token=11)
+
+    def test_template_needs_two_batches_differing_in_tokens_and_requests(self):
+        sched, fill, _ = self._fill()
+        # residual's fixed dim 3 equals bs here; a same-bs pair must not mark it per-request.
+        sched.run_batch(_fill_batch(10, 3, max_new_tokens=4))
+        sched.run_batch(_fill_batch(14, 3, max_new_tokens=4))
+        self.assertFalse(fill._template.ready)
+        # The bs=3 capture disagrees with the next one and is dropped; two clean captures are needed.
+        sched.run_batch(_fill_batch(18, 2, max_new_tokens=4))
+        self.assertFalse(fill._template.ready)
+        sched.run_batch(_fill_batch(22, 4, max_new_tokens=4))
+        self.assertTrue(fill._template.ready)
+        out = sched.run_batch(_fill_batch(16, 5))
+        self.assertEqual(tuple(out.pp_hidden_states_proxy_tensors.tensors["residual"].shape), (3, 16, 6))
 
     def test_later_stages_follow_pp0_and_the_last_stage_emits_the_fixed_token(self):
         pp0, fill0, _ = self._fill(first=True, last=False)
@@ -1253,8 +1279,12 @@ class TestWarmupFill(CustomTestCase):
             relay = pp0._poll_timeout_aborts()
             self.assertEqual([r.kind for r in relay], ["arm"])
             gen = [_FillGen() for _ in range(4)]
+            for g in gen:
+                g.rid = "req"
+            health = _FillGen()
+            health.rid = "HEALTH_CHECK_1"
             for sched in (pp0, pp1):
-                for req in relay + gen[:3]:
+                for req in relay + gen[:2] + [health] + gen[2:3]:
                     sched._request_dispatcher(req)
             self.assertTrue(fill0.active and fill1.active)
             out = pp0.run_batch(_fill_batch(16, 2))
@@ -1263,7 +1293,8 @@ class TestWarmupFill(CustomTestCase):
             for sched, fill in ((pp0, fill0), (pp1, fill1)):
                 sched._request_dispatcher(gen[3])
                 self.assertFalse(fill.active)
-                self.assertEqual((fill.reqs_after_arm, len(sched.queued)), (4, 4))
+                # The health check is queued but never counted.
+                self.assertEqual((fill.reqs_after_arm, len(sched.queued)), (4, 5))
             self.assertNotIn("_forward_raw", vars(pp1.tp_worker.model_runner))
             self.assertEqual(fill0.off_reason, "generate request 4 > SGLANG_WARMUP_FILL_MAX_REQS")
 
