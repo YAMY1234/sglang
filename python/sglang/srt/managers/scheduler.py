@@ -4803,9 +4803,6 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
 
-            if self.enable_lora:
-                running_loras.add(req.lora_id)
-
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
                     # Set batch_is_full after making sure there are requests that can be served
@@ -4819,7 +4816,12 @@ class Scheduler(
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._revert_unadmitted_mamba(req)
+                if res == AddReqResult.DEFER:
+                    continue
                 break
+
+            if self.enable_lora:
+                running_loras.add(req.lora_id)
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()

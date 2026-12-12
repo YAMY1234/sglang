@@ -705,6 +705,7 @@ class SchedulePolicy:
 
 class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
+    DEFER = auto()  # Keep this request queued and consider the next candidate
     NO_TOKEN = auto()  # No token left
     OTHER = auto()  # Other reasons to stop adding requests
 
@@ -1766,6 +1767,15 @@ class PrefillAdder:
                         return AddReqResult.NO_TOKEN
                     if picked_attempt is not None:
                         budget = picked_linker.commit_selected(req, admission.extend_len)
+                        if budget is None:
+                            # The external selection is still pending. No tokens,
+                            # request slots or chunk ownership have been committed.
+                            if self.kv_shard_scratch_spec is not None:
+                                (
+                                    self.kv_shard_block_bound_pages,
+                                    self.kv_shard_chunk_pages,
+                                ) = scratch_mark
+                            return AddReqResult.DEFER
                         if budget is not None:
                             # Q3 preserves this request's selected compute allowance. A shorter
                             # exact grant moves its overflow to the next chunk without reselection.
