@@ -256,6 +256,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.disable = True
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(16384))
+        continuation.origin_input_ids = continuation.full_untruncated_fill_ids
         adder.chunked_req_limit = 2560
         self.assertIs(adder.add_chunked_req(continuation), continuation)
         waiting = self.create_shared_req("waiting")
@@ -279,6 +280,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.disable = True
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(16384))
+        continuation.origin_input_ids = continuation.full_untruncated_fill_ids
         adder.chunked_req_limit = 2560
         self.assertIs(adder.add_chunked_req(continuation), continuation)
         waiting = self.create_shared_req("waiting")
