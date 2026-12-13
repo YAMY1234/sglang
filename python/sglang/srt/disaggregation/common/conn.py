@@ -2595,6 +2595,7 @@ class CommonKVSender(BaseKVSender):
         hold the request unfinished until every stage (PP0's consensus) or this
         one applied it. Decode admits only the round's Success."""
         self._rebind_gen += 1
+        self.may_void = False  # (the round computes as a miss)
         self.conclude_state = None
         self.curr_idx = 0
         self._transfer_start_time = self._last_chunk_time = None
@@ -2609,7 +2610,13 @@ class CommonKVSender(BaseKVSender):
     def _poll_rebound(self, check_status) -> KVPoll:
         consensus = check_status == self.kv_mgr.check_status_pp_consensus
         if not self.kv_mgr.rebind_settled(self.bootstrap_room, self._rebind_gen, consensus):
-            return KVPoll.WaitingForInput
+            # The transfer timeout, from the rebind, still applies (a stage may never apply it).
+            timeout = getattr(self.kv_mgr, "transfer_timeout", 0)
+            elapsed = time.perf_counter() - self._inflight_since
+            if not consensus or timeout <= 0 or elapsed < timeout:
+                return KVPoll.WaitingForInput
+            self.kv_mgr.fail_room_on_timeout(self.bootstrap_room, "a rebind unsettled", elapsed)
+            return KVPoll.Failed
         return type(self)._poll_with_status(self, check_status)
 
     def _own_status_rebound(self) -> KVPoll:

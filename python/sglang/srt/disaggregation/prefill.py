@@ -19,6 +19,7 @@ Life cycle of a request in the prefill server
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import threading
@@ -145,6 +146,16 @@ def _uses_write_through_cache(cache: object) -> bool:
         and cache.cache_controller is not None
         and cache.cache_controller.write_policy == "write_through"
     )
+
+
+def _void_round_holder(req: Req) -> Req:
+    """Void recompute: a stand-in that takes the round's KV row and tree lock, to be
+    released in req's place (a free a cache linker defers then cannot reach the next
+    round's row); req keeps an empty record for the round it computes again."""
+    holder = copy.copy(req)
+    req.detach_kv()
+    req.lock = None
+    return holder
 
 
 def _send_before_checkpoint(req: Req, cache: object) -> bool:
@@ -1416,10 +1427,8 @@ class SchedulerDisaggregationPrefillMixin:
                     # slot so they can prefill, including peers still waiting
                     # for a metadata buffer in the bootstrap queue.
                     self.optimistic_release_and_requeue(req)
-                elif poll > KVPoll.Failed:
+                elif poll != KVPoll.Failed:
                     undone_reqs.append(req)
-                elif poll == KV_POLL_VOID:
-                    self._requeue_voided(req)
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
@@ -1601,6 +1610,8 @@ class SchedulerDisaggregationPrefillMixin:
             return "a host-staged transfer concludes outside the room's worker order"
         if kv_mgr.attn_tp_size * kv_mgr.attn_cp_size != 1:
             return "its MIN poll reduce would let a void beat another rank's failure"
+        if get_disagg().optimistic_prefill_attempts > 0:
+            return "optimistic prefill parks requests before decode's bootstrap, which a void round cannot rebind"
         kv_mgr.enable_void_recompute()
         self.disagg_void_recompute = True
         self.disagg_void_released = set()
@@ -1624,9 +1635,28 @@ class SchedulerDisaggregationPrefillMixin:
         if not released:
             # Chunks of the round taken back may still read these rows: decode drops that round.
             self._apply_deferred_frees(req)
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+            release_kv_cache(_void_round_holder(req), self.tree_cache, checkpoint=False)
+        if req.output_ids:  # (the round's first token, sampled at its prefill)
+            if req.grammar is not None:
+                req.grammar.rollback(len(req.output_ids))
+                req.grammar.finished = False
+            if req.return_logprob:
+                lp = req.logprob
+                for v in (
+                    lp.output_token_logprobs_val,
+                    lp.output_token_logprobs_idx,
+                    lp.output_top_logprobs_val,
+                    lp.output_top_logprobs_idx,
+                    lp.output_token_ids_logprobs_val,
+                    lp.output_token_ids_logprobs_idx,
+                ):
+                    v.clear()
+            if req.return_sampling_mask:
+                req.sampling_mask_rows.take()
         req.reset_for_retract()
         req.output_ids = array("q")
+        req.customized_info = None
+        req.discard_output_reason = None
         req.start_send_idx = req.disagg_decode_prefix_len
         req.tmp_end_idx = -1
         req.early_send_prefix_end = None
@@ -1651,7 +1681,7 @@ class SchedulerDisaggregationPrefillMixin:
         if req.return_routed_experts:
             self.batch_result_processor._maybe_collect_routed_experts(req)
         self._apply_deferred_frees(req)
-        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        release_kv_cache(_void_round_holder(req), self.tree_cache, checkpoint=False)
         self.disagg_void_released.add(req.rid)
 
     def _retire_released(self: Scheduler, req: Req) -> None:
@@ -1701,8 +1731,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
         # The session's claim hook runs before the radix checkpoint gate. It
         # must see the terminal abort before considering retaining this row.
-        if req.kv.holds_kv or req.kv.holds_mamba:  # (not freed at an early release)
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if not self.disagg_void_recompute or req.kv.holds_kv or req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)  # (void: not freed at an early release)
         self._release_aborted_request(req)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
@@ -1795,8 +1825,6 @@ class SchedulerDisaggregationPrefillMixin:
             assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
             self.checkpoint_disagg_prefill(req)
             return True
-        elif poll == KV_POLL_VOID:
-            return False  # (a void round: the release consensus requeues it)
         else:
             raise RuntimeError(
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"

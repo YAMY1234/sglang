@@ -3568,7 +3568,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return True
         room = notification.room
         status = self.request_status.get(room)
-        room_active = status is not None and status != KVPoll.Success
+        # Void recompute: a concluded round may still be computed again after this
+        # ACK, so the room fails here too (its rebind then keeps Failed).
+        room_active = status is not None and (
+            status != KVPoll.Success or self.void_recompute
+        )
 
         if self.enable_deferred_decode_kv_release:
             self._handle_deferred_abort_notification(notification, room_active)
@@ -3880,14 +3884,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Transfer worker, behind the room's chunks of the round taken back (their
         Success went out with the older gen): the room is ready for round ``gen``
         with decode's metadata and allocation kept. Its status goes before its gen."""
-        if room not in self.request_status:
+        status = self.request_status.get(room)
+        if status is None:
             return  # (released meanwhile)
-        self.request_status[room] = KVPoll.Bootstrapping
-        infos = self.transfer_infos.get(room)
-        sessions = tuple(infos) if infos else ()
-        if sessions and len(sessions) == infos[sessions[0]].required_dst_info_num:
-            self.request_status[room] = KVPoll.WaitingForInput
-        if self._room_failed(room):  # (an abort raced the writes above)
+        if status != KVPoll.Failed and not self._room_failed(room):
+            self.request_status[room] = KVPoll.Bootstrapping
+            infos = self.transfer_infos.get(room)
+            sessions = tuple(infos) if infos else ()
+            if sessions and len(sessions) == infos[sessions[0]].required_dst_info_num:
+                self.request_status[room] = KVPoll.WaitingForInput
+        if self._room_failed(room):  # (a failure, or one that raced the writes above, stays)
             self.request_status[room] = KVPoll.Failed
         self._send_gens[room] = gen
         self.request_status[self.gen_key(room)] = gen

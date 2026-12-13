@@ -181,6 +181,9 @@ class BaseKVManager(ABC):
 class BaseKVSender(ABC):
     # Rounds of this request taken back by void recompute (CommonKVSender.rebind_for_recompute).
     _rebind_gen = 0
+    # Void recompute: set by the cache linker when a load reads into this request, so a
+    # stage may void its round; PP0's early release then keeps it until the consensus.
+    may_void = False
 
     @abstractmethod
     def __init__(

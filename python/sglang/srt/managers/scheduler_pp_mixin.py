@@ -1300,15 +1300,19 @@ class SchedulerPPMixin:
         return out
 
     def _pp_void_release_polls(self: Scheduler, out: List[int], polls: List[int]) -> List[int]:
-        """Void recompute: an early release is relayed as KV_POLL_RELEASED, once;
-        every stage frees the pages and keeps the request, as a void may follow."""
+        """Void recompute: the early release of a request that loaded (a stage may
+        have voided it, unseen here yet) is relayed as KV_POLL_RELEASED, once; every
+        stage frees its pages and keeps the request until the consensus decides.
+        Any other request is released as without the switch."""
         released = self.disagg_void_released
-        queue = self.disagg_prefill_inflight_queue
-        relayed = list(polls)
-        for i, req in enumerate(queue):
-            if out[i] == KVPoll.Success and polls[i] != KVPoll.Success and req.rid not in released:
-                relayed[i] = KV_POLL_RELEASED
-                self._pp_stage_release_stats["early"] += 1
+        relayed = list(out)
+        for i, req in enumerate(self.disagg_prefill_inflight_queue):
+            if out[i] == KVPoll.Success and polls[i] != KVPoll.Success and req.disagg_kv_sender.may_void:
+                if req.rid in released:
+                    relayed[i] = polls[i]
+                else:
+                    relayed[i] = KV_POLL_RELEASED
+                    self._pp_stage_release_stats["early"] += 1
         return relayed
 
     def _pp_pd_send_consensus_bootstrapped_ids(
