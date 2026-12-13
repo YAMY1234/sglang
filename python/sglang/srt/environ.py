@@ -900,8 +900,6 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
-    SGLANG_DISAGG_PP_EAGER_SEND = EnvBool(False)
-    SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -977,6 +975,9 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Cache mode: back up a sliding window to host (and so to L3) only where a
+    # later request can resume: a finished request's end or an SWA branch point.
+    # A chunked prefill's intermediate checkpoints keep Full KV backups only.
     SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY = EnvBool(False)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
@@ -1020,7 +1021,40 @@ class Envs:
     # ===================================================================
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
+    # prefill_complete beyond full-attention/DSA pools: SWA (target and DFLASH
+    # draft window), DFLASH draft ring, request rows and Mamba state, a prefill
+    # HiCache with an L3 storage backend or write-through, and staging buffers.
+    SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
+    # Direct store: prefill maps decode's KV pool (NVLink FABRIC handles) and
+    # copies each page straight into it; decode runs without a staging ring.
+    # Needs SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK on decode; any import or
+    # translate failure falls back to the existing path.
+    SGLANG_DISAGG_DIRECT_STORE = EnvBool(False)
+    # CTA cap of the direct-store copy kernel (keeps the forward pass its SMs).
+    SGLANG_DISAGG_DIRECT_STORE_CTAS = EnvInt(64)
+    # Direct store for head-sliced SWA state (window tail, DFLASH draft window)
+    # too: decode also exports its SWA state pool, prefill copies the tail pages
+    # with the direct-store kernel instead of one transfer-engine descriptor per
+    # token per layer. Set on both roles; needs SGLANG_DISAGG_DIRECT_STORE. A
+    # state pool that cannot be mapped keeps the existing path.
+    SGLANG_DISAGG_DIRECT_STORE_STATE = EnvBool(False)
+    # PP prefill under prefill_complete: queue a parked request's send as soon as
+    # decode's transfer info arrives at each stage, instead of after the lagged
+    # cross-stage bootstrap poll in the scheduler loop.
+    SGLANG_DISAGG_PP_EAGER_SEND = EnvBool(False)
+    # Shard prefill KV sends across transfer queues by bootstrap room instead of
+    # by destination session ports. With one decode instance every room has the
+    # same destinations, so session sharding puts all sends on one worker.
+    SGLANG_DISAGG_SHARD_BY_ROOM = EnvBool(False)
+    # Seconds between per-worker transfer statistics logs on prefill; 0 = off.
+    SGLANG_DISAGG_TRANSFER_STATS_INTERVAL = EnvFloat(0.0)
+    # With the interval set: also log a per-phase breakdown of the send time
+    # ([XferStats+]: KV pages, state per type, aux, conclude, rest).
+    SGLANG_DISAGG_TRANSFER_STATS_DETAIL = EnvBool(False)
+    # Staging defer: wait for a watermark advance once per full pass over the
+    # transfer queue without progress, instead of once per deferred chunk.
+    SGLANG_DISAGG_STAGING_DEFER_WAIT_PER_PASS = EnvBool(False)
     SGLANG_ENABLE_NIXL_KV_PACKING = EnvBool(False)
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.
@@ -1054,6 +1088,14 @@ class Envs:
     # Mooncake store
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
+    # SGLang-managed L3 eviction (mem_cache/storage/mooncake_store/managed_l3.py):
+    # run the Mooncake master with eviction off; each rank evicts its own pages LRU.
+    SGLANG_HICACHE_L3_MANAGED_EVICTION = EnvBool(False)
+    SGLANG_HICACHE_L3_MANAGED_BUDGET_GIB = EnvStr(None)
+    SGLANG_HICACHE_L3_MANAGED_TOTAL_GIB_FILE = EnvStr(None)
+    SGLANG_HICACHE_L3_MANAGED_SHARES = EnvStr(None)
+    SGLANG_HICACHE_L3_MANAGED_HEADROOM = EnvFloat(0.10)
+    SGLANG_HICACHE_L3_MANAGED_EVICT_RATIO = EnvFloat(0.01)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
@@ -2575,6 +2617,10 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+
+    # Opt-in: an all-sliding DFlash draft keeps its KV in the target's SWA sub-pool,
+    # one row per target SWA slot, instead of one row per full-pool token.
+    SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA = EnvBool(False)
 
     # ===================================================================
     # Muse Spark
