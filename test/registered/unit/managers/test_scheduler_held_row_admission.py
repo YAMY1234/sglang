@@ -218,9 +218,13 @@ class _FakeDecode:
                 self.reserved_at[rid] = pass_no
 
 
+def _room(rid):
+    return int.from_bytes(rid.encode(), "big")
+
+
 class _StageSender:
-    def __init__(self, decode, rid, stage):
-        self.decode, self.rid, self.stage = decode, rid, stage
+    def __init__(self, decode, rid, stage, gate=None):
+        self.decode, self.rid, self.stage, self.gate = decode, rid, stage, gate
 
     def poll_pp_consensus(self):
         assert self.stage == 0, "only PP0 polls; later stages take its relay"
@@ -228,7 +232,7 @@ class _StageSender:
 
     def can_request_reservation(self):
         assert self.stage == 0
-        return True
+        return self.gate is None or self.gate.has_endpoint(_room(self.rid))
 
     def request_reservation(self):
         assert self.stage == 0
@@ -281,12 +285,12 @@ class TestPrefillStartPasses(CustomTestCase):
         s.disagg_prefill_bootstrap_queue = q
         return s
 
-    def _req(self, decode, rid, stage):
+    def _req(self, decode, rid, stage, gate=None):
         req = _Req(holds_row=False)
         req.rid = rid
-        req.bootstrap_room = int.from_bytes(rid.encode(), "big")
+        req.bootstrap_room = _room(rid)
         req.disagg_reserve_group = None
-        req.disagg_kv_sender = _StageSender(decode, rid, stage)
+        req.disagg_kv_sender = _StageSender(decode, rid, stage, gate)
         req.pending_bootstrap = True
         req.disagg_reserve_asked = False
         req.metadata_buffer_index = -1
@@ -357,9 +361,10 @@ class TestPrefillStartPasses(CustomTestCase):
             )
 
     def test_per_dgroup_lookahead_runs_a_group_with_room_on_every_stage(self):
-        """Decode group A is full until pass 4. One shared window holds both asks
-        for A, so B's requests wait for A; per decode group they are asked and run
-        meanwhile. Either way every stage admits the same requests in the same pass."""
+        """Decode group A (two ranks, the second registering a pass late) is full
+        until pass 4. One shared window holds both asks for A, so B's requests wait
+        for A; per decode group they are asked and run meanwhile. Either way every
+        stage admits the same requests in the same pass."""
         expected = {
             False: {4: ["a1", "a2"], 5: ["a3", "b1"], 6: ["b2"]},
             True: {3: ["b1", "b2"], 4: ["a1", "a2"], 5: ["a3"]},
@@ -373,8 +378,7 @@ class TestPrefillStartPasses(CustomTestCase):
     def _run_two_groups(self, per_dgroup):
         decode = _FakeDecode()
         decode.full_until = {"a1": 4, "a2": 4}
-        gate = ReserveGate(timeout=10)
-        gate.track_groups()
+        gate = ReserveGate(timeout=10, track_groups=per_dgroup)
         inboxes = defaultdict(deque)
         stages = [self._stage(stage, inboxes) for stage in range(2)]
         pp0 = stages[0].disagg_prefill_bootstrap_queue
@@ -401,12 +405,14 @@ class TestPrefillStartPasses(CustomTestCase):
                 decode.tick(pass_no)
                 for rid in arrivals.get(pass_no, []):
                     decode.status[rid] = KVPoll.Bootstrapping
-                    room = int.from_bytes(rid.encode(), "big")
-                    gate.register(room, (f"decode-{rid[0]}", 1))
+                    gate.register(_room(rid), (f"decode-{rid[0]}", 1))
+                # Each group's second rank registers its rooms one pass later.
+                for rid in arrivals.get(pass_no - 1, []):
+                    gate.register(_room(rid), (f"decode-{rid[0]}", 2))
                 for stage, s in enumerate(stages):
                     for rid in arrivals.get(pass_no, []):
                         s.disagg_prefill_bootstrap_queue.queue.append(
-                            self._req(decode, rid, stage)
+                            self._req(decode, rid, stage, gate if stage == 0 else None)
                         )
                     SchedulerPPMixin.process_bootstrapped_queue(s)
                     plan = Scheduler.get_new_batch_prefill(s, s.running_batch)

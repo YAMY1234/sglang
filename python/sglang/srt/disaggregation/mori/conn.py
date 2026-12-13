@@ -862,6 +862,7 @@ class MoriKVManager(CommonKVManager):
     def _handle_register_message(self, payload: List[bytes]) -> None:
         try:
             register_info = KVArgsRegisterInfo.from_zmq(payload)
+            self.forget_reserve_group(register_info.endpoint, register_info.dst_port)
             self._add_remote_peer(register_info)
         except Exception:
             logger.exception("Failed to register remote peer")

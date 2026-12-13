@@ -3388,9 +3388,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 agent_name = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
                     # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                    register_info = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                    self.forget_reserve_group(
+                        register_info.endpoint, register_info.dst_port
                     )
+                    self._add_remote_peer(register_info)
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
                 room = int(room)

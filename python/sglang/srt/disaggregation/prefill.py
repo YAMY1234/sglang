@@ -24,7 +24,7 @@ import logging
 import threading
 import time
 from array import array
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, List, Optional
@@ -180,6 +180,13 @@ def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -
 _INFLIGHT_DIAG_REQUESTED = threading.Event()
 
 
+def _in_order(order: List[Req], lists: List[List[Req]]) -> List[Req]:
+    """The requests of several lists, in their order in ``order`` (a group whose
+    ranks were first seen apart has candidates under more than one id)."""
+    members = {id(req) for reqs in lists for req in reqs}
+    return [req for req in order if id(req) in members]
+
+
 def request_inflight_diag(signum=None, frame=None) -> None:
     """SGLANG_PD_INFLIGHT_DIAG's SIGUSR2 handler: log at the next inflight pass."""
     _INFLIGHT_DIAG_REQUESTED.set()
@@ -290,7 +297,6 @@ class PrefillBootstrapQueue:
             and envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP.get()
         )
         if self.reserve_per_dgroup:
-            self.kv_manager.reserve_gate.track_groups()
             logger.info(
                 "PD prefill_start: lookahead %d per decode group",
                 self.reserve_lookahead,
@@ -722,54 +728,61 @@ class PrefillBootstrapQueue:
         allocates a group's asks in order and stops at the first that does not
         fit, so a full group must not hold the asks of a group with room."""
         gate = self.kv_manager.reserve_gate
-        held = Counter(
-            gate.group_id(r.disagg_reserve_group)
-            for r in waiting_queue
-            if not r.pending_bootstrap or r.disagg_reserve_asked
-        )
-        full = sum(1 for n in held.values() if n >= self.reserve_lookahead)
         order = (
             sorted(waiting_queue, key=lambda r: r.time_stats.wait_queue_entry_time)
             if self.reserve_ask_fifo
             else waiting_queue
         )
+        # One walk: held requests per group, and the unasked ones per group in order.
+        # A held request with no group (reserved without an ask, e.g. a fake-host
+        # health check) holds no decode group's slot.
+        held = Counter()
+        candidates = defaultdict(list)
         for req in order:
-            if full >= gate.num_groups:
-                break
+            group = req.disagg_reserve_group
             if not req.pending_bootstrap or req.disagg_reserve_asked:
-                continue
-            if req.disagg_reserve_group is None:
+                held[group] += 1
+            elif group is not None:
+                candidates[group].append(req)
+            else:
                 # Known once one decode rank registered the room: no extra message.
-                req.disagg_reserve_group = gate.group(req.bootstrap_room)
-                if req.disagg_reserve_group is None:
+                group = req.disagg_reserve_group = gate.group(req.bootstrap_room)
+                if group is not None:
+                    candidates[group].append(req)
+        # Ids cached before a group merge resolve to the merged group's id.
+        held_by_group = Counter()
+        for group, n in held.items():
+            held_by_group[gate.group_id(group)] += n
+        by_group = defaultdict(list)
+        for group, reqs in candidates.items():
+            by_group[gate.group_id(group)].append(reqs)
+        for group, lists in by_group.items():
+            reqs = lists[0] if len(lists) == 1 else _in_order(order, lists)
+            room = self.reserve_lookahead - held_by_group[group]
+            for req in reqs:
+                if room <= 0:
+                    break
+                if not req.disagg_kv_sender.can_request_reservation():
                     continue
-            group = gate.group_id(req.disagg_reserve_group)
-            if (
-                held[group] >= self.reserve_lookahead
-                or not req.disagg_kv_sender.can_request_reservation()
-            ):
-                continue
-            req.disagg_kv_sender.request_reservation()
-            req.disagg_reserve_asked = True
-            req.disagg_reserve_group = group
-            self._reserve_asks += 1
-            held[group] += 1
-            if held[group] == self.reserve_lookahead:
-                full += 1
+                req.disagg_kv_sender.request_reservation()
+                req.disagg_reserve_asked = True
+                req.disagg_reserve_group = group
+                self._reserve_asks += 1
+                held_by_group[group] += 1
+                room -= 1
         now = time.monotonic()
         if now >= self._reserve_log_at:
             self._reserve_log_at = now + 30.0
             pending = sum(1 for r in waiting_queue if r.pending_bootstrap)
             logger.info(
                 "PD prefill_start: waiting %d (reserved %d, pending %d), held %d of "
-                "lookahead %d per decode group, by group %s, decode groups %d, asks %d",
+                "lookahead %d per decode group, by group %s, asks %d",
                 len(waiting_queue),
                 len(waiting_queue) - pending,
                 pending,
-                sum(held.values()),
+                sum(held_by_group.values()),
                 self.reserve_lookahead,
-                dict(held),
-                gate.num_groups,
+                dict(held_by_group),
                 self._reserve_asks,
             )
 

@@ -135,48 +135,78 @@ class TestReserveGate(unittest.TestCase):
                 else:
                     self.assertNotIn(1, self.gate.rooms)
 
+    def _groups(self, gate):
+        return len(set(gate.groups.values()))
+
     def test_decode_groups_are_the_ranks_that_register_one_room(self):
         """Per-decode-group asks: a room's ranks are one group; ranks first seen in
         different rooms merge once they meet, and earlier ids map to the merged one."""
         a, b = self.ranks[:2], self.ranks[2:]
-        self.gate.track_groups()
-        self.assertIsNone(self.gate.group(1))
-        self.gate.open(1, self.owner)
-        self.assertIsNone(self.gate.group(1))
-        self.gate.register(1, a[0])
-        self.gate.register(2, a[1])
-        self.gate.register(3, b[0])
-        self.gate.register(3, b[1])
-        ids = [self.gate.group(room) for room in (1, 2, 3)]
-        self.assertEqual(self.gate.num_groups, 3)
+        gate = ReserveGate(timeout=10, track_groups=True)
+        self.assertIsNone(gate.group(1))
+        gate.open(1, self.owner)
+        self.assertIsNone(gate.group(1))
+        gate.register(1, a[0])
+        gate.register(2, a[1])
+        gate.register(3, b[0])
+        gate.register(3, b[1])
+        ids = [gate.group(room) for room in (1, 2, 3)]
+        self.assertEqual(self._groups(gate), 3)
         self.assertNotEqual(ids[0], ids[1])
-        self.gate.register(4, a[1])
-        self.gate.register(4, a[0])
-        self.assertEqual(self.gate.num_groups, 2)
-        self.assertEqual(self.gate.group_id(ids[0]), self.gate.group_id(ids[1]))
-        self.assertEqual(self.gate.group(1), self.gate.group(2))
-        self.assertNotEqual(self.gate.group(1), self.gate.group(3))
-        self.assertEqual(self.gate.group_id(ids[2]), self.gate.group(3))
+        gate.register(4, a[1])
+        gate.register(4, a[0])
+        self.assertEqual(self._groups(gate), 2)
+        self.assertEqual(gate.group_id(ids[0]), gate.group_id(ids[1]))
+        self.assertEqual(gate.group(1), gate.group(2))
+        self.assertNotEqual(gate.group(1), gate.group(3))
+        self.assertEqual(gate.group_id(ids[2]), gate.group(3))
         # A failed room's late ranks join nothing: a reused room id cannot merge groups.
-        self.gate.fail(3)
-        self.assertIsNone(self.gate.group(3))
-        self.gate.register(3, a[0])
-        self.assertEqual(self.gate.num_groups, 2)
-        self.assertNotEqual(self.gate.group(1), self.gate.group_id(ids[2]))
+        gate.fail(3)
+        self.assertIsNone(gate.group(3))
+        gate.register(3, a[0])
+        self.assertEqual(self._groups(gate), 2)
+        self.assertNotEqual(gate.group(1), gate.group_id(ids[2]))
+
+    def test_a_restarted_decode_rank_is_learned_again(self):
+        """A decode restart can rebind old ports in another group split; a rank's KV
+        registration forgets its group, so the new split never merges two groups."""
+        a, b = self.ranks[:2], self.ranks[2:]
+        gate = ReserveGate(timeout=10, track_groups=True)
+        gate.register(1, a[0])
+        gate.register(1, a[1])
+        gate.register(2, b[0])
+        gate.register(2, b[1])
+        # Restart: a[0] (the id of group A) and b[0] now serve one group together.
+        gate.forget(a[0])
+        gate.forget(b[0])
+        gate.register(3, a[0])
+        gate.register(3, b[0])
+        self.assertEqual(self._groups(gate), 3)
+        self.assertEqual(gate.group(3), gate.groups[a[0]])
+        self.assertNotIn(gate.group(3), (gate.group_id(a[1]), gate.group_id(b[1])))
+        self.assertNotEqual(gate.group_id(a[1]), gate.group_id(b[1]))
+        ReserveGate(timeout=10).forget(a[0])  # untracked: a no-op
 
     def test_untracked_gate_learns_no_groups(self):
         self.gate.register(1, self.ranks[0])
         self.gate.register(1, self.ranks[1])
         self.assertIsNone(self.gate.groups)
-        self.assertEqual(self.gate.num_groups, 0)
+
+    def test_group_lookup_takes_no_lock(self):
+        """The scheduler thread reads a room's group without the gate lock."""
+        gate = ReserveGate(timeout=10, track_groups=True)
+        gate.register(1, self.ranks[0])
+        gate.lock = None  # any acquisition raises instead of waiting
+        self.assertEqual(gate.group(1), self.ranks[0])
+        self.assertEqual(gate.group_id(self.ranks[0]), self.ranks[0])
 
     def test_no_lock_escapes_any_operation(self):
-        self.gate.track_groups()
+        self.gate = ReserveGate(timeout=10, track_groups=True)
         for operation in (
             lambda: self.gate.open(1, self.owner),
             lambda: self.gate.register(1, self.ranks[0]),
             lambda: self.gate.has_endpoint(1),
-            lambda: self.gate.group(1),
+            lambda: self.gate.forget(self.ranks[0]),
             lambda: self.gate.complete(1, self.owner),
             lambda: self.gate.fail(1),
             lambda: self.gate.discard(1, self.owner),

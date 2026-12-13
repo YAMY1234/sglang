@@ -126,36 +126,43 @@ class ReserveGate:
     Each endpoint hears readiness once (at the ask, or at its own later register)
     and every endpoint hears a failure. Like DeferredBootstrap, no I/O."""
 
-    def __init__(self, timeout: float):
+    def __init__(self, timeout: float, track_groups: bool = False):
         self.timeout = timeout
         self.rooms: dict[int, ReserveRoom] = {}
         self.lock = threading.Lock()
         self._next_cleanup = 0.0
-        # Endpoint -> its decode group's id (an endpoint of that group), None unless
-        # track_groups() ran; written under the lock, a lock-free read sees the old or new id.
-        self.groups: dict[tuple[str, int], tuple[str, int]] | None = None
-        self.num_groups = 0
-
-    def track_groups(self) -> None:
-        """Learn decode groups from registers: one room's endpoints are the
-        attention ranks of the one decode group that reserves it."""
-        self.groups = {}
+        # Endpoint -> its decode group's id (an endpoint of that group), learned from
+        # the ranks that register one room; written under the lock, read without it.
+        self.groups: dict[tuple[str, int], tuple[str, int]] | None = (
+            {} if track_groups else None
+        )
 
     def group(self, room: int) -> tuple[str, int] | None:
-        """The room's decode group, once one of its ranks has registered."""
-        with self.lock:
-            state = self.rooms.get(room)
-            if state is None or state.failed or not state.endpoints:
-                return None
-            return self.groups[state.endpoints[0]]
+        """The room's decode group, once one of its ranks has registered. Lock-free:
+        a held room's endpoint list is append-only (None until its first rank joins)."""
+        state = self.rooms.get(room)
+        if state is None or state.failed or not state.endpoints:
+            return None
+        return self.groups.get(state.endpoints[0])
 
     def group_id(self, group: tuple[str, int] | None) -> tuple[str, int] | None:
         """A group id taken earlier, as the id of the group it has merged into since."""
         return self.groups.get(group, group)
 
+    def forget(self, endpoint: tuple[str, int]) -> None:
+        """A decode rank (re)registered its KV args: a restarted rank may serve another
+        group, so its group is learned again from its next room."""
+        if self.groups is None:
+            return
+        with self.lock:
+            if self.groups.pop(endpoint, None) != endpoint:
+                return
+            rest = [e for e, g in self.groups.items() if g == endpoint]
+            for e in rest:
+                self.groups[e] = rest[0]
+
     def _join(self, first: tuple[str, int], endpoint: tuple[str, int]) -> None:
         groups = self.groups
-        known = len(groups)
         keep = groups.setdefault(first, first)
         old = groups.setdefault(endpoint, endpoint)
         if old != keep:
@@ -164,9 +171,6 @@ class ReserveGate:
             for e, g in groups.items():
                 if g == old:
                     groups[e] = keep
-        elif len(groups) == known:
-            return
-        self.num_groups = len(set(groups.values()))
 
     def _room(self, room: int) -> ReserveRoom:
         now = time.monotonic()
