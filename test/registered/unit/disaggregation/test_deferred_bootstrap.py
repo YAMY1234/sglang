@@ -135,11 +135,48 @@ class TestReserveGate(unittest.TestCase):
                 else:
                     self.assertNotIn(1, self.gate.rooms)
 
+    def test_decode_groups_are_the_ranks_that_register_one_room(self):
+        """Per-decode-group asks: a room's ranks are one group; ranks first seen in
+        different rooms merge once they meet, and earlier ids map to the merged one."""
+        a, b = self.ranks[:2], self.ranks[2:]
+        self.gate.track_groups()
+        self.assertIsNone(self.gate.group(1))
+        self.gate.open(1, self.owner)
+        self.assertIsNone(self.gate.group(1))
+        self.gate.register(1, a[0])
+        self.gate.register(2, a[1])
+        self.gate.register(3, b[0])
+        self.gate.register(3, b[1])
+        ids = [self.gate.group(room) for room in (1, 2, 3)]
+        self.assertEqual(self.gate.num_groups, 3)
+        self.assertNotEqual(ids[0], ids[1])
+        self.gate.register(4, a[1])
+        self.gate.register(4, a[0])
+        self.assertEqual(self.gate.num_groups, 2)
+        self.assertEqual(self.gate.group_id(ids[0]), self.gate.group_id(ids[1]))
+        self.assertEqual(self.gate.group(1), self.gate.group(2))
+        self.assertNotEqual(self.gate.group(1), self.gate.group(3))
+        self.assertEqual(self.gate.group_id(ids[2]), self.gate.group(3))
+        # A failed room's late ranks join nothing: a reused room id cannot merge groups.
+        self.gate.fail(3)
+        self.assertIsNone(self.gate.group(3))
+        self.gate.register(3, a[0])
+        self.assertEqual(self.gate.num_groups, 2)
+        self.assertNotEqual(self.gate.group(1), self.gate.group_id(ids[2]))
+
+    def test_untracked_gate_learns_no_groups(self):
+        self.gate.register(1, self.ranks[0])
+        self.gate.register(1, self.ranks[1])
+        self.assertIsNone(self.gate.groups)
+        self.assertEqual(self.gate.num_groups, 0)
+
     def test_no_lock_escapes_any_operation(self):
+        self.gate.track_groups()
         for operation in (
             lambda: self.gate.open(1, self.owner),
             lambda: self.gate.register(1, self.ranks[0]),
             lambda: self.gate.has_endpoint(1),
+            lambda: self.gate.group(1),
             lambda: self.gate.complete(1, self.owner),
             lambda: self.gate.fail(1),
             lambda: self.gate.discard(1, self.owner),

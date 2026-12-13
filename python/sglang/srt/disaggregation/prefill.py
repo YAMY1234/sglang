@@ -24,7 +24,7 @@ import logging
 import threading
 import time
 from array import array
-from collections import deque
+from collections import Counter, deque
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, List, Optional
@@ -209,6 +209,7 @@ class PrefillBootstrapQueue:
 
     prefill_start: bool = False
     asks_reservations: bool = False
+    reserve_per_dgroup: bool = False
 
     def __init__(
         self,
@@ -284,6 +285,16 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        self.reserve_per_dgroup = (
+            self.asks_reservations
+            and envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP.get()
+        )
+        if self.reserve_per_dgroup:
+            self.kv_manager.reserve_gate.track_groups()
+            logger.info(
+                "PD prefill_start: lookahead %d per decode group",
+                self.reserve_lookahead,
+            )
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -647,6 +658,9 @@ class PrefillBootstrapQueue:
         (reserved and queued, or asked) before their first forward."""
         if not self.asks_reservations:
             return
+        if self.reserve_per_dgroup:
+            self._ask_reservations_per_dgroup(waiting_queue)
+            return
         held = sum(
             1 for r in waiting_queue if not r.pending_bootstrap or r.disagg_reserve_asked
         )
@@ -701,6 +715,62 @@ class PrefillBootstrapQueue:
                 len(held_req.origin_input_ids) if held_req is not None else 0,
                 held_room,
                 endpoints,
+            )
+
+    def _ask_reservations_per_dgroup(self, waiting_queue: List[Req]) -> None:
+        """ask_reservations with reserve_lookahead held per decode group. Decode
+        allocates a group's asks in order and stops at the first that does not
+        fit, so a full group must not hold the asks of a group with room."""
+        gate = self.kv_manager.reserve_gate
+        held = Counter(
+            gate.group_id(r.disagg_reserve_group)
+            for r in waiting_queue
+            if not r.pending_bootstrap or r.disagg_reserve_asked
+        )
+        full = sum(1 for n in held.values() if n >= self.reserve_lookahead)
+        order = (
+            sorted(waiting_queue, key=lambda r: r.time_stats.wait_queue_entry_time)
+            if self.reserve_ask_fifo
+            else waiting_queue
+        )
+        for req in order:
+            if full >= gate.num_groups:
+                break
+            if not req.pending_bootstrap or req.disagg_reserve_asked:
+                continue
+            if req.disagg_reserve_group is None:
+                # Known once one decode rank registered the room: no extra message.
+                req.disagg_reserve_group = gate.group(req.bootstrap_room)
+                if req.disagg_reserve_group is None:
+                    continue
+            group = gate.group_id(req.disagg_reserve_group)
+            if (
+                held[group] >= self.reserve_lookahead
+                or not req.disagg_kv_sender.can_request_reservation()
+            ):
+                continue
+            req.disagg_kv_sender.request_reservation()
+            req.disagg_reserve_asked = True
+            req.disagg_reserve_group = group
+            self._reserve_asks += 1
+            held[group] += 1
+            if held[group] == self.reserve_lookahead:
+                full += 1
+        now = time.monotonic()
+        if now >= self._reserve_log_at:
+            self._reserve_log_at = now + 30.0
+            pending = sum(1 for r in waiting_queue if r.pending_bootstrap)
+            logger.info(
+                "PD prefill_start: waiting %d (reserved %d, pending %d), held %d of "
+                "lookahead %d per decode group, by group %s, decode groups %d, asks %d",
+                len(waiting_queue),
+                len(waiting_queue) - pending,
+                pending,
+                sum(held.values()),
+                self.reserve_lookahead,
+                dict(held),
+                gate.num_groups,
+                self._reserve_asks,
             )
 
     def release_memory_occupation(self):

@@ -131,6 +131,42 @@ class ReserveGate:
         self.rooms: dict[int, ReserveRoom] = {}
         self.lock = threading.Lock()
         self._next_cleanup = 0.0
+        # Endpoint -> its decode group's id (an endpoint of that group), None unless
+        # track_groups() ran; written under the lock, a lock-free read sees the old or new id.
+        self.groups: dict[tuple[str, int], tuple[str, int]] | None = None
+        self.num_groups = 0
+
+    def track_groups(self) -> None:
+        """Learn decode groups from registers: one room's endpoints are the
+        attention ranks of the one decode group that reserves it."""
+        self.groups = {}
+
+    def group(self, room: int) -> tuple[str, int] | None:
+        """The room's decode group, once one of its ranks has registered."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.failed or not state.endpoints:
+                return None
+            return self.groups[state.endpoints[0]]
+
+    def group_id(self, group: tuple[str, int] | None) -> tuple[str, int] | None:
+        """A group id taken earlier, as the id of the group it has merged into since."""
+        return self.groups.get(group, group)
+
+    def _join(self, first: tuple[str, int], endpoint: tuple[str, int]) -> None:
+        groups = self.groups
+        known = len(groups)
+        keep = groups.setdefault(first, first)
+        old = groups.setdefault(endpoint, endpoint)
+        if old != keep:
+            # Ranks of one group first seen in different rooms; this ends once
+            # each group's ranks have met in one room.
+            for e, g in groups.items():
+                if g == old:
+                    groups[e] = keep
+        elif len(groups) == known:
+            return
+        self.num_groups = len(set(groups.values()))
 
     def _room(self, room: int) -> ReserveRoom:
         now = time.monotonic()
@@ -159,6 +195,8 @@ class ReserveGate:
             if endpoint in state.endpoints:
                 return []
             state.endpoints.append(endpoint)
+            if self.groups is not None and not state.failed:
+                self._join(state.endpoints[0], endpoint)
             if state.failed or state.ready:
                 return [(endpoint, state.failed)]
             return []

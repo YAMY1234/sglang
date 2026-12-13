@@ -841,6 +841,10 @@ class Envs:
     # worker that may hold a decode reservation before their first forward
     # (reserved and queued, plus asked and not yet reserved). Arbitrary default.
     SGLANG_DISAGG_PREFILL_START_LOOKAHEAD = EnvInt(16)
+    # prefill_start: hold LOOKAHEAD per decode group (attention DP rank of a decode
+    # instance) instead of per prefill worker, so one full group cannot take the
+    # asks of a group with room.
+    SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP = EnvBool(False)
     # prefill_start: ask in arrival order instead of the scheduler's admission order.
     SGLANG_DISAGG_PREFILL_START_ASK_FIFO = EnvBool(False)
     # Diagnostic, PD decode: log a PD_DEC_TL timeline line at the first decode step

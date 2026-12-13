@@ -1458,6 +1458,9 @@ class Req(ReqDllmMixin):
         self.pending_bootstrap = False
         # prefill_start, first PP stage only: decode was asked to reserve this request.
         self.disagg_reserve_asked = False
+        # ...and its decode group, once a decode rank registered its room
+        # (SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP).
+        self.disagg_reserve_group = None
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
