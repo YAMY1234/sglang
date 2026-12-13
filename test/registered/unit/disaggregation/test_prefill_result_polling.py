@@ -1,6 +1,7 @@
 """CPU coverage for continuous input polling and coordinated prefill completion."""
 
 import multiprocessing
+import random
 import tempfile
 import threading
 import time
@@ -18,6 +19,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.bootstrap import ReserveGate
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import (
@@ -27,6 +29,7 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
+    TransferBackend,
     pp_sync_polls,
 )
 from sglang.srt.environ import PPEarlySendLinkerLevel, envs
@@ -1731,6 +1734,7 @@ def _start_req(rid, status, pending=True, entry=0.0):
         disagg_kv_sender=_StartSender(status),
         pending_bootstrap=pending,
         disagg_reserve_asked=False,
+        disagg_reserve_group=None,
         metadata_buffer_index=-1 if pending else 0,
         origin_input_ids=[0] * 8,
         is_retracted=False,
@@ -1764,6 +1768,59 @@ def _start_queue(stage, pp_size, inboxes, waiting, bootstrapping, lookahead=3):
         token_to_kv_pool_allocator=SimpleNamespace(page_size=1),
     )
     return queue
+
+
+class _GatedSender(_StartSender):
+    """PP0's sender: its ask reaches decode through the reserve gate."""
+
+    def __init__(self, gate, room):
+        super().__init__(KVPoll.Bootstrapping)
+        self.gate, self.room, self.notified = gate, room, []
+        gate.open(room, self)
+
+    def can_request_reservation(self):
+        return self.gate.has_endpoint(self.room)
+
+    def request_reservation(self):
+        self.asks += 1
+        self.notified += self.gate.complete(self.room, self)
+
+
+_DGROUPS = {
+    "A": [("decode-a", 1), ("decode-a", 2)],
+    "B": [("decode-b", 1), ("decode-b", 2)],
+}
+
+
+def _dgroup_queue(lookahead, per_dgroup=True):
+    gate = ReserveGate(timeout=10, track_groups=per_dgroup)
+    queue = _start_queue(0, 1, defaultdict(deque), [], [], lookahead=lookahead)
+    queue.kv_manager = SimpleNamespace(reserve_gate=gate)
+    queue.reserve_per_dgroup = per_dgroup
+    return queue, gate
+
+
+def _dgroup_req(gate, rid, group, registered=None, entry=0.0):
+    """rid's decode group registers the room: all its ranks, the first
+    ``registered`` of them, or the ranks in ``registered``."""
+    req = _start_req(rid, KVPoll.Bootstrapping, entry=entry)
+    req.bootstrap_room = int.from_bytes(rid.encode(), "big")
+    req.disagg_kv_sender = _GatedSender(gate, req.bootstrap_room)
+    ranks = _DGROUPS[group]
+    if registered is not None:
+        ranks = ranks[:registered] if isinstance(registered, int) else registered
+    for rank in ranks:
+        gate.register(req.bootstrap_room, rank)
+    return req
+
+
+def _ungrouped_reserved(rid):
+    """Reserved without an ask, e.g. a fake-host health check: it has no decode group."""
+    return _start_req(rid, KVPoll.WaitingForInput, pending=False)
+
+
+def _asked(waiting):
+    return [r.rid for r in waiting if r.disagg_reserve_asked]
 
 
 class TestPPPrefillStartBootstrap(CustomTestCase):
@@ -1852,6 +1909,241 @@ class TestPPPrefillStartBootstrap(CustomTestCase):
         pp0.reserve_ask_fifo = True
         pp0.ask_reservations(pp0.scheduler.waiting_queue)
         self.assertEqual(n.disagg_kv_sender.asks, 1)
+
+    def test_per_dgroup_lookahead_asks_past_a_full_decode_group(self):
+        """Decode allocates a group's asks in order, so asks held by one full group
+        must not stop asks to a group with room; each ask is still the native one
+        (one readiness per registered decode rank, no other message)."""
+        for per_dgroup, expected in (
+            (False, ["a1", "a2"]),
+            (True, ["a1", "a2", "b1", "b2"]),
+        ):
+            with self.subTest(per_dgroup=per_dgroup):
+                queue, gate = _dgroup_queue(lookahead=2, per_dgroup=per_dgroup)
+                waiting = [
+                    _dgroup_req(gate, rid, rid[0].upper())
+                    for rid in ("a1", "a2", "a3", "b1", "b2", "b3")
+                ]
+                queue.ask_reservations(waiting)
+                self.assertEqual(_asked(waiting), expected)
+                for req in waiting:
+                    ranks = _DGROUPS[req.rid[0].upper()]
+                    self.assertEqual(
+                        req.disagg_kv_sender.notified,
+                        [(r, False) for r in ranks] if req.disagg_reserve_asked else [],
+                    )
+        a1, a2, a3, b1, b2, b3 = waiting
+        queue.ask_reservations(waiting)
+        self.assertEqual(queue._reserve_asks, 4)
+        # a1 launches; b1 is reserved but not launched, so B still holds two.
+        waiting.remove(a1)
+        b1.pending_bootstrap = False
+        queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["a2", "a3", "b1", "b2"])
+        self.assertEqual(b3.disagg_kv_sender.asks, 0)
+
+    def test_per_dgroup_with_one_decode_group_asks_as_the_shared_window(self):
+        """With one decode group the per-group window is the shared window, pass for
+        pass: reserved-but-unlaunched requests held, unregistered rooms skipped,
+        rooms registered late, either ask order. A request reserved without an ask
+        (no decode group) holds no group's slot, so the shared window runs without it."""
+        for seed in range(25):
+            rng = random.Random(seed)
+            runs = []
+            lookahead, fifo = rng.randint(1, 4), rng.random() < 0.5
+            for per_dgroup in (False, True):
+                queue, gate = _dgroup_queue(lookahead, per_dgroup)
+                queue.reserve_ask_fifo = fifo
+                runs.append((queue, gate, []))
+            for pass_no in range(30):
+                waiting = runs[0][2]
+                arrivals = [
+                    (f"r{pass_no}.{i}", rng.randint(0, len(waiting)), rng.randint(0, 3))
+                    for i in range(rng.randint(0, 2))
+                ]
+                late = [
+                    r.rid for r in waiting if r.pending_bootstrap and rng.random() < 0.3
+                ]
+                reserve = [
+                    r.rid
+                    for r in waiting
+                    if r.disagg_reserve_asked
+                    and r.pending_bootstrap
+                    and rng.random() < 0.5
+                ]
+                launch = [
+                    r.rid
+                    for r in waiting
+                    if not r.pending_bootstrap and rng.random() < 0.5
+                ]
+                for queue, gate, waiting in runs:
+                    by_rid = {r.rid: r for r in waiting}
+                    for rid in late:
+                        for rank in _DGROUPS["A"]:
+                            gate.register(by_rid[rid].bootstrap_room, rank)
+                    for rid in reserve:
+                        by_rid[rid].pending_bootstrap = False
+                    waiting[:] = [r for r in waiting if r.rid not in launch]
+                    for rid, pos, registered in arrivals:
+                        if registered == 3:
+                            req = _ungrouped_reserved(rid)
+                        else:
+                            req = _dgroup_req(gate, rid, "A", registered, entry=pass_no)
+                        waiting.insert(pos, req)
+                    # An ungrouped reserved request holds no slot of the decode group:
+                    # the shared window, without it, is what the per-group window asks.
+                    queue.ask_reservations(
+                        waiting
+                        if queue.reserve_per_dgroup
+                        else [
+                            r
+                            for r in waiting
+                            if r.pending_bootstrap or r.disagg_reserve_asked
+                        ]
+                    )
+                with self.subTest(seed=seed, pass_no=pass_no):
+                    self.assertEqual(_asked(runs[0][2]), _asked(runs[1][2]))
+
+    def test_per_dgroup_skipped_request_waits_only_for_its_own_group(self):
+        """Starvation bound: a request skipped because its decode group is full is
+        asked at the first pass its group has room, ahead of its group's later
+        requests; shorter requests of another group, asked meanwhile, never take
+        its group's slots (under one shared window they do)."""
+        for per_dgroup in (False, True):
+            with self.subTest(per_dgroup=per_dgroup):
+                queue, gate = _dgroup_queue(lookahead=1, per_dgroup=per_dgroup)
+                a1, a2 = (_dgroup_req(gate, rid, "A") for rid in ("a1", "a2"))
+                waiting = [a1, a2]
+                queue.ask_reservations(waiting)
+                for n in range(4):
+                    # A shorter B request arrives ahead of a2; a1 stays held.
+                    b = _dgroup_req(gate, f"b{n}", "B")
+                    waiting.insert(1, b)
+                    queue.ask_reservations(waiting)
+                    self.assertEqual(b.disagg_reserve_asked, per_dgroup)
+                    self.assertFalse(a2.disagg_reserve_asked)
+                    if per_dgroup:
+                        waiting.remove(b)  # (B's request reserved and launched)
+                waiting.remove(a1)
+                a3 = _dgroup_req(gate, "a3", "A")
+                waiting.insert(0, _dgroup_req(gate, "b9", "B"))
+                waiting.append(a3)
+                queue.ask_reservations(waiting)
+                self.assertEqual(a2.disagg_reserve_asked, per_dgroup)
+                self.assertFalse(a3.disagg_reserve_asked)
+
+    def test_per_dgroup_window_holds_across_a_group_merge(self):
+        """Asks taken while a group's ranks were still seen apart count toward the
+        merged group once its ranks meet in one room."""
+        queue, gate = _dgroup_queue(lookahead=2)
+        a = _DGROUPS["A"]
+        waiting = [
+            _dgroup_req(gate, "a1", "A", registered=[a[0]]),
+            _dgroup_req(gate, "a2", "A", registered=[a[1]]),
+        ]
+        queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["a1", "a2"])
+        waiting += [_dgroup_req(gate, "a3", "A"), _dgroup_req(gate, "a4", "A")]
+        queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["a1", "a2"])
+
+        # Candidates cached under either id are asked in queue order once merged.
+        queue, gate = _dgroup_queue(lookahead=2)
+        rid_ranks = [("h1", 0), ("h2", 0), ("h3", 1), ("h4", 1)]
+        rid_ranks += [("x", 0), ("y", 1), ("z", 0)]
+        waiting = [
+            _dgroup_req(gate, rid, "A", registered=[a[r]]) for rid, r in rid_ranks
+        ]
+        queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["h1", "h2", "h3", "h4"])
+        waiting = waiting[4:] + [_dgroup_req(gate, "m", "A")]
+        queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["x", "y"])
+
+    def test_per_dgroup_ungrouped_reserved_requests_hold_no_group_slot(self):
+        """A request reserved without an ask (a fake-host health check) holds no
+        decode group's slot: it neither fills a group nor stops asks to one."""
+        for per_dgroup, expected in ((False, []), (True, ["a1", "a2", "b1"])):
+            with self.subTest(per_dgroup=per_dgroup):
+                queue, gate = _dgroup_queue(lookahead=2, per_dgroup=per_dgroup)
+                waiting = [
+                    _ungrouped_reserved("h1"),
+                    _ungrouped_reserved("h2"),
+                    _dgroup_req(gate, "a1", "A"),
+                    _dgroup_req(gate, "a2", "A"),
+                    _dgroup_req(gate, "a3", "A"),
+                    _dgroup_req(gate, "b1", "B"),
+                ]
+                queue.ask_reservations(waiting)
+                self.assertEqual(_asked(waiting), expected)
+
+    def test_per_dgroup_asks_take_no_lock_beyond_the_native_ask(self):
+        """Group lookups are lock-free: an asked request takes the gate lock once
+        (its native can_request_reservation), an unregistered or passed-over one never."""
+        queue, gate = _dgroup_queue(lookahead=1)
+        acquisitions = []
+
+        class _CountingLock:
+            def __init__(self, lock):
+                self._lock = lock
+
+            def __enter__(self):
+                acquisitions.append(1)
+                return self._lock.__enter__()
+
+            def __exit__(self, *exc):
+                return self._lock.__exit__(*exc)
+
+        waiting = [_dgroup_req(gate, rid, "A") for rid in ("a1", "a2")]
+        waiting += [_dgroup_req(gate, f"u{n}", "B", registered=0) for n in range(5)]
+        gate.lock = _CountingLock(gate.lock)
+        for _ in range(3):
+            queue.ask_reservations(waiting)
+        self.assertEqual(_asked(waiting), ["a1"])
+        # a1: has_endpoint + complete; nothing for a2 (A full) or unregistered rooms.
+        self.assertEqual(len(acquisitions), 2)
+
+    def test_per_dgroup_switch_reaches_only_the_asking_stage(self):
+        """__init__: the switch takes the per-group ask only on PP0 under prefill_start."""
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(effective_logical_max_total_num_tokens=64)
+            ),
+            kv_shard_widening=1,
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=1),
+        )
+        for policy, pp_rank, on in (
+            ("prefill_start", 0, True),
+            ("prefill_start", 1, True),
+            ("prefill_start", 0, False),
+            ("early", 0, True),
+        ):
+            with (
+                self.subTest(policy=policy, pp_rank=pp_rank, on=on),
+                published_topology(
+                    pp_size=2, disaggregation_decode_allocation_policy=policy
+                ),
+                get_parallel().override(pp_rank=pp_rank),
+                envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP.override(on),
+                patch.object(PrefillBootstrapQueue, "_init_kv_manager"),
+            ):
+                queue = PrefillBootstrapQueue(
+                    token_to_kv_pool=object(),
+                    draft_token_to_kv_pool=None,
+                    req_to_metadata_buffer_idx_allocator=None,
+                    metadata_buffers=None,
+                    gpu_id=0,
+                    bootstrap_port=0,
+                    max_total_num_tokens=64,
+                    scheduler=scheduler,
+                    scheduler_stage_metrics=None,
+                    transfer_backend=TransferBackend.FAKE,
+                )
+                expected = policy == "prefill_start" and pp_rank == 0 and on
+                self.assertEqual(queue.reserve_per_dgroup, expected)
+                with patch.object(queue, "_ask_reservations_per_dgroup") as per_group:
+                    queue.ask_reservations([])
+                self.assertEqual(per_group.called, expected)
 
 
 class _ForwardEvent:

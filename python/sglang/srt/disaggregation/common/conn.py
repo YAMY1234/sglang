@@ -456,7 +456,10 @@ class CommonKVManager(BaseKVManager):
         ):
             self.reserve_gate = ReserveGate(
                 envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+                + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get(),
+                # Before the bootstrap server starts, so every register is seen.
+                track_groups=self.pp_rank == 0
+                and envs.SGLANG_DISAGG_PREFILL_START_LOOKAHEAD_PER_DGROUP.get(),
             )
         if self.defer_decode_allocation:
             if any(state != StateType.DSA for state in args.state_types):
@@ -776,6 +779,11 @@ class CommonKVManager(BaseKVManager):
         if status is not None and status != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
+
+    def forget_reserve_group(self, endpoint: str, port: int) -> None:
+        """A decode rank registered its KV args (again, after a restart)."""
+        if self.reserve_gate is not None:
+            self.reserve_gate.forget((endpoint, port))
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
