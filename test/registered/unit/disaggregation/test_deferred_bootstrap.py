@@ -176,15 +176,19 @@ class TestReserveGate(unittest.TestCase):
         gate.register(1, a[1])
         gate.register(2, b[0])
         gate.register(2, b[1])
-        # Restart: a[0] (the id of group A) and b[0] now serve one group together.
+        # Restart: a[0] (the id of group A) and b[1] (a member of B) now serve one
+        # group together.
         gate.forget(a[0])
-        gate.forget(b[0])
+        gate.forget(b[1])
+        self.assertEqual(self._groups(gate), 4)
+        self.assertEqual(gate.group(1), a[0])  # its held rooms stay askable
+        self.assertEqual(gate.group_id(a[1]), a[1])
         gate.register(3, a[0])
-        gate.register(3, b[0])
+        gate.register(3, b[1])
         self.assertEqual(self._groups(gate), 3)
         self.assertEqual(gate.group(3), gate.groups[a[0]])
-        self.assertNotIn(gate.group(3), (gate.group_id(a[1]), gate.group_id(b[1])))
-        self.assertNotEqual(gate.group_id(a[1]), gate.group_id(b[1]))
+        self.assertNotIn(gate.group(3), (gate.group_id(a[1]), gate.group_id(b[0])))
+        self.assertNotEqual(gate.group_id(a[1]), gate.group_id(b[0]))
         ReserveGate(timeout=10).forget(a[0])  # untracked: a no-op
 
     def test_untracked_gate_learns_no_groups(self):

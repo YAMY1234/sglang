@@ -151,15 +151,16 @@ class ReserveGate:
 
     def forget(self, endpoint: tuple[str, int]) -> None:
         """A decode rank (re)registered its KV args: a restarted rank may serve another
-        group, so its group is learned again from its next room."""
+        group, so it is its own group (its held rooms stay askable) until a room joins
+        it to one again."""
         if self.groups is None:
             return
         with self.lock:
-            if self.groups.pop(endpoint, None) != endpoint:
-                return
-            rest = [e for e, g in self.groups.items() if g == endpoint]
-            for e in rest:
-                self.groups[e] = rest[0]
+            if self.groups.get(endpoint, endpoint) == endpoint:
+                rest = [e for e, g in self.groups.items() if g == endpoint != e]
+                for e in rest:
+                    self.groups[e] = rest[0]
+            self.groups[endpoint] = endpoint
 
     def _join(self, first: tuple[str, int], endpoint: tuple[str, int]) -> None:
         groups = self.groups
