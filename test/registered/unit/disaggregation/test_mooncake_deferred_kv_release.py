@@ -51,6 +51,38 @@ def _manager(
     return manager
 
 
+class _StatusWriteHooks(dict):
+    """request_status that runs a one-shot hook right after ROOM takes a given
+    status, to pin how two threads' status writes interleave."""
+
+    def __init__(self, *args, hooks):
+        super().__init__(*args)
+        self.hooks = hooks
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if key == ROOM:
+            hook = self.hooks.pop(value, None)
+            if hook is not None:
+                hook()
+
+
+def _void_manager(*, enabled: bool, request_status: dict) -> MooncakeKVManager:
+    """A void-recompute manager without a reserve gate (allocation policy early)."""
+    manager = _manager(enabled=enabled)
+    manager.request_status = request_status
+    manager.void_recompute = True
+    manager._send_gens = {}
+    manager.failure_records = {}
+    manager.failure_lock = threading.Lock()
+    manager.reserve_gate = None
+    manager.deferred_bootstrap = None
+    manager.transfer_infos = {
+        ROOM: {(DECODE_IP, DECODE_PORT): MagicMock(required_dst_info_num=1)}
+    }
+    return manager
+
+
 def _chunk() -> TransferKVChunk:
     return TransferKVChunk(
         room=ROOM,
@@ -229,6 +261,42 @@ class TestMooncakeAbortNotification(
 
                 manager.send_aux.assert_called_once()
                 self.assertEqual(manager._sent, [])
+
+    def test_void_abort_racing_a_rebind_keeps_the_room_failed(self):
+        """Void recompute without a reserve gate: an ABORT that marks the room Failed
+        while apply_rebind is between its status writes must leave the room Failed,
+        since its ACK lets decode free the pages that round 2 would write."""
+        target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                paused, resume = threading.Event(), threading.Event()
+                status = _StatusWriteHooks({ROOM: KVPoll.Success}, hooks={})
+                manager = _void_manager(enabled=deferred, request_status=status)
+                worker = threading.Thread(
+                    target=manager.apply_rebind, kwargs=dict(room=ROOM, gen=1)
+                )
+                # The worker pauses after its first rebind write and finishes the
+                # rebind right after the ABORT's Failed write, before its ACK.
+                status.hooks[KVPoll.Bootstrapping] = lambda: (
+                    paused.set(),
+                    resume.wait(timeout=5),
+                )
+                status.hooks[KVPoll.Failed] = lambda: (
+                    resume.set(),
+                    worker.join(timeout=5),
+                )
+
+                worker.start()
+                self.assertTrue(paused.wait(timeout=5))
+                self._dispatch_abort(manager)
+                worker.join(timeout=5)
+
+                self.assertEqual(status.hooks, {})
+                if deferred:
+                    self.assertEqual(manager._sent, [(ROOM, target)])
+                else:
+                    manager._send_multipart_locked.assert_called_once()
+                self.assertEqual(status[ROOM], KVPoll.Failed)
 
 
 class TestMooncakeLastChunkWithoutAux(CustomTestCase):

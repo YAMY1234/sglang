@@ -3573,6 +3573,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         room_active = status is not None and (
             status != KVPoll.Success or self.void_recompute
         )
+        if room_active and self.void_recompute:
+            # Before the Failed write: apply_rebind may overwrite that, not this record;
+            # failure_exception pops it, and an earlier root cause is kept.
+            with self.failure_lock:
+                self.failure_records.setdefault(room, "Aborted by decode")
 
         if self.enable_deferred_decode_kv_release:
             self._handle_deferred_abort_notification(notification, room_active)
