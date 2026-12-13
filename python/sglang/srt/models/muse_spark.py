@@ -1949,6 +1949,37 @@ class MuseSparkTextForCausalLM(nn.Module):
             for layer in language_model.layers_to_capture
         )
 
+    def get_warmup_fill_output_specs(self, _runner_dtype, capture_hidden_mode):
+        """Declare the model's TP1 prefill outputs. T counts input tokens and B requests."""
+        model = self.model.language_model
+        hidden = self.config.hidden_size
+        dtype = model.operator_dtype
+        taps = set(model.layers_to_capture)
+        if not model.pp_group.is_last_rank:
+            # The PP forward splits the fp32 residual stream into two operator-dtype
+            # tensors. A tap belongs to the stage that executes its decoder layer.
+            specs = {
+                "hidden_states": (("T", hidden), dtype),
+                "residual": (("T", hidden), dtype),
+            }
+            tap_count = sum(layer < model.end_layer for layer in taps)
+            if tap_count:
+                specs["dspark_hidden_states"] = (("T", tap_count * hidden), dtype)
+            return specs
+
+        specs = {"next_token_logits": (("B", self.config.vocab_size), torch.float32)}
+        if capture_hidden_mode.need_capture():
+            width = hidden * len(taps) if self.capture_aux_hidden_states else hidden
+            rows = "T" if capture_hidden_mode.is_full() else "B"
+            specs["hidden_states"] = ((rows, width), dtype)
+            if (
+                capture_hidden_mode.is_full()
+                and self.capture_aux_hidden_states
+                and self.logits_processor.keep_last_hidden_states
+            ):
+                specs["last_hidden_states"] = (("T", hidden), dtype)
+        return specs
+
     def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
         """Capture the residual stream after each listed decoder layer.
 
