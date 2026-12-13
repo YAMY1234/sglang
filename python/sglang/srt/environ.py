@@ -837,6 +837,12 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # Mechanism screening on PD prefill. ARM/OFF delimit the primer stream.
+    SGLANG_WARMUP_FILL = EnvBool(False)
+    SGLANG_WARMUP_FILL_ARM_FILE = EnvStr(None)
+    SGLANG_WARMUP_FILL_OFF_FILE = EnvStr(None)
+    SGLANG_WARMUP_FILL_MAX_REQS = EnvInt(0)
+    SGLANG_WARMUP_FILL_TOKEN = EnvInt(0)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
