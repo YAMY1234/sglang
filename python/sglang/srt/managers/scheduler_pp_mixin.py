@@ -13,6 +13,7 @@ import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
+    KV_POLL_RELEASED,
     poll_and_all_reduce_attn_cp_tp_group,
     _all_reduce_polls,
     poll_own_and_all_reduce,
@@ -1291,10 +1292,24 @@ class SchedulerPPMixin:
                 out[i] = int(KVPoll.Success)
         self._pp_own_sent_pass = sent_pass
         out = _all_reduce_polls(_all_reduce_polls(out, self.attn_tp_cpu_group), self.attn_cp_cpu_group)
+        if self.disagg_void_recompute:
+            out = self._pp_void_release_polls(out, polls)
         self._pp_stage_release_stats["early"] += sum(
             1 for i in range(len(out)) if out[i] == KVPoll.Success and polls[i] != KVPoll.Success
         )
         return out
+
+    def _pp_void_release_polls(self: Scheduler, out: List[int], polls: List[int]) -> List[int]:
+        """Void recompute: an early release is relayed as KV_POLL_RELEASED, once;
+        every stage frees the pages and keeps the request, as a void may follow."""
+        released = self.disagg_void_released
+        queue = self.disagg_prefill_inflight_queue
+        relayed = list(polls)
+        for i, req in enumerate(queue):
+            if out[i] == KVPoll.Success and polls[i] != KVPoll.Success and req.rid not in released:
+                relayed[i] = KV_POLL_RELEASED
+                self._pp_stage_release_stats["early"] += 1
+        return relayed
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,

@@ -55,6 +55,14 @@ if is_npu():
 #########################
 FAKE_BOOTSTRAP_HOST = "2.2.2.2"
 
+# Prefill pipeline outcomes beside KVPoll, with void recompute (prefill.py
+# enable_void_recompute). VOID: a stage's KV of the room is void this round, so
+# every stage computes the request again; it sorts below Failed, which beats it.
+KV_POLL_VOID = -1
+# Relayed by PP0 only: it released the room early on its own transfer
+# (SGLANG_PP_PD_STAGE_RELEASE); every stage keeps the request for the consensus.
+KV_POLL_RELEASED = -2
+
 # Prompt tokens a compact decode request keeps (SGLANG_PD_DECODE_COMPACT_PROMPT): the
 # incremental detokenizer reads the last 5, a watermark context at most the last 64.
 DECODE_PROMPT_TAIL_LEN = 64

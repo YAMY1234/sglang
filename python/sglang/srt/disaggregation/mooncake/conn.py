@@ -296,6 +296,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
+    # A room's chunks stay on one FIFO worker queue, which applies its rebinds in order.
+    supports_void_recompute = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
 
@@ -3143,6 +3145,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if kv_chunk.rebind_gen:
+                    self.apply_rebind(kv_chunk.room, kv_chunk.rebind_gen)
+                    continue
                 deq_t = time.perf_counter() if kv_chunk.enqueued_at else 0.0
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
@@ -3529,9 +3534,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(kv_chunk.room) == KVPoll.Failed
                     )
                 ):
-                    if kv_chunk.room in self.transfer_infos:
-                        self.transfer_infos.pop(kv_chunk.room)
-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+                    # Void recompute: a Success may still compute again (a later stage's void); sender.clear() pops.
+                    if not self.void_recompute or self.request_status.get(kv_chunk.room) != KVPoll.Success:
+                        if kv_chunk.room in self.transfer_infos:
+                            self.transfer_infos.pop(kv_chunk.room)
+                        self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                     if self.enable_staging:
                         # Purge prefetch bookkeeping for the finished room.
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -3837,6 +3844,53 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 ready_at_enqueue=ready_at_enqueue,
             )
         )
+
+    def enqueue_rebind(self, room: int, gen: int) -> None:
+        infos = self.transfer_infos.get(room)
+        sessions = tuple(infos) if infos else ()
+        if not sessions or len(sessions) != infos[sessions[0]].required_dst_info_num:
+            # Metadata incomplete: no chunk of the room was ever queued.
+            self.apply_rebind(room, gen)
+            return
+        # The queue add_transfer_request picks for the room's chunks.
+        if envs.SGLANG_DISAGG_TRANSFER_SHARD_BY_ROOM.get():
+            shard_idx = _mix_room_id(room) % len(self.transfer_queues)
+        elif envs.SGLANG_DISAGG_TRANSFER_SHARD_BY_DST_RR.get():
+            key = frozenset(sessions)
+            dst_queue = getattr(self, "_dst_queue", None)
+            if dst_queue is None:
+                dst_queue = self._dst_queue = {}
+            shard_idx = dst_queue.setdefault(key, len(dst_queue) % len(self.transfer_queues))
+        else:
+            port_sum = sum(int(session.rsplit(":", 1)[1]) for session in sessions)
+            shard_idx = port_sum % len(self.transfer_queues)
+        self.transfer_queues[shard_idx].put(
+            TransferKVChunk(
+                room=room,
+                prefill_kv_indices=np.empty(0, dtype=np.int32),
+                index_slice=slice(0, 0),
+                is_last_chunk=False,
+                prefill_aux_index=None,
+                state_indices=None,
+                rebind_gen=gen,
+            )
+        )
+
+    def apply_rebind(self, room: int, gen: int) -> None:
+        """Transfer worker, behind the room's chunks of the round taken back (their
+        Success went out with the older gen): the room is ready for round ``gen``
+        with decode's metadata and allocation kept. Its status goes before its gen."""
+        if room not in self.request_status:
+            return  # (released meanwhile)
+        self.request_status[room] = KVPoll.Bootstrapping
+        infos = self.transfer_infos.get(room)
+        sessions = tuple(infos) if infos else ()
+        if sessions and len(sessions) == infos[sessions[0]].required_dst_info_num:
+            self.request_status[room] = KVPoll.WaitingForInput
+        if self._room_failed(room):  # (an abort raced the writes above)
+            self.request_status[room] = KVPoll.Failed
+        self._send_gens[room] = gen
+        self.request_status[self.gen_key(room)] = gen
 
     def get_session_id(self):
         return self.engine.get_session_id()

@@ -179,6 +179,9 @@ class BaseKVManager(ABC):
 
 
 class BaseKVSender(ABC):
+    # Rounds of this request taken back by void recompute (CommonKVSender.rebind_for_recompute).
+    _rebind_gen = 0
+
     @abstractmethod
     def __init__(
         self,

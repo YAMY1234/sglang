@@ -40,6 +40,9 @@ class TransferKVChunk:
     enqueued_at: float = 0.0
     # With those stats: whether both events had already completed at enqueue.
     ready_at_enqueue: bool = False
+    # Void recompute: not a chunk but the room's rebind to this round, applied by
+    # the worker behind the chunks of the round taken back (apply_rebind).
+    rebind_gen: int = 0
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

@@ -168,6 +168,12 @@ class ReserveGate:
             state = self.rooms.get(room)
             return state is not None and bool(state.endpoints)
 
+    def failed(self, room: int) -> bool:
+        """Whether decode aborted the room or it failed."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.failed
+
     def complete(self, room: int, owner: object) -> list[tuple[tuple[str, int], bool]]:
         with self.lock:
             state = self.rooms.get(room)

@@ -49,6 +49,8 @@ from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.utils import (
     FAKE_BOOTSTRAP_HOST,
+    KV_POLL_RELEASED,
+    KV_POLL_VOID,
     DisaggregationMode,
     KVClassType,
     MetadataBuffers,
@@ -736,6 +738,11 @@ class SchedulerDisaggregationPrefillMixin:
     # SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER below LANDED, with an external linker
     # (set by event_loop_pp_disagg_prefill).
     _pp_early_send_hold_loaded: bool = False
+    # Void recompute (enable_void_recompute): rids every stage freed at PP0's early
+    # release and keeps for the consensus; rids requeued to compute again, in order.
+    disagg_void_recompute: bool = False
+    disagg_void_released: frozenset = frozenset()
+    disagg_void_requeued: MappingProxyType = MappingProxyType({})
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1409,14 +1416,21 @@ class SchedulerDisaggregationPrefillMixin:
                     # slot so they can prefill, including peers still waiting
                     # for a metadata buffer in the bootstrap queue.
                     self.optimistic_release_and_requeue(req)
-                elif poll != KVPoll.Failed:
+                elif poll > KVPoll.Failed:
                     undone_reqs.append(req)
+                elif poll == KV_POLL_VOID:
+                    self._requeue_voided(req)
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
+                if self.disagg_void_released and req.rid in self.disagg_void_released:
+                    self._retire_released(req)
+                    done_reqs.append(req)
+                    req.time_stats.set_prefill_kv_transfer_finish_time()
+                    continue  # (its pages were freed at PP0's early release)
                 if self._pp_stage_release:
                     self._pp_wait_own_transfer(req)
                 if self._pp_fence_reads:
@@ -1436,11 +1450,22 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
+                if self.disagg_void_released and req.rid in self.disagg_void_released:
+                    self.disagg_void_released.discard(req.rid)
+                    self.handle_inflight_transfer_failure(req)
+                    done_reqs.append(req)
+                    continue  # (its pages were freed at PP0's early release)
                 if self._pp_fence_reads:
                     self._pp_fence_drain_room(req)
                 self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(req)
                 done_reqs.append(req)
+            elif poll == KV_POLL_VOID:
+                self._requeue_voided(req)
+            elif poll == KV_POLL_RELEASED:
+                if req.rid not in self.disagg_void_released:
+                    self._release_early(req)
+                undone_reqs.append(req)
             else:
                 raise RuntimeError(
                     f"Unexpected poll state {poll} for req {req.rid} in inflight queue"
@@ -1509,7 +1534,7 @@ class SchedulerDisaggregationPrefillMixin:
                 return
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
-    def _pp_wait_own_transfer(self: Scheduler, req: Req) -> None:
+    def _pp_wait_own_transfer(self: Scheduler, req: Req, own: bool = False) -> None:
         """SGLANG_PP_PD_STAGE_RELEASE: PP0 released this room on its own transfer; this stage frees it only
         once its own transfer ended and its worker chunks drained. The rooms of one release pass share one
         wait of _pp_stage_release_wait_s; a room still unsettled when it is spent is failed as a transfer
@@ -1521,12 +1546,15 @@ class SchedulerDisaggregationPrefillMixin:
         room = sender.bootstrap_room
 
         def settled(status: KVPoll) -> bool:
-            return status in (KVPoll.Success, KVPoll.Failed) and (
+            # (<= Failed: also a void, whose stage sends nothing of the round)
+            return (status == KVPoll.Success or status <= KVPoll.Failed) and (
                 staging is None or staging.get(room, 0) <= 0
             )
 
         stats = self._pp_stage_release_stats
-        status = sender.poll()
+        # own: the room stays for the consensus, so this stage's status must not conclude it.
+        poll = sender.own_status if own else sender.poll
+        status = poll()
         if not settled(status):
             start = time.perf_counter()
             if self._pp_stage_release_deadline is None:
@@ -1542,7 +1570,7 @@ class SchedulerDisaggregationPrefillMixin:
                     status = KVPoll.Failed
                     break
                 time.sleep(0.0002)
-                status = sender.poll()
+                status = poll()
             waited_ms = (time.perf_counter() - start) * 1e3
             stats["waits"] += 1
             stats["wait_ms"] += waited_ms
@@ -1554,6 +1582,98 @@ class SchedulerDisaggregationPrefillMixin:
                 "decode fails it",
                 req.rid,
             )
+
+    # ---- void recompute ----
+    def enable_void_recompute(self: Scheduler) -> Optional[str]:
+        """Called by the cache linker that marks failed loads void (before the
+        event loop): a stage's void round is computed again on every stage instead
+        of failing the transfer. Returns why it cannot, or None once enabled."""
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        if get_parallel().pp_size < 2:
+            return "it needs pipeline stages"
+        if not envs.SGLANG_PP_PD_PREFILL_RELEASE_RELAY.get():
+            return "it needs SGLANG_PP_PD_PREFILL_RELEASE_RELAY (every stage resolves the void at one pass)"
+        if get_disagg().disaggregation_decode_allocation_policy == "prefill_complete":
+            return "decode must keep its allocation across rounds (a policy other than prefill_complete)"
+        if not isinstance(kv_mgr, CommonKVManager) or not kv_mgr.supports_void_recompute:
+            return "the transfer backend cannot rebind a room behind its chunks"
+        if kv_mgr._staging_ctx is not None:
+            return "a host-staged transfer concludes outside the room's worker order"
+        if kv_mgr.attn_tp_size * kv_mgr.attn_cp_size != 1:
+            return "its MIN poll reduce would let a void beat another rank's failure"
+        kv_mgr.enable_void_recompute()
+        self.disagg_void_recompute = True
+        self.disagg_void_released = set()
+        self.disagg_void_requeued = {}
+        return None
+
+    def _requeue_voided(self: Scheduler, req: Req) -> None:
+        """KV_POLL_VOID, every stage at the same pass: a stage's load into the
+        request was void, so it computes again on every stage. It keeps its
+        bootstrap, decode's allocation and its metadata row, sends again from
+        decode's prefix and goes to the head of the waiting queue."""
+        released = req.rid in self.disagg_void_released
+        if released:
+            self.disagg_void_released.discard(req.rid)
+        req.disagg_kv_sender.rebind_for_recompute()
+        if req.rid in self.disagg_prefill_early_sent_rids:
+            self.disagg_prefill_early_sent_rids.discard(req.rid)
+        req.disagg_settle_deferred = False
+        self.clear_pending_chunk_send(req)
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        if not released:
+            # Chunks of the round taken back may still read these rows: decode drops that round.
+            self._apply_deferred_frees(req)
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.tmp_end_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        self.waiting_queue.insert(0, req)
+        self.disagg_void_requeued[req.rid] = None
+
+    def _release_early(self: Scheduler, req: Req) -> None:
+        """KV_POLL_RELEASED: PP0 released the room on its own transfer. Free this
+        stage's pages once its own transfer ended (or it is void), keeping the
+        request, unchecked into the tree, until the consensus decides."""
+        self._pp_wait_own_transfer(req, own=True)
+        if self._pp_fence_reads:
+            self._pp_fence_drain_room(req)
+        if req.return_routed_experts:
+            self.batch_result_processor._maybe_collect_routed_experts(req)
+        self._apply_deferred_frees(req)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self.disagg_void_released.add(req.rid)
+
+    def _retire_released(self: Scheduler, req: Req) -> None:
+        """Success of a request whose pages were freed at PP0's early release."""
+        self.disagg_void_released.discard(req.rid)
+        if not isinstance(req.finished_reason, FINISH_ABORT):
+            req.finished_reason = FINISH_LENGTH(length=0)
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.SUCCESS)
+        req.disagg_kv_sender.clear()
+
+    def _promote_requeued(self: Scheduler) -> None:
+        """After the queue's policy order: requests computed again hold decode's
+        allocation, so they lead, in requeue order (the same on every stage)."""
+        requeued = self.disagg_void_requeued
+        waiting = {req.rid: req for req in self.waiting_queue if req.rid in requeued}
+        if len(waiting) < len(requeued):  # (the others were scheduled since)
+            requeued = {rid: None for rid in requeued if rid in waiting}
+            self.disagg_void_requeued = requeued
+        if waiting:
+            self.waiting_queue[:] = [waiting[rid] for rid in requeued] + [
+                req for req in self.waiting_queue if req.rid not in requeued
+            ]
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req
@@ -1581,7 +1701,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
         # The session's claim hook runs before the radix checkpoint gate. It
         # must see the terminal abort before considering retaining this row.
-        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if req.kv.holds_kv or req.kv.holds_mamba:  # (not freed at an early release)
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
         self._release_aborted_request(req)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
@@ -1674,6 +1795,8 @@ class SchedulerDisaggregationPrefillMixin:
             assert self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
             self.checkpoint_disagg_prefill(req)
             return True
+        elif poll == KV_POLL_VOID:
+            return False  # (a void round: the release consensus requeues it)
         else:
             raise RuntimeError(
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
@@ -2009,12 +2132,15 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_prefill_early_sent_rids.discard(req.rid)
         kv_mgr = req.disagg_kv_sender.kv_mgr
         room = req.bootstrap_room
+        # A round computed again (void recompute): statuses before its rebind are the old round's.
+        gen = req.disagg_kv_sender._rebind_gen
         waited = False
         t0 = time.perf_counter()
         t_status = None
         while (
-            kv_mgr.request_status.get(room)
-            not in (None, KVPoll.Success, KVPoll.Failed)
+            (gen and not kv_mgr.rebind_settled(room, gen, False))
+            or kv_mgr.request_status.get(room)
+            not in (None, KVPoll.Success, KVPoll.Failed, KV_POLL_VOID)
             or kv_mgr._staging_outstanding.get(room, 0) > 0
         ):
             if t_status is None and kv_mgr.request_status.get(room) in (

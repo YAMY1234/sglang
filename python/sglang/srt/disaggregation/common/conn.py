@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
+    KV_POLL_VOID,
     DisaggregationMode,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
@@ -295,6 +296,14 @@ class CommonKVManager(BaseKVManager):
     reserve_gate: Optional[ReserveGate] = None
     # Decode waits for a prefill readiness notice before it reserves.
     decode_waits_for_prefill: bool = False
+    # Void recompute (prefill.py enable_void_recompute): a backend whose transfer
+    # worker applies rebinds in order behind a room's chunks sets the first.
+    supports_void_recompute: bool = False
+    void_recompute: bool = False
+    # Prefill: a rebound room's round as its worker applied it; its Success carries it.
+    _send_gens: Optional[Dict[int, int]] = None
+    # Decode: a rebound room's latest round; a Success of an older one is dropped.
+    _recv_gens: Optional[Dict[int, int]] = None
     _staging_ctx = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
@@ -648,7 +657,10 @@ class CommonKVManager(BaseKVManager):
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
-        return min(statuses)
+        status = min(statuses)
+        if status == KV_POLL_VOID and KVPoll.Failed in statuses:
+            return KVPoll.Failed  # (a failure of the room beats a void)
+        return status
 
     def check_peer_aux_buffer_count(self, peer: str, num_remote: int) -> None:
         """Aux (metadata) buffers pair up positionally, so a peer that
@@ -713,9 +725,9 @@ class CommonKVManager(BaseKVManager):
                 # so the gate is the only way it learns of the failure.
                 self._notify_bootstrap(bootstrap_room, gate.fail(bootstrap_room))
             return
-        if current == KVPoll.Failed:
-            # Failed is terminal. It also sorts lowest, so the max() below would
-            # happily promote it back to Transferring or Success.
+        if current <= KVPoll.Failed:
+            # Failed is terminal, and a void (KV_POLL_VOID) ends the round: only a
+            # failure replaces it. Both sort lowest, so max() below would promote them.
             return
         self.request_status[bootstrap_room] = max(current, status)
 
@@ -768,6 +780,76 @@ class CommonKVManager(BaseKVManager):
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
             self.failure_records[bootstrap_room] = failure_reason
+
+    # ---- void recompute (prefill.py _requeue_voided) ----
+    def enable_void_recompute(self) -> None:
+        self.void_recompute = True
+        self._send_gens = {}
+
+    @staticmethod
+    def gen_key(room: int) -> str:
+        """The replicated key of the round a stage's transfer worker applied to a room."""
+        return f"gen:{room}"
+
+    def rebind_settled(self, room: int, gen: int, consensus: bool) -> bool:
+        """Whether this stage (every stage, on PP0's consensus poll) applied the
+        room's round ``gen``: statuses read after it are of that round."""
+        key = self.gen_key(room)
+        if consensus:
+            return all(g == gen for g in self.request_status.collect(key))
+        # (a room cleared meanwhile has no round left to wait for)
+        return self.request_status.get(key) == gen or room not in self.request_status
+
+    def mark_load_void(self, room: int) -> None:
+        """Scheduler thread: this stage's KV of the room is void this round.
+        Decode is told nothing; PP0's consensus reads the void (a failure beats it)."""
+        if self.request_status.get(room) not in (None, KVPoll.Failed):
+            self.request_status[room] = KV_POLL_VOID
+            if self._room_failed(room):  # (an abort raced the write above)
+                self.request_status[room] = KVPoll.Failed
+
+    def _room_failed(self, room: int) -> bool:
+        """A failure of the room: a recorded one, or decode's ABORT."""
+        with self.failure_lock:
+            if room in self.failure_records:
+                return True
+        return self.reserve_gate is not None and self.reserve_gate.failed(room)
+
+    def enqueue_rebind(self, room: int, gen: int) -> None:
+        """Have the room's transfer worker apply round ``gen`` behind its queued chunks."""
+        raise NotImplementedError
+
+    def send_status_with_gen(
+        self, targets: List[Tuple[str, int]], room: int, status: KVPoll, gen: int
+    ) -> None:
+        """A status carrying the room's round where the reason goes (an appended
+        frame on a backend without one); decode reads it in _admit_gen."""
+        parts = self._encode_kv_status_message(
+            bootstrap_room=room, status=status, failure_reason=str(gen)
+        )
+        if not self.kv_status_msg_carries_reason:
+            parts.append(str(gen).encode("ascii"))
+        for endpoint, dst_port in targets:
+            na = NetworkAddress(endpoint, dst_port)
+            try:
+                self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            except Exception as e:
+                logger.warning(f"Failed to sync status {status} of room {room} gen {gen}: {e}")
+
+    def _admit_gen(self, room: int, reason: Optional[str], completed_ranks: Set[int]) -> bool:
+        """Decode thread: whether a prefill rank's Success is of the room's latest
+        round. A newer round drops the ranks counted for older ones; decode keeps
+        its allocation, which every round writes in order on each prefill rank."""
+        gen = int(reason) if reason else 0
+        if self._recv_gens is None:
+            self._recv_gens = {}
+        cur = self._recv_gens.get(room, 0)
+        if gen < cur:
+            return False
+        if gen > cur:
+            self._recv_gens[room] = gen
+            completed_ranks.clear()
+        return True
 
     def _room_notify_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
         infos = self.transfer_infos.get(bootstrap_room)
@@ -948,6 +1030,10 @@ class CommonKVManager(BaseKVManager):
             # Success permits decode to reuse the room after true retraction.
             # Publish it from sender.clear(), after worker and scheduler cleanup.
             return status
+        gens = self._send_gens
+        if gens and status == KVPoll.Success and bootstrap_room in gens:
+            self.send_status_with_gen(targets, bootstrap_room, status, gens[bootstrap_room])
+            return status
         self.send_kv_status_message(
             targets=targets,
             bootstrap_room=bootstrap_room,
@@ -994,6 +1080,11 @@ class CommonKVManager(BaseKVManager):
         if status == KVPoll.Success:
             completed_ranks = self.prefill_response_tracker.get(bootstrap_room)
             if completed_ranks is None:
+                return
+            if (
+                failure_reason is not None
+                or (self._recv_gens and bootstrap_room in self._recv_gens)
+            ) and not self._admit_gen(bootstrap_room, failure_reason, completed_ranks):
                 return
             expected_response_num = self.required_prefill_response_num_table.get(
                 bootstrap_room
@@ -2490,6 +2581,42 @@ class CommonKVSender(BaseKVSender):
         )
         self._record_transfer_indices(kv_indices, state_indices)
 
+    def mark_load_void(self) -> None:
+        """This stage's KV of the request is void this round (a load into it
+        failed): it sends nothing more of it, and every stage computes the request
+        again once PP0's consensus reads the void (prefill.py _requeue_voided).
+        Only a round that loads can void: the linker computes a requeued one."""
+        self.kv_mgr.mark_load_void(self.bootstrap_room)
+
+    def rebind_for_recompute(self) -> None:
+        """Every stage at the same pass: the request computes again as round
+        ``gen``. Decode keeps its allocation and metadata, so the round needs no
+        decode ask; the worker applies it behind this round's chunks, and polls
+        hold the request unfinished until every stage (PP0's consensus) or this
+        one applied it. Decode admits only the round's Success."""
+        self._rebind_gen += 1
+        self.conclude_state = None
+        self.curr_idx = 0
+        self._transfer_start_time = self._last_chunk_time = None
+        self._inflight_since = time.perf_counter()
+        self._early_send_wait_event = None
+        self._transfer_num_kv_indices = self._transfer_num_state_indices = 0
+        self._transfer_state_bytes = 0
+        self._poll_with_status = self._poll_rebound
+        self.own_status = self._own_status_rebound
+        self.kv_mgr.enqueue_rebind(self.bootstrap_room, self._rebind_gen)
+
+    def _poll_rebound(self, check_status) -> KVPoll:
+        consensus = check_status == self.kv_mgr.check_status_pp_consensus
+        if not self.kv_mgr.rebind_settled(self.bootstrap_room, self._rebind_gen, consensus):
+            return KVPoll.WaitingForInput
+        return type(self)._poll_with_status(self, check_status)
+
+    def _own_status_rebound(self) -> KVPoll:
+        if not self.kv_mgr.rebind_settled(self.bootstrap_room, self._rebind_gen, False):
+            return KVPoll.WaitingForInput
+        return type(self).own_status(self)
+
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
 
@@ -2648,6 +2775,9 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
+        if self._rebind_gen:
+            self.kv_mgr.request_status.pop(self.kv_mgr.gen_key(self.bootstrap_room), None)
+            self.kv_mgr._send_gens.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
         # keep the target for the worker, or ACK now if nothing is in flight.
         self.kv_mgr._maybe_ack_drained_abort(self.bootstrap_room)
@@ -3161,6 +3291,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr._recv_gens:
+            self.kv_mgr._recv_gens.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

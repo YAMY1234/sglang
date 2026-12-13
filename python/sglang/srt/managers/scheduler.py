@@ -4617,6 +4617,8 @@ class Scheduler(
             ),
             chunked_req=self.chunked_req,
         )
+        if self.disagg_void_requeued:
+            self._promote_requeued()
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
