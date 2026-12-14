@@ -3494,8 +3494,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 # an ack racing back is never dropped.
                 decode_req.kv_receiver.abort()
 
-    def install_eager_recompute(self) -> None:
-        """Register failure-only recovery; leave every native poll unchanged."""
+    def install_eager_recompute(self, keep_destination: bool = False) -> None:
+        """Register failure-only recovery; leave every native poll unchanged.
+        ``keep_destination``: an allocated retry on PP1 decode keeps its
+        destination and the fresh room binds to it, as on pipeline decode."""
         import threading
 
         prealloc = self.scheduler.disagg_decode_prealloc_queue
@@ -3520,6 +3522,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if getattr(self, "_eager_recompute_installed", False):
             return
         self._eager_recompute_installed = True
+        self._eager_keep_destination = keep_destination
         self._eager_hook_lock = threading.Lock()
         self._eager_hooks_active = False
         self._eager_retries = {}
@@ -3748,7 +3751,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # entry just because this rank received its drain proof first.
         if held or decode_req.pending_metadata is not None:
             return False
-        if decode_req.metadata_buffer_index >= 0 and prealloc.pp_size == 1:
+        if (decode_req.metadata_buffer_index >= 0 and prealloc.pp_size == 1
+                and not self._eager_keep_destination):
             # Drained here: vote to free the destination (_poll_eager_recompute).
             receiver.poll = lambda: _EAGER_RELEASE
             return False
@@ -3829,9 +3833,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 # from peers' forwards. Only its own event is awaited here.
                 with torch.cuda.stream(torch.cuda.Stream()):
                     idx = decode_req.metadata_buffer_index
-                    for buf in self.metadata_buffers.get_buf(idx):
-                        if buf is not None:
-                            buf.zero_()
+                    # get_buf returns copies: clear the slot itself, as for a
+                    # new owner, so no gate reads the voided generation's room.
+                    self.metadata_buffers.clear_slot(idx)
                     for name in ("output_customized_info", "output_customized_info_len", "kv_checksum"):
                         buf = getattr(self.metadata_buffers, name, None)
                         if buf is not None:
