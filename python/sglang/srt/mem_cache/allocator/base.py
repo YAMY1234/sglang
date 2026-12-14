@@ -47,12 +47,16 @@ class ExternalKVCache(Protocol):
     """Full-attention pages held at rest outside any request or tree, released
     synchronously on the scheduler thread; counts are in tokens."""
 
-    def reclaimable_tokens(self) -> int: ...
+    def reclaimable_tokens(self, admission: bool = False) -> int:
+        """``admission``: only what ``reclaim(..., admission=True)`` may free."""
+        ...
 
     def unreclaimable_tokens(self) -> int: ...
 
-    def reclaim(self, num_tokens: int) -> int:
-        """Free at least ``num_tokens`` (whole pages) if held; return tokens freed."""
+    def reclaim(self, num_tokens: int, admission: bool = False) -> int:
+        """Free at least ``num_tokens`` (whole pages) if held; return tokens freed.
+        ``admission``: for a request not yet running, which may wait; the cache
+        then keeps pages an in-flight transfer reads and may free less."""
         ...
 
 

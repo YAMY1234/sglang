@@ -3054,8 +3054,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 available_size += self._radix_full_evictable()
         cache = self._external_cache()
         if cache is not None:
-            # Freed on demand before allocation (_pre_alloc) and decode growth.
-            available_size += cache.reclaimable_tokens()
+            # Freed on demand before allocation (_pre_alloc): what an admission may take.
+            available_size += cache.reclaimable_tokens(admission=True)
         allocatable_tokens = available_size - max(
             reserved_tokens, need_space_for_single_req
         )
@@ -3212,7 +3212,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if shortfall <= 0:
             return True
         self.output_reserve.prealloc_reclaims += 1
-        if cache.reclaim(shortfall) >= shortfall:
+        if cache.reclaim(shortfall, admission=True) >= shortfall:
             return True
         self.output_reserve.prealloc_short += 1
         return False

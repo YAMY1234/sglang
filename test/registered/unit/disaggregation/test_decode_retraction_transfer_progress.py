@@ -96,15 +96,23 @@ class _AtRestHold:
         # Tokens it counts as reclaimable but cannot free (a keeper's miscount).
         self.undeliverable = 0
         self.reclaims = []
+        self.admissions = []
+        # Tokens an in-flight transfer reads: an admission's reclaim keeps them.
+        self.reading = 0
 
-    def reclaimable_tokens(self):
-        return 0 if self.pinned else len(self.held)
+    def reclaimable_tokens(self, admission=False):
+        if self.pinned:
+            return 0
+        return len(self.held) - (self.reading if admission else 0)
 
     def unreclaimable_tokens(self):
         return len(self.held) if self.pinned else 0
 
-    def reclaim(self, num_tokens):
+    def reclaim(self, num_tokens, admission=False):
+        self.admissions.append(admission)
         deliverable = max(0, len(self.held) - self.undeliverable)
+        if admission:
+            deliverable = max(0, deliverable - self.reading)
         freed = 0 if self.pinned else min(num_tokens, deliverable)
         if freed:
             keep = len(self.held) - freed
@@ -955,7 +963,29 @@ class TestDecodeYield(_DecodeNodeTestCase):
         self.assertEqual(node.prealloc_rids(), ["head"])
         reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
         self.assertEqual(reserve.prealloc_short, 1)
+        # An admission's reclaim says so: the cache may keep pages a transfer reads.
+        self.assertEqual(hold.admissions, [True])
         hold.undeliverable = 0
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self._assert_conserved(node, reqs, hold)
+
+    def test_an_admission_budgets_only_what_an_admission_may_reclaim(self):
+        """Pages an in-flight transfer reads are not in an admission's budget:
+        the request waits without a short reclaim, and is admitted once the
+        read ended."""
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(8000)
+        hold.reading = 8000
+        reqs = [node.arrive("head", 9000, 100, done_at=0)]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), ["head"])
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual(reserve.prealloc_short, 0)
+        self.assertEqual(hold.admissions, [])
+        hold.reading = 0
         node.step()
         self.assertEqual(node.prealloc_rids(), [])
         node.run_to_end(reqs)
