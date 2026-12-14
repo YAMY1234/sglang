@@ -2428,27 +2428,34 @@ class SchedulerDisaggregationPrefillMixin:
         return True
 
     def begin_eager_recompute(self: Scheduler, req: Req, *, new_room=None):
-        """Queue failure-only room revocation; transport workers own the drain.
+        """Revoke the failed room and open the fresh room's sender; the caller
+        requeues at once. Transport workers own the old room's drain and hold
+        none of this request's pages, row or slot.
 
-        Stage zero chooses one native room and relays it to every stage. The
-        manager publishes readiness only after all decode replicas are bound.
+        Stage zero chooses one native room and relays it to every stage.
         """
-        req.disagg_kv_sender.kv_mgr.quarantine_eager_recompute_sender(
-            req.disagg_kv_sender, req
-        )
+        old = req.disagg_kv_sender
+        kv_mgr = old.kv_mgr
+        kv_mgr.quarantine_eager_recompute_sender(old, req)
         if new_room is None:
             import uuid
 
             new_room = uuid.uuid4().int & ((1 << 63) - 1)
             while new_room == req.bootstrap_room:
                 new_room = uuid.uuid4().int & ((1 << 63) - 1)
-            req.disagg_kv_sender.kv_mgr.request_eager_recompute(
-                req.bootstrap_room, new_room
-            )
-        else:
-            req.disagg_kv_sender.kv_mgr.revoke_eager_recompute(
-                req.bootstrap_room, new_room
-            )
+            kv_mgr.request_eager_recompute(req.bootstrap_room, new_room)
+        # Open the fresh room before this stage's DRAINED lets decode publish to it.
+        kv_mgr.install_eager_recompute_sender(
+            req.bootstrap_room,
+            new_room,
+            type(old)(
+                kv_mgr,
+                old.bootstrap_server_url,
+                new_room,
+                req_has_disagg_prefill_dp_rank=True,
+            ),
+        )
+        kv_mgr.revoke_eager_recompute(req.bootstrap_room, new_room)
         return new_room
 
     def eager_recompute_ready(self: Scheduler, req: Req, old_room, new_room):
@@ -2479,7 +2486,9 @@ class SchedulerDisaggregationPrefillMixin:
         """Retry a failed external read without changing the decode handshake.
 
         Called only after the pipeline has no step in flight for this request
-        and any earlier stage's send has released its pages. ``src`` is accepted
+        and, for the same room, any earlier stage's send has released its pages.
+        A fresh room's old sends only reach the old destination, which decode
+        keeps until every stage's drain proof. ``src`` is accepted
         for callers shared with the source-list queue API; this tree's move
         finds the owner directly. A stage already complete at decode keeps its
         sender's cursor and conclusion; the caller withholds its retry's sends.
@@ -2489,7 +2498,8 @@ class SchedulerDisaggregationPrefillMixin:
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         session = self.tree_cache.session if new_room is not None else None
         if session is not None and session.borrowed_slot(req) is not None:
-            # All old writers have drained. Discard the failed turn's slot
+            # Old sends reach only the old room's destination, which decode
+            # keeps until their drain proof. Discard the failed turn's slot
             # without claim_kv_row committing that turn as a session success.
             # Keep its session and inflight turn; allocation lends a fresh slot.
             req.detach_kv()
@@ -2518,9 +2528,8 @@ class SchedulerDisaggregationPrefillMixin:
         if new_room is not None:
             self._force_eager_recompute_miss(req)
             old_sender = req.disagg_kv_sender
-            # Every stage's new sender was registered by the revoke worker
-            # before its drained marker. Constructing it here would overwrite
-            # transfer metadata that decode already sent for the fresh room.
+            # begin_eager_recompute opened it before this stage's DRAINED, so
+            # no metadata decode sent for the fresh room predates it.
             req.disagg_kv_sender = old_sender.kv_mgr.eager_recompute_sender(
                 req.bootstrap_room, new_room
             )

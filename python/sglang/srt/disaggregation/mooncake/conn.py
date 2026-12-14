@@ -4459,19 +4459,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         record = self._eager_recompute_sends.get(old_room)
         return bool(record and record["new_room"] == new_room and record.get("bound"))
 
+    def install_eager_recompute_sender(self, old_room: int, new_room: int, sender) -> None:
+        """Scheduler thread, at the failure: the fresh room's sender exists
+        before this stage's DRAINED lets decode publish to it."""
+        record = self._eager_recompute_sends.setdefault(old_room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute generations")
+        record["new_sender"] = sender
+        record["sender_claimed"] = True
+        if old_room in self.failure_records:
+            # A native failure of the old room (a decode abort, a transfer
+            # error): decode releases it natively and never binds the fresh one.
+            self._mark_aborted_by_decode(new_room)
+
     def eager_recompute_sender(self, old_room: int, new_room: int):
         record = self._eager_recompute_sends.get(old_room)
-        if record is None or record["new_room"] != new_room or not record.get("revoked") or record.get("error"):
+        if record is None or record["new_room"] != new_room:
             return None
-        # The PP leader's finish relay proves every D endpoint has received
-        # every P marker. This local sender necessarily predates that proof,
-        # even when this stage has not yet received its own BOUND copy.
-        if not self._eager_sender_drained(old_room):
-            return None
-        sender = record.pop("new_sender", None)
-        if sender is not None:
-            record["sender_claimed"] = True
-        return sender
+        return record.pop("new_sender", None)
 
     def eager_recompute_pending_rooms(self):
         return tuple(room for room, record in self._eager_recompute_receives.items() if not record.get("finished"))
@@ -4550,12 +4555,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         old = record.get("old_sender")
         if old is None:
             return
-        if "new_sender" not in record and not record.get("sender_claimed"):
-            # Open the fresh native room before D can publish its metadata.
-            sender = type(old)(self, old.bootstrap_server_url, record["new_room"], req_has_disagg_prefill_dp_rank=True)
-            if sender.conclude_state == KVPoll.Failed:
-                raise RuntimeError("fresh eager sender could not open its room")
-            record["new_sender"] = sender
+        if not record.get("sender_claimed"):
+            return  # The scheduler opens the fresh room before any DRAINED.
         if not self._eager_sender_drained(room):
             return
         pending = [target for target in record.get("drain_targets", ()) if target not in record.get("drain_sent", ())]
@@ -4749,6 +4750,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        if getattr(self, "_eager_recompute_enabled", False):
+            record = self._eager_recompute_sends.get(room)
+            if record is not None and not record.get("bound"):
+                # Decode released the old room natively and never binds the
+                # fresh one; after the native marking above (see install).
+                record.setdefault("error", "decode released the room")
+                self._mark_aborted_by_decode(record["new_room"])
         return True
 
     def _handle_deferred_abort_notification(
