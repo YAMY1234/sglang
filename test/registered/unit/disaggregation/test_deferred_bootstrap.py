@@ -154,6 +154,19 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.open(1, new_owner)
         self.assertEqual(self.table.complete(1, new_owner), (watcher, False))
 
+    def test_decode_abort_before_any_registration_tells_the_watcher(self):
+        # Otherwise the DP controller holds the request until its hold timeout.
+        watcher = ("controller", 4321)
+        self.table.open(1, self.owner)
+        self.assertIsNone(self.table.watch(1, watcher))
+        self.assertEqual(self.table.cancel(1), (watcher, True))
+        self.assertIsNone(self.table.cancel(1))
+        # A registered rank sent the ABORT itself and is not answered.
+        self.table.open(2, self.owner)
+        self.table.watch(2, watcher)
+        self.table.register(2, self.endpoint)
+        self.assertIsNone(self.table.cancel(2))
+
     def test_no_lock_escapes_any_operation(self):
         for operation in (
             lambda: self.table.open(1, self.owner),
@@ -161,6 +174,7 @@ class TestDeferredBootstrap(unittest.TestCase):
             lambda: self.table.watch(1, ("controller", 4321)),
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
+            lambda: self.table.cancel(1),
             lambda: self.table.close(1, self.owner),
         ):
             operation()

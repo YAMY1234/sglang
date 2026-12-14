@@ -196,11 +196,16 @@ class DeferredBootstrap:
             state.failed = True
             return self._notification(state)
 
-    def cancel(self, room: int) -> None:
+    def cancel(self, room: int) -> BootstrapNotification:
         """Record decode's ABORT; on a concluded room it cancels the room's
         next request, the only one decode can still abort."""
         with self.lock:
-            self._room(room).failed = True
+            state = self._room(room)
+            state.failed = True
+            if state.concluded or state.endpoint is not None:
+                return None
+            # No rank registered: a watching DP controller is the one to tell.
+            return self._notification(state)
 
     def close(
         self, room: int, owner: object, *, success: bool = False

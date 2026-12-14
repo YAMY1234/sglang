@@ -188,7 +188,8 @@ class TestHeldDestinationPublication(CustomTestCase):
     def test_publishes_while_retracted_requests_wait(self):
         queue, _, _, receiver = self.make_queue()
         queue.resolve_deferred_releases = MagicMock()
-        queue.pop_transferred = MagicMock(return_value=[])
+        arrived = FakeReq(rid="arrived")
+        queue.pop_transferred = MagicMock(return_value=[arrived])
         prealloc = SimpleNamespace(
             publish_pending_destinations=MagicMock(),
             process_rebinds=MagicMock(),
@@ -213,6 +214,7 @@ class TestHeldDestinationPublication(CustomTestCase):
         scheduler._preallocate_new_requests.assert_not_called()
         self.assertFalse(prealloc_deferred)
         queue.pop_transferred.assert_called_once()
+        self.assertEqual(list(scheduler.waiting_queue), [arrived])
 
 
 class _GateReceiver:

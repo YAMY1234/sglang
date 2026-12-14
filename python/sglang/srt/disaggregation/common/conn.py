@@ -803,7 +803,7 @@ class CommonKVManager(BaseKVManager):
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
+        self._notify_bootstrap(room, self.deferred_bootstrap.cancel(room))
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False

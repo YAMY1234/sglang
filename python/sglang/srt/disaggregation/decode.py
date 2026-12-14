@@ -3896,7 +3896,9 @@ class DecodeLateBindStats:
             (
                 decode_req.kv_receiver.init_time
                 for decode_req in ready
-                if decode_req.kv_receiver.init_time is not None
+                # FakeKVReceiver (warmup) has no init_time.
+                if not _is_fake_transfer(decode_req.req)
+                and decode_req.kv_receiver.init_time is not None
             ),
             default=time.time(),
         )
