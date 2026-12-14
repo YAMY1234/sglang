@@ -93,7 +93,6 @@ class _AtRestHold:
         self.allocator = allocator
         self.held = allocator.alloc(tokens)
         self.pinned = False
-        self.slack_tokens = None
         # Tokens it counts as reclaimable but cannot free (a keeper's miscount).
         self.undeliverable = 0
         self.reclaims = []
@@ -922,7 +921,8 @@ class TestDecodeYield(_DecodeNodeTestCase):
         self.assertEqual(hold.reclaims, [])
         reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
         self.assertIsNotNone(reserve.slack)
-        self.assertEqual(hold.slack_tokens, reserve.slack)
+        # The cache reclaims on its own and is never told the reserve's slack.
+        self.assertFalse(hasattr(hold, "slack_tokens"))
         self._assert_conserved(node, reqs, hold)
 
     def test_early_stops_teach_the_estimate_and_cache_absorbs_errors(self):

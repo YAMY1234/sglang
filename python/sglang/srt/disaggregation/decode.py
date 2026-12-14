@@ -442,12 +442,6 @@ class DecodeYieldReserve(DecodeOutputReserve):
         # Preallocations the external cache could not cover; the request waits.
         self.prealloc_short = 0
 
-    def note_slack(self, slack: int) -> None:
-        super().note_slack(slack)
-        cache = self._allocator.external_cache
-        if cache is not None:
-            cache.slack_tokens = slack
-
     def _log_suffix(self) -> str:
         cache = self._allocator.external_cache
         return " reclaimable=%d unreclaimable=%d prealloc_reclaims=%d short=%d" % (
