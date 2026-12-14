@@ -197,6 +197,22 @@ class LateBindMetrics(msgspec.Struct, array_like=True):
     held_tokens: int
 
 
+class OutputReserveMetrics(msgspec.Struct, array_like=True):
+    """Decode output reserve (SGLANG_DISAGG_DECODE_OUTPUT_RESERVE): the rank's own
+    admission test, which late binding applies before it binds a request there."""
+
+    # Capacity less the rank's admission budget, plus the needs of the requests
+    # waiting for admission.
+    committed_tokens: int
+    # The expected output of a request without ignore_eos.
+    mean_output_tokens: int
+    # What admission adds to input + output: lookahead and page rounding.
+    extra_tokens: int
+    # The scheduler's bound on input + max_new_tokens (max_new_tokens is clamped
+    # to max_req_len - input - 1); a need never exceeds the rank's capacity.
+    max_req_len: int
+
+
 class QueueMetrics(msgspec.Struct, array_like=True):
     """Detailed queue info breakdown."""
 
@@ -210,7 +226,15 @@ class QueueMetrics(msgspec.Struct, array_like=True):
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
 # scalar returned under "core".
 _SECTION_FIELDS = frozenset(
-    {"memory", "speculative", "lora", "disaggregation", "queues", "late_bind"}
+    {
+        "memory",
+        "speculative",
+        "lora",
+        "disaggregation",
+        "queues",
+        "late_bind",
+        "output_reserve",
+    }
 )
 
 
@@ -246,6 +270,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
     late_bind: Optional[LateBindMetrics] = None
+    output_reserve: Optional[OutputReserveMetrics] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}

@@ -8,6 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
+
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
@@ -15,6 +17,7 @@ from sglang.srt.managers.load_snapshot import (
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
+    OutputReserveMetrics,
     QueueMetrics,
     ShmLoadSnapshotReader,
     ShmLoadSnapshotWriter,
@@ -165,6 +168,21 @@ class TestShmRoundTrip(CustomTestCase):
             writer.close()
             if os.path.exists(path):
                 os.unlink(path)
+
+    def test_output_reserve_section_round_trips_and_stays_out_of_loads(self):
+        self.assertNotIn(b"output_reserve", snapshot_encoder.encode(LoadSnapshot()))
+        section = OutputReserveMetrics(
+            committed_tokens=9000,
+            mean_output_tokens=512,
+            extra_tokens=65,
+            max_req_len=131071,
+        )
+        load = msgspec.msgpack.decode(
+            snapshot_encoder.encode(LoadSnapshot(output_reserve=section)),
+            type=LoadSnapshot,
+        )
+        self.assertEqual(load.output_reserve, section)
+        self.assertNotIn("output_reserve", load.to_dict())
 
     def test_reader_empty_before_writer(self):
         path = _temp_path()
