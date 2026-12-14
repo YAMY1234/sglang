@@ -52,6 +52,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "background",
         "conversation_id",
         "data_parallel_rank",
+        "disagg_keep_hit_prefix",
         "encoder_urls",
         "external_trace_header",
         "http_worker_ipc",
