@@ -215,6 +215,9 @@ class UnifiedCacheLinker(ABC):
     # An invalid sampled result may be downstream of another stage's failed
     # read before its notice arrives. The backend may recover this round too.
     handle_failed_result: Optional[Callable[[Req], bool]] = None
+    # Not None: hands this rank's own tier pages to the loads that read them
+    # (claim_local; unified_cache_handover). Selected at wrapper startup.
+    local_tier_claimer: Optional[object] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -414,6 +417,16 @@ class UnifiedCacheLinkerWrapper:
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
+
+        # Without a claimer, load_back stays the class's own.
+        self.local_handover = None
+        if cache_linker.local_tier_claimer is not None:
+            from sglang.srt.mem_cache.unified_cache.unified_cache_handover import (
+                LocalHandover,
+            )
+
+            self.local_handover = LocalHandover(self, cache_linker.local_tier_claimer)
+            self.load_back = self._load_back_handover
 
     @property
     def layer_done_counter(self) -> object:
@@ -868,6 +881,88 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.append(req.rid)
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
+        return len(full_transfer.device_indices), req.last_node
+
+    def _load_back_handover(self, req: Req) -> tuple[int, NodeId]:
+        """:meth:`load_back` when the linker hands over its own tier pages.
+
+        Before FULL allocates, the claimer hands the request the pages of its
+        accepted rows; FULL takes pages for the other rows only. A request
+        without accepted rows takes :meth:`load_back` unchanged.
+        """
+        hit = self.hit_markers.get(req.rid)
+        if hit is None:
+            return 0, req.last_node
+        if self.kv_sharded:  # (owner-rotated slots: the tier's own pages cannot be handed over)
+            return UnifiedCacheLinkerWrapper.load_back(self, req)
+        first = hit.device_hit_len // self.cache.page_size
+        receipt = self.local_handover.claim_local(
+            req.rid, first, first + len(hit.tail_hashes)
+        )
+        if receipt is None or not receipt.accepted:
+            return UnifiedCacheLinkerWrapper.load_back(self, req)
+        cache = self.cache
+        del self.hit_markers[req.rid]
+
+        device_hit_len = hit.device_hit_len
+        tail_hashes = hit.tail_hashes
+        prefix_len = device_hit_len + len(tail_hashes) * cache.page_size
+
+        # The handed-over pages are the request's: until FULL's transfer holds
+        # them, full_transfer frees them on failure; afterwards ABORT does.
+        full_transfer = self.local_handover.full_transfer(receipt, tail_hashes, first)
+        if full_transfer is None:
+            return 0, req.last_node
+        component_transfers: list[tuple[TreeComponent, PoolTransfer]] = [
+            (self._components[0], full_transfer)
+        ]
+        for component in self._components[1:]:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, tail_hashes
+            )
+            if transfer is None:
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT,
+                    req,
+                    component_transfers,
+                    prefix_len,
+                )
+                return 0, req.last_node
+            component_transfers.append((component, transfer))
+
+        try:
+            queued = self.cache_linker.load(
+                req.rid, [transfer for _, transfer in component_transfers]
+            )
+        except BaseException:
+            self._update_load(
+                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+            )
+            raise
+        if not queued:
+            self._update_load(
+                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+            )
+            return 0, req.last_node
+        self._update_load(
+            ExternalLinkerLoadPhase.PREPARE,
+            req,
+            component_transfers,
+            prefix_len,
+        )
+
+        for window in self._skipped_windows:
+            name = window.window_sub_pool
+            req.kv.set_evicted_seqlen(
+                name, max(req.kv.get_evicted_seqlen(name), prefix_len)
+            )
+        if (
+            req.swa_branching_seqlen is not None
+            and req.swa_branching_seqlen <= prefix_len
+        ):
+            req.swa_branching_seqlen = None
+        self.private_load_indices[req.rid] = full_transfer.device_indices
+        self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
 
     def _take_sharded_load_slots(
