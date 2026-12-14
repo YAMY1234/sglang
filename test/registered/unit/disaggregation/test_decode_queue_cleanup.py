@@ -188,8 +188,10 @@ class TestHeldDestinationPublication(CustomTestCase):
     def test_publishes_while_retracted_requests_wait(self):
         queue, _, _, receiver = self.make_queue()
         queue.resolve_deferred_releases = MagicMock()
+        queue.pop_transferred = MagicMock(return_value=[])
         prealloc = SimpleNamespace(
             publish_pending_destinations=MagicMock(),
+            process_rebinds=MagicMock(),
             resume_retracted_reqs=lambda: [],
             retracted_queue=[object()],
         )
@@ -197,12 +199,20 @@ class TestHeldDestinationPublication(CustomTestCase):
             scheduler_stage_metrics=None,
             tree_cache=SimpleNamespace(linker=None),
             enable_decode_hicache=False,
+            enable_hisparse=False,
             disagg_decode_prealloc_queue=prealloc,
             disagg_decode_transfer_queue=queue,
             waiting_queue=IndexedReqList(ListKind.WAITING),
+            _preallocate_new_requests=MagicMock(),
         )
-        SchedulerDisaggregationDecodeMixin.process_decode_queue(scheduler)
+        prealloc_deferred = SchedulerDisaggregationDecodeMixin.process_decode_queue(
+            scheduler, defer_prealloc=True
+        )
         receiver.send_metadata.assert_called_once_with("pages", 3, None)
+        # New requests wait for the retracted one; arrived transfers are still polled.
+        scheduler._preallocate_new_requests.assert_not_called()
+        self.assertFalse(prealloc_deferred)
+        queue.pop_transferred.assert_called_once()
 
 
 class _GateReceiver:
