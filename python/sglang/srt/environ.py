@@ -859,6 +859,11 @@ class Envs:
     # prefill_complete decode with DP: the DP controller holds each request until
     # prefill reports it ready, then binds it to the rank with the most KV room.
     SGLANG_DISAGG_DECODE_LATE_BIND = EnvBool(False)
+    # PD decode admits a request only when every admitted request's remaining
+    # output fits (max_new_tokens with ignore_eos, else the rank's mean finished
+    # output length), instead of a fixed reserve per request. Late binding then
+    # sizes requests the same way.
+    SGLANG_DISAGG_DECODE_OUTPUT_RESERVE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

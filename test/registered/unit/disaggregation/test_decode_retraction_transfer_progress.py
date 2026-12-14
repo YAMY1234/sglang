@@ -1,4 +1,6 @@
-"""PD decode: requests whose KV has arrived keep moving while a retracted request waits.
+"""PD decode: requests whose KV has arrived keep moving while a retracted request waits,
+and with SGLANG_DISAGG_DECODE_OUTPUT_RESERVE admission reserves each request's remaining
+output, so decode growth never outruns the pool.
 
 Drives the real decode-side queues (admission, transfer polling, prebuilt batches,
 retraction and resume) on CPU; only the KV transport and the model forward are stubbed.
@@ -13,6 +15,8 @@ import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import (
+    DecodeLateBindStats,
+    DecodeOutputReserve,
     DecodePreallocQueue,
     DecodeReqToTokenPool,
     DecodeRequest,
@@ -25,7 +29,9 @@ from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
 )
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.environ import envs
+from sglang.srt.managers.load_snapshot import DisaggregationMetrics, LoadSnapshot
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -59,11 +65,32 @@ EOS = 0
 TOKEN = 7
 
 
+def _make_req(rid, prompt_len, max_new_tokens, *, room=0, ignore_eos=False):
+    sampling_params = SamplingParams(
+        max_new_tokens=max_new_tokens, temperature=0.0, ignore_eos=ignore_eos
+    )
+    sampling_params.normalize(None)
+    return Req(
+        rid,
+        "",
+        array("q", [TOKEN] * prompt_len),
+        sampling_params,
+        eos_token_ids={EOS},
+        bootstrap_host="127.0.0.1",
+        bootstrap_port=8998,
+        bootstrap_room=room,
+        disagg_mode=DisaggregationMode.DECODE,
+        vocab_size=16,
+    )
+
+
 class _Receiver:
     """Stands in for the KV transport: the prefill's write lands at step `done_at`,
     together with the room id and first token it writes into the metadata slot."""
 
     abort_notified = True
+    init_time = None
+    alloc_gen = 0
     kv_mgr = SimpleNamespace(enable_deferred_decode_kv_release=False)
 
     def __init__(self, node, room, done_at):
@@ -180,7 +207,9 @@ class _DecodeNode:
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.allocator,
             spec_algorithm=SpeculativeAlgorithm.NONE,
+            tp_worker=SimpleNamespace(is_hybrid_swa=False),
             max_running_requests=ROWS,
+            max_req_len=self.pool_size - 1,
             model_config=SimpleNamespace(
                 context_len=self.pool_size,
                 vocab_size=16,
@@ -316,21 +345,51 @@ class _DecodeNode:
         pq._publish_destination = publish_destination
         return pq
 
-    def arrive(self, rid, prompt_len, max_new_tokens, done_at):
-        sampling_params = SamplingParams(max_new_tokens=max_new_tokens, temperature=0.0)
-        sampling_params.normalize(None)
+    def enable_output_reserve(self, extra=None):
+        """SGLANG_DISAGG_DECODE_OUTPUT_RESERVE, as the queue builds it at startup."""
+        pq = self.scheduler.disagg_decode_prealloc_queue
+        if extra is None:
+            with envs.SGLANG_DISAGG_DECODE_OUTPUT_RESERVE.override(True):
+                pq.output_reserve = DecodeOutputReserve.from_env(
+                    allocator=self.allocator,
+                    initial=pq.num_reserved_decode_tokens,
+                    capacity=pq.max_total_num_tokens,
+                )
+        else:
+            pq.output_reserve = DecodeOutputReserve(
+                initial=pq.num_reserved_decode_tokens,
+                extra=extra,
+                capacity=pq.max_total_num_tokens,
+                page_size=1,
+            )
+        self.scheduler.request_retirer.output_reserve = pq.output_reserve
+        return pq.output_reserve
+
+    def late_bind_snapshot(self):
+        """The load snapshot this rank publishes under late binding."""
+        pq = self.scheduler.disagg_decode_prealloc_queue
+        with envs.SGLANG_DISAGG_DECODE_OUTPUT_RESERVE.override(
+            pq.output_reserve is not None
+        ):
+            stats = DecodeLateBindStats(
+                get_prealloc_queue=lambda: pq,
+                get_running_reqs=lambda: self.scheduler.running_batch.reqs,
+                get_held_tokens=lambda: 0,
+            )
+        load = LoadSnapshot(
+            dp_rank=0, disaggregation=DisaggregationMetrics(mode="decode")
+        )
+        stats.on_publish(load)
+        return load
+
+    def arrive(self, rid, prompt_len, max_new_tokens, done_at, *, ignore_eos=False):
         self.next_room += 1
-        req = Req(
+        req = _make_req(
             rid,
-            "",
-            array("q", [TOKEN] * prompt_len),
-            sampling_params,
-            eos_token_ids={EOS},
-            bootstrap_host="127.0.0.1",
-            bootstrap_port=8998,
-            bootstrap_room=self.next_room,
-            disagg_mode=DisaggregationMode.DECODE,
-            vocab_size=16,
+            prompt_len,
+            max_new_tokens,
+            room=self.next_room,
+            ignore_eos=ignore_eos,
         )
         receiver = _Receiver(self, self.next_room, done_at)
         decode_req = DecodeRequest(req=req, kv_receiver=receiver)
@@ -392,8 +451,18 @@ class _DecodeNode:
         queue = self.scheduler.disagg_decode_prealloc_queue.retracted_queue
         return [req.rid for req in queue]
 
+    def prealloc_rids(self):
+        queue = self.scheduler.disagg_decode_prealloc_queue.queue
+        return [decode_req.req.rid for decode_req in queue.items()]
 
-class TestDecodeRetractionTransferProgress(CustomTestCase):
+    def run_to_end(self, reqs, steps=5000):
+        for _ in range(steps):
+            if all(req.finished() for req in reqs):
+                return
+            self.step()
+
+
+class _DecodeNodeTestCase(CustomTestCase):
     def setUp(self):
         # The transfer queue sizes its poll collectives from the gloo group.
         world_size = patch("torch.distributed.get_world_size", return_value=1)
@@ -409,6 +478,14 @@ class TestDecodeRetractionTransferProgress(CustomTestCase):
             "test", disaggregation_decode_retraction_backup="cpu_tensor"
         )
 
+    def _assert_conserved(self, node, reqs):
+        for req in reqs:
+            self.assertTrue(req.finished(), req.rid)
+            self.assertNotIsInstance(req.finished_reason, FINISH_ABORT, req.rid)
+        self.assertEqual(node.allocator.available_size(), node.pool_size)
+
+
+class TestDecodeRetractionTransferProgress(_DecodeNodeTestCase):
     def _run(self, *, pool_size, transfer_done_at, steps):
         node = _DecodeNode(pool_size)
         reqs = [
@@ -462,6 +539,210 @@ class TestDecodeRetractionTransferProgress(CustomTestCase):
         )
         self.assertEqual(node.retractions, [])
         self._assert_all_finished(node, reqs)
+
+
+class TestDecodeOutputReserve(_DecodeNodeTestCase):
+    """SGLANG_DISAGG_DECODE_OUTPUT_RESERVE: admission reserves each admitted
+    request's remaining output instead of a fixed 512 tokens per request."""
+
+    def _giant_and_two_transfers(self, node):
+        """A decode rank's overflow, scaled down: a forced giant still generating,
+        past the 4096-token clip of the native single-request guard, when two
+        transfers arrive; 512 tokens each leave the giant's growth uncovered."""
+        giant = node.arrive("giant", 4000, 6400, done_at=0, ignore_eos=True)
+        for _ in range(5000):
+            if len(giant.output_ids) >= 4200:
+                break
+            node.step()
+        self.assertEqual(len(giant.output_ids), 4200)
+        landing = node.step_count + 2
+        reqs = [
+            giant,
+            node.arrive("t1", 3000, 1000, done_at=landing, ignore_eos=True),
+            node.arrive("t2", 3000, 1000, done_at=landing, ignore_eos=True),
+        ]
+        node.step()
+        return reqs
+
+    def test_giant_still_generating_leaves_the_second_transfer_waiting(self):
+        node = _DecodeNode(SMALL_POOL)
+        reserve = node.enable_output_reserve()
+        reqs = self._giant_and_two_transfers(node)
+        # 16,384 - 8,200 held - 2,200 the giant still grows - t1's 4,000 leaves
+        # less than t2's 4,000.
+        self.assertEqual(node.prealloc_rids(), ["t2"])
+        # The fixed reserve would have admitted it.
+        self.assertEqual(reserve.deferred_reqs, 1)
+        # Late binding sees the same need: t2 counts as committed.
+        load = node.late_bind_snapshot()
+        self.assertEqual(
+            load.output_reserve.committed_tokens,
+            SMALL_POOL - reserve.slack + 3000 + reserve.reserve_of(reqs[2]),
+        )
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self.assertEqual(reserve.retracted_reqs, 0)
+        self._assert_conserved(node, reqs)
+
+    def test_without_reserve_giant_and_two_transfers_retract(self):
+        """Control: the switch off admits both transfers, and the giant's growth
+        retracts a running request."""
+        node = _DecodeNode(SMALL_POOL)
+        reqs = self._giant_and_two_transfers(node)
+        self.assertEqual(node.prealloc_rids(), [])
+        self.assertIsNone(node.late_bind_snapshot().output_reserve)
+        node.run_to_end(reqs)
+        self.assertTrue(node.retractions)
+        self._assert_conserved(node, reqs)
+
+    def test_reserve_is_clamped_per_request(self):
+        reserve = DecodeOutputReserve(
+            initial=512, extra=2, capacity=1 << 30, page_size=1
+        )
+        reqs = {
+            "over": _make_req("over", 100, 1000),
+            "under": _make_req("under", 100, 1000),
+            "forced": _make_req("forced", 100, 3500, ignore_eos=True),
+            "short": _make_req("short", 100, 70),
+        }
+        for rid, generated in (("over", 700), ("under", 100), ("forced", 1000)):
+            reqs[rid].output_ids.extend([TOKEN] * generated)
+        self.assertEqual(
+            {rid: reserve.reserve_of(req) for rid, req in reqs.items()},
+            {"over": 2, "under": 414, "forced": 2502, "short": 72},
+        )
+        running = [reqs["over"], reqs["under"], reqs["forced"]]
+        reserve.scan_running(running)
+        # Unclamped, the request past its estimate would lend 188 tokens to the others.
+        self.assertEqual(reserve.total(), 2 + 414 + 2502)
+        reserve.admit(reqs["short"])
+        self.assertEqual(reserve.total(), 2 + 414 + 2502 + 72)
+        reserve.scan_running(running + [reqs["short"]])
+        self.assertEqual(reserve.total(), 2 + 414 + 2502 + 72)
+        reserve.retract(reqs["short"])
+        reserve.scan_running(running)
+        self.assertEqual(reserve.total(), 2 + 414 + 2502)
+        # A request ending between scans takes out what the last scan counted.
+        alone = DecodeOutputReserve(initial=512, extra=2, capacity=1 << 30, page_size=1)
+        late = _make_req("late", 100, 3500, ignore_eos=True)
+        alone.admit(late)
+        late.output_ids.extend([TOKEN] * 1000)
+        alone.scan_running([late])
+        self.assertEqual(alone.total(), 2502)
+        alone.release(late)
+        self.assertEqual(alone.total(), 0)
+        # Pages plus reserve stay within capacity (page rounding taken off).
+        small = DecodeOutputReserve(initial=512, extra=80, capacity=3000, page_size=64)
+        self.assertEqual(small.reserve_of(reqs["forced"]), 3000 - 63 - 100 - 1000)
+
+    def test_expected_output_follows_finished_requests(self):
+        reserve = DecodeOutputReserve(
+            initial=512, extra=2, capacity=1 << 30, page_size=1
+        )
+        fresh = _make_req("fresh", 100, 4000)
+        self.assertEqual(reserve.reserve_of(fresh), 514)
+
+        def finish(count, length, reason):
+            for i in range(count):
+                req = _make_req(f"f{i}", 10, 4000)
+                req.output_ids.extend([TOKEN] * length)
+                req.finished_reason = reason
+                reserve.admit(req)
+                reserve.release(req)
+
+        finish(1, 100, FINISH_LENGTH(length=100))
+        self.assertEqual(reserve.mean_output_tokens(), 100)
+        self.assertEqual(reserve.reserve_of(fresh), 102)
+        finish(DecodeOutputReserve.WINDOW, 300, FINISH_LENGTH(length=300))
+        self.assertEqual(reserve.mean_output_tokens(), 300)
+        finish(5, 4000, FINISH_ABORT())
+        self.assertEqual(reserve.mean_output_tokens(), 300)
+        finish(1, 301, FINISH_LENGTH(length=301))
+        self.assertEqual(reserve.mean_output_tokens(), 301)
+        self.assertEqual(reserve.reserve_of(_make_req("cap", 100, 70)), 72)
+        self.assertEqual(reserve.total(), 0)
+
+    def _replay_incident_admission(self, node):
+        """Two forced requests run while two short ones arrive whose transfers
+        take long; all four together outgrow the pool."""
+        reqs = [
+            node.arrive("r1", 6000, 3000, done_at=0, ignore_eos=True),
+            node.arrive("r2", 1000, 3000, done_at=0, ignore_eos=True),
+        ]
+        for _ in range(200):
+            node.step()
+        reqs += [
+            node.arrive("q1", 3000, 70, done_at=2600, ignore_eos=True),
+            node.arrive("q2", 1500, 180, done_at=2600, ignore_eos=True),
+        ]
+        node.step()
+        return reqs
+
+    def test_output_reserve_admits_one_and_never_retracts(self):
+        node = _DecodeNode(SMALL_POOL)
+        reserve = node.enable_output_reserve()
+        reqs = self._replay_incident_admission(node)
+        self.assertEqual(node.prealloc_rids(), ["q2"])
+        # The fixed 512 reserve would have admitted it.
+        self.assertEqual(reserve.deferred_reqs, 1)
+        load = node.late_bind_snapshot()
+        q2 = reqs[3]
+        self.assertEqual(
+            load.output_reserve.committed_tokens,
+            SMALL_POOL - reserve.slack + 1500 + reserve.reserve_of(q2),
+        )
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self.assertEqual(reserve.retracted_reqs, 0)
+        self._assert_conserved(node, reqs)
+
+    def test_without_reserve_incident_admits_both_and_retracts(self):
+        """Control: the fixed reserve admits both and a running request retracts."""
+        node = _DecodeNode(SMALL_POOL)
+        reqs = self._replay_incident_admission(node)
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs)
+        self.assertTrue(node.retractions)
+        self._assert_conserved(node, reqs)
+
+    def test_rebind_is_not_counted_as_a_retraction(self):
+        node = _DecodeNode(SMALL_POOL)
+        reserve = node.enable_output_reserve()
+        pq = node.scheduler.disagg_decode_prealloc_queue
+        req = node.arrive("r", 1000, 100, done_at=10**6)
+        node.step()
+        self.assertEqual(node.transfer_rids(), ["r"])
+        pq.kv_manager._rebind_rooms.add(req.bootstrap_room)
+        pq.kv_manager._rebind_gens[req.bootstrap_room] = 1
+        pq.process_rebinds()
+        self.assertEqual(node.prealloc_rids(), ["r"])
+        self.assertEqual((reserve.rebinds, reserve.retracted_reqs), (1, 0))
+        self.assertEqual(reserve.total(), 0)
+
+    def test_request_filling_the_rank_is_admitted_alone(self):
+        """input + max_new_tokens = max_req_len - 1: the lookahead alone would push
+        its need past capacity, and it would wait at the head forever."""
+        node = _DecodeNode(SMALL_POOL)
+        node.enable_output_reserve(extra=80)
+        reqs = [
+            node.arrive("giant", 10000, SMALL_POOL - 10002, done_at=0, ignore_eos=True)
+        ]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs, steps=SMALL_POOL)
+        self._assert_conserved(node, reqs)
+
+    def test_retraction_aborted_at_once_is_not_counted_as_a_retraction(self):
+        node = _DecodeNode(SMALL_POOL)
+        reserve = node.enable_output_reserve()
+        req = node.arrive("r", 1000, 100, done_at=0)
+        node.step()
+        node.step()
+        self.assertIn(req, node.scheduler.running_batch.reqs)
+        retirer = node.scheduler.request_retirer
+        retirer.retract(req, offload_kv=False)
+        retirer.abort_retracted(req, reason=FINISH_ABORT())
+        self.assertEqual((reserve.retracted_reqs, reserve.retract_aborts), (0, 1))
 
 
 if __name__ == "__main__":

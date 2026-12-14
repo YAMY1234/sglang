@@ -177,6 +177,11 @@ class HeadroomBudget(DPBudget):
         self.free = [0] * num_dp_ranks
         self.ingested = [0] * num_dp_ranks
         self.retracted = [0] * num_dp_ranks
+        # Output reserve: the rank's expected output without ignore_eos (None:
+        # sized by input only) and the tokens its admission adds per request.
+        self.mean_output: list[Optional[int]] = [None] * num_dp_ranks
+        self.extra = [0] * num_dp_ranks
+        self.max_req_len = [0] * num_dp_ranks
         self.sent = [0] * num_dp_ranks
         # Per rank: (send seq, tokens, rid) not yet in the rank's snapshot.
         self.inflight: list[deque] = [deque() for _ in range(num_dp_ranks)]
@@ -198,7 +203,17 @@ class HeadroomBudget(DPBudget):
             self.total_tokens[rank] = load.num_total_tokens
             self.max_tokens[rank] = load.max_total_num_tokens
             self.free[rank] = load.max_total_num_tokens - load.num_used_tokens
-            self.committed[rank] = load.num_total_tokens - load.late_bind.held_tokens
+            reserve = load.output_reserve
+            if reserve is None:
+                self.committed[rank] = (
+                    load.num_total_tokens - load.late_bind.held_tokens
+                )
+                self.mean_output[rank] = None
+            else:
+                self.committed[rank] = reserve.committed_tokens
+                self.mean_output[rank] = reserve.mean_output_tokens
+                self.extra[rank] = reserve.extra_tokens
+                self.max_req_len[rank] = reserve.max_req_len
             self.ingested[rank] = load.late_bind.ingested
             self.retracted[rank] = load.disaggregation.decode_retracted_queue_reqs
             ledger = self.inflight[rank]
@@ -211,18 +226,37 @@ class HeadroomBudget(DPBudget):
     def num_reqs(self, rank: int) -> int:
         return self.total_requests[rank] + len(self.inflight[rank])
 
-    def bind(self, ranks: list[int], tokens: int, rid: str) -> int:
+    def need(self, rank: int, tokens: int, req) -> int:
+        """The KV rank's own admission asks of a request of ``tokens`` input."""
+        mean = self.mean_output[rank]
+        if mean is None:
+            return tokens
+        sampling_params = req.sampling_params
+        cap = sampling_params.max_new_tokens
+        # As the rank's scheduler clamps it (Scheduler.init_req_max_new_tokens).
+        cap = max(
+            0,
+            min(
+                1 << 30 if cap is None else cap,
+                self.max_req_len[rank] - tokens - 1,
+            ),
+        )
+        expected = cap if sampling_params.ignore_eos else min(mean, cap)
+        return min(tokens + expected + self.extra[rank], self.max_tokens[rank])
+
+    def bind(self, ranks: list[int], tokens: int, rid: str, req) -> int:
+        needs = {r: self.need(r, tokens, req) for r in ranks}
         # A rank with retracted requests preallocates nothing until they resume,
         # so it comes after every rank that can admit, whatever its headroom.
         rank = max(
             ranks,
             key=lambda r: (
                 self.retracted[r] == 0,
-                self.headroom(r),
+                self.headroom(r) - needs[r],
                 -self.num_reqs(r),
             ),
         )
-        self.record(rank, tokens, rid)
+        self.record(rank, needs[rank], rid)
         return rank
 
     def record(self, rank: int, tokens: int, rid: str) -> None:
@@ -480,7 +514,7 @@ class DecodeLateBinder:
         headroom = [budget.headroom(r) for r in all_ranks]
         num_reqs = [budget.num_reqs(r) for r in all_ranks]
         tokens = len(req.input_ids)
-        rank = budget.bind(self._get_active_ranks(), tokens, req.rid)
+        rank = budget.bind(self._get_active_ranks(), tokens, req.rid, req)
         if deferred:
             # Sent after dispatching_with_trace returned, which unwrapped it.
             req.time_stats = wrap_as_pickle(req.time_stats)
@@ -490,6 +524,11 @@ class DecodeLateBinder:
             f"input_len={tokens} hold_ms={(time.monotonic() - t0) * 1000:.0f} "
             f"why={why} rank={rank} head={headroom} free={budget.free} "
             f"reqs={num_reqs} retracted={budget.retracted}"
+            + (
+                f" need={budget.inflight[rank][-1][1]}"
+                if budget.mean_output[rank] is not None
+                else ""
+            )
         )
 
 
@@ -1281,7 +1320,9 @@ class DataParallelController:
 
     def late_bind_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
-            self.dp_budget.record(req.routed_dp_rank, len(req.input_ids), req.rid)
+            rank = req.routed_dp_rank
+            budget = self.dp_budget
+            budget.record(rank, budget.need(rank, len(req.input_ids), req), req.rid)
             return
         self.late_binder.arrive(req)
 
