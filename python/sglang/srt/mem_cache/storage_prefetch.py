@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -17,6 +18,13 @@ class _StoragePrefetchRetry:
     immediate: bool
     storage_hit_end: Optional[int] = None
     due_step: Optional[int] = None
+    # The previous pass never reached L3 (host-side prefetch limiter declined
+    # it); see StoragePrefetchRetries.rate_limited_free.
+    rate_limited: bool = False
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "0").strip().lower() in ("1", "true", "yes")
 
 
 class StoragePrefetchRetries:
@@ -24,12 +32,40 @@ class StoragePrefetchRetries:
     step deadlines keep TP ranks in lockstep, retries follow queue order, and a
     request past its re-issue budget is admitted with what the device holds."""
 
-    def __init__(self):
+    def __init__(self, rate_limited_free: Optional[bool] = None):
         self._pending: dict[str, _StoragePrefetchRetry] = {}
         self._step = 0
+        # SGLANG_HICACHE_PREFETCH_RL_FREE_REISSUE=1: a re-issue whose previous
+        # pass was declined by the host prefetch limiter (no L3 lookup ran) does
+        # not spend the re-issue budget. Without it, a burst of revisits that
+        # saturates the limiter exhausts the budget in max_attempts * interval
+        # passes and the request is later admitted device-only (root-in) though
+        # L3 still holds its prefix. Length-blind: depends only on limiter state.
+        self.rate_limited_free = (
+            _env_flag("SGLANG_HICACHE_PREFETCH_RL_FREE_REISSUE")
+            if rate_limited_free is None
+            else rate_limited_free
+        )
+        self._free_reissues: set[str] = set()
 
-    def poll_miss(self, req_id: str, storage_hit_end: Optional[int] = None) -> None:
-        self._pending[req_id] = _StoragePrefetchRetry(False, storage_hit_end)
+    def poll_miss(
+        self,
+        req_id: str,
+        storage_hit_end: Optional[int] = None,
+        *,
+        rate_limited: bool = False,
+    ) -> None:
+        self._pending[req_id] = _StoragePrefetchRetry(
+            False, storage_hit_end, rate_limited=rate_limited
+        )
+
+    def take_free_reissue(self, req_id: str) -> bool:
+        """True when the re-issue just popped for ``req_id`` must not count
+        against the budget (its previous pass was limiter-declined)."""
+        if req_id in self._free_reissues:
+            self._free_reissues.discard(req_id)
+            return True
+        return False
 
     def refetch(self, req_id: str, storage_hit_end: Optional[int] = None) -> None:
         self._pending[req_id] = _StoragePrefetchRetry(True, storage_hit_end)
@@ -39,6 +75,7 @@ class StoragePrefetchRetries:
 
     def clear(self) -> None:
         self._pending.clear()
+        self._free_reissues.clear()
 
     def pop_ready(
         self, waiting_queue: list[Req], interval: int, max_attempts: int
@@ -62,7 +99,8 @@ class StoragePrefetchRetries:
             retry = self._pending.get(req.rid)
             if retry is None:
                 continue
-            if req.storage_prefetch_retry_attempts >= max_attempts:
+            free = self.rate_limited_free and retry.rate_limited
+            if req.storage_prefetch_retry_attempts >= max_attempts and not free:
                 self.cancel(req.rid)
                 continue
             if not retry.immediate:
@@ -74,6 +112,8 @@ class StoragePrefetchRetries:
                 if retry.due_step > self._step:
                     continue
             self.cancel(req.rid)
+            if free:
+                self._free_reissues.add(req.rid)
             ready.append((req, retry.storage_hit_end))
         return ready
 

@@ -14,6 +14,7 @@ Sliding window and attention sink features are supported.
 
 import contextlib
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -71,6 +72,39 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
+
+# ---- w24/fmha: Muse full-attention verify decode via skdec (CuTe DSL stream-K kernel), behind SGLANG_MUSE_SKDEC=1.
+# The package lives outside the sglang tree (mounted at SGLANG_MUSE_SKDEC_PATH, default /w24skdec). One runner per
+# device: it owns the split-K workspace (2 x CTAs x 64 x 64 fp32 + m/l) and the per-(request, KV head) counters,
+# shared by all layers (layers run in stream order). Not eligible -> the trtllm-gen path below, unchanged.
+_SKDEC_RUNNERS: dict = {}
+
+
+def _get_skdec_runner(device, max_batch: int):
+    import sys
+
+    key = str(device)
+    if key in _SKDEC_RUNNERS:
+        return _SKDEC_RUNNERS[key]
+    path = os.environ.get("SGLANG_MUSE_SKDEC_PATH", "/w24skdec")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    from skdec.api import SkDecodeRunner
+
+    kw = {}
+    for item in os.environ.get("SGLANG_MUSE_SKDEC_KW", "").split(","):
+        if item.strip():
+            k_, v_ = item.split("=")
+            kw[k_.strip()] = int(v_)
+    ctas = int(os.environ.get("SGLANG_MUSE_SKDEC_CTAS", "0")) or None
+    runner = SkDecodeRunner(
+        torch.device(device), num_ctas=ctas, max_batch=max(512, max_batch), **kw
+    )
+    _SKDEC_RUNNERS[key] = runner
+    logger.info(
+        f"w24 skdec: Muse full-attention verify decode via skdec (CTAs {runner.G}, kw {kw}, path {path})"
+    )
+    return runner
 
 if is_flashinfer_available():
     import flashinfer
@@ -135,6 +169,23 @@ def _full_attn_kv_split_sm_count(
     if splits < 2 or device_sm_count // base_ctas >= splits:
         return None
     return splits * base_ctas
+
+
+def _parse_full_attn_kv_split_table(spec: str) -> list[tuple[int, int, int]]:
+    """w23/fmha: SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_BY_BS="LO-HI:S,..." -> per decode
+    batch size KV splits for full-attention trtllm-gen decode/verify (S=1: FlashInfer's own
+    choice, i.e. no SM-count override). Batch sizes not covered keep
+    SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS. Same kernel family; only the split count changes
+    (FP32 partial merge order), no precision change."""
+    table = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        rng, splits = item.split(":")
+        lo, _, hi = rng.partition("-")
+        table.append((int(lo), int(hi or lo), int(splits)))
+    return table
 
 
 @contextlib.contextmanager
@@ -305,6 +356,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.device = model_runner.device
 
+        # SGLANG_PREFILL_FMK=1 (overlay-fmk, 2026-12-09): TRT-LLM 74957's FMK context FMHA for
+        # full-attention FP8 prefill; every other call keeps trtllm-gen (see fmk_prefill.py).
+        self._fmk_prefill = None
+        from sglang.srt.layers.attention import fmk_prefill as _fmk_mod
+
+        if _fmk_mod.fmk_prefill_enabled() and not skip_prefill:
+            self._fmk_prefill = _fmk_mod.FmkPrefill(self.device, self.page_size)
+
         # XQA (SM90/SM120) consumes the legacy linear NVFP4 scale layout and
         # BF16 Q/O. TRT-LLM GenMHA (SM100) consumes physical HND scales and
         # requires FP8 Q/O.
@@ -445,6 +504,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Owned here, and sized for the widest batch this backend can see, so
         # FlashInfer does not allocate and zero a fresh counter buffer per
         # attention layer inside the captured decode graph.
+        self._skdec_runner = None
+        self._skdec_skips: set = set()
+        self._skdec_used = False
+        if os.environ.get("SGLANG_MUSE_SKDEC", "0") == "1" and not self.is_xqa_impl:
+            self._skdec_runner = _get_skdec_runner(
+                self.device, model_runner.max_running_requests + 1
+            )
         self._multi_ctas_kv_counter_buffer = (
             make_persistent_multi_ctas_kv_counter_buffer(
                 torch.device(self.device),
@@ -470,7 +536,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
-        if self._full_attn_kv_splits > 1:
+        self._full_attn_kv_split_table = (
+            []
+            if self.is_xqa_impl
+            else _parse_full_attn_kv_split_table(
+                os.environ.get("SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_BY_BS", "")
+            )
+        )
+        if self._full_attn_kv_splits > 1 or self._full_attn_kv_split_table:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
@@ -510,21 +583,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         print_info_once(
             f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
             f"splits per (request, KV head) at batch >= "
-            f"{self._full_attn_kv_split_min_bs}."
+            f"{self._full_attn_kv_split_min_bs}; by-bs table "
+            f"{self._full_attn_kv_split_table}."
         )
 
     def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
         """The SM-count scope of one trtllm-gen decode call under
         SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS; a no-op on sliding-window layers."""
+        splits = self._full_attn_kv_splits
+        for lo, hi, table_splits in self._full_attn_kv_split_table:
+            if lo <= batch_size <= hi:
+                splits = table_splits
+                break
         if (
-            self._full_attn_kv_splits < 2
+            splits < 2
             or window_left >= 0
             or batch_size < self._full_attn_kv_split_min_bs
         ):
             return contextlib.nullcontext()
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
         sm_count = _full_attn_kv_split_sm_count(
-            splits=self._full_attn_kv_splits,
+            splits=splits,
             batch_size=batch_size,
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
@@ -1650,6 +1729,64 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
 
+    def _skdec_skip(self, reason: str):
+        if reason not in self._skdec_skips:
+            self._skdec_skips.add(reason)
+            logger.info(f"w24 skdec: not eligible ({reason}); using trtllm-gen")
+        return None
+
+    def _skdec_verify(
+        self, query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+        window_left, sinks, q_len_per_req, kv_cache_sf, out, out_dtype,
+    ):
+        """w24/fmha: full-attention FP8 verify (q_len 8, 32/4 heads, D 64, page 128) via skdec; None if not
+        eligible. The kernel applies the same in-window causal mask as trtllm-gen's q_len_per_req path."""
+        if window_left >= 0 or q_len_per_req != 8:
+            return None
+        if sinks is not None or kv_cache_sf is not None:
+            return self._skdec_skip("sinks / kv scale factors")
+        if not isinstance(bmm1_scale, (float, int)) or not isinstance(bmm2_scale, (float, int)):
+            return self._skdec_skip("tensor bmm scales")
+        if envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get():
+            return self._skdec_skip("skip-softmax threshold set")
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            return self._skdec_skip("kv_cache not a (k, v) pair")
+        k_cache, v_cache = kv_cache
+        r = self._skdec_runner
+        B = seq_lens.shape[0]
+        if (
+            query.dtype != torch.float8_e4m3fn
+            or k_cache.dtype != torch.float8_e4m3fn
+            or v_cache.dtype != torch.float8_e4m3fn
+            or tuple(query.shape) != (B * 8, 32, 64)
+            or not query.is_contiguous()
+            or tuple(k_cache.shape[1:]) != (4, 128, 64)
+            or tuple(v_cache.shape) != tuple(k_cache.shape)
+            or k_cache.stride(-1) != 1
+            or k_cache.stride() != v_cache.stride()
+            or seq_lens.dtype != torch.int32
+            or block_tables.dtype != torch.int32
+            or block_tables.stride(-1) != 1
+            or B > r.max_batch
+            or out_dtype != torch.bfloat16
+        ):
+            return self._skdec_skip(
+                f"shape/dtype q {tuple(query.shape)} {query.dtype} k {tuple(k_cache.shape)} "
+                f"{k_cache.dtype} stride {k_cache.stride()} sl {seq_lens.dtype} bt {block_tables.dtype} "
+                f"B {B} out {out_dtype}"
+            )
+        if out is None:
+            out = torch.empty((B * 8, 32, 64), dtype=torch.bfloat16, device=query.device)
+        elif out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != B * 8 * 32 * 64:
+            return self._skdec_skip("out buffer layout")
+        if not self._skdec_used:
+            self._skdec_used = True
+            logger.info(
+                f"w24 skdec: active (B {B}, k stride {k_cache.stride()}, bmm1 {float(bmm1_scale):.6g}, "
+                f"bmm2 {float(bmm2_scale):.6g})"
+            )
+        return r.run(query, k_cache, v_cache, block_tables, seq_lens, out, float(bmm1_scale), float(bmm2_scale))
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -1674,6 +1811,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if out_dtype is not None
             else (out.dtype if out is not None else self.q_data_type)
         )
+
+        if self._skdec_runner is not None:
+            o = self._skdec_verify(
+                query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+                window_left, sinks, q_len_per_req, kv_cache_sf, out, resolved_out_dtype,
+            )
+            if o is not None:
+                return o
 
         def run_group(group_query, group_block_tables, group_seq_lens, group_out=None):
             kwargs = {}
@@ -2251,14 +2396,40 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     )
                     o = out
                 else:
-                    o = _trtllm_context_attn(
-                        q,
-                        self.forward_metadata.cu_seqlens_q,
-                        self.forward_metadata.cache_seqlens_int32,
-                        self.forward_metadata.max_seq_len_q,
-                        cu_seqlens_kv=self.forward_metadata.cu_seqlens_k,
-                        out=out,
-                    )
+                    o = None
+                    if (
+                        self._fmk_prefill is not None
+                        and not uses_native_fp4
+                        and self._draft_kv_ring is None
+                        and self.data_type == torch.float8_e4m3fn
+                    ):
+                        o = self._fmk_prefill.maybe_run(
+                            q=q,
+                            layer=layer,
+                            forward_batch=forward_batch,
+                            metadata=self.forward_metadata,
+                            page_table=page_table,
+                            k_cache=k_cache_raw,
+                            v_cache=v_cache_raw,
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            out=out,
+                            out_dtype=self.q_data_type,
+                            is_window_layer=(
+                                self._swa_kv_pool is not None
+                                and self._is_window_layer(layer)
+                            ),
+                            sinks=attention_sink,
+                        )
+                    if o is None:
+                        o = _trtllm_context_attn(
+                            q,
+                            self.forward_metadata.cu_seqlens_q,
+                            self.forward_metadata.cache_seqlens_int32,
+                            self.forward_metadata.max_seq_len_q,
+                            cu_seqlens_kv=self.forward_metadata.cu_seqlens_k,
+                            out=out,
+                        )
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)

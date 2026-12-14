@@ -130,6 +130,9 @@ class InsertParams:
     # values belong to (stamped onto new tree nodes; None when sharding is
     # off). See UnifiedTreeNode.rotation_base.
     rotation_base: Optional[int] = None
+    # False for a chunked prefill's intermediate checkpoint: no request resumes
+    # there, so SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY skips its SWA host window.
+    swa_endpoint: bool = True
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)

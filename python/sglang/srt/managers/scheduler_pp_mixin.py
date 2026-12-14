@@ -60,6 +60,20 @@ logger = logging.getLogger(__name__)
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _VERDICT_TAG = 1
 
+# SGLANG_PP_LAZY_SEND_COMMIT=N (N>0): keep up to N committed P2P send lists
+# outstanding instead of waiting on them at the next commit point. The gloo
+# metadata/pyobj sends only complete once the successor posts its recv, so an
+# eager wait couples every stage to its successor's loop position. NCCL work
+# waits are stream-ordering only and stay correct when deferred (the payloads
+# are held by P2PWork until waited). Fenced (CUDA graph) commits stay eager.
+import os as _os
+
+_PP_LAZY_SEND_COMMIT = int(_os.environ.get("SGLANG_PP_LAZY_SEND_COMMIT", "0") or 0)
+if _PP_LAZY_SEND_COMMIT > 0:
+    logger.warning(
+        "PP lazy send commit enabled: window=%d send lists", _PP_LAZY_SEND_COMMIT
+    )
+
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
@@ -141,6 +155,8 @@ class PPBatchMetadata:
 
 class SchedulerPPMixin:
     _pp_flush_probe = False
+    # SGLANG_PP_PHASE_TRACE (w11): per-iteration host phase / GPU forward timeline.
+    _pp_trace = None
 
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
@@ -309,10 +325,31 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        # SGLANG_PP_REPLAY_SCHEDULE / SGLANG_PP_SCHED_TIMING (None when both off).
+        from sglang.srt.managers.pp_schedule_replay import PPScheduleReplay
+
+        self._pp_replay = PPScheduleReplay.maybe_create(self)
+        # SGLANG_PP_SHM_HANDOFF (w9): same-node shm rings replace the gloo
+        # pyobj / tensor-dict metadata transport between adjacent PP ranks.
+        from sglang.srt.managers.pp_shm_handoff import maybe_install_pp_shm_handoff
+
+        self._pp_shm_handoff = maybe_install_pp_shm_handoff(self)
+        from sglang.srt.managers.pp_exec_trace import PPPhaseTrace
+
+        self._pp_trace = _tr = PPPhaseTrace.maybe_create(
+            get_parallel().pp_rank, self.device
+        )
+        # SGLANG_PP_EXECUTOR_MODE (w11): launch-first loop (pp_executor.py).
+        from sglang.srt.managers.pp_executor import maybe_run_pp_executor_loop
+
+        if maybe_run_pp_executor_loop(self):
+            return
 
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
+                if _tr is not None:
+                    _tr.begin(mb_id)
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
@@ -328,6 +365,8 @@ class SchedulerPPMixin:
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
+                if _tr is not None:
+                    _tr.mark("ing")
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
@@ -339,6 +378,8 @@ class SchedulerPPMixin:
                     last_batch=self.last_batch, running_batch=self.running_batch
                 )
                 self._process_hicache_events()
+                if _tr is not None:
+                    _tr.mark("pre")
                 batch = None
                 if self.pause_state.may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
@@ -347,12 +388,17 @@ class SchedulerPPMixin:
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
+                if _tr is not None:
+                    _tr.mark("sch")
+                    _tr.set_batch(batch)
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                if _tr is not None:
+                    _tr.mark("prx")
 
                 if get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -362,6 +408,8 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
+                if _tr is not None:
+                    _tr.mark("xo")
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
@@ -372,6 +420,8 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                if _tr is not None:
+                    _tr.mark("lau")
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -383,20 +433,30 @@ class SchedulerPPMixin:
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if _tr is not None:
+                        _tr.mark("d2h")
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                if _tr is not None:
+                    _tr.mark("prc")
 
                 self.process_disagg_prefill_transfer_queue()
+                if _tr is not None:
+                    _tr.mark("tq")
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
+                if _tr is not None:
+                    _tr.mark("snd")
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
+                if self._pp_replay is not None:
+                    self._pp_replay.end_of_iteration(self)
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
@@ -405,6 +465,8 @@ class SchedulerPPMixin:
                 self.running_batch.batch_is_full = False
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
+                if _tr is not None:
+                    _tr.end()
 
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
@@ -676,6 +738,8 @@ class SchedulerPPMixin:
         if not self._pp_flush_probe:
             return
         self._pp_flush_probe = False
+        # Complete every deferred send before the cross-stage vote.
+        self._pp_drain_lazy_sends(0)
         # All request, tensor and PD sends for this turn have been issued. A
         # busy PP0 never waits here while later stages still need its sends.
         (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
@@ -876,6 +940,16 @@ class SchedulerPPMixin:
         work: List[P2PWork],
         fence_next_forward: bool = False,
     ) -> None:
+        if _PP_LAZY_SEND_COMMIT > 0 and not fence_next_forward:
+            q = getattr(self, "_pp_lazy_send_q", None)
+            if q is None:
+                q = self._pp_lazy_send_q = deque()
+            if work:
+                q.append(list(work))
+                work.clear()
+            self._pp_drain_lazy_sends(_PP_LAZY_SEND_COMMIT)
+            return
+        self._pp_drain_lazy_sends(0)
         with self.pp_comm_stream_ctx:
             for p2p_work in work:
                 p2p_work.work.wait()
@@ -885,6 +959,16 @@ class SchedulerPPMixin:
             # proxy tensors. Eager prefill remains overlapped.
             self.pp_send_done_event = self._pp_record_comm_event()
         work.clear()
+
+    def _pp_drain_lazy_sends(self: Scheduler, keep: int) -> None:
+        """Wait on the oldest deferred send lists until at most `keep` remain."""
+        q = getattr(self, "_pp_lazy_send_q", None)
+        if not q:
+            return
+        with self.pp_comm_stream_ctx:
+            while len(q) > keep:
+                for p2p_work in q.popleft():
+                    p2p_work.wait()
 
     def _pp_commit_proxy_send_work(self: Scheduler) -> None:
         self._pp_commit_comm_work(
@@ -1956,6 +2040,9 @@ class SchedulerPPMixin:
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 self._pp_wait_forward_dependencies()
+                _tr = self._pp_trace
+                if _tr is not None:
+                    _tr.gpu_start()
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_start_time",
@@ -1968,6 +2055,8 @@ class SchedulerPPMixin:
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if _tr is not None:
+                    _tr.gpu_end()
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",

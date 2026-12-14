@@ -373,6 +373,12 @@ class PrefillBootstrapQueue:
         else:
             self.scheduler.kv_checksum_computer = None
 
+    def enable_window_landing(self) -> None:
+        if self.transfer_backend != TransferBackend.MOONCAKE or self.kv_manager.deferred_bootstrap is None:
+            raise RuntimeError("native endpoint publication requires Mooncake prefill-complete")
+        if self.kv_manager.attn_tp_size != 1 or self.kv_manager.attn_cp_size != 1:
+            raise RuntimeError("native endpoint publication requires one prefill attention rank per pipeline stage")
+
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
@@ -2421,8 +2427,54 @@ class SchedulerDisaggregationPrefillMixin:
         req.time_stats.set_prefill_transfer_queue_entry_time()
         return True
 
+    def begin_eager_recompute(self: Scheduler, req: Req, *, new_room=None):
+        """Queue failure-only room revocation; transport workers own the drain.
+
+        Stage zero chooses one native room and relays it to every stage. The
+        manager publishes readiness only after all decode replicas are bound.
+        """
+        req.disagg_kv_sender.kv_mgr.quarantine_eager_recompute_sender(
+            req.disagg_kv_sender, req
+        )
+        if new_room is None:
+            import uuid
+
+            new_room = uuid.uuid4().int & ((1 << 63) - 1)
+            while new_room == req.bootstrap_room:
+                new_room = uuid.uuid4().int & ((1 << 63) - 1)
+            req.disagg_kv_sender.kv_mgr.request_eager_recompute(
+                req.bootstrap_room, new_room
+            )
+        else:
+            req.disagg_kv_sender.kv_mgr.revoke_eager_recompute(
+                req.bootstrap_room, new_room
+            )
+        return new_room
+
+    def eager_recompute_ready(self: Scheduler, req: Req, old_room, new_room):
+        """A local published proof; this never polls a socket or waits."""
+        return req.disagg_kv_sender.kv_mgr.eager_recompute_bound(
+            old_room, new_room
+        )
+
+    def _force_eager_recompute_miss(self: Scheduler, req: Req) -> None:
+        """Cap this retry's native admission match until its first fresh chunk.
+
+        Policy probes also use this cap for their cached-token count. Chunk
+        continuations keep their own computed prefix and restore the original
+        method. No healthy request carries an override or tests a retry flag.
+        """
+        def max_prefix_len(input_len):
+            if req.extend_batch_idx == 0:
+                return 0
+            del req._compute_max_prefix_len
+            return req._compute_max_prefix_len(input_len)
+
+        req._compute_max_prefix_len = max_prefix_len
+
     def requeue_failed_load(
-        self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False
+        self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False,
+        new_room=None,
     ) -> None:
         """Retry a failed external read without changing the decode handshake.
 
@@ -2432,8 +2484,21 @@ class SchedulerDisaggregationPrefillMixin:
         finds the owner directly. A stage already complete at decode keeps its
         sender's cursor and conclusion; the caller withholds its retry's sends.
         """
+        if new_room is not None and kept_at_decode:
+            raise ValueError("a fresh room cannot keep any old-room success")
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
-        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        session = self.tree_cache.session if new_room is not None else None
+        if session is not None and session.borrowed_slot(req) is not None:
+            # All old writers have drained. Discard the failed turn's slot
+            # without claim_kv_row committing that turn as a session success.
+            # Keep its session and inflight turn; allocation lends a fresh slot.
+            req.detach_kv()
+            session.release_session(req.session.session_id)
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).end_network_transfer(req)
+        else:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
         if req.output_ids:
             if req.grammar is not None:
                 req.grammar.rollback(len(req.output_ids))
@@ -2450,6 +2515,19 @@ class SchedulerDisaggregationPrefillMixin:
         req.reset_for_retract()
         req.output_ids = array("q")
         req.customized_info = None
+        if new_room is not None:
+            self._force_eager_recompute_miss(req)
+            old_sender = req.disagg_kv_sender
+            # Every stage's new sender was registered by the revoke worker
+            # before its drained marker. Constructing it here would overwrite
+            # transfer metadata that decode already sent for the fresh room.
+            req.disagg_kv_sender = old_sender.kv_mgr.eager_recompute_sender(
+                req.bootstrap_room, new_room
+            )
+            req.bootstrap_room = new_room
+            req.disagg_prefill_dp_rank = req.disagg_kv_sender.kv_mgr.attn_dp_rank
+            req.disagg_decode_prefix_len = 0
+            req.pending_bootstrap = True
         if not kept_at_decode:
             req.disagg_kv_sender.curr_idx = 0
             req.kv_sent_on_transfer_info = False

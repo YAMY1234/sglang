@@ -71,6 +71,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
+from sglang.srt.mem_cache import hicache_miss_trace
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -964,6 +965,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         host_hit_is_storage=req.host_hit_is_storage,
                     )
                     req._cache_breakdown_computed = True
+                    if hicache_miss_trace.enabled():
+                        hicache_miss_trace.emit_admission(req)
 
                 req.already_computed = seq_len
             req.is_retracted = False

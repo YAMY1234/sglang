@@ -136,6 +136,10 @@ class UnifiedTreeNode:
         # Namespace-aware hashes used only for external KV events.
         self.event_hash_value: Optional[list[str]] = None
         self.hit_count = 0
+        # Set when a non-endpoint insert created this node and
+        # SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY is on: its SWA window is not
+        # backed up to host until an endpoint insert ends on it.
+        self.swa_backup_deferred = False
         # T-LRU only (0 under other policies): tokens root -> self, and the
         # branch's high-water depth, which survives tail trimming.
         self._tlru_cached_prefix_len = 0
@@ -514,6 +518,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # The node _tlru_* lens are read only by TLRUStrategy.get_priority;
         # every other policy skips the per-insert bookkeeping entirely.
         self.tlru_bookkeeping = params.eviction_policy.lower() == "tlru"
+        self.swa_backup_endpoints_only = (
+            envs.SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY.get()
+        )
 
         # ``device`` is derived from the construction-time allocator; the
         # allocator/pool themselves are owned by the cache, not the tree.
@@ -1596,6 +1603,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.is_new_leaf = True
         else:
             state.target_node = state.node
+        if self.swa_backup_endpoints_only and state.target_node is not self.root_node:
+            if state.params.swa_endpoint:
+                state.target_node.swa_backup_deferred = False
+            elif state.is_new_leaf:
+                state.target_node.swa_backup_deferred = True
 
         # Finalize: let each component attach its data to the target node.
         # e.g. Mamba attaches mamba_value to the leaf node
@@ -1665,6 +1677,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.hit_count = child.hit_count
         new_node.external_cache_stored = child.external_cache_stored
         new_node.creation_time = child.creation_time
+        new_node.swa_backup_deferred = child.swa_backup_deferred
         if self.tlru_bookkeeping:
             # A split adds no depth to the branch: the new parent sits at
             # split_len tokens and inherits the branch's high-water mark, while

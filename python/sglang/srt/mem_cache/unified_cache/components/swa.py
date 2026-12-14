@@ -136,6 +136,11 @@ class SWAComponent(TreeComponent):
         if self.tree_core.is_host_memory_buffer_only:
             cd = node.component_data[self.component_type]
             return [node] if cd.value is not None else []
+        if node.swa_backup_deferred:
+            # SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY: no request resumes at a
+            # chunked prefill's intermediate checkpoint, so only its Full KV is
+            # backed up; the endpoint insert backs up the window ending there.
+            return []
         return self._collect_unbacked_swa_nodes_in_window(node)
 
     def _collect_unbacked_swa_nodes_in_window(

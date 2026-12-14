@@ -189,6 +189,15 @@ BOUNDED_LPM_WINDOW_SIZE = 64
 UNIBOOST_MATCH_WINDOW_SIZE = 64
 
 
+_SPF_MATCH_REFRESH_PASSES = int(os.environ.get("SGLANG_SPF_MATCH_REFRESH_PASSES", "1") or 1)
+_SPF_MATCH_HEAD = int(os.environ.get("SGLANG_SPF_MATCH_HEAD", "32") or 32)
+# SGLANG_PP_EXECUTOR_MODE (w11): ranking-refresh matches per iteration (0 = mw2 rule).
+_PP_EX_REFRESH_BUDGET = int(os.environ.get("SGLANG_PP_EX_REFRESH_BUDGET", "8") or 0)
+_SPF_MAX_WAIT_TOKENS = int(os.environ.get("SGLANG_SPF_MAX_WAIT_TOKENS", "0") or 0)
+if _SPF_MAX_WAIT_TOKENS > 0:
+    logger.info("shortest-prefill-first bounded wait: SGLANG_SPF_MAX_WAIT_TOKENS=%d", _SPF_MAX_WAIT_TOKENS)
+
+
 class CacheAwarePolicy(Enum):
     """Scheduling policies that are aware of the tree cache."""
 
@@ -595,21 +604,45 @@ class SchedulePolicy:
     def _compute_prefix_matches(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
+        if getattr(self, "_pp_replay_active", False) or getattr(
+            self, "_pp_ex_active", False
+        ):
+            return self._pp_replay_compute_prefix_matches(waiting_queue, policy)
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
-        for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
-            match_kv_cache(r, self.tree_cache, prefix_ids)
+        # Match refresh throttle (SGLANG_SPF_MATCH_REFRESH_PASSES=M > 1): the
+        # ranking match is O(context) Python per waiting request per pass. The
+        # queue head (previous order, first SGLANG_SPF_MATCH_HEAD requests) and
+        # new requests are matched every pass; the rest at most every M passes
+        # and keep their last match for ranking. Admission re-matches each
+        # request (init_next_round_input), so a stale ranking match never feeds
+        # allocation. Pass-counted, so every rank makes the same choice.
+        self._spf_match_pass = getattr(self, "_spf_match_pass", 0) + 1
+        for idx, r in enumerate(waiting_queue):
+            last = getattr(r, "_spf_last_match_pass", None)
+            if (
+                _SPF_MATCH_REFRESH_PASSES > 1
+                and last is not None
+                and idx >= _SPF_MATCH_HEAD
+                and self._spf_match_pass - last < _SPF_MATCH_REFRESH_PASSES
+            ):
+                prefix_ids = None
+            else:
+                prefix_ids = r.origin_input_ids + r.output_ids
+                match_kv_cache(r, self.tree_cache, prefix_ids)
+                r._spf_last_match_pass = self._spf_match_pass
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an
                     # entire cache page before counting a media match
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
+                if prefix_ids is None:
+                    prefix_ids = r.origin_input_ids + r.output_ids
                 candidates.append((r, prefix_ids[:threshold], threshold))
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
@@ -637,6 +670,102 @@ class SchedulePolicy:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy key
+                self.waiting_queue_radix_tree.insert(
+                    InsertParams(
+                        key=key,
+                        value=torch.empty(len(key_ids), dtype=torch.bool),
+                    )
+                )
+        return temporary_deprioritized
+
+    def pp_replay_match(self, waiting_queue: List[Req], *, fresh_only: bool) -> None:
+        """SGLANG_PP_REPLAY_SCHEDULE: the tree-mutating part of the ranking match,
+        run identically on every PP stage. fresh_only: the requests never matched
+        (at ranking time). Otherwise the periodic refresh (end of each loop
+        iteration): the queue head (SGLANG_SPF_MATCH_HEAD) every call, the rest
+        every SGLANG_SPF_MATCH_REFRESH_PASSES calls."""
+        tree_cache = self.tree_cache
+        if fresh_only:
+            cur = getattr(self, "_pp_replay_pass", 0)
+            for r in waiting_queue:
+                if getattr(r, "_spf_last_match_pass", None) is None:
+                    match_kv_cache(r, tree_cache, r.origin_input_ids + r.output_ids)
+                    r._spf_last_match_pass = cur
+            return
+        cur = self._pp_replay_pass = getattr(self, "_pp_replay_pass", 0) + 1
+        budget = _PP_EX_REFRESH_BUDGET if getattr(self, "_pp_ex_active", False) else 0
+        if budget > 0:
+            # Executor mode (w11): at most `budget` matches per iteration, plus
+            # every never-matched request. Others by staleness (oldest pass
+            # first), queue order on ties: a pure function of the queue and
+            # the pass counters, so every stage picks the same requests.
+            new = [r for r in waiting_queue if getattr(r, "_spf_last_match_pass", None) is None]
+            old = [
+                (r._spf_last_match_pass, i, r)
+                for i, r in enumerate(waiting_queue)
+                if getattr(r, "_spf_last_match_pass", None) is not None
+                and cur - r._spf_last_match_pass >= 1
+            ]
+            old.sort(key=lambda x: (x[0], x[1]))
+            for r in new + [x[2] for x in old[: max(0, budget - len(new))]]:
+                match_kv_cache(r, tree_cache, r.origin_input_ids + r.output_ids)
+                r._spf_last_match_pass = cur
+            return
+        for idx, r in enumerate(waiting_queue):
+            last = getattr(r, "_spf_last_match_pass", None)
+            if (
+                _SPF_MATCH_REFRESH_PASSES > 1
+                and last is not None
+                and idx >= _SPF_MATCH_HEAD
+                and cur - last < _SPF_MATCH_REFRESH_PASSES
+            ):
+                continue
+            match_kv_cache(r, tree_cache, r.origin_input_ids + r.output_ids)
+            r._spf_last_match_pass = cur
+
+    def _pp_replay_compute_prefix_matches(
+        self, waiting_queue: List[Req], policy: CacheAwarePolicy
+    ) -> Set[int]:
+        """_compute_prefix_matches under SGLANG_PP_REPLAY_SCHEDULE (first PP stage):
+        match only the never-matched requests; the others keep the match of the
+        last end-of-iteration refresh. Same in-batch prefix dedupe."""
+        temporary_deprioritized: Set[int] = set()
+        self.waiting_queue_radix_tree.reset()
+        if not getattr(self, "_pp_ex_active", False):
+            # Executor mode (w11): new arrivals are matched post-launch instead.
+            self.pp_replay_match(waiting_queue, fresh_only=True)
+        candidates = []
+        for r in waiting_queue:
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                if is_mm_page_proof_namespace(r.cache_salt):
+                    threshold = ceil_align(threshold, self.tree_cache.page_size)
+                key_ids = (r.origin_input_ids[:threshold] + r.output_ids[:threshold])[
+                    :threshold
+                ]
+                candidates.append((r, key_ids, threshold))
+
+        if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            candidates.sort(key=lambda c: self._shortest_prefill_work(c[0]))
+        elif policy == CacheAwarePolicy.UNIBOOST:
+            candidates.sort(
+                key=lambda c: self._uniboost_phi(
+                    c[0], self._shortest_prefill_work(c[0])
+                )
+            )
+
+        for r, key_ids, threshold in candidates:
+            key = RadixKey.from_req(r, key_ids)
+            match_result = self.waiting_queue_radix_tree.match_prefix(
+                MatchPrefixParams(key=key)
+            )
+            if envs.SGLANG_RADIX_FORCE_MISS.get():
+                match_result = zero_match_result(
+                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
+                )
+            if match_result.device_prefix_len >= threshold:
+                temporary_deprioritized.add(r.rid)
+            else:
                 self.waiting_queue_radix_tree.insert(
                     InsertParams(
                         key=key,
@@ -673,6 +802,13 @@ class SchedulePolicy:
         # Aging lowers the rank by the prefill work done while the request
         # waited, bounding its wait to about work / factor processed tokens.
         waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
+        # Bounded wait (TRT-LLM TRTLLM_SCHED_SPF_MAX_WAIT_PASSES analogue): a
+        # request that has waited while SGLANG_SPF_MAX_WAIT_TOKENS prefill tokens
+        # were processed ranks ahead of every non-aged request; aged requests go
+        # by arrival (the sort key breaks ties on arrival time). Counted in
+        # processed tokens so every rank agrees on the order.
+        if _SPF_MAX_WAIT_TOKENS > 0 and waited_tokens >= _SPF_MAX_WAIT_TOKENS:
+            return -math.inf
         return work - self.shortest_prefill_aging_factor * waited_tokens
 
     def _sort_by_shortest_prefill(

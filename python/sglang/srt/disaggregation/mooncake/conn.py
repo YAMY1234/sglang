@@ -7,6 +7,7 @@ import os
 import struct
 import threading
 import time
+import zlib
 from collections import defaultdict
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -122,6 +123,108 @@ FAILED_SESSION_RECOVERIES = Counter(
 )
 
 
+# Per transfer-worker-thread state: staged-send timings for _TransferWorkerStats
+# and the consecutive-defer count for SGLANG_DISAGG_STAGING_DEFER_WAIT_PER_PASS.
+_XFER_TLS = threading.local()
+
+
+def _xfer_tls_add(name: str, value: float) -> None:
+    setattr(_XFER_TLS, name, getattr(_XFER_TLS, name, 0.0) + value)
+
+
+def _xfer_tls_take(name: str) -> float:
+    value = getattr(_XFER_TLS, name, 0.0)
+    setattr(_XFER_TLS, name, 0.0)
+    return value
+
+
+class _TransferWorkerStats:
+    """Per-worker counters for SGLANG_DISAGG_TRANSFER_STATS_INTERVAL logs."""
+
+    def __init__(self, worker_index: int):
+        self.worker_index = worker_index
+        self.last = time.perf_counter()
+        self._reset()
+
+    def _reset(self):
+        self.chunks = 0
+        self.pages = 0
+        self.deferred = 0
+        self.idle = 0.0
+        self.wait_fwd = 0.0
+        self.send_s = 0.0
+        self.defer_s = 0.0
+
+    def maybe_log(self, interval: float, qlen: int, detail: bool = False) -> None:
+        now = time.perf_counter()
+        span = now - self.last
+        if span < interval:
+            return
+        if detail:
+            self._log_detail(span)
+        logger.info(
+            "[XferStats] worker=%d span=%.0fs chunks=%d pages=%d deferred=%d "
+            "(alloc=%d wm=%d) send=%.1fs (gather=%.1fs rdma=%.1fs direct=%.1fs %.2fGB) "
+            "defer=%.1fs wait_fwd=%.1fs idle=%.1fs qlen=%d",
+            self.worker_index,
+            span,
+            self.chunks,
+            self.pages,
+            self.deferred,
+            _xfer_tls_take("defer_alloc"),
+            _xfer_tls_take("defer_wm"),
+            self.send_s,
+            _xfer_tls_take("gather_s"),
+            _xfer_tls_take("rdma_s"),
+            _xfer_tls_take("direct_s"),
+            _xfer_tls_take("bytes") / 1e9,
+            self.defer_s,
+            self.wait_fwd,
+            self.idle,
+            qlen,
+        )
+        self.last = now
+        self._reset()
+
+    def _log_detail(self, span: float) -> None:
+        """[XferStats+]: where send= went (SGLANG_DISAGG_TRANSFER_STATS_DETAIL).
+        kv = page sends (plan = kv minus the timed direct copy), state per type
+        and path, aux, conclude; rest = send minus all of them."""
+        d = {
+            k[2:]: v
+            for k, v in vars(_XFER_TLS).items()
+            if k.startswith("d_") and isinstance(v, float)
+        }
+        for k in d:
+            setattr(_XFER_TLS, "d_" + k, 0.0)
+        kv, extra = d.pop("kv", 0.0), d.pop("extra", 0.0)
+        aux, conclude = d.pop("aux", 0.0), d.pop("conclude", 0.0)
+        last = int(d.pop("n_last", 0.0))
+        states = " ".join(f"{k}={v:.2f}s" for k, v in sorted(d.items()) if v)
+        logger.info(
+            "[XferStats+] worker=%d span=%.0fs send=%.1fs kv=%.1fs (plan=%.1fs) "
+            "extra=%.1fs [%s] aux=%.1fs conclude=%.1fs rest=%.1fs last_sends=%d",
+            self.worker_index,
+            span,
+            self.send_s,
+            kv,
+            max(0.0, kv - getattr(_XFER_TLS, "direct_s", 0.0)),
+            extra,
+            states,
+            aux,
+            conclude,
+            self.send_s - kv - extra - aux - conclude,
+            last,
+        )
+
+
+def _xfer_timed(name: str, t0: float) -> float:
+    """Add perf_counter() - t0 to the per-thread detail timer ``name``; returns now."""
+    now = time.perf_counter()
+    _xfer_tls_add("d_" + name, now - t0)
+    return now
+
+
 @dataclasses.dataclass
 class FailedSessionProbe:
     """Probe schedule of one blacklisted session, in time.monotonic()."""
@@ -216,6 +319,13 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    # Decode's KV pool FABRIC handles for direct store; empty when not exported.
+    direct_store_payload: bytes = b""
+    # Decode staging-slot layout for direct store: slot ids ([all K, all V]),
+    # buffer base per slot and bytes per token per slot.
+    dst_slot_layer_ids: List[int] = dataclasses.field(default_factory=list)
+    dst_slot_ptrs: List[int] = dataclasses.field(default_factory=list)
+    dst_slot_token_bytes: List[int] = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -275,6 +385,22 @@ class KVArgsRegisterInfo:
                 else None
             ),
             dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+            direct_store_payload=bytes(msg[24]) if len(msg) > 24 else b"",
+            dst_slot_layer_ids=(
+                list(struct.unpack(f"{len(msg[19]) // 8}Q", msg[19]))
+                if len(msg) > 19 and msg[19]
+                else []
+            ),
+            dst_slot_ptrs=(
+                list(struct.unpack(f"{len(msg[25]) // 8}Q", msg[25]))
+                if len(msg) > 25 and msg[25]
+                else []
+            ),
+            dst_slot_token_bytes=(
+                list(struct.unpack(f"{len(msg[26]) // 8}Q", msg[26]))
+                if len(msg) > 26 and msg[26]
+                else []
+            ),
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -405,6 +531,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peers: Dict[str, PeerBuffers] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_direct_store = envs.SGLANG_DISAGG_DIRECT_STORE.get()
+        self.enable_direct_store_state = (
+            self.enable_direct_store and envs.SGLANG_DISAGG_DIRECT_STORE_STATE.get()
+        )
+        self._xfer_detail = (
+            envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get() > 0
+            and envs.SGLANG_DISAGG_TRANSFER_STATS_DETAIL.get()
+        )
+        self._direct_store_writer = None
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -484,6 +619,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_buffers(len(self.transfer_queues))
+            if self.enable_direct_store:
+                from sglang.srt.disaggregation.common.direct_store import (
+                    DirectStoreWriter,
+                )
+
+                self._direct_store_writer = DirectStoreWriter(
+                    self.kv_args.gpu_id, envs.SGLANG_DISAGG_DIRECT_STORE_CTAS.get()
+                )
             for i, (queue, executor) in enumerate(
                 zip(self.transfer_queues, self.executors)
             ):
@@ -572,6 +715,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         here; only mooncake-side registrations / sockets are released.
         """
         self._stopped = True
+        if getattr(self, "_eager_recompute_enabled", False):
+            self._wake_eager_recompute_worker()
 
         # Stop the failed-session probe loop (PREFILL role) if running.
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
@@ -740,11 +885,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "reduce chunked_prefill_size."
                 )
                 return (-1, False)
+            _xfer_tls_add("defer_alloc" if c_offset < 0 else "defer_wm", 1)
             # Not ready yet: wait (bounded) for a watermark advance, then
             # re-enqueue to retry. A plain block-until-ready would head-of-line
-            # block other rooms on this single worker thread.
-            with self._staging_ctx.watermark_cv:
-                self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+            # block other rooms on this single worker thread. Per pass: wait
+            # only once every queued chunk has been tried without progress,
+            # so a ready chunk is not delayed by a wait per deferred chunk.
+            no_progress = getattr(_XFER_TLS, "no_progress", 0)
+            if (
+                not envs.SGLANG_DISAGG_STAGING_DEFER_WAIT_PER_PASS.get()
+                or no_progress >= len(queue._buf)
+            ):
+                with self._staging_ctx.watermark_cv:
+                    self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+                no_progress = 0
+            else:
+                no_progress += 1
+            _XFER_TLS.no_progress = no_progress
             queue.put(kv_chunk)
             return (-1, True)
 
@@ -775,7 +932,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return (ret, False)
 
-    def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
+    def _prefetch_staging_reqs(
+        self,
+        room: int,
+        upto_tokens: Optional[int] = None,
+        sockets: Optional[dict] = None,
+    ):
         if not self.enable_staging or self.kv_buffer_tensors is None:
             return
 
@@ -785,6 +947,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.decode_kv_args_table.get(tinfo.mooncake_session_id) is not None
             and self.decode_kv_args_table[tinfo.mooncake_session_id].dst_attn_tp_size
             != self.attn_tp_size
+            # A decode without a staging ring (e.g. direct store) has no
+            # STAGING_REQ handler.
+            and self.decode_kv_args_table[tinfo.mooncake_session_id].staging_total_size
+            > 0
             for tinfo in room_infos.values()
         )
         if not needs_staging:
@@ -800,10 +966,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.kv_buffer_tensors,
             get_schedule().chunked_prefill_size,
             self._staging_ctx.prefetch_requested,
-            self._staging_ctx.prefetch_sockets,
+            self._staging_ctx.prefetch_sockets if sockets is None else sockets,
             requester_pp_rank=self.pp_rank,
             upto_tokens=upto_tokens,
         )
+
+    def _prefetch_staging_on_transfer_info(self, room: int) -> None:
+        """Bootstrap thread: request staging once decode's transfer info is in.
+
+        The scheduler sends STAGING_REQ before a forward, which finds decode's
+        transfer info only when decode allocated early. Under prefill_complete
+        decode allocates after prefill finished, so no request would ever ask
+        for staging and every staged chunk would wait for an offset that never
+        comes. Requests already sent are skipped (prefetch_requested), and this
+        thread keeps its own sockets: zmq sockets are not thread safe.
+        """
+        if not (self.defer_decode_allocation and self.enable_staging):
+            return
+        sockets = getattr(self, "_transfer_info_staging_sockets", None)
+        if sockets is None:
+            sockets = self._transfer_info_staging_sockets = {}
+        try:
+            self._prefetch_staging_reqs(room, sockets=sockets)
+        except Exception:
+            logger.exception("STAGING_REQ on transfer info failed for room %s", room)
 
     def send_kvcache_staged(
         self,
@@ -897,6 +1083,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gather_all_layers_to_staging,
         )
 
+        timed = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get() > 0
+        if timed:
+            t_gather = time.perf_counter()
         gather_all_layers_to_staging(
             k_buffers,
             v_buffers,
@@ -909,6 +1098,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
             ),
         )
+        if timed:
+            t_rdma = time.perf_counter()
+            _xfer_tls_add("gather_s", t_rdma - t_gather)
 
         # dst_staging_ptr points inside the peer's single staging ring.
         dst_staging_base = self.decode_kv_args_table[
@@ -936,6 +1128,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ],
         )
+        if timed:
+            _xfer_tls_add("rdma_s", time.perf_counter() - t_rdma)
+            _xfer_tls_add("bytes", local_bytes)
         if ret != 0:
             raise RuntimeError(
                 f"[Staging] Bulk RDMA transfer failed with ret={ret}. "
@@ -1235,6 +1430,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # A DFLASH draft KV ring has no draft KV entries to reslice: it
             # sends its replicated window rows as a DRAFT_RING state instead.
             and StateType.DRAFT_RING not in self.kv_args.state_types
+            and self.kv_args.num_draft_entries > 0
         ):
             # Appended draft MHA KV uses physical TP shards, while target MLA
             # KV is replicated. The draft transfer cannot reslice those shards.
@@ -1298,6 +1494,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
+                continue
+            if (
+                st == StateType.SWA
+                and not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and self.attn_tp_size != registration_info.dst_attn_tp_size
+            ):
+                # Heterogeneous TP uses per-peer strides, not equal page lengths.
+                try:
+                    self._get_mha_head_slice_blocks(
+                        src_ptrs=self.kv_args.state_data_ptrs[i],
+                        src_item_lens=self.kv_args.state_item_lens[i],
+                        dst_ptrs=dst_data_ptrs,
+                        dst_item_lens=dst_item_lens,
+                        src_page_indices=np.empty(0, dtype=np.int32),
+                        dst_page_indices=np.empty(0, dtype=np.int32),
+                        dst_attn_tp_size=registration_info.dst_attn_tp_size,
+                        dst_tp_rank=registration_info.dst_tp_rank,
+                        src_layer_ids=(
+                            self.kv_args.state_layer_ids[i]
+                            if i < len(self.kv_args.state_layer_ids)
+                            else []
+                        ),
+                        dst_layer_ids=(
+                            registration_info.dst_state_layer_ids[i]
+                            if i < len(registration_info.dst_state_layer_ids)
+                            else []
+                        ),
+                        total_kv_heads=self._state_total_kv_heads(i),
+                    )
+                except (RuntimeError, ValueError) as error:
+                    return False, f"SWA head-slice layout mismatch: {error}"
                 continue
             try:
                 mismatch = self._state_stride_mismatch(
@@ -2198,6 +2426,210 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         ]
 
+    def send_kvcache_direct(
+        self,
+        mooncake_session_id: str,
+        prefill_kv_indices: npt.NDArray[np.int32],
+        dst_kv_indices: npt.NDArray[np.int32],
+        info: KVArgsRegisterInfo,
+    ) -> Optional[int]:
+        """Direct store: copy this chunk's head slice of every staging slot
+        straight into decode's KV pages through the fabric mapping (the bytes
+        staging gather + decode scatter would land). Returns None when direct
+        store does not apply (the caller takes the existing path), else 0 / -1.
+        """
+        from sglang.srt.disaggregation.common.direct_store import build_page_plan
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        slots = self.kv_buffer_tensors
+        if not slots or not info.dst_slot_ptrs or not info.direct_store_payload:
+            return None
+        writer = self._direct_store_writer
+        key = f"{mooncake_session_id}#{zlib.crc32(info.direct_store_payload)}"
+        pool = writer.peer(key, info.direct_store_payload)
+        if pool is None:
+            return None
+        src_bufs = list(slots["k_buffers"]) + list(slots["v_buffers"])
+        page_size = slots["page_size"]
+        num_layers = len(slots["k_buffers"])
+        if len(info.dst_slot_token_bytes) != len(info.dst_slot_ptrs):
+            return None
+        if self.pp_size > 1:
+            src_slot_ids = slots.get("slot_layer_ids") or self.kv_args.kv_layer_ids
+            dst_slot_ids = info.dst_slot_layer_ids or info.dst_kv_layer_ids
+            try:
+                pairs = build_transfer_entry_pairs(
+                    src_slot_ids, dst_slot_ids, num_layers * 2, len(dst_slot_ids)
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning_once(f"[direct-store] slot pairing failed ({e})")
+                return None
+        else:
+            if len(info.dst_slot_ptrs) != len(src_bufs):
+                return None
+            pairs = [(i, i) for i in range(len(src_bufs))]
+        if any(d >= len(info.dst_slot_ptrs) for _, d in pairs):
+            return None
+        total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        dst_tp = info.dst_attn_tp_size
+        local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+        src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
+            self.attn_tp_size, dst_tp, local_tp_rank, info.dst_tp_rank, total_kv_heads
+        )
+        plan = build_page_plan(
+            src_ptrs=[t.data_ptr() for t in src_bufs],
+            src_item_lens=[
+                page_size * t.stride(0) * t.element_size() for t in src_bufs
+            ],
+            dst_ptrs=info.dst_slot_ptrs,
+            dst_item_lens=[page_size * b for b in info.dst_slot_token_bytes],
+            entry_pairs=pairs,
+            prefill_pages=prefill_kv_indices,
+            decode_pages=dst_kv_indices,
+            page_size=page_size,
+            src_heads_per_rank=src_bufs[0].stride(0) // src_bufs[0].shape[-1],
+            dst_heads_per_rank=max(1, total_kv_heads // dst_tp),
+            src_head_start=src_head_start,
+            dst_head_start=dst_head_start,
+            num_heads=num_heads,
+        )
+        if plan is None:
+            logger.warning_once(
+                "[direct-store] KV slot layout not page-plannable; existing path used"
+            )
+            return None
+        timed = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get() > 0
+        t0 = time.perf_counter() if timed else 0.0
+        try:
+            ok = writer.store(pool, plan)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[direct-store] copy to {mooncake_session_id} failed: {e}")
+            return -1
+        if not ok:
+            logger.warning_once(
+                "[direct-store] a page is outside the mapped pool or misaligned; "
+                "existing path used"
+            )
+            return None
+        if timed:
+            _xfer_tls_add("direct_s", time.perf_counter() - t0)
+            _xfer_tls_add("bytes", plan.total_bytes())
+        return 0
+
+    def send_state_direct(
+        self,
+        mooncake_session_id: str,
+        info: KVArgsRegisterInfo,
+        state_index: int,
+        prefill_pages: Sequence[int],
+        dst_pages: Sequence[int],
+        src_item_lens: Sequence[int],
+        dst_item_lens: Sequence[int],
+        src_layer_ids: Optional[List[int]],
+        dst_layer_ids: Optional[List[int]],
+        total_kv_heads: Optional[int],
+    ) -> Optional[int]:
+        """SGLANG_DISAGG_DIRECT_STORE_STATE: one head-sliced paged state entry
+        (SWA window tail) copied through decode's mapped pool with the
+        direct-store kernel: the bytes ``_send_swa_state_slice`` writes with one
+        transfer-engine descriptor per token per layer. None when it does not
+        apply (the caller takes that path), else 0 / -1."""
+        from sglang.srt.disaggregation.common.direct_store import build_page_plan
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        writer = self._direct_store_writer
+        if (
+            writer is None
+            or not info.direct_store_payload
+            or self.kv_args.swa_kv_cache_layout != "nhd"
+            or state_index >= len(self.kv_args.state_data_ptrs or [])
+            or state_index >= len(info.dst_state_data_ptrs)
+        ):
+            return None
+        src_ptrs = list(self.kv_args.state_data_ptrs[state_index])
+        dst_ptrs = list(info.dst_state_data_ptrs[state_index])
+        if (
+            not src_ptrs
+            or len(src_item_lens) != len(src_ptrs)
+            or len(dst_item_lens) != len(dst_ptrs)
+        ):
+            return None
+        key = f"{mooncake_session_id}#{zlib.crc32(info.direct_store_payload)}"
+        pool = writer.peer(key, info.direct_store_payload)
+        if pool is None:
+            return None
+        if self.pp_size > 1 and not (src_layer_ids and dst_layer_ids):
+            return None
+        try:
+            if src_layer_ids or dst_layer_ids:
+                pairs = build_transfer_entry_pairs(
+                    src_layer_ids or [],
+                    dst_layer_ids or [],
+                    len(src_ptrs),
+                    len(dst_ptrs),
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+            else:
+                src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                    list(range(len(src_ptrs))), list(range(len(dst_ptrs)))
+                )
+                pairs = list(zip(src_k + src_v, dst_k + dst_v, strict=True))
+        except Exception as e:  # noqa: BLE001 - the slice path reports it
+            logger.warning_once(f"[direct-store] state entry pairing failed ({e})")
+            return None
+        if total_kv_heads is None:
+            total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        dst_tp = info.dst_attn_tp_size
+        src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
+            self.attn_tp_size,
+            dst_tp,
+            self.kv_args.engine_rank,
+            info.dst_tp_rank,
+            total_kv_heads,
+        )
+        plan = build_page_plan(
+            src_ptrs=src_ptrs,
+            src_item_lens=src_item_lens,
+            dst_ptrs=dst_ptrs,
+            dst_item_lens=dst_item_lens,
+            entry_pairs=pairs,
+            prefill_pages=np.asarray(prefill_pages, dtype=np.int64),
+            decode_pages=np.asarray(dst_pages, dtype=np.int64),
+            page_size=self.kv_args.page_size,
+            src_heads_per_rank=max(1, total_kv_heads // self.attn_tp_size),
+            dst_heads_per_rank=max(1, total_kv_heads // dst_tp),
+            src_head_start=src_head_start,
+            dst_head_start=dst_head_start,
+            num_heads=num_heads,
+        )
+        if plan is None:
+            logger.warning_once(
+                "[direct-store] state layout not page-plannable; existing path used"
+            )
+            return None
+        try:
+            ok = writer.store(pool, plan)
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                f"[direct-store] state copy to {mooncake_session_id} failed: {e}"
+            )
+            return -1
+        if not ok:
+            # Decode did not export its state pool (flag off there, or not
+            # FABRIC memory): nothing moved, the slice path sends it.
+            logger.warning_once(
+                "[direct-store] decode state pages are outside its exported pool; "
+                "state keeps the existing path"
+            )
+            return None
+        return 0
+
     def send_kvcache_slice(
         self,
         mooncake_session_id: str,
@@ -2950,6 +3382,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     if not src_indices:
                         continue
+                detail = getattr(self, "_xfer_detail", False)
+                t_st = time.perf_counter() if detail else 0.0
+                if slice_kv_heads and getattr(
+                    self, "enable_direct_store_state", False
+                ):
+                    direct_rc = self.send_state_direct(
+                        req.mooncake_session_id,
+                        target_rank_registration_info,
+                        i,
+                        src_indices,
+                        dst_indices_local,
+                        src_item_lens,
+                        dst_item_lens,
+                        src_state_layer_ids,
+                        dst_state_layer_ids,
+                        self._state_total_kv_heads(i),
+                    )
+                    if direct_rc is not None:
+                        rc = direct_rc or rc
+                        if detail:
+                            _xfer_timed(f"{st.value}_direct", t_st)
+                        continue
                 if slice_kv_heads:
                     rc = (
                         self._send_swa_state_slice(
@@ -2965,9 +3419,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             executor=executor,
                             src_keys=src_keys,
                             dst_keys=dst_keys,
+                            src_layer_ids=src_state_layer_ids,
+                            dst_layer_ids=dst_state_layer_ids,
+                            total_kv_heads=self._state_total_kv_heads(i),
                         )
                         or rc
                     )
+                    if detail:
+                        _xfer_timed(f"{st.value}_slice", t_st)
                     continue
                 rc = (
                     self._send_kvcache_generic(
@@ -2995,6 +3454,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     or rc
                 )
+                if detail:
+                    _xfer_timed(f"{st.value}_generic", t_st)
                 if self.request_status.get(req.room, KVPoll.Failed) == KVPoll.Failed:
                     return rc
             elif st in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
@@ -3264,6 +3725,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return self._transfer_copies(req.mooncake_session_id, copies)
 
+    def _state_total_kv_heads(self, index: int) -> Optional[int]:
+        """KV heads a state entry is sliced by under another attention TP size:
+        the draft's for a DFLASH draft window, else None (the target's)."""
+        if index == self.kv_args.draft_window_state_index:
+            return self.kv_args.draft_window_total_kv_heads
+        return None
+
     def _send_swa_state_slice(
         self,
         req: TransferInfo,
@@ -3276,6 +3744,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         executor: concurrent.futures.ThreadPoolExecutor,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
+        total_kv_heads: Optional[int] = None,
     ) -> int:
         # Zero pointers make the helper's addresses offsets into each entry.
         blocks = self._get_mha_head_slice_blocks(
@@ -3287,19 +3758,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_page_indices=np.asarray(dst_swa_page_indices),
             dst_attn_tp_size=dst_attn_tp_size,
             dst_tp_rank=dst_tp_rank,
+            src_layer_ids=src_layer_ids,
+            dst_layer_ids=dst_layer_ids,
+            total_kv_heads=total_kv_heads,
         )
         logger.warning_once(
             "Using SWA state head-slice transfer for different attention TP sizes: "
             f"prefill={self.attn_tp_size}, decode={dst_attn_tp_size}."
         )
-        # Head-slice blocks follow the K-then-V entry order.
-        src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
-            list(range(len(src_keys))),
-            list(range(len(dst_keys))),
-        )
+        # Head-slice blocks follow the helper's entry order: layer-id pairs
+        # when given (PP stages), else the K-then-V order.
+        if src_layer_ids or dst_layer_ids:
+            from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
+            pairs = build_transfer_entry_pairs(
+                src_layer_ids or [],
+                dst_layer_ids or [],
+                len(src_keys),
+                len(dst_keys),
+                allow_positional_fallback=self.pp_size == 1,
+            )
+            src_order = [i for i, _ in pairs]
+            dst_order = [j for _, j in pairs]
+        else:
+            src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                list(range(len(src_keys))),
+                list(range(len(dst_keys))),
+            )
+            src_order, dst_order = src_k + src_v, dst_k + dst_v
         futures = []
         for src_entry, dst_entry, (src_offsets, dst_offsets, length) in zip(
-            src_k + src_v, dst_k + dst_v, blocks, strict=True
+            src_order, dst_order, blocks, strict=True
         ):
             ranges = np.empty((src_offsets.size, 3), dtype=np.uint64)
             ranges[:, 0] = src_offsets
@@ -3327,7 +3816,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
-        if self.enable_deferred_decode_kv_release:
+        if self.enable_deferred_decode_kv_release or getattr(self, "_eager_recompute_enabled", False):
             self.poison_deferred_ack_room(room)
 
     def transfer_worker(
@@ -3345,10 +3834,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dp_rank=self.attn_dp_rank,
             )
 
+        stats_interval = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get()
+        stats = _TransferWorkerStats(worker_index) if stats_interval > 0 else None
+        detail = stats is not None and getattr(self, "_xfer_detail", False)
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
             try:
+                if stats is not None:
+                    stats.maybe_log(stats_interval, len(queue._buf), detail)
+                    t_get = time.perf_counter()
                 kv_chunk = queue.get()
+                if stats is not None:
+                    t_got = time.perf_counter()
+                    stats.idle += t_got - t_get
                 # teardown() pushes a None sentinel to unblock get() and stop
                 # the worker: FastQueue.get() blocks indefinitely, so checking
                 # _stopped alone can never wake a parked worker during a role switch.
@@ -3386,6 +3884,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                if stats is not None:
+                    t_ready = time.perf_counter()
+                    stats.wait_fwd += t_ready - t_got
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
@@ -3450,6 +3951,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                                 break
 
+                        if req.mooncake_session_id in kv_chunk.destination_results:
+                            if kv_chunk.is_last_chunk:
+                                polls.append(
+                                    kv_chunk.destination_results[
+                                        req.mooncake_session_id
+                                    ]
+                                )
+                                dst_ranks_infos.append((req.endpoint, req.dst_port))
+                            continue
+
                         target_rank_registration_info: KVArgsRegisterInfo = (
                             self.decode_kv_args_table[req.mooncake_session_id]
                         )
@@ -3506,6 +4017,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        t_ph = time.perf_counter() if detail else 0.0
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3592,6 +4104,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ),
                             )
                         elif (
+                            self._direct_store_writer is not None
+                            and target_rank_registration_info.staging_total_size == 0
+                            and (
+                                direct_ret := self.send_kvcache_direct(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices,
+                                    chunked_dst_kv_indice,
+                                    target_rank_registration_info,
+                                )
+                            )
+                            is not None
+                        ):
+                            ret = direct_ret
+                        elif (
                             self.enable_staging
                             and staging_strategy is not None
                             and (
@@ -3624,6 +4150,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 executor,
                                 target_rank_registration_info.dst_kv_layer_ids,
                             )
+                        if detail:
+                            t_ph = _xfer_timed("kv", t_ph)
                         if ret != 0:
                             with self.session_lock:
                                 self.session_failures[req.mooncake_session_id] += 1
@@ -3661,6 +4189,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     executor,
                                     target_rank_registration_info,
                                 )
+                                if detail:
+                                    t_ph = _xfer_timed("extra", t_ph)
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
                                 if state_rc != 0:
@@ -3702,6 +4232,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 if is_request_peer
                                 else 0
                             )
+                            if detail:
+                                t_ph = _xfer_timed("aux", t_ph)
+                                _xfer_tls_add("d_n_last", 1.0)
                             if ret != 0:
                                 with self.session_lock:
                                     self.session_failures[req.mooncake_session_id] += 1
@@ -3714,10 +4247,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 self._poison_unsettled_send(req.room)
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
+                            kv_chunk.destination_results[req.mooncake_session_id] = (
+                                ret == 0
+                            )
 
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
+                                if detail:
+                                    t_ph = time.perf_counter()
                                 self.conclude_transfer(
                                     bootstrap_room=req.room,
                                     status=status,
@@ -3728,6 +4266,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         else f"Failed to send aux data of {req.room}"
                                     ),
                                 )
+                                if detail:
+                                    _xfer_timed("conclude", t_ph)
+                        else:
+                            kv_chunk.destination_results[req.mooncake_session_id] = True
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
@@ -3748,8 +4290,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         thread_finish_flag=True,
                     )
 
+                if stats is not None:
+                    elapsed = time.perf_counter() - t_ready
+                    if staging_deferred:
+                        stats.deferred += 1
+                        stats.defer_s += elapsed
+                    else:
+                        stats.chunks += 1
+                        stats.pages += len(kv_chunk.prefill_kv_indices)
+                        stats.send_s += elapsed
+
                 if staging_deferred:
                     continue
+                _XFER_TLS.no_progress = 0
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
@@ -3798,10 +4351,385 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
 
+    def enable_eager_recompute(self) -> None:
+        """Startup only; native healthy request methods and frames are unchanged."""
+        from collections import deque
+
+        if getattr(self, "_eager_recompute_enabled", False):
+            return
+        self._eager_recompute_enabled = True
+        self._eager_recompute_tasks = deque()
+        self._eager_recompute_wakeup = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self._eager_recompute_sends = {}
+        self._eager_recompute_receives = {}
+        worker = threading.Thread(target=self._eager_recompute_worker, daemon=True)
+        worker.start()
+        self._worker_threads.append(worker)
+
+    def submit_eager_recompute_work(self, callback, *args) -> None:
+        # CPython deque.append does not acquire a contended Python mutex or
+        # wait for the worker. No socket or device operation runs here.
+        self._eager_recompute_tasks.append((callback, args))
+        self._wake_eager_recompute_worker()
+
+    def _wake_eager_recompute_worker(self) -> None:
+        try:
+            os.write(self._eager_recompute_wakeup[1], b"1")
+        except BlockingIOError:
+            pass  # An unread wakeup already guarantees a worker pass.
+
+    def _eager_recompute_worker(self) -> None:
+        import select
+
+        bind_thread_to_device(self.kv_args.gpu_id)
+        while not self._stopped:
+            active = any(not record.get("bound") and not record.get("error") for record in list(self._eager_recompute_sends.values())) or any(not record.get("finished") and not record.get("error") for record in list(self._eager_recompute_receives.values()))
+            # No periodic wakeup or CPU work when no request has failed.
+            if not self._eager_recompute_tasks:
+                select.select([self._eager_recompute_wakeup[0]], [], [], 0.002 if active else None)
+            try:
+                os.read(self._eager_recompute_wakeup[0], 4096)
+            except BlockingIOError:
+                pass
+            while self._eager_recompute_tasks:
+                callback, args = self._eager_recompute_tasks.popleft()
+                try:
+                    callback(*args)
+                except Exception as exc:
+                    logger.exception("Eager recompute control failed; room remains quarantined")
+                    # Callbacks publish success last. An exception never
+                    # produces a drain or bound proof, and has no expiry path.
+                    for arg in args:
+                        if isinstance(arg, dict) and "new_room" in arg:
+                            arg.setdefault("error", str(exc))
+                            break
+                    else:
+                        room = args[0] if args and isinstance(args[0], int) else getattr(args[0], "bootstrap_room", None) if args else None
+                        record = self._eager_recompute_sends.get(room) or self._eager_recompute_receives.get(room)
+                        if record is not None:
+                            record.setdefault("error", str(exc))
+            for room, record in list(self._eager_recompute_sends.items()):
+                try:
+                    self._eager_advance_sender(room, record)
+                except Exception as exc:
+                    record.setdefault("error", str(exc))
+                    logger.exception("Eager sender remains quarantined for room %s", room)
+            for room, record in list(self._eager_recompute_receives.items()):
+                if record.get("begun") and not record.get("ready") and not record.get("error"):
+                    try:
+                        self._eager_advance_receiver(room, record)
+                    except Exception as exc:
+                        record.setdefault("error", str(exc))
+                        logger.exception("Eager receiver remains quarantined for room %s", room)
+
+        for fd in self._eager_recompute_wakeup:
+            os.close(fd)
+
+    def request_eager_recompute(self, old_room: int, new_room: int) -> bool:
+        if not getattr(self, "_eager_recompute_enabled", False):
+            return False
+        record = self._eager_recompute_sends.setdefault(old_room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute generations")
+        if not record.get("requested"):
+            record["requested"] = True
+            self._wake_eager_recompute_worker()
+        return True
+
+    def quarantine_eager_recompute_sender(self, sender, req) -> None:
+        # Called at the failure boundary, before asynchronous revocation can
+        # remove the room or a cached Success can release this source request.
+        sender._eager_recompute_request = req
+        poll = sender._poll_eager_revoked
+        sender.poll = poll
+        sender.poll_pp_consensus = poll
+        sender.poll_pp_release = poll
+        sender._poll_with_status = poll
+        sender.clear = sender._clear_eager_revoked
+
+    def revoke_eager_recompute(self, old_room: int, new_room: int) -> None:
+        self.submit_eager_recompute_work(self._eager_revoke_room, old_room, new_room)
+
+    def eager_recompute_bound(self, old_room: int, new_room: int) -> bool:
+        record = self._eager_recompute_sends.get(old_room)
+        return bool(record and record["new_room"] == new_room and record.get("bound"))
+
+    def eager_recompute_sender(self, old_room: int, new_room: int):
+        record = self._eager_recompute_sends.get(old_room)
+        if record is None or record["new_room"] != new_room or not record.get("revoked") or record.get("error"):
+            return None
+        # The PP leader's finish relay proves every D endpoint has received
+        # every P marker. This local sender necessarily predates that proof,
+        # even when this stage has not yet received its own BOUND copy.
+        if not self._eager_sender_drained(old_room):
+            return None
+        sender = record.pop("new_sender", None)
+        if sender is not None:
+            record["sender_claimed"] = True
+        return sender
+
+    def eager_recompute_pending_rooms(self):
+        return tuple(room for room, record in self._eager_recompute_receives.items() if not record.get("finished"))
+
+    def _eager_revoke_room(self, room: int, new_room: int) -> None:
+        record = self._eager_recompute_sends.setdefault(room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute revocation")
+        if record.get("revoked"):
+            return
+        # Native update_status never promotes Failed. Retain that tombstone
+        # even against a metadata callback that entered before this revoke.
+        self._on_transfer_info_ready = self._eager_on_transfer_info_ready
+        with self._status_lock:
+            self.request_status[room] = KVPoll.Failed
+            sends = (self._send_records or {}).get(room)
+            if sends is not None:
+                sends.held = None
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None:
+                    record["old_sender"] = state.owner
+                    if state.owner is not None and hasattr(state.owner, "_eager_recompute_request"):
+                        self.quarantine_eager_recompute_sender(state.owner, state.owner._eager_recompute_request)
+                    record["targets"] = list(state.endpoints)
+                    record["required_destinations"] = state.fan_in
+        record["revoked"] = True
+
+    def _eager_on_transfer_info_ready(self, room: int) -> int:
+        if room in self._eager_recompute_sends:
+            return 0
+        return MooncakeKVManager._on_transfer_info_ready(self, room)
+
+    def _eager_sender_drained(self, room: int) -> bool:
+        # Failed synchronous Mooncake calls can lose a still-live DMA handle.
+        # Such rooms stay quarantined indefinitely, including all state/AUX.
+        return self._staging_outstanding.get(room, 0) <= 0 and room not in self._deferred_ack_poisoned_rooms
+
+    def _eager_send_control(self, tag, room, new_room, operation, targets, *fields):
+        if tag == ABORT_TAG:
+            # Preserve native ABORT's endpoint prefix for the deferred parser.
+            host, port = fields
+            parts = [tag, str(room).encode("ascii"), str(host).encode("ascii"), str(port).encode("ascii"), str(new_room).encode("ascii"), operation]
+        else:
+            parts = [tag, str(room).encode("ascii"), str(new_room).encode("ascii"), operation]
+            parts.extend(str(field).encode("ascii") for field in fields)
+        parts.append(b"EAGER_RECOMPUTE")
+        for host, port in targets:
+            na = NetworkAddress(host, port)
+            # The SAME cached FIFO socket used by AUX and CHUNK_READY. The
+            # receiver observing DRAINED has therefore handled earlier AUX.
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+
+    def _eager_advance_sender(self, room: int, record) -> None:
+        if record.get("error") or record.get("bound"):
+            return
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None:
+                    record["old_sender"] = record.get("old_sender") or state.owner
+                    record["targets"] = list(state.endpoints)
+                    record["required_destinations"] = state.fan_in
+        targets = record.get("targets", ())
+        required = record.get("required_destinations", 0)
+        if record.get("requested") and required and len(targets) == required:
+            pending = [target for target in targets if target not in record.get("requested_targets", ())]
+            if pending:
+                self._eager_send_control(ABORT_ACK_TAG, room, record["new_room"], b"REQUEST", pending)
+                record.setdefault("requested_targets", set()).update(pending)
+        if not record.get("revoked"):
+            return
+        old = record.get("old_sender")
+        if old is None:
+            return
+        if "new_sender" not in record and not record.get("sender_claimed"):
+            # Open the fresh native room before D can publish its metadata.
+            sender = type(old)(self, old.bootstrap_server_url, record["new_room"], req_has_disagg_prefill_dp_rank=True)
+            if sender.conclude_state == KVPoll.Failed:
+                raise RuntimeError("fresh eager sender could not open its room")
+            record["new_sender"] = sender
+        if not self._eager_sender_drained(room):
+            return
+        pending = [target for target in record.get("drain_targets", ()) if target not in record.get("drain_sent", ())]
+        if pending:
+            self._eager_send_control(ABORT_ACK_TAG, room, record["new_room"], b"DRAINED", pending, self._prefill_unique_rank())
+            record.setdefault("drain_sent", set()).update(pending)
+        if required and len(targets) == required and set(targets) <= record.get("bound_targets", set()):
+            # Every destination supplied real drain proof before BOUND.
+            # Retire on this worker while retaining the native Failed tombstone.
+            self._eager_retire_sender(room, old)
+            record.pop("old_sender", None)
+            record["bound"] = True
+
+    def _eager_retire_sender(self, room: int, sender) -> None:
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None and state.owner is sender:
+                    state.owner = None
+                    state.concluded = False
+                    state.failed = True
+        sender._owns_bootstrap_room = False
+        sender._retire_sends()
+        self.req_to_decode_prefix_len.pop(room, None)
+        self.transfer_infos.pop(room, None)
+        with self.failure_lock:
+            self.failure_records.pop(room, None)
+        ctx = self._staging_ctx
+        if ctx is not None:
+            ctx.prefetched_rooms.discard(room)
+            for key in list(ctx.prefetch_requested):
+                if key[0] == room:
+                    ctx.prefetch_requested.discard(key)
+        # request_status[room] stays Failed forever. No native clear/timeout
+        # can reopen it while late metadata or queued producers still exist.
+
+    def _handle_eager_recompute_control(self, msg) -> bool:
+        if not getattr(self, "_eager_recompute_enabled", False):
+            logger.error("Eager recompute control received with capability disabled")
+            return True
+        room = int(msg[1])
+        if msg[0] == ABORT_TAG:
+            new_room, operation = int(msg[4]), msg[5]
+        else:
+            new_room, operation = int(msg[2]), msg[3]
+        if room == new_room:
+            raise ValueError("eager recompute requires a fresh bootstrap room")
+        if operation == b"REQUEST":
+            records = self._eager_recompute_receives
+            record = records.setdefault(room, {"old_room": room, "new_room": new_room, "ready": False, "drained_ranks": set()})
+            if record["new_room"] != new_room:
+                raise RuntimeError("conflicting eager recompute request")
+            if record.get("finished"):
+                return True
+            self.apply_prefill_status = self._apply_eager_prefill_status
+            self._handle_aux_data = self._handle_eager_aux_data
+            self._handle_staging_req = self._handle_eager_staging_req
+            self.handle_chunk_ready = self._handle_eager_chunk_ready
+            callback = getattr(self, "on_eager_recompute_request", None)
+            if callback is not None:
+                callback()
+            # All old rank successes/failures are now ignored. The failed
+            # stage never sent Success, so the original token cannot commit.
+            self.prefill_response_tracker.pop(room, None)
+            # Preserve the native status until the scheduler installs its
+            # receiver-local retry poll; preallocation may be polling already.
+        elif operation == b"DRAINED":
+            record = self._eager_recompute_receives.get(room)
+            if record is not None and record["new_room"] == new_room:
+                record["drained_ranks"].add(int(msg[4]))
+        elif operation in (b"REVOKE", b"BOUND"):
+            target = (msg[2].decode("ascii"), int(msg[3]))
+            self._eager_revoke_room(room, new_room)
+            record = self._eager_recompute_sends[room]
+            record.setdefault("drain_targets" if operation == b"REVOKE" else "bound_targets", set()).add(target)
+        self._wake_eager_recompute_worker()
+        return True
+
+    def _handle_eager_aux_data(self, msg):
+        if int(msg[1]) in self._eager_recompute_receives:
+            return
+        return MooncakeKVManager._handle_aux_data(self, msg)
+
+    def _handle_eager_staging_req(self, msg):
+        if int(msg[1]) in self._eager_recompute_receives:
+            return
+        return StagingManagerMixin._handle_staging_req(self, msg)
+
+    def _handle_eager_chunk_ready(self, msg):
+        if msg and msg[0] == b"CHUNK_READY" and int(msg[1]) in self._eager_recompute_receives:
+            return True
+        return CommonKVManager.handle_chunk_ready(self, msg)
+
+    def _eager_begin_receive(self, record) -> None:
+        receiver = record["receiver"]
+        targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
+        self._eager_send_control(ABORT_TAG, record["old_room"], record["new_room"], b"REVOKE", targets, self.local_ip, self.rank_port)
+
+    def _eager_advance_receiver(self, room: int, record) -> None:
+        if len(record["drained_ranks"]) < record["required_ranks"]:
+            return
+        handler = self._staging_handler
+        if handler is not None and not record.get("staging_cancelled"):
+            from collections import deque
+            with handler._staging_lifecycle:
+                token = handler._room_tokens.pop(room, None)
+                decode_req = handler._room_to_decode_req.pop(room, None)
+                receiver = handler._room_to_receiver.pop(room, None)
+                handler._writer_counts.pop(room, None)
+                handler._pending_scatters = deque(entry for entry in handler._pending_scatters if entry[1] != room)
+                record["scatter_token"] = token
+                record["scatter_request"] = decode_req
+                record["scatter_receiver"] = receiver
+            record["staging_cancelled"] = True
+        if handler is not None:
+            token = record.get("scatter_token")
+            with handler._staging_lifecycle:
+                if token is not None and handler._inflight_submits.get(token, 0):
+                    return
+            decode_req = record.get("scatter_request")
+            receiver = record.get("scatter_receiver")
+            if decode_req is not None:
+                if any(not event.query() for event, _ in decode_req._chunk_events):
+                    return
+                # Per-request events only. Never synchronize or flush the
+                # shared staging stream or a peer's pending scatter queue.
+                allocations = {alloc_id for _, alloc_id in decode_req._chunk_events}
+                if receiver is not None:
+                    for index, info in enumerate(receiver.chunk_staging_infos):
+                        if info[0] >= 0:
+                            allocations.add(info[0])
+                            receiver.chunk_staging_infos[index] = (-1, -1, 0, -1, 0)
+                for alloc_id in allocations:
+                    handler._free_and_send_watermark(alloc_id, decode_req)
+                decode_req._chunk_events.clear()
+            self._staging_ctx.room_receivers.pop(room, None)
+            self._staging_ctx.room_bootstrap.pop(room, None)
+        record["staging_detached"] = True
+        record["ready"] = True
+
+    def _eager_prepare_receiver(self, record) -> None:
+        old = record["receiver"]
+        fresh = type(old)(self, old.bootstrap_addr, record["new_room"])
+        fresh.init(record["prefill_dp_rank"])
+        if fresh.conclude_state == KVPoll.Failed:
+            raise RuntimeError("fresh eager receiver bootstrap failed; old destinations remain quarantined")
+        fresh._eager_recompute_origin = record
+        fresh._poll = fresh._poll_eager_retry_generation
+        record["new_receiver"] = fresh
+
+    def _eager_retire_receiver(self, receiver) -> None:
+        room = receiver.bootstrap_room
+        self.request_status.pop(room, None)
+        self.required_prefill_response_num_table.pop(room, None)
+        self.prefill_response_tracker.pop(room, None)
+        self.addr_to_rooms_tracker[receiver.bootstrap_addr].discard(room)
+        # Native old metadata publication can re-register bootstrap bookkeeping
+        # after the drain. Binding waits for that publication before retiring.
+        if self._staging_ctx is not None:
+            self._staging_ctx.room_receivers.pop(room, None)
+            self._staging_ctx.room_bootstrap.pop(room, None)
+        record = self._eager_recompute_receives[room]
+        for name in ("receiver", "new_receiver", "scatter_request", "scatter_receiver", "scatter_token"):
+            record.pop(name, None)
+
+    def _eager_confirm_bound(self, receiver, old_room: int) -> None:
+        record = self._eager_recompute_receives[old_room]
+        if not record.get("ready") or receiver.bootstrap_room != record["new_room"]:
+            raise RuntimeError("fresh eager receiver bound without old writer proof")
+        targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
+        self._eager_send_control(ABORT_TAG, old_room, receiver.bootstrap_room, b"BOUND", targets, self.local_ip, self.rank_port)
+
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
 
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            return self._handle_eager_recompute_control(msg)
         notification = AbortNotification.from_zmq(msg)
         if notification is None:
             return True
@@ -3940,6 +4868,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
+                        self._prefetch_staging_on_transfer_info(room)
                         self._on_transfer_info_ready(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
@@ -4046,8 +4975,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
         dst_infos = self.transfer_infos[kv_chunk.room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
+        if envs.SGLANG_DISAGG_SHARD_BY_ROOM.get():
+            # One room stays on one queue, so its chunks keep their order.
+            shard_idx = kv_chunk.room % len(self.transfer_queues)
+        else:
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
@@ -4245,7 +5180,83 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
             str(self.kv_args.num_draft_entries).encode("ascii"),
             b"1" if self.decode_enable_radix_cache else b"0",
+            self._direct_store_export(),
+            *self._direct_store_slot_fields(),
         ]
+
+    def _direct_store_slot_fields(self) -> List[bytes]:
+        """Decode: (slot buffer ptrs, slot bytes per token) for direct store."""
+        slots = getattr(self, "kv_buffer_tensors", None)
+        if not self.enable_direct_store or not slots:
+            return [b"", b""]
+        bufs = list(slots["k_buffers"]) + list(slots["v_buffers"])
+        return [
+            b"".join(struct.pack("Q", t.data_ptr()) for t in bufs),
+            b"".join(struct.pack("Q", t.stride(0) * t.element_size()) for t in bufs),
+        ]
+
+    def _direct_store_state_ptrs(self) -> List[int]:
+        """Decode: SWA state buffer pointers to export with the KV pool
+        (SGLANG_DISAGG_DIRECT_STORE_STATE), else []."""
+        if not getattr(self, "enable_direct_store_state", False):
+            return []
+        state_types = getattr(self.kv_args, "state_types", None) or []
+        ptrs = self.kv_args.state_data_ptrs or []
+        return [
+            int(p)
+            for st, entry in zip(state_types, ptrs)
+            if st == StateType.SWA
+            for p in entry
+            if p
+        ]
+
+    def _direct_store_export(self) -> bytes:
+        """Decode: FABRIC payload of the KV pool for direct store, computed once;
+        b"" when direct store is off or the pool is not FABRIC-exportable."""
+        if not self.enable_direct_store:
+            return b""
+        payload = getattr(self, "_direct_store_payload", None)
+        if payload is None:
+            from sglang.srt.disaggregation.common.direct_store import export_kv_pool
+
+            state_ptrs = self._direct_store_state_ptrs()
+            payload = None
+            if state_ptrs:
+                try:
+                    payload = export_kv_pool(
+                        list(self.kv_args.kv_data_ptrs) + state_ptrs,
+                        self.kv_args.gpu_id,
+                    )
+                    logger.info(
+                        "[direct-store] exported the KV and SWA state pools "
+                        "(%d bytes of handles)",
+                        len(payload),
+                    )
+                except Exception as e:  # noqa: BLE001 - KV-only export below
+                    logger.warning(
+                        "[direct-store] cannot export the SWA state pool (%s); "
+                        "state keeps the existing path",
+                        e,
+                    )
+                    payload = None
+            try:
+                if payload is None:
+                    payload = export_kv_pool(
+                        self.kv_args.kv_data_ptrs, self.kv_args.gpu_id
+                    )
+                    logger.info(
+                        "[direct-store] exported the KV pool (%d bytes of handles)",
+                        len(payload),
+                    )
+            except Exception as e:  # noqa: BLE001 - prefill falls back
+                logger.warning(
+                    "[direct-store] cannot export the KV pool (%s); prefill keeps "
+                    "the existing path",
+                    e,
+                )
+                payload = b""
+            self._direct_store_payload = payload
+        return payload
 
     def build_receiver_metadata_message(
         self,
