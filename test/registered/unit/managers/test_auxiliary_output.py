@@ -6,10 +6,15 @@ import pytest
 import torch
 
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.distributed.parallel_state import TensorMetadata, _split_tensor_dict
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
     SamplingMaskStatus,
+)
+from sglang.srt.layers.logprob_processor import (
+    get_token_ids_logprobs,
+    get_top_logprobs,
 )
 from sglang.srt.managers.auxiliary_output import (
     CompositeDeviceAuxiliaryOutput,
@@ -186,6 +191,64 @@ def test_pipeline_sampling_mask_round_trip_without_logprobs():
         torch.testing.assert_close(
             getattr(output.sampling_mask_output, name), getattr(sampling_output, name)
         )
+
+
+def _tensors_in(value):
+    if torch.is_tensor(value):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [t for item in value for t in _tensors_in(item)]
+    if isinstance(value, dict):
+        return [t for item in value.values() for t in _tensors_in(item)]
+    return []
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_pipeline_logprob_lists_travel_as_tensors_not_in_pickled_metadata(device):
+    # The sampler keeps top-k and token-id logprob lists on the device. PP pickles
+    # the metadata, so a device tensor there costs a D2H sync on the sender and is
+    # restored on the sender's device index ("meta" stands in for CUDA).
+    logprobs = torch.log_softmax(torch.arange(24.0).view(3, 8) % 5, dim=-1)
+    top_val, top_idx = get_top_logprobs(logprobs, [1, 0, 2], no_copy_to_cpu=True)
+    ids_val, ids_idx = get_token_ids_logprobs(
+        logprobs, [None, [3, 5], [7]], no_copy_to_cpu=True
+    )
+    top_val, top_idx, ids_val = (
+        [t.to(device) for t in lst] for lst in (top_val, top_idx, ids_val)
+    )
+    result = GenerationBatchResult(
+        logits_output=LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_logprobs=logprobs[:, 0].to(device),
+            next_token_top_logprobs_val=top_val,
+            next_token_top_logprobs_idx=top_idx,
+            next_token_token_ids_logprobs_val=ids_val,
+            next_token_token_ids_logprobs_idx=ids_idx,
+        ),
+        next_token_ids=torch.tensor([3, 1, 4], device=device),
+    )
+    payload = Scheduler._pp_prepare_tensor_dict(
+        object.__new__(Scheduler), result, SimpleNamespace(return_logprob=True)
+    )
+
+    metadata, tensors = _split_tensor_dict(payload)
+    assert _tensors_in(metadata) == []
+    if device == "meta":
+        return
+    sent = iter(tensors)
+    received = {
+        key: next(sent) if isinstance(value, TensorMetadata) else value
+        for key, value in metadata
+    }
+    output, _, _ = get_logprob_from_pp_outputs(PPProxyTensors(received))
+    for got, want in (
+        (output.next_token_top_logprobs_val, top_val),
+        (output.next_token_top_logprobs_idx, top_idx),
+        (output.next_token_token_ids_logprobs_val, ids_val),
+    ):
+        assert len(got) == len(want)
+        assert all(torch.equal(g, w) for g, w in zip(got, want))
+    assert output.next_token_token_ids_logprobs_idx == ids_idx
 
 
 def test_non_pp_auxiliary_output_only_requires_host_copy_support():
