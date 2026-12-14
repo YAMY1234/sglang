@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Hand off the verified successful W1 before its first native server teardown."""
+import os
+from pathlib import Path
+import sys
+import shutil
+here=Path(__file__).resolve().parent
+real=shutil.which('scontrol',path=':'.join(x for x in os.get_exec_path() if Path(x).resolve()!=here))
+if not real:
+    raise RuntimeError('native scontrol unavailable')
+if sys.argv[1:]==['show','step','-o','1603544'] and os.environ.get('SRTCTL_ITERATION_PREFIX')=='aria-cfe0311df93b68c9-':
+    sys.path.insert(0,str(here.parents[1]/'w2'))
+    from control import pause_at_native_cleanup
+    pause_at_native_cleanup()
+os.execv(real,[real,*sys.argv[1:]])

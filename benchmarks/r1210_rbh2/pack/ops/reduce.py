@@ -10,6 +10,8 @@ receipt = json.loads((run / 'iteration.json').read_text())
 logs = Path(receipt['logs'])
 out = run / 'analysis'
 out.mkdir(exist_ok=True)
+if (out/'status.json').exists() and (out/'c1024.json').is_file() and (out/'engine.out').stat().st_size > 0:
+    sys.exit(0)
 
 def execute(name, script, args):
     with (out / (name + '.out')).open('w') as stdout, (out / (name + '.err')).open('w') as stderr:

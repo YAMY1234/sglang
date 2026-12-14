@@ -2,7 +2,6 @@
 from pathlib import Path
 import hashlib
 import json
-import re
 import sys
 
 root = Path(__file__).resolve().parents[2]
@@ -22,13 +21,24 @@ def add_tree(d, suffixes=None):
 
 add_tree(root / 'pack')
 add_tree(run / 'rendered')
+for attempt in (root/'runs').glob('c1024*'):
+    for name in ('sweep.sh','config.yaml','point.env','recipe.yaml','grant.json','site.json','srun.jsonl'):
+        candidate=attempt/name
+        if candidate.is_file():
+            files.add(candidate)
+    for output in (attempt/'output').glob('*'):
+        for suffix in ('*.sh','*.yaml'):
+            files.update(p for p in output.glob(suffix) if p.is_file())
+for path in (run/'windows/W2/client-argv.json', run/'windows/W2/status.json'):
+    if path.is_file():
+        files.add(path)
 files.update(run / f for f in ['config.yaml','recipe.yaml','point.env','sweep.sh','grant.json','site.json'])
 files.update(p for p in logs.parent.glob('*.yaml'))
 files.update(p for p in logs.glob('*_config.json'))
 files.update(p for p in logs.rglob('*.sh'))
 files.update(p for p in logs.parent.glob('*.sh'))
 files.update(Path(v) for k,v in site['extra_mount_sources'].items() if Path(v).is_file())
-files.update([Path(site['overlay_patch_path']),bundle/'srtctl-env/bin/srtctl',bundle/'srtctl-env/bin/python',Path(site['srtslurm'])])
+files.update([Path(site['image']),Path(site['image'] + '.aria-image'),Path(site['overlay_patch_path']),bundle/'srtctl-env/bin/srtctl',bundle/'srtctl-env/bin/python',Path(site['srtslurm'])])
 for subdir in ['agentx','dwarmup','nic','nvl','image','source-control']:
     add_tree(assets / subdir, {'.py','.sh','.so'})
 for subdir in ['benchmarks','utils/aiperf/src','utils/srt-slurm/src']:
