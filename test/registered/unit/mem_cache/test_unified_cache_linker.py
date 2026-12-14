@@ -1653,7 +1653,9 @@ class TestUnifiedCacheLinkerPythonBackend(
         consumer.check_hicache_events()
         self.assertNotIn("quarantine_take", linker.calls)
 
-    def _mamba_linker_consumer(self, tokens):
+    def _mamba_linker_consumer(
+        self, tokens, *, linker_cls=_InMemoryUnifiedCacheLinker, quarantine=False
+    ):
         self.cfg = CacheConfig(
             page_size=1,
             components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
@@ -1691,10 +1693,55 @@ class TestUnifiedCacheLinkerPythonBackend(
         producer.check_hicache_events()
 
         consumer, _, consumer_req_pool = build_fixture(self.cfg)
-        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
-        consumer.init_cache_linker(consumer_linker)
+        consumer_linker = linker_cls(stored_keys)
+        with envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.override(quarantine):
+            consumer.init_cache_linker(consumer_linker)
 
         return consumer, consumer_req_pool, consumer_linker
+
+    def test_failed_hybrid_load_holds_its_state_slot_until_taken(self):
+        tokens = list(range(1, 7))
+        consumer, req_pool, linker = self._mamba_linker_consumer(
+            tokens, linker_cls=_QuarantineLinker, quarantine=True
+        )
+        req = self._make_req(req_pool)
+        match = consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self._apply_match_to_req(req, match)
+        loaded_len, _ = consumer.init_load_back(
+            InitLoadBackParams(
+                best_match_node=match.best_match_node,
+                host_hit_length=match.host_hit_length,
+                req=req,
+            )
+        )
+        # The load writes the request's own state slot.
+        state = req.kv.mamba_pool_idx.unsqueeze(0).clone()
+        loaded = consumer.linker.private_load_indices[req.rid].clone()
+        linker.load_rows[req.rid] = (0, loaded_len)
+        consumer.ready_to_load_host_cache()
+        self._bind_loaded_request(consumer, req_pool, req, tokens, loaded)
+        consumer.forget_started_external_loads()
+        linker.failed_rids.add(req.rid)
+        self.assertEqual(consumer.failed_external_loads([req]), [req])
+        consumer.void_failed_external_load(req)
+
+        states = req_pool.mamba_allocator
+        before = states.available_size()
+        release_kv_cache(req, consumer, checkpoint=False)
+        (held,) = linker.held
+        self.assertTrue(torch.equal(held[PoolName.KV], loaded))
+        self.assertTrue(torch.equal(held[PoolName.MAMBA], state))
+        self.assertEqual(states.available_size(), before)
+        everything = states.alloc(states.available_size())
+        self.assertFalse(torch.isin(everything, state).any())
+        states.free(everything)
+
+        linker.quiet = 1
+        consumer.check_hicache_events()
+        self.assertEqual(states.available_size(), before + 1)
+        consumer.sanity_check()
 
     def test_mamba_state_round_trips_only_at_its_checkpoint(self):
         tokens = list(range(1, 7))

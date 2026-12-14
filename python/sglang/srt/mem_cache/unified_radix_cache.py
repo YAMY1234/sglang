@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.prefetch_timing import PrefetchTiming, prefetch_timing
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     CacheRequestHandle,
@@ -1800,7 +1801,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def free_kv_row_quarantining_load(self, req: Req, *, owned_kv_len: int) -> None:
         """``free_kv_row`` of ``[cache_protected_len, owned_kv_len)`` for a request
         whose failed load may still write ``req.load_quarantine``: those rows go
-        to the linker's quarantine instead. Window pages bound to them stay too."""
+        to the linker's quarantine instead. Window pages bound to them stay too,
+        and so does the state slot a hybrid model's load wrote."""
         (start, end), req.load_quarantine = req.load_quarantine, None
         lo, hi = req.kv.cache_protected_len, owned_kv_len
         kept_start, kept_end = max(start, lo), min(end, hi)
@@ -1819,11 +1821,41 @@ class UnifiedRadixCache(BasePrefixCache):
             self.free_kv_row(req.kv, [(lo, hi)])
             return
         row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
-        slots = row[kept_start:kept_end].clone()
+        slots = {PoolName.KV: row[kept_start:kept_end].clone()}
         self.free_kv_row(
             req.kv, [(a, b) for a, b in ((lo, kept_start), (kept_end, hi)) if a < b]
         )
-        self.linker.cache_linker.quarantine(req.rid, {PoolName.KV: slots})
+        if ComponentType.MAMBA in self.components and req.kv.holds_mamba:
+            slots[PoolName.MAMBA] = self._swap_out_loaded_state(req)
+        self.linker.cache_linker.quarantine(req.rid, slots)
+
+    def _free_quarantined_kv(self, kv: torch.Tensor) -> None:
+        allocator = self.token_to_kv_pool_allocator
+        if not isinstance(allocator, SWATokenToKVPoolAllocator):
+            # A chain allocator's free skips owner ids with no live window page.
+            allocator.free(kv)
+            return
+        # Rows past the window have no window peer, which free_swa refuses.
+        ps = self.page_size
+        live = (allocator.full_to_swa_index_mapping[kv[::ps]] > 0).repeat_interleave(ps)
+        allocator.free_swa(kv[live])
+        allocator.free_full(kv)
+
+    def _swap_out_loaded_state(self, req: Req) -> torch.Tensor:
+        # The load wrote req's own state slot (MambaComponent PREPARE); the release
+        # that follows frees a fresh slot in its place.
+        storage = self.kv_storage()
+        sub_pool = storage.tree_sub_pool(ComponentType.MAMBA.name)
+        fresh = storage.take_state_slots(sub_pool, 1)
+        if fresh is None:
+            self.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))
+            fresh = storage.take_state_slots(sub_pool, 1)
+            assert fresh is not None, (
+                "no state slot to release in a quarantined one's place"
+            )
+        held = req.kv.mamba_pool_idx.unsqueeze(0).clone()
+        req.kv.mamba_pool_idx = fresh[0]
+        return held
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
@@ -5048,7 +5080,13 @@ class UnifiedRadixCache(BasePrefixCache):
             taken = linker.cache_linker.quarantine_take(quarantine_count)
             self._held_failed_loads -= len(taken)
             for slots in taken:
-                self.token_to_kv_pool_allocator.free(slots[PoolName.KV])
+                self._free_quarantined_kv(slots[PoolName.KV])
+                if PoolName.MAMBA in slots:
+                    storage = self.kv_storage()
+                    storage.free_state_slots(
+                        storage.tree_sub_pool(ComponentType.MAMBA.name),
+                        slots[PoolName.MAMBA],
+                    )
         linker.check_prefetch_events()
 
     def check_hicache_events(self) -> None:
