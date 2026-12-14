@@ -1,0 +1,85 @@
+--- r1210_rbh2/pack/hour/readout.py	2026-12-13 21:08:23.156142042 -0800
++++ r1210_guardfix/hour/readout_v2.py	2026-12-13 21:18:52.290144237 -0800
+@@ -1,6 +1,12 @@
+ #!/usr/bin/env python3
+ """Observe one native AgentX hour and read its original InferenceX aggregate.
+ 
++v2 (r1210 guardfix 12-13; rbh2 pack/hour/readout.py 08c43741 stays): the start-time diff runs starttime_diff-v5.py
++against the Hecate site reference the lead named for that class (hsuc3, starttime_diff-v4.py:37), and the worker-config
++proof is worker_proof.prove(): dump values where the dump shows them, the pre-window node capture
++(logs/count-guards/worker-env/<host>.json from worker_env_capture.py) for the settings the dump omits or redacts, and the
++worker's launch command for redacted values only when no capture is bound. CLAIM_GPUS stays None until the lead rules.
++
+ Both modes read shared login-node files. Neither invokes Slurm or contacts a
+ server. The native client owns warm-up, profiling, drain and result publication.
+ """
+@@ -27,6 +33,7 @@
+ sys.path.insert(0, str(HERE))
+ import official_hour_guard as historical
+ import s21_readonly as s21
++import worker_proof
+ from transport import RELEVANT, transport_kind
+ from turns import open_export, summarize
+ 
+@@ -46,8 +53,10 @@
+ COUNTERS = re.compile(r'\b(completed|cancelled|errors)=([\d,]+)')
+ REFERENCE = {
+     'rhea': ('kimi31pro-rhea-atrium-port/c960-atr-a5bk3np9hfcs-c960-iter21r', '224291.10'),
+-    'hecate': ('kimi31pro-hecate-atrium-port/c960-atr-a5bk3np9hfcsge-c960-iter7hb', '1509819.167'),
++    'hecate': ('kimi31pro-hecate-atrium-port/c900-atr-a5bk3n-c900-hsuc3', '1408562.138'),
+ }
++COMPARATOR = 'starttime_diff-v5.py'
++CLAIM_GPUS = None  # lead ruling: e.g. '0,1,2,3' classes the gpool claim's CUDA_VISIBLE_DEVICES binding (v5 C1)
+ 
+ 
+ def stamp():
+@@ -239,7 +248,7 @@
+         if digest(dest) != sources[name]['extracted_sha256']:
+             raise ValueError('Unmatched S21R comparison input '+str(dest))
+     step_id = ''
+-    cmd = [sys.executable, '-I', '-B', str(HERE/'starttime_diff-v4.py'),
++    cmd = [sys.executable, '-I', '-B', str(HERE/COMPARATOR),
+            '--ref-recipe', str(ref/'recipe.yaml'), str(logs.parent),
+            str(ref/'output'/step_id), str(run/'recipe.yaml')]
+     if site=='hecate':
+@@ -247,6 +256,8 @@
+         site_ref = X/'runs'/route/'output'/job
+         if (site_ref/'recipe.lock.yaml').is_file():
+             cmd[4:4] = ['--site-ref',str(site_ref)]
++    if CLAIM_GPUS:
++        cmd[4:4] = ['--claim-gpus', CLAIM_GPUS]
+     env = dict(os.environ)
+     env.pop('STARTDIFF_NO_CLIENT', None)
+     result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+@@ -413,15 +424,16 @@
+             bad.append('step config ' + role)
+     hosts = grant.get('nodes', [])
+     observed = {}
+-    for i, host in enumerate(hosts[:8]):
+-        role = 'prefill' if i < 4 else 'decode'
++    pairs = [(host, 'prefill' if i < 4 else 'decode') for i, host in enumerate(hosts[:8])]
++    workers = worker_proof.prove(logs, pairs, expected, t0, capture_dir=logs/'count-guards'/'worker-env',
++                                 launch_trace=run/'srun.jsonl')
++    for host, role in pairs:
+         path = logs/(host+'_config.json')
+         if not path.exists():
+             bad.append('missing ' + path.name)
+             continue
+-        doc = read(path)
+-        env = doc.get('environment', {})
+-        drift = [key for key,value in expected[role].items() if str(env.get(key)) != value]
++        env = worker_proof.read_dump(path).get('environment', {})
++        drift = [key for key, e in workers['hosts'][host]['entries'].items() if e['state'] != 'PROVEN']
+         if str(env.get('SGLANG_WARMUP_FILL', '0')).lower() not in ('0','false',''):
+             drift.append('SGLANG_WARMUP_FILL')
+         if drift:
+@@ -448,7 +460,8 @@
+         arm_ok = look in (4,8) and service and boot_ok
+     return dict(status='PASS' if arm_ok and dflash and len(observed)==8 and not bad else 'FAIL',
+         arm=arm, lookahead=look, service_mode_match=service, dflash2=dflash, draft_model_paths=drafts,
+-        preflight=str(boot_file), preflight_ok=boot_ok, landing=landing, worker_configs=observed, drift=bad)
++        preflight=str(boot_file), preflight_ok=boot_ok, landing=landing, worker_configs=observed, drift=bad,
++        worker_proof=workers)
+ 
+ 
+ def engine_proofs(run, logs):
