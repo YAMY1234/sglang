@@ -252,6 +252,8 @@ class DecodeOutputReserve:
         # Late-binding rebinds go back through retraction; counted apart.
         self.rebinds = 0
         self.retracted_reqs = 0
+        # Retractions aborted right away (not resumable); not in retracted_reqs.
+        self.retract_aborts = 0
         self.retracted_s = 0.0
         self._retracted_since: Optional[float] = None
         self._next_log = 0.0
@@ -333,6 +335,10 @@ class DecodeOutputReserve:
         if self._retracted_since is None:
             self._retracted_since = time.monotonic()
 
+    def note_retract_abort(self) -> None:
+        self.retracted_reqs -= 1
+        self.retract_aborts += 1
+
     def note_no_retracted(self) -> None:
         if self._retracted_since is not None:
             self.retracted_s += time.monotonic() - self._retracted_since
@@ -356,7 +362,7 @@ class DecodeOutputReserve:
             "DECODE_YIELD dp=%d reserve=%d mean_out=%d finished=%d slack=%s "
             "free=%d reclaimable=%d unreclaimable=%d prealloc_reclaims=%d "
             "short=%d deferred=%d/%.1fs waiting_deferred=%d retracted=%d/%.1fs "
-            "rebinds=%d",
+            "retract_aborts=%d rebinds=%d",
             self.dp_rank,
             self.total(),
             self.mean_output_tokens(),
@@ -372,6 +378,7 @@ class DecodeOutputReserve:
             len(self._deferred),
             self.retracted_reqs,
             retracted_s,
+            self.retract_aborts,
             self.rebinds,
         )
 

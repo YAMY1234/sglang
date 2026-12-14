@@ -119,6 +119,8 @@ class RequestRetirer:
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
         """Abort a retracted request that will not be requeued. Not finished in place:
         a step launched before the retraction may still carry it and report it again."""
+        if self.output_reserve is not None:
+            self.output_reserve.note_retract_abort()
         self._detach(req)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)

@@ -859,6 +859,19 @@ class TestDecodeYield(_DecodeNodeTestCase):
         node.run_to_end(reqs, steps=SMALL_POOL)
         self._assert_conserved(node, reqs)
 
+    def test_retraction_aborted_at_once_is_not_counted_as_a_retraction(self):
+        node = _DecodeNode(SMALL_POOL)
+        node.enable_yield()
+        req = node.arrive("r", 1000, 100, done_at=0)
+        node.step()
+        node.step()
+        self.assertIn(req, node.scheduler.running_batch.reqs)
+        retirer = node.scheduler.request_retirer
+        retirer.retract(req, offload_kv=False)
+        retirer.abort_retracted(req, reason=FINISH_ABORT())
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual((reserve.retracted_reqs, reserve.retract_aborts), (0, 1))
+
     def test_switch_off_attaches_nothing(self):
         node = _DecodeNode(SMALL_POOL)
         hold = _AtRestHold(node.allocator, self.HOLD)
