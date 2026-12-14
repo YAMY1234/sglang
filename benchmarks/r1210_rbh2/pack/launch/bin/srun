@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Bind the native harness's srun payload to the current grant. Preserve Pyxis environment."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+# Slurm parses --export at commas. Preserve the GPU lists by exporting their *names*.
+env = os.environ
+nodes = env['RB9_NODES'].split(',')
+site, holder = env['RB9_SITE'], env['GPOOL_HOLDER_JOB']
+if site != 'hecate' or holder != '1603544' or env['RBH2_CLAIM'] != '7f10d672':
+    raise SystemExit('invalid rb9 site or holder')
+env['GPOOL_CLAIM'] = env['RBH2_CLAIM']
+args = sys.argv[1:]
+kept, exports, hosts, step_name = [], [], None, None
+i = 0
+while i < len(args):
+    a = args[i]
+    i += 1
+    # Only parse Slurm options. A nested payload can legitimately contain its own flags.
+    if not a.startswith('-') or a == '--':
+        kept.extend(args[i-1:])
+        break
+    key, sep, val = a.partition('=')
+    if key in ('--account', '-A', '--export', '--jobid', '--job-id', '--comment', '--nodelist', '-w', '--job-name', '-J', '--nodefile', '-F'):
+        if not sep:
+            val = args[i]
+            i += 1
+        if key == '--export':
+            exports.extend(x for x in val.split(',') if x and x not in ('ALL', 'NIL', 'NONE'))
+        elif key in ('--nodelist', '-w'):
+            hosts = val
+        elif key in ('--job-name', '-J'):
+            step_name = val
+            kept.append('--job-name=' + val)
+        elif key in ('--nodefile','-F'):
+            raise SystemExit('nodefiles cannot be validated against this nine-node claim')
+        continue
+    if a == '--overlap':
+        continue
+    if a.startswith('-w') and len(a) > 2:
+        hosts = a[2:]
+        continue
+    # Preserve known native option/value pairs as a unit.
+    if key in ('--nodes','--ntasks','--ntasks-per-node','--cpus-per-task','--cpu-bind',
+               '--container-image','--container-mounts','--container-workdir','--output',
+               '--error','--account','--mpi','--gres','--distribution','-n','-N','-c','-A','-o','-e') and not sep:
+        kept.extend([a, args[i]])
+        i += 1
+    else:
+        kept.append(a)
+if hosts is None:
+    hosts = ','.join(nodes)
+if not hosts or not set(hosts.split(',')) <= set(nodes):
+    raise SystemExit('native step requested a node outside the exact grant: ' + hosts)
+if any('dstore-prefill-wM56WORKER' in a for a in kept):
+    match = re.search(r'prefill_([0-9]+)_', step_name or '')
+    if not match:
+        raise SystemExit('missing native prefill worker index for ATRIUM_NAME')
+    kept = [a.replace('dstore-prefill-wM56WORKER', 'dstore-prefill-w' + match[1]) for a in kept]
+# srtctl also emits config.environment inside the quoted Pyxis payload. Bind
+# that copy of the staged rehearsal claim as well as Slurm's --export.
+kept = [arg.replace('GPOOL_CLAIM=faceb009', 'GPOOL_CLAIM=' + env['RBH2_CLAIM']) for arg in kept]
+exports = [x for x in exports if x.split('=',1)[0] not in ('GPOOL_CLAIM','GPOOL_GPUS','CUDA_VISIBLE_DEVICES')]
+exports.extend(['GPOOL_CLAIM=' + env['GPOOL_CLAIM'], 'GPOOL_GPUS', 'CUDA_VISIBLE_DEVICES'])
+tag = 'lead=kimi31pro-atrium-maxtput;task=rbh2'
+head = nodes[-1]
+if hosts == head:
+    # The dedicated node may have an unrelated head-GPU workload. Set up only
+    # the host's container storage and client image, without touching GPUs.
+    if any('/host_setup_' in a for a in kept):
+        import shlex
+        shell = shlex.split(kept[-1])
+        if shell[:3] != ['exec','bash','-c'] or len(shell) != 4:
+            raise SystemExit('unexpected native head setup shell')
+        setup = shell[-1]
+        clock_set = 'sudo -n nvidia-smi -lmc 4752,4752 && '
+        if setup.count(clock_set) != 1 or 'nvl_proof.py' not in setup:
+            raise SystemExit('unexpected native head setup commands')
+        kept[-1] = 'exec bash -c ' + shlex.quote(setup.replace(clock_set, ''))
+    if any('/host_teardown_' in a for a in kept):
+        if 'sudo -n nvidia-smi -rmc' not in kept[-1]:
+            raise SystemExit('unexpected native head teardown command')
+        kept[-1] = 'echo "Head GPU clocks handled by its owner."'
+    if '--gres=none' not in kept:
+        kept.insert(0,'--gres=none')
+
+argv = ['srun', '--jobid=' + holder, '--overlap', '-w', hosts, '--comment=' + tag,
+        '--export=ALL,' + ','.join(dict.fromkeys(exports)), '--account=' + env['RBH2_ACCOUNT']]
+if step_name is None:
+    argv.append('--job-name=' + env['SRTCTL_ITERATION_PREFIX'] + 'probe')
+argv.extend(kept)
+trace = Path(env['RB9_TRACE'])
+with trace.open('a') as f:
+    f.write(json.dumps(argv) + '\n')
+env['CUDA_VISIBLE_DEVICES'] = '' if hosts == head else env['GPOOL_GPUS']
+if env.get('RB9_PRINT_ONLY') == '1':
+    if '--quiet' in kept and '_select_best_ip' in kept[-1]:
+        # Answer srtctl's real IP-probe argv for the synthetic transport only.
+        print('192.0.2.' + str(nodes.index(hosts) + 1))
+    sys.exit(0)
+real = env['RB9_REAL_SRUN']
+os.execv(real, [real, *argv[1:]])

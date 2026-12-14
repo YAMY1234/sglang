@@ -1,0 +1,62 @@
+{
+  "output/config.yaml": {
+    "extracted_sha256": "678838660f1162e5e49fdf9c4aee7556b0e88c705334a39c529f17f9e6feb073",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/config.yaml",
+    "source_sha256": "678838660f1162e5e49fdf9c4aee7556b0e88c705334a39c529f17f9e6feb073"
+  },
+  "output/logs/benchmark.out": {
+    "extracted_sha256": "601430b68bf8f229749da7e0c38f1ffc5c892bf34af54d841781d39dfb306103",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/benchmark.out",
+    "source_sha256": "6f1fe02a4f6f2c12546afeaba70161262ac830f65e15958efdfbb95bace27596"
+  },
+  "output/logs/rhea0163_config.json": {
+    "extracted_sha256": "42a06a00eeaafc3932d524700c999fe2d0ded3133dc58b846e2a5fd3de1c5bce",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0163_config.json",
+    "source_sha256": "c7edeafe2a44fe6ff7cfc57d103a7c868dfd5a8c168d017701ced90fb1b49b8a"
+  },
+  "output/logs/rhea0164_config.json": {
+    "extracted_sha256": "d3268b05fe9da57399a742ae867107984b650ae16eea897ed7a72ab6e4d5ab82",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0164_config.json",
+    "source_sha256": "f28a92267695c490403668a2e0e857c649bed05bb250d4ed6333ab41844b90ee"
+  },
+  "output/logs/rhea0165_config.json": {
+    "extracted_sha256": "82974253c3077ca45b30053199b57cd20efbb81e13c6c357f528fc41554a66f6",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0165_config.json",
+    "source_sha256": "0310eb2c06b7205c8f4b3fa7d5eb5aa3667ae74dd3bd0630353a75307d7efb30"
+  },
+  "output/logs/rhea0166_config.json": {
+    "extracted_sha256": "9932eb44c2e213561b4aeef3f82f4148abab8205ef619f05821d36b5252dcaa4",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0166_config.json",
+    "source_sha256": "8a68475bea7b8691e058ef6a0eaf5e1ffe730ae01655bf4641e27a7a5649aef8"
+  },
+  "output/logs/rhea0169_config.json": {
+    "extracted_sha256": "40139c5fff3da6fca3c9d181162a286ce5306b3af000f5562259381af36be8f6",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0169_config.json",
+    "source_sha256": "be17f3d72a1d5a435034871dcd7c85af587a4a3f5fcdb3d4bfb7ae61da86612f"
+  },
+  "output/logs/rhea0170_config.json": {
+    "extracted_sha256": "3da5f9a9b6325251a220acf26c5fec096ba7f57999af762c9a939ca30b3230d0",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0170_config.json",
+    "source_sha256": "dcb12a7bc6415532e579320ce654a0f7c88937edbd01d9d2c5b8a70b6ebc1d4e"
+  },
+  "output/logs/rhea0172_config.json": {
+    "extracted_sha256": "6945cf2fb8378b087e75589ac0e0a6293de3cf107f036abfd82960b40e4a7a14",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0172_config.json",
+    "source_sha256": "b6683283baa40b87c68aa3d9b68aa89d6fb889a5389801d67a5d18c50796aeb5"
+  },
+  "output/logs/rhea0173_config.json": {
+    "extracted_sha256": "c24b5aa5b0de71c6298ea6f381be8bf557219ccb517f25d5dd57189e7a1eec2b",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/logs/rhea0173_config.json",
+    "source_sha256": "eb4c29114ddf527db1fef9899c4c6a10e1cc847468e0667f3e71061ce3b23946"
+  },
+  "output/recipe.lock.yaml": {
+    "extracted_sha256": "610ff886abd60c60782270a71d520559f373ec926d38bac12eb461769c09e13c",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/recipe.lock.yaml",
+    "source_sha256": "610ff886abd60c60782270a71d520559f373ec926d38bac12eb461769c09e13c"
+  },
+  "recipe.yaml": {
+    "extracted_sha256": "7d59a592559489b3a4637bc9918e6f4aaae4defb08fce20294e6b56ee2cb9191",
+    "source": "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-rhea-atrium-port/exp/c960-atr-a5bk3np9hfcs-c960-iter21r/recipe.yaml",
+    "source_sha256": "7d59a592559489b3a4637bc9918e6f4aaae4defb08fce20294e6b56ee2cb9191"
+  }
+}

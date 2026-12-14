@@ -1,0 +1,63 @@
+{
+  "site": "hecate",
+  "partition": "batch-xdr",
+  "source": "../n9hecate/state/dry-batch-xdr/package/recipe.yaml",
+  "source_sha256": "15074297a160d0b4aaab6261165eb5cbd7a659f41a2d650d91572dbca67348db",
+  "bench": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/bench/1570a54f18398e742342ae00eda3924774a42959+srt-0d4cba6c22d2",
+  "srtslurm": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/srtslurm.yaml",
+  "workspace": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/rb9",
+  "account": "coreai_comparch_trtllm",
+  "extra_mount_sources": {
+    "/aria-source-control": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/source-control",
+    "/sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core/mem_cache.cpython-312-aarch64-linux-gnu.so": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-1112/ext-wahead2-counted/18f0ac81a2-20261120-022918/mem_cache.cpython-312-aarch64-linux-gnu.so",
+    "/opt/sglang/lib/python3.12/site-packages/deep_gemm": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/packages/sgl-deep-gemm-0.2.8-eae77ab8b7e1/deep_gemm",
+    "/aria-client": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/client",
+    "/aria-agentx": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/agentx",
+    "/aria-dwarmup": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/dwarmup"
+  },
+  "ucx": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+  "rail": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+  "slurm_exclude": null,
+  "host_setup": [
+    "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py --verify",
+    "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nvl/nvl_proof.py",
+    "(: aria-container-store-links; s=/raid/scratch d=/tmp/enroot-data/user-$(id -u) j=$SLURM_JOB_ID h=$(hostname) e=existed m=no w=no x=no l=0; [ -d \"$d\" ] || { (umask 077 && mkdir -p \"$d\") && e=created || e=missing; }; mountpoint -q \"$s\" && m=yes; [ -w \"$s\" ] && w=yes; [ -w \"$d\" ] && x=yes; a=$(timeout 20 sacct -n -P -j $j -o JobID 2>/dev/null | awk -F. -v j=$j '$1 == j && $2 ~ /^[0-9]+$/ && $2 + 0 > m {m = $2 + 0} END {print m + 0}'); b=$(timeout 20 squeue -h -s -j $j -o %i 2>/dev/null | awk -F. -v j=$j '$1 == j && $2 ~ /^[0-9]+$/ && $2 + 0 > m {m = $2 + 0} END {print m + 0}'); [ \"${a:-0}\" -gt \"${b:-0}\" ] && b=$a; case \"${SLURM_STEP_ID:-}\" in \"\"|*[!0-9]*) ;; *) [ \"$SLURM_STEP_ID\" -gt \"$b\" ] && b=$SLURM_STEP_ID;; esac; n=0; if [ $m$w$x = yesyesyes ] && mkdir -p \"$s/aria-enroot\"; then for i in $({ seq 0 1023; seq $b $((b + 8191)); } | sort -nu); do n=$((n + 1)); p=\"$d/pyxis_$j.$i\" t=\"$s/aria-enroot/pyxis_$j.$i\"; if [ -L \"$p\" ]; then [ \"$(readlink \"$p\")\" = \"$t\" ] || { echo \"container_store disk: failed on $h: existing link $p does not target $t; no tmpfs fallback\"; exit 1; }; elif [ -e \"$p\" ]; then echo \"container_store disk: failed on $h: $p exists and is not a symlink; no tmpfs fallback\"; exit 1; else ln -s \"$t\" \"$p\" 2>/dev/null || [ \"$(readlink \"$p\")\" = \"$t\" ] || break; fi; l=$((l + 1)); done; fi; c=\"$s: mountpoint $m, writable $w; $d: $e, writable $x; links $l of $n\"; if [ $n -gt 0 ] && [ $l = $n ]; then echo \"container_store disk: $h unpacks pyxis_$j.0-1023 and .$b-$((b + 8191)) into $s/aria-enroot ($c)\"; else echo \"WARN: container_store disk -> tmpfs on $h ($c): each step without a link unpacks its container into the job /tmp, about 60 GB of RAM (with containers in RAM, node 0 needs 858 of 1,304 GB, under the limit)\"; fi)",
+    "sudo -n nvidia-smi -lmc 4752,4752",
+    "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "bash /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/image/image_cache.sh 'dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e' /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e 600"
+  ],
+  "host_teardown": [
+    "sudo -n nvidia-smi -rmc"
+  ],
+  "nic_preflight": "h=$(hostname); python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py '[{\"name\":\"role:prefill\",\"nodes\":[0,1,2,3],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]},{\"name\":\"role:decode\",\"nodes\":[4,5,6,7],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]}]' || { rc=$?; echo \"NIC_PREFLIGHT FAIL node=$h exit=$rc\"; exit \"$rc\"; }",
+  "arm": "A",
+  "duration": 3600,
+  "lookahead": null,
+  "warmup_requests_per_lane": 10,
+  "warmup_requests": 10625,
+  "claim": "faceb009",
+  "holder": "99999999",
+  "nodes": [
+    "hecate0101",
+    "hecate0102",
+    "hecate0103",
+    "hecate0104",
+    "hecate0105",
+    "hecate0106",
+    "hecate0107",
+    "hecate0108",
+    "hecate0109"
+  ],
+  "image": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh",
+  "weights": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/models-src/kimi-k3.1-pro-hf-d9e99b0",
+  "draft": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/models-src/kimi-k3.1-dflash2-preview-v2-hf-cc84366",
+  "overlay_source_path": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/rb9/old/sglang/python",
+  "overlay_patch_path": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/rb9/old/overlay.patch",
+  "atrium_tree_path": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/atrium-port-1201/rt/atrium-posters",
+  "atrium_commit": "3e0e47d93cc1901f6f1c3459121e385463bf8840",
+  "sglang_commit": "00b82276f067ae6ba6f253b066dc9f71bc6a3fc0",
+  "overlay_sha256": "ce2507482c8b1f6345e6dafa39d272fc97e59fdd923c6a88c64bf056c151983a",
+  "source_recipe_sha256": "6bd8748ae8358a83fe6b9433ec509255e99a9b2c6227ab45a1cd3d255cfa13fb",
+  "source_render_sha256": "7d59a592559489b3a4637bc9918e6f4aaae4defb08fce20294e6b56ee2cb9191",
+  "source_config_sha256": "678838660f1162e5e49fdf9c4aee7556b0e88c705334a39c529f17f9e6feb073"
+}

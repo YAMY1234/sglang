@@ -1,0 +1,27 @@
+{
+  "input.yaml": {
+    "sha256": "6bd8748ae8358a83fe6b9433ec509255e99a9b2c6227ab45a1cd3d255cfa13fb",
+    "source": "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-rhea-atrium-port/exp/c960-atr-a5bk3np9hfcs-c960-iter21r/input.yaml"
+  },
+  "recipe.yaml": {
+    "sha256": "7d59a592559489b3a4637bc9918e6f4aaae4defb08fce20294e6b56ee2cb9191",
+    "source": "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-rhea-atrium-port/exp/c960-atr-a5bk3np9hfcs-c960-iter21r/recipe.yaml",
+    "json_sha256": "2e718489593d5a67f7640672176ac4869e8bc7e15c5eca6c132fcef7470a85be"
+  },
+  "point.env": {
+    "sha256": "bd7a8a86ee5757de7c74658b1a27c5a569757e1e0c1adf77de4d86952181ef5a",
+    "source": "/home/yangminl/Documents/Projects/aria-op-kimi31pro/runs/kimi31pro-rhea-atrium-port/exp/c960-atr-a5bk3np9hfcs-c960-iter21r/point.env"
+  },
+  "config.yaml": {
+    "sha256": "678838660f1162e5e49fdf9c4aee7556b0e88c705334a39c529f17f9e6feb073",
+    "source": "/home/yangminl/Documents/Projects/current/kimi31pro-atrium-maxtput/cowroute/s21r/readb/v4-S21R-A5bK3nP9HFcs-c960-224291-10-stage2-025030/224291.10/config.yaml",
+    "json_sha256": "7ae4a52c5be02ec6ba88f3ba58c0fe912b014110d021b53aea9be1a550f9afae"
+  },
+  "author_recipe_name": "A5bK3nP9H-c960-d505w4-fence-cow.yaml",
+  "original_step": "224291.10",
+  "image": "lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e",
+  "sglang_commit": "00b82276f067ae6ba6f253b066dc9f71bc6a3fc0",
+  "overlay_base": "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae",
+  "overlay_sha256": "ce2507482c8b1f6345e6dafa39d272fc97e59fdd923c6a88c64bf056c151983a",
+  "atrium_commit": "3e0e47d93cc1901f6f1c3459121e385463bf8840"
+}

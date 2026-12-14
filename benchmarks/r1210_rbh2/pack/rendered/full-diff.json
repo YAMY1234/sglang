@@ -1,0 +1,498 @@
+[
+  {
+    "field": "/environment/ARIA_NIC_PREFLIGHT_COMMAND",
+    "before": "h=$(hostname); python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nic/preflight.py '[{\"name\":\"role:prefill\",\"nodes\":[0,1,2,3],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1\"},\"l3\":[]},{\"name\":\"role:decode\",\"nodes\":[4,5,6,7],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1\"},\"l3\":[]}]' || { rc=$?; echo \"NIC_PREFLIGHT FAIL node=$h exit=$rc\"; exit \"$rc\"; }",
+    "after": "h=$(hostname); python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py '[{\"name\":\"role:prefill\",\"nodes\":[0,1,2,3],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]},{\"name\":\"role:decode\",\"nodes\":[4,5,6,7],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]}]' || { rc=$?; echo \"NIC_PREFLIGHT FAIL node=$h exit=$rc\"; exit \"$rc\"; }",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/environment/GPOOL_CLAIM",
+    "after": "faceb009",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/environment/GPOOL_GPUS",
+    "after": "0,1,2,3",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/2",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/c960-atr-a5bk3np9hfcs-c960-iter21r/overlay-src/python:/aria-framework-source/sglang:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/rb9/old/sglang/python:/aria-framework-source/sglang:ro",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/3",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/source-control:/aria-source-control:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/source-control:/aria-source-control:ro",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/4",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-1111/ext-wahead2-cm-18f0ac81a2/mem_cache.cpython-312-aarch64-linux-gnu.so:/sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core/mem_cache.cpython-312-aarch64-linux-gnu.so:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-1112/ext-wahead2-counted/18f0ac81a2-20261120-022918/mem_cache.cpython-312-aarch64-linux-gnu.so:/sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core/mem_cache.cpython-312-aarch64-linux-gnu.so:ro",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/6",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/client:/aria-client",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/client:/aria-client",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/7",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/agentx:/aria-agentx:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/agentx:/aria-agentx:ro",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/extra_mount/8",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/dwarmup:/aria-dwarmup:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/dwarmup:/aria-dwarmup:ro",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/commands/0",
+    "before": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nic/preflight.py --verify",
+    "after": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py --verify",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/commands/1",
+    "before": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nvl/nvl_proof.py",
+    "after": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nvl/nvl_proof.py",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/commands/3",
+    "before": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "after": "sudo -n nvidia-smi -lmc 4752,4752",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/commands/4",
+    "before": "(c=$(nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | sort -u | tr -d \" \") && echo \"HBM clock check on $(hostname): ${c:-none} MHz, want 4752 (Rhea: no sudo lock)\" && test \"$c\" = 4752)",
+    "after": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/commands/5",
+    "before": "bash /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/image/image_cache.sh 'dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e' /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e 600",
+    "after": "bash /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/image/image_cache.sh 'dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e' /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e 600",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/host_setup/teardown/0",
+    "before": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "after": "sudo -n nvidia-smi -rmc",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/roles/decode/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/roles/prefill/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/roles/prefill/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/sbatch_directives/comment",
+    "before": "lead=kimi31pro-rubin;task=atrium-port",
+    "after": "lead=kimi31pro-atrium-maxtput;task=rb9-score-hecate",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/sbatch_directives/nodelist",
+    "before": "rhea0163,rhea0164,rhea0165,rhea0166,rhea0169,rhea0170,rhea0172,rhea0173,rhea0176",
+    "after": "hecate0101,hecate0102,hecate0103,hecate0104,hecate0105,hecate0106,hecate0107,hecate0108,hecate0109",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/0/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/1/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/1/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/2/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/2/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/3/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/3/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/4/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/4/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/5/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/6/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/services/7/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "recipe"
+  },
+  {
+    "field": "/slurm/account",
+    "before": "coreai_dlfw_dev",
+    "after": "coreai_comparch_trtllm",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/slurm/partition",
+    "before": "batch",
+    "after": "batch-xdr",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/srun_options/comment",
+    "after": "lead=kimi31pro-atrium-maxtput;task=rb9-score-hecate",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/srun_options/export",
+    "after": "ALL,GPOOL_CLAIM=faceb009,GPOOL_GPUS",
+    "category": "site, storage or allocation",
+    "document": "recipe"
+  },
+  {
+    "field": "/environment/ARIA_NIC_PREFLIGHT_COMMAND",
+    "before": "h=$(hostname); python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nic/preflight.py '[{\"name\":\"role:prefill\",\"nodes\":[0,1,2,3],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1\"},\"l3\":[]},{\"name\":\"role:decode\",\"nodes\":[4,5,6,7],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1\"},\"l3\":[]}]' || { rc=$?; echo \"NIC_PREFLIGHT FAIL node=$h exit=$rc\"; exit \"$rc\"; }",
+    "after": "h=$(hostname); python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py '[{\"name\":\"role:prefill\",\"nodes\":[0,1,2,3],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]},{\"name\":\"role:decode\",\"nodes\":[4,5,6,7],\"image\":\"/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh\",\"identity\":{\"requested\":\"lmsysorg/sglang:dev-kimi-k31-pro-cu134@sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"digest\":\"sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\",\"uri\":\"dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e\"},\"env\":{\"UCX_NET_DEVICES\":\"mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1\"},\"l3\":[]}]' || { rc=$?; echo \"NIC_PREFLIGHT FAIL node=$h exit=$rc\"; exit \"$rc\"; }",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/environment/GPOOL_CLAIM",
+    "after": "faceb009",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/environment/GPOOL_GPUS",
+    "after": "0,1,2,3",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/2",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/c960-atr-a5bk3np9hfcs-c960-iter21r/overlay-src/python:/aria-framework-source/sglang:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/r1210/rb9/old/sglang/python:/aria-framework-source/sglang:ro",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/3",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/source-control:/aria-source-control:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/source-control:/aria-source-control:ro",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/4",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-1111/ext-wahead2-cm-18f0ac81a2/mem_cache.cpython-312-aarch64-linux-gnu.so:/sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core/mem_cache.cpython-312-aarch64-linux-gnu.so:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-1112/ext-wahead2-counted/18f0ac81a2-20261120-022918/mem_cache.cpython-312-aarch64-linux-gnu.so:/sgl-workspace/sglang/python/sglang/srt/mem_cache/rust_tree_core/mem_cache.cpython-312-aarch64-linux-gnu.so:ro",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/6",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/client:/aria-client",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/client:/aria-client",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/7",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/agentx:/aria-agentx:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/agentx:/aria-agentx:ro",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/extra_mount/8",
+    "before": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/dwarmup:/aria-dwarmup:ro",
+    "after": "/lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/dwarmup:/aria-dwarmup:ro",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/commands/0",
+    "before": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nic/preflight.py --verify",
+    "after": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nic/preflight.py --verify",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/commands/1",
+    "before": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/nvl/nvl_proof.py",
+    "after": "python3 /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/nvl/nvl_proof.py",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/commands/3",
+    "before": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "after": "sudo -n nvidia-smi -lmc 4752,4752",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/commands/4",
+    "before": "(c=$(nvidia-smi --query-gpu=clocks.mem --format=csv,noheader,nounits | sort -u | tr -d \" \") && echo \"HBM clock check on $(hostname): ${c:-none} MHz, want 4752 (Rhea: no sudo lock)\" && test \"$c\" = 4752)",
+    "after": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/commands/5",
+    "before": "bash /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-rhea-atrium-port/323139d9ffef/assets/image/image_cache.sh 'dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e' /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e 600",
+    "after": "bash /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/runs/kimi31pro-hecate-atrium-port32/323139d9ffef/assets/image/image_cache.sh 'dockerhub.nvidia.com#lmsysorg/sglang:sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e' /lustre/fsw/coreai_comparch_inferencex/yangminl/aria-op/image-cache/lmsysorg+sglang+dev-kimi-k31-pro-cu134-a42079a8d129.sqsh sha256:a42079a8d1299b94824eab821de5f261c016797434cf69dc1fb3b15bdfddfc0e 600",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/host_setup/teardown/0",
+    "before": "nvidia-smi --query-gpu=index,clocks.mem,clocks.max.mem --format=csv",
+    "after": "sudo -n nvidia-smi -rmc",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/roles/decode/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/roles/prefill/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/roles/prefill/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/sbatch_directives/comment",
+    "before": "lead=kimi31pro-rubin;task=atrium-port",
+    "after": "lead=kimi31pro-atrium-maxtput;task=rb9-score-hecate",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/sbatch_directives/nodelist",
+    "before": "rhea0163,rhea0164,rhea0165,rhea0166,rhea0169,rhea0170,rhea0172,rhea0173,rhea0176",
+    "after": "hecate0101,hecate0102,hecate0103,hecate0104,hecate0105,hecate0106,hecate0107,hecate0108,hecate0109",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/services/0/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/1/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/1/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/2/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/2/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/3/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/3/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/4/env/ATRIUM_SGL_NIC_DEVICES",
+    "before": "roce_vf0_r{gpu1}:1",
+    "after": "mlx5_0:1|mlx5_1:1|mlx5_7:1|mlx5_6:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/4/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/5/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/6/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/services/7/env/UCX_NET_DEVICES",
+    "before": "roce_vf0_r1:1,roce_vf0_r2:1,roce_vf0_r3:1,roce_vf0_r4:1",
+    "after": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1",
+    "category": "site transport",
+    "document": "config"
+  },
+  {
+    "field": "/slurm/account",
+    "before": "coreai_dlfw_dev",
+    "after": "coreai_comparch_trtllm",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/slurm/partition",
+    "before": "batch",
+    "after": "batch-xdr",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/srun_options/comment",
+    "after": "lead=kimi31pro-atrium-maxtput;task=rb9-score-hecate",
+    "category": "site, storage or allocation",
+    "document": "config"
+  },
+  {
+    "field": "/srun_options/export",
+    "after": "ALL,GPOOL_CLAIM=faceb009,GPOOL_GPUS",
+    "category": "site, storage or allocation",
+    "document": "config"
+  }
+]

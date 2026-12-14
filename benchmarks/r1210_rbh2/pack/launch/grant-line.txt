@@ -1,0 +1,1 @@
+ALLOC claim=7f10d672 job=1603544 node=hecate[0235-0236,0238-0240,0245-0248] tag=gr1749 gpus=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35 nodes=9 until=03:43Z partition=batch-xdr host_mem_free_gb=1278 node_mem_avail_gb=1356 numa_avail_min_gb=684 numa_free_min_gb=684
