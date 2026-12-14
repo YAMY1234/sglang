@@ -567,7 +567,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.kv_manager = self._init_kv_manager()
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
-        if hit_prefix_landing_enabled():
+        if hit_prefix_landing_enabled(state_types=self.kv_manager.kv_args.state_types):
             self.hit_prefix = HitPrefixLandings()
             self.transfer_queue.hit_prefix = self.hit_prefix
 

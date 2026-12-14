@@ -28,7 +28,9 @@ from sglang.srt.disaggregation.decode_hit_prefix import (
     LAND_PENDING,
     HitPrefixLanding,
     HitPrefixLandings,
+    hit_prefix_landing_enabled,
 )
+from sglang.srt.disaggregation.prefill import _hit_prefix_release_enabled
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
@@ -36,7 +38,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -825,6 +827,31 @@ class TestHitPrefixLanding(CustomTestCase):
         queue.process_rebinds()
         queue._release_rebound.assert_called_once_with(decode_req)
         self.assertEqual(list(queue.transfer_queue.queue.items()), [])
+
+    def test_hit_prefix_moves_only_when_token_pages_address_every_kv_buffer(self):
+        """A landing writes the prefix's token page ids into every KV buffer, so a
+        window, ring or state layer group turns it off on both sides; it would
+        otherwise overwrite other requests' pages. The paged DSA indexer does not."""
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        cases = [([], True), ([StateType.DSA], True)] + [
+            ([StateType.DSA, state], False)
+            for state in StateType
+            if state != StateType.DSA
+        ]
+        with envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.override(True):
+            for state_types, eligible in cases:
+                with self.subTest(state_types=state_types):
+                    self.assertEqual(
+                        hit_prefix_landing_enabled(state_types=state_types), eligible
+                    )
+                    self.assertEqual(
+                        _hit_prefix_release_enabled(None, state_types=state_types),
+                        eligible,
+                    )
 
 
 def _admit_req(**overrides):

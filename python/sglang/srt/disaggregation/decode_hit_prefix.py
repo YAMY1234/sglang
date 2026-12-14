@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Optional, Protocol
+from typing import TYPE_CHECKING, Optional, Protocol, Sequence
 
 import msgspec
 import numpy as np
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.common import kv_to_page_indices
 from sglang.srt.runtime_context import get_disagg, get_parallel
@@ -83,7 +84,13 @@ class HitPrefixLandStats(msgspec.Struct):
     land_ms_max: float = 0.0
 
 
-def hit_prefix_landing_enabled() -> bool:
+def kv_addressed_by_token_pages(state_types: Sequence[StateType]) -> bool:
+    """A hit prefix moves as token page ids, valid for every KV buffer only when
+    no window, ring or state layer group has indices of its own (DSA is paged)."""
+    return set(state_types) <= {StateType.DSA}
+
+
+def hit_prefix_landing_enabled(*, state_types: Sequence[StateType]) -> bool:
     if not envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
         return False
     parallel = get_parallel()
@@ -95,11 +102,13 @@ def hit_prefix_landing_enabled() -> bool:
         and parallel.attn_tp_size == 1
         and parallel.attn_cp_size == 1
         and parallel.pp_size == 1
+        and kv_addressed_by_token_pages(state_types)
     )
     if not eligible:
         logger.warning(
             "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on decode: it needs the "
-            "prefill_complete policy, no staging buffer, attention TP and CP 1 and PP 1"
+            "prefill_complete policy, no staging buffer, attention TP and CP 1, "
+            "PP 1 and one full-attention KV layer group"
         )
     return eligible
 

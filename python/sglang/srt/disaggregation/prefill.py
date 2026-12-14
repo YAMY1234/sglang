@@ -26,7 +26,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
 
 import msgspec
 import numpy as np
@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.decode_hit_prefix import kv_addressed_by_token_pages
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -196,18 +197,22 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
-def _hit_prefix_release_enabled(tree_cache: object) -> bool:
+def _hit_prefix_release_enabled(
+    tree_cache: object, *, state_types: Sequence[StateType]
+) -> bool:
     if not envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
         return False
     eligible = (
         get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         and not _uses_write_through_cache(tree_cache)
+        and kv_addressed_by_token_pages(state_types)
     )
     if not eligible:
         logger.warning(
             "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on prefill: it needs the "
-            "prefill_complete policy, no staging buffer and no write-through cache"
+            "prefill_complete policy, no staging buffer, no write-through cache "
+            "and one full-attention KV layer group"
         )
     return eligible
 
@@ -311,9 +316,6 @@ class PrefillBootstrapQueue:
             abort=self._abort_room_waiters,
             req_of=lambda waiter: waiter[0],
         )
-        # Give back a request's loaded hit prefix after its forward; decode
-        # lands it from its source (DecodePreallocQueue.attach_hit_prefix_lander).
-        self.release_hit_prefix = _hit_prefix_release_enabled(scheduler.tree_cache)
         self.hit_prefix_stats = HitPrefixReleaseStats()
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
@@ -340,6 +342,11 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        # Give back a request's loaded hit prefix after its forward; decode
+        # lands it from its source (DecodePreallocQueue.attach_hit_prefix_lander).
+        self.release_hit_prefix = _hit_prefix_release_enabled(
+            scheduler.tree_cache, state_types=self.kv_manager.kv_args.state_types
+        )
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
