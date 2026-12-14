@@ -94,6 +94,8 @@ class _AtRestHold:
         self.held = allocator.alloc(tokens)
         self.pinned = False
         self.slack_tokens = None
+        # Tokens it counts as reclaimable but cannot free (a keeper's miscount).
+        self.undeliverable = 0
         self.reclaims = []
 
     def reclaimable_tokens(self):
@@ -103,7 +105,8 @@ class _AtRestHold:
         return len(self.held) if self.pinned else 0
 
     def reclaim(self, num_tokens):
-        freed = 0 if self.pinned else min(num_tokens, len(self.held))
+        deliverable = max(0, len(self.held) - self.undeliverable)
+        freed = 0 if self.pinned else min(num_tokens, deliverable)
         if freed:
             keep = len(self.held) - freed
             self.allocator.free(self.held[keep:])
@@ -939,6 +942,24 @@ class TestDecodeYield(_DecodeNodeTestCase):
         self.assertGreater(sum(hold.reclaims), 0)
         reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
         self.assertEqual(reserve.mean_output_tokens(), -(-sum(outputs) // len(outputs)))
+        self._assert_conserved(node, reqs, hold)
+
+    def test_short_reclaim_leaves_the_head_queued(self):
+        """A cache that frees less than it counted must not fail the allocation:
+        the request waits for the next pass."""
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(8000)
+        hold.undeliverable = 8000
+        reqs = [node.arrive("head", 9000, 100, done_at=0)]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), ["head"])
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual(reserve.prealloc_short, 1)
+        hold.undeliverable = 0
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
         self._assert_conserved(node, reqs, hold)
 
     def test_switch_off_attaches_nothing(self):
