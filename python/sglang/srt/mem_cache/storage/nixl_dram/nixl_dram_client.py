@@ -19,6 +19,7 @@ import itertools
 import json
 import logging
 import math
+import mmap
 import os
 import socket
 import threading
@@ -271,8 +272,9 @@ class NixlTransport:
         from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
         # Prefetch and backup threads post transfers concurrently.
+        # Rig diagnostics (default on / off): SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD=0 drops NIXL's progress thread.
         conf = nixl_agent_config(
-            enable_prog_thread=True,
+            enable_prog_thread=os.environ.get("SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD", "1") != "0",
             enable_listen_thread=False,
             backends=[],
             sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
@@ -303,6 +305,11 @@ class NixlTransport:
         self.remotes.append(name)
         return name
 
+    def remove_remote(self, name):
+        if name in self.remotes:
+            self.remotes.remove(name)
+        self.agent.remove_remote_agent(name)
+
     def post(self, op: str, remote, local, remote_descs):
         import numpy as np
 
@@ -316,11 +323,11 @@ class NixlTransport:
             raise NixlDramError(
                 f"NIXL {op} of {len(local)} descriptor(s) to {remote} failed to post"
             )
-        return [handle, state]
+        return [handle, state, remote]
 
     def wait(self, posted, deadline: float) -> str:
         """DONE, ERR (finished with an error), or TIMEOUT (may still be moving data)."""
-        handle, state = posted
+        handle, state, _ = posted
         agent = self.agent
         try:
             while state == "PROC":
@@ -329,6 +336,11 @@ class NixlTransport:
                 time.sleep(0.00005)
                 state = agent.check_xfer_state(handle)
             return "DONE" if state == "DONE" else "ERR"
+        except Exception as e:
+            # e.g. nixlRemoteDisconnectError: an error of this service's transfer only, so the other services'
+            # posted transfers are still waited for and released.
+            logger.error("HiCache NIXL DRAM L3: transfer status to %s: %r", posted[2], e)
+            return "ERR"
         finally:
             try:
                 agent.release_xfer_handle(handle)
@@ -387,6 +399,11 @@ class ShmTransport:
         self.maps.append(remote)
         return remote
 
+    def remove_remote(self, remote):
+        if remote in self.maps:
+            self.maps.remove(remote)
+            self.libc.munmap(remote[2], remote[1])
+
     def post(self, op: str, remote, local, remote_descs):
         base, size, mapped = remote
         for (la, n, _), (ra, rn, _) in zip(local, remote_descs):
@@ -407,6 +424,25 @@ class ShmTransport:
         for _, size, mapped in self.maps:
             self.libc.munmap(mapped, size)
         self.maps, self.local = [], []
+
+
+RECONNECT_MIN_S, RECONNECT_MAX_S = 1.0, 30.0
+RECONNECT_DRAIN_S = 5.0  # longest a reconnect waits for other threads' transfers on the old agent
+
+
+class _Conn:
+    """One service's connection state: transfers in flight on its current agent, and reconnect backoff."""
+
+    def __init__(self, pid):
+        self.cv = threading.Condition()
+        self.inflight = 0
+        self.reconnecting = False
+        self.next_try = 0.0  # the first reconnect is immediate
+        self.backoff = RECONNECT_MIN_S
+        self.pid = pid
+        # Its control plane stopped answering: it may come back as a new process, which transfers to the old agent
+        # do not report (they hang until the transfer timeout), so the next transfer re-adds the agent first.
+        self.suspect = False
 
 
 class NixlDramClient:
@@ -453,6 +489,8 @@ class NixlDramClient:
         )
         self._seq = itertools.count()
         self._lock = threading.Lock()
+        self._conn = [_Conn(replies[i][0].get("pid")) for i in range(len(self.services))]
+        self._reconnect_logged = time.monotonic()
         self.counters = dict(
             puts=0,
             put_bytes=0,
@@ -468,6 +506,11 @@ class NixlDramClient:
             verified=0,
             verify_mismatch=0,
             verify_unknown=0,
+            reconnects=0,
+            reconnect_failed=0,
+            reconnect_skipped=0,
+            retried_reads=0,
+            retried_writes=0,
         )
         self._first = {"put": False, "get": False, "verify": False}
         self._verify_logged = time.monotonic()
@@ -480,6 +523,31 @@ class NixlDramClient:
             cfg.devices() or "any",
             ", verify on (CRC32 per object)" if cfg.verify else "",
         )
+        logger.info(
+            "HiCache NIXL DRAM L3: reconnect on transfer error on (re-add the service's NIXL agent, retry its reads "
+            "and writes once; backoff %.0f-%.0f s per service)",
+            RECONNECT_MIN_S,
+            RECONNECT_MAX_S,
+        )
+        # SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB=N: register only an N MiB staging region and bounce every transfer
+        # through it, instead of registering the whole host pool (registering ~1 TB per node slowed every step).
+        self._staging = None
+        self._init_staging(int(os.environ.get("SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB", "0") or 0))
+
+    def _init_staging(self, staging_mib: int):
+        if staging_mib <= 0:
+            return
+        import torch
+
+        buf = mmap.mmap(-1, staging_mib << 20)
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        self.transport.register_local([(addr, staging_mib << 20)])
+        self._staging = (buf, addr, staging_mib << 20)
+        self._stage_t = torch.frombuffer(buf, dtype=torch.uint8)
+        self._staging_lock = threading.Lock()
+        self._host_views = []  # (base, size, uint8 tensor over the host buffer), from register_buffer
+        self._row_views = {}  # (buffer index, row bytes) -> [rows, row bytes] view of that buffer
+        logger.info("HiCache NIXL DRAM L3: staging region %d MiB registered; host pool is not registered", staging_mib)
 
     # -- helpers
     def _token(self) -> str:
@@ -499,6 +567,8 @@ class NixlDramClient:
     def _rpc_failed(self, what: str, errors: Dict[int, str]):
         self._count(rpc_errors=len(errors))
         for i, e in errors.items():
+            if e.startswith(("send to ", "no reply from ")):
+                self._conn[i].suspect = True
             logger.error(
                 "HiCache NIXL DRAM L3: %s on %s failed: %s",
                 what,
@@ -529,19 +599,179 @@ class NixlDramClient:
     def _transfer(
         self, op: str, plans: Dict[int, list], ptr_parts, size_parts
     ) -> Dict[int, str]:
-        """Post one transfer per service, then wait for all; {service: DONE | ERR | TIMEOUT}."""
-        posted, state = {}, {}
-        for s, items in plans.items():
-            if not items:
+        if self._staging is None:
+            return self._transfer_direct(op, plans, ptr_parts, size_parts)
+        with self._staging_lock:  # one staged transfer at a time per client bounds in-flight bytes
+            return self._transfer_staged(op, plans, ptr_parts, size_parts)
+
+    def _transfer_staged(self, op, plans, ptr_parts, size_parts) -> Dict[int, str]:
+        """Bounce through the registered staging region in chunks. Host parts are grouped by (host buffer, size) and
+        moved with one torch index_select / index_copy_ per group, so the copies run without the GIL; parts that do
+        not sit on a row of their buffer fall back to memmove. A service's state is its worst chunk's."""
+        import numpy as np
+
+        _, base, cap = self._staging
+        rank = {"DONE": 0, "TIMEOUT": 1, "ERR": 2}
+        state: Dict[int, str] = {}
+        items = [(s, i, addr) for s, its in plans.items() for i, addr in its]
+        totals = [sum(int(x) for x in size_parts[i]) for _, i, _ in items]
+        k = 0
+        while k < len(items):
+            chunk, used = [], 0
+            while k < len(items):
+                n = totals[k]
+                if n > cap:
+                    logger.error("HiCache NIXL DRAM L3: object of %d bytes exceeds the %d byte staging region", n, cap)
+                    state[items[k][0]] = "ERR"
+                    k += 1
+                    continue
+                if used + n > cap:
+                    break
+                chunk.append(k)
+                used += n
+                k += 1
+            if not chunk:
                 continue
-            local, remote = self._descs(items, ptr_parts, size_parts)
+            # flatten parts: service, host pointer, size, remote address
+            svc, ptr, size, raddr = [], [], [], []
+            for c in chunk:
+                s, i, addr = items[c]
+                off = 0
+                for p, n in zip(ptr_parts[i], size_parts[i]):
+                    svc.append(s)
+                    ptr.append(int(p))
+                    size.append(int(n))
+                    raddr.append(addr + off)
+                    off += int(n)
+            svc, ptr, size, raddr = (np.asarray(x, dtype=np.int64) for x in (svc, ptr, size, raddr))
+            dst = self._stage_layout(ptr, size)  # staging offset per part
+            if op == "WRITE":
+                self._stage_copy(True, ptr, size, dst)
+            descs = {}
+            for s in np.unique(svc):
+                m = svc == s
+                local = np.stack([base + dst[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1).astype(np.uint64)
+                remote = np.stack([raddr[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1).astype(np.uint64)
+                descs[int(s)] = (local, remote, sum(1 for c in chunk if items[c][0] == s))
+            st = self._post_wait(op, descs)
+            if op == "READ":
+                done = np.isin(svc, [s for s, v in st.items() if v == "DONE"])
+                if done.any():
+                    self._stage_copy(False, ptr[done], size[done], dst[done])
+            for s, v in st.items():
+                if rank.get(v, 2) > rank.get(state.get(s, "DONE"), 2):
+                    state[s] = v
+                else:
+                    state.setdefault(s, v)
+        return state
+
+    def _stage_layout(self, ptr, size):
+        """Staging offset of each part: parts are laid out group by group ((host buffer, size) groups, in order of
+        first appearance), so each group is one contiguous [rows, size] block of the staging region."""
+        import numpy as np
+
+        bases = np.asarray([v[0] for v in self._host_views] or [0], dtype=np.int64)
+        buf = np.searchsorted(bases, ptr, side="right") - 1
+        key = buf * (1 << 40) + size
+        _, first, inv = np.unique(key, return_index=True, return_inverse=True)
+        order = np.argsort(first, kind="stable")  # group ids in order of first appearance
+        rank_of = np.empty_like(order)
+        rank_of[order] = np.arange(len(order))
+        g = rank_of[inv]
+        dst = np.empty(len(ptr), dtype=np.int64)
+        off = 0
+        for gi in range(len(order)):
+            m = np.nonzero(g == gi)[0]
+            dst[m] = off + np.arange(len(m), dtype=np.int64) * size[m[0]]
+            off += int(size[m].sum())
+        return dst
+
+    def _stage_copy(self, to_stage: bool, ptr, size, dst):
+        """Host parts <-> staging. One torch op per (host buffer, size) group whose parts sit on rows of the buffer;
+        the rest (unregistered addresses, unaligned parts) are copied one by one with memmove."""
+        import numpy as np
+        import torch
+
+        _, base, _ = self._staging
+        bases = np.asarray([v[0] for v in self._host_views] or [0], dtype=np.int64)
+        buf = np.searchsorted(bases, ptr, side="right") - 1
+        slow = np.ones(len(ptr), dtype=bool)
+        if self._host_views:
+            for b in np.unique(buf[buf >= 0]):
+                hb, hs, ht = self._host_views[int(b)]
+                for n in np.unique(size[buf == b]):
+                    m = np.nonzero((buf == b) & (size == n))[0]
+                    rel = ptr[m] - hb
+                    ok = (rel % n == 0) & (rel + n <= hs)
+                    m = m[ok]
+                    if len(m) == 0:
+                        continue
+                    if not np.all(np.diff(dst[m]) == n):  # staging rows of a group are contiguous by layout
+                        continue
+                    rows = self._row_views.get((int(b), int(n)))
+                    if rows is None:
+                        rows = ht[: (hs // int(n)) * int(n)].view(-1, int(n))
+                        self._row_views[(int(b), int(n))] = rows
+                    idx = torch.from_numpy((ptr[m] - hb) // n)
+                    stage = self._stage_t[int(dst[m[0]]) : int(dst[m[0]]) + len(m) * int(n)].view(len(m), int(n))
+                    if to_stage:
+                        torch.index_select(rows, 0, idx, out=stage)
+                    else:
+                        rows.index_copy_(0, idx, stage)
+                    slow[m] = False
+        for j in np.nonzero(slow)[0]:
+            a, b = (base + int(dst[j]), int(ptr[j])) if to_stage else (int(ptr[j]), base + int(dst[j]))
+            ctypes.memmove(a, b, int(size[j]))
+
+    def _post_wait(self, op: str, descs: Dict[int, tuple]) -> Dict[int, str]:
+        """descs: {service: (local, remote, object count)}; post one transfer per service, then wait for all.
+        A service whose transfer ends in ERR gets its NIXL agent re-added (_reconnect) and the transfer is retried
+        once (a READ so a broken connection does not cut the caller's hit prefix; a WRITE rewrites the same bytes into
+        the same reserved slots). A TIMEOUT re-adds only if the registry shows the service's process was replaced."""
+        state = self._post_wait_once(op, descs)
+        broken = [s for s, v in state.items() if v == "ERR"]
+        replaced = [s for s, v in state.items() if v == "TIMEOUT" and self._replaced(s)]
+        if broken or replaced:
+            again = {s: descs[s] for s in broken if self._reconnect(s)}
+            for s in replaced:  # its data may still be moving: no retry; the slots wait for their lease
+                self._reconnect(s, "a transfer timeout to a replaced process")
+            if again:
+                self._count(**{"retried_reads" if op == "READ" else "retried_writes": len(again)})
+                state.update(self._post_wait_once(op, again))
+            self._log_reconnects()
+        return state
+
+    def _replaced(self, s: int) -> bool:
+        """Whether the registry's record of service s names another process than the one this client talks to."""
+        if not self.cfg.registry_dir:
+            return False
+        try:
+            with open(os.path.join(self.cfg.registry_dir, f"{self.service_names[s]}.json")) as f:
+                pid = json.load(f).get("pid")
+        except (OSError, ValueError):
+            return False
+        return pid is not None and pid != self._conn[s].pid
+
+    def _post_wait_once(self, op: str, descs: Dict[int, tuple]) -> Dict[int, str]:
+        posted, state = {}, {}
+        for s, (local, remote, count) in descs.items():
+            conn = self._conn[s]
+            if conn.suspect and not self._reconnect(s, "its control plane failed"):
+                state[s] = "ERR"
+                continue
+            with conn.cv:
+                if conn.reconnecting:  # its agent is being re-added: a miss now, never a wait
+                    state[s] = "ERR"
+                    continue
+                conn.inflight += 1
             try:
                 posted[s] = self.transport.post(op, self.remotes[s], local, remote)
             except Exception as e:
+                self._leave(s)
                 logger.error(
                     "HiCache NIXL DRAM L3: %s of %d object(s) on %s failed to post: %s",
                     op,
-                    len(items),
+                    count,
                     self.service_names[s],
                     e,
                 )
@@ -549,11 +779,12 @@ class NixlDramClient:
         deadline = time.monotonic() + self.cfg.xfer_timeout_s
         for s, p in posted.items():
             state[s] = self.transport.wait(p, deadline)
+            self._leave(s, state[s] == "DONE")
             if state[s] != "DONE":
                 logger.error(
                     "HiCache NIXL DRAM L3: %s of %d object(s) on %s: %s%s",
                     op,
-                    len(plans[s]),
+                    descs[s][2],
                     self.service_names[s],
                     state[s],
                     (
@@ -568,6 +799,125 @@ class NixlDramClient:
             self._count(xfer_errors=failed)
         return state
 
+    def _leave(self, s: int, done: bool = False):
+        conn = self._conn[s]
+        with conn.cv:
+            conn.inflight -= 1
+            if done:
+                conn.backoff = RECONNECT_MIN_S  # the connection works again
+            if conn.reconnecting and conn.inflight == 0:
+                conn.cv.notify_all()
+
+    def _reconnect(self, s: int, why: str = "a transfer error") -> bool:
+        """Re-add service s's NIXL agent from a fresh hello (the registry's record must still name the same
+        endpoint). At most one reconnect per service at a time and per backoff interval; callers never wait on it."""
+        conn = self._conn[s]
+        with conn.cv:
+            now = time.monotonic()
+            if conn.reconnecting or now < conn.next_try:
+                skip = True
+            else:
+                skip = False
+                conn.reconnecting = True
+                conn.next_try = now + conn.backoff
+                conn.backoff = min(2 * conn.backoff, RECONNECT_MAX_S)
+                # Other threads' transfers on the old agent end first (each ends by its own deadline).
+                drained = conn.cv.wait_for(lambda: conn.inflight == 0, timeout=RECONNECT_DRAIN_S)
+        if skip:
+            self._count(reconnect_skipped=1)
+            return False
+        t0, err, pid = time.monotonic(), None, None
+        try:
+            if not drained:
+                raise NixlDramError(f"{conn.inflight} transfer(s) still in flight on the old agent")
+            pid = self._readd(s)
+        except Exception as e:
+            err = e
+        with conn.cv:
+            conn.reconnecting = False
+            old_pid, conn.pid = conn.pid, pid if err is None else conn.pid
+            if err is None:
+                conn.suspect = False
+        self._count(**({"reconnects": 1} if err is None else {"reconnect_failed": 1}))
+        if err is None:
+            logger.warning(
+                "HiCache NIXL DRAM L3: reconnect to %s after %s ok in %.3f s (service pid %s -> %s%s); next "
+                "allowed in %.0f s",
+                self.service_names[s],
+                why,
+                time.monotonic() - t0,
+                old_pid,
+                pid,
+                ", same process: its data is kept" if pid == old_pid else ", a new process: its data is gone",
+                conn.next_try - time.monotonic(),
+            )
+        else:
+            logger.error(
+                "HiCache NIXL DRAM L3: reconnect to %s after %s failed in %.3f s: %s; its objects are misses until "
+                "the next try in %.0f s",
+                self.service_names[s],
+                why,
+                time.monotonic() - t0,
+                err,
+                conn.next_try - time.monotonic(),
+            )
+        return err is None
+
+    def _readd(self, s: int):
+        if self.cfg.registry_dir:
+            path = os.path.join(self.cfg.registry_dir, f"{self.service_names[s]}.json")
+            with open(path) as f:
+                rec = json.load(f)
+            if rec.get("endpoint") != self.rpc.endpoints[s]:
+                raise NixlDramError(
+                    f"registry {path} names endpoint {rec.get('endpoint')}, this client routes to "
+                    f"{self.rpc.endpoints[s]}"
+                )
+        replies, errors = self.rpc.call_many(
+            {s: ({"op": "hello", "proto": PROTO, "client": self.name}, None)}
+        )
+        if errors:
+            raise NixlDramError(errors[s])
+        hello, payload = replies[s]
+        if hello.get("service") != self.service_names[s]:
+            raise NixlDramError(f"hello answered by {hello.get('service')}")
+        try:
+            self.transport.remove_remote(self.remotes[s])
+        except Exception as e:  # already gone (a failed earlier re-add): add it anyway
+            logger.warning("HiCache NIXL DRAM L3: remove of %s's agent: %r", self.service_names[s], e)
+        self.remotes[s] = self.transport.add_remote(hello, payload)
+        return hello.get("pid")
+
+    def _log_reconnects(self):
+        now = time.monotonic()
+        with self._lock:
+            due = now - self._reconnect_logged >= 60.0
+            if due:
+                self._reconnect_logged = now
+                c = dict(self.counters)
+        if due:
+            logger.info(
+                "HiCache NIXL DRAM L3: reconnects %d ok, %d failed, %d skipped (backoff or in progress); %d reads and "
+                "%d writes retried; %d transfer errors",
+                c["reconnects"],
+                c["reconnect_failed"],
+                c["reconnect_skipped"],
+                c["retried_reads"],
+                c["retried_writes"],
+                c["xfer_errors"],
+            )
+
+    def _transfer_direct(
+        self, op: str, plans: Dict[int, list], ptr_parts, size_parts
+    ) -> Dict[int, str]:
+        """Post one transfer per service, then wait for all; {service: DONE | ERR | TIMEOUT}."""
+        descs = {}
+        for s, items in plans.items():
+            if items:
+                local, remote = self._descs(items, ptr_parts, size_parts)
+                descs[s] = (local, remote, len(items))
+        return self._post_wait(op, descs)
+
     # -- the store interface MooncakeStore uses
     def set_page_units(self, units: Dict[int, int]):
         """{buffer address: a whole number of pages in bytes} for buffers registered later (reg_chunk_mib)."""
@@ -575,6 +925,20 @@ class NixlDramClient:
 
     def register_buffer(self, ptr: int, size: int) -> int:
         ptr, size = int(ptr), int(size)
+        if self._staging is not None:
+            # Not registered; a uint8 view of it lets staged copies run as torch ops (staging mode).
+            view = (ctypes.c_uint8 * size).from_address(ptr)
+            import torch
+
+            self._host_views.append((ptr, size, torch.frombuffer(view, dtype=torch.uint8)))
+            self._host_views.sort(key=lambda v: v[0])
+            self._row_views.clear()
+            logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) not registered (staging mode)", ptr, size / (1 << 30))
+            return 0
+        if os.environ.get("SGLANG_HICACHE_NIXL_DRAM_SKIP_HOST_REGISTER") == "1":
+            # Rig diagnostic: no UCX registration of the host pool; any L3 transfer would then fail.
+            logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) NOT registered (SKIP_HOST_REGISTER)", ptr, size / (1 << 30))
+            return 0
         ranges = registration_ranges(
             ptr, size, self.page_units.get(ptr, 0), self.cfg.reg_chunk_mib << 20
         )
