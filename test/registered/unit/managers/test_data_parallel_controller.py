@@ -17,7 +17,8 @@ import time
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from concurrent.futures import Future
+from unittest.mock import ANY, MagicMock, call, patch
 
 import msgspec.structs
 import zmq
@@ -820,6 +821,76 @@ class TestDecodeLateBind(CustomTestCase):
         self.binder.poll()
         self.assertEqual(len(self.sent(0)), 2)
 
+    def test_abort_reaches_requests_waiting_for_the_prefill_route(self):
+        self.report({"total": 100}, {})
+        self.binder._fetcher = MagicMock(submit=MagicMock(return_value=Future()))
+        wa, wb = (
+            _req(bootstrap_room=r, input_ids=[0] * 10, rid=rid, bootstrap_port=9001)
+            for r, rid in ((14, "wa"), (15, "wb"))
+        )
+        held = _req(bootstrap_room=16, input_ids=[0] * 10, rid="held")
+        for req in (wa, wb, held):
+            self.binder.arrive(req)
+        self.assertEqual(self.sent(0) + self.sent(1), [])
+        abort = AbortReq(rid="wa")
+        self.ctl._request_dispatcher(abort)
+        self.assertEqual((self.sent(0), self.sent(1)), ([abort], [wa]))
+        self.assertEqual(self.binder._route_waiters["prefill:9001"], [(wb, ANY)])
+        abort_all = AbortReq(abort_all=True)
+        self.ctl._request_dispatcher(abort_all)
+        self.assertEqual(self.sent(0), [abort, abort_all])
+        self.assertCountEqual(self.sent(1), [wa, wb, held])
+        self.assertEqual(self.binder._held, {})
+        self.assertEqual(self.binder._route_waiters["prefill:9001"], [])
+        # Each bound request gets its own abort once its rank has ingested it.
+        copies = {(a.rid, a.abort_all) for _, _, a in self.binder._aborts}
+        self.assertEqual(copies, {("wa", False), ("wb", False), ("held", False)})
+
+    def test_hold_timeout_binds_every_expired_request_in_arrival_order(self):
+        self.binder.hold_timeout_s = 5.0
+        reqs = [
+            _req(bootstrap_room=r, input_ids=[0] * 10, rid=f"h{r}")
+            for r in (17, 18, 19)
+        ]
+        for req in reqs:
+            self.binder.arrive(req)
+        now = time.monotonic()
+        for room, age in ((17, 9.0), (18, 6.0), (19, 1.0)):
+            self.binder._held[room] = (self.binder._held[room][0], now - age)
+        self.binder._expire_holds(now)
+        self.assertCountEqual(self.sent(0) + self.sent(1), reqs[:2])
+        self.assertEqual(list(self.binder._held), [19])
+
+    def test_duplicate_room_binds_the_held_request_too(self):
+        # Prefill tells the watcher about one request per room; neither may wait
+        # for a notice that never comes.
+        first, second = (
+            _req(bootstrap_room=12, input_ids=[0] * 10, rid=rid)
+            for rid in ("first", "second")
+        )
+        self.binder.arrive(first)
+        self.binder.arrive(second)
+        self.assertCountEqual(self.sent(0) + self.sent(1), [first, second])
+        self.assertEqual(self.binder._held, {})
+
+    def test_rank_without_the_flag_stops_the_controller_before_any_request(self):
+        # Flag drift: one decode node runs without SGLANG_DISAGG_DECODE_LATE_BIND.
+        self.report({}, {})
+        loads = self.ctl.load_snapshot_reader.read_all.return_value
+        loads[1] = msgspec.structs.replace(loads[1], late_bind=None)
+        with self.assertRaisesRegex(RuntimeError, "SGLANG_DISAGG_DECODE_LATE_BIND"):
+            self.binder.poll()
+
+    def test_logs_held_requests_at_most_every_ten_seconds(self):
+        self.binder.arrive(_req(bootstrap_room=13, input_ids=[0] * 10))
+        with self.assertLogs(dpc_module.logger, "INFO") as logs:
+            self.binder.poll()
+            self.binder._next_sweep = 0.0
+            self.binder.poll()
+        held = [line for line in logs.output if "LATE_BIND held=" in line]
+        self.assertEqual(len(held), 1)
+        self.assertIn("LATE_BIND held=1 oldest_s=", held[0])
+
     def test_routed_request_is_counted_until_ingested(self):
         self.ctl.refresh_load_budget()
         self.ctl.dispatching_with_trace(_req(routed_dp_rank=1, input_ids=[0] * 300))
@@ -881,6 +952,28 @@ class TestDecodeLateBind(CustomTestCase):
             stats.on_publish(load)
         self.assertEqual(load.late_bind, LateBindMetrics(ingested=1, held_tokens=4096))
         self.assertIn("LATE_BIND queue dp=0 bound=0/0tok", logs.output[0])
+
+    def test_rank_logs_its_queues_while_a_warmup_request_waits(self):
+        # A fake-transfer (warmup) receiver has no init_time; the snapshot that
+        # carries the counters must still go out.
+        warmup = SimpleNamespace(
+            req=SimpleNamespace(seqlen=4, bootstrap_host="2.2.2.2"),
+            kv_receiver=object(),
+            waiting_for_input=True,
+            num_prealloc_overtakes=0,
+        )
+        stats = DecodeLateBindStats(
+            get_prealloc_queue=lambda: SimpleNamespace(
+                queue=SimpleNamespace(items=lambda: [warmup])
+            ),
+            get_running_reqs=lambda: [],
+            get_held_tokens=lambda: 0,
+        )
+        load = _load(dp_rank=0, disaggregation=DisaggregationMetrics(mode="decode"))
+        with self.assertLogs("sglang.srt.disaggregation.decode", "INFO") as logs:
+            stats.on_publish(load)
+        self.assertIn("bound=1/4tok ready=1/4tok", logs.output[0])
+        self.assertEqual(load.late_bind, LateBindMetrics(ingested=0, held_tokens=0))
 
 
 if __name__ == "__main__":

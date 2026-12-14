@@ -245,9 +245,8 @@ class TestAllocationIntegration(CustomTestCase):
     def test_watching_controller_hears_once_and_bound_rank_is_admitted(self):
         # Decode late binding: the DP controller watches the room, binds on
         # its notice, and the bound rank's registration is answered at once.
-        for prefill_fails in (False, True):
-            with self.subTest(prefill_fails=prefill_fails):
-                room = 2 + prefill_fails
+        for room, outcome in ((2, "ready"), (3, "prefill_fails"), (4, "decode_aborts")):
+            with self.subTest(outcome=outcome):
                 sender = self.sender(room)
                 self.assertTrue(
                     self.prefill._handle_bootstrap_message(
@@ -255,14 +254,21 @@ class TestAllocationIntegration(CustomTestCase):
                     )
                 )
                 self.assertEqual(list(self.wire), [])
-                if prefill_fails:
+                if outcome == "ready":
+                    sender.mark_prefill_complete()
+                elif outcome == "prefill_fails":
                     sender.abort()
                 else:
-                    sender.mark_prefill_complete()
+                    # Decode's ABORT before any rank registered the room.
+                    self.prefill._handle_bootstrap_message(
+                        [b"ABORT", str(room).encode(), b"decode", b"2"]
+                    )
                 endpoint, msg = self.wire.popleft()
                 self.assertEqual(endpoint, "tcp://controller:3")
                 parsed_room, status, _, _ = self.decode.parse_kv_status_message(msg)
-                expected = KVPoll.Failed if prefill_fails else KVPoll.WaitingForInput
+                expected = (
+                    KVPoll.WaitingForInput if outcome == "ready" else KVPoll.Failed
+                )
                 self.assertEqual((parsed_room, status), (room, expected))
                 self.assertEqual(list(self.wire), [])
                 receiver = self.receiver(room)

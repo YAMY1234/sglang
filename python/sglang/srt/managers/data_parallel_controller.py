@@ -187,6 +187,12 @@ class HeadroomBudget(DPBudget):
             rank = load.dp_rank
             if load.timestamp == self.last_timestamp[rank]:
                 continue
+            if load.late_bind is None:
+                raise RuntimeError(
+                    f"Decode DP rank {rank} publishes no late-binding counters: set "
+                    "SGLANG_DISAGG_DECODE_LATE_BIND=1 on every decode node, not only "
+                    "on the node running the DP controller."
+                )
             self.last_timestamp[rank] = load.timestamp
             self.total_requests[rank] = load.num_running_reqs + load.num_waiting_reqs
             self.total_tokens[rank] = load.num_total_tokens
@@ -265,6 +271,7 @@ class DecodeLateBinder:
     sockets), then bind it to the decode rank with the most free KV."""
 
     SWEEP_INTERVAL_S = 1.0
+    HELD_LOG_INTERVAL_S = 10.0
 
     def __init__(
         self,
@@ -296,6 +303,7 @@ class DecodeLateBinder:
         # (rank, send seq, AbortReq): sent once the rank has ingested that seq.
         self._aborts: list[tuple[int, int, AbortReq]] = []
         self._next_sweep = 0.0
+        self._next_held_log = 0.0
 
     def arrive(self, req: TokenizedGenerateReqInput) -> None:
         now = time.monotonic()
@@ -325,7 +333,12 @@ class DecodeLateBinder:
         now = time.monotonic()
         if now >= self._next_sweep:
             self._next_sweep = now + self.SWEEP_INTERVAL_S
+            # Also reads every rank's first snapshot before any request arrives.
+            self._refresh_budget()
             self._expire_holds(now)
+            if now >= self._next_held_log:
+                self._next_held_log = now + self.HELD_LOG_INTERVAL_S
+                self._log_held(now)
 
     def on_abort(self, abort: AbortReq) -> None:
         self._send_control(abort)
@@ -355,8 +368,14 @@ class DecodeLateBinder:
         route = self._routes[addr]
         prefill_dp_rank = None if route is None else self._prefill_dp_rank(route, req)
         room = req.bootstrap_room
-        if prefill_dp_rank is None or room in self._held:
+        if prefill_dp_rank is None:
             self._bind(req, t0, why="arrival", deferred=deferred)
+            return
+        if room in self._held:
+            # Prefill tells the watcher about one request per room: bind both now,
+            # and the ranks handle the duplicate as without late binding.
+            self._bind(*self._held.pop(room), why="duplicate", deferred=True)
+            self._bind(req, t0, why="duplicate", deferred=deferred)
             return
         self._held[room] = (req, t0)
         frames = [WATCH, str(room).encode("ascii"), *self._watcher]
@@ -445,6 +464,14 @@ class DecodeLateBinder:
                 return
             del self._held[room]
             self._bind(req, t0, why="timeout", deferred=True)
+
+    def _log_held(self, now: float) -> None:
+        oldest = min((t0 for _, t0 in self._held.values()), default=now)
+        route_waiters = sum(len(waiters) for waiters in self._route_waiters.values())
+        logger.info(
+            f"LATE_BIND held={len(self._held)} oldest_s={now - oldest:.1f} "
+            f"route_waiters={route_waiters} aborts_due={len(self._aborts)}"
+        )
 
     def _bind(self, req, t0: float, *, why: str, deferred: bool) -> None:
         self._refresh_budget()
