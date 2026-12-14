@@ -451,6 +451,8 @@ class DecodeYieldReserve(DecodeOutputReserve):
         super().__init__(**kwargs)
         self._allocator = allocator
         self.prealloc_reclaims = 0
+        # Preallocations the external cache could not cover; the request waits.
+        self.prealloc_short = 0
 
     def note_slack(self, slack: int) -> None:
         super().note_slack(slack)
@@ -460,10 +462,11 @@ class DecodeYieldReserve(DecodeOutputReserve):
 
     def _log_suffix(self) -> str:
         cache = self._allocator.external_cache
-        return " reclaimable=%d unreclaimable=%d prealloc_reclaims=%d" % (
+        return " reclaimable=%d unreclaimable=%d prealloc_reclaims=%d short=%d" % (
             cache.reclaimable_tokens() if cache is not None else 0,
             cache.unreclaimable_tokens() if cache is not None else 0,
             self.prealloc_reclaims,
+            self.prealloc_short,
         )
 
 
@@ -1545,6 +1548,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ):
                     break
 
+            if not self._reclaim_external_for(req):
+                break
+
             resumed_reqs.append(req)
             req.is_retracted = False
             self._pre_alloc(req)
@@ -2189,6 +2195,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     break
                 passed_over.append(decode_req)
                 continue
+
+            if not self._reclaim_external_for(
+                decode_req.req, required_tokens=required_alloc_tokens
+            ):
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
+                break
 
             if swa_allocatable_tokens is not None:
                 reclaim_error = self._reclaim_swa_tail_capacity(
@@ -2854,7 +2868,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_required_tokens,
             full_allocatable_tokens=full_allocatable_tokens,
             swa_allocatable_tokens=swa_allocatable_tokens,
-        ):
+        ) or not self._reclaim_external_for(req):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
@@ -3187,16 +3201,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             storage, allocator, stated_window_tails=stated_window_tails, **kwargs
         )
 
-    def _reclaim_external_for(self, required_tokens: int) -> None:
-        """Admission counted the external cache's pages; free them now if the
-        allocator lacks them, as the radix eviction below does for its own."""
+    def _reclaim_external_for(
+        self, req: Req, *, required_tokens: Optional[int] = None
+    ) -> bool:
+        """Admission counted the external cache's pages; free them before
+        ``_pre_alloc`` if the allocator lacks them. False on a short reclaim:
+        the request stays queued instead of failing its allocation."""
         cache = self._external_cache()
         if cache is None:
-            return
+            return True
+        if required_tokens is None:
+            required_tokens = self._required_alloc_tokens(
+                fill_len=pre_alloc_fill_len(req), prefix_len=0
+            )
         shortfall = required_tokens - self._radix_full_available()
-        if shortfall > 0:
-            cache.reclaim(shortfall)
-            self.output_reserve.prealloc_reclaims += 1
+        if shortfall <= 0:
+            return True
+        self.output_reserve.prealloc_reclaims += 1
+        if cache.reclaim(shortfall) >= shortfall:
+            return True
+        self.output_reserve.prealloc_short += 1
+        return False
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
@@ -3249,7 +3274,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         required_alloc_tokens = self._required_alloc_tokens(
             fill_len=fill_len, prefix_len=prefix_len
         )
-        self._reclaim_external_for(required_alloc_tokens)
 
         # Evict cached entries if the pool doesn't have enough free pages.
         if (
