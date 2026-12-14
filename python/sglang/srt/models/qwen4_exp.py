@@ -3979,6 +3979,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             logger.info("L41_IDXQK_FOLD weights folded layers=%d", folded)
 
         _ple_codec.compress_offloaded_tables(self, Qwen4ExpPinnedHostEmbedding)
+        if os.environ.get("SGLANG_Q38_XLAYER_PF", "0") == "1":
+            from sglang.srt.layers.q38_dp import xlayer_pf
+
+            xlayer_pf.register(self)
 
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")

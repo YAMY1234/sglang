@@ -617,8 +617,9 @@ def _k14_write_kv_count(
     d = tl.arange(0, D)
     slot = tl.load(LOC + row).to(tl.int64)
     if not COMPACT:
-        k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d)
-        v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d)
+        # BF16 k/v (SGLANG_Q38_DEP_DRAFT_GLUE_FUSE) are cast here as _qsa_write_new_kv_e4m3 casts them.
+        k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d).to(tl.float32).to(K.dtype.element_ty)
+        v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d).to(tl.float32).to(V.dtype.element_ty)
         tl.store(K + slot * H * D + head * D + d, k, mask=slot != 0)
         tl.store(V + slot * H * D + head * D + d, v, mask=slot != 0)
     if head == 0:
@@ -755,7 +756,8 @@ def k14_mtp_lookup_pool_decode(
     m_buf, l_buf, acc_buf, counts, slots = _k14_buffers(q.device, nparts, gp, dim, rows, T)
     nk = k_new.reshape(rows, kv_heads * dim)
     nv = v_new.reshape(rows, kv_heads * dim)
-    assert nk.stride(-1) == 1 and nv.stride(-1) == 1 and nk.dtype == k_cache.dtype
+    assert nk.stride(-1) == 1 and nv.stride(-1) == 1 and nk.dtype in (k_cache.dtype, torch.bfloat16)
+    assert nv.dtype == nk.dtype
     pdl_kw = {"launch_pdl": True} if pdl else {}
     _k14_write_kv_count[(rows, kv_heads)](
         k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0),

@@ -1182,6 +1182,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
     # See GenerateReqInput.parent_session_id; a defaulted tail field.
     parent_session_id: Optional[str] = None
+    # Decode got zeros for all but the last prompt ids, so it must never recompute
+    # them; a defaulted tail field.
+    prompt_ids_elided: bool = False
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)
