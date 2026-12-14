@@ -344,10 +344,8 @@ class DecodeOutputReserve:
             self.retracted_s += time.monotonic() - self._retracted_since
             self._retracted_since = None
 
-    def note_slack(self, slack: int, cache: Optional[ExternalKVCache]) -> None:
+    def note_slack(self, slack: int) -> None:
         self.slack = slack
-        if cache is not None:
-            cache.slack_tokens = slack
 
     def maybe_log(self, *, free_tokens: int, cache: Optional[ExternalKVCache]) -> None:
         now = time.monotonic()
@@ -968,10 +966,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _note_admission_slack(self, slack: int) -> None:
-        cache = self._external_cache()
-        self.output_reserve.note_slack(slack, cache)
+        self.output_reserve.note_slack(slack)
         self.output_reserve.maybe_log(
-            free_tokens=self._radix_full_available(), cache=cache
+            free_tokens=self._radix_full_available(), cache=self._external_cache()
         )
 
     def _init_kv_manager(self) -> CommonKVManager:

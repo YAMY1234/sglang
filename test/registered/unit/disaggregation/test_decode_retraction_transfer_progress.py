@@ -95,7 +95,6 @@ class _AtRestHold:
         self.pinned = False
         # Tokens it counts as reclaimable but cannot free (a keeper's miscount).
         self.undeliverable = 0
-        self.slack_tokens = None
         self.reclaims = []
 
     def reclaimable_tokens(self):
@@ -678,7 +677,10 @@ class TestDecodeYield(_DecodeNodeTestCase):
         reqs = self._pair(node)
         node.run_to_end(reqs)
         self.assertEqual(hold.reclaims, [])
-        self.assertIsNotNone(hold.slack_tokens)
+        # The reserve keeps its slack; the cache reclaims on its own and is never told.
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertIsNotNone(reserve.slack)
+        self.assertFalse(hasattr(hold, "slack_tokens"))
         self._assert_conserved(node, reqs, hold)
 
     def test_reserve_is_clamped_per_request(self):
