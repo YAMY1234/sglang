@@ -199,6 +199,45 @@ class TestPlanNames(CustomTestCase):
         self.assertEqual(storage._shape.token_capacity, 16)
         self.assertEqual(storage._shape.swa_tokens_per_layer, 4)
 
+    def test_window_export_widens_the_retention_and_keeps_the_readers_window(self):
+        """An export reach widens what a request keeps and the tree's window;
+        the window slot carries the readers' part, which a resume loads."""
+        from sglang.srt.mem_cache.static_kv_storage import (
+            StaticKVStorage,
+            StaticPoolShape,
+        )
+
+        # Muse Spark: a 2047-token window a fused draft reads 8 tokens further
+        # back, retained to 3200 tokens for a rewind tail.
+        allocator = SimpleNamespace(
+            window_pool_names=lambda: ("swa",), get_kvcache=lambda: None
+        )
+        shape = StaticPoolShape(
+            has_window=True, has_state=False, token_capacity=1, window=2047
+        )
+        cases = {
+            "no export": (None, 2055, None),
+            "export within the readers' window": ({"swa": 2000}, 2055, None),
+            "export": ({"swa": 3200}, 3200, 2055),
+        }
+        for name, (export, retained, readers) in cases.items():
+            with self.subTest(name):
+                storage = StaticKVStorage(None, allocator, shape=shape)
+                storage.bind_window_retention(2047, {"swa": 2055})
+                if export is not None:
+                    storage.bind_window_export(export)
+                self.assertEqual(storage.retained_window_lengths(), {"swa": retained})
+                window = storage.tree_slots()[1]
+                self.assertEqual(
+                    (window.component, window.window, window.reader_window),
+                    ("SWA", retained, readers),
+                )
+                # The storage over a swapped request table keeps both.
+                swapped = StaticKVStorage(None, allocator)
+                swapped.adopt_bindings(storage)
+                self.assertEqual(swapped.tree_slots(), storage.tree_slots())
+                self.assertEqual(swapped.retained_window_lengths(), {"swa": retained})
+
     def test_static_tree_components_map_to_their_sub_pools(self):
         from sglang.srt.mem_cache.static_kv_storage import (
             StaticKVStorage,

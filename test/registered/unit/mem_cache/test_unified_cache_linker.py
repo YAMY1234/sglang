@@ -11,6 +11,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import pytest
 import torch
 
@@ -24,6 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -35,7 +37,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolGroup,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TREE_WINDOW, TreeSlot
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -2236,6 +2238,69 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
+
+
+class _WindowRows:
+    """The window sub-pool a resume binds rows of."""
+
+    def __init__(self):
+        self.bound = []
+
+    def tree_sub_pool(self, component, family=None):
+        return "swa"
+
+    def units_fit(self, sub_pool, num_tokens):
+        return True
+
+    def take_units(self, sub_pool, num_tokens):
+        return torch.arange(num_tokens, dtype=torch.int32)
+
+    def bind_window(self, sub_pool, full_indices, window_indices):
+        self.bound.append((sub_pool, len(full_indices), len(window_indices)))
+
+
+def test_swa_resume_loads_and_keeps_the_readers_window():
+    """A window retained past what its readers need loads back, and keeps below
+    the prefix, the readers' window; a slot without one, its own window."""
+    # Muse Spark: 128-token pages, retention 3200 tokens (25 pages), the
+    # readers' window 2047 + 8 draft tokens = 2055 (17 pages).
+    page, prefix_pages = 128, 40
+    keys = [f"page{i}" for i in range(prefix_pages)]
+    prefix_len = prefix_pages * page
+    retained = TreeSlot(component="SWA", family=TREE_WINDOW, window=3200)
+    for slot, window_pages in (
+        (retained, 25),
+        (msgspec.structs.replace(retained, reader_window=2055), 17),
+    ):
+        slots = (TreeSlot(component="FULL", family=TREE_TOKEN), slot)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=SimpleNamespace(has_window_pool=True),
+            page_size=page,
+            tree_slots=slots,
+            sliding_window_size=3200,
+        )
+        rows = _WindowRows()
+        swa = SWAComponent(
+            SimpleNamespace(page_size=page, kv_storage=lambda: rows), params, slot
+        )
+        # The retention stays the tree's window.
+        assert swa.sliding_window_size == 3200
+
+        transfer = swa.build_external_linker_transfer(
+            LinkerTransferPhase.LOAD, None, keys
+        )
+        assert transfer.keys == keys[-window_pages:], slot
+        assert len(transfer.device_indices) == window_pages * page, slot
+
+        req = SimpleNamespace(kv=ReqKvInfo())
+        full = PoolTransfer(name=PoolName.KV, device_indices=torch.arange(prefix_len))
+        swa.update_external_linker_load(
+            ExternalLinkerLoadPhase.PREPARE, req, full, transfer, prefix_len
+        )
+        assert rows.bound == [("swa", window_pages * page, window_pages * page)]
+        assert req.kv.get_evicted_seqlen("swa") == prefix_len - window_pages * page
 
 
 if __name__ == "__main__":

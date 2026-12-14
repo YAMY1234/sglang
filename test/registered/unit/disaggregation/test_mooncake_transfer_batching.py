@@ -247,6 +247,76 @@ class TestMiniMaxStateTransfer(CustomTestCase):
             np.testing.assert_array_equal(layer, [-1, -1])
 
 
+class TestWindowStateTransfer(CustomTestCase):
+    def test_a_shorter_window_list_fills_the_decode_newest_slots(self):
+        """Both window lists end at the last token: a prefill holding fewer
+        window pages than the decode binds fills the decode's newest slots.
+        Equal lists, and other states, pair as before."""
+        cases = (
+            # The prefill resumed from the readers' window: 2 pages against 4.
+            (StateType.SWA, [3, 5], [-1, -1, -1, -1, 103, -1, 105, -1]),
+            (StateType.SWA, [3, 5, 6, 7], [103, -1, 105, -1, 106, -1, 107, -1]),
+            (StateType.DSA, [3, 5], [103, -1, 105, -1, -1, -1, -1, -1]),
+        )
+        for state, src_pages, expected in cases:
+            with self.subTest(state=state, src=src_pages):
+                src = np.arange(100, 108, dtype=np.int32)
+                dst = np.full(8, -1, dtype=np.int32)
+                manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    state_types=[state],
+                    state_data_ptrs=[[src.ctypes.data]],
+                    state_item_lens=[[src.itemsize]],
+                    state_dim_per_tensor=[[]],
+                    state_layer_ids=[[]],
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(TestMiniMaxStateTransfer._copy_bytes),
+                    state=[[src.ctypes.data]],
+                    peer_state=[[dst.ctypes.data]],
+                    sessions=("cpu",),
+                )
+                manager.pp_size = manager.attn_tp_size = 1
+                manager.is_mla_backend = True
+                manager.is_hybrid_mla_backend = False
+                manager.enable_custom_mem_pool = False
+                manager.max_transfer_batch_indices = 0
+                manager.state_strides_validated = set()
+                manager.request_status = {7: KVPoll.Transferring}
+                peer = SimpleNamespace(
+                    dst_state_data_ptrs=[[dst.ctypes.data]],
+                    dst_state_item_lens=[[dst.itemsize]],
+                    dst_state_dim_per_tensor=[[]],
+                    dst_state_layer_ids=[[]],
+                    dst_attn_tp_size=1,
+                    requires_dcp_relayout=False,
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                        return_value=SimpleNamespace(enable_unified_memory=False),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+                        return_value=SimpleNamespace(enable_kv_cache_sharding=False),
+                    ),
+                ):
+                    ret = manager.maybe_send_extra(
+                        req=SimpleNamespace(
+                            room=7,
+                            mooncake_session_id="cpu",
+                            # The decode's window slots, oldest first.
+                            dst_state_indices=[[0, 2, 4, 6]],
+                        ),
+                        prefill_state_indices=[src_pages],
+                        executor=None,
+                        target_rank_registration_info=peer,
+                    )
+                self.assertEqual(ret, 0)
+                np.testing.assert_array_equal(dst, expected)
+
+
 class TestDcpDraftHeadTransfer(unittest.TestCase):
     def test_transfers_draft_heads_to_logical_destination_rows(self):
         for src_tp, dst_tp in ((4, 8), (8, 4), (8, 8), (4, 32), (32, 4)):
