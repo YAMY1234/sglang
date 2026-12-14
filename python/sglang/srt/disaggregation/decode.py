@@ -1573,10 +1573,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            # Admission reads only this pass's reduced poll, so every TP rank
+            # admits the same requests (a retry reduces to Bootstrapping).
+            decode_req.waiting_for_input = poll == KVPoll.WaitingForInput
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 if getattr(self.transfer_queue, "_eager_recompute_installed", False):
@@ -3802,9 +3804,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             req.output_topk_p = req.output_topk_index = None
             req.hidden_states_tensor = req.output_dsa_topk_indices = None
             decode_req.kv_receiver = fresh
-            decode_req.receive_failed_at = None
-            decode_req.awaiting_prefill_dp_rank = False
-            decode_req.waiting_for_input = False
             if allocated:
                 prealloc._record_receive(decode_req, snapshot["pages"], snapshot["page_size"], snapshot["states"])
                 if self.enable_staging and fresh.require_staging:
