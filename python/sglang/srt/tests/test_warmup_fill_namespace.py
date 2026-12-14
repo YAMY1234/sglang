@@ -14,11 +14,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.warmup_fill import FILL_SALT, _salt_warmup
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.common import _req_radix_key
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.kits.unified_radix_cache import fixtures
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -50,8 +52,15 @@ def _matched(cache, salt):
 def tree(request, monkeypatch):
     if not torch.cuda.is_available():  # (a CPU node: the kit's pools on the host; the tree does not use the device)
         monkeypatch.setattr(fixtures, "get_device", lambda *a, **k: "cpu")
-    cache, allocator, _ = fixtures.build_fixture(CacheConfig(page_size=PAGE), tree_core_backend=request.param)
-    print(f"tree core: requested {request.param}, running {cache._tree_core_backend}")
+    cache, allocator, _ = fixtures.build_fixture(CacheConfig(page_size=PAGE), tree_core_backend="python")
+    if request.param == "rust":
+        # The production TreeCore (the kit's Rust inspector is a separate build the image does not bundle).
+        with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("rust"):
+            cache = UnifiedRadixCache(params=cache.cache_init_params)
+    print(f"tree core: {type(cache.tree_core).__name__}")
+    assert type(cache.tree_core).__name__ == {"python": "UnifiedTreeCoreInspector", "rust": "RustUnifiedTreeCore"}[
+        request.param
+    ]
     return cache, allocator
 
 
