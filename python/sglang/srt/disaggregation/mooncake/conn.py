@@ -3347,6 +3347,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
+                if st == StateType.SWA and len(src_indices) < len(dst_indices_local):
+                    # Both window lists end at the last token: a prefill holding fewer
+                    # rows than the decode binds (it resumed from the readers' window)
+                    # fills the decode's newest slots.
+                    dst_indices_local = dst_indices_local[
+                        len(dst_indices_local) - len(src_indices) :
+                    ]
                 if st == StateType.DSA and get_parallel().enable_kv_cache_sharding:
                     src_indices, dst_indices_local = self._prepare_sharded_dsa_indices(
                         src_indices, dst_indices_local

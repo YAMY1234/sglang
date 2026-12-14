@@ -174,6 +174,9 @@ class TreeSlot(msgspec.Struct, frozen=True, kw_only=True):
     # reader of the window needs (its layers' attention window, widened by a
     # reader that reaches further back, such as a fused draft).
     window: Optional[int] = None
+    # Window family: the tokens a resume loads back from its end, when the
+    # cache retains more than its readers need (`window`); None: `window`.
+    reader_window: Optional[int] = None
     # State family: a cached state is valid after a multiple of this many tokens.
     checkpoint_interval: Optional[int] = None
     # The host pool keeping the slot's HiCache copies, by name; None means the

@@ -103,6 +103,10 @@ class SWAComponent(TreeComponent):
         # The history a prefix keeps, which every reader of the window needs
         # (a fused draft's reads included); not the model's attention window.
         self.sliding_window_size = slot.window
+        # What a resume loads back (`TreeSlot.reader_window`).
+        self.reader_window = (
+            slot.window if slot.reader_window is None else slot.reader_window
+        )
         self.gates_prefix_match = params.swa_gates_prefix_match
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
@@ -1235,7 +1239,7 @@ class SWAComponent(TreeComponent):
         keys: Optional[Sequence[str]],
     ) -> Optional[PoolTransfer]:
         page = self.cache.page_size
-        window_pages = (self.sliding_window_size + page - 1) // page
+        window_pages = (self.reader_window + page - 1) // page
 
         if phase == LinkerTransferPhase.OFFLOAD:
             if node is None or not node.hash_value:
@@ -1300,7 +1304,7 @@ class SWAComponent(TreeComponent):
                 transfer.device_indices,
             )
             page = self.cache.page_size
-            window = ((self.sliding_window_size + page - 1) // page) * page
+            window = ((self.reader_window + page - 1) // page) * page
             boundary = max(0, prefix_len - window)
             req.kv.set_evicted_seqlen(
                 self.window_sub_pool,
