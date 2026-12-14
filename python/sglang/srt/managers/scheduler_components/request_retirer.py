@@ -14,6 +14,7 @@ from sglang.srt.runtime_context import get_disagg
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
+    from sglang.srt.disaggregation.decode import DecodeOutputReserve
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
     from sglang.srt.managers.schedule_batch import Req
@@ -29,6 +30,9 @@ class RequestRetirer:
     abort ends a request no launched step reports, tells the tokenizer once,
     and releases it; release gives back what a request its caller ended holds,
     detaching it first when aborted; the caller streams it."""
+
+    # PD decode with SGLANG_ENABLE_DISAGG_DECODE_YIELD: told of every end and retraction.
+    output_reserve: Optional[DecodeOutputReserve] = None
 
     def __init__(
         self,
@@ -67,6 +71,8 @@ class RequestRetirer:
 
     def release(self, req: Req, *, checkpoint: bool) -> None:
         """Give back what an ended request holds; the caller finishes and streams it."""
+        if self.output_reserve is not None:
+            self.output_reserve.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
@@ -85,6 +91,8 @@ class RequestRetirer:
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+        if self.output_reserve is not None:
+            self.output_reserve.retract(req)
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.retract_req(req)
 

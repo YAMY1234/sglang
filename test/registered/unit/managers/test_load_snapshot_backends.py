@@ -8,8 +8,11 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
+
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
+    DecodeYieldMetrics,
     DisaggregationMetrics,
     LateBindMetrics,
     LoadSnapshot,
@@ -165,6 +168,18 @@ class TestShmRoundTrip(CustomTestCase):
             writer.close()
             if os.path.exists(path):
                 os.unlink(path)
+
+    def test_decode_yield_section_round_trips_and_stays_out_of_loads(self):
+        self.assertNotIn(b"decode_yield", snapshot_encoder.encode(LoadSnapshot()))
+        section = DecodeYieldMetrics(
+            committed_tokens=9000, mean_output_tokens=512, extra_tokens=65
+        )
+        load = msgspec.msgpack.decode(
+            snapshot_encoder.encode(LoadSnapshot(decode_yield=section)),
+            type=LoadSnapshot,
+        )
+        self.assertEqual(load.decode_yield, section)
+        self.assertNotIn("decode_yield", load.to_dict())
 
     def test_reader_empty_before_writer(self):
         path = _temp_path()

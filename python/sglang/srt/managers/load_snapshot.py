@@ -197,6 +197,19 @@ class LateBindMetrics(msgspec.Struct, array_like=True):
     held_tokens: int
 
 
+class DecodeYieldMetrics(msgspec.Struct, array_like=True):
+    """Decode yield (SGLANG_ENABLE_DISAGG_DECODE_YIELD): the rank's own admission
+    test, which late binding applies before it binds a request there."""
+
+    # Capacity less the rank's admission budget, plus the needs of the requests
+    # waiting for admission.
+    committed_tokens: int
+    # The expected output of a request without ignore_eos.
+    mean_output_tokens: int
+    # What admission adds to input + output: lookahead and page rounding.
+    extra_tokens: int
+
+
 class QueueMetrics(msgspec.Struct, array_like=True):
     """Detailed queue info breakdown."""
 
@@ -210,7 +223,15 @@ class QueueMetrics(msgspec.Struct, array_like=True):
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
 # scalar returned under "core".
 _SECTION_FIELDS = frozenset(
-    {"memory", "speculative", "lora", "disaggregation", "queues", "late_bind"}
+    {
+        "memory",
+        "speculative",
+        "lora",
+        "disaggregation",
+        "queues",
+        "late_bind",
+        "decode_yield",
+    }
 )
 
 
@@ -246,6 +267,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
     late_bind: Optional[LateBindMetrics] = None
+    decode_yield: Optional[DecodeYieldMetrics] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}

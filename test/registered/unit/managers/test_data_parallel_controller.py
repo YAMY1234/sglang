@@ -43,6 +43,7 @@ from sglang.srt.managers.data_parallel_controller import (
 )
 from sglang.srt.managers.io_struct import AbortReq, ActiveRanksOutput
 from sglang.srt.managers.load_snapshot import (
+    DecodeYieldMetrics,
     DisaggregationMetrics,
     LateBindMetrics,
     LoadSnapshot,
@@ -701,8 +702,8 @@ class TestDecodeLateBind(CustomTestCase):
         )
 
     def report(self, *ranks):
-        """The ranks' next load snapshots; each a dict of
-        total/used/held/ingested/retracted."""
+        """The ranks' next load snapshots; each a dict of total/used/held/
+        ingested/retracted, and committed/mean/extra under decode yield."""
         self.timestamp += 1.0
         self.ctl.load_snapshot_reader.read_all.return_value = [
             _load(
@@ -718,6 +719,15 @@ class TestDecodeLateBind(CustomTestCase):
                 late_bind=LateBindMetrics(
                     ingested=fields.get("ingested", 0),
                     held_tokens=fields.get("held", 0),
+                ),
+                decode_yield=(
+                    DecodeYieldMetrics(
+                        committed_tokens=fields["committed"],
+                        mean_output_tokens=fields["mean"],
+                        extra_tokens=fields["extra"],
+                    )
+                    if "committed" in fields
+                    else None
                 ),
             )
             for rank, fields in enumerate(ranks)
@@ -890,6 +900,27 @@ class TestDecodeLateBind(CustomTestCase):
         held = [line for line in logs.output if "LATE_BIND held=" in line]
         self.assertEqual(len(held), 1)
         self.assertIn("LATE_BIND held=1 oldest_s=", held[0])
+
+    def test_ranks_publishing_their_admission_test_bind_by_need(self):
+        # SGLANG_ENABLE_DISAGG_DECODE_YIELD: rank 0 has more headroom, but it
+        # expects 300 output tokens per request where rank 1 expects 50.
+        self.report(
+            {"committed": 500, "mean": 300, "extra": 2},
+            {"committed": 550, "mean": 50, "extra": 2},
+        )
+        req = _req(bootstrap_room=20, input_ids=[0] * 100)
+        req.sampling_params = SimpleNamespace(max_new_tokens=1000, ignore_eos=False)
+        self.binder.arrive(req)
+        self.prefill_reports(20)
+        self.assertEqual((self.sent(0), self.sent(1)), ([], [req]))
+        self.assertEqual(self.binder.budget.headroom(1), 450 - (100 + 50 + 2))
+        # A forced request needs its whole limit on either rank.
+        forced = _req(bootstrap_room=21, input_ids=[0] * 100)
+        forced.sampling_params = SimpleNamespace(max_new_tokens=200, ignore_eos=True)
+        self.binder.arrive(forced)
+        self.prefill_reports(21)
+        self.assertEqual(self.sent(0), [forced])
+        self.assertEqual(self.binder.budget.headroom(0), 500 - (100 + 200 + 2))
 
     def test_routed_request_is_counted_until_ingested(self):
         self.ctl.refresh_load_budget()

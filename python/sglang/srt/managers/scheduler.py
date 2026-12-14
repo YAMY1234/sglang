@@ -840,6 +840,7 @@ class Scheduler(
         self.init_beam_coordinator()
 
         self.init_request_retirer()
+        self.maybe_init_decode_yield()
 
         self.init_batch_result_processor()
 
@@ -3012,6 +3013,13 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             send_abort_output=self.send_abort_output,
         )
+
+    def maybe_init_decode_yield(self) -> None:
+        """Decode yield: the retirer reports ends and retractions to the admission reserve."""
+        if self.disagg_decode_prealloc_queue is not None:
+            self.request_retirer.output_reserve = (
+                self.disagg_decode_prealloc_queue.output_reserve
+            )
 
     def init_batch_result_processor(self) -> None:
         self.batch_result_processor = SchedulerBatchResultProcessor(
