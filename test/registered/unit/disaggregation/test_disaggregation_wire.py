@@ -1706,7 +1706,9 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         decode._resolve_rank_mapping(info)
         return info.target_tp_ranks
 
-    def _send_mooncake(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+    def _send_mooncake(
+        self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len, pages
+    ):
         def copy_blocks(session_id, blocks):
             for src, dst, length in blocks:
                 memory[dst : dst + length] = memory[src : src + length]
@@ -1721,8 +1723,9 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             peer_state=[dst_ptrs],
             sessions=("decode",),
         )
+        src_pages, dst_pages = pages
         req = SimpleNamespace(
-            mooncake_session_id="decode", dst_state_indices=[self.DST_PAGES]
+            mooncake_session_id="decode", dst_state_indices=[dst_pages]
         )
         dst_info = SimpleNamespace(
             dst_state_data_ptrs=[dst_ptrs],
@@ -1734,11 +1737,14 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         )
         with concurrent.futures.ThreadPoolExecutor(1) as executor:
             rc = prefill.maybe_send_extra(
-                req, [np.array(self.SRC_PAGES, dtype=np.int32)], executor, dst_info
+                req, [np.array(src_pages, dtype=np.int32)], executor, dst_info
             )
         self.assertEqual(rc, 0)
 
-    def _send_nixl(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+    def _send_nixl(
+        self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len, pages
+    ):
+        src_pages, dst_pages = pages
         attach_nixl_transport(
             prefill,
             _MemcpyNixlAgent(memory),
@@ -1752,9 +1758,9 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         handles = list(
             prefill.maybe_send_extra(
                 "decode",
-                [np.array(self.SRC_PAGES, dtype=np.int32)],
+                [np.array(src_pages, dtype=np.int32)],
                 [dst_ptrs],
-                [self.DST_PAGES],
+                [dst_pages],
                 decode_tp,
                 decode_tp_rank=dst_rank,
                 dst_state_item_lens=[[item_len] * len(dst_ptrs)],
@@ -1763,7 +1769,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         self.assertEqual(len(handles), 1)
 
     def _prefill_manager(
-        self, *, backend, src_rank, prefill_tp, total_heads, src_ptrs, item_len
+        self, *, backend, src_rank, prefill_tp, total_heads, src_ptrs, item_len, page
     ):
         prefill = object.__new__(backend)
         prefill.attn_tp_size = prefill_tp
@@ -1772,7 +1778,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         prefill.kv_args = SimpleNamespace(
             engine_rank=src_rank,
             gpu_id=0,
-            page_size=self.PAGE_SIZE,
+            page_size=page,
             total_kv_head_num=total_heads,
             prefill_start_layer=0,
             state_types=[StateType.SWA],
@@ -1781,29 +1787,39 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             state_dim_per_tensor=[[]],
             state_layer_ids=[[]],
             swa_kv_cache_layout="nhd",
+            draft_window_state_index=None,
         )
         return prefill
 
-    def _pool_shape(self, tp_size, total_heads):
+    def _pool_shape(self, tp_size, total_heads, num_pages, page):
         # [rank, entry, page, token, local head, byte]
         heads = len(self._rank_heads(rank=0, tp_size=tp_size, total_heads=total_heads))
-        return (
-            tp_size,
-            self.NUM_ENTRIES,
-            self.NUM_PAGES,
-            self.PAGE_SIZE,
-            heads,
-            self.HEAD_BYTES,
-        )
+        return (tp_size, self.NUM_ENTRIES, num_pages, page, heads, self.HEAD_BYTES)
 
-    def _check_transfer(self, backend, send, prefill_tp, decode_tp, total_heads):
+    def _check_transfer(
+        self,
+        backend,
+        send,
+        prefill_tp,
+        decode_tp,
+        total_heads,
+        src_pages=SRC_PAGES,
+        dst_pages=DST_PAGES,
+        num_pages=NUM_PAGES,
+        page=PAGE_SIZE,
+    ):
+        """Both page lists end at the window's last token page; the decode's
+        slots the prefill holds no page for stay unwritten."""
         rng = np.random.default_rng(0)
-        window_shape = (self.NUM_ENTRIES, len(self.SRC_PAGES), self.PAGE_SIZE)
+        # The window's token pages, oldest first.
+        token_pages = max(len(src_pages), len(dst_pages))
+        sent = min(len(src_pages), len(dst_pages))
+        window_shape = (self.NUM_ENTRIES, token_pages, page)
         window = rng.integers(
             0, 256, window_shape + (total_heads, self.HEAD_BYTES), dtype=np.uint8
         )
-        src_shape = self._pool_shape(tp_size=prefill_tp, total_heads=total_heads)
-        dst_shape = self._pool_shape(tp_size=decode_tp, total_heads=total_heads)
+        src_shape = self._pool_shape(prefill_tp, total_heads, num_pages, page)
+        dst_shape = self._pool_shape(decode_tp, total_heads, num_pages, page)
         src_bytes = int(np.prod(src_shape))
         # Prefill pages outside the window hold bytes a wrong page stride copies.
         memory = np.concatenate(
@@ -1819,26 +1835,29 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             heads = self._rank_heads(
                 rank=rank, tp_size=prefill_tp, total_heads=total_heads
             )
-            src_pools[rank][:, self.SRC_PAGES] = window[..., heads, :]
+            src_pools[rank][:, src_pages] = window[:, token_pages - len(src_pages) :][
+                ..., heads, :
+            ]
         for rank in range(decode_tp):
             heads = self._rank_heads(
                 rank=rank, tp_size=decode_tp, total_heads=total_heads
             )
-            expected[rank][:, self.DST_PAGES] = window[..., heads, :]
+            expected[rank][:, dst_pages[len(dst_pages) - sent :]] = window[
+                :, token_pages - sent :
+            ][..., heads, :]
 
         src_item_len = int(np.prod(src_shape[3:]))
         dst_item_len = int(np.prod(dst_shape[3:]))
         for dst_rank in range(decode_tp):
             dst_ptrs = [
-                src_bytes
-                + (dst_rank * self.NUM_ENTRIES + e) * self.NUM_PAGES * dst_item_len
+                src_bytes + (dst_rank * self.NUM_ENTRIES + e) * num_pages * dst_item_len
                 for e in range(self.NUM_ENTRIES)
             ]
             for src_rank in self._source_ranks(
                 prefill_tp=prefill_tp, decode_tp=decode_tp, dst_rank=dst_rank
             ):
                 src_ptrs = [
-                    (src_rank * self.NUM_ENTRIES + e) * self.NUM_PAGES * src_item_len
+                    (src_rank * self.NUM_ENTRIES + e) * num_pages * src_item_len
                     for e in range(self.NUM_ENTRIES)
                 ]
                 prefill = self._prefill_manager(
@@ -1848,6 +1867,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     total_heads=total_heads,
                     src_ptrs=src_ptrs,
                     item_len=src_item_len,
+                    page=page,
                 )
                 send(
                     memory=memory,
@@ -1856,6 +1876,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     decode_tp=decode_tp,
                     dst_ptrs=dst_ptrs,
                     item_len=dst_item_len,
+                    pages=(src_pages, dst_pages),
                 )
 
         np.testing.assert_array_equal(dst_pools, expected)
@@ -1878,6 +1899,135 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                         prefill_tp=prefill_tp,
                         decode_tp=decode_tp,
                         total_heads=total_heads,
+                    )
+
+    @staticmethod
+    def _window_units(length, tail, page):
+        """Token pages of the window a static pool keeping ``tail`` tokens of it
+        lists for a request of ``length`` tokens (both PD ends list this way)."""
+        allocator = SimpleNamespace(
+            state=None,
+            page_size=page,
+            get_kvcache=lambda: SimpleNamespace(request_window=None),
+            window_pool_names=lambda: ("swa",),
+            translate_swa_indices_for_transfer=lambda tokens: tokens,
+        )
+        requests = SimpleNamespace(req_to_token=torch.arange(length).reshape(1, -1))
+        storage = StaticKVStorage(requests, allocator)
+        storage.bind_window_retention(2047, {"swa": tail})
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+        units = storage.resume_units("swa", req, token_start=0, token_boundary=length)
+        return units.unit_ids.tolist()
+
+    def _window_cases(self, page):
+        """(length, case, prefill token pages, decode token pages) for Muse
+        Spark's tails: 2055 tokens (window plus draft block), 3200 with a rewind."""
+        for length in (32 * page + 127, 33 * page, 33 * page + 1):
+            native = self._window_units(length, 2055, page)
+            rewind = self._window_units(length, 3200, page)
+            self.assertEqual(native[-1], rewind[-1])
+            yield length, "prefill longer", rewind, native
+            yield length, "equal", native, native
+            # Resumed from the readers' window: it holds fewer of the rewind rows.
+            yield length, "prefill shorter", rewind[3:], rewind
+
+    def test_window_pages_land_by_token_position(self):
+        """BUG REGRESSION. A prefill can list more window pages than its decode
+        (a longer kept tail) or fewer (it resumed from the readers' window). Both
+        lists end at the request's last token, so each decode slot must receive
+        the page of its own tokens, never an older one."""
+        page, num_pages = 128, 40
+        rng = np.random.default_rng(1)
+        src_of, dst_of = rng.permutation(num_pages), rng.permutation(num_pages)
+        for backend, send in (
+            (MooncakeKVManager, self._send_mooncake),
+            (NixlKVManager, self._send_nixl),
+        ):
+            for prefill_tp, decode_tp, total_heads in ((1, 4, 2), (2, 4, 8)):
+                for length, case, src, dst in self._window_cases(page):
+                    with self.subTest(
+                        backend=backend.__name__,
+                        tp=(prefill_tp, decode_tp),
+                        length=length,
+                        case=case,
+                    ):
+                        self._check_transfer(
+                            backend=backend,
+                            send=send,
+                            prefill_tp=prefill_tp,
+                            decode_tp=decode_tp,
+                            total_heads=total_heads,
+                            src_pages=[int(src_of[u]) for u in src],
+                            dst_pages=[int(dst_of[u]) for u in dst],
+                            num_pages=num_pages,
+                            page=page,
+                        )
+
+    def test_block_scales_land_with_their_window_pages(self):
+        """BUG REGRESSION. A block-scaled window sends its scales over the same
+        page lists as its pages: they pair by token position too."""
+        page = 128
+        for length, case, src, dst in self._window_cases(page):
+            with self.subTest(length=length, case=case):
+                manager = object.__new__(MooncakeKVManager)
+                manager.request_status = {42: KVPoll.Transferring}
+                manager.attn_tp_size = 1
+                manager.pp_size = 1
+                manager.is_mla_backend = False
+                manager.is_hybrid_mla_backend = False
+                manager.kv_args = SimpleNamespace(
+                    engine_rank=0,
+                    state_types=[StateType.SWA, StateType.BLOCK_SCALE_SWA],
+                    state_data_ptrs=[[1000], [1100]],
+                    state_item_lens=[[64], [4]],
+                    state_dim_per_tensor=[[], []],
+                    state_layer_ids=[[], []],
+                )
+                manager.sent = []
+                manager._send_kvcache_generic = lambda **kw: (
+                    manager.sent.append(kw) or 0
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(Mock(return_value=0)),
+                    state=[[1000], [1100]],
+                    peer_state=[[2000], [2100]],
+                )
+                # Token page u sits in page 100 + u on the prefill, 300 + u on the decode.
+                src_pages = np.array(src, dtype=np.int32) + 100
+                dst_pages = np.array(dst, dtype=np.int32) + 300
+                req = SimpleNamespace(
+                    room=42,
+                    mooncake_session_id="session",
+                    dst_state_indices=[dst_pages, dst_pages],
+                )
+                decode_info = SimpleNamespace(
+                    dst_attn_tp_size=1,
+                    dst_state_data_ptrs=[[2000], [2100]],
+                    dst_state_item_lens=[[64], [4]],
+                    dst_state_dim_per_tensor=[[], []],
+                    dst_state_layer_ids=[[], []],
+                )
+                with get_context().override_server_args(enable_unified_memory=False):
+                    rc = MooncakeKVManager.maybe_send_extra(
+                        manager,
+                        req,
+                        [src_pages, src_pages],
+                        None,
+                        target_rank_registration_info=decode_info,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    [kw["state_type"] for kw in manager.sent],
+                    [StateType.SWA, StateType.BLOCK_SCALE_SWA],
+                )
+                newest = sorted(set(src) & set(dst))
+                for kw in manager.sent:
+                    self.assertEqual(
+                        list(kw["prefill_data_indices"] - 100), newest, kw["state_type"]
+                    )
+                    self.assertEqual(
+                        list(kw["dst_data_indices"] - 300), newest, kw["state_type"]
                     )
 
     def test_unsliceable_layouts_are_rejected(self):

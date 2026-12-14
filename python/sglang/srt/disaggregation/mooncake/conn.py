@@ -73,6 +73,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.disaggregation.utils import (
+    align_window_destinations,
     align_window_tails,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -3150,8 +3151,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
-        prefill_state_indices = align_window_tails(
-            self.kv_args, prefill_state_indices, req.dst_state_indices
+        prefill_state_indices, dst_state_indices = (
+            align_window_tails(
+                self.kv_args, prefill_state_indices, req.dst_state_indices
+            ),
+            align_window_destinations(
+                self.kv_args, prefill_state_indices, req.dst_state_indices
+            ),
         )
         for i, st in enumerate(state_types):
             indices = (
@@ -3208,9 +3214,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_item_lens, dst_dim_per_tensor = [], []
                 dst_state_layer_ids = []
                 dst_keys = ()
-            dst_indices = (
-                req.dst_state_indices[i] if i < len(req.dst_state_indices) else []
-            )
+            dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else []
 
             if st == StateType.MAMBA:
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
@@ -3347,13 +3351,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
-                if st == StateType.SWA and len(src_indices) < len(dst_indices_local):
-                    # Both window lists end at the last token: a prefill holding fewer
-                    # rows than the decode binds (it resumed from the readers' window)
-                    # fills the decode's newest slots.
-                    dst_indices_local = dst_indices_local[
-                        len(dst_indices_local) - len(src_indices) :
-                    ]
                 if st == StateType.DSA and get_parallel().enable_kv_cache_sharding:
                     src_indices, dst_indices_local = self._prepare_sharded_dsa_indices(
                         src_indices, dst_indices_local
@@ -3369,8 +3366,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if len(src_indices) != len(dst_indices_local):
                     # These components are position- or request-indexed:
                     # truncating silently misaligns rows and corrupts KV.
-                    # Paged SWA/DSA tolerate a 1-page drift -> keep the
-                    # lenient truncation below.
+                    # Window entries arrive paired by position
+                    # (align_window_tails); paged DSA tolerates a 1-page drift
+                    # -> keep the lenient truncation below.
                     if self._requires_exact_state_index_match(st):
                         raise RuntimeError(
                             f"{st.upper()} state index length mismatch: "

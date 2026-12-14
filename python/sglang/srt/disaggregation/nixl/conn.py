@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.transport.base import (
     Status,
 )
 from sglang.srt.disaggregation.utils import (
+    align_window_destinations,
     align_window_tails,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -3356,8 +3357,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 f"NIXL state layout rejected for {peer_name}: {rejection}"
             )
         state_types = getattr(self.kv_args, "state_types", []) or []
-        prefill_state_indices = align_window_tails(
-            self.kv_args, prefill_state_indices, dst_state_indices
+        prefill_state_indices, dst_state_indices = (
+            align_window_tails(self.kv_args, prefill_state_indices, dst_state_indices),
+            align_window_destinations(
+                self.kv_args, prefill_state_indices, dst_state_indices
+            ),
         )
         src_state_data_ptrs = self.kv_args.state_data_ptrs or []
         src_state_item_lens = self.kv_args.state_item_lens or []

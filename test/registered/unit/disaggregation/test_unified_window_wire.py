@@ -27,11 +27,16 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
+    Region,
     WindowLayers,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+from sglang.srt.mem_cache.kv.plan import WireEntry, plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.static_kv_storage import (
+    StaticKVStorage,
+    _StaticStateEntries,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -215,16 +220,67 @@ class TestStateEntryAgreement(CustomTestCase):
 
     def test_prefill_sends_the_tail_its_decode_keeps(self):
         kv_args = SimpleNamespace(
-            state_types=[StateType.SWA, StateType.SWA, StateType.SWA],
-            state_sub_pools=["window_16", "window_8", None],
+            state_types=[
+                StateType.SWA,
+                StateType.SWA,
+                StateType.SWA,
+                StateType.BLOCK_SCALE_SWA,
+                StateType.MAMBA,
+            ],
+            state_sub_pools=["window_16", "window_8", None, None, None],
         )
+        prefill = [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12], [13, 14, 15], [16, 17]]
         aligned = align_window_tails(
-            kv_args,
-            [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12]],
-            [[0, 0, 0, 0], [0, 0, 0], [0, 0]],
+            kv_args, prefill, [[0, 0, 0, 0], [0, 0, 0], [0, 0], [0, 0], [0]]
         )
-        # A sub-pool window keeps its newest pages; a static pool's entry is unchanged.
-        self.assertEqual(aligned, [[1, 2, 3, 4], [7, 8, 9], [10, 11, 12]])
+        # Every window entry keeps its newest pages, a static pool's and the
+        # block scales of its pages included; other state is untouched.
+        self.assertEqual(
+            aligned, [[1, 2, 3, 4], [7, 8, 9], [11, 12], [14, 15], [16, 17]]
+        )
+        self.assertEqual(prefill[2], [10, 11, 12])
+
+    def test_a_static_pool_declares_its_window_tail(self):
+        def registered(tail):
+            allocator = SimpleNamespace(
+                page_size=128,
+                get_kvcache=lambda: SimpleNamespace(request_window=None),
+                window_pool_names=lambda: ("swa",),
+            )
+            storage = StaticKVStorage(None, allocator)
+            storage.bind_window_retention(2047, {"swa": tail})
+            region = Region(ptrs=(0,), lens=(128,), item_lens=(64,))
+            storage._state_entries = _StaticStateEntries(
+                owner_view=None,
+                regions={"state0": region, "state1": region, "state2": region},
+                views={},
+                wire_entries=tuple(
+                    WireEntry(sub_pool=f"state{i}", part="", state_type=st)
+                    for i, st in enumerate(
+                        (StateType.SWA, StateType.BLOCK_SCALE_SWA, StateType.MAMBA)
+                    )
+                ),
+            )
+            kv_args = KVArgs()
+            setup_state_kv_args(
+                kv_args, storage, window_tails=storage.retained_window_lengths()
+            )
+            return state_wire(kv_args)
+
+        self.assertEqual(
+            registered(2055),
+            [["swa", None, 2055], ["block_scale_swa", None, 2055], ["mamba", None]],
+        )
+        # Muse Spark: a prefill without the draft's reach against a decode with it.
+        with self.assertRaisesRegex(RuntimeError, "shorter window tail"):
+            check_state_wire(registered(2047), registered(2055))
+        check_state_wire(registered(2055), registered(2055))
+        # A longer prefill tail pairs: the sender keeps its newest pages.
+        check_state_wire(registered(3200), registered(2055))
+        # A peer that declares no tail (an older build) does not pair.
+        undeclared = [entry[:2] for entry in registered(2055)]
+        with self.assertRaisesRegex(RuntimeError, "PD state entry mismatch"):
+            check_state_wire(undeclared, registered(2055))
 
     def test_bootstrap_compares_each_pipeline_stage(self):
         stage_wires = [
