@@ -1,6 +1,7 @@
 """PD decode: requests whose KV has arrived keep moving while a retracted request waits,
 and with SGLANG_DISAGG_DECODE_OUTPUT_RESERVE admission reserves each request's remaining
-output, so decode growth never outruns the pool.
+output, so decode growth never outruns the pool; with SGLANG_ENABLE_DISAGG_DECODE_YIELD
+at-rest KV kept outside the allocator gives way before decode waits.
 
 Drives the real decode-side queues (admission, transfer polling, prebuilt batches,
 retraction and resume) on CPU; only the KV transport and the model forward are stubbed.
@@ -84,6 +85,33 @@ def _make_req(rid, prompt_len, max_new_tokens, *, room=0, ignore_eos=False):
     )
 
 
+class _AtRestHold:
+    """Stands in for an at-rest KV keeper (Atrium): pages it took from the pool and
+    gives back from the tail on demand, none while pinned (a copy still reads them)."""
+
+    def __init__(self, allocator, tokens):
+        self.allocator = allocator
+        self.held = allocator.alloc(tokens)
+        self.pinned = False
+        self.slack_tokens = None
+        self.reclaims = []
+
+    def reclaimable_tokens(self):
+        return 0 if self.pinned else len(self.held)
+
+    def unreclaimable_tokens(self):
+        return len(self.held) if self.pinned else 0
+
+    def reclaim(self, num_tokens):
+        freed = 0 if self.pinned else min(num_tokens, len(self.held))
+        if freed:
+            keep = len(self.held) - freed
+            self.allocator.free(self.held[keep:])
+            self.held = self.held[:keep]
+        self.reclaims.append(freed)
+        return freed
+
+
 class _Receiver:
     """Stands in for the KV transport: the prefill's write lands at step `done_at`,
     together with the room id and first token it writes into the metadata slot."""
@@ -132,6 +160,8 @@ class _DecodeNode:
         self.step_count = 0
         self.retractions = []
         self.next_room = 1000
+        # rid -> output length at which the model emits EOS.
+        self.stop_at = {}
         self.req_to_token_pool = DecodeReqToTokenPool(
             size=ROWS,
             max_context_len=pool_size,
@@ -365,6 +395,24 @@ class _DecodeNode:
         self.scheduler.request_retirer.output_reserve = pq.output_reserve
         return pq.output_reserve
 
+    def enable_yield(self, hold_tokens=0):
+        """SGLANG_ENABLE_DISAGG_DECODE_YIELD on the output reserve, with an at-rest
+        hold of ``hold_tokens``."""
+        pq = self.scheduler.disagg_decode_prealloc_queue
+        hold = None
+        with envs.SGLANG_DISAGG_DECODE_OUTPUT_RESERVE.override(True):
+            with envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.override(True):
+                pq.output_reserve = DecodeOutputReserve.from_env(
+                    allocator=self.allocator,
+                    initial=pq.num_reserved_decode_tokens,
+                    capacity=pq.max_total_num_tokens,
+                )
+                if hold_tokens:
+                    hold = _AtRestHold(self.allocator, hold_tokens)
+                    assert self.allocator.attach_external_cache(hold)
+        self.scheduler.request_retirer.output_reserve = pq.output_reserve
+        return hold
+
     def late_bind_snapshot(self):
         """The load snapshot this rank publishes under late binding."""
         pq = self.scheduler.disagg_decode_prealloc_queue
@@ -382,7 +430,16 @@ class _DecodeNode:
         stats.on_publish(load)
         return load
 
-    def arrive(self, rid, prompt_len, max_new_tokens, done_at, *, ignore_eos=False):
+    def arrive(
+        self,
+        rid,
+        prompt_len,
+        max_new_tokens,
+        done_at,
+        *,
+        ignore_eos=False,
+        stop_at=None,
+    ):
         self.next_room += 1
         req = _make_req(
             rid,
@@ -391,6 +448,8 @@ class _DecodeNode:
             room=self.next_room,
             ignore_eos=ignore_eos,
         )
+        if stop_at is not None:
+            self.stop_at[rid] = stop_at
         receiver = _Receiver(self, self.next_room, done_at)
         decode_req = DecodeRequest(req=req, kv_receiver=receiver)
         receiver.decode_req = decode_req
@@ -433,7 +492,8 @@ class _DecodeNode:
             self.retractions.append((self.step_count, retracted, self.transfer_rids()))
         if batch is not None and not batch.is_empty():
             for req in batch.reqs:
-                req.output_ids.append(TOKEN)
+                stop = len(req.output_ids) + 1 == self.stop_at.get(req.rid)
+                req.output_ids.append(EOS if stop else TOKEN)
                 req.update_finish_state()
                 if req.finished():
                     s.request_retirer.release(req, checkpoint=True)
@@ -454,6 +514,13 @@ class _DecodeNode:
     def prealloc_rids(self):
         queue = self.scheduler.disagg_decode_prealloc_queue.queue
         return [decode_req.req.rid for decode_req in queue.items()]
+
+    def step_until_retracted(self, steps):
+        for _ in range(steps):
+            self.step()
+            if self.retracted_rids():
+                return self.retracted_rids()
+        raise AssertionError(f"no retraction in {steps} steps")
 
     def run_to_end(self, reqs, steps=5000):
         for _ in range(steps):
@@ -478,11 +545,12 @@ class _DecodeNodeTestCase(CustomTestCase):
             "test", disaggregation_decode_retraction_backup="cpu_tensor"
         )
 
-    def _assert_conserved(self, node, reqs):
+    def _assert_conserved(self, node, reqs, hold=None):
         for req in reqs:
             self.assertTrue(req.finished(), req.rid)
             self.assertNotIsInstance(req.finished_reason, FINISH_ABORT, req.rid)
-        self.assertEqual(node.allocator.available_size(), node.pool_size)
+        held = 0 if hold is None else len(hold.held)
+        self.assertEqual(node.allocator.available_size() + held, node.pool_size)
 
 
 class TestDecodeRetractionTransferProgress(_DecodeNodeTestCase):
@@ -743,6 +811,155 @@ class TestDecodeOutputReserve(_DecodeNodeTestCase):
         retirer.retract(req, offload_kv=False)
         retirer.abort_retracted(req, reason=FINISH_ABORT())
         self.assertEqual((reserve.retracted_reqs, reserve.retract_aborts), (0, 1))
+
+
+class TestDecodeYield(_DecodeNodeTestCase):
+    """SGLANG_ENABLE_DISAGG_DECODE_YIELD: on the output reserve, an at-rest hold
+    gives pages back before decode waits or retracts."""
+
+    HOLD = 4000
+
+    def _pair(self, node):
+        # 13,000 final tokens: more than a SMALL_POOL keeps free beside the hold.
+        return [
+            node.arrive("a", 6000, 2000, done_at=0),
+            node.arrive("b", 3000, 2000, done_at=0),
+        ]
+
+    def test_retracted_request_resumes_next_step_from_at_rest_cache(self):
+        """The incident: a retracted request waited for minutes beside at-rest cache
+        it could have used; it must resume within one step once the cache can yield."""
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(self.HOLD)
+        hold.pinned = True
+        reqs = self._pair(node)
+        node.step_until_retracted(2500)
+        hold.pinned = False
+        node.step()
+        self.assertEqual(node.retracted_rids(), [])
+        self.assertGreater(sum(hold.reclaims), 0)
+        node.run_to_end(reqs)
+        self.assertEqual(len(node.retractions), 1)
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual(reserve.retracted_reqs, 1)
+        # The hold gave only what decode lacked: 13,000 final tokens, 12,384 free.
+        self.assertLess(self.HOLD - len(hold.held), 700)
+        self._assert_conserved(node, reqs, hold)
+
+    def test_without_yield_retracted_request_waits_beside_at_rest_cache(self):
+        """Control: the same sequence with the hold invisible to SGLang."""
+        node = _DecodeNode(SMALL_POOL)
+        hold = _AtRestHold(node.allocator, self.HOLD)
+        reqs = self._pair(node)
+        node.step_until_retracted(2500)
+        retracted_at = node.step_count
+        while node.retracted_rids():
+            node.step()
+        # It resumed only when the other request finished and freed its KV.
+        self.assertGreater(node.step_count - retracted_at, 100)
+        node.run_to_end(reqs)
+        self._assert_conserved(node, reqs, hold)
+
+    def test_head_request_admitted_from_cache_instead_of_overtaken(self):
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(8000)
+        pq = node.scheduler.disagg_decode_prealloc_queue
+        pq.prealloc_max_overtakes = 8
+        reqs = [node.arrive("head", 9000, 100, done_at=5)]
+        reqs += [node.arrive(f"s{i}", 100, 100, done_at=5) for i in range(8)]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        self.assertEqual(pq._num_overtaking_admissions, 0)
+        # The head took the hold's tail it lacked: 9,000 tokens against 8,384 free.
+        self.assertEqual(hold.reclaims[0], 9000 - (SMALL_POOL - 8000))
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self._assert_conserved(node, reqs, hold)
+
+    def test_without_yield_head_request_is_overtaken(self):
+        """Control: the head does not fit in free pages and is passed over."""
+        node = _DecodeNode(SMALL_POOL)
+        _AtRestHold(node.allocator, 8000)
+        pq = node.scheduler.disagg_decode_prealloc_queue
+        pq.prealloc_max_overtakes = 8
+        node.arrive("head", 9000, 100, done_at=5)
+        for i in range(8):
+            node.arrive(f"s{i}", 100, 100, done_at=5)
+        node.step()
+        self.assertEqual(node.prealloc_rids(), ["head"])
+        self.assertGreater(pq._num_overtaking_admissions, 0)
+
+    def test_decode_growth_takes_cache_pages_instead_of_retracting(self):
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(self.HOLD)
+        reqs = self._pair(node)
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self.assertLess(self.HOLD - len(hold.held), 700)
+        self._assert_conserved(node, reqs, hold)
+
+    def test_decode_growth_retracts_once_the_cache_is_spent(self):
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(500)
+        # 18,000 final tokens: more than the whole pool.
+        reqs = [
+            node.arrive("a", 9000, 2000, done_at=0),
+            node.arrive("b", 5000, 2000, done_at=0),
+        ]
+        node.step_until_retracted(2500)
+        self.assertEqual(len(hold.held), 0)
+        node.run_to_end(reqs)
+        self._assert_conserved(node, reqs, hold)
+
+    def test_no_reclaim_while_free_pages_cover_demand(self):
+        node = _DecodeNode(4 * SMALL_POOL)
+        hold = node.enable_yield(self.HOLD)
+        reqs = self._pair(node)
+        node.run_to_end(reqs)
+        self.assertEqual(hold.reclaims, [])
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertIsNotNone(reserve.slack)
+        self.assertEqual(hold.slack_tokens, reserve.slack)
+        self._assert_conserved(node, reqs, hold)
+
+    def test_early_stops_teach_the_estimate_and_cache_absorbs_errors(self):
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(6000)
+        outputs = [100, 1500, 300, 50, 900, 2000, 200, 700]
+        reqs = []
+        for wave in range(3):
+            reqs += [
+                node.arrive(
+                    f"w{wave}r{i}", 1500, 4000, done_at=node.step_count, stop_at=out
+                )
+                for i, out in enumerate(outputs)
+            ]
+            node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self.assertGreater(sum(hold.reclaims), 0)
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual(reserve.mean_output_tokens(), -(-sum(outputs) // len(outputs)))
+        self._assert_conserved(node, reqs, hold)
+
+    def test_switch_off_attaches_nothing(self):
+        node = _DecodeNode(SMALL_POOL)
+        hold = _AtRestHold(node.allocator, self.HOLD)
+        self.assertFalse(node.allocator.attach_external_cache(hold))
+        self.assertIsNone(node.allocator.external_cache)
+
+    def test_yield_requires_the_output_reserve(self):
+        """Flag drift fails at startup instead of yielding to an unsized admission."""
+        node = _DecodeNode(SMALL_POOL)
+        pq = node.scheduler.disagg_decode_prealloc_queue
+        with envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.override(True):
+            with self.assertRaisesRegex(
+                RuntimeError, "SGLANG_DISAGG_DECODE_OUTPUT_RESERVE=1"
+            ):
+                DecodeOutputReserve.from_env(
+                    allocator=node.allocator,
+                    initial=pq.num_reserved_decode_tokens,
+                    capacity=pq.max_total_num_tokens,
+                )
 
 
 if __name__ == "__main__":
