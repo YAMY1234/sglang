@@ -261,6 +261,8 @@ class HitPrefixReleaseStats(msgspec.Struct):
     released_tokens: int = 0
     # Eligible, but a landing retry keeps its prefix for the full send.
     kept_reqs: int = 0
+    # The request's disagg_hit_prefix_cap was below its loaded prefix.
+    capped_reqs: int = 0
     # Decode asked for less than the released prefix; the send failed.
     send_refused: int = 0
 
@@ -793,6 +795,10 @@ class SchedulerDisaggregationPrefillMixin:
         kv = req.kv
         page_size = self.token_to_kv_pool_allocator.page_size
         loaded = req.materialized_host_hit_len() // page_size * page_size
+        cap = req.disagg_hit_prefix_cap
+        if cap is not None and cap < loaded:
+            loaded = cap
+            queue.hit_prefix_stats.capped_reqs += 1
         if (
             loaded == 0
             or kv.cache_protected_len

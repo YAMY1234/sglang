@@ -325,6 +325,30 @@ class TestPrefillSendProtection(CustomTestCase):
             release_kv_cache(req, cache, checkpoint=False)
             self.assertEqual(allocator.freed, set(row[8:]))
 
+    def test_released_hit_prefix_stops_at_the_requests_cap(self):
+        """A cap frees only the loaded prefix before it (decode lands that part,
+        the rest goes in the send); a cap of 0 frees none of it."""
+        for cap, released in ((5, 5), (0, 0), (12, 8)):
+            with (
+                self.subTest(cap=cap),
+                get_context().override_server_args(page_size=1),
+            ):
+                pool, allocator, cache = _pools("python")
+                scheduler = _scheduler(cache, allocator, pool)
+                scheduler.disagg_release_hit_prefix = True
+                req = _hit_prefix_req(pool, allocator, cache)
+                req.disagg_hit_prefix_cap = cap
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+
+                scheduler._mark_prefill_complete(req)
+                mark = req.disagg_kv_sender.mark_prefill_complete
+                if released:
+                    mark.assert_called_once_with(released_prefix_len=released)
+                else:
+                    mark.assert_called_once_with()
+                self.assertEqual(allocator.freed, set(row[:released]))
+                self.assertEqual(req.kv.released_prefix_len, released)
+
     def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
         """Prefill keeps the loaded prefix of a request that may still insert
         it into its tree, is voided for a recompute, cannot be recomputed from
