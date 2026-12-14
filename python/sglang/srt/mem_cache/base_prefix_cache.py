@@ -418,6 +418,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     kv_events: Optional[KVCacheEventRecorder] = None
     # Additional reader reaches keyed by actual storage band, not attention role.
     draft_window_reaches: Optional[dict[str, int]] = None
+    # SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE with an external linker attached.
+    external_load_quarantine = False
 
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled

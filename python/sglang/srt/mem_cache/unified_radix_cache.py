@@ -773,9 +773,19 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         self.external_load_quarantine = True
         self.check_hicache_events = self._check_linker_events_with_quarantine
+        # Compaction moves a live page's physical storage (its virtual id stays);
+        # a late read targets the old address, so nothing moves while one is held.
+        storage = self.kv_storage()
+        storage.add_pin_source(
+            storage.sub_pool_names(), lambda: self._held_failed_loads > 0
+        )
 
     def reset(self) -> None:
         if self.linker is not None:
+            if self.external_load_quarantine:
+                # The allocator clear after every reset returns the held slots.
+                self.linker.cache_linker.quarantine_clear()
+                self._held_failed_loads = 0
             self.linker.reset()
         self._reset_full()
 
@@ -1795,7 +1805,7 @@ class UnifiedRadixCache(BasePrefixCache):
         lo, hi = req.kv.cache_protected_len, owned_kv_len
         kept_start, kept_end = max(start, lo), min(end, hi)
         if (kept_start, kept_end) != (start, end):
-            # Rows outside [lo, hi) belong to the tree (a chunk checkpoint) or to no one.
+            # A bug: chunk checkpoints leave an unverified load's rows to the row.
             logger.error(
                 "Load quarantine of %s: rows [%d, %d) are outside the row's own [%d, %d)",
                 req.rid,
@@ -1805,6 +1815,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 hi,
             )
         if kept_start >= kept_end:
+            self._held_failed_loads -= 1
             self.free_kv_row(req.kv, [(lo, hi)])
             return
         row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
@@ -4953,11 +4964,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # After the failure consensus, so every attention rank keeps the same rows.
         keeps_slots = self.linker.cache_linker.load_keeps_slots
         for req in failed:
-            req.load_quarantine = keeps_slots(req.rid)
+            if req.load_quarantine is None:
+                req.load_quarantine = keeps_slots(req.rid)
+                self._held_failed_loads += req.load_quarantine is not None
 
     # Cached at linker attachment; reading the feature flag never calls a property.
     external_linker_recomputes_failed_loads = False
-    external_load_quarantine = False
+    # Failed loads from their keep decision until their slots are taken back.
+    _held_failed_loads = 0
     _configure_void_recompute = None
 
     def void_failed_external_load(self, req: Req) -> None:
@@ -5031,7 +5045,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 [bool(success) for success in successes.tolist()]
             )
         if quarantine_count:
-            for slots in linker.cache_linker.quarantine_take(quarantine_count):
+            taken = linker.cache_linker.quarantine_take(quarantine_count)
+            self._held_failed_loads -= len(taken)
+            for slots in taken:
                 self.token_to_kv_pool_allocator.free(slots[PoolName.KV])
         linker.check_prefetch_events()
 

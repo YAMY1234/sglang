@@ -27,7 +27,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
-from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolHitPolicy,
@@ -909,6 +909,10 @@ class _QuarantineLinker(_InMemoryUnifiedCacheLinker):
         self.quiet -= n
         return taken
 
+    def quarantine_clear(self):
+        self.calls.append("quarantine_clear")
+        self.held, self.quiet = [], 0
+
 
 def _reduce_with_peer(peer_values):
     """``_all_reduce_attn_groups`` with one more rank, which reports ``peer_values.pop(0)``."""
@@ -1401,8 +1405,12 @@ class TestUnifiedCacheLinkerPythonBackend(
 
         consumer, allocator, req_pool = build_fixture(cfg)
         linker = _QuarantineLinker(stored_keys)
-        with envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.override(quarantine):
+        with (
+            envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.override(quarantine),
+            patch.object(type(consumer.kv_storage()), "add_pin_source") as add_pin,
+        ):
             consumer.init_cache_linker(linker)
+        self.pins = [busy for (_, busy), _ in add_pin.call_args_list]
         consumer.write_through_threshold = sys.maxsize
         self._insert(consumer, allocator, req_pool, tokens[:2])
 
@@ -1509,6 +1517,7 @@ class TestUnifiedCacheLinkerPythonBackend(
             quarantine=False
         )
         self.assertNotIn("check_hicache_events", vars(consumer))
+        self.assertEqual(self.pins, [])
         linker.failed_rids.add(req.rid)
         self.assertEqual(consumer.failed_external_loads([req]), [req])
         self.assertIsNone(req.load_quarantine)
@@ -1519,6 +1528,130 @@ class TestUnifiedCacheLinkerPythonBackend(
         consumer.check_hicache_events()
         self.assertEqual(linker.calls, [])
         consumer.sanity_check()
+
+    @staticmethod
+    def _as_chunk(req, *, computed_len):
+        """``req`` mid chunked prefill: its prompt goes on past ``computed_len``."""
+        prompt = array("q", range(1, computed_len + 5))
+        req.origin_input_ids, req.full_untruncated_fill_ids = prompt, array("q", prompt)
+        req.extend_end = computed_len
+
+    @staticmethod
+    def _tree_path(cache, length):
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", range(1, length + 1))))
+        )
+        return cache.path_device_indices(match.last_device_node)
+
+    def test_chunked_failed_load_stays_out_of_tree_and_is_quarantined(self):
+        consumer, allocator, linker, req, loaded, window = self._failed_quarantine_load(
+            quarantine=True
+        )
+        self._as_chunk(req, computed_len=6)
+        # Another request published the same tokens: inserting this chunk would
+        # free the loaded rows as duplicates of its pages.
+        self._insert(consumer, allocator, consumer.req_to_token_pool, list(range(1, 7)))
+        tree = self._tree_path(consumer, 6)
+        self.assertEqual(len(tree), 6)
+        row = consumer.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :6].clone()
+        before = self._band_free(allocator)
+
+        checkpoint_kv_cache(req, consumer)
+        self.assertEqual((req.prefix_len, req.kv.cache_protected_len), (6, 2))
+        self.assertEqual(self._band_free(allocator), before)
+        self.assertTrue(
+            torch.equal(
+                consumer.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :6], row
+            )
+        )
+
+        # Read fine here, failed on a peer: the MAX verdict fails it on both.
+        with patch.object(
+            consumer, "_all_reduce_attn_groups", _reduce_with_peer([[1]])
+        ):
+            self.assertEqual(consumer.failed_external_loads([req]), [req])
+        self.assertEqual(req.load_quarantine, (2, 4))
+        consumer.void_failed_external_load(req)
+        checkpoint_kv_cache(req, consumer)
+        self.assertTrue(torch.equal(self._tree_path(consumer, 6), tree))
+        self.assertFalse(torch.isin(tree, loaded).any())
+
+        release_kv_cache(req, consumer, checkpoint=False)
+        (held,) = linker.held
+        self.assertTrue(torch.equal(held[PoolName.KV], loaded))
+        self.assertEqual(self._band_free(allocator), (before[0] + 2, before[1] + 2))
+        self._assert_never_handed_out(allocator, loaded, window)
+        linker.quiet = 1
+        consumer.check_hicache_events()
+        self.assertEqual(self._band_free(allocator), (before[0] + 4, before[1] + 4))
+        consumer.sanity_check()
+
+    def _verified_chunk_inserts(self, *, quarantine):
+        consumer, allocator, _, req, _, _ = self._failed_quarantine_load(
+            quarantine=quarantine
+        )
+        self._as_chunk(req, computed_len=6)
+        checkpoint_kv_cache(req, consumer)
+        hit_before_result = len(self._tree_path(consumer, 6))
+        self.assertEqual(consumer.failed_external_loads([req]), [])
+        computed = allocator.alloc(2)
+        consumer.req_to_token_pool.write((req.kv.req_pool_idx, slice(6, 8)), computed)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = 8
+        req.extend_end = 8
+        checkpoint_kv_cache(req, consumer)
+        inserted = (
+            self._tree_path(consumer, 8).tolist(),
+            req.kv.cache_protected_len,
+            self._band_free(allocator),
+        )
+        release_kv_cache(req, consumer, checkpoint=False)
+        consumer.sanity_check()
+        return hit_before_result, inserted
+
+    def test_chunked_verified_load_inserts_as_without_quarantine(self):
+        off_hit, (off_path, off_protected, (off_full, off_swa)) = (
+            self._verified_chunk_inserts(quarantine=False)
+        )
+        on_hit, (on_path, on_protected, (on_full, on_swa)) = (
+            self._verified_chunk_inserts(quarantine=True)
+        )
+        # Off: the chunk enters the tree before its result has read the load.
+        self.assertEqual((off_hit, on_hit), (6, 2))
+        self.assertEqual(
+            (on_path, on_protected, on_full), (off_path, off_protected, off_full)
+        )
+        # The deferred insert never publishes the first chunk's window pages.
+        self.assertEqual(on_swa - off_swa, 2)
+
+    def test_load_quarantine_pins_pages_until_taken(self):
+        self.assertTrue(UnifiedCacheLinker.quarantines_failed_loads)
+        consumer, _, linker, req, _, _ = self._failed_quarantine_load(quarantine=True)
+        (pinned,) = self.pins
+        self.assertFalse(pinned())
+        linker.failed_rids.add(req.rid)
+        consumer.failed_external_loads([req])
+        self.assertTrue(pinned())
+        consumer.void_failed_external_load(req)
+        release_kv_cache(req, consumer, checkpoint=False)
+        self.assertTrue(pinned())
+        linker.quiet = 1
+        consumer.check_hicache_events()
+        self.assertFalse(pinned())
+
+    def test_cache_reset_drops_the_load_quarantine(self):
+        consumer, allocator, linker, req, _, _ = self._failed_quarantine_load(
+            quarantine=True
+        )
+        (pinned,) = self.pins
+        linker.failed_rids.add(req.rid)
+        consumer.failed_external_loads([req])
+        consumer.void_failed_external_load(req)
+        release_kv_cache(req, consumer, checkpoint=False)
+        consumer.reset()
+        allocator.clear()
+        self.assertEqual((linker.held, pinned()), ([], False))
+        consumer.check_hicache_events()
+        self.assertNotIn("quarantine_take", linker.calls)
 
     def _mamba_linker_consumer(self, tokens):
         self.cfg = CacheConfig(

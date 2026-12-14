@@ -329,7 +329,12 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
-    if not req.skip_radix_cache_insert:
+    # A load no batch result has verified yet stays the row's: no insert, no dedup
+    # free. Every attention rank holds the same unverified set.
+    if not req.skip_radix_cache_insert and not (
+        tree_cache.external_load_quarantine
+        and req.rid in tree_cache.linker.unverified_load_rids
+    ):
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end

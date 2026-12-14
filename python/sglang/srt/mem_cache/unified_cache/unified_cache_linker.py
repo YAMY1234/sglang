@@ -173,6 +173,9 @@ class UnifiedCacheLinker(ABC):
     # load failed computes again instead of aborting (prefill.py
     # _void_failed_loads); load_requeued then forgets the load.
     recomputes_failed_loads = False
+    # The engine implements the load-quarantine hooks below
+    # (SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE decides whether it calls them).
+    quarantines_failed_loads = True
     # Not None: hands this rank's own tier pages to the loads that read them
     # (claim_local; unified_cache_handover). Selected at wrapper startup.
     local_tier_claimer: Optional[object] = None
@@ -264,6 +267,9 @@ class UnifiedCacheLinker(ABC):
     def quarantine_take(self, n: int) -> list[dict[PoolName, torch.Tensor]]:
         """Remove and return the ``n`` oldest entries; the engine frees them."""
         return []
+
+    def quarantine_clear(self) -> None:
+        """Cache reset: drop every entry, whose slots the allocator clear returns."""
 
     @abstractmethod
     def offload(
