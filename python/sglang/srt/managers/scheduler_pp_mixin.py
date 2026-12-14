@@ -2504,6 +2504,11 @@ class SchedulerPPMixin:
                         }
                         ready_event = self.device_module.Event()
                         ready_event.record(self.device_module.current_stream())
+                    elif cur_batch.return_logprob:
+                        # The logprob payload packed its device lists on this
+                        # stream after ``event``.
+                        ready_event = self.device_module.Event()
+                        ready_event.record(self.device_module.current_stream())
                     # (last rank) buffer the outputs for async batch depth
                     last_rank_comm_queue.append(
                         (ready_event, PPProxyTensors(tensor_dict))

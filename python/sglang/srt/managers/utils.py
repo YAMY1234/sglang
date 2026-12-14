@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional, Union
@@ -300,8 +301,39 @@ def validate_input_length(
     return None
 
 
+# PP pickles non-top-level values; these lists hold device slices (no_copy_to_cpu), which
+# pickling would sync and restore on the sender's GPU index. Send them as one flat device
+# tensor under the same key, plus their shapes under ``key + _PP_SHAPES``.
+_PP_DEVICE_LISTS = (
+    "next_token_top_logprobs_val",
+    "next_token_top_logprobs_idx",
+    "next_token_token_ids_logprobs_val",
+)
+_PP_SHAPES = "__shapes"
+
+
+def _pp_pack_device_lists(payload: dict) -> None:
+    for key in _PP_DEVICE_LISTS:
+        values = payload[key]
+        if values and all(torch.is_tensor(v) for v in values):
+            payload[key] = torch.cat([v.reshape(-1) for v in values])
+            payload[key + _PP_SHAPES] = [tuple(v.shape) for v in values]
+
+
+def _pp_unpack_device_list(next_pp_outputs: PPProxyTensors, key: str):
+    value = next_pp_outputs[key]
+    shapes = next_pp_outputs.tensors.get(key + _PP_SHAPES)
+    if shapes is None:
+        return value
+    sizes = [math.prod(shape) for shape in shapes]
+    return [part.view(shape) for part, shape in zip(value.split(sizes), shapes)]
+
+
 def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
-    """Build the tensor payload needed to reconstruct PP output processing state."""
+    """Build the tensor payload needed to reconstruct PP output processing state.
+
+    Device lists are packed by kernels on the current stream; the caller orders its
+    send after them."""
 
     logits_output = result.logits_output
     assert logits_output is not None
@@ -310,7 +342,7 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
     logits_output.finalize_input_logprobs()
     sampling_mask_output = logits_output.sampling_mask_output
 
-    return {
+    payload = {
         "extend_input_len_per_req": result.extend_input_len_per_req,
         "extend_logprob_start_len_per_req": result.extend_logprob_start_len_per_req,
         "next_token_logprobs": result.logits_output.next_token_logprobs,
@@ -348,6 +380,8 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
         "input_token_ids_logprobs_val": result.logits_output.input_token_ids_logprobs_val,
         "input_token_ids_logprobs_idx": result.logits_output.input_token_ids_logprobs_idx,
     }
+    _pp_pack_device_lists(payload)
+    return payload
 
 
 def get_logprob_from_pp_outputs(
@@ -369,11 +403,15 @@ def get_logprob_from_pp_outputs(
         next_token_logits=None,
         hidden_states=None,
         next_token_logprobs=next_pp_outputs["next_token_logprobs"],
-        next_token_top_logprobs_val=next_pp_outputs["next_token_top_logprobs_val"],
-        next_token_top_logprobs_idx=next_pp_outputs["next_token_top_logprobs_idx"],
-        next_token_token_ids_logprobs_val=next_pp_outputs[
-            "next_token_token_ids_logprobs_val"
-        ],
+        next_token_top_logprobs_val=_pp_unpack_device_list(
+            next_pp_outputs, "next_token_top_logprobs_val"
+        ),
+        next_token_top_logprobs_idx=_pp_unpack_device_list(
+            next_pp_outputs, "next_token_top_logprobs_idx"
+        ),
+        next_token_token_ids_logprobs_val=_pp_unpack_device_list(
+            next_pp_outputs, "next_token_token_ids_logprobs_val"
+        ),
         next_token_token_ids_logprobs_idx=next_pp_outputs[
             "next_token_token_ids_logprobs_idx"
         ],
