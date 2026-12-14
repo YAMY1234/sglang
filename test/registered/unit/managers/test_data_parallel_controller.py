@@ -20,21 +20,32 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.bootstrap import WATCH
+from sglang.srt.disaggregation.decode import DecodeLateBindStats
+from sglang.srt.environ import envs
+from sglang.srt.managers import data_parallel_controller as dpc_module
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
     LoadBalanceMethod,
     WorkerPortHandshake,
+    _PrefillRoute,
 )
-from sglang.srt.managers.io_struct import ActiveRanksOutput
-from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.io_struct import AbortReq, ActiveRanksOutput
+from sglang.srt.managers.load_snapshot import (
+    DisaggregationMetrics,
+    LateBindMetrics,
+    LoadSnapshot,
+)
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -92,6 +103,8 @@ def _req(
     rid="USER",
     time_stats=None,
     input_embeds=None,
+    bootstrap_host="prefill",
+    bootstrap_port=8998,
 ):
     """Req stand-in; SimpleNamespace avoids pinning to the Req dataclass schema.
 
@@ -104,6 +117,9 @@ def _req(
         bootstrap_room=bootstrap_room,
         input_ids=None if input_embeds is not None else (input_ids or []),
         input_embeds=input_embeds,
+        bootstrap_host=bootstrap_host,
+        bootstrap_port=bootstrap_port,
+        disagg_prefill_dp_rank=None,
     )
 
 
@@ -638,6 +654,233 @@ class TestRefreshLoadBudgetThrottle(CustomTestCase):
             after_burst,
             "a stale-timestamp snapshot must not wipe the speculative state",
         )
+
+
+def _late_bind_server_args():
+    return get_context().override_server_args(
+        tp_size=2,
+        dp_size=2,
+        enable_dp_attention=True,
+        disaggregation_mode="decode",
+        disaggregation_decode_allocation_policy="prefill_complete",
+    )
+
+
+class TestDecodeLateBind(CustomTestCase):
+    """SGLANG_DISAGG_DECODE_LATE_BIND: the controller holds each request until
+    prefill reports it ready, then binds it to the rank with the most free KV."""
+
+    def setUp(self):
+        super().setUp()
+        ctl = self.ctl = _make_controller(num_dp_ranks=2)
+        # DP attention: control messages go to rank 0, which broadcasts them.
+        ctl.control_message_step = 2
+        ctl.context = zmq.Context()
+        self.addCleanup(ctl.context.destroy, 0)
+        ctl.load_snapshot_reader = MagicMock()
+        ctl.dispatching = ctl.total_requests_scheduler
+        ctl.refresh_load_budget_on_dispatch = True
+        ctl.init_dispatcher()
+        self.timestamp = 0.0
+        self.report({}, {})
+        self.status = MagicMock(recv_multipart=MagicMock(side_effect=zmq.Again()))
+        self.stage = MagicMock()
+        with (
+            envs.SGLANG_DISAGG_DECODE_LATE_BIND.override(True),
+            _late_bind_server_args(),
+            patch.object(dpc_module, "get_local_ip_auto", return_value="10.0.0.9"),
+            patch.object(
+                dpc_module, "get_zmq_socket_on_host", return_value=(5555, self.status)
+            ),
+        ):
+            ctl.maybe_init_late_bind()
+        self.binder = ctl.late_binder
+        self.binder._routes["prefill:8998"] = _PrefillRoute(
+            dp_size=1, follow_bootstrap_room=True, stages={0: [self.stage]}
+        )
+
+    def report(self, *ranks):
+        """The ranks' next load snapshots; each a dict of
+        total/used/held/ingested/retracted."""
+        self.timestamp += 1.0
+        self.ctl.load_snapshot_reader.read_all.return_value = [
+            _load(
+                dp_rank=rank,
+                timestamp=self.timestamp,
+                max_total_num_tokens=1000,
+                num_total_tokens=fields.get("total", 0),
+                num_used_tokens=fields.get("used", fields.get("total", 0)),
+                disaggregation=DisaggregationMetrics(
+                    mode="decode",
+                    decode_retracted_queue_reqs=fields.get("retracted", 0),
+                ),
+                late_bind=LateBindMetrics(
+                    ingested=fields.get("ingested", 0),
+                    held_tokens=fields.get("held", 0),
+                ),
+            )
+            for rank, fields in enumerate(ranks)
+        ]
+        self.ctl._last_refresh_time = 0.0
+
+    def prefill_reports(self, room, status=KVPoll.WaitingForInput):
+        self.status.recv_multipart.side_effect = [
+            [str(room).encode(), str(int(status)).encode(), b"0"],
+            zmq.Again(),
+        ]
+        self.binder.poll()
+
+    def sent(self, rank):
+        return [c.args[0] for c in self.ctl.workers[rank].send_pyobj.call_args_list]
+
+    def test_flag_off_leaves_the_controller_unchanged(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.dispatching = ctl.total_requests_scheduler
+        ctl.init_dispatcher()
+        with _late_bind_server_args():
+            ctl.maybe_init_late_bind()
+        self.assertIsNone(ctl.late_binder)
+        self.assertEqual(ctl.dispatching, ctl.total_requests_scheduler)
+        self.assertNotIn("event_loop", vars(ctl))
+        self.assertIs(type(ctl.dp_budget), DPBudget)
+
+    def test_holds_until_prefill_ready_then_binds_by_free_kv(self):
+        # Rank 1 uses more KV, but most of it is cache kept at rest.
+        self.report({"total": 600}, {"total": 900, "held": 500})
+        req = _req(bootstrap_room=7, input_ids=[0] * 100)
+        self.ctl.dispatching_with_trace(req)
+        self.stage.send_multipart.assert_called_once_with(
+            [WATCH, b"7", b"10.0.0.9", b"5555"], flags=zmq.NOBLOCK
+        )
+        self.binder.poll()
+        self.assertEqual(self.sent(0) + self.sent(1), [])
+        self.prefill_reports(7)
+        self.assertEqual((self.sent(0), self.sent(1)), ([], [req]))
+        # Another PP stage's notice of the same room binds nothing more.
+        self.prefill_reports(7)
+        self.assertEqual(self.sent(0) + self.sent(1), [req])
+
+    def test_back_to_back_binds_count_until_the_rank_ingests_them(self):
+        first, second = (_req(bootstrap_room=r, input_ids=[0] * 600) for r in (1, 2))
+        for req in (first, second):
+            self.binder.arrive(req)
+        self.prefill_reports(1)
+        self.prefill_reports(2)
+        self.assertEqual((self.sent(0), self.sent(1)), ([first], [second]))
+        # Rank 0's snapshot counts the first (awaiting KV) and says it ingested it.
+        self.report({"total": 600, "used": 0, "ingested": 1}, {})
+        self.ctl.refresh_load_budget()
+        budget = self.binder.budget
+        self.assertEqual([budget.headroom(0), budget.headroom(1)], [400, 400])
+
+    def test_second_giant_goes_to_the_rank_not_draining_for_the_first(self):
+        # Rank 0 waits to admit a 500-token giant; neither rank fits another.
+        self.report({"total": 1300, "used": 800}, {"total": 700})
+        giant = _req(bootstrap_room=3, input_ids=[0] * 400)
+        self.binder.arrive(giant)
+        self.prefill_reports(3)
+        self.assertEqual(self.sent(1), [giant])
+
+    def test_rank_with_retracted_requests_comes_after_ranks_that_can_admit(self):
+        # Rank 0 has more room, but preallocates nothing while a request is retracted.
+        self.report({"total": 100, "retracted": 1}, {"total": 900})
+        req = _req(bootstrap_room=11, input_ids=[0] * 10)
+        self.binder.arrive(req)
+        self.prefill_reports(11)
+        self.assertEqual((self.sent(0), self.sent(1)), ([], [req]))
+
+    def test_prefill_failure_binds_for_the_rank_to_report_it(self):
+        self.report({}, {"total": 100})
+        req = _req(bootstrap_room=4, input_ids=[0] * 10)
+        self.binder.arrive(req)
+        self.prefill_reports(4, KVPoll.Failed)
+        self.assertEqual(self.sent(0), [req])
+
+    def test_hold_timeout_binds_for_the_rank_to_time_out(self):
+        self.binder.hold_timeout_s = 0.0
+        req = _req(bootstrap_room=5, input_ids=[0] * 10)
+        self.binder.arrive(req)
+        self.binder.poll()
+        self.assertEqual(self.sent(0) + self.sent(1), [req])
+
+    def test_abort_of_held_request_reaches_its_rank_after_ingest(self):
+        self.report({"total": 100}, {})
+        req = _req(bootstrap_room=6, input_ids=[0] * 10, rid="gone")
+        self.binder.arrive(req)
+        abort = AbortReq(rid="gone")
+        self.ctl._request_dispatcher(abort)
+        # Forwarded as today, and the held request bound so its rank can abort it.
+        self.assertEqual((self.sent(0), self.sent(1)), ([abort], [req]))
+        self.binder.poll()
+        self.assertEqual(self.sent(0), [abort])
+        self.report({"total": 100}, {"total": 10, "ingested": 1})
+        self.binder.poll()
+        copy = self.sent(0)[1]
+        self.assertEqual((copy.rid, copy.abort_all), ("gone", False))
+        self.binder.poll()
+        self.assertEqual(len(self.sent(0)), 2)
+
+    def test_routed_request_is_counted_until_ingested(self):
+        self.ctl.refresh_load_budget()
+        self.ctl.dispatching_with_trace(_req(routed_dp_rank=1, input_ids=[0] * 300))
+        self.assertEqual(len(self.sent(1)), 1)
+        self.assertEqual(self.binder.budget.headroom(1), 700)
+
+    def test_requests_prefill_cannot_report_bind_at_arrival(self):
+        warmup = _req(bootstrap_room=0, input_ids=[0] * 10, bootstrap_host="2.2.2.2")
+        self.ctl.dispatching_with_trace(warmup)
+        self.binder._routes["prefill:8998"] = None  # prefill allocates early
+        req = _req(bootstrap_room=8, input_ids=[0] * 10)
+        self.ctl.dispatching_with_trace(req)
+        self.assertEqual(self.sent(0) + self.sent(1), [warmup, req])
+        self.stage.send_multipart.assert_not_called()
+
+    def test_first_request_fetches_the_prefill_route_off_the_loop(self):
+        stage = self.ctl.context.socket(zmq.PULL)
+        port = stage.bind_to_random_port("tcp://127.0.0.1")
+        route = "http://prefill:9000/route?prefill_dp_rank={}&prefill_cp_rank={}&target_tp_rank={}&target_pp_rank={}"
+        responses = {
+            route.format(-1, -1, -1, -1): {
+                "dp_size": 1,
+                "pp_size": 1,
+                "follow_bootstrap_room": True,
+                "decode_allocation_policy": "prefill_complete",
+            },
+            route.format(0, 0, 0, 0): {"rank_ip": "127.0.0.1", "rank_port": port},
+        }
+
+        def get(url, timeout):
+            return MagicMock(json=MagicMock(return_value=responses[url]))
+
+        req = _req(bootstrap_room=9, input_ids=[0] * 10, bootstrap_port=9000)
+        with patch.object(dpc_module.requests, "get", side_effect=get):
+            self.binder.arrive(req)
+            for _ in range(500):
+                self.binder.poll()
+                if stage.poll(10):
+                    break
+        self.assertEqual(stage.recv_multipart(), [WATCH, b"9", b"10.0.0.9", b"5555"])
+        self.assertEqual(self.sent(0) + self.sent(1), [])
+
+    def test_rank_counts_what_the_controller_sent(self):
+        handled = []
+        stats = DecodeLateBindStats(
+            get_prealloc_queue=lambda: SimpleNamespace(
+                queue=SimpleNamespace(items=lambda: [])
+            ),
+            get_running_reqs=lambda: [],
+            get_held_tokens=lambda: 4096,
+        )
+        handle = stats.counting(handled.append)
+        user, health = _req(rid="user"), _req(rid="HEALTH_CHECK_dispatch")
+        handle(user)
+        handle(health)
+        self.assertEqual(handled, [user, health])
+        load = _load(dp_rank=0, disaggregation=DisaggregationMetrics(mode="decode"))
+        with self.assertLogs("sglang.srt.disaggregation.decode", "INFO") as logs:
+            stats.on_publish(load)
+        self.assertEqual(load.late_bind, LateBindMetrics(ingested=1, held_tokens=4096))
+        self.assertIn("LATE_BIND queue dp=0 bound=0/0tok", logs.output[0])
 
 
 if __name__ == "__main__":

@@ -186,6 +186,17 @@ class DisaggregationMetrics(msgspec.Struct, array_like=True):
     kv_transfer_latency_ms: float = 0.0
 
 
+class LateBindMetrics(msgspec.Struct, array_like=True):
+    """Decode late binding (SGLANG_DISAGG_DECODE_LATE_BIND): what the DP
+    controller needs to count the rank's free KV exactly."""
+
+    # Generate requests this rank took off its socket, so the controller knows
+    # which of its binds the load numbers already include.
+    ingested: int
+    # KV the rank keeps at rest outside the allocator, counted in num_used_tokens.
+    held_tokens: int
+
+
 class QueueMetrics(msgspec.Struct, array_like=True):
     """Detailed queue info breakdown."""
 
@@ -199,7 +210,7 @@ class QueueMetrics(msgspec.Struct, array_like=True):
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
 # scalar returned under "core".
 _SECTION_FIELDS = frozenset(
-    {"memory", "speculative", "lora", "disaggregation", "queues"}
+    {"memory", "speculative", "lora", "disaggregation", "queues", "late_bind"}
 )
 
 
@@ -234,6 +245,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     lora: Optional[LoRAMetrics] = None
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
+    late_bind: Optional[LateBindMetrics] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}

@@ -859,6 +859,9 @@ class Envs:
     # prefill_complete: prefill frees a request's loaded hit prefix after its
     # forward and decode lands it from its source; set on prefill and decode.
     SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE = EnvBool(False)
+    # prefill_complete decode with DP: the DP controller holds each request until
+    # prefill reports it ready, then binds it to the rank with the most KV room.
+    SGLANG_DISAGG_DECODE_LATE_BIND = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

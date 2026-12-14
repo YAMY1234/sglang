@@ -81,10 +81,84 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.close(1, self.owner, success=True)
         self.assertEqual(self.table.register(1, self.endpoint), (self.endpoint, True))
 
+    def test_watcher_hears_readiness_once_in_either_order(self):
+        # Decode late binding: the DP controller watches a room before any rank
+        # registers; the rank it binds hears the readiness on its own.
+        watcher = ("controller", 4321)
+        for watch_first in (True, False):
+            with self.subTest(watch_first=watch_first):
+                table = DeferredBootstrap(10)
+                table.open(1, self.owner)
+                if watch_first:
+                    self.assertIsNone(table.watch(1, watcher))
+                    self.assertEqual(table.complete(1, self.owner), (watcher, False))
+                else:
+                    self.assertIsNone(table.complete(1, self.owner))
+                    self.assertEqual(table.watch(1, watcher), (watcher, False))
+                self.assertIsNone(table.watch(1, watcher))
+                self.assertEqual(
+                    table.register(1, self.endpoint), (self.endpoint, False)
+                )
+                self.assertIsNone(table.complete(1, self.owner))
+
+    def test_watch_before_the_sender_exists(self):
+        watcher = ("controller", 4321)
+        self.assertIsNone(self.table.watch(1, watcher))
+        self.assertIs(self.table.open(1, self.owner).watcher, watcher)
+        self.assertEqual(self.table.complete(1, self.owner), (watcher, False))
+
+    def test_watcher_hears_failure_before_bind(self):
+        watcher = ("controller", 4321)
+        for order in itertools.permutations(("open", "watch", "fail")):
+            with self.subTest(order=order):
+                table = DeferredBootstrap(10)
+                notifications = []
+                for action in order:
+                    if action == "open":
+                        table.open(1, self.owner)
+                    elif action == "watch":
+                        notifications.append(table.watch(1, watcher))
+                    else:
+                        notifications.append(table.fail(1))
+                self.assertIn((watcher, True), notifications)
+                self.assertEqual(
+                    table.register(1, self.endpoint), (self.endpoint, True)
+                )
+
+    def test_registered_rank_answers_instead_of_watcher(self):
+        watcher = ("controller", 4321)
+        self.table.open(1, self.owner)
+        self.assertIsNone(self.table.register(1, self.endpoint))
+        # Bind now: the rank already waits for this room's readiness.
+        self.assertEqual(self.table.watch(1, watcher), (watcher, False))
+        self.assertEqual(self.table.complete(1, self.owner), (self.endpoint, False))
+
+    def test_rebind_after_watcher_heard_waits_for_the_new_gen(self):
+        watcher = ("controller", 4321)
+        self.table.open(1, self.owner)
+        self.table.watch(1, watcher)
+        self.assertEqual(self.table.complete(1, self.owner), (watcher, False))
+        self.assertEqual(self.table.rebind(1, self.owner, 1), (True, None))
+        self.assertIsNone(self.table.register(1, self.endpoint))
+        self.assertEqual(self.table.complete(1, self.owner), (self.endpoint, False, 1))
+
+    def test_watch_of_next_request_starts_after_release(self):
+        watcher = ("controller", 4321)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.assertTrue(self.table.conclude(1))
+        self.assertIsNone(self.table.watch(1, watcher))
+        self.assertIsNone(self.table.close(1, self.owner, success=True))
+        new_owner = object()
+        self.table.open(1, new_owner)
+        self.assertEqual(self.table.complete(1, new_owner), (watcher, False))
+
     def test_no_lock_escapes_any_operation(self):
         for operation in (
             lambda: self.table.open(1, self.owner),
             lambda: self.table.register(1, self.endpoint),
+            lambda: self.table.watch(1, ("controller", 4321)),
             lambda: self.table.complete(1, self.owner),
             lambda: self.table.fail(1),
             lambda: self.table.close(1, self.owner),

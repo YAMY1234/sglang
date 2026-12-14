@@ -97,6 +97,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.load_snapshot import LateBindMetrics, LoadSnapshot
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
@@ -115,6 +116,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
+    is_health_check_generate_req,
     is_war_barrier_enabled,
 )
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
@@ -3841,6 +3843,84 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def resume_memory_occupation(self):
         """Queues are already cleared on release; new transfers can be accepted."""
         pass
+
+
+class DecodeLateBindStats:
+    """The decode rank's side of late binding (SGLANG_DISAGG_DECODE_LATE_BIND):
+    counts the generate requests it took off its socket for the DP controller's
+    in-flight ledger, and logs its admission queues every LOG_INTERVAL_S."""
+
+    LOG_INTERVAL_S = 10.0
+
+    def __init__(
+        self,
+        *,
+        get_prealloc_queue: Callable[[], DecodePreallocQueue],
+        get_running_reqs: Callable[[], List[Req]],
+        get_held_tokens: Callable[[], int],
+    ):
+        self.ingested = 0
+        self._get_prealloc_queue = get_prealloc_queue
+        self._get_running_reqs = get_running_reqs
+        self._get_held_tokens = get_held_tokens
+        self._next_log = 0.0
+
+    def counting(self, handle_generate_request: Callable) -> Callable:
+        def handle(recv_req, *args, **kwargs):
+            # The controller's ledger counts what it sent; health checks bypass it.
+            if not is_health_check_generate_req(recv_req):
+                self.ingested += 1
+            return handle_generate_request(recv_req, *args, **kwargs)
+
+        return handle
+
+    def on_publish(self, load: LoadSnapshot) -> None:
+        held_tokens = self._get_held_tokens()
+        load.late_bind = LateBindMetrics(
+            ingested=self.ingested, held_tokens=held_tokens
+        )
+        now = time.monotonic()
+        if now >= self._next_log:
+            self._next_log = now + self.LOG_INTERVAL_S
+            self._log_queues(load, held_tokens)
+
+    def _log_queues(self, load: LoadSnapshot, held_tokens: int) -> None:
+        queue = self._get_prealloc_queue().queue
+        bound_tokens = [decode_req.req.seqlen for decode_req in queue.items()]
+        # Preallocation passes over requests prefill has not finished.
+        ready = [
+            decode_req for decode_req in queue.items() if decode_req.waiting_for_input
+        ]
+        head = ready[0] if ready else None
+        oldest = min(
+            (
+                decode_req.kv_receiver.init_time
+                for decode_req in ready
+                if decode_req.kv_receiver.init_time is not None
+            ),
+            default=time.time(),
+        )
+        running = self._get_running_reqs()
+        disagg = load.disaggregation
+        logger.info(
+            "LATE_BIND queue dp=%d bound=%d/%dtok ready=%d/%dtok "
+            "oldest_ready_s=%.1f head=%d/%dovt transfer=%d running=%d/%dtok "
+            "free=%d held=%d retracted=%d",
+            load.dp_rank,
+            len(bound_tokens),
+            sum(bound_tokens),
+            len(ready),
+            sum(decode_req.req.seqlen for decode_req in ready),
+            time.time() - oldest,
+            head.req.seqlen if head is not None else 0,
+            head.num_prealloc_overtakes if head is not None else 0,
+            disagg.decode_transfer_queue_reqs,
+            len(running),
+            sum(req.seqlen for req in running),
+            load.max_total_num_tokens - load.num_used_tokens,
+            held_tokens,
+            disagg.decode_retracted_queue_reqs,
+        )
 
 
 class SchedulerDisaggregationDecodeMixin:

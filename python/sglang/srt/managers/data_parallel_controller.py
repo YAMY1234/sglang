@@ -20,15 +20,23 @@ import signal
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
+from typing import NamedTuple, Optional
 
+import msgspec
 import psutil
+import requests
 import setproctitle
 import zmq
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.bootstrap import WATCH
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -38,6 +46,7 @@ from sglang.srt.elastic_ep.topology import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
@@ -82,6 +91,7 @@ from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
     bind_port,
+    get_local_ip_auto,
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
@@ -154,8 +164,312 @@ class DPBudget:
         return target_rank
 
 
+class HeadroomBudget(DPBudget):
+    """Decode late binding's view of each rank's free KV: its last load snapshot
+    plus the requests sent to it that the snapshot does not count yet, matched
+    by the rank's count of ingested requests."""
+
+    def __init__(self, num_dp_ranks: int):
+        super().__init__(num_dp_ranks)
+        self.max_tokens = [0] * num_dp_ranks
+        # KV the rank's requests hold or still need; KV kept at rest is free.
+        self.committed = [0] * num_dp_ranks
+        self.free = [0] * num_dp_ranks
+        self.ingested = [0] * num_dp_ranks
+        self.retracted = [0] * num_dp_ranks
+        self.sent = [0] * num_dp_ranks
+        # Per rank: (send seq, tokens, rid) not yet in the rank's snapshot.
+        self.inflight: list[deque] = [deque() for _ in range(num_dp_ranks)]
+        self.inflight_tokens = [0] * num_dp_ranks
+
+    def update_budget(self, loads):
+        for load in loads:
+            rank = load.dp_rank
+            if load.timestamp == self.last_timestamp[rank]:
+                continue
+            self.last_timestamp[rank] = load.timestamp
+            self.total_requests[rank] = load.num_running_reqs + load.num_waiting_reqs
+            self.total_tokens[rank] = load.num_total_tokens
+            self.max_tokens[rank] = load.max_total_num_tokens
+            self.free[rank] = load.max_total_num_tokens - load.num_used_tokens
+            self.committed[rank] = load.num_total_tokens - load.late_bind.held_tokens
+            self.ingested[rank] = load.late_bind.ingested
+            self.retracted[rank] = load.disaggregation.decode_retracted_queue_reqs
+            ledger = self.inflight[rank]
+            while ledger and ledger[0][0] <= self.ingested[rank]:
+                self.inflight_tokens[rank] -= ledger.popleft()[1]
+
+    def headroom(self, rank: int) -> int:
+        return self.max_tokens[rank] - self.committed[rank] - self.inflight_tokens[rank]
+
+    def num_reqs(self, rank: int) -> int:
+        return self.total_requests[rank] + len(self.inflight[rank])
+
+    def bind(self, ranks: list[int], tokens: int, rid: str) -> int:
+        # A rank with retracted requests preallocates nothing until they resume,
+        # so it comes after every rank that can admit, whatever its headroom.
+        rank = max(
+            ranks,
+            key=lambda r: (
+                self.retracted[r] == 0,
+                self.headroom(r),
+                -self.num_reqs(r),
+            ),
+        )
+        self.record(rank, tokens, rid)
+        return rank
+
+    def record(self, rank: int, tokens: int, rid: str) -> None:
+        self.sent[rank] += 1
+        self.inflight[rank].append((self.sent[rank], tokens, rid))
+        self.inflight_tokens[rank] += tokens
+
+
+class _PrefillRoute(NamedTuple):
+    dp_size: int
+    follow_bootstrap_room: bool
+    # Per prefill DP rank: a PUSH socket to each PP stage's bootstrap socket.
+    stages: dict[int, list[zmq.Socket]]
+
+
+def _fetch_prefill_route(bootstrap_addr: str) -> tuple[dict, Optional[dict]]:
+    """Prefill's server info, and the (ip, port) of each PP stage's bootstrap
+    socket per prefill DP rank; None when prefill does not defer decode KV."""
+
+    def get(dp: int, cp: int, tp: int, pp: int) -> dict:
+        response = requests.get(
+            f"http://{bootstrap_addr}/route?prefill_dp_rank={dp}&prefill_cp_rank={cp}"
+            f"&target_tp_rank={tp}&target_pp_rank={pp}",
+            timeout=5,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    info = get(-1, -1, -1, -1)
+    if info.get("decode_allocation_policy") != "prefill_complete":
+        return info, None
+    # prefill_complete runs prefill attention at TP1/CP1.
+    stages = {
+        dp: [get(dp, 0, 0, pp) for pp in range(int(info["pp_size"]))]
+        for dp in range(int(info["dp_size"]))
+    }
+    return info, {
+        dp: [(rank["rank_ip"], int(rank["rank_port"])) for rank in ranks]
+        for dp, ranks in stages.items()
+    }
+
+
+class DecodeLateBinder:
+    """Decode late binding (SGLANG_DISAGG_DECODE_LATE_BIND): hold each request
+    until prefill reports it ready or failed (WATCH on prefill's bootstrap
+    sockets), then bind it to the decode rank with the most free KV."""
+
+    SWEEP_INTERVAL_S = 1.0
+
+    def __init__(
+        self,
+        *,
+        context: zmq.Context,
+        budget: HeadroomBudget,
+        get_active_ranks: Callable[[], list[int]],
+        send_to_rank: Callable[[int, object], None],
+        send_control: Callable[[object], None],
+        refresh_budget: Callable[[], None],
+    ):
+        self.budget = budget
+        self._context = context
+        self._get_active_ranks = get_active_ranks
+        self._send_to_rank = send_to_rank
+        self._send_control = send_control
+        self._refresh_budget = refresh_budget
+        ip = get_local_ip_auto()
+        port, self.status_socket = get_zmq_socket_on_host(context, zmq.PULL, host=ip)
+        self._watcher = [ip.encode("ascii"), str(port).encode("ascii")]
+        self.hold_timeout_s = envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+        # bootstrap_addr -> its prefill's route; None binds at arrival.
+        self._routes: dict[str, Optional[_PrefillRoute]] = {}
+        self._route_fetches: dict[str, Future] = {}
+        self._route_waiters: dict[str, list] = {}
+        self._fetcher = ThreadPoolExecutor(max_workers=1)
+        # bootstrap_room -> (req, arrival time), in arrival order.
+        self._held: dict[int, tuple] = {}
+        # (rank, send seq, AbortReq): sent once the rank has ingested that seq.
+        self._aborts: list[tuple[int, int, AbortReq]] = []
+        self._next_sweep = 0.0
+
+    def arrive(self, req: TokenizedGenerateReqInput) -> None:
+        now = time.monotonic()
+        if req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST):
+            # Warmup and requests without a prefill: nothing to wait for.
+            self._bind(req, now, why="arrival", deferred=False)
+            return
+        addr = NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
+        if addr in self._routes:
+            self._watch(addr, req, now, deferred=False)
+            return
+        self._route_waiters.setdefault(addr, []).append((req, now))
+        if addr not in self._route_fetches:
+            self._route_fetches[addr] = self._fetcher.submit(_fetch_prefill_route, addr)
+
+    def poll(self) -> None:
+        while True:
+            try:
+                frames = self.status_socket.recv_multipart(flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                break
+            self._on_status(frames)
+        if self._route_fetches:
+            self._finish_route_fetches()
+        if self._aborts:
+            self._send_due_aborts()
+        now = time.monotonic()
+        if now >= self._next_sweep:
+            self._next_sweep = now + self.SWEEP_INTERVAL_S
+            self._expire_holds(now)
+
+    def on_abort(self, abort: AbortReq) -> None:
+        self._send_control(abort)
+        # A held request is bound so its rank aborts it the usual way, after
+        # the rank has ingested it (the abort goes through another socket).
+        for room, (req, t0) in list(self._held.items()):
+            if abort.matches(req.rid):
+                del self._held[room]
+                self._bind(req, t0, why="abort", deferred=True)
+        for addr, waiters in self._route_waiters.items():
+            for req, t0 in waiters:
+                if abort.matches(req.rid):
+                    self._bind(req, t0, why="abort", deferred=True)
+            waiters[:] = [w for w in waiters if not abort.matches(w[0].rid)]
+        for rank, ledger in enumerate(self.budget.inflight):
+            for seq, _, rid in ledger:
+                if abort.matches(rid):
+                    self._aborts.append(
+                        (
+                            rank,
+                            seq,
+                            msgspec.structs.replace(abort, rid=rid, abort_all=False),
+                        )
+                    )
+
+    def _watch(self, addr: str, req, t0: float, *, deferred: bool) -> None:
+        route = self._routes[addr]
+        prefill_dp_rank = None if route is None else self._prefill_dp_rank(route, req)
+        room = req.bootstrap_room
+        if prefill_dp_rank is None or room in self._held:
+            self._bind(req, t0, why="arrival", deferred=deferred)
+            return
+        self._held[room] = (req, t0)
+        frames = [WATCH, str(room).encode("ascii"), *self._watcher]
+        try:
+            for socket in route.stages[prefill_dp_rank]:
+                socket.send_multipart(frames, flags=zmq.NOBLOCK)
+        except zmq.ZMQError:
+            del self._held[room]
+            self._bind(req, t0, why="watch_send", deferred=deferred)
+
+    @staticmethod
+    def _prefill_dp_rank(route: _PrefillRoute, req) -> Optional[int]:
+        # Decode ranks resolve it the same way (DecodePreallocQueue).
+        if req.disagg_prefill_dp_rank is not None:
+            return req.disagg_prefill_dp_rank
+        if route.dp_size == 1:
+            return 0
+        if (
+            route.follow_bootstrap_room
+            and not envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
+        ):
+            return req.bootstrap_room % route.dp_size
+        return None
+
+    def _on_status(self, frames: list[bytes]) -> None:
+        # [tag?, room, status, prefill_rank, reason?]; the room is the first number.
+        i = 0 if frames[0].isdigit() else 1
+        held = self._held.pop(int(frames[i]), None)
+        if held is None:
+            return  # (another PP stage's notice of a room already bound)
+        failed = int(frames[i + 1]) == KVPoll.Failed
+        self._bind(*held, why="failed" if failed else "ready", deferred=True)
+
+    def _finish_route_fetches(self) -> None:
+        for addr, future in list(self._route_fetches.items()):
+            if not future.done():
+                continue
+            del self._route_fetches[addr]
+            waiters = self._route_waiters.pop(addr)
+            try:
+                info, stages = future.result()
+            except Exception as e:
+                # Not cached: the next request for this prefill asks again.
+                logger.warning(f"LATE_BIND no route from {addr}, binding now: {e}")
+                for req, t0 in waiters:
+                    self._bind(req, t0, why="no_route", deferred=True)
+                continue
+            self._routes[addr] = (
+                None
+                if stages is None
+                else _PrefillRoute(
+                    dp_size=int(info["dp_size"]),
+                    follow_bootstrap_room=bool(info["follow_bootstrap_room"]),
+                    stages={
+                        dp: [self._connect(ip, port) for ip, port in endpoints]
+                        for dp, endpoints in stages.items()
+                    },
+                )
+            )
+            for req, t0 in waiters:
+                self._watch(addr, req, t0, deferred=True)
+
+    def _connect(self, ip: str, port: int) -> zmq.Socket:
+        address = NetworkAddress(ip, port)
+        socket = self._context.socket(zmq.PUSH)
+        socket.setsockopt(zmq.LINGER, 0)
+        if address.is_ipv6:
+            socket.setsockopt(zmq.IPV6, 1)
+        socket.connect(address.to_tcp())
+        return socket
+
+    def _send_due_aborts(self) -> None:
+        self._refresh_budget()
+        ingested = self.budget.ingested
+        due = [abort for rank, seq, abort in self._aborts if ingested[rank] >= seq]
+        if due:
+            self._aborts = [a for a in self._aborts if ingested[a[0]] < a[1]]
+            for abort in due:
+                self._send_control(abort)
+
+    def _expire_holds(self, now: float) -> None:
+        # Bound, the request meets its decode rank's own prefill timeout.
+        while self._held:
+            room, (req, t0) = next(iter(self._held.items()))
+            if now - t0 < self.hold_timeout_s:
+                return
+            del self._held[room]
+            self._bind(req, t0, why="timeout", deferred=True)
+
+    def _bind(self, req, t0: float, *, why: str, deferred: bool) -> None:
+        self._refresh_budget()
+        budget = self.budget
+        all_ranks = range(budget.num_dp_ranks)
+        headroom = [budget.headroom(r) for r in all_ranks]
+        num_reqs = [budget.num_reqs(r) for r in all_ranks]
+        tokens = len(req.input_ids)
+        rank = budget.bind(self._get_active_ranks(), tokens, req.rid)
+        if deferred:
+            # Sent after dispatching_with_trace returned, which unwrapped it.
+            req.time_stats = wrap_as_pickle(req.time_stats)
+        self._send_to_rank(rank, req)
+        logger.info(
+            f"LATE_BIND bind rid={req.rid} room={req.bootstrap_room} "
+            f"input_len={tokens} hold_ms={(time.monotonic() - t0) * 1000:.0f} "
+            f"why={why} rank={rank} head={headroom} free={budget.free} "
+            f"reqs={num_reqs} retracted={budget.retracted}"
+        )
+
+
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
+
+    late_binder: Optional[DecodeLateBinder] = None
 
     def __init__(
         self,
@@ -254,6 +568,7 @@ class DataParallelController:
             self.control_message_step = 1
 
         self.init_dispatcher()
+        self.maybe_init_late_bind()
 
         self.soft_watchdog = Watchdog.create(
             debug_name="DataParallelController",
@@ -404,6 +719,36 @@ class DataParallelController:
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
+
+    def maybe_init_late_bind(self) -> None:
+        """Decode late binding: bind each request once prefill is ready."""
+        if not (
+            envs.SGLANG_DISAGG_DECODE_LATE_BIND.get()
+            and get_disagg().disaggregation_mode == "decode"
+            and get_parallel().node_rank == 0
+        ):
+            return
+        if get_disagg().disaggregation_decode_allocation_policy != "prefill_complete":
+            raise ValueError(
+                "SGLANG_DISAGG_DECODE_LATE_BIND requires "
+                "--disaggregation-decode-allocation-policy prefill_complete"
+            )
+        self.dp_budget = HeadroomBudget(get_parallel().num_dp_ranks)
+        self.late_binder = DecodeLateBinder(
+            context=self.context,
+            budget=self.dp_budget,
+            get_active_ranks=lambda: self._active_workers,
+            send_to_rank=lambda rank, req: sock_send(self.workers[rank], req),
+            send_control=self.send_control_message,
+            refresh_budget=self.refresh_load_budget,
+        )
+        self.dispatching = self.late_bind_scheduler
+        # The binder refreshes the budget when it binds, not when a request arrives.
+        self.refresh_load_budget_on_dispatch = False
+        self._request_dispatcher += TypeBasedDispatcher(
+            [(AbortReq, self.late_binder.on_abort)]
+        )
+        self.event_loop = self.event_loop_late_bind
 
     def launch_dp_schedulers(self, server_args, port_args):
         base_gpu_id = 0
@@ -907,6 +1252,12 @@ class DataParallelController:
         )
         sock_send(self.workers[target_worker], req)
 
+    def late_bind_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            self.dp_budget.record(req.routed_dp_rank, len(req.input_ids), req.rid)
+            return
+        self.late_binder.arrive(req)
+
     def event_loop(self):
         while True:
             while True:
@@ -916,6 +1267,18 @@ class DataParallelController:
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+
+    def event_loop_late_bind(self):
+        """event_loop that also binds the requests prefill reported ready."""
+        while True:
+            while True:
+                self.soft_watchdog.feed()
+                try:
+                    recv_req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    break
+                self._request_dispatcher(recv_req)
+            self.late_binder.poll()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
