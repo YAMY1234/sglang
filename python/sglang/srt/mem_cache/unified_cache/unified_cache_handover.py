@@ -10,6 +10,8 @@ At a hit's load-back, before FULL allocates, the claimer hands over the pages
 of its accepted rows. FULL allocates only the other rows, and one FULL transfer
 in logical order carries both into the ordinary PREPARE, private-tail and radix
 ownership. A load without accepted rows runs the original ``load_back``.
+On a window tree (FULL + SWA) only FULL rows are handed over, as pages of the
+SWA allocator's full side; SWA allocates and loads its window as in load_back.
 
 The claimer (duck-typed, scheduler thread only)::
 
@@ -32,6 +34,7 @@ import numpy as np
 import torch
 
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -56,15 +59,21 @@ def local_handover_refusal(
     """Why this engine cannot hand tier pages to loads, or None when it can.
 
     A handed-over page id must index every KV buffer as the allocator's own
-    ``page * page_size + offset`` tokens do; only that allocator is accepted.
+    ``page * page_size + offset`` tokens do; only that allocator is accepted,
+    on a window tree as the full side of the SWA allocator.
     Each rank claims alone, so ranks that reduce load verdicts are refused.
     """
+    components = set(component_types)
+    if components == {ComponentType.FULL, ComponentType.SWA}:
+        if type(allocator) is not SWATokenToKVPoolAllocator:
+            return f"allocator {type(allocator).__name__} is not SWATokenToKVPoolAllocator"
+        allocator = allocator.full_attn_allocator
+    elif components != {ComponentType.FULL}:
+        return "tree components other than FULL"
     if type(allocator) is not PagedTokenToKVPoolAllocator:
         return f"allocator {type(allocator).__name__} is not PagedTokenToKVPoolAllocator"
     if allocator.page_size != page_size:
         return f"allocator page {allocator.page_size} != cache page {page_size}"
-    if set(component_types) != {ComponentType.FULL}:
-        return "tree components other than FULL"
     if load_mode != "layer_wise":
         return f"load mode {load_mode}"
     if tp_world_size != 1:
@@ -94,6 +103,8 @@ class LocalHandover:
         )
         if refusal is not None:
             raise ValueError(f"External linker local tier handover refused: {refusal}")
+        if allocator.has_window_pool:  # (FULL rows only: pages of the full side)
+            allocator = allocator.full_attn_allocator
         # The claimer's own method: a load without accepted rows pays one call.
         self.claim_local = claimer.claim_local
         self._full = wrapper._components[0]
