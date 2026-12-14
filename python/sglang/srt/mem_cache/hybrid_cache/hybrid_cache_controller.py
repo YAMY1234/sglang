@@ -144,6 +144,11 @@ class StorageOperation(BaseStorageOperation):
         self.pool_transfers = pool_transfers
         self.pool_storage_result = PoolTransferResult.empty()
 
+    # dtier tier copy (DTier.issue): put-only writes with per-page results and
+    # the store removes queued before them; never a host lock.
+    dtier = False
+    dtier_remove_keys: Optional[List[str]] = None
+
 
 class PrefetchOperation(StorageOperation):
     def __init__(
@@ -208,6 +213,9 @@ class PrefetchSubmission:
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    # dtier: P's tier index (mem_cache/dtier.py); set, it answers the storage
+    # hit query instead of the store's existence RPC.
+    dtier_index = None
     # Set only inside _move_write_operation (SGLANG_HICACHE_WRITE_BACK_DEVICE_ORDERED).
     _pin_write_indices: bool = False
 
@@ -1458,6 +1466,63 @@ class HybridCacheController(BaseHiCacheController):
         self.backup_queue.put(operation)
         return operation.id
 
+    def write_storage_dtier(
+        self,
+        host_indices: torch.Tensor,
+        hash_value: List[str],
+        extra_pools: Optional[list[PoolTransfer]],
+        remove_keys: Optional[List[str]],
+    ) -> StorageOperation:
+        operation = StorageOperation(
+            host_indices, [], hash_value=hash_value, pool_transfers=extra_pools
+        )
+        operation.dtier = True
+        operation.dtier_remove_keys = remove_keys
+        self.backup_queue.put(operation)
+        return operation
+
+    def _dtier_backup(self, operation) -> None:
+        """Backup thread: removes first (a re-put of a removed key then lands),
+        then put-only writes; per-page KV results and one state result."""
+        t0 = time.perf_counter()
+        n_pages = len(operation.hash_value)
+        operation.dtier_remove_rc = []
+        operation.dtier_kv_ok = [False] * n_pages
+        operation.dtier_state_ok = False
+        try:
+            if operation.dtier_remove_keys:
+                operation.dtier_remove_rc = list(
+                    self.storage_backend.dtier_remove(operation.dtier_remove_keys)
+                )
+            info = HiCacheStorageExtraInfo(extra_info={"dtier_put_only": True})
+            with self.mem_pool_host.layout_lease():
+                kv_ok = (
+                    self.storage_backend.batch_set_v1(
+                        operation.hash_value, operation.host_indices, info
+                    )
+                    if n_pages
+                    else []
+                )
+                results = {}
+                if operation.pool_transfers:
+                    self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                    self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+                    results = self.storage_backend.batch_set_v2(
+                        operation.pool_transfers, extra_info=info
+                    )
+            state_ok = None
+            for transfer in operation.pool_transfers or ():
+                ok = results.get(transfer.name)
+                if transfer.indices_from_pool == PoolName.KV:
+                    kv_ok = [a and b for a, b in zip(kv_ok, ok)]
+                else:
+                    state_ok = all(ok) if state_ok is None else state_ok and all(ok)
+            operation.dtier_kv_ok = list(kv_ok)
+            operation.dtier_state_ok = bool(state_ok)
+        except Exception:
+            logger.exception("dtier tier copy failed (%d pages)", n_pages)
+        operation.dtier_io_s = time.perf_counter() - t0
+
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
         hash_value = get_storage_hash_str(
             operation.token_ids, operation.last_hash, page_size=self.page_size
@@ -1476,7 +1541,9 @@ class HybridCacheController(BaseHiCacheController):
         extra_info = HiCacheStorageExtraInfo(
             prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
         )
-        if operation.pool_transfers:
+        if self.dtier_index is not None:
+            hit_result = self.dtier_index.query(hash_value, operation.pool_transfers)
+        elif operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
                 hash_value, operation.pool_transfers, extra_info
             )
@@ -1814,7 +1881,10 @@ class HybridCacheController(BaseHiCacheController):
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
                     continue
-                self._page_backup_or_log(operation)
+                if operation.dtier:
+                    self._dtier_backup(operation)
+                else:
+                    self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
             except Empty:
                 continue

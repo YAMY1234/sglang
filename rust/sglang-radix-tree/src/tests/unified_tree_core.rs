@@ -9782,3 +9782,47 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
 }
+
+#[test]
+fn dtier_candidates_cascade_into_parents_like_the_eviction_walk() {
+    // root -> p [1,2] -> {a [3], b [4]}, all host-only.
+    let mut tc = events_core(1);
+    tc.set_hicache_enabled();
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&insert_params(&vec![1, 2, 4], &[10, 11, 13]));
+    let a = tc.match_prefix(&match_params(&vec![1, 2, 3])).best_match_node_id;
+    let b = tc.match_prefix(&match_params(&vec![1, 2, 4])).best_match_node_id;
+    let p = tc.match_prefix(&match_params(&vec![1, 2])).best_match_node_id;
+    assert!(a != p && b != p && a != b);
+    for (n, host) in [(a, vec![102i64]), (b, vec![103]), (p, vec![100, 101])] {
+        tc.commit_backup(n, Tensor::from_slice(&host), HashMap::new())
+            .expect("live test node");
+        tc.demote(n).expect("valid demote");
+    }
+    // The parent is listed once both children are taken, as the real walk takes it.
+    let ids = |v: Vec<DtierCandidate>| -> Vec<(NodeId, usize)> {
+        v.into_iter().map(|(n, t, s, _)| {
+            assert!(!s);
+            (n, t)
+        }).collect()
+    };
+    let cands = ids(tc.host_eviction_candidates_cascade(100, 16));
+    assert_eq!(cands, vec![(a, 1), (b, 1), (p, 2)]);
+    assert_eq!(ids(tc.host_eviction_candidates_cascade(1, 16)), vec![(a, 1)]);
+    assert_eq!(ids(tc.host_eviction_candidates_cascade(100, 2)), vec![(a, 1), (b, 1)]);
+    // No Mamba component: the chain runs up to the root.
+    assert_eq!(tc.dtier_state_kv_chain(a, 8), vec![a, p]);
+    assert_eq!(tc.dtier_state_kv_chain(a, 1), vec![a]);
+    // Read-only, and the eviction log records the same victims in the same order.
+    tc.set_dtier_evict_log(true);
+    tc.drive_host_eviction(FULL, 100);
+    let logged: Vec<(NodeId, usize, u8)> = tc
+        .take_dtier_evict_log()
+        .into_iter()
+        .map(|(n, t, k, _)| (n, t, k))
+        .collect();
+    assert_eq!(logged, cands.iter().map(|&(n, t)| (n, t, 0)).collect::<Vec<_>>());
+    assert!(tc.take_dtier_evict_log().is_empty());
+    tc.set_dtier_evict_log(false);
+    assert!(tc.take_dtier_evict_log().is_empty());
+}

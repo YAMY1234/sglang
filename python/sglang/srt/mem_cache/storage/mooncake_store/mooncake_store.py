@@ -1123,6 +1123,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfers: List[PoolTransfer],
         is_set: bool,
         session_id: Optional[str] = None,
+        put_only: bool = False,
     ):
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
@@ -1161,7 +1162,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not prepared:
             return {}
 
-        exist_result = self._batch_exist(all_key_strs) if is_set else None
+        if is_set and put_only:
+            # dtier: P's tier index decides what to write; a key already in the
+            # store was never published by it, so its put fails instead of
+            # adopting bytes nobody checked.
+            exist_result = [0] * len(all_key_strs)
+        else:
+            exist_result = self._batch_exist(all_key_strs) if is_set else None
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
@@ -1288,7 +1295,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         session_id = (
             (extra_info.extra_info or {}).get("session_id") if extra_info else None
         )
-        return self._batch_io_v2(transfers, is_set=True, session_id=session_id)
+        put_only = bool(
+            (extra_info.extra_info or {}).get("dtier_put_only") if extra_info else False
+        )
+        return self._batch_io_v2(
+            transfers, is_set=True, session_id=session_id, put_only=put_only
+        )
 
     def _get_mha_split_heads_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = (
@@ -1447,7 +1459,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self._can_use_group_semantics()
             else None
         )
-        exist_result = self._batch_exist(key_strs)
+        if extra_info is not None and (extra_info.extra_info or {}).get(
+            "dtier_put_only"
+        ):
+            exist_result = [0] * len(key_strs)  # see _batch_io_v2
+        else:
+            exist_result = self._batch_exist(key_strs)
 
         set_keys = []
         set_buffer_ptrs = []
@@ -1607,6 +1624,41 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def exists(self, key) -> bool:
         exist_result = self._batch_exist([key])
         return exist_result[0] == 1
+
+    def dtier_object_keys(
+        self,
+        kv_hashes: List[str],
+        kv_pools: List[PoolName],
+        state_hashes: List[str],
+        state_pools: List[PoolName],
+    ) -> List[str]:
+        """Every store object of the given tier pages: KV (+ the pools derived
+        from its indices) and Mamba states (+ theirs), as the writes name them."""
+        out: List[str] = []
+        if kv_hashes:
+            tagged = self._tag_keys(kv_hashes)
+            if self.mem_pool_host.kv_buffer is not None:
+                if self.is_mla_backend:
+                    out += [f"{k}_{self.mla_suffix}_k" for k in tagged]
+                else:
+                    for k in tagged:
+                        out += [f"{k}_{self.mha_suffix}_k", f"{k}_{self.mha_suffix}_v"]
+            for name in kv_pools:
+                keys, _ = self._get_hybrid_page_component_keys(
+                    kv_hashes, PoolTransfer(name=name, keys=kv_hashes)
+                )
+                out += self._tag_keys(keys)
+        for name in state_pools if state_hashes else ():
+            keys, _ = self._get_hybrid_page_component_keys(
+                state_hashes, PoolTransfer(name=name, keys=state_hashes)
+            )
+            out += self._tag_keys(keys)
+        return out
+
+    def dtier_remove(self, key_strs: List[str]) -> List[int]:
+        """Remove tier objects; 0 = removed, else the store's error code (a
+        leased or missing object is not removed)."""
+        return self.store.batch_remove(key_strs)
 
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None

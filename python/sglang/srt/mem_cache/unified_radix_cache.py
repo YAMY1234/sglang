@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.cache_residency import (
     SubagentEvictFirstTracker,
 )
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.dtier import DTIER_ON, DTier
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -225,6 +226,8 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # dtier P1 (mem_cache/dtier.py, SGLANG_DTIER=1 with an L3 backend).
+    dtier: Optional[DTier] = None
     # Opt-in residency switches (cache_residency.py); init_hicache sets them.
     _residency: Optional[CacheResidency] = None
     _keep_backed_mamba_states = False
@@ -504,6 +507,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.reset()
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
+        if self.dtier is not None:
+            self.dtier.reset()
 
         self.tree_core.kv_events.record_all_cleared()
 
@@ -653,6 +658,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        if DTIER_ON and self.enable_storage:
+            self.dtier = DTier(self)
 
     def _init_cache_residency(self) -> None:
         """Read the opt-in residency switches; see cache_residency.py."""
@@ -1841,8 +1848,13 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        dtier = self.dtier
+        if dtier is not None:
+            dtier.before_evict()
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        if dtier is not None:
+            dtier.after_evict()
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
@@ -2269,7 +2281,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
-        if self.enable_storage:
+        if self.enable_storage and self.dtier is None:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
@@ -3048,11 +3060,16 @@ class UnifiedRadixCache(BasePrefixCache):
         # must cover the same fetched prefix. If any pool falls short the whole
         # prefetch result is unusable, so discard it and release everything.
         expected_tokens = len(hash_value) * self.page_size
-        all_succeeded = completed_tokens == expected_tokens and all(
-            transfer.keys is not None and count == len(transfer.keys)
-            for transfer, count in zip(pool_transfers, pool_hit_pages)
+        read_suspect = self.dtier is not None and self.dtier.read_suspect(operation)
+        all_succeeded = (
+            not read_suspect
+            and completed_tokens == expected_tokens
+            and all(
+                transfer.keys is not None and count == len(transfer.keys)
+                for transfer, count in zip(pool_transfers, pool_hit_pages)
+            )
         )
-        if pool_transfers and not all_succeeded:
+        if (pool_transfers or read_suspect) and not all_succeeded:
             # Drop each pool's beliefs beyond what it served (KV and its
             # sidecars beyond the completed span); the next insert re-writes
             # only the missing pools. A deadline is not evidence of absent data.
@@ -3715,6 +3732,8 @@ class UnifiedRadixCache(BasePrefixCache):
             drained = 0
             for operation in _drain_queue(cc.ack_backup_queue, n_backup):
                 drained += 1
+                if self.dtier is not None and self.dtier.on_ack(operation):
+                    continue
                 if buffer_mode:
                     # Storage write acked: free the staging.
                     self.buffer_pipeline.finish_storage_write_ack(operation.id)
@@ -4311,6 +4330,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
+        if self.dtier is not None:
+            self.dtier.tick()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
