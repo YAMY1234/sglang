@@ -441,6 +441,9 @@ _WINDOW_CANCELLED = KVPoll.Success + 1
 # Cancellation votes carry an HTTP status, with 600 reserved for an
 # unspecified status. An explicit status wins over an unspecified one.
 _WINDOW_RECEIVED = _WINDOW_CANCELLED + 601
+# An eager retry's vote that this rank's old writers drained. It sorts above
+# every other ballot, so the reduced poll carries it only if every rank cast it.
+_EAGER_RELEASE = _WINDOW_RECEIVED + 1
 
 
 @dataclass
@@ -3616,6 +3619,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if decode_req.req.output_ids or decode_req.is_rebootstrap:
             return False
         self._eager_retries[id(decode_req.req)] = decode_req
+        decode_req._eager_void_rows = decode_req.metadata_buffer_index >= 0
         pending_poll = (KVPoll.Bootstrapping if decode_req.metadata_buffer_index < 0
                         else KVPoll.Transferring)
         decode_req.kv_receiver.poll = lambda: pending_poll
@@ -3647,12 +3651,46 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             receiver.poll = native_poll
 
     def _poll_eager_recompute(self, original) -> list:
-        """No native failure deadline is permission to reuse retry rows."""
+        """No native failure deadline is permission to reuse retry rows. A
+        retry every rank proved drained leaves the queue in this pass."""
         polls = original()
+        released = set()
         for index, decode_req in enumerate(self.queue.items()):
             if id(decode_req.req) in self._eager_retries and polls[index] == KVPoll.Failed:
                 polls[index] = KVPoll.Transferring
+            elif polls[index] == _EAGER_RELEASE:
+                released.add(index)
+        if released:
+            queue = list(self.queue.items())
+            for index in sorted(released):
+                self._release_eager_destination(queue[index])
+            polls = [poll for index, poll in enumerate(polls) if index not in released]
         return polls
+
+    def _release_eager_destination(self, decode_req) -> None:
+        """A voided request is not transferring, so it holds no pages. Every
+        rank frees its destination in the same pass and requeues it unallocated;
+        its fresh room's WaitingForInput admits it again (after P's READY)."""
+        req = decode_req.req
+        self._unregister_staging_room(req.bootstrap_room)
+        self.scheduler.request_retirer.retract(req, offload_kv=False)
+        req.kv.reset_for_retract()
+        self.metadata_buffers.clear_slot(decode_req.metadata_buffer_index)
+        self.req_to_metadata_buffer_idx_allocator.free(decode_req.metadata_buffer_index)
+        decode_req.metadata_buffer_index = -1
+        decode_req._eager_void_rows = False
+        decode_req.kv_receiver.poll = lambda: KVPoll.Bootstrapping
+        move([decode_req], self.scheduler.disagg_decode_prealloc_queue.queue)
+
+    def eager_void_reserved_pages(self) -> int:
+        """Device pages this rank still holds from before a request's void
+        (released once every rank drained), for a stats line on any thread."""
+        page_size = self.scheduler.disagg_decode_prealloc_queue.token_to_kv_pool_allocator.page_size
+        return sum(
+            -(-decode_req.req.kv.kv_allocated_len // page_size)
+            for decode_req in list(getattr(self, "_eager_retries", {}).values())
+            if getattr(decode_req, "_eager_void_rows", False)
+        )
 
     def _commit_eager_recompute(self, decode_req) -> None:
         """Native Success proves all writers done before a deferred abort."""
@@ -3680,6 +3718,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 raise RuntimeError("eager recompute must precede the first committed token")
             decode_req._eager_recompute = pending
             self._eager_retries[id(decode_req.req)] = decode_req
+            decode_req._eager_void_rows = decode_req.metadata_buffer_index >= 0
             # This scheduler boundary hands old scatter events to the drain
             # worker. Both native scatter-poll paths now skip this receiver;
             # fresh.init() independently selects the new room's staging mode.
@@ -3701,13 +3740,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if decode_req.pending_metadata is not None and not decode_req.pending_metadata[0].query():
             return False
         fresh = receiver.prepare_eager_recompute_receiver()
-        if fresh is None:
-            return False
         # Every TP rank must keep the native publication vectors identical.
         # Let old publication retire through its ordinary collective slots;
         # revoked prefill rooms reject that metadata. Never remove a local
         # entry just because this rank received its drain proof first.
         if held or decode_req.pending_metadata is not None:
+            return False
+        if decode_req.metadata_buffer_index >= 0 and prealloc.pp_size == 1:
+            # Drained here: vote to free the destination (_poll_eager_recompute).
+            receiver.poll = lambda: _EAGER_RELEASE
+            return False
+        if fresh is None:
             return False
         # Static pools cannot move these retained rows while the worker reads
         # their indices. Native publication has completed its own readback.
