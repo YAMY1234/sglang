@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -38,6 +39,12 @@ from sglang.srt.mem_cache.utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.lora.lora_registry import LoRARef
+
+# p-micro v4 (SGLANG_PMICRO_HOSTSTATS): per-process counters, flushed by the scheduler's PMICRO_HOSTSTAT line.
+PMICRO = dict(on=envs.SGLANG_PMICRO_HOSTSTATS.get(), d2h_subs=0, d2h_tokens=0, d2h_runs=0, rebacked=0,
+              kv_events=0, kv_blocks=0, kv_bytes=0, stat_ns=0)
+# Node ids whose host copy was removed (record_remove with medium CPU); a later backup of one is a re-backup.
+PMICRO_HOST_REMOVED: set = set()
 
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.

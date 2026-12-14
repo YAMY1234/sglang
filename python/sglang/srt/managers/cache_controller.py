@@ -332,7 +332,53 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+class WriteBackFenceStats:
+    """Relaxed write_back fence engagement for one scheduler: D2H submissions
+    behind the per-launch event vs the forward-stream fence, and scheduler time
+    inside write-ack waits. Logged per LOG_EVERY launches as window/cumulative."""
+
+    LOG_EVERY = 50
+    FIELDS = ("relaxed", "fenced", "relaxed_tok", "fenced_tok", "sync_ms")
+
+    def __init__(self):
+        self.cum = dict.fromkeys(self.FIELDS, 0)
+        self.win = dict.fromkeys(self.FIELDS, 0)
+        self.launches = 0
+
+    def _add(self, key: str, value) -> None:
+        self.cum[key] += value
+        self.win[key] += value
+
+    def note_submit(self, ops: List[CacheOperation], relaxed: bool) -> None:
+        if ops:
+            kind = "relaxed" if relaxed else "fenced"
+            self._add(kind, 1)
+            self._add(kind + "_tok", sum(len(op.device_indices) for op in ops))
+
+    def timed_sync(self, event) -> None:
+        start = time.perf_counter()
+        event.synchronize()
+        self._add("sync_ms", (time.perf_counter() - start) * 1e3)
+
+    def note_launch(self) -> Optional[str]:
+        self.launches += 1
+        if self.launches % self.LOG_EVERY:
+            return None
+        spec = {"sync_ms": ".1f"}
+        line = f"HiCache write_back fence: launches={self.launches} " + " ".join(
+            f"wb_{k}={self.win[k]:{spec.get(k, '')}}/{self.cum[k]:{spec.get(k, '')}}"
+            for k in self.FIELDS
+        )
+        self.win = dict.fromkeys(self.FIELDS, 0)
+        return line
+
+
 class HiCacheController:
+    # Relaxed write_back fence (SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE):
+    # the latest PP launch's forward-start event and the engagement counters.
+    forward_start_event = None
+    wb_fence_stats: Optional[WriteBackFenceStats] = None
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1019,7 +1065,20 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
-    def start_writing(self) -> None:
+    def record_forward_start(self, event) -> None:
+        """Take the event recorded on the forward stream before a PP launch's
+        dependency waits and kernels: it covers every earlier forward on this
+        rank, not this launch."""
+        self.forward_start_event = event
+        if self.wb_fence_stats is not None:
+            line = self.wb_fence_stats.note_launch()
+            if line is not None:
+                logger.info(line)
+
+    def start_writing(self, fence_event=None) -> None:
+        """Submit the queued D2H writes behind the forward stream, or only behind
+        ``fence_event``. Pass the event only if no forward launched after it can
+        still write the queued sources."""
         if len(self.write_queue) == 0:
             return
 
@@ -1027,7 +1086,9 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        if self.write_fence_stream is not None:
+        if fence_event is not None:
+            self.l2_transfer_engine.device_to_host_stream.wait_event(fence_event)
+        elif self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an
