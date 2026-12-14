@@ -1,9 +1,11 @@
 import contextlib
 import unittest
+from array import array
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
@@ -20,14 +22,22 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.decode_hit_prefix import (
+    LAND_DONE,
+    LAND_FAILED,
+    LAND_PENDING,
+    HitPrefixLanding,
+    HitPrefixLandings,
+)
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
 from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
@@ -452,6 +462,34 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(queue._pending_publish, [])
         self.assertFalse(queue.has_published_destinations)
 
+    def test_hit_prefix_destination_is_the_whole_row_sent_past_it(self):
+        """Decode owns the whole row of a request whose hit prefix prefill
+        freed: it protects none of it, lands [0, K) into the row's first pages
+        and asks prefill only for the rest."""
+        receiver = _PollingReceiver()
+        receiver.released_prefix_len = 2
+        decode_req = self._decode_req(receiver)
+        queue = self._deferring_queue([decode_req])
+        queue.hit_prefix = HitPrefixLandings()
+
+        self.assertEqual(queue.pop_preallocated(), ([decode_req], []))
+        queue.note_destinations_queued(1)
+        with patch(
+            "sglang.srt.disaggregation.decode.all_reduce_flags",
+            side_effect=_local_reduce,
+        ):
+            queue.publish_pending_destinations()
+
+        req = decode_req.req
+        _, _, _, allocated_prefix_len = queue._pre_alloc.call_args.args
+        self.assertEqual(allocated_prefix_len, 0)
+        self.assertEqual(req.kv.cache_protected_len, 0)
+        self.assertEqual(req.disagg_decode_prefix_len, 2)
+        self.assertEqual(
+            receiver.send_metadata.call_args.args[0].tolist(), [10, 11, 12]
+        )
+        self.assertEqual(decode_req.hit_prefix.page_ids.tolist(), [8, 9])
+
     def test_inline_publish_holds_the_send_until_the_forward_is_done(self):
         """Where the deferred publish is off (staging, HiSparse, no WAR
         barrier), overlap still reuses pages the in-flight forward may write, so
@@ -628,6 +666,165 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertIs(queue._publish_destination.call_args.kwargs["decode_req"], live)
         self.assertTrue(released.awaiting_publish)
         self.assertFalse(live.awaiting_publish)
+
+
+class _Lander:
+    def __init__(self):
+        self.started = []
+        self.outcome = LAND_PENDING
+        self.reads_stopped = False
+
+    def start(self, req, *, k_tokens, page_ids):
+        self.started.append((req.rid, k_tokens, page_ids.tolist()))
+
+    def poll(self, rid):
+        return self.outcome
+
+    def cancel(self, rid):
+        return self.reads_stopped
+
+
+def _landing_decode_req(poll):
+    return DecodeRequest(
+        req=FakeReq(
+            rid="r", bootstrap_room=7, return_logprob=False, finished_reason=None
+        ),
+        kv_receiver=_GateReceiver(poll),
+        metadata_buffer_index=3,
+        hit_prefix=HitPrefixLanding(k_tokens=4, page_ids=np.array([1])),
+    )
+
+
+class TestHitPrefixLanding(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        _run_as_single_rank(self)
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.lander = _Lander()
+        self.landings = HitPrefixLandings()
+        self.landings.lander = self.lander
+        poll = patch(
+            "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+            side_effect=lambda pollers, group, **kw: [int(p.poll()) for p in pollers],
+        )
+        poll.start()
+        self.addCleanup(poll.stop)
+
+    def _transfer_queue(self, decode_req):
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.queue = decode_queue(ListKind.PD_RECEIVING, [decode_req])
+        queue.hit_prefix = self.landings
+        queue.enable_staging = False
+        queue.enable_deferred_kv_release = False
+        queue.gloo_group = MagicMock()
+        queue.req_to_metadata_buffer_idx_allocator = MagicMock()
+        queue.tp_rank = 0
+        queue.metadata_buffers = MagicMock()
+        queue._clean_hicache_prefetch_resources = MagicMock()
+        queue._commit_transfer_to_req = MagicMock()
+        queue._record_transfer_failure = MagicMock()
+        queue.scheduler = MagicMock(enable_decode_hicache=False, enable_hisparse=False)
+        queue.scheduler.metrics_reporter.enable_metrics = False
+        return queue
+
+    @patch("sglang.srt.disaggregation.decode.prepare_abort")
+    def test_request_leaves_only_once_landed_and_frees_only_once_reads_stop(
+        self, prepare_abort
+    ):
+        """Prefill's Success waits for the prefix to land, and a failed or
+        aborted transfer frees nothing while the lander can still write."""
+        decode_req = _landing_decode_req(KVPoll.Transferring)
+        queue = self._transfer_queue(decode_req)
+        release = queue.scheduler.request_retirer.release
+
+        self.assertEqual(queue.pop_transferred(), [])
+        self.assertEqual(self.lander.started, [("r", 4, [1])])
+        decode_req.kv_receiver._poll = KVPoll.Success
+        self.assertEqual(queue.pop_transferred(), [])
+        queue._commit_transfer_to_req.assert_not_called()
+
+        decode_req.kv_receiver._poll = KVPoll.Failed
+        self.assertEqual(queue.pop_transferred(), [])
+        self.assertEqual(list(queue.queue.items()), [decode_req])
+        release.assert_not_called()
+        prepare_abort.assert_not_called()
+        self.lander.reads_stopped = True
+        self.assertEqual(queue.pop_transferred(), [])
+        self.assertEqual(list(queue.queue.items()), [])
+        release.assert_called_once_with(decode_req.req, checkpoint=False)
+
+    def test_failed_landing_recomputes_instead_of_decoding(self):
+        """A prefix that did not land sends the request back to prefill with the
+        token prefill sampled; only a landed prefix decodes."""
+        self.lander.reads_stopped = True
+        for outcome in (LAND_DONE, LAND_FAILED):
+            with self.subTest(outcome=outcome):
+                self.lander.outcome = outcome
+                decode_req = _landing_decode_req(KVPoll.Success)
+                queue = self._transfer_queue(decode_req)
+                retry = queue.scheduler.disagg_decode_prealloc_queue.retry_hit_prefix
+
+                transferred = queue.pop_transferred()
+
+                queue._commit_transfer_to_req.assert_called_once_with(decode_req)
+                self.assertEqual(list(queue.queue.items()), [])
+                if outcome == LAND_DONE:
+                    self.assertEqual(transferred, [decode_req.req])
+                    retry.assert_not_called()
+                else:
+                    self.assertEqual(transferred, [])
+                    retry.assert_called_once_with(decode_req.req)
+
+    def test_recompute_keeps_the_prefix_under_a_fresh_room_and_rid(self):
+        """The recompute must not race its first attempt, which may still be
+        live on prefill under the old room and rid, and prefill must keep the
+        prefix this time."""
+        req = Req("r", None, array("q", range(8)), SamplingParams())
+        req.bootstrap_room = 7
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.hit_prefix = self.landings
+        queue.tree_cache = MagicMock()
+        queue.scheduler = MagicMock()
+        queue.add = MagicMock()
+        with patch(
+            "sglang.srt.disaggregation.decode.retract_all", return_value=[]
+        ) as retract:
+            queue.retry_hit_prefix(req)
+
+        self.assertFalse(retract.call_args.kwargs["offload_kv"])
+        queue.add.assert_called_once_with(req, is_rebootstrap=True)
+        queue.kv_manager = MagicMock()
+        queue._submit_prefill_recompute(DecodeRequest(req=req, kv_receiver=None))
+        payload = queue.kv_manager.submit_prefill_recompute.call_args.args[1]
+        self.assertNotEqual(payload["bootstrap_room"], 7)
+        self.assertEqual(payload["rid"], "r-hp")
+        self.assertTrue(payload["disagg_keep_hit_prefix"])
+
+    def test_rebind_waits_for_the_landing_reads_to_stop(self):
+        """A rebind gives the request's pages back; it waits while the lander
+        can still write them."""
+        decode_req = _landing_decode_req(KVPoll.Transferring)
+        decode_req.req.bootstrap_room = 7
+        decode_req.kv_receiver.alloc_gen = 0
+        self.landings.gate(decode_req, KVPoll.Transferring)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.hit_prefix = self.landings
+        queue.queue = decode_queue(ListKind.PD_PREALLOC)
+        queue.transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING, [decode_req])
+        )
+        queue.kv_manager = SimpleNamespace(_rebind_rooms={7}, _rebind_gens={7: 1})
+        queue._release_rebound = MagicMock()
+
+        queue.process_rebinds()
+        queue._release_rebound.assert_not_called()
+        self.assertEqual(queue.kv_manager._rebind_rooms, {7})
+        self.lander.reads_stopped = True
+        queue.process_rebinds()
+        queue._release_rebound.assert_called_once_with(decode_req)
+        self.assertEqual(list(queue.transfer_queue.queue.items()), [])
 
 
 def _admit_req(**overrides):

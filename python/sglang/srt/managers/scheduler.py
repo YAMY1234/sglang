@@ -1766,6 +1766,9 @@ class Scheduler(
                 )
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            self.disagg_release_hit_prefix = (
+                self.disagg_prefill_bootstrap_queue.release_hit_prefix
+            )
 
         # Init mm receiver for EPD disaggregation mode
         if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
@@ -3357,6 +3360,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                disagg_keep_hit_prefix=recv_req.disagg_keep_hit_prefix,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.vocab_size,
                 priority=recv_req.priority,

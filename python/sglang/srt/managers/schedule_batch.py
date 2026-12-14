@@ -266,9 +266,12 @@ class ReqKvInfo:
     # Match observations and scheduling state stay on the Req itself.
     req_pool_idx: Optional[int] = None  # req_to_token row, the register for the slots
 
-    # The request's own KV is [cache_protected_len, kv_allocated_len). Only the
+    # The request's own KV is [owned_kv_start, kv_allocated_len). Only the
     # methods below write the lengths.
     cache_protected_len: int = 0  # Tree cache owns [0, here) (matched or inserted)
+    # [0, here) was freed early: PD prefill gave back the loaded hit prefix
+    # (decode lands it from its source), so neither the row nor the tree has it.
+    released_prefix_len: int = 0
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
@@ -315,6 +318,10 @@ class ReqKvInfo:
         return lo
 
     @property
+    def owned_kv_start(self) -> int:
+        return max(self.cache_protected_len, self.released_prefix_len)
+
+    @property
     def holds_kv(self) -> bool:
         return self.req_pool_idx is not None
 
@@ -345,6 +352,7 @@ class ReqKvInfo:
 
     def mark_kv_released(self) -> None:
         self.kv_allocated_len = 0
+        self.released_prefix_len = 0
         self.component_evicted_seqlens.clear()
 
     def set_row_len(self, end: int) -> None:
@@ -394,6 +402,10 @@ class ReqKvInfo:
     def protect_prefix(self, length: int) -> None:
         """The tree owns [0, length) of the row; the request frees only past it."""
         self.cache_protected_len = length
+
+    def release_prefix(self, length: int) -> None:
+        """[0, length) of the row was given back; the request frees only past it."""
+        self.released_prefix_len = length
 
     def record_insert(self, length: int) -> None:
         """The request inserted [0, length) into the tree; a shorter insert
@@ -462,6 +474,7 @@ class Req(ReqDllmMixin):
         disagg_mode: Optional[DisaggregationMode] = None,
         routed_dp_rank: Optional[int] = None,
         disagg_prefill_dp_rank: Optional[int] = None,
+        disagg_keep_hit_prefix: bool = False,
         kv_hints: Optional[KvHintsEnvelope] = None,
         vocab_size: Optional[int] = None,
         priority: Optional[int] = None,
@@ -812,6 +825,8 @@ class Req(ReqDllmMixin):
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
+        # PD: prefill keeps the loaded hit prefix for decode (a landing retry).
+        self.disagg_keep_hit_prefix: bool = disagg_keep_hit_prefix
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 

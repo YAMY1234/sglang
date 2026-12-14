@@ -1034,6 +1034,7 @@ class MoriKVManager(CommonKVManager):
                         status=status,
                         prefill_rank=prefill_rank,
                         failure_reason=reason,
+                        released_prefix_len=self.parse_released_prefix_len(msg),
                     )
                 except Exception:
                     if self._stopped:

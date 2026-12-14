@@ -3,11 +3,15 @@
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    HitPrefixReleaseStats,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -56,6 +60,7 @@ class _Sender:
     def __init__(self):
         self.in_flight = set()
         self.sends = []
+        self.aborted = False
 
     def get_max_transfer_tokens(self):
         return None
@@ -68,6 +73,9 @@ class _Sender:
         self.in_flight.update(pages)
         self.sends.append(pages)
 
+    def abort(self):
+        self.aborted = True
+
 
 def _scheduler(cache, allocator, pool):
     scheduler = SchedulerDisaggregationPrefillMixin()
@@ -79,13 +87,14 @@ def _scheduler(cache, allocator, pool):
     scheduler.kv_checksum_computer = None
     scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-        kv_manager=SimpleNamespace(kv_args=SimpleNamespace(state_types=[]))
+        kv_manager=SimpleNamespace(kv_args=SimpleNamespace(state_types=[])),
+        hit_prefix_stats=HitPrefixReleaseStats(),
     )
     scheduler.disagg_prefill_pending_chunk_rids = set()
     return scheduler
 
 
-def _drive(backend, chunk_ends, *, sibling, swa_size=128):
+def _pools(backend, *, swa_size=128):
     pool = ReqToTokenPool(
         size=4, max_context_len=128, device="cpu", enable_memory_saver=False
     )
@@ -121,6 +130,11 @@ def _drive(backend, chunk_ends, *, sibling, swa_size=128):
             tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
         )
     )
+    return pool, allocator, cache
+
+
+def _drive(backend, chunk_ends, *, sibling, swa_size=128):
+    pool, allocator, cache = _pools(backend, swa_size=swa_size)
 
     def insert(tokens):
         indices = allocator.alloc(len(tokens))
@@ -200,6 +214,20 @@ def _drive(backend, chunk_ends, *, sibling, swa_size=128):
     return steps
 
 
+def _hit_prefix_req(pool, allocator, cache, *, prompt_len=16, hit_len=8):
+    """A finished prefill whose first hit_len tokens were loaded from host."""
+    req = Req("hit", None, array("q", range(prompt_len)), SamplingParams())
+    pool.alloc([req])
+    req.init_next_round_input(tree_cache=cache)
+    pool.write((req.kv.req_pool_idx, slice(0, prompt_len)), allocator.alloc(prompt_len))
+    req.kv.set_row_len(prompt_len)
+    req.lock = cache.lock(req.last_node)
+    req.skip_radix_cache_insert = True
+    req.host_hit_length = req.host_loaded_length = hit_len
+    req.disagg_kv_sender = MagicMock()
+    return req
+
+
 class TestPrefillSendProtection(CustomTestCase):
     def test_checkpoint_dedup_preserves_in_flight_pages(self):
         for backend in ("python", "rust"):
@@ -276,6 +304,90 @@ class TestPrefillSendProtection(CustomTestCase):
                 self.assertEqual(req.start_send_idx, expected)
                 pages = [p for send in sender.sends for p in send]
                 self.assertEqual(pages, list(range(start // 4, (expected + 3) // 4)))
+
+    def test_released_hit_prefix_is_freed_once(self):
+        """Prefill frees the loaded hit prefix at prefill complete and tells
+        decode its length; the final release must not free it again."""
+        with get_context().override_server_args(page_size=1):
+            pool, allocator, cache = _pools("python")
+            scheduler = _scheduler(cache, allocator, pool)
+            scheduler.disagg_release_hit_prefix = True
+            req = _hit_prefix_req(pool, allocator, cache)
+            row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+
+            scheduler._mark_prefill_complete(req)
+            req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with(
+                released_prefix_len=8
+            )
+            self.assertEqual(allocator.freed, set(row[:8]))
+
+            allocator.freed.clear()
+            release_kv_cache(req, cache, checkpoint=False)
+            self.assertEqual(allocator.freed, set(row[8:]))
+
+    def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
+        """Prefill keeps the loaded prefix of a request that may still insert
+        it into its tree, is voided for a recompute, cannot be recomputed from
+        token ids, or is the recompute after a failed landing."""
+        cases = {
+            "tree insert": lambda req, s: setattr(
+                req, "skip_radix_cache_insert", False
+            ),
+            "voided": lambda req, s: (
+                setattr(s, "disagg_void_recompute", True),
+                setattr(s, "disagg_void_rids", {req.rid}),
+            ),
+            "multimodal": lambda req, s: setattr(req, "multimodal_inputs", object()),
+            "landing retry": lambda req, s: setattr(
+                req, "disagg_keep_hit_prefix", True
+            ),
+        }
+        for name, apply in cases.items():
+            with (
+                self.subTest(case=name),
+                get_context().override_server_args(page_size=1),
+            ):
+                pool, allocator, cache = _pools("python")
+                scheduler = _scheduler(cache, allocator, pool)
+                scheduler.disagg_release_hit_prefix = True
+                req = _hit_prefix_req(pool, allocator, cache)
+                apply(req, scheduler)
+                scheduler._mark_prefill_complete(req)
+                req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+                self.assertEqual(allocator.freed, set())
+                self.assertEqual(req.kv.released_prefix_len, 0)
+
+    def test_send_fails_when_decode_asks_below_the_released_prefix(self):
+        """Prefill never reads pages of a released prefix: a decode that asks
+        for less than it fails the request, one that asks for the rest gets it."""
+        for decode_prefix_len, expected_pages in ((4, None), (8, [2, 3, 4, 5])):
+            with (
+                self.subTest(decode_prefix_len=decode_prefix_len),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("released", None, array("q", range(24)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.kv.release_prefix(8)
+                req.skip_radix_cache_insert = True
+                req.extend_end = 24
+                req.start_send_idx = req.disagg_decode_prefix_len = decode_prefix_len
+                req.disagg_kv_sender = sender = _Sender()
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: True),
+                    SimpleNamespace(
+                        page_size=4, translate_kv_indices_for_transfer=lambda x: x
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                scheduler.disagg_release_hit_prefix = True
+                scheduler.send_kv_chunk(req, last_chunk=True)
+                pages = [p for send in sender.sends for p in send]
+                if expected_pages is None:
+                    self.assertEqual(pages, [])
+                    self.assertTrue(sender.aborted and req.finished())
+                else:
+                    self.assertEqual(pages, expected_pages)
+                    self.assertFalse(sender.aborted or req.finished())
 
 
 if __name__ == "__main__":

@@ -90,6 +90,22 @@ class TestKVPageInvariants(CustomTestCase):
         with self.assertRaises(StateCheckError):
             chk._check_kv_page_invariants()
 
+    def test_released_prefix_pages_are_not_owned(self):
+        """PD prefill frees a request's loaded hit prefix early; its row still
+        names those freed pages, but only the rest of the row is owned."""
+        for tail_page, raises in ((9, False), (6, True)):
+            with self.subTest(tail_page=tail_page):
+                chk, rtt, tc, alloc = _make_checker(free_pages=torch.tensor([5, 6, 7]))
+                rtt[0, :2] = torch.tensor([5 * _PAGE_SIZE, tail_page * _PAGE_SIZE])
+                owner = _FakeOwner(0, 2, 2, rid="a")
+                owner.kv.release_prefix(1)
+                chk.get_request_lists = lambda: {ListKind.DECODING: [owner]}
+                if raises:
+                    with self.assertRaises(StateCheckError):
+                        chk._check_kv_page_invariants()
+                else:
+                    chk._check_kv_page_invariants()
+
     def test_requests_in_any_list_are_checked(self):
         # A request still owns its row while running or parked between chunks.
         for where in (ListKind.DECODING, ListKind.CHUNKED):

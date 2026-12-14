@@ -28,6 +28,7 @@ from collections import deque
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Dict, List, Optional
 
+import msgspec
 import numpy as np
 import torch
 
@@ -195,6 +196,22 @@ def _uses_write_through_cache(cache: object) -> bool:
     )
 
 
+def _hit_prefix_release_enabled(tree_cache: object) -> bool:
+    if not envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
+        return False
+    eligible = (
+        get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+        and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        and not _uses_write_through_cache(tree_cache)
+    )
+    if not eligible:
+        logger.warning(
+            "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on prefill: it needs the "
+            "prefill_complete policy, no staging buffer and no write-through cache"
+        )
+    return eligible
+
+
 def _transfer_start_layer(*, pool, hf_text_config) -> int:
     # A pool wrapping one token KV view (its other layers hold state) counts all
     # layers in start_layer, but peer KV lists contain only full-attention
@@ -230,6 +247,17 @@ def maybe_release_metadata_buffer(
     if req.metadata_buffer_index >= 0:
         allocator.free(req.metadata_buffer_index)
         req.metadata_buffer_index = -1
+
+
+class HitPrefixReleaseStats(msgspec.Struct):
+    """Cumulative, this stage: loaded hit prefixes given back at prefill complete."""
+
+    released_reqs: int = 0
+    released_tokens: int = 0
+    # Eligible, but a landing retry keeps its prefix for the full send.
+    kept_reqs: int = 0
+    # Decode asked for less than the released prefix; the send failed.
+    send_refused: int = 0
 
 
 class PrefillBootstrapQueue:
@@ -283,6 +311,10 @@ class PrefillBootstrapQueue:
             abort=self._abort_room_waiters,
             req_of=lambda waiter: waiter[0],
         )
+        # Give back a request's loaded hit prefix after its forward; decode
+        # lands it from its source (DecodePreallocQueue.attach_hit_prefix_lander).
+        self.release_hit_prefix = _hit_prefix_release_enabled(scheduler.tree_cache)
+        self.hit_prefix_stats = HitPrefixReleaseStats()
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -692,6 +724,8 @@ class SchedulerDisaggregationPrefillMixin:
     """
 
     disagg_void_recompute = False
+    # Free a request's loaded hit prefix at prefill complete (_release_hit_prefix).
+    disagg_release_hit_prefix = False
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -735,6 +769,44 @@ class SchedulerDisaggregationPrefillMixin:
                     prefetch(room, upto_tokens=req.extend_end)
                 else:
                     prefetch(room)
+
+    def _mark_prefill_complete(self: Scheduler, req: Req) -> None:
+        released = (
+            self._release_hit_prefix(req) if self.disagg_release_hit_prefix else 0
+        )
+        if released:
+            req.disagg_kv_sender.mark_prefill_complete(released_prefix_len=released)
+        else:
+            req.disagg_kv_sender.mark_prefill_complete()
+
+    def _release_hit_prefix(self: Scheduler, req: Req) -> int:
+        """Free the hit prefix this stage loaded for the request, right after its
+        forward; decode lands it from its source. Returns the freed length."""
+        queue = self.disagg_prefill_bootstrap_queue
+        kv = req.kv
+        page_size = self.token_to_kv_pool_allocator.page_size
+        loaded = req.materialized_host_hit_len() // page_size * page_size
+        if (
+            loaded == 0
+            or kv.cache_protected_len
+            # A released prefix must never reach the tree (checkpoint_kv_cache).
+            or not req.skip_radix_cache_insert
+            or (self.disagg_void_recompute and req.rid in self.disagg_void_rids)
+            # Decode's retry, should the prefix not land, is a rebootstrap.
+            or not req.resumable_by_rebootstrap
+        ):
+            return 0
+        if req.disagg_keep_hit_prefix:
+            queue.hit_prefix_stats.kept_reqs += 1
+            return 0
+        self.tree_cache.free_kv_row(kv, [(0, loaded)])
+        kv.release_prefix(loaded)
+        stats = queue.hit_prefix_stats
+        stats.released_reqs += 1
+        stats.released_tokens += loaded
+        if stats.released_reqs % 256 == 0:
+            logger.info("Hit prefix release: %s", stats)
+        return loaded
 
     def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> None:
         cache = self.tree_cache
@@ -1339,7 +1411,7 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    req.disagg_kv_sender.mark_prefill_complete()
+                    self._mark_prefill_complete(req)
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -1625,7 +1697,7 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    req.disagg_kv_sender.mark_prefill_complete()
+                    self._mark_prefill_complete(req)
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2502,6 +2574,20 @@ class SchedulerDisaggregationPrefillMixin:
     ) -> None:
         if req.discard_output_reason is not None:
             # An external load of its KV failed: nothing goes to decode.
+            return
+        if (
+            self.disagg_release_hit_prefix
+            and req.disagg_decode_prefix_len < req.kv.released_prefix_len
+        ):
+            # Those pages are freed; decode must land them from their source.
+            self.disagg_prefill_bootstrap_queue.hit_prefix_stats.send_refused += 1
+            prepare_abort(
+                req,
+                "hit prefix released: decode asked for less",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            req.disagg_kv_sender.abort()
+            self.clear_pending_chunk_send(req)
             return
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
