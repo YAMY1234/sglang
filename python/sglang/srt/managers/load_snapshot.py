@@ -208,6 +208,9 @@ class DecodeYieldMetrics(msgspec.Struct, array_like=True):
     mean_output_tokens: int
     # What admission adds to input + output: lookahead and page rounding.
     extra_tokens: int
+    # The scheduler's bound on input + max_new_tokens (max_new_tokens is clamped
+    # to max_req_len - input - 1); a need never exceeds the rank's capacity.
+    max_req_len: int
 
 
 class QueueMetrics(msgspec.Struct, array_like=True):

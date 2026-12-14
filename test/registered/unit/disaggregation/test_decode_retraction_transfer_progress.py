@@ -93,6 +93,8 @@ class _AtRestHold:
         self.allocator = allocator
         self.held = allocator.alloc(tokens)
         self.pinned = False
+        # Tokens it counts as reclaimable but cannot free (a keeper's miscount).
+        self.undeliverable = 0
         self.slack_tokens = None
         self.reclaims = []
 
@@ -103,7 +105,8 @@ class _AtRestHold:
         return len(self.held) if self.pinned else 0
 
     def reclaim(self, num_tokens):
-        freed = 0 if self.pinned else min(num_tokens, len(self.held))
+        deliverable = max(0, len(self.held) - self.undeliverable)
+        freed = 0 if self.pinned else min(num_tokens, deliverable)
         if freed:
             keep = len(self.held) - freed
             self.allocator.free(self.held[keep:])
@@ -118,6 +121,7 @@ class _Receiver:
 
     abort_notified = True
     init_time = None
+    alloc_gen = 0
     kv_mgr = SimpleNamespace(enable_deferred_decode_kv_release=False)
 
     def __init__(self, node, room, done_at):
@@ -238,6 +242,7 @@ class _DecodeNode:
             spec_algorithm=SpeculativeAlgorithm.NONE,
             tp_worker=SimpleNamespace(is_hybrid_swa=False),
             max_running_requests=ROWS,
+            max_req_len=self.pool_size - 1,
             model_config=SimpleNamespace(
                 context_len=self.pool_size,
                 vocab_size=16,
@@ -373,11 +378,14 @@ class _DecodeNode:
         pq._publish_destination = publish_destination
         return pq
 
-    def enable_yield(self, hold_tokens=0):
+    def enable_yield(self, hold_tokens=0, extra=None):
         """SGLANG_ENABLE_DISAGG_DECODE_YIELD, with an at-rest hold of ``hold_tokens``."""
         pq = self.scheduler.disagg_decode_prealloc_queue
         pq.output_reserve = DecodeOutputReserve(
-            initial=pq.num_reserved_decode_tokens, extra=get_alloc_reserve_per_decode()
+            initial=pq.num_reserved_decode_tokens,
+            extra=get_alloc_reserve_per_decode() if extra is None else extra,
+            capacity=pq.max_total_num_tokens,
+            page_size=1,
         )
         self.scheduler.request_retirer.output_reserve = pq.output_reserve
         if not hold_tokens:
@@ -674,7 +682,9 @@ class TestDecodeYield(_DecodeNodeTestCase):
         self._assert_conserved(node, reqs, hold)
 
     def test_reserve_is_clamped_per_request(self):
-        reserve = DecodeOutputReserve(initial=512, extra=2)
+        reserve = DecodeOutputReserve(
+            initial=512, extra=2, capacity=1 << 30, page_size=1
+        )
         reqs = {
             "over": _make_req("over", 100, 1000),
             "under": _make_req("under", 100, 1000),
@@ -698,9 +708,14 @@ class TestDecodeYield(_DecodeNodeTestCase):
         reserve.retract(reqs["short"])
         reserve.scan_running(running)
         self.assertEqual(reserve.total(), 2 + 414 + 2502)
+        # Pages plus reserve stay within capacity (page rounding taken off).
+        small = DecodeOutputReserve(initial=512, extra=80, capacity=3000, page_size=64)
+        self.assertEqual(small.reserve_of(reqs["forced"]), 3000 - 63 - 100 - 1000)
 
     def test_expected_output_follows_finished_requests(self):
-        reserve = DecodeOutputReserve(initial=512, extra=2)
+        reserve = DecodeOutputReserve(
+            initial=512, extra=2, capacity=1 << 30, page_size=1
+        )
         fresh = _make_req("fresh", 100, 4000)
         self.assertEqual(reserve.reserve_of(fresh), 514)
 
@@ -796,6 +811,53 @@ class TestDecodeYield(_DecodeNodeTestCase):
         reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
         self.assertEqual(reserve.mean_output_tokens(), -(-sum(outputs) // len(outputs)))
         self._assert_conserved(node, reqs, hold)
+
+    def test_short_reclaim_leaves_the_head_queued(self):
+        """A cache that frees less than it counted must not fail the allocation:
+        the request waits for the next pass."""
+        node = _DecodeNode(SMALL_POOL)
+        hold = node.enable_yield(8000)
+        hold.undeliverable = 8000
+        reqs = [node.arrive("head", 9000, 100, done_at=0)]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), ["head"])
+        reserve = node.scheduler.disagg_decode_prealloc_queue.output_reserve
+        self.assertEqual(reserve.prealloc_short, 1)
+        hold.undeliverable = 0
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs)
+        self.assertEqual(node.retractions, [])
+        self._assert_conserved(node, reqs, hold)
+
+    def test_rebind_is_not_counted_as_a_retraction(self):
+        node = _DecodeNode(SMALL_POOL)
+        node.enable_yield()
+        pq = node.scheduler.disagg_decode_prealloc_queue
+        req = node.arrive("r", 1000, 100, done_at=10**6)
+        node.step()
+        self.assertEqual(node.transfer_rids(), ["r"])
+        pq.kv_manager._rebind_rooms.add(req.bootstrap_room)
+        pq.kv_manager._rebind_gens[req.bootstrap_room] = 1
+        pq.process_rebinds()
+        self.assertEqual(node.prealloc_rids(), ["r"])
+        self.assertEqual(
+            (pq.output_reserve.rebinds, pq.output_reserve.retracted_reqs), (1, 0)
+        )
+        self.assertEqual(pq.output_reserve.total(), 0)
+
+    def test_request_filling_the_rank_is_admitted_alone(self):
+        """input + max_new_tokens = max_req_len - 1: the lookahead alone would push
+        its need past capacity, and it would wait at the head forever."""
+        node = _DecodeNode(SMALL_POOL)
+        node.enable_yield(extra=80)
+        reqs = [
+            node.arrive("giant", 10000, SMALL_POOL - 10002, done_at=0, ignore_eos=True)
+        ]
+        node.step()
+        self.assertEqual(node.prealloc_rids(), [])
+        node.run_to_end(reqs, steps=SMALL_POOL)
+        self._assert_conserved(node, reqs)
 
     def test_switch_off_attaches_nothing(self):
         node = _DecodeNode(SMALL_POOL)

@@ -725,6 +725,7 @@ class TestDecodeLateBind(CustomTestCase):
                         committed_tokens=fields["committed"],
                         mean_output_tokens=fields["mean"],
                         extra_tokens=fields["extra"],
+                        max_req_len=fields.get("max_req_len", 1000),
                     )
                     if "committed" in fields
                     else None
@@ -921,6 +922,23 @@ class TestDecodeLateBind(CustomTestCase):
         self.prefill_reports(21)
         self.assertEqual(self.sent(0), [forced])
         self.assertEqual(self.binder.budget.headroom(0), 500 - (100 + 200 + 2))
+
+    def test_forced_request_need_is_clamped_like_the_rank(self):
+        # The rank's scheduler clamps max_new_tokens to max_req_len - input - 1.
+        self.report(
+            {"committed": 0, "mean": 300, "extra": 79, "max_req_len": 600},
+            {"committed": 0, "mean": 300, "extra": 79, "max_req_len": 999},
+        )
+        self.ctl.refresh_load_budget()
+        budget = self.binder.budget
+        for max_new_tokens in (None, 1 << 20):
+            req = _req(bootstrap_room=22, input_ids=[0] * 100)
+            req.sampling_params = SimpleNamespace(
+                max_new_tokens=max_new_tokens, ignore_eos=True
+            )
+            self.assertEqual(budget.need(0, 100, req), 100 + 499 + 79)
+            # Never more than the rank holds, so it can still bind there.
+            self.assertEqual(budget.need(1, 100, req), 1000)
 
     def test_routed_request_is_counted_until_ingested(self):
         self.ctl.refresh_load_budget()

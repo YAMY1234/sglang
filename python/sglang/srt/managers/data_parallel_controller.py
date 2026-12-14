@@ -181,6 +181,7 @@ class HeadroomBudget(DPBudget):
         # sized by input only) and the tokens its admission adds per request.
         self.mean_output: list[Optional[int]] = [None] * num_dp_ranks
         self.extra = [0] * num_dp_ranks
+        self.max_req_len = [0] * num_dp_ranks
         self.sent = [0] * num_dp_ranks
         # Per rank: (send seq, tokens, rid) not yet in the rank's snapshot.
         self.inflight: list[deque] = [deque() for _ in range(num_dp_ranks)]
@@ -212,6 +213,7 @@ class HeadroomBudget(DPBudget):
                 self.committed[rank] = decode_yield.committed_tokens
                 self.mean_output[rank] = decode_yield.mean_output_tokens
                 self.extra[rank] = decode_yield.extra_tokens
+                self.max_req_len[rank] = decode_yield.max_req_len
             self.ingested[rank] = load.late_bind.ingested
             self.retracted[rank] = load.disaggregation.decode_retracted_queue_reqs
             ledger = self.inflight[rank]
@@ -231,10 +233,16 @@ class HeadroomBudget(DPBudget):
             return tokens
         sampling_params = req.sampling_params
         cap = sampling_params.max_new_tokens
-        if cap is None:
-            cap = max(0, self.max_tokens[rank] - tokens)
+        # As the rank's scheduler clamps it (Scheduler.init_req_max_new_tokens).
+        cap = max(
+            0,
+            min(
+                1 << 30 if cap is None else cap,
+                self.max_req_len[rank] - tokens - 1,
+            ),
+        )
         expected = cap if sampling_params.ignore_eos else min(mean, cap)
-        return tokens + expected + self.extra[rank]
+        return min(tokens + expected + self.extra[rank], self.max_tokens[rank])
 
     def bind(self, ranks: list[int], tokens: int, rid: str, req) -> int:
         needs = {r: self.need(r, tokens, req) for r in ranks}

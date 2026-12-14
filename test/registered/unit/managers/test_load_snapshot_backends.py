@@ -172,7 +172,10 @@ class TestShmRoundTrip(CustomTestCase):
     def test_decode_yield_section_round_trips_and_stays_out_of_loads(self):
         self.assertNotIn(b"decode_yield", snapshot_encoder.encode(LoadSnapshot()))
         section = DecodeYieldMetrics(
-            committed_tokens=9000, mean_output_tokens=512, extra_tokens=65
+            committed_tokens=9000,
+            mean_output_tokens=512,
+            extra_tokens=65,
+            max_req_len=131071,
         )
         load = msgspec.msgpack.decode(
             snapshot_encoder.encode(LoadSnapshot(decode_yield=section)),

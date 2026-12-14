@@ -207,7 +207,8 @@ class DecodeOutputReserve:
     requests (``initial`` before any finish), capped at max_new_tokens. It
     reserves max(0, expected - generated) plus ``extra`` (one step's lookahead
     and a page's rounding); the clamp is per request, so a request past its
-    expectation never lends room to the others.
+    expectation never lends room to the others. Its pages plus its reserve never
+    exceed ``capacity``, so a request alone on the rank always fits.
 
     Requests are counted at admission with that reserve; each admission pass
     refreshes the running ones in its existing scan of the running batch
@@ -216,9 +217,20 @@ class DecodeOutputReserve:
     WINDOW = 256  # Arbitrary; long enough to smooth single giants.
     LOG_INTERVAL_S = 10.0
 
-    def __init__(self, *, initial: int, extra: int, dp_rank: int = 0):
+    def __init__(
+        self,
+        *,
+        initial: int,
+        extra: int,
+        capacity: int,
+        page_size: int,
+        dp_rank: int = 0,
+    ):
         self.initial = initial
         self.extra = extra
+        # A request's input + output may grow to the scheduler's max_req_len - 1,
+        # within capacity; only the lookahead and page rounding could overflow it.
+        self._kv_room = capacity - (page_size - 1)
         self.dp_rank = dp_rank
         self._lengths: deque = deque(maxlen=self.WINDOW)
         self._length_sum = 0
@@ -235,6 +247,10 @@ class DecodeOutputReserve:
         self.deferred_reqs = 0
         self.deferred_s = 0.0
         self.prealloc_reclaims = 0
+        # Preallocations the external cache could not cover; the request waits.
+        self.prealloc_short = 0
+        # Late-binding rebinds go back through retraction; counted apart.
+        self.rebinds = 0
         self.retracted_reqs = 0
         self.retracted_s = 0.0
         self._retracted_since: Optional[float] = None
@@ -248,7 +264,14 @@ class DecodeOutputReserve:
         sampling_params = req.sampling_params
         cap = sampling_params.max_new_tokens
         expected = cap if sampling_params.ignore_eos else min(mean, cap)
-        return max(0, expected - len(req.output_ids)) + self.extra
+        generated = len(req.output_ids)
+        return max(
+            0,
+            min(
+                max(0, expected - generated) + self.extra,
+                self._kv_room - len(req.origin_input_ids) - generated,
+            ),
+        )
 
     def reserve_of(self, req: Req) -> int:
         return self._reserve(req, self.mean_output_tokens())
@@ -300,9 +323,12 @@ class DecodeOutputReserve:
             self._lengths.append(len(req.output_ids))
             self._length_sum += len(req.output_ids)
 
-    def retract(self, req: Req) -> None:
+    def retract(self, req: Req, *, rebind: bool = False) -> None:
         """A retracted request holds nothing until it resumes (``admit`` again)."""
         self._admitted_sum -= self._admitted.pop(req, 0)
+        if rebind:
+            self.rebinds += 1
+            return
         self.retracted_reqs += 1
         if self._retracted_since is None:
             self._retracted_since = time.monotonic()
@@ -329,7 +355,8 @@ class DecodeOutputReserve:
         logger.info(
             "DECODE_YIELD dp=%d reserve=%d mean_out=%d finished=%d slack=%s "
             "free=%d reclaimable=%d unreclaimable=%d prealloc_reclaims=%d "
-            "deferred=%d/%.1fs waiting_deferred=%d retracted=%d/%.1fs",
+            "short=%d deferred=%d/%.1fs waiting_deferred=%d retracted=%d/%.1fs "
+            "rebinds=%d",
             self.dp_rank,
             self.total(),
             self.mean_output_tokens(),
@@ -339,11 +366,13 @@ class DecodeOutputReserve:
             cache.reclaimable_tokens() if cache is not None else 0,
             cache.unreclaimable_tokens() if cache is not None else 0,
             self.prealloc_reclaims,
+            self.prealloc_short,
             self.deferred_reqs,
             deferred_s,
             len(self._deferred),
             self.retracted_reqs,
             retracted_s,
+            self.rebinds,
         )
 
 
@@ -679,20 +708,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.prealloc_max_overtakes = (
             envs.SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES.get()
         )
-        if envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.get():
-            self.output_reserve = DecodeOutputReserve(
-                initial=num_reserved_decode_tokens,
-                extra=get_alloc_reserve_per_decode()
-                + token_to_kv_pool_allocator.page_size
-                - 1,
-                dp_rank=parallel.dp_rank or 0,
-            )
-            logger.info(
-                "Disagg decode admits by each request's remaining output "
-                f"(start {num_reserved_decode_tokens} tokens, "
-                f"+{self.output_reserve.extra} per request); an external KV "
-                "cache attached to the allocator yields before decode waits"
-            )
         if self.prealloc_max_overtakes > 0:
             logger.info(
                 "Disagg decode preallocation admits past a request whose KV does "
@@ -735,6 +750,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.max_total_num_tokens = min(
                 self.max_total_num_tokens,
                 self.scheduler.tp_worker.model_runner.swa_max_total_num_tokens,
+            )
+        if envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.get():
+            self.output_reserve = DecodeOutputReserve(
+                initial=num_reserved_decode_tokens,
+                extra=get_alloc_reserve_per_decode()
+                + token_to_kv_pool_allocator.page_size
+                - 1,
+                capacity=self.max_total_num_tokens,
+                page_size=token_to_kv_pool_allocator.page_size,
+                dp_rank=parallel.dp_rank or 0,
+            )
+            logger.info(
+                "Disagg decode admits by each request's remaining output "
+                f"(start {num_reserved_decode_tokens} tokens, "
+                f"+{self.output_reserve.extra} per request); an external KV "
+                "cache attached to the allocator yields before decode waits"
             )
 
         enable_kv_checksum = get_disagg().disaggregation_enable_kv_checksum
@@ -1429,6 +1460,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ):
                     break
 
+            if not self._reclaim_external_for(req):
+                break
+
             resumed_reqs.append(req)
             req.is_retracted = False
             self._pre_alloc(req)
@@ -1533,7 +1567,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             decode_req.metadata_buffer_index = -1
         # As a decode retract that rebootstraps: pages and row back, uncheckpointed.
-        self.scheduler.request_retirer.retract(req, offload_kv=False)
+        self.scheduler.request_retirer.retract(req, offload_kv=False, rebind=True)
         req.reset_for_retract()
         req.is_retracted = False
         decode_req.waiting_for_input = False
@@ -2037,6 +2071,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     break
                 passed_over.append(decode_req)
                 continue
+
+            if not self._reclaim_external_for(
+                decode_req.req, required_tokens=required_alloc_tokens
+            ):
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
+                break
 
             if swa_allocatable_tokens is not None:
                 reclaim_error = self._reclaim_swa_tail_capacity(
@@ -2692,7 +2734,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_required_tokens,
             full_allocatable_tokens=full_allocatable_tokens,
             swa_allocatable_tokens=swa_allocatable_tokens,
-        ):
+        ) or not self._reclaim_external_for(req):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
@@ -3025,16 +3067,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             storage, allocator, stated_window_tails=stated_window_tails, **kwargs
         )
 
-    def _reclaim_external_for(self, required_tokens: int) -> None:
-        """Admission counted the external cache's pages; free them now if the
-        allocator lacks them, as the radix eviction below does for its own."""
+    def _reclaim_external_for(
+        self, req: Req, *, required_tokens: Optional[int] = None
+    ) -> bool:
+        """Admission counted the external cache's pages; free them before
+        ``_pre_alloc`` if the allocator lacks them. False on a short reclaim:
+        the request stays queued instead of failing its allocation."""
         cache = self._external_cache()
         if cache is None:
-            return
+            return True
+        if required_tokens is None:
+            required_tokens = self._required_alloc_tokens(
+                fill_len=pre_alloc_fill_len(req), prefix_len=0
+            )
         shortfall = required_tokens - self._radix_full_available()
-        if shortfall > 0:
-            cache.reclaim(shortfall)
-            self.output_reserve.prealloc_reclaims += 1
+        if shortfall <= 0:
+            return True
+        self.output_reserve.prealloc_reclaims += 1
+        if cache.reclaim(shortfall) >= shortfall:
+            return True
+        self.output_reserve.prealloc_short += 1
+        return False
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
@@ -3087,7 +3140,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         required_alloc_tokens = self._required_alloc_tokens(
             fill_len=fill_len, prefix_len=prefix_len
         )
-        self._reclaim_external_for(required_alloc_tokens)
 
         # Evict cached entries if the pool doesn't have enough free pages.
         if (
@@ -4127,6 +4179,7 @@ class DecodeLateBindStats:
             committed_tokens=committed_tokens,
             mean_output_tokens=reserve.mean_output_tokens(),
             extra_tokens=reserve.extra + page_size - 1,
+            max_req_len=queue.scheduler.max_req_len,
         )
 
     def _log_queues(self, load: LoadSnapshot, held_tokens: int) -> None:

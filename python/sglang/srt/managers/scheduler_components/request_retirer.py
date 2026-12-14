@@ -89,10 +89,11 @@ class RequestRetirer:
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
-    def retract(self, req: Req, *, offload_kv: bool) -> bool:
-        """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+    def retract(self, req: Req, *, offload_kv: bool, rebind: bool = False) -> bool:
+        """Release a retracted request's memory uncheckpointed; return whether it can resume.
+        ``rebind``: late binding sends it back to the preallocation queue."""
         if self.output_reserve is not None:
-            self.output_reserve.retract(req)
+            self.output_reserve.retract(req, rebind=rebind)
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.retract_req(req)
 
