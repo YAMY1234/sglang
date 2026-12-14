@@ -86,8 +86,9 @@ _logged = False
 
 # Launch widths of sp_collective's pull reduce-scatter and direct all-gather.
 # Measured on VR TP8 (2 x 4, one NVLink domain) at H 8192 and 1.5K-16K rows:
-# both are link-bound from 32 blocks up, the reduce-scatter 1-3 % faster at 192
-# (VR's pull width is one block per SM, 212).
+# both are link-bound from 32 blocks up, the reduce-scatter 1-3 % faster at 192.
+# The kernels clamp a width to the communicator's pull width (one block per SM:
+# 212 on VR, so 192 launches as is; 152 on GB300, where 192 launches as 152).
 _RS_BLOCKS = 192
 _AG_BLOCKS = 32
 _BLOCK_SIZE = 1024
@@ -193,7 +194,8 @@ def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
     rows = _max_pass_rows(world_size)
     if world_size == 1 or rows == 0:
         return None
-    # Pull semaphores only: the pull width is one block per SM (212 on VR).
+    # Pull semaphores only: the pull width is one block per SM (152 on GB300, 212 on VR);
+    # sp_collective clamps the launch widths above to it.
     lease = request_group_workspace(
         coordinator, WorkspaceRequest(owner="ergo_seq_parallel", semaphores=1)
     )
