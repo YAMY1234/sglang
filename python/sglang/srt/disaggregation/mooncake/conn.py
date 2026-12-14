@@ -266,6 +266,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
+    # Its bootstrap thread applies rebinds (drain_rebinds, admit_rebound_metadata).
+    supports_rebind = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     # Set on prefill when SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL > 0.
@@ -3235,6 +3237,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
             while not self._stopped:
                 waiting_req_bytes = recv()
+                if self._rebind_queue:  # (also after a registration, which recv consumed)
+                    self.drain_rebinds()
                 if waiting_req_bytes is None:
                     continue
                 room = waiting_req_bytes[0].decode("ascii")
@@ -3287,28 +3291,40 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 else:
                     required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
                     room = int(room)
+                    info = TransferInfo.from_zmq(waiting_req_bytes)
+                    if (
+                        len(waiting_req_bytes) > 10 or self._rebind_gens
+                    ) and not self.admit_rebound_metadata(
+                        room,
+                        mooncake_session_id,
+                        info,
+                        waiting_req_bytes,
+                        required_dst_info_num,
+                    ):
+                        continue
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}
 
-                    self.transfer_infos[room][mooncake_session_id] = (
-                        TransferInfo.from_zmq(waiting_req_bytes)
-                    )
+                    self.transfer_infos[room][mooncake_session_id] = info
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
-                        self.resolve_kv_replica_factor(self.transfer_infos[room])
-                        self.req_to_decode_prefix_len[room] = next(
-                            (
-                                info.decode_prefix_len
-                                for info in self.transfer_infos[room].values()
-                                if info.decode_prefix_len is not None
-                            ),
-                            0,
-                        )
-                        self.update_status(room, KVPoll.WaitingForInput)
+                        self.complete_transfer_infos(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
         self._worker_threads.append(t)
+
+    def complete_transfer_infos(self, room: int) -> None:
+        self.resolve_kv_replica_factor(self.transfer_infos[room])
+        self.req_to_decode_prefix_len[room] = next(
+            (
+                info.decode_prefix_len
+                for info in self.transfer_infos[room].values()
+                if info.decode_prefix_len is not None
+            ),
+            0,
+        )
+        self.update_status(room, KVPoll.WaitingForInput)
 
     def start_decode_thread(self):
         recv = self._make_worker_recv(self.server_socket)

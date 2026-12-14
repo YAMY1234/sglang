@@ -1265,6 +1265,78 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if decode_req.is_rebootstrap:
                 self._submit_prefill_recompute(decode_req)
 
+    def process_rebinds(self) -> None:
+        """Rooms whose readiness prefill took back to compute them again
+        (CommonKVSender.rebind_for_recompute; prefill recomputes on its own, so
+        nothing is submitted). A request allocated for the round taken back
+        gives its pages, request slot and metadata buffer back, as a retracted
+        request does, and waits at the head of this queue for the new round's
+        readiness; one not allocated yet waits where it is. The next
+        allocation's metadata carries the gen, so prefill keeps it. Normal
+        path: one empty-set check."""
+        mgr = self.kv_manager
+        if not mgr._rebind_rooms:
+            return
+        rooms = set(mgr._rebind_rooms)
+        mgr._rebind_rooms.difference_update(rooms)
+        # The gen is read before the next poll reads the status (_note_rebind
+        # writes them the other way round): an allocation on a readiness older
+        # than the gen it carries cannot happen, a newer rebind frees it again.
+        for decode_req in self.queue.items():
+            if decode_req.req.bootstrap_room in rooms and decode_req.kv_receiver:
+                decode_req.kv_receiver.alloc_gen = mgr._rebind_gens.get(
+                    decode_req.req.bootstrap_room, 0
+                )
+                decode_req.waiting_for_input = False
+        back = []
+        for decode_req in self.transfer_queue.queue.items():
+            room, receiver = decode_req.req.bootstrap_room, decode_req.kv_receiver
+            if room not in rooms or receiver is None or decode_req.host_staged:
+                continue
+            gen = mgr._rebind_gens.get(room, 0)
+            if receiver.alloc_gen < gen:
+                receiver.alloc_gen = gen
+                back.append(decode_req)
+        if not back:
+            return
+        self.transfer_queue.queue.leave([decode_req.req for decode_req in back])
+        for decode_req in back:
+            self._release_rebound(decode_req)
+        self.queue.prepend(back)
+
+    def _release_rebound(self, decode_req: DecodeRequest) -> None:
+        req = decode_req.req
+        transfer_queue = self.transfer_queue
+        if transfer_queue.enable_staging and transfer_queue.staging_handler.is_staging_room(
+            req.bootstrap_room
+        ):
+            transfer_queue.staging_handler.unregister_decode_req(req.bootstrap_room)
+        if self.scheduler.enable_decode_hicache:
+            transfer_queue._clean_hicache_prefetch_resources(decode_req)
+        if decode_req.metadata_buffer_index >= 0:
+            self.metadata_buffers.clear_slot(decode_req.metadata_buffer_index)
+            self.req_to_metadata_buffer_idx_allocator.free(
+                decode_req.metadata_buffer_index
+            )
+            decode_req.metadata_buffer_index = -1
+        # As a decode retract that rebootstraps: pages and row back, uncheckpointed.
+        self.scheduler.request_retirer.retract(req, offload_kv=False)
+        req.reset_for_retract()
+        req.is_retracted = False
+        decode_req.waiting_for_input = False
+        decode_req.awaiting_publish = False
+        decode_req.pending_metadata = None
+        decode_req.prefix_match = None
+        receiver = decode_req.kv_receiver
+        receiver.init_time = None
+        receiver._prefill_wait_start = time.time()  # (a fresh request's budget)
+        logger.info(
+            "Rebind: room %s rid %s gave back its allocation (gen %d); waits for prefill",
+            req.bootstrap_room,
+            req.rid,
+            receiver.alloc_gen,
+        )
+
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
         if _is_fake_transfer(decode_req.req):
@@ -4183,6 +4255,8 @@ class SchedulerDisaggregationDecodeMixin:
         # Before the retraction gate below, so a deferred publish never waits on it.
         self.disagg_decode_prealloc_queue.publish_pending_destinations()
         self.disagg_decode_transfer_queue.publish_pending_metadata()
+        # After the publishes (none pending): free what prefill took back.
+        self.disagg_decode_prealloc_queue.process_rebinds()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
         resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()

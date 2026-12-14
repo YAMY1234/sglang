@@ -797,8 +797,12 @@ class Req(ReqDllmMixin):
         # Prefix excluded from linker offload, in raw tokens before bigram/page alignment.
         self.linker_offload_skip_prefix_len = 0
         # Override embeds give KV that the token ids alone do not determine.
+        # SGLANG_DISAGG_FAKE_PREFIX_CACHE (P-only micro rig): fake-sink requests are cached like any other.
         self.skip_radix_cache_insert = (
-            bootstrap_host == FAKE_BOOTSTRAP_HOST
+            (
+                bootstrap_host == FAKE_BOOTSTRAP_HOST
+                and not envs.SGLANG_DISAGG_FAKE_PREFIX_CACHE.get()
+            )
             or positional_embed_overrides is not None
         )
         # Set when the request's in-flight forward ran on KV that never landed:

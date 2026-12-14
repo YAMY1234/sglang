@@ -6,7 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from typing import (
     Dict,
@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
+    KV_POLL_VOID,
     MetadataBuffers,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
@@ -290,6 +291,13 @@ class DeferredAbortAckState(msgspec.Struct):
 
 
 class CommonKVManager(BaseKVManager):
+    # Enabled by the prefill scheduler only after the cache linker accepts the
+    # void-recompute switch. Decode learns rebind generations on the wire.
+    void_recompute = False
+    # Containers exist only after void recompute is enabled on prefill or a
+    # decode rank actually receives a rebind-generation notice.
+    _void_rooms: Optional[Set[int]] = None
+    _rank_gens: Optional[Dict[int, Dict[int, int]]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -429,6 +437,15 @@ class CommonKVManager(BaseKVManager):
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         )
         self.deferred_bootstrap = None
+        # Rebind (CommonKVSender.rebind_for_recompute): a parked request whose
+        # readiness prefill takes back for a recompute. Prefill: (room, gen) for
+        # the bootstrap thread, its applied gen per room, and decode metadata of
+        # a gen it has not applied yet. Decode: the latest gen per room, and the
+        # rooms the scheduler must re-bind (DecodePreallocQueue.process_rebinds).
+        self._rebind_queue: deque = deque()
+        self._rebind_gens: Dict[int, int] = {}
+        self._rebind_early: Dict[int, Dict[str, tuple]] = {}
+        self._rebind_rooms: Set[int] = set()
         if self.defer_decode_allocation:
             if any(state != StateType.DSA for state in args.state_types):
                 raise ValueError(
@@ -617,12 +634,24 @@ class CommonKVManager(BaseKVManager):
         self._dcp_pack_max_tokens = max_tokens
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
+        if self.void_recompute:
+            status = self.request_status[bootstrap_room]
+            if status == KVPoll.Failed and bootstrap_room in self._void_rooms:
+                return KV_POLL_VOID
+            return status
         return self.request_status[bootstrap_room]
 
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
+        if self.void_recompute:
+            status = min(statuses)
+            if status == KVPoll.Failed and any(
+                self.request_status.collect(self.void_key(bootstrap_room))
+            ):
+                return KV_POLL_VOID
+            return status
         return min(statuses)
 
     def check_peer_aux_buffer_count(self, peer: str, num_remote: int) -> None:
@@ -725,6 +754,10 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
+        if len(notification) == 3:
+            # Readiness of a room taken back (rebind): decode admits its latest gen only.
+            self.send_status_with_gen([notification[0]], room, KVPoll.WaitingForInput, notification[2])
+            return
         endpoint, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
@@ -739,7 +772,7 @@ class CommonKVManager(BaseKVManager):
         if self.deferred_bootstrap is None or not msg:
             return False
         if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
-            return False
+            return msg[0] == self.REBIND_WAKE  # (consumed: the thread drains rebinds)
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
@@ -757,6 +790,194 @@ class CommonKVManager(BaseKVManager):
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
+
+    # ---- rebind (a parked request computed again: CommonKVSender.rebind_for_recompute) ----
+    supports_rebind = False  # a backend whose bootstrap thread applies rebinds sets it
+    REBIND_WAKE = b"REBIND"
+
+    def wake_rebinds(self) -> None:
+        """Have the bootstrap thread apply queued rebinds now (decode may send
+        nothing more for the room): one frame to its own socket, which
+        _handle_bootstrap_message consumes."""
+        na = NetworkAddress(self.local_ip, self.rank_port)
+        try:
+            self._send_multipart_locked(na.to_tcp(), [self.REBIND_WAKE], is_ipv6=na.is_ipv6)
+        except Exception as e:
+            logger.warning(f"Failed to wake the bootstrap thread for rebinds: {e}")
+
+    def send_status_with_gen(
+        self, targets: List[Tuple[str, int]], room: int, status: KVPoll, gen: int
+    ) -> None:
+        """A status frame carrying the room's rebind gen where the reason goes;
+        decode reads it as the gen (apply_prefill_status)."""
+        parts = self._encode_kv_status_message(
+            bootstrap_room=room, status=status, failure_reason=str(gen)
+        )
+        if not self.kv_status_msg_carries_reason:
+            parts.append(str(gen).encode("ascii"))
+        for endpoint, dst_port in targets:
+            na = NetworkAddress(endpoint, dst_port)
+            try:
+                self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            except Exception as e:
+                logger.warning(f"Failed to send rebind status of room {room}: {e}")
+
+    @staticmethod
+    def void_key(room: int) -> str:
+        """The replicated key a stage sets when its KV of a room is void."""
+        return f"void:{room}"
+
+    def mark_load_void(self, room: int) -> None:
+        """Scheduler thread, PP: this stage's KV of the room is void. Its status
+        goes Failed without telling decode; the void key goes first, so PP0
+        reads the Failed as a void (KV_POLL_VOID): every stage computes the
+        request again (prefill.py _requeue_voided)."""
+        self._void_rooms.add(room)
+        self.request_status[self.void_key(room)] = 1
+        if room in self.request_status:
+            self.request_status[room] = KVPoll.Failed
+
+    def _room_failed(self, room: int) -> bool:
+        """A failure of the room other than a void: a recorded one, or decode's
+        ABORT (which records none)."""
+        with self.failure_lock:
+            if room in self.failure_records:
+                return True
+        return self.deferred_bootstrap.cancelled(room)
+
+    @staticmethod
+    def rebind_key(room: int) -> str:
+        """The replicated key of the rebind gen a stage applied to a room."""
+        return f"rebind:{room}"
+
+    def rebind_settled(self, room: int, gen: int, consensus: bool) -> bool:
+        """This stage (every PP stage, on PP0's consensus poll) applied the
+        room's gen: dropped older decode metadata."""
+        key = self.rebind_key(room)
+        if consensus:
+            return all(g == gen for g in self.request_status.collect(key))
+        return self.request_status.get(key) == gen
+
+    def admit_rebound_metadata(
+        self, room: int, session: str, info, frames: List[bytes], required: int
+    ) -> bool:
+        """Bootstrap thread: whether decode metadata is of the room's applied
+        gen (the frame after the backend's last, absent for gen 0). An older
+        gen's is dropped (its destination was freed); a newer one's waits for
+        its rebind (drain_rebinds)."""
+        gen = int(frames[10].decode("ascii")) if len(frames) > 10 else 0
+        cur = self._rebind_gens.get(room, 0)
+        if gen == cur:
+            return True
+        if gen > cur:
+            self._rebind_early.setdefault(room, {})[session] = (gen, info, required)
+        else:
+            logger.info("Rebind: dropped decode metadata of room %s gen %d (applied %d)", room, gen, cur)
+        return False
+
+    def drain_rebinds(self) -> None:
+        """Bootstrap thread, before each message: apply the senders' rebinds in
+        order. A room's decode metadata goes (except a newer gen's, which came
+        first), its status goes back to Bootstrapping and its replicated gen is
+        written after it, so PP0 resolves it only on this gen's metadata. Gen 0
+        forgets a released room."""
+        while self._rebind_queue:
+            room, gen = self._rebind_queue.popleft()
+            if gen == 0:
+                self._rebind_gens.pop(room, None)
+                self._rebind_early.pop(room, None)
+                self.request_status.pop(self.rebind_key(room), None)
+                continue
+            status = self.request_status.get(room)
+            if gen <= self._rebind_gens.get(room, 0) or status is None:
+                continue
+            self._rebind_gens[room] = gen
+            early = self._rebind_early.pop(room, {})
+            later = {sid: e for sid, e in early.items() if e[0] > gen}
+            if later:
+                self._rebind_early[room] = later
+            fresh = {sid: e for sid, e in early.items() if e[0] == gen}
+            self.req_to_decode_prefix_len.pop(room, None)
+            self.transfer_infos.pop(room, None)
+            if self.void_recompute:
+                void = room in self._void_rooms
+                if status != KVPoll.Failed or void:
+                    self.request_status[room] = KVPoll.Bootstrapping
+                    if self._room_failed(room):  # (an abort raced the write above)
+                        self.request_status[room] = KVPoll.Failed
+                if void:
+                    self._void_rooms.discard(room)
+                    self.request_status.pop(self.void_key(room), None)
+            else:
+                if status != KVPoll.Failed:
+                    self.request_status[room] = KVPoll.Bootstrapping
+                    with self.failure_lock:
+                        failed = room in self.failure_records
+                    if failed:  # (an abort raced the write above)
+                        self.request_status[room] = KVPoll.Failed
+            self.request_status[self.rebind_key(room)] = gen
+            logger.info(
+                "Rebind: room %s gen %d applied (decode metadata of this gen already here: %d)",
+                room, gen, len(fresh),
+            )
+            if fresh:
+                self.transfer_infos[room] = {sid: e[1] for sid, e in fresh.items()}
+                if len(fresh) == next(iter(fresh.values()))[2]:
+                    self.complete_transfer_infos(room)
+
+    def complete_transfer_infos(self, room: int) -> None:
+        """Every decode endpoint's metadata of the room is here: it may send."""
+        raise NotImplementedError
+
+    def _note_rebind(self, room: int, gen: int) -> None:
+        """Decode thread: prefill took the room's readiness back (gen). The room
+        is Bootstrapping again, its completed prefill ranks are forgotten and
+        the scheduler frees what it allocated (process_rebinds)."""
+        if gen <= self._rebind_gens.get(room, 0):
+            return  # (another PP stage's notice of the same rebind)
+        status = self.request_status.get(room)
+        if status is None or status in (KVPoll.Failed, KVPoll.Success):
+            return
+        if self.attn_tp_size > 1:
+            # Attention TP ranks would free the room at different passes.
+            self.record_failure(room, "Prefill computes the request again; decode attention TP > 1 cannot re-bind")
+            self.update_status(room, KVPoll.Failed)
+            return
+        self.request_status[room] = KVPoll.Bootstrapping
+        with self.failure_lock:
+            failed = room in self.failure_records
+        if failed:  # (an abort raced the write above)
+            self.request_status[room] = KVPoll.Failed
+        tracker = self.prefill_response_tracker.get(room)
+        if tracker is not None:
+            tracker.clear()
+        self._rebind_gens[room] = gen  # (after the status: see process_rebinds)
+        self._rebind_rooms.add(room)
+
+    def _rebind_admits(self, room: int, reason: Optional[str], rank: int) -> bool:
+        """Decode thread: whether a readiness is of the room's latest gen; a
+        newer one implies its rebind."""
+        gen = int(reason) if reason else 0
+        cur = self._rebind_gens.get(room, 0)
+        if gen < cur:
+            return False  # (readiness of a round prefill took back)
+        if gen > cur:
+            self._note_rebind(room, gen)
+        self._note_rank_gen(room, rank, gen)
+        return True
+
+    def _note_rank_gen(self, room: int, rank: int, gen: int) -> None:
+        if gen and gen == self._rebind_gens.get(room):
+            if self._rank_gens is None:
+                self._rank_gens = {}
+            self._rank_gens.setdefault(room, {})[rank] = gen
+
+    def _rank_on_latest_gen(self, room: int, rank: int) -> bool:
+        """Decode thread: a rank's Success sent before its own notice of the
+        room's latest rebind belongs to a round prefill took back (each rank's
+        frames arrive in order; different ranks' do not)."""
+        cur = self._rebind_gens.get(room, 0)
+        return not cur or self._rank_gens.get(room, {}).get(rank, 0) == cur
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -988,11 +1209,29 @@ class CommonKVManager(BaseKVManager):
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
+            # A rebound room admits only readiness of its latest gen.
+            if (
+                failure_reason is not None or self._rebind_gens
+            ) and not self._rebind_admits(bootstrap_room, failure_reason, prefill_rank):
+                return
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+            return
+        if (
+            status == KVPoll.Bootstrapping
+            and failure_reason is not None
+            and self.defer_decode_allocation
+        ):
+            # Prefill took the room's readiness back to compute it again.
+            self._note_rebind(bootstrap_room, int(failure_reason))
+            self._note_rank_gen(bootstrap_room, prefill_rank, int(failure_reason))
             return
         if status == KVPoll.Success:
             completed_ranks = self.prefill_response_tracker.get(bootstrap_room)
             if completed_ranks is None:
+                return
+            if self._rank_gens and not self._rank_on_latest_gen(
+                bootstrap_room, prefill_rank
+            ):
                 return
             expected_response_num = self.required_prefill_response_num_table.get(
                 bootstrap_room
@@ -2181,6 +2420,11 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    # How many times this request's readiness was taken back (rebind_for_recompute).
+    _rebind_gen = 0
+    # This stage's KV of the request is void this round (mark_load_void).
+    load_void = False
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -2289,6 +2533,89 @@ class CommonKVSender(BaseKVSender):
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
+
+    def mark_load_void(self) -> None:
+        """This stage's KV of the request is void this round: a load into it
+        failed, or (veto) an earlier stage's did. It never sends this round;
+        every stage computes the request again (prefill.py _requeue_voided)."""
+        self.load_void = True
+        if self.kv_mgr.pp_size > 1:
+            self.kv_mgr.mark_load_void(self.bootstrap_room)
+
+    def clear_void(self) -> None:
+        """The request left the batch before its last chunk (a yield), so it
+        computes again with nothing told to decode: forget the void. The
+        status goes back first, so PP0 never reads a Failed without the void."""
+        self.load_void = False
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        if room in mgr._void_rooms:
+            if room in mgr.request_status and not mgr._room_failed(room):
+                mgr.request_status[room] = KVPoll.Bootstrapping
+            mgr._void_rooms.discard(room)
+            mgr.request_status.pop(mgr.void_key(room), None)
+
+    @staticmethod
+    def supports_void(mgr: CommonKVManager) -> bool:
+        """Whether a void request can be computed again (a deployment
+        property, the same on every stage): rebinds need the backend's
+        bootstrap thread and prefill_complete."""
+        return mgr.supports_rebind and mgr.deferred_bootstrap is not None
+
+    def rebind_for_recompute(self) -> bool:
+        """Take this stage's readiness back for a recompute of the same request
+        (prefill_complete). The request is parked with nothing sent, or (an
+        earlier stage's void after the send) this stage already sent and
+        concluded: decode then holds no Success for the room and frees what it
+        allocated, its writes done. Decode admits the room again at the next
+        readiness, which carries the new gen. The bootstrap thread drops decode
+        metadata of older gens, and the poll resolves the room only once every
+        PP stage applied this gen; a failed room fails then. Never refused for
+        this stage's own state, so every stage takes the same path; False only
+        without supports_void. Decode with attention TP > 1 fails the room
+        (DecodePreallocQueue.process_rebinds is rank-local)."""
+        mgr = self.kv_mgr
+        if not self.supports_void(mgr):
+            return False
+        gen = self._rebind_gen + 1
+        endpoint = None
+        if self._owns_bootstrap_room:
+            _, endpoint = mgr.deferred_bootstrap.rebind(self.bootstrap_room, self, gen)
+        self._rebind_gen = gen
+        self._prefill_complete_time = None
+        self.conclude_state = None
+        self.load_void = False
+        self.curr_idx = 0
+        self._transfer_start_time = None
+        self._transfer_num_kv_indices = self._transfer_num_state_indices = 0
+        mgr._rebind_queue.append((self.bootstrap_room, gen))
+        mgr.wake_rebinds()
+        self._poll_with_status = self._poll_rebound
+        if endpoint is not None:
+            mgr.send_status_with_gen(
+                [endpoint], self.bootstrap_room, KVPoll.Bootstrapping, gen
+            )
+        logger.info(
+            "Rebind: room %s gen %d taken back (decode told: %s)",
+            self.bootstrap_room,
+            gen,
+            endpoint is not None,
+        )
+        return True
+
+    def _poll_rebound(self, check_status) -> KVPoll:
+        # The gen first: a stage writes it after its status, so statuses read
+        # after it are of this gen's round; ones from before the rebind (a
+        # void's Failed, a concluded Success) are stale.
+        consensus = check_status == self.kv_mgr.check_status_pp_consensus
+        if not self.kv_mgr.rebind_settled(
+            self.bootstrap_room, self._rebind_gen, consensus
+        ):
+            return KVPoll.Bootstrapping
+        if not (consensus or self.kv_mgr.pp_size == 1):
+            # Settled here only: PP0's consensus poll still needs the gate.
+            return type(self)._poll_with_status(self, check_status)
+        del self._poll_with_status  # (settled: statuses rise again from here)
+        return self._poll_with_status(check_status)
 
     def pop_decode_prefix_len(self) -> int:
         return self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, 0)
@@ -2518,6 +2845,12 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
+        if self._rebind_gen or self.kv_mgr._rebind_early:
+            # The bootstrap thread forgets the room's rebind state (gen 0).
+            self.kv_mgr._rebind_queue.append((self.bootstrap_room, 0))
+        if self.kv_mgr.void_recompute:
+            self.kv_mgr._void_rooms.discard(self.bootstrap_room)
+            self.kv_mgr.request_status.pop(self.kv_mgr.void_key(self.bootstrap_room), None)
         with self.kv_mgr.failure_lock:
             self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
@@ -2561,6 +2894,9 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
+    # The rebind gen of the readiness the next allocation follows; its metadata
+    # carries it (DecodePreallocQueue.process_rebinds).
+    alloc_gen: int = 0
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -2598,6 +2934,10 @@ class CommonKVReceiver(BaseKVReceiver):
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
+        if mgr._rebind_gens:  # (a room reused after a rebound request)
+            mgr._rebind_gens.pop(bootstrap_room, None)
+            if mgr._rank_gens:
+                mgr._rank_gens.pop(bootstrap_room, None)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
     def init(self, prefill_dp_rank: int):
@@ -2966,6 +3306,8 @@ class CommonKVReceiver(BaseKVReceiver):
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
             )
+            if self.alloc_gen:  # (the rebind gen this allocation follows)
+                message = [*message, str(self.alloc_gen).encode("ascii")]
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
                 message=message,
@@ -3026,6 +3368,11 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr._rebind_gens:
+            self.kv_mgr._rebind_gens.pop(self.bootstrap_room, None)
+            if self.kv_mgr._rank_gens:
+                self.kv_mgr._rank_gens.pop(self.bootstrap_room, None)
+            self.kv_mgr._rebind_rooms.discard(self.bootstrap_room)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

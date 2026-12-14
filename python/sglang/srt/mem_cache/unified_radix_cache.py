@@ -27,12 +27,13 @@ import torch
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
-from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.cache_controller import CacheOperation, WriteBackFenceStats
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     fold_u64,
     get_shm_exchange,
 )
+from sglang.srt.mem_cache.events import PMICRO, PMICRO_HOST_REMOVED
 from sglang.srt.mem_cache.prefetch_timing import PrefetchTiming, prefetch_timing
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
@@ -231,6 +232,9 @@ class UnifiedRadixCache(BasePrefixCache):
     prefetch_verdict_relay: bool = False
     prefetch_pp0_miss_shortcut: bool = False
     _prefetch_timing: Optional[PrefetchTiming] = None
+    # Relaxed write_back eviction fence; enable_wb_relaxed_fence sets both.
+    _wb_relaxed: bool = False
+    _wb_fence_stats: Optional[WriteBackFenceStats] = None
 
     def __init__(
         self,
@@ -542,6 +546,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.page_size / 1024 * timeout_per_ki_token
             )
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
+        self.external_linker_recomputes_failed_loads = cache_linker.recomputes_failed_loads
+        if self._configure_void_recompute is not None:
+            self._configure_void_recompute(self.external_linker_recomputes_failed_loads)
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -1004,6 +1011,8 @@ class UnifiedRadixCache(BasePrefixCache):
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
+        if self._wb_relaxed and self._wb_evict_relaxed_fence():
+            self._flush_queued_writes_fenced()
         if (
             available_size_targets is None
             and self.evicts_by_joint_lru
@@ -1354,7 +1363,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Wait once for the queued copies, then demote the nodes in order."""
         if not node_ids:
             return
-        self.writing_check(write_back=True)
+        if self._wb_relaxed:
+            self.writing_check(write_back=True, relaxed_fence=True)
+        else:
+            self.writing_check(write_back=True)
         for node_id in node_ids:
             self._demote(node_id, tracker)
         node_ids.clear()
@@ -2192,6 +2204,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if host_indices is None:
                 return 0
+            if PMICRO["on"] and node_id in PMICRO_HOST_REMOVED:
+                PMICRO_HOST_REMOVED.discard(node_id)
+                PMICRO["rebacked"] += len(host_indices)
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
@@ -2987,6 +3002,18 @@ class UnifiedRadixCache(BasePrefixCache):
         if staged is not None:
             return staged.matched_len, staged.matched_len + staged.num_tokens
         return None
+
+    # Drops a tree lock: every rank must release the same hold in the same order.
+    @rank_consensus(same_params=True)
+    def release_prefetch_hold(self, request: CacheRequestHandle, prefix_len: int) -> None:
+        if self.linker is not None and self.linker.load_mode == "prefetch":
+            self.linker.release_hold(request, admitted=True, prefix_len=prefix_len)
+
+    @rank_consensus(same_params=["req.rid"], same_results=True)
+    def requery_prefetch_after_device_loss(self, req: Req) -> bool:
+        if self.linker is None or self.linker.load_mode != "prefetch":
+            return False
+        return self.linker.requery_after_device_loss(req)
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
@@ -4212,20 +4239,100 @@ class UnifiedRadixCache(BasePrefixCache):
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         return get_shm_exchange(group, "hicache", multihost=True)
 
+    def wb_relaxed_fence_unmet(self) -> list[str]:
+        """Cache-side conditions of the relaxed fence's safety argument that
+        this cache does not meet (see Scheduler._enable_wb_relaxed_fence)."""
+        cc = self.cache_controller
+        checks = (
+            ("hicache-write-policy write_back", cc.write_policy == "write_back"),
+            ("PD prefill", get_disagg().disaggregation_mode == "prefill"),
+            ("python tree core", self._tree_core_backend == "python"),
+            (
+                "a Full-only tree (no SWA / Mamba)",
+                not self.is_swa_enabled and not self.is_mamba_enabled,
+            ),
+            ("no cache linker", self.linker is None),
+            ("host cache mode", self.buffer_pipeline is None),
+        )
+        return [name for name, ok in checks if not ok]
+
+    def enable_wb_relaxed_fence(self) -> None:
+        self._wb_relaxed = True
+        self._wb_fence_stats = WriteBackFenceStats()
+        self.cache_controller.wb_fence_stats = self._wb_fence_stats
+        logger.info(
+            "HiCache write_back eviction: relaxed D2H fence on "
+            "(SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE)"
+        )
+
+    def _wb_evict_relaxed_fence(self) -> bool:
+        """With the fence on: whether device-eviction victims may fence their
+        D2H on the latest PP launch's forward-start event instead of the whole
+        forward stream.
+
+        A victim holds no lock, and in this profile a lock drops only after the
+        host saw the forward that wrote the pages finish; the in-flight forward
+        writes only its own requests' new pages or a chunked checkpoint, which
+        its request keeps locked.
+        """
+        return (
+            self.cache_controller.forward_start_event is not None
+            # Re-read: a PD role switch keeps this cache and flips the mode.
+            and get_disagg().disaggregation_mode == "prefill"
+        )
+
+    def _wb_check_relaxed_victims(self, ops: list[CacheOperation]) -> None:
+        """Fail loud before a relaxed-fence copy: a source node that is locked
+        (a request or load-back may still write it) or pending under a copy
+        outside this submission must not be read without the forward fence."""
+        queued = {node_id for op in ops for node_id in op.node_ids}
+        for node_id in queued:
+            node = self.tree_core.node_by_id(node_id)
+            locks = [cd.lock_ref for cd in node.component_data]
+            pending = node.write_through_pending_id
+            if any(locks) or (pending is not None and pending not in queued):
+                raise RuntimeError(
+                    f"relaxed write_back fence: node {node_id} has lock_ref "
+                    f"{locks} / pending write {pending}; refusing the copy"
+                )
+
+    def _flush_queued_writes_fenced(self) -> None:
+        # Writes queued before eviction keep the full fence; the relaxed submit
+        # must not carry them.
+        cc = self.cache_controller
+        if cc.write_queue:
+            self._wb_fence_stats.note_submit(cc.write_queue, relaxed=False)
+            cc.start_writing()
+
     def writing_check(
-        self, write_back: bool = False, finish_count: Optional[int] = None
+        self,
+        write_back: bool = False,
+        finish_count: Optional[int] = None,
+        relaxed_fence: bool = False,
     ) -> None:
-        """Poll write-through completions."""
+        """Poll write-through completions. Only device-eviction victims pass
+        ``relaxed_fence`` (see _wb_evict_relaxed_fence)."""
         cc = self.cache_controller
         if cc is None:
             return
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
-            cc.start_writing()
+            stats = self._wb_fence_stats
+            if relaxed_fence and self._wb_evict_relaxed_fence():
+                self._wb_check_relaxed_victims(cc.write_queue)
+                stats.note_submit(cc.write_queue, relaxed=True)
+                cc.start_writing(fence_event=cc.forward_start_event)
+            else:
+                if stats is not None:
+                    stats.note_submit(cc.write_queue, relaxed=False)
+                cc.start_writing()
             while self.ongoing_write_through:
                 for ack in cc.ack_write_queue:
-                    ack.finish_event.synchronize()
+                    if stats is None:
+                        ack.finish_event.synchronize()
+                    else:
+                        stats.timed_sync(ack.finish_event)
                     for ack_id in ack.node_ids:
                         if ack_id in self.ongoing_write_through:
                             self._finish_write_through_ack(ack_id)
@@ -4249,7 +4356,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Process completed acks
         while finish_count > 0:
             ack = cc.ack_write_queue.pop(0)
-            ack.finish_event.synchronize()
+            if self._wb_fence_stats is None:
+                ack.finish_event.synchronize()
+            else:
+                self._wb_fence_stats.timed_sync(ack.finish_event)
             for ack_id in ack.node_ids:
                 self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
@@ -4406,7 +4516,70 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is None:
             return []
         failed_rids = set(self.linker.finish_loads())
+        return self._discard_failed_loads(reqs, failed_rids)
+
+    @property
+    def external_linker_finishes_itself(self) -> bool:
+        return self.linker is not None and self.linker.finishes_itself
+
+    def forget_started_external_loads(self) -> None:
+        """A linker that finishes itself: the batch's forward is launched;
+        nothing waits for its loads here."""
+        self.linker.forget_started_loads()
+
+    def drop_failed_external_loads(self, reqs: list[Req]) -> list[Req]:
+        """A linker that finishes itself: at the batch's result, after its
+        forward completed and before any of its KV is sent, the requests whose
+        load failed, marked as :meth:`finish_external_linker_loads` marks them.
+        No wait: the linker answers from its loads' recorded outcome."""
+        failed_rids = set(self.linker.failed_loads([req.rid for req in reqs]))
+        return self._discard_failed_loads(reqs, failed_rids)
+
+    def failed_external_loads(self, reqs: list[Req]) -> list[Req]:
+        """The requests of ``reqs`` whose load failed, unmarked (see
+        :meth:`drop_failed_external_loads`)."""
+        failed_rids = set(self.linker.failed_loads([req.rid for req in reqs]))
+        return [req for req in reqs if req.rid in failed_rids] if failed_rids else []
+
+    # Cached at linker attachment; reading the feature flag never calls a property.
+    external_linker_recomputes_failed_loads = False
+    _configure_void_recompute = None
+
+    def void_failed_external_load(self, req: Req) -> None:
+        """A request whose load failed computes again instead of aborting: its
+        KV never reaches the tree and the failure is read once."""
+        if not req.skip_radix_cache_insert:
+            self.linker.void_insert_rids.add(req.rid)
+        req.skip_radix_cache_insert = True
+        self.linker.unverified_load_rids.discard(req.rid)
+
+    def forget_failed_external_load(self, req: Req) -> bool:
+        """The request computes again: the linker forgets the failed load
+        (``UnifiedCacheLinker.load_requeued``). True: the void turned its
+        radix insert off; it goes back on once the void KV is released."""
+        if self.linker is None:
+            return False
+        self.linker.cache_linker.load_requeued(req.rid)
+        if req.rid not in self.linker.void_insert_rids:
+            return False
+        self.linker.void_insert_rids.discard(req.rid)
+        return True
+
+    def _discard_failed_loads(self, reqs: list[Req], failed_rids) -> list[Req]:
         failed = [req for req in reqs if req.rid in failed_rids]
+        if failed:
+            from sglang.srt.managers.req_types import FINISH_ABORT
+
+            for req in failed:
+                req.skip_radix_cache_insert = True
+                req.request_discard(
+                    FINISH_ABORT(
+                        "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+                    )
+                )
+        return failed
+
+    def discard_failed_loads(self, failed: list[Req]) -> list[Req]:
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
 
@@ -4422,6 +4595,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
+            if self.linker.pp_relay is not None:
+                self.linker.check_prefetch_events()
+                return
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
                 dtype=torch.int,
@@ -4484,6 +4660,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Submit pending D2H backups as a merged operation."""
         if self.linker is not None or self.cache_controller is None:
             return
+        if self._wb_fence_stats is not None:
+            self._wb_fence_stats.note_submit(
+                self.cache_controller.write_queue, relaxed=False
+            )
         self.cache_controller.start_writing()
 
     def ready_to_load_host_cache(self) -> int:

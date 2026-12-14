@@ -344,7 +344,7 @@ from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
-from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.mem_cache.events import PMICRO, KvEventLoraNames
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -710,6 +710,8 @@ class Scheduler(
                     storage.sub_pool_names(),
                     cache_controller.has_inflight_device_transfers,
                 )
+        if envs.SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE.get():
+            self._pp_fence_controller = self._enable_wb_relaxed_fence()
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
@@ -1755,6 +1757,13 @@ class Scheduler(
             )
             # Requests with a sent chunk that are not yet on the transfer queue.
             self.disagg_prefill_pending_chunk_rids: Set[str] = set()
+            # The linker can attach after Scheduler.__init__ (Atrium's hook).
+            # Configure once at attachment, so disabled request loops stay native.
+            if hasattr(self.tree_cache, "external_linker_recomputes_failed_loads"):
+                self.tree_cache._configure_void_recompute = self._configure_void_recompute
+                self._configure_void_recompute(
+                    self.tree_cache.external_linker_recomputes_failed_loads
+                )
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
@@ -2140,6 +2149,36 @@ class Scheduler(
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
+
+    def _enable_wb_relaxed_fence(self):
+        """The relaxed write_back eviction fence is argued only for this profile
+        (PD prefill PP loop with a PP comm stream); refuse it anywhere else."""
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cache = self.tree_cache
+        checks = (
+            (
+                "UnifiedRadixCache with HiCache",
+                isinstance(cache, UnifiedRadixCache)
+                and cache.cache_controller is not None,
+            ),
+            ("pipeline-parallel-size > 1", get_parallel().pp_size > 1),
+            ("SGLANG_PP_COMM_OVERLAP=1", envs.SGLANG_PP_COMM_OVERLAP.get()),
+            (
+                "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM=0",
+                not envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get(),
+            ),
+        )
+        unmet = [name for name, ok in checks if not ok]
+        if not unmet:
+            unmet = cache.wb_relaxed_fence_unmet()
+        if unmet:
+            raise ValueError(
+                "SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE=1 requires "
+                + ", ".join(unmet)
+            )
+        cache.enable_wb_relaxed_fence()
+        return cache.cache_controller
 
     def _apply_war_barrier(self):
         # WAR: keep later schedule_stream writes behind this forward's shared reads.
@@ -3804,6 +3843,16 @@ class Scheduler(
             req.session = None
         self.output_streamer.stream_output([req], req.return_logprob)
 
+    def _linker_requery_after_device_loss(self, req: Req) -> bool:
+        """Re-query an external-linker range lost to device eviction while queued."""
+        max_attempts = get_memory().hicache_storage_prefetch_retry_max_attempts
+        if req.storage_prefetch_retry_attempts >= max_attempts:
+            return False
+        if not self.tree_cache.requery_prefetch_after_device_loss(req):
+            return False
+        req.storage_prefetch_retry_attempts += 1
+        return True
+
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
         if not self._set_or_validate_priority(req):
             return
@@ -4682,6 +4731,10 @@ class Scheduler(
                 self._prefetch_after_device_hit_loss(req)
             ):
                 continue
+            if self.enable_unified_cache_external_linker and (
+                self._linker_requery_after_device_loss(req)
+            ):
+                continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
@@ -4934,11 +4987,27 @@ class Scheduler(
                 if r is not batch.chunked_req and r not in self.running_reqs
             )
 
+    def _pmicro_hoststat(self, batch: ScheduleBatch) -> None:
+        """p-micro v4: counters since the previous launch; iter = the 'Prefill batch [N]' counter."""
+        s = PMICRO
+        logger.info(
+            "PMICRO_HOSTSTAT iter=%d host_avail=%d d2h_subs=%d d2h_tokens=%d d2h_runs=%d rebacked=%d "
+            "kv_events=%d kv_blocks=%d kv_bytes=%d stat_us=%d",
+            batch.forward_iter, self.tree_cache.cache_controller.mem_pool_host.available_size(),
+            s["d2h_subs"], s["d2h_tokens"], s["d2h_runs"], s["rebacked"],
+            s["kv_events"], s["kv_blocks"], s["kv_bytes"], s["stat_ns"] // 1000,
+        )
+        for k in s:
+            if k != "on":
+                s[k] = 0
+
     def _on_step_launch(self, batch: ScheduleBatch) -> None:
         """The bookkeeping of every step launch, before its forward is issued."""
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
+        if PMICRO["on"] and self.enable_hierarchical_cache:
+            self._pmicro_hoststat(batch)
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
@@ -5442,11 +5511,15 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+            if self.tree_cache.external_linker_finishes_itself:
+                # Nothing waits for the loads here: the result reads them.
+                self.tree_cache.forget_started_external_loads()
+            else:
+                failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
+                if self.chunked_req in failed:
+                    # Result processing finishes the others; a chunked one is
+                    # released like a client abort so its next chunk never runs.
+                    self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
 
@@ -5798,7 +5871,7 @@ class Scheduler(
                 or self.deferred_responses.has_pending()
                 or (
                     self.enable_unified_cache_external_linker
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.has_pending_prefetch()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -5926,7 +5999,7 @@ class Scheduler(
                 idle &= not self.tree_cache.has_pending_cache_operations()
 
             if self.enable_unified_cache_external_linker:
-                idle &= not self.tree_cache.linker.prefetches
+                idle &= not self.tree_cache.linker.has_pending_prefetch()
 
         return idle
 

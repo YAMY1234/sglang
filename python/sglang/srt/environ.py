@@ -751,6 +751,8 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    SGLANG_PP_STREAM_IDENTITY_LOG = EnvBool(False)
+    SGLANG_PP_COMM_STREAM_AVOID_SIDE_STREAMS = EnvBool(False)
     # PD prefill: relay the current launch before waiting on an old result.
     SGLANG_PP_PREFILL_RELAY_BEFORE_D2H = EnvBool(False)
     # Snapshot old PD result host consumers on copy_stream before proxy fences.
@@ -911,6 +913,17 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # PD prefill + write_back + PP + PP comm stream only (refused elsewhere at
+    # init): eviction backups (D2H) wait for earlier forwards, not the in-flight
+    # one. Upstream #49498 defaults it on; off here.
+    SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE = EnvBool(False)
+    # p-micro v4 rig only: per-launch host / D2H / KV-event counters (PMICRO_HOSTSTAT lines).
+    SGLANG_PMICRO_HOSTSTATS = EnvBool(False)
+    # Batch KV event construction without changing the published payload.
+    SGLANG_HICACHE_BATCH_EVENTS = EnvBool(False)
+    # With batching: bigram KV-event token_ids pre-encoded as msgpack (byte-identical wire).
+    SGLANG_KV_EVENTS_RAW_TOKENS = EnvBool(False)
+    SGLANG_KV_EVENTS_RAW_TOKENS_VERIFY = EnvInt(0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -924,11 +937,37 @@ class Envs:
     # to consumption so eviction cannot waste the fetch. Cap = fraction of
     # the pool the pins may hold; 0 disables pinning.
     SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP = EnvFloat(0.5)
+    # External linker prefetch mode: a published prefetch keeps its prefix
+    # locked until its request is admitted or released, while held prefixes
+    # total at most this share of the Full device pool. 0 releases at publish.
+    SGLANG_EXTERNAL_LINKER_PREFETCH_HOLD_FRACTION = EnvFloat(0.0)
+    # External linker prefetch mode: look a queued request up in the store on
+    # this many worker threads instead of the scheduler thread; the load starts
+    # when the lookup returns. 0 keeps the synchronous lookup.
+    SGLANG_EXTERNAL_LINKER_ASYNC_LOOKUP_THREADS = EnvInt(0)
+    # External linker prefetch mode: a queued request whose device prefix
+    # shrank since its enqueue-time lookup (device eviction while it waited)
+    # looks the lost range up again before admission, as HiCache storage does.
+    SGLANG_EXTERNAL_LINKER_REQUERY_ON_DEVICE_LOSS = EnvBool(False)
+    # External linker prefetch mode: cap the Full device slots of loads in flight
+    # at this share of the pool, apart from holds; 0 keeps loads and holds under
+    # the hold cap together.
+    SGLANG_EXTERNAL_LINKER_LOAD_FRACTION = EnvFloat(0.0)
+    # External linker prefetch mode: log lookup counters (issued, skipped for a
+    # device anchor with no storage hash, zero restorable, re-queried) every 60 s.
+    SGLANG_EXTERNAL_LINKER_LOOKUP_STATS = EnvBool(False)
+    SGLANG_EXTERNAL_LINKER_PP_RELAY = EnvBool(False)
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
     # --hicache-host-kv-dtype nvfp4: also store DSA index keys as NVFP4 (0 keeps them FP8).
     SGLANG_ENABLE_HICACHE_NVFP4_HOST_INDEXER = EnvBool(True)
+    # NVFP4 MLA host load: stage this many consecutive layers per page with one copy each (1 = per layer).
+    SGLANG_HICACHE_NVFP4_LOAD_GROUP = EnvInt(1)
+    # Byte-compare the grouped load against the per-layer path for this many loads (syncs; 0 = off).
+    SGLANG_HICACHE_NVFP4_LOAD_GROUP_VERIFY = EnvInt(0)
+    # P-only micro rig: requests to the fake KV sink (bootstrap_host 2.2.2.2) enter the prefix cache like any other.
+    SGLANG_DISAGG_FAKE_PREFIX_CACHE = EnvBool(False)
     # Cache mode: write L3 when a host page is evicted, not at L2 admission; a page
     # leaves the host pool only after its L3 write is acknowledged.
     SGLANG_OPT_HICACHE_STORAGE_WRITE_BACK = EnvBool(False)

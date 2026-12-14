@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
+import sys
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -11,7 +14,11 @@ import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.disaggregation.utils import (
+    KV_POLL_VOID,
+    RELEASE_VOID,
+    poll_and_all_reduce_attn_cp_tp_group,
+)
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
@@ -41,6 +48,89 @@ from sglang.srt.utils.device import is_npu
 
 _is_npu = is_npu()
 logger = logging.getLogger(__name__)
+
+
+def _pp_stream_roles(scheduler):
+    """Read initialized CUDA stream attributes without creating streams or work.
+
+    Shared model streams keep their owner paths: repeated handles in this map
+    describe sharing, including intentional reuse of one alt stream by layers.
+    Streams created lazily after PP initialization are outside this snapshot.
+    """
+    roles = {}
+
+    def add_attributes(obj, prefix):
+        if obj is None:
+            return
+        for name, value in vars(obj).items():
+            path = f"{prefix}.{name}"
+            if isinstance(value, torch.cuda.Stream):
+                roles[path] = value
+            elif isinstance(value, (list, tuple)):
+                for index, item in enumerate(value):
+                    if isinstance(item, torch.cuda.Stream):
+                        roles[f"{path}[{index}]"] = item
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    if isinstance(item, torch.cuda.Stream):
+                        roles[f"{path}[{key!r}]"] = item
+
+    for name in ("forward_stream", "schedule_stream", "copy_stream", "pp_comm_stream"):
+        stream = getattr(scheduler, name, None)
+        if isinstance(stream, torch.cuda.Stream):
+            roles[name] = stream
+
+    runner_roles = {}
+    workers = [
+        (name, getattr(scheduler, name, None))
+        for name in ("tp_worker", "draft_worker")
+    ]
+    # EAGLEWorkerV2 owns a plan stream itself. Its EagleDraftWorker, when
+    # hosted on this rank, owns another plan stream and the draft runner.
+    eagle = getattr(scheduler, "draft_worker", None)
+    draft = getattr(eagle, "_draft_worker", None)
+    workers.append(("draft_worker._draft_worker", draft))
+    workers.append(
+        ("draft_worker._draft_worker.draft_worker", getattr(draft, "draft_worker", None))
+    )
+    for worker_name, worker in workers:
+        if worker is None:
+            continue
+        add_attributes(worker, worker_name)
+        for name, runner in vars(worker).items():
+            if not hasattr(runner, "model") or not hasattr(runner, "forward_stream"):
+                continue
+            prefix = f"{worker_name}.{name}"
+            if id(runner) in runner_roles:
+                for suffix, stream in runner_roles[id(runner)]:
+                    roles[prefix + suffix] = stream
+                continue
+            previous = set(roles)
+            add_attributes(runner, prefix)
+            backend = getattr(runner, "attn_backend", None)
+            add_attributes(backend, f"{prefix}.attn_backend")
+            for child in ("prefill_candidates", "decode_candidates"):
+                add_attributes(getattr(backend, child, None), f"{prefix}.attn_backend.{child}")
+            model = runner.model
+            if model is not None:
+                for module_name, module in model.named_modules():
+                    module_path = f"{prefix}.model"
+                    if module_name:
+                        module_path += f".{module_name}"
+                    add_attributes(module, module_path)
+            runner_roles[id(runner)] = [
+                (path[len(prefix):], roles[path]) for path in roles.keys() - previous
+            ]
+
+    controller = getattr(getattr(scheduler, "tree_cache", None), "cache_controller", None)
+    add_attributes(controller, "cache_controller")
+    engine = getattr(controller, "l2_transfer_engine", None)
+    add_attributes(engine, "cache_controller.l2_transfer_engine")
+    add_attributes(getattr(scheduler, "future_map", None), "future_map")
+    # Inspect only an already imported module; never create its lazy side stream.
+    dcp = sys.modules.get("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
+    add_attributes(dcp, "dsa_dcp_sharded")
+    return roles
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -115,11 +205,24 @@ class PPPrefetchVerdicts:
     verdicts: List[int]
 
 
+from sglang.srt.mem_cache.unified_cache.pp_linker_relay import (
+    PPLinkerActions,
+    PPLinkerReport,
+)
+
+
 class SchedulerPPMixin:
+    def _pp_external_linker(self):
+        linker = getattr(self.tree_cache, 'linker', None)
+        return linker.pp_relay if linker is not None else None
+
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    # HiCache controller handed each launch's forward-start event for the
+    # relaxed write_back eviction fence; Scheduler.__init__ sets it when on.
+    _pp_fence_controller = None
     # Opt-in PD prefill options, set by _pp_init_pd_async_options.
     _pp_pd_local_result_enabled: bool = False
     _pp_hicache_piggyback: bool = False
@@ -693,13 +796,20 @@ class SchedulerPPMixin:
             and torch.cuda.is_available()
             and str(self.device).startswith("cuda")
         ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
-            )
+            avoid_streams = (self.schedule_stream, self.forward_stream, self.copy_stream)
+            if envs.SGLANG_PP_COMM_STREAM_AVOID_SIDE_STREAMS.get():
+                avoid_streams += tuple(_pp_stream_roles(self).values())
+            self.pp_comm_stream = allocate_distinct_stream(self.device_module, avoid_streams)
             self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
+            )
+        if self._pp_fence_controller is not None and self.pp_comm_stream is None:
+            # Without it the sends make the schedule stream, and so every copy
+            # submitted from it, wait on the in-flight forward.
+            raise ValueError(
+                "SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE=1 requires the PP "
+                "comm stream (SGLANG_PP_COMM_OVERLAP=1 on CUDA)"
             )
 
         self._pp_tensor_dict_inbox: Dict[
@@ -707,6 +817,44 @@ class SchedulerPPMixin:
         ] = defaultdict(deque)
         # Last stage, PD local result: own outputs held until the mb is processed.
         self._pp_local_outputs: Dict[int, Tuple[torch.Event, PPProxyTensors]] = {}
+
+        if envs.SGLANG_PP_STREAM_IDENTITY_LOG.get():
+            self._pp_log_stream_identities()
+
+    def _pp_log_stream_identities(self):
+        """One init-only observer line, with no CUDA submissions or PG warmup."""
+        try:
+            roles = _pp_stream_roles(self)
+            handles = {name: int(stream.cuda_stream) for name, stream in roles.items()}
+            shared = defaultdict(list)
+            for name, handle in handles.items():
+                shared[handle].append(name)
+            receipt = {
+                "pp_rank": get_parallel().pp_rank,
+                "pid": os.getpid(),
+                "device": str(self.device),
+                "torch_version": torch.__version__,
+                "priority_range": torch.cuda.Stream.priority_range(),
+                "cuda_streams": handles,
+                "stream_priorities": {
+                    name: stream.priority for name, stream in roles.items()
+                },
+                "shared_handles": {
+                    str(handle): names for handle, names in shared.items() if len(names) > 1
+                },
+                "TORCH_NCCL_HIGH_PRIORITY": os.environ.get("TORCH_NCCL_HIGH_PRIORITY"),
+                "SGLANG_PLB_STREAM_PRIORITY": envs.SGLANG_PLB_STREAM_PRIORITY.get(),
+                "avoid_side_streams": envs.SGLANG_PP_COMM_STREAM_AVOID_SIDE_STREAMS.get(),
+                "pg_p2p_stream": {
+                    "status": "UNKNOWN",
+                    "reason": "ProcessGroupNCCL exposes no Python stream getter; caller events are not its internal stream",
+                },
+                "coverage": "initialized runner/model module stream attributes and cache_controller/L2 engine; lazy later streams excluded",
+            }
+            logger.info("PP_STREAM_IDENTITIES %s", json.dumps(receipt, sort_keys=True))
+        except Exception:
+            # Observation must not prevent the normal PP loop from starting.
+            logger.warning("PP_STREAM_IDENTITIES unavailable", exc_info=True)
 
     def _pp_init_pd_async_options(self: Scheduler) -> None:
         """Opt-in PD prefill options; with both off the loop is the stock one."""
@@ -841,6 +989,10 @@ class SchedulerPPMixin:
         for req in reqs:
             if isinstance(req, PPHiCacheCounts):
                 self.tree_cache.pp_counts_in.extend(req.counts)
+            elif isinstance(req, PPLinkerActions):
+                relay = self._pp_external_linker()
+                assert relay is not None, 'external-linker actions without PP relay'
+                relay.inbox.extend(req.actions)
             elif isinstance(req, PPPrefetchVerdicts):
                 # The previous iteration's admission consumed all of its verdicts;
                 # a leftover would bind a stale verdict to another request.
@@ -876,15 +1028,65 @@ class SchedulerPPMixin:
         )
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
+        relay = self._pp_external_linker()
         if self.pp_group.is_first_rank:
+            if relay is not None:
+                return PPLinkerReport(curr_transferred, {self.pp_group.rank_in_group: relay.report()})
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
+        outcomes = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if relay is not None:
+            assert isinstance(prev_transferred, PPLinkerReport)
+            reports = dict(prev_transferred.reports)
+            reports[self.pp_group.rank_in_group] = relay.report()
+            return PPLinkerReport(outcomes, reports)
+        return outcomes
+
+    def _pp_pd_get_prefill_transferred_ids_void(self: Scheduler) -> Dict[str, bool]:
+        """Return {rid: failed} for the transfers every stage so far has concluded.
+
+        Each stage sends the KV of its own layers, so the stages can conclude the
+        same request differently: a client abort that lands after the first stage
+        finished sending fails the later stages only. The outcome travels with the
+        consensus (failed on any stage = failed on every stage) so every stage
+        releases the request through the same path and keeps its prefix cache in
+        step with the others. A stage whose KV of it is void (KV_POLL_VETOED: it
+        sent nothing) reports RELEASE_VOID; once every stage concluded, the
+        request computes again on every stage, unless a failure came first.
+        """
+        groups = ([KVPoll.Success], [KVPoll.Failed])
+        if self.disagg_void_rids:
+            groups += ([KV_POLL_VOID],)
+        succeeded, failed, *voided = self.get_rids(
+            self.disagg_prefill_transfer_queue, True, *groups
+        )
+        curr_transferred = dict.fromkeys(succeeded, False)
+        if voided:
+            curr_transferred.update(dict.fromkeys(voided[0], RELEASE_VOID))
+        curr_transferred.update(dict.fromkeys(failed, True))
+        relay = self._pp_external_linker()
+        if self.pp_group.is_first_rank:
+            if relay is not None:
+                return PPLinkerReport(curr_transferred, {self.pp_group.rank_in_group: relay.report()})
+            return curr_transferred
+        # Intersect with the previous stage's consensus; a failure anywhere wins.
+        prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        outcomes = {
+            rid: prev_transferred[rid] or rid_failed
+            for rid, rid_failed in curr_transferred.items()
+            if rid in prev_transferred
+        }
+        if relay is not None:
+            assert isinstance(prev_transferred, PPLinkerReport)
+            reports = dict(prev_transferred.reports)
+            reports[self.pp_group.rank_in_group] = relay.report()
+            return PPLinkerReport(outcomes, reports)
+        return outcomes
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -917,6 +1119,10 @@ class SchedulerPPMixin:
         transferred_rids: List[str],
     ):
         send_release_work = []
+        relay = self._pp_external_linker()
+        if relay is not None and self.pp_group.is_first_rank and release_rids is not None:
+            assert isinstance(release_rids, PPLinkerReport)
+            relay.receive_reports(release_rids.reports)
         if self.pp_group.is_last_rank:
             if tmbs[next_first_rank_mb_id] is not None:
                 release_rids = transferred_rids
@@ -997,6 +1203,9 @@ class SchedulerPPMixin:
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
         payload = strip_mm_features_for_pp_relay(recv_reqs)
+        relay = self._pp_external_linker()
+        if relay is not None:
+            payload.append(relay.take_actions())
         if self._pp_hicache_piggyback:
             # This iteration's counts, taken on every rank so none accumulate.
             payload.append(PPHiCacheCounts(self.tree_cache.pp_counts_out))
@@ -1007,6 +1216,10 @@ class SchedulerPPMixin:
         return self._pp_send_pyobj_to_next_stage(payload, async_send=True)
 
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):
+        # Native pyobj transport replaces len==0 payloads with []. A report
+        # can have no transfer outcomes while still carrying stage votes.
+        if isinstance(data, PPLinkerReport):
+            data = (data,)
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
             dp_offset = (
@@ -1046,6 +1259,8 @@ class SchedulerPPMixin:
             data = None
 
         data = attn_cp_tp_broadcast_pyobj(data)
+        if isinstance(data, tuple) and len(data) == 1 and isinstance(data[0], PPLinkerReport):
+            data = data[0]
         return data
 
     def _pp_prepare_tensor_dict(
@@ -1943,6 +2158,12 @@ class SchedulerPPMixin:
     ):
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
+                if self._pp_fence_controller is not None:
+                    # Before this micro-batch's dependency waits (upstream proxy
+                    # recv): covers only earlier forwards on this stream.
+                    self._pp_fence_controller.record_forward_start(
+                        self.forward_stream.record_event()
+                    )
                 self._pp_wait_forward_dependencies()
                 set_time_batch(
                     cur_batch.reqs,
