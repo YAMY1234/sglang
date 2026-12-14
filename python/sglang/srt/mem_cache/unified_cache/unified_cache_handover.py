@@ -127,6 +127,8 @@ class LocalHandover:
         self.stats = dict.fromkeys(
             (
                 "handover_loads",
+                "handover_pages",
+                "handover_swa_loads",
                 "handover_ns",
                 "handover_alloc_failed",
                 "handover_released_pages",
@@ -178,6 +180,7 @@ class LocalHandover:
             self.stats["handover_alloc_failed"] += 1
             return None
         self.stats["handover_loads"] += 1
+        self.stats["handover_pages"] += sum(count for _, _, count in receipt.accepted)
         self.stats["handover_ns"] += time.perf_counter_ns() - t0
         return PoolTransfer(
             name=PoolName.KV, device_indices=indices, keys=list(tail_hashes)

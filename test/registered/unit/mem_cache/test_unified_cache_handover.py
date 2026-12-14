@@ -179,6 +179,12 @@ class TestWindowTreeHandover(UnifiedRadixCacheFixtures, CustomTestCase):
         )
         return req, loaded
 
+    def _counters(self):
+        stats = self.wrapper.local_handover.stats
+        return tuple(
+            stats[f"handover_{name}"] for name in ("loads", "pages", "swa_loads")
+        )
+
     def _window_state(self, req):
         """What SWA's LOAD and PREPARE leave: its transfer, binding and range."""
         loads = self.linker.loads[req.rid]
@@ -230,16 +236,22 @@ class TestWindowTreeHandover(UnifiedRadixCacheFixtures, CustomTestCase):
         )
         self.assertEqual(self.wrapper.private_load_indices[req.rid].tolist(), full)
         self.assertEqual(self.wrapper.inflight_load_rids, [req.rid])
-        self.assertEqual(self.wrapper.local_handover.stats["handover_loads"], 1)
+        self.assertEqual(self._counters(), (1, 2, 1))
 
     def test_window_bookkeeping_matches_load_back(self):
         plain, _ = self._load(list(range(1, 9)))
-        self.assertEqual(self.wrapper.local_handover.stats["handover_loads"], 0)
+        self.assertEqual(self._counters(), (0, 0, 0))
         handed, _ = self._load(
             list(range(101, 109)), accepted=[(2, 7, 2)], pages=self._hold(2)
         )
-        self.assertEqual(self.wrapper.local_handover.stats["handover_loads"], 1)
+        self.assertEqual(self._counters(), (1, 2, 1))
         self.assertEqual(self._window_state(handed), self._window_state(plain))
+        # Two accepted runs on one load: their pages add up, one window load.
+        split, _ = self._load(
+            list(range(201, 209)), accepted=[(0, 3, 1), (2, 9, 1)], pages=self._hold(2)
+        )
+        self.assertEqual(self._counters(), (2, 4, 2))
+        self.assertEqual(self._window_state(split), self._window_state(plain))
 
     def test_refused_load_frees_handed_full_and_swa_pages(self):
         full_free, window_free = (
@@ -260,6 +272,8 @@ class TestWindowTreeHandover(UnifiedRadixCacheFixtures, CustomTestCase):
         )
         self.assertNotIn(req.rid, self.wrapper.private_load_indices)
         self.assertEqual(self.wrapper.inflight_load_rids, [])
+        # Handed over, then freed by ABORT: no window was loaded.
+        self.assertEqual(self._counters(), (1, 2, 0))
 
     def test_swa_allocation_failure_frees_handed_full_pages(self):
         full_free = self.full_side.available_size()
@@ -271,6 +285,7 @@ class TestWindowTreeHandover(UnifiedRadixCacheFixtures, CustomTestCase):
         self.assertNotIn(req.rid, self.linker.loads)
         self.assertEqual(self.full_side.available_size(), full_free)
         self.assertNotIn(req.rid, self.wrapper.private_load_indices)
+        self.assertEqual(self._counters(), (1, 2, 0))
 
 
 if __name__ == "__main__":

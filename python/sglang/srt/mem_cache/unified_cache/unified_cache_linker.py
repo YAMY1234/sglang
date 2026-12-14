@@ -950,6 +950,8 @@ class UnifiedCacheLinkerWrapper:
             component_transfers,
             prefix_len,
         )
+        if len(component_transfers) > 1:  # (SWA's own window pages, loaded and bound)
+            self.local_handover.stats["handover_swa_loads"] += 1
 
         for window in self._skipped_windows:
             name = window.window_sub_pool
