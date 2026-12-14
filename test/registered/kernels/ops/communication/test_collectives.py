@@ -23,6 +23,12 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
+from sglang.srt.distributed.device_communicators.symm_workspace import SymmetricBuffer
+from sglang.srt.layers import layernorm_sp
+from sglang.srt.layers.communication.ergo_seq_parallel import (
+    MultimemPlane,
+    check_exact_reduce_scatter,
+)
 from sglang.srt.layers.communication.k3_ar_fusion import _SHARDED_UP_MAX_TOKENS
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -254,6 +260,61 @@ def test_sequence_parallel_collectives():
 
     torch.testing.assert_close(reduce_output, expected_reduce, rtol=2e-2, atol=3e-2)
     torch.testing.assert_close(gather_output, expected_gather, rtol=0, atol=0)
+
+
+_ERGO_HIDDEN_SIZE = 8192
+_ERGO_SP_NUM_TOKENS = (3072, 8192, 16384)
+
+
+@cache_once
+def _ergo_exact_plane():
+    """The Ergo multimem plane as get_multimem_plane builds it under
+    SGLANG_ERGO_SP_EXACT_PULL_RS, for the largest pass below."""
+    _init_comm()
+    coord = get_parallel().world_group
+    rows = max(_ERGO_SP_NUM_TOKENS)
+    nbytes = rows * _ERGO_HIDDEN_SIZE * torch.bfloat16.itemsize
+    symmetric = SymmetricBuffer(coord.cpu_group, _device(), 2 * nbytes)
+    local = symmetric.slabs[coord.rank_in_group]
+    plane = MultimemPlane(
+        world_size=coord.world_size,
+        partial=local[:nbytes].view(torch.bfloat16).view(rows, _ERGO_HIDDEN_SIZE),
+        partial_mc=symmetric.multicast_ptr,
+        gathered=local[nbytes:].view(torch.bfloat16).view(rows, _ERGO_HIDDEN_SIZE),
+        gathered_mc=symmetric.multicast_ptr + nbytes,
+        owner=symmetric,
+        partial_peers=[slab.data_ptr() for slab in symmetric.slabs],
+    )
+    check_exact_reduce_scatter(plane, coord)
+    return plane
+
+
+@pytest.mark.parametrize("num_tokens", _ERGO_SP_NUM_TOKENS)
+@torch.inference_mode()
+def test_ergo_exact_pull_reduce_scatter_matches_nccl_fp32(num_tokens):
+    """SGLANG_ERGO_SP_EXACT_PULL_RS stays bit-identical to the NCCL path it replaces
+    (SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM=0, SGLANG_REDUCTION_FP32_STRICT=1)."""
+    _require_sm100()
+    _init_world()
+    if dist.get_world_size() != 4:
+        pytest.skip("checked on the GB300 TP4 ring")
+    plane = _ergo_exact_plane()
+    coord = get_parallel().world_group
+    generator = torch.Generator(device="cuda").manual_seed(30 + dist.get_rank())
+    for wide in (False, True):
+        x = torch.randn(
+            num_tokens, _ERGO_HIDDEN_SIZE, generator=generator, device=_device()
+        )
+        if wide:
+            x *= torch.exp2(2 * torch.randn(x.shape, generator=generator, device=x.device))
+        partial = plane.partial_rows(num_tokens)
+        partial.copy_(x)
+        expected = layernorm_sp.reduce_scatter_token_rows(partial.clone(), group=coord)
+        out = plane.reduce_scatter(partial)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+        )
 
 
 @cache_once

@@ -106,12 +106,16 @@ class MultimemPlane:
         gathered: torch.Tensor,
         gathered_mc: int,
         owner: object,
+        partial_peers: Optional[list[int]] = None,
     ) -> None:
         self.world_size = world_size
         self.partial = partial
         self.partial_mc = partial_mc
         self.gathered = gathered
         self.gathered_mc = gathered_mc
+        # Every rank's `partial` mapped here, in rank order: the exact pull reduce-scatter
+        # (SGLANG_ERGO_SP_EXACT_PULL_RS); None runs multimem.ld_reduce.
+        self.partial_peers = partial_peers
         # Keeps the symmetric allocation alive.
         self._owner = owner
 
@@ -135,6 +139,14 @@ class MultimemPlane:
         padded_rows = partial.shape[0]
         assert partial.data_ptr() == self.partial.data_ptr()
         reduction_policy.maybe_record("multimem_rs", partial)
+        if self.partial_peers is not None:
+            return sp_collective.reduce_scatter_pull_exact(
+                self.world_size,
+                partial,
+                partial.new_empty((padded_rows // self.world_size, partial.shape[1])),
+                input_peers=self.partial_peers,
+                tuning=sp_collective.Tuning(_RS_BLOCKS, _BLOCK_SIZE),
+            )
         return sp_collective.reduce_scatter_pull(
             self.world_size,
             partial,
@@ -223,6 +235,7 @@ def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
         # split the ranks.
         raise RuntimeError("Ergo multimem buffers got no multicast mapping")
     local = symmetric.slabs[coordinator.rank_in_group]
+    exact = envs.SGLANG_ERGO_SP_EXACT_PULL_RS.get()
     plane = MultimemPlane(
         world_size=world_size,
         partial=local[:buffer_bytes].view(torch.bfloat16).view(rows, hidden_size),
@@ -230,7 +243,12 @@ def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
         gathered=local[buffer_bytes:].view(torch.bfloat16).view(rows, hidden_size),
         gathered_mc=symmetric.multicast_ptr + buffer_bytes,
         owner=symmetric,
+        partial_peers=(
+            [slab.data_ptr() for slab in symmetric.slabs] if exact else None
+        ),
     )
+    if exact:
+        check_exact_reduce_scatter(plane, coordinator)
     if coordinator.rank_in_group == 0:
         logger.info(
             "Ergo sequence-parallel multimem collectives: TP%d, 2 x %d rows x %d, "
@@ -241,6 +259,34 @@ def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
             2 * buffer_bytes / (1 << 20),
         )
     return plane
+
+
+def check_exact_reduce_scatter(plane: MultimemPlane, group) -> None:
+    """Raise unless the exact pull reduce-scatter equals `group`'s NCCL one: NCCL's ring
+    must follow rank order and its path sum in FP32. A +-2^30 pair cancelling around small
+    values makes the FP32 sum order-dependent; any other order differs on ~1/3 of them."""
+    world_size, rank = plane.world_size, group.rank_in_group
+    rows = min(plane.max_rows, -(-min_tokens() // world_size) * world_size)
+    n = rows * plane.partial.shape[1]
+    device = plane.partial.device
+    shared = torch.Generator(device=device).manual_seed(0)
+    big = torch.randn(n, generator=shared, device=device) * 2**30
+    first = torch.randint(0, world_size, (n,), generator=shared, device=device)
+    second = torch.randint(1, world_size, (n,), generator=shared, device=device)
+    second = (first + second) % world_size
+    own = torch.Generator(device=device).manual_seed(1 + rank)
+    small = torch.randn(n, generator=own, device=device)
+    partial = plane.partial_rows(rows)
+    partial.view(-1).copy_(
+        torch.where(first == rank, big, torch.where(second == rank, -big, small))
+    )
+    expected = layernorm_sp.reduce_scatter_token_rows(partial.clone(), group=group)
+    if not torch.equal(plane.reduce_scatter(partial), expected):
+        raise RuntimeError(
+            "SGLANG_ERGO_SP_EXACT_PULL_RS: the exact pull reduce-scatter differs from "
+            "the group's NCCL reduce-scatter; it needs SGLANG_REDUCTION_FP32_STRICT=1 "
+            "and an NCCL ring in rank order"
+        )
 
 
 def head_parallel_mode() -> str:

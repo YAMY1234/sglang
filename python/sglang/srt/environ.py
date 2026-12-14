@@ -3359,6 +3359,13 @@ class Envs:
     # rows = the largest extend pass) that wo and the down projections write
     # into; NCCL when the attention TP group has no multicast workspace.
     SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # Under SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM: the reduce-scatter reads every rank's
+    # partial rows with plain loads and sums them in FP32 in NCCL's ring order, owner
+    # last: bit-identical to the FP32 NCCL ring reduce-scatter that the NCCL path runs
+    # under SGLANG_REDUCTION_FP32_STRICT, where multimem.ld_reduce is 1 BF16 ulp off on
+    # about 22 % of the outputs. Checked against the group's NCCL reduce-scatter at
+    # plane creation.
+    SGLANG_ERGO_SP_EXACT_PULL_RS = EnvBool(False)
     # With --enable-shared-experts-attn-tp and one of the sequence-parallel knobs
     # above: every rank also keeps the whole shared expert (2 x hidden x shared
     # intermediate BF16 per MoE layer, 256 MB on Ergo-1) and runs it on its own

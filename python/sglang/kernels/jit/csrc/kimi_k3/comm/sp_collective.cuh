@@ -43,6 +43,7 @@ struct Params {
   Semaphore* sem_mc;
   uint8_t* input_mc;
   uint8_t* output_mc;
+  const uint8_t* input_peers[device::distributed::kMaxWorldSize];
   int64_t stride_bytes;
   uint32_t rank;
   uint32_t local_vecs;
@@ -452,6 +453,47 @@ __global__ void reduce_scatter_pull_kernel(const __grid_constant__ Params params
   barrier.arrive_rel_acq();
 }
 
+// Exact pull variant: plain loads of every rank's TP-partial rows, summed in FP32 in NCCL's ring order
+// (rank + 1, ..., rank, the owner last) and rounded to BF16 once, so the result is bit-identical to an
+// FP32 NCCL ring reduce-scatter whose ring follows rank order.
+template <uint32_t kWorldSize, bool kUsePDL>
+__global__ void reduce_scatter_pull_exact_kernel(const __grid_constant__ Params params) {
+  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
+
+  const auto barrier = device::distributed::McBarrier(params.sem_local, params.sem_mc, kWorldSize);
+  device::PDLWaitPrimary<kUsePDL>();
+  barrier.arrive_relaxed();
+  __syncthreads();
+
+  // Two vectors per thread keep 2 x kWorldSize peer loads in flight: 321 vs 326 us at 16K rows (GB300 TP4, H 8192).
+  constexpr uint32_t kUnroll = 2;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t step = gridDim.x * blockDim.x;
+  const auto shard_offset = params.rank * params.local_vecs * 16;
+  for (uint32_t base = tid; base < params.local_vecs; base += kUnroll * step) {
+    vec_t vec[kUnroll][kWorldSize];
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      const uint32_t vid = base + u * step;
+      if (vid >= params.local_vecs) continue;
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        const uint32_t src = (params.rank + 1 + i) % kWorldSize;
+        device::ptx::ld_global_16B(vec[u][i], params.input_peers[src] + shard_offset, vid);
+      }
+    }
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      const uint32_t vid = base + u * step;
+      if (vid < params.local_vecs) device::ptx::st_global_16B(device::reduce_vec(vec[u]), params.output, vid);
+    }
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  barrier.arrive_rel_acq();
+}
+
 }  // namespace sp_collective
 using host::distributed::CommunicatorRef;
 
@@ -499,6 +541,7 @@ struct SPCollectiveKernel {
         .sem_mc = nullptr,
         .input_mc = nullptr,
         .output_mc = nullptr,
+        .input_peers = {},
         .stride_bytes = 0,
         .rank = comm.get_rank(),
         .local_vecs = static_cast<uint32_t>(local_elems.unwrap() * sizeof(bf16_t) / 16),
@@ -683,6 +726,27 @@ struct SPCollectiveKernel {
     const auto kernel = residual.has_value() ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL>
                                              : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL>;
     host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
+  }
+
+  /// `input_peers`: every rank's `input` buffer, mapped into this process, in rank order.
+  static void reduce_scatter_pull_exact(
+      CommunicatorRef ref,
+      TensorView input,
+      TensorView output,
+      const tvm::ffi::Array<int64_t> input_peers,
+      int64_t num_blocks,
+      int64_t block_size) {
+    const auto& pull = ref.get()->get_pull_obj();
+    num_blocks = pull_launch_blocks(ref.get()->get_pull_blocks(), num_blocks, block_size);
+    auto params = make_params(*ref.get(), input, output, std::nullopt, false);
+    bind_pull(params, pull);
+    CHECK_HOST(static_cast<int64_t>(input_peers.size()) == kWorldSize);
+    CHECK_HOST(input_peers[params.rank] == reinterpret_cast<int64_t>(input.data_ptr()));
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      params.input_peers[i] = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(input_peers[i]));
+    }
+    host::LaunchKernel(num_blocks, block_size, input.device())
+        .enable_pdl(kUsePDL)(sp_collective::reduce_scatter_pull_exact_kernel<kWorldSize, kUsePDL>, params);
   }
 };
 

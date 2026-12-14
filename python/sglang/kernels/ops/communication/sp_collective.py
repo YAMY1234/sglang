@@ -157,6 +157,7 @@ def _jit_module(world_size: int) -> Module:
             ("reduce_scatter_res", f"{cls}::reduce_scatter_res"),
             ("reduce_scatter_pushed", f"{cls}::reduce_scatter_pushed"),
             ("reduce_scatter_pull", f"{cls}::reduce_scatter_pull"),
+            ("reduce_scatter_pull_exact", f"{cls}::reduce_scatter_pull_exact"),
             ("all_gather", f"{cls}::all_gather"),
             ("all_gather_push", f"{cls}::all_gather_push"),
             ("all_gather_direct", f"{cls}::all_gather_direct"),
@@ -258,6 +259,25 @@ def _reduce_scatter_pull_op(
         None if residual is None else residual.view(-1),
         residual_is_local,
         input_mc_ptr,
+        num_blocks,
+        block_size,
+    )
+
+
+@register_custom_op(mutates_args=["output"])
+def _reduce_scatter_pull_exact_op(
+    world_size: int,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    input_peers: list[int],
+    num_blocks: int,
+    block_size: int,
+) -> None:
+    _jit_module(world_size).reduce_scatter_pull_exact(
+        _COMMS.get(world_size),
+        input.view(-1),
+        output.view(-1),
+        input_peers,
         num_blocks,
         block_size,
     )
@@ -392,6 +412,27 @@ def reduce_scatter_pull(
         residual,
         residual_is_local,
         input_mc_ptr,
+        tuning.num_blocks,
+        tuning.block_size,
+    )
+    return output
+
+
+def reduce_scatter_pull_exact(
+    world_size: int,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    input_peers: list[int],
+    tuning: Tuning = DEFAULT_TUNING,
+) -> torch.Tensor:
+    """``reduce_scatter_pull`` with plain loads of every rank's ``input`` (``input_peers``, rank order)
+    summed in FP32 in NCCL's ring order, owner last: bit-identical to an FP32 NCCL ring reduce-scatter."""
+    _reduce_scatter_pull_exact_op(
+        world_size,
+        input,
+        output,
+        input_peers,
         tuning.num_blocks,
         tuning.block_size,
     )
