@@ -47,9 +47,6 @@ class ExternalKVCache(Protocol):
     """Full-attention pages held at rest outside any request or tree, released
     synchronously on the scheduler thread; counts are in tokens."""
 
-    # Admission budget left after the last decode preallocation pass.
-    slack_tokens: int
-
     def reclaimable_tokens(self) -> int: ...
 
     def unreclaimable_tokens(self) -> int: ...
