@@ -4605,6 +4605,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if room == new_room:
             raise ValueError("eager recompute requires a fresh bootstrap room")
         if operation == b"REQUEST":
+            if room not in self.request_status:
+                # This rank already released the room natively; nothing to retry.
+                return True
             records = self._eager_recompute_receives
             record = records.setdefault(room, {"old_room": room, "new_room": new_room, "ready": False, "drained_ranks": set()})
             if record["new_room"] != new_room:
@@ -4703,8 +4706,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         fresh.init(record["prefill_dp_rank"])
         if fresh.conclude_state == KVPoll.Failed:
             raise RuntimeError("fresh eager receiver bootstrap failed; old destinations remain quarantined")
-        fresh._eager_recompute_origin = record
-        fresh._poll = fresh._poll_eager_retry_generation
+        # The fresh room polls natively: its failure takes the native release,
+        # which waits for its own writers' proof before reusing destinations.
         record["new_receiver"] = fresh
 
     def _eager_retire_receiver(self, receiver) -> None:

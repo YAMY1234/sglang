@@ -1585,8 +1585,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 if getattr(self.transfer_queue, "_eager_recompute_installed", False):
-                    if self.transfer_queue._hold_eager_failure(decode_req):
-                        continue
+                    self.transfer_queue._forget_eager_retry(decode_req)
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
                 try:
@@ -3614,16 +3613,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         original(OtherRequests())
 
-    def _hold_eager_failure(self, decode_req) -> bool:
-        """A native deadline/error cannot retire an unproved first-token room."""
-        if decode_req.req.output_ids or decode_req.is_rebootstrap:
-            return False
-        self._eager_retries[id(decode_req.req)] = decode_req
-        decode_req._eager_void_rows = decode_req.metadata_buffer_index >= 0
-        pending_poll = (KVPoll.Bootstrapping if decode_req.metadata_buffer_index < 0
-                        else KVPoll.Transferring)
-        decode_req.kv_receiver.poll = lambda: pending_poll
-        return True
+    def _forget_eager_retry(self, decode_req) -> None:
+        """A poll that reduced to Failed takes the native release on every rank;
+        its deferred release waits for the writers' drain (or death) proof. Only
+        a room P asked to recompute is held, by its ranks' pinned votes; a rank
+        that already saw that REQUEST drops it here."""
+        key = id(decode_req.req)
+        self._eager_retries.pop(key, None)
+        self._eager_aborts.pop(key, None)
+        record = decode_req.kv_receiver.eager_recompute_pending()
+        if record is not None:
+            record.setdefault("error", "released natively")
+            record["finished"] = True
+
+    def _pin_eager_poll(self, receiver, pending, pending_poll) -> None:
+        """Hold a room P asked to recompute. A dead writer (the room's status
+        is Failed) or a failed retry step votes Failed: the native release."""
+        status, room = receiver.kv_mgr.request_status, receiver.bootstrap_room
+        receiver.poll = lambda: (
+            KVPoll.Failed if pending.get("error") or status.get(room) == KVPoll.Failed
+            else pending_poll)
 
     def _queue_eager_abort(self, decode_req, recv_req) -> None:
         """Cancel before token admission, retaining destinations until proof."""
@@ -3651,15 +3660,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             receiver.poll = native_poll
 
     def _poll_eager_recompute(self, original) -> list:
-        """No native failure deadline is permission to reuse retry rows. A
-        retry every rank proved drained leaves the queue in this pass."""
+        """A retry every rank proved drained leaves the queue in this pass."""
         polls = original()
-        released = set()
-        for index, decode_req in enumerate(self.queue.items()):
-            if id(decode_req.req) in self._eager_retries and polls[index] == KVPoll.Failed:
-                polls[index] = KVPoll.Transferring
-            elif polls[index] == _EAGER_RELEASE:
-                released.add(index)
+        released = {index for index, poll in enumerate(polls) if poll == _EAGER_RELEASE}
         if released:
             queue = list(self.queue.items())
             for index in sorted(released):
@@ -3679,7 +3682,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.req_to_metadata_buffer_idx_allocator.free(decode_req.metadata_buffer_index)
         decode_req.metadata_buffer_index = -1
         decode_req._eager_void_rows = False
-        decode_req.kv_receiver.poll = lambda: KVPoll.Bootstrapping
+        self._pin_eager_poll(decode_req.kv_receiver, decode_req._eager_recompute, KVPoll.Bootstrapping)
         move([decode_req], self.scheduler.disagg_decode_prealloc_queue.queue)
 
     def eager_void_reserved_pages(self) -> int:
@@ -3726,9 +3729,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             receiver.begin_eager_recompute()
             # Preallocation's native poll accepts Bootstrapping, not
             # Transferring. Neither is a terminal/error or decode retraction.
-            pending_poll = (KVPoll.Bootstrapping if decode_req.metadata_buffer_index < 0
-                            else KVPoll.Transferring)
-            receiver.poll = lambda: pending_poll
+            self._pin_eager_poll(receiver, pending, KVPoll.Bootstrapping
+                                 if decode_req.metadata_buffer_index < 0 else KVPoll.Transferring)
         if pending.get("binding_queued") or pending.get("error"):
             return False
         if not receiver.eager_recompute_drained():
@@ -4176,8 +4178,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
             if poll == KVPoll.Failed:
                 if getattr(self, "_eager_recompute_installed", False):
-                    if self._hold_eager_failure(decode_req):
-                        continue
+                    self._forget_eager_retry(decode_req)
                 outcomes[decode_req.req.rid] = True
                 self._abort_failed_transfer(decode_req)
                 error_message = (
