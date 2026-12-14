@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -873,6 +874,53 @@ class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):
         self.reset()
 
 
+class _QuarantineLinker(_InMemoryUnifiedCacheLinker):
+    """Finishes its loads itself; a failed load's slots wait until its reads end."""
+
+    finishes_itself = True
+    recomputes_failed_loads = True
+
+    def __init__(self, stored_keys):
+        super().__init__(stored_keys)
+        self.failed_rids = set()
+        self.load_rows = {}
+        self.held = []
+        self.quiet = 0
+        self.calls = []
+
+    def load_failed(self, rid):
+        return rid in self.failed_rids
+
+    def load_keeps_slots(self, rid):
+        self.calls.append("load_keeps_slots")
+        return self.load_rows.get(rid)
+
+    def quarantine(self, rid, slots):
+        self.calls.append("quarantine")
+        self.held.append(slots)
+
+    def quarantine_ready(self):
+        self.calls.append("quarantine_ready")
+        return self.quiet
+
+    def quarantine_take(self, n):
+        self.calls.append("quarantine_take")
+        taken, self.held = self.held[:n], self.held[n:]
+        self.quiet -= n
+        return taken
+
+
+def _reduce_with_peer(peer_values):
+    """``_all_reduce_attn_groups`` with one more rank, which reports ``peer_values.pop(0)``."""
+
+    def reduce(tensor, op):
+        peer = torch.tensor(peer_values.pop(0), dtype=tensor.dtype)
+        pick = torch.maximum if op == torch.distributed.ReduceOp.MAX else torch.minimum
+        tensor.copy_(pick(tensor, peer))
+
+    return reduce
+
+
 class _TreeCoreBackendTestMixin:
     tree_core_backend = "python"
 
@@ -1324,6 +1372,152 @@ class TestUnifiedCacheLinkerPythonBackend(
                 MatchPrefixParams(key=RadixKey(array("q", tokens[:4])))
             )
             self.assertEqual(unpublished.device_prefix_len, 3)
+        consumer.sanity_check()
+
+    def _failed_quarantine_load(self, *, quarantine):
+        """A request whose 2-token FULL+SWA tail load failed after its forward,
+        which also computed 2 more tokens; rows [2, 4) are the loaded ones."""
+        cfg = CacheConfig(
+            page_size=1,
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=2,
+            kv_size=64,
+            max_context_len=64,
+        )
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        tokens = list(range(1, 7))
+
+        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
+        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        producer.init_cache_linker(producer_linker)
+        self._insert(producer, producer_allocator, producer_req_pool, tokens)
+        all_keys = []
+        for transfers in list(producer_linker.offload_calls):
+            all_keys.extend({t.name: t for t in transfers}[PoolName.KV].keys)
+            producer_linker.complete_next_offload(True)
+        producer.check_hicache_events()
+        stored_keys[PoolName.KV].difference_update(all_keys[-2:])
+
+        consumer, allocator, req_pool = build_fixture(cfg)
+        linker = _QuarantineLinker(stored_keys)
+        with envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.override(quarantine):
+            consumer.init_cache_linker(linker)
+        consumer.write_through_threshold = sys.maxsize
+        self._insert(consumer, allocator, req_pool, tokens[:2])
+
+        req = self._make_req(req_pool)
+        match = consumer.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self.assertEqual((match.device_prefix_len, match.host_hit_length), (2, 2))
+        self._apply_match_to_req(req, match)
+        loaded_len, _ = consumer.init_load_back(
+            InitLoadBackParams(
+                best_match_node=match.best_match_node,
+                host_hit_length=match.host_hit_length,
+                req=req,
+            )
+        )
+        loaded = consumer.linker.private_load_indices[req.rid].clone()
+        window = {t.name: t for t in linker.queued_loads[req.rid]}[
+            PoolName.SWA
+        ].device_indices
+        linker.load_rows[req.rid] = (2, 2 + loaded_len)
+        consumer.ready_to_load_host_cache()
+        self._bind_loaded_request(consumer, req_pool, req, tokens[:4], loaded)
+        computed = allocator.alloc(2)
+        req_pool.write((req.kv.req_pool_idx, slice(4, 6)), computed)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = 6
+        consumer.forget_started_external_loads()
+        return consumer, allocator, linker, req, loaded, window
+
+    @staticmethod
+    def _band_free(allocator):
+        return (
+            allocator.full_attn_allocator.available_size(),
+            allocator.swa_attn_allocator.available_size(),
+        )
+
+    def _assert_never_handed_out(self, allocator, full_ids, window_ids):
+        for band, held in (
+            (allocator.full_attn_allocator, full_ids),
+            (allocator.swa_attn_allocator, window_ids),
+        ):
+            everything = band.alloc(band.available_size())
+            self.assertFalse(torch.isin(everything, held).any())
+            band.free(everything)
+
+    def test_failed_load_slots_stay_quarantined_until_its_reads_end(self):
+        consumer, allocator, linker, req, loaded, window = self._failed_quarantine_load(
+            quarantine=True
+        )
+        linker.failed_rids.add(req.rid)
+        self.assertEqual(consumer.failed_external_loads([req]), [req])
+        self.assertEqual(req.load_quarantine, (2, 4))
+        consumer.void_failed_external_load(req)
+        before = self._band_free(allocator)
+        release_kv_cache(req, consumer, checkpoint=False)
+        self.assertIsNone(req.load_quarantine)
+        # The computed rows go back; the loaded rows and their window pages do not.
+        self.assertEqual(self._band_free(allocator), (before[0] + 2, before[1] + 2))
+        (held,) = linker.held
+        self.assertEqual(set(held), {PoolName.KV})
+        self.assertTrue(torch.equal(held[PoolName.KV], loaded))
+        self._assert_never_handed_out(allocator, loaded, window)
+
+        consumer.check_hicache_events()
+        self.assertEqual(len(linker.held), 1)
+        self.assertEqual(self._band_free(allocator), (before[0] + 2, before[1] + 2))
+        linker.quiet = 1
+        consumer.check_hicache_events()
+        self.assertEqual(linker.held, [])
+        self.assertEqual(self._band_free(allocator), (before[0] + 4, before[1] + 4))
+        consumer.sanity_check()
+
+    def test_failed_load_quarantine_follows_rank_consensus(self):
+        consumer, allocator, linker, req, loaded, window = self._failed_quarantine_load(
+            quarantine=True
+        )
+        # This rank's reads ended, a peer's failed: the MAX verdict keeps the rows here too.
+        verdicts = [[1]]
+        with patch.object(
+            consumer, "_all_reduce_attn_groups", _reduce_with_peer(verdicts)
+        ):
+            self.assertEqual(consumer.failed_external_loads([req]), [req])
+        self.assertEqual(req.load_quarantine, (2, 4))
+        consumer.void_failed_external_load(req)
+        before = self._band_free(allocator)
+        release_kv_cache(req, consumer, checkpoint=False)
+        self.assertEqual(len(linker.held), 1)
+
+        # Quiet here but not on the peer: the MIN count frees nothing on either.
+        linker.quiet = 1
+        counts = [[0, 0], [0, 1]]
+        with patch.object(
+            consumer, "_all_reduce_attn_groups", _reduce_with_peer(counts)
+        ):
+            consumer.check_hicache_events()
+            self.assertEqual(len(linker.held), 1)
+            consumer.check_hicache_events()
+        self.assertEqual(linker.held, [])
+        self.assertEqual(self._band_free(allocator), (before[0] + 4, before[1] + 4))
+        consumer.sanity_check()
+
+    def test_failed_load_without_quarantine_frees_at_release(self):
+        consumer, allocator, linker, req, _, _ = self._failed_quarantine_load(
+            quarantine=False
+        )
+        self.assertNotIn("check_hicache_events", vars(consumer))
+        linker.failed_rids.add(req.rid)
+        self.assertEqual(consumer.failed_external_loads([req]), [req])
+        self.assertIsNone(req.load_quarantine)
+        consumer.void_failed_external_load(req)
+        before = self._band_free(allocator)
+        release_kv_cache(req, consumer, checkpoint=False)
+        self.assertEqual(self._band_free(allocator), (before[0] + 4, before[1] + 4))
+        consumer.check_hicache_events()
+        self.assertEqual(linker.calls, [])
         consumer.sanity_check()
 
     def _mamba_linker_consumer(self, tokens):

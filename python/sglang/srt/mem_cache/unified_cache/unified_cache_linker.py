@@ -244,6 +244,27 @@ class UnifiedCacheLinker(ABC):
         keeps the forward's layer waits until nothing writes its pages."""
         return False
 
+    # ---- SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE: a failed load's slots wait here ----
+
+    def load_keeps_slots(self, rid: str) -> Optional[tuple[int, int]]:
+        """For ``rid``, whose load failed (after the failure consensus): the
+        ``[start, end)`` row positions its reads target, identical on every
+        rank, or None when ``rid`` had no load here."""
+        return None
+
+    def quarantine(self, rid: str, slots: dict[PoolName, torch.Tensor]) -> None:
+        """At ``rid``'s release: the slots of that range, withheld from the
+        allocator in the form its ``free()`` takes, kept until no read writes them."""
+        raise NotImplementedError
+
+    def quarantine_ready(self) -> int:
+        """The number of oldest quarantined entries no read can write any more."""
+        return 0
+
+    def quarantine_take(self, n: int) -> list[dict[PoolName, torch.Tensor]]:
+        """Remove and return the ``n`` oldest entries; the engine frees them."""
+        return []
+
     @abstractmethod
     def offload(
         self, transfers: list[PoolTransfer], session_id: Optional[str] = None

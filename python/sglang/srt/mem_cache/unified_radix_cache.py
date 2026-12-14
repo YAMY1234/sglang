@@ -761,6 +761,18 @@ class UnifiedRadixCache(BasePrefixCache):
         self.external_linker_recomputes_failed_loads = cache_linker.recomputes_failed_loads
         if self._configure_void_recompute is not None:
             self._configure_void_recompute(self.external_linker_recomputes_failed_loads)
+        if envs.SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE.get():
+            self._init_external_load_quarantine()
+
+    def _init_external_load_quarantine(self) -> None:
+        # A withheld range is cut at tree pages and later freed as plain allocator ids.
+        if self.page_size != self.logical_page_size or is_cp_sharded_padded():
+            raise ValueError(
+                "SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE needs the allocator page to "
+                "be the tree page, without sharded CP KV"
+            )
+        self.external_load_quarantine = True
+        self.check_hicache_events = self._check_linker_events_with_quarantine
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -1774,6 +1786,33 @@ class UnifiedRadixCache(BasePrefixCache):
             self.kv_storage().free_row(kv, ranges)
         else:
             super().free_kv_row(kv, ranges)
+
+    def free_kv_row_quarantining_load(self, req: Req, *, owned_kv_len: int) -> None:
+        """``free_kv_row`` of ``[cache_protected_len, owned_kv_len)`` for a request
+        whose failed load may still write ``req.load_quarantine``: those rows go
+        to the linker's quarantine instead. Window pages bound to them stay too."""
+        (start, end), req.load_quarantine = req.load_quarantine, None
+        lo, hi = req.kv.cache_protected_len, owned_kv_len
+        kept_start, kept_end = max(start, lo), min(end, hi)
+        if (kept_start, kept_end) != (start, end):
+            # Rows outside [lo, hi) belong to the tree (a chunk checkpoint) or to no one.
+            logger.error(
+                "Load quarantine of %s: rows [%d, %d) are outside the row's own [%d, %d)",
+                req.rid,
+                start,
+                end,
+                lo,
+                hi,
+            )
+        if kept_start >= kept_end:
+            self.free_kv_row(req.kv, [(lo, hi)])
+            return
+        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        slots = row[kept_start:kept_end].clone()
+        self.free_kv_row(
+            req.kv, [(a, b) for a, b in ((lo, kept_start), (kept_end, hi)) if a < b]
+        )
+        self.linker.cache_linker.quarantine(req.rid, {PoolName.KV: slots})
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
@@ -4903,10 +4942,22 @@ class UnifiedRadixCache(BasePrefixCache):
         """The requests of ``reqs`` whose load failed, unmarked (see
         :meth:`drop_failed_external_loads`)."""
         failed_rids = set(self.linker.failed_loads([req.rid for req in reqs]))
-        return [req for req in reqs if req.rid in failed_rids] if failed_rids else []
+        if not failed_rids:
+            return []
+        failed = [req for req in reqs if req.rid in failed_rids]
+        if self.external_load_quarantine:
+            self._keep_failed_load_slots(failed)
+        return failed
+
+    def _keep_failed_load_slots(self, failed: list[Req]) -> None:
+        # After the failure consensus, so every attention rank keeps the same rows.
+        keeps_slots = self.linker.cache_linker.load_keeps_slots
+        for req in failed:
+            req.load_quarantine = keeps_slots(req.rid)
 
     # Cached at linker attachment; reading the feature flag never calls a property.
     external_linker_recomputes_failed_loads = False
+    external_load_quarantine = False
     _configure_void_recompute = None
 
     def void_failed_external_load(self, req: Req) -> None:
@@ -4934,6 +4985,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
 
+            if self.external_load_quarantine:
+                self._keep_failed_load_slots(failed)
             for req in failed:
                 req.skip_radix_cache_insert = True
                 req.request_discard(
@@ -4955,6 +5008,32 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                 )
         return failed
+
+    def _check_linker_events_with_quarantine(self) -> None:
+        """``check_hicache_events`` with a linker and the load quarantine: the
+        same reduce also agrees on how many quarantined loads every rank frees."""
+        linker = self.linker
+        counts = torch.tensor(
+            [
+                linker.num_completed_offloads(),
+                linker.cache_linker.quarantine_ready(),
+            ],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.MIN)
+        offload_count, quarantine_count = counts.tolist()
+        local_successes = linker.take_completed_offloads(offload_count)
+        if local_successes:
+            successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            linker.commit_completed_offloads(
+                [bool(success) for success in successes.tolist()]
+            )
+        if quarantine_count:
+            for slots in linker.cache_linker.quarantine_take(quarantine_count):
+                self.token_to_kv_pool_allocator.free(slots[PoolName.KV])
+        linker.check_prefetch_events()
 
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""

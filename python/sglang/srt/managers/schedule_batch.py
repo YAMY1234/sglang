@@ -429,6 +429,10 @@ class ReqKvInfo:
 class Req(ReqDllmMixin):
     """The input and output status of a request."""
 
+    # [start, end) row positions a failed external load may still write; set at the
+    # batch result under SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE, consumed by release_kv_cache.
+    load_quarantine: Optional[Tuple[int, int]] = None
+
     def __init__(
         self,
         rid: str,

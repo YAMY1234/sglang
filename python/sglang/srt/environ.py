@@ -817,6 +817,9 @@ class Envs:
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW"
     )
+    # A failed external-linker load's KV slots go to the linker's quarantine at
+    # release and back to the allocator only when the linker says no read can write them.
+    SGLANG_ENABLE_EXTERNAL_LOAD_QUARANTINE = EnvBool(False)
 
     # ===================================================================
     # PD disaggregation runtime
