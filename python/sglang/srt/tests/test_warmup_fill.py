@@ -6,7 +6,8 @@ IdSpaceKind, DisaggregationMode, is_health_check_generate_req) are loaded from t
 (ERGO_F27_SRT), without importing its heavy packages. ERGO_IMAGE_SRT supplies the exact image files below;
 ERGO_BASE_SCHEDULER supplies the normal seam scheduler whose exact identity the hook-only test verifies.
 
-Run: python -m pytest -q tests/test_warmup_fill.py   (from rig/overlay-fill)
+Run: python -m pytest -q tests/test_warmup_fill.py   (from the overlay's srt directory: managers/warmup_fill.py and
+the fill scheduler at managers/scheduler.py, export ergo-s3-fill-05db82d9251c)
 """
 
 import ast
@@ -89,7 +90,7 @@ def _install_engine_stand_ins():
                       {"HEALTH_CHECK_RID_PREFIX": "HEALTH_CHECK"})
 
     class TokenizedGenerateReqInput:
-        pass
+        cache_salt = None
 
     class BatchTokenizedGenerateReqInput:
         def __init__(self, batch):
@@ -131,6 +132,7 @@ ForwardMode = sys.modules["sglang.srt.model_executor.forward_mode"].ForwardMode
 CaptureHiddenMode = sys.modules["sglang.srt.model_executor.forward_mode"].CaptureHiddenMode
 DisaggregationMode = sys.modules["sglang.srt.disaggregation.utils"].DisaggregationMode
 WarmupFill, WarmupFillCtl = warmup_fill.WarmupFill, warmup_fill.WarmupFillCtl
+FILL_SALT, DecodeFillNamespace = warmup_fill.FILL_SALT, warmup_fill.DecodeFillNamespace
 TokGen = sys.modules["sglang.srt.managers.io_struct"].TokenizedGenerateReqInput
 BatchTokGen = sys.modules["sglang.srt.managers.io_struct"].BatchTokenizedGenerateReqInput
 _RIDS = itertools.count()
@@ -238,6 +240,10 @@ class _FillSched:
     def _poll_timeout_aborts(self):
         return []
 
+    def process_input_requests(self, recv_reqs):
+        for recv_req in recv_reqs:
+            self._request_dispatcher(recv_req)
+
     def run_batch(self, batch, pp_proxy_tensors=None):
         self.log.append("alloc")
         out = self.tp_worker.model_runner._forward_raw(batch.fb, pp_proxy_tensors)
@@ -270,18 +276,17 @@ def _fill_batch(tokens, bs, max_new_tokens=1, start=8, mode=ForwardMode.EXTEND, 
     return SimpleNamespace(forward_mode=mode, return_logprob=return_logprob, reqs=reqs, extend_num_tokens=tokens, fb=fb)
 
 
-def _tok(rid, max_new_tokens):
+def _tok(rid, max_new_tokens, salt=None):
     req = TokGen()
-    req.rid, req.sampling_params = rid, SimpleNamespace(max_new_tokens=max_new_tokens)
+    req.rid, req.sampling_params, req.cache_salt = rid, SimpleNamespace(max_new_tokens=max_new_tokens), salt
     return req
 
 
 def run(sched, batch):
-    """The batch's requests arrive on this rank (once), then the batch runs."""
-    for req in batch.reqs:
-        if req.rid not in sched.arrived:
-            sched.arrived.add(req.rid)
-            sched._request_dispatcher(_tok(req.rid, req.client_max))
+    """The batch's requests arrive on this rank (once, through the scheduler's input pass), then the batch runs."""
+    new = [_tok(req.rid, req.client_max) for req in batch.reqs if req.rid not in sched.arrived]
+    sched.arrived.update(req.rid for req in new)
+    sched.process_input_requests(new)
     return sched.run_batch(batch)
 
 
@@ -623,9 +628,13 @@ class TestWarmupFill(unittest.TestCase):
 
     def test_module_install_only_on_a_single_stage_prefill(self):
         sched = _FillSched([])
-        sched.disaggregation_mode = DisaggregationMode.DECODE
+        sched.disaggregation_mode = DisaggregationMode.NULL
         self.assertIsNone(warmup_fill.install(sched))
+        self.assertEqual(vars(sched).keys() & {"run_batch", "process_input_requests"}, set())
+        sched.disaggregation_mode = DisaggregationMode.DECODE
+        self.assertIsInstance(warmup_fill.install(sched), DecodeFillNamespace)
         self.assertNotIn("run_batch", vars(sched))
+        self.assertNotIn("_forward_raw", vars(sched.tp_worker.model_runner))
         rt = sys.modules["sglang.srt.runtime_context"]
         with mock.patch.object(rt, "get_parallel", lambda: SimpleNamespace(pp_size=2, attn_dp_enabled=False, tp_rank=0)):
             with self.assertRaisesRegex(RuntimeError, "single-stage"):
@@ -639,6 +648,124 @@ class TestWarmupFill(unittest.TestCase):
             fill = warmup_fill.install(_FillSched([]))
         self.assertEqual((fill.arm_file, fill.max_reqs, fill.off_file, fill.token, fill.active),
                          ("/logs/warmup-fill/arm", 1243, "", 0, False))
+
+    # ---- the fill's own cache namespace
+
+    def _hooked(self, sched):
+        """Class-level stand-ins of the engine readers of a request's salt: Atrium's PROCESS hook (it admits from the
+        received rows before dispatch, prefill.before_process) and the request the handler builds (Req.cache_salt)."""
+        seen = []
+        orig = _FillSched.process_input_requests
+
+        def before_process(self_, recv_reqs):
+            seen.extend(("process", r.rid, r.cache_salt) for x in recv_reqs for r in getattr(x, "batch", [x]))
+            return orig(self_, recv_reqs)
+
+        patch = mock.patch.object(_FillSched, "process_input_requests", before_process)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def test_warmup_requests_are_keyed_in_the_fill_namespace_before_any_reader(self):
+        sched, fill, _ = self._fill()
+        seen = self._hooked(sched)
+        reqs = [_tok("w1", 1), _tok("w2", 1, salt="tenant7"), _tok("m1", 8), _tok("m2", 8, salt="tenant7")]
+        batch = BatchTokGen([_tok("w3", 1), _tok("m3", 8)])
+        sched.process_input_requests(reqs + [batch])
+        want = [("w1", FILL_SALT), ("w2", FILL_SALT + "|tenant7"), ("m1", None), ("m2", "tenant7"),
+                ("w3", FILL_SALT), ("m3", None)]
+        # The class-level hook already sees the namespace, and so does the handler that builds each Req.
+        self.assertEqual([(rid, salt) for _, rid, salt in seen], want)
+        queued = [r for x in sched.queued for r in getattr(x, "batch", [x])]
+        self.assertEqual([(r.rid, r.cache_salt) for r in queued], want)
+        self.assertEqual((fill.stats()["salted_reqs"], fill.stats()["warm_rids"]), (3, 3))
+
+    def test_every_skipped_request_is_in_the_fill_namespace_whatever_path_dispatched_it(self):
+        sched, fill, _ = self._fill()
+        self._learn(sched)
+        batch = _fill_batch(16, 2)
+        direct = [_tok(r.rid, 1) for r in batch.reqs]
+        for req in direct:  # (not through process_input_requests)
+            sched._request_dispatcher(req)
+        sched.arrived.update(r.rid for r in batch.reqs)
+        run(sched, batch)
+        self.assertEqual(fill.skipped_batches, 1)
+        self.assertEqual([r.cache_salt for r in direct], [FILL_SALT, FILL_SALT])
+        # A request already in the namespace keeps its key: salting is idempotent.
+        again = _tok("w9", 1, salt=FILL_SALT + "|tenant7")
+        sched.process_input_requests([again])
+        self.assertEqual(again.cache_salt, FILL_SALT + "|tenant7")
+
+    def test_off_restores_the_engine_input_path_and_later_requests_keep_their_own_keys(self):
+        sched, fill, _ = self._fill()
+        self.assertIn("process_input_requests", vars(sched))
+        fill.on_ctl(WarmupFillCtl(kind="off", reason="test"))
+        self.assertNotIn("process_input_requests", vars(sched))
+        seen = self._hooked(sched)
+        sched.process_input_requests([_tok("r1", 1), _tok("r2", 1, salt="tenant7")])
+        self.assertEqual([(rid, salt) for _, rid, salt in seen], [("r1", None), ("r2", "tenant7")])
+        self.assertEqual(fill.stats()["salted_reqs"], 0)
+
+    def test_the_fill_namespace_is_a_different_radix_key_on_every_page(self):
+        """The engine's own RadixKey (mem_cache/radix_cache.py): a radix child is found by child_key, so a real
+        request with the same tokens matches no page a warm-up request inserted, and vice versa."""
+        rk = _source_defs(_src("mem_cache/radix_cache.py"), ["RadixKey"],
+                          "from __future__ import annotations\nfrom array import array\nfrom typing import *\n")
+        RadixKey = rk["RadixKey"]
+        sched, fill, _ = self._fill()
+        warm, real = _tok("w", 1), _tok("m", 8)
+        sched.process_input_requests([warm, real])
+        tokens = rk["array"]("q", range(64))
+        for page in (1, 16):
+            fill_key = RadixKey(tokens, None, cache_salt=warm.cache_salt)
+            real_key = RadixKey(tokens, None, cache_salt=real.cache_salt)
+            for at in range(0, 64, page):
+                self.assertNotEqual(fill_key.child_key_at(at, page), real_key.child_key_at(at, page))
+        self.assertEqual(RadixKey(tokens, None, cache_salt=FILL_SALT).child_key(16),
+                         RadixKey(tokens, None, cache_salt=warm.cache_salt).child_key(16))
+
+    def test_decode_keys_warmup_requests_in_the_fill_namespace_until_the_off_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            off = os.path.join(tmp, "off")
+            ranks = []
+            for rank in range(2):
+                sched = _FillSched([])
+                sched.disaggregation_mode = DisaggregationMode.DECODE
+                with mock.patch.dict(os.environ, {"SGLANG_WARMUP_FILL_OFF_FILE": off}):
+                    ranks.append((sched, warmup_fill.install(sched)))
+            (tp0, ns0), (tp1, ns1) = ranks
+            seen = self._hooked(tp0)
+            for _ in range(2):  # (no arm: decode keys a superset of what its prefill may skip)
+                for sched, _ in ranks:
+                    sched.process_input_requests([_tok("w1", 1), _tok("m1", 8), BatchTokGen([_tok("w2", 1, salt="t")])])
+            self.assertEqual([(rid, salt) for _, rid, salt in seen[:3]],
+                             [("w1", FILL_SALT), ("m1", None), ("w2", FILL_SALT + "|t")])
+            self.assertEqual((ns0.salted, ns1.salted), (4, 4))
+            self.assertEqual(tp0._poll_timeout_aborts(), [])
+            open(off, "w").close()
+            ns0._poll_at = 0.0
+            # Only TP0 polls; its local list rides the broadcast to every rank.
+            reqs = tp0._poll_timeout_aborts()
+            self.assertEqual([(r.kind, type(r)) for r in reqs], [("off", WarmupFillCtl)])
+            for sched, _ in ranks:
+                for req in reqs:
+                    sched._request_dispatcher(req)
+            for sched, ns in ranks:
+                self.assertTrue(ns.off)
+                self.assertEqual(set(vars(sched)) & {"process_input_requests", "_poll_timeout_aborts", "run_batch"},
+                                 set())
+            seen.clear()
+            tp0.process_input_requests([_tok("w3", 1)])
+            self.assertEqual([(rid, salt) for _, rid, salt in seen], [("w3", None)])
+
+    def test_decode_without_an_off_file_keys_for_the_whole_run(self):
+        sched = _FillSched([])
+        sched.disaggregation_mode = DisaggregationMode.DECODE
+        ns = warmup_fill.install(sched)
+        self.assertEqual(set(vars(sched)) & {"process_input_requests", "_poll_timeout_aborts"},
+                         {"process_input_requests"})
+        sched.process_input_requests([_tok("w1", 1)])
+        self.assertEqual(ns.salted, 1)
 
 
 def _scheduler_hook():
@@ -740,6 +867,15 @@ class TestImageContract(unittest.TestCase):
         # The attention-TP width the DSPARK worker in the same image reads.
         dspark, _ = self._tree("speculative/dspark_components/dspark_worker_v2.py")
         self.assertIn("get_parallel().attn_tp_size > 1", dspark)
+
+    def test_the_engine_reads_input_on_the_instance_and_keys_its_tree_on_the_request_salt(self):
+        sched_text = (OVERLAY / "managers/scheduler.py").read_text()
+        # recv_requests calls it on the instance: an instance wrapper runs before the class-level hook chain.
+        self.assertEqual(sched_text.count("self.process_input_requests(recv_reqs)"), 1)
+        self.assertIn("cache_salt=recv_req.cache_salt,", sched_text)
+        text, tree = self._tree("mem_cache/radix_cache.py")
+        child = ast.get_source_segment(text, self._method(tree, "RadixKey", "child_key_at"))
+        self.assertIn("return ((self.extra_key, self.cache_salt), plain)", child)
 
     def test_image_files_are_the_sha_verified_copies(self):
         import hashlib

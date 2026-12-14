@@ -11,13 +11,22 @@ rows at the window write ids the attention backend uses; the first token is a fi
 attention-TP all-reduce of a scalar allocated at install, after the layer waits, keeps the skipped forward's
 cross-member order: no member's result completes before every member has passed its own layer waits.
 
+Its own cache namespace: every request the fill may skip carries the cache_salt FILL_SALT from the moment this rank
+receives it (process_input_requests, before the engine and its class-level hooks read it), so the zero KV it leaves
+behind rests only under keys no real request has. SGLang's radix keys (RadixKey) and Atrium's block keys
+(chain_keys under the request's cache_salt; decode claims by request, under the prefill's keys) both include the
+salt. The pages still take cache room and are evicted like any other, but no real request can match them; a real
+request with the same tokens computes them. On a PD decode server SGLANG_WARMUP_FILL=1 installs only this salting
+(DecodeFillNamespace, from boot until SGLANG_WARMUP_FILL_OFF_FILE), for a decode-side index that keys on the
+decode request's own salt (Atrium ATRIUM_D_LAND).
+
 Control is in-band, so every TP rank changes state at the same point of the broadcast request stream:
 - arm: SGLANG_WARMUP_FILL_ARM_FILE appears (TP0 polls it and injects a WarmupFillCtl into the timeout-abort channel,
   which is broadcast to all TP ranks); without an arm file fill is active from boot.
 - off: SGLANG_WARMUP_FILL_OFF_FILE appears (same path), or the generate request number SGLANG_WARMUP_FILL_MAX_REQS + 1
   after arming is received (counted identically on every rank).
-Off is final: the fake forward is uninstalled and nothing re-arms it. Installed at scheduler init only when
-SGLANG_WARMUP_FILL is on; nothing changes otherwise.
+Off is final: the fake forward and the salting are uninstalled and nothing re-arms them. Installed at scheduler init
+only when SGLANG_WARMUP_FILL is on; nothing changes otherwise.
 """
 
 from __future__ import annotations
@@ -44,6 +53,23 @@ logger = logging.getLogger(__name__)
 
 _STATS_LOG_S = 30.0
 _GENERATE_TYPES = (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
+#: The cache namespace of the fill's warm-up requests (a cache_salt no real request has).
+FILL_SALT = "sglang-warmup-fill"
+
+
+def _tokenized(recv_req) -> list:
+    return recv_req.batch if isinstance(recv_req, BatchTokenizedGenerateReqInput) else [recv_req]
+
+
+def _salt_warmup(reqs) -> list:
+    """The warm-up requests of ``reqs`` (the client's max_new_tokens == 1), each moved into the fill's namespace
+    (a client salt stays part of the key). Idempotent."""
+    warm = [r for r in reqs if r.sampling_params.max_new_tokens == 1]
+    for r in warm:
+        salt = r.cache_salt
+        if salt != FILL_SALT and not (salt or "").startswith(FILL_SALT + "|"):
+            r.cache_salt = f"{FILL_SALT}|{salt}" if salt else FILL_SALT
+    return warm
 
 
 @dataclasses.dataclass
@@ -184,6 +210,7 @@ class WarmupFill:
         self.skipped_tokens = 0
         self.no_template = 0
         self._warm_rids = set()
+        self.salted = 0
         self._eligible_now = False
         self._skipped_now = False
         self._templates: Dict[Any, _Template] = {}
@@ -211,6 +238,7 @@ class WarmupFill:
         sched = self.sched
         self._orig_run_batch = _wrap(sched, "run_batch", self.run_batch)
         self._orig_forward_raw = _wrap(self.runner, "_forward_raw", self.forward_raw)
+        self._orig_process = _wrap(sched, "process_input_requests", self.process_input_requests)
         dispatcher = sched._request_dispatcher
         dispatcher._mapping[WarmupFillCtl] = self.on_ctl
         self._orig_gen = {t: dispatcher._mapping[t] for t in _GENERATE_TYPES if t in dispatcher._mapping}
@@ -233,7 +261,8 @@ class WarmupFill:
             internal.get_internal_state = get_internal_state
         logger.info(
             "Warmup fill installed (A/B screening only) on TP%d: %s; off at file %s or after %s generate "
-            "requests; fixed first token %d; zero-fill buffers %d; attention-TP fence %s.",
+            "requests; fixed first token %d; zero-fill buffers %d; attention-TP fence %s; warm-up requests keyed "
+            "under cache_salt %r.",
             self.rank,
             "armed" if self.armed else f"arms at {self.arm_file}",
             self.off_file or "<none>",
@@ -241,6 +270,7 @@ class WarmupFill:
             self.token,
             len(self._kv_rows),
             f"on (size {self.attn_tp_size})" if self._fence is not None else "off (size 1)",
+            FILL_SALT,
         )
 
     @property
@@ -254,6 +284,7 @@ class WarmupFill:
             "off_reason": self.off_reason,
             "reqs_after_arm": self.reqs_after_arm,
             "warm_rids": len(self._warm_rids),
+            "salted_reqs": self.salted,
             "warmup_fill_skipped_batches": self.skipped_batches,
             "warmup_fill_skipped_tokens": self.skipped_tokens,
             "no_template_batches": self.no_template,
@@ -277,11 +308,20 @@ class WarmupFill:
                 reqs = [*reqs, WarmupFillCtl(kind=kind, reason=path)]
         return reqs
 
+    def process_input_requests(self, recv_reqs, *args, **kwargs):
+        # Before the engine and its class-level hooks (Atrium's admission) read a request: every rank, same requests.
+        for recv_req in recv_reqs:
+            if isinstance(recv_req, _GENERATE_TYPES):
+                self.salted += len(_salt_warmup(_tokenized(recv_req)))
+        return self._orig_process(recv_reqs, *args, **kwargs)
+
     def _on_generate(self, handler):
         def handle(recv_req):
-            reqs = recv_req.batch if isinstance(recv_req, BatchTokenizedGenerateReqInput) else [recv_req]
+            reqs = _tokenized(recv_req)
             # The handler sets max_new_tokens = 1 on every request with a decode peer: keep the client's value first.
-            self._warm_rids.update(r.rid for r in reqs if r.sampling_params.max_new_tokens == 1)
+            # A request the fill may skip is always in the fill's namespace (already, when it came through
+            # process_input_requests).
+            self._warm_rids.update(r.rid for r in _salt_warmup(reqs))
             if self.active and self.max_reqs > 0:
                 # Health checks are dispatched or dropped by each rank's own idleness: never counted.
                 self.reqs_after_arm += sum(not is_health_check_generate_req(r) for r in reqs)
@@ -308,6 +348,7 @@ class WarmupFill:
         self.off_reason = reason
         # The fake forward can no longer be reached; the run_batch wrapper only sees inactive from here on.
         _unwrap(self.runner, "_forward_raw", self._orig_forward_raw)
+        _unwrap(self.sched, "process_input_requests", self._orig_process)
         dispatcher = self.sched._request_dispatcher
         for t, fn in self._orig_gen.items():
             dispatcher._mapping[t] = fn
@@ -431,12 +472,67 @@ class WarmupFill:
             rows.index_fill_(0, loc, 0)
 
 
-def install(scheduler: "Scheduler") -> Optional[WarmupFill]:
+class DecodeFillNamespace:
+    """SGLANG_WARMUP_FILL on a PD decode server: the same warm-up requests (the client's max_new_tokens == 1, which
+    decode keeps) take the fill's namespace here too, for a decode-side index keyed on the decode request's own salt.
+    Decode sees no arm or count of its prefill server, so it keys a superset of what the prefill may skip: from boot
+    until SGLANG_WARMUP_FILL_OFF_FILE, which the run's fill control writes only after every prefill rank latched off
+    and the client's warm-up completed (without an off file: the whole run). Off is in-band, as on the prefill, and
+    removes every wrapper."""
+
+    def __init__(self, scheduler: "Scheduler", off_file: str = "", rank: int = 0, poll_s: float = 1.0):
+        self.sched, self.off_file, self.rank, self.poll_s = scheduler, off_file, rank, poll_s
+        self.salted = 0
+        self.off = False
+        self._poll_at = 0.0
+
+    def install(self) -> None:
+        self._orig_process = _wrap(self.sched, "process_input_requests", self.process_input_requests)
+        if self.off_file:
+            dispatcher = self.sched._request_dispatcher
+            dispatcher._mapping[WarmupFillCtl] = self.on_ctl
+            dispatcher._mro_cache.clear()
+            self._orig_poll = _wrap(self.sched, "_poll_timeout_aborts", self.poll_timeout_aborts)
+        logger.info("Warmup fill namespace on decode TP%d: warm-up requests keyed under cache_salt %r until %s.",
+                    self.rank, FILL_SALT, self.off_file or "<the end of the run>")
+
+    def process_input_requests(self, recv_reqs, *args, **kwargs):
+        for recv_req in recv_reqs:
+            if isinstance(recv_req, _GENERATE_TYPES):
+                self.salted += len(_salt_warmup(_tokenized(recv_req)))
+        return self._orig_process(recv_reqs, *args, **kwargs)
+
+    def poll_timeout_aborts(self):
+        reqs = self._orig_poll()
+        now = time.monotonic()
+        if now >= self._poll_at:
+            self._poll_at = now + self.poll_s
+            if os.path.exists(self.off_file):
+                reqs = [*reqs, WarmupFillCtl(kind="off", reason=self.off_file)]
+        return reqs
+
+    def on_ctl(self, ctl: WarmupFillCtl) -> None:
+        if ctl.kind == "off" and not self.off:
+            self.off = True
+            _unwrap(self.sched, "process_input_requests", self._orig_process)
+            _unwrap(self.sched, "_poll_timeout_aborts", self._orig_poll)
+            logger.info("Warmup fill namespace on decode TP%d OFF (%s): %d requests keyed.", self.rank, ctl.reason,
+                        self.salted)
+        return None
+
+
+def install(scheduler: "Scheduler"):
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.runtime_context import get_exec, get_parallel
 
+    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+        ns = DecodeFillNamespace(
+            scheduler, off_file=os.environ.get("SGLANG_WARMUP_FILL_OFF_FILE", ""), rank=get_parallel().tp_rank
+        )
+        ns.install()
+        return ns
     if scheduler.disaggregation_mode != DisaggregationMode.PREFILL:
-        logger.warning("SGLANG_WARMUP_FILL is only for a PD prefill server; ignored here.")
+        logger.warning("SGLANG_WARMUP_FILL is only for a PD prefill or decode server; ignored here.")
         return None
     parallel = get_parallel()
     if parallel.pp_size > 1 or parallel.attn_dp_enabled:
