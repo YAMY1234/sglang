@@ -17,6 +17,10 @@ BootstrapNotification = (
     tuple[tuple[str, int], bool] | tuple[tuple[str, int], bool, int] | None
 )
 
+# [WATCH, room, ip, port]: decode's DP controller asks to hear once, as a status
+# frame, when a room nobody registered yet is ready or failed (late binding).
+WATCH = b"WATCH"
+
 
 @dataclass
 class BootstrapRoom:
@@ -34,6 +38,10 @@ class BootstrapRoom:
     next_endpoint: tuple[str, int] | None = None
     # How many times prefill took this request's readiness back (rebind).
     gen: int = 0
+    # Decode's DP controller, told once while no decode rank is registered.
+    watcher: tuple[str, int] | None = None
+    watcher_notified: bool = False
+    next_watcher: tuple[str, int] | None = None
 
 
 class DeferredBootstrap:
@@ -69,6 +77,13 @@ class DeferredBootstrap:
                 if state.gen:
                     return state.endpoint, False, state.gen
                 return state.endpoint, False
+        elif (
+            state.watcher is not None
+            and (state.ready or state.failed)
+            and not state.watcher_notified
+        ):
+            state.watcher_notified = True
+            return state.watcher, state.failed
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -93,6 +108,21 @@ class DeferredBootstrap:
                 # Reject another receiver without replacing the first endpoint.
                 return endpoint, True
             state.endpoint = endpoint
+            return self._notification(state)
+
+    def watch(self, room: int, watcher: tuple[str, int]) -> BootstrapNotification:
+        """Have the room tell decode's DP controller once it is ready or failed,
+        unless a decode rank registered first; that rank then hears instead."""
+        with self.lock:
+            state = self._room(room)
+            if state.concluded:
+                if state.next_watcher is None:
+                    state.next_watcher = watcher
+                return None
+            if state.endpoint is not None:
+                # Bind now; the rank's own registration gets the room's answer.
+                return watcher, state.failed
+            state.watcher = watcher
             return self._notification(state)
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
@@ -170,12 +200,13 @@ class DeferredBootstrap:
             if not state.failed and (success or state.concluded):
                 # The transfer worker already told decode. A registration of the
                 # room's next request that arrived since starts that room.
-                if state.next_endpoint is None:
+                if state.next_endpoint is None and state.next_watcher is None:
                     del self.rooms[room]
                 else:
                     self.rooms[room] = BootstrapRoom(
                         endpoint=state.next_endpoint,
                         expires_at=time.monotonic() + self.timeout,
+                        watcher=state.next_watcher,
                     )
                 return None
             state.owner = None

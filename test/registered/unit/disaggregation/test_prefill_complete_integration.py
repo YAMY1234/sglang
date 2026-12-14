@@ -116,6 +116,10 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        mgr._rebind_queue = deque()
+        mgr._rebind_gens = {}
+        mgr._rebind_early = {}
+        mgr._rebind_rooms = set()
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
@@ -237,6 +241,33 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertNotIn(1, self.prefill.request_status)
                 self.assertEqual(list(self.wire), [])
                 retired.append((sender, receiver))
+
+    def test_watching_controller_hears_once_and_bound_rank_is_admitted(self):
+        # Decode late binding: the DP controller watches the room, binds on
+        # its notice, and the bound rank's registration is answered at once.
+        for prefill_fails in (False, True):
+            with self.subTest(prefill_fails=prefill_fails):
+                room = 2 + prefill_fails
+                sender = self.sender(room)
+                self.assertTrue(
+                    self.prefill._handle_bootstrap_message(
+                        [b"WATCH", str(room).encode(), b"controller", b"3"]
+                    )
+                )
+                self.assertEqual(list(self.wire), [])
+                if prefill_fails:
+                    sender.abort()
+                else:
+                    sender.mark_prefill_complete()
+                endpoint, msg = self.wire.popleft()
+                self.assertEqual(endpoint, "tcp://controller:3")
+                parsed_room, status, _, _ = self.decode.parse_kv_status_message(msg)
+                expected = KVPoll.Failed if prefill_fails else KVPoll.WaitingForInput
+                self.assertEqual((parsed_room, status), (room, expected))
+                self.assertEqual(list(self.wire), [])
+                receiver = self.receiver(room)
+                self.flush()
+                self.assertEqual(receiver.poll(), expected)
 
     def test_sender_abort_fails_decoder_before_metadata(self):
         sender, receiver = self.sender(), self.receiver()

@@ -856,6 +856,9 @@ class Envs:
     # Decode preallocation may admit a later request past one whose KV does not
     # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
     SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
+    # prefill_complete decode with DP: the DP controller holds each request until
+    # prefill reports it ready, then binds it to the rank with the most KV room.
+    SGLANG_DISAGG_DECODE_LATE_BIND = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

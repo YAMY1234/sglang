@@ -95,6 +95,7 @@ from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
+    DecodeLateBindStats,
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
@@ -534,6 +535,7 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    decode_late_bind: Optional[DecodeLateBindStats] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -798,6 +800,9 @@ class Scheduler(
 
         self.init_weight_updater()
 
+        # Wraps handle_generate_request, so it precedes the request dispatcher.
+        self.maybe_init_decode_late_bind()
+
         # Init request dispatcher
         self.init_request_dispatcher()
 
@@ -984,6 +989,8 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            if self.decode_late_bind is not None:
+                self.decode_late_bind.on_publish(load)
             writer.write(load)
             return load
         except Exception as e:
@@ -2552,6 +2559,22 @@ class Scheduler(
     def init_profiler(self) -> None:
         self.profiler_manager = SchedulerProfilerManager(
             get_forward_ct=lambda: self.forward_ct,
+        )
+
+    def maybe_init_decode_late_bind(self) -> None:
+        """Decode late binding: count ingested requests for the DP controller."""
+        if not (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and envs.SGLANG_DISAGG_DECODE_LATE_BIND.get()
+        ):
+            return
+        self.decode_late_bind = DecodeLateBindStats(
+            get_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
+            get_running_reqs=lambda: self.running_batch.reqs,
+            get_held_tokens=lambda: self.pool_stats_observer.session_held_tokens(),
+        )
+        self.handle_generate_request = self.decode_late_bind.counting(
+            self.handle_generate_request
         )
 
     def init_weight_updater(self) -> None:

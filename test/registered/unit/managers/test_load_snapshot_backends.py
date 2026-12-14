@@ -11,6 +11,7 @@ from unittest import mock
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
+    LateBindMetrics,
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
@@ -145,6 +146,23 @@ class TestShmRoundTrip(CustomTestCase):
         finally:
             for w in writers:
                 w.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_late_bind_section_round_trips_and_stays_out_of_loads(self):
+        self.assertNotIn(b"late_bind", snapshot_encoder.encode(LoadSnapshot()))
+        path = _temp_path()
+        writer = ShmLoadSnapshotWriter(path, dp_size=1, dp_rank=0)
+        reader = ShmLoadSnapshotReader(path, dp_size=1)
+        try:
+            section = LateBindMetrics(ingested=3, held_tokens=4096)
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=1.0, late_bind=section))
+            load = reader.read(0)
+            self.assertEqual(load.late_bind, section)
+            self.assertNotIn("late_bind", load.to_dict())
+        finally:
+            reader.close()
+            writer.close()
             if os.path.exists(path):
                 os.unlink(path)
 

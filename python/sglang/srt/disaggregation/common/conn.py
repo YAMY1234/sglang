@@ -39,6 +39,7 @@ from sglang.srt.disaggregation.base.conn import (
     StateType,
 )
 from sglang.srt.disaggregation.common.bootstrap import (
+    WATCH,
     BootstrapNotification,
     DeferredBootstrap,
 )
@@ -771,7 +772,7 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if msg[0] not in (b"BOOTSTRAP", b"ABORT", WATCH):
             return msg[0] == self.REBIND_WAKE  # (consumed: the thread drains rebinds)
         try:
             room = int(msg[1])
@@ -783,6 +784,9 @@ class CommonKVManager(BaseKVManager):
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint)
             )
+            return True
+        if msg[0] == WATCH:
+            self._notify_bootstrap(room, self.deferred_bootstrap.watch(room, endpoint))
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
