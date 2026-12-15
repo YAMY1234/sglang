@@ -94,6 +94,24 @@ def blk_copy(dst_gemm, src_smem, size, loc=None, ip=None):
 
 
 @dsl_user_op
+def blk_copy_addr(dst_addr, src_smem, size, loc=None, ip=None):
+    """cp.async.bulk smem -> global at a raw 64-bit address (tile-store layout)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(dst_addr).ir_value(loc=loc, ip=ip),
+            src_smem.iterator.llvm_ptr,
+            size.ir_value(),
+        ],
+        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
+        "l,l,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def blk_reduce_bf16(dst_gemm, src_smem, size, loc=None, ip=None):
     """Block reduce for BF16 using cp.reduce.async.bulk."""
     llvm.inline_asm(
@@ -186,6 +204,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         enable_pdl: Optional[bool] = None,
         use_fused_finalize: bool = True,
         b_rows_shuffled_blk32: bool = False,
+        tile_store_ops: int = 0,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -202,6 +221,12 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
         self.b_rows_shuffled_blk32 = b_rows_shuffled_blk32
+        # tile_store_ops > 0 (unfused only): instead of one 512 B bulk copy per expanded row, copy the padded C
+        # staging rows (528 B each) into the tile-major buffer [m_tile][n_tile][128][N_tile + 8] with 1 (whole
+        # tile), 4 (one per epilogue warp) or 128 (one per row) bulk copies per tile. Values are unchanged.
+        self.tile_store_ops = tile_store_ops
+        assert tile_store_ops in (0, 1, 4, 128) and not (tile_store_ops and use_fused_finalize)
+        assert not tile_store_ops or (mma_tiler[0] == 128 and mma_inst_shape[0] == 128), "tile store: 128-row 1-CTA tiles only"
 
         self.use_2cta_instrs = mma_inst_shape[0] == 256
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -1654,54 +1679,100 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
 
-                # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
-                # Block reduce for all m-iterations
-                for m_iter_idx in cutlass.range(m_iter_cnt):
-                    permuted_row = tile_m_start + m_iter_idx * 128 + epi_tidx
-                    is_valid_row = permuted_row < tile_info[4]
+                if cutlass.const_expr(self.tile_store_ops > 0):
+                    # Tile-major destination: tile (m, n) is one run of 128 padded rows (row = N_tile + 8 elements),
+                    # so a tile's valid rows (a prefix) are contiguous both in sC and in global memory.
+                    row_elems = self.cta_tile_shape_mnk[1] + 8
+                    row_bytes = row_elems * (self.c_dtype.width // 8)
+                    n_tiles = cutlass.Int64(cute.size(c, mode=[1])) // self.cta_tile_shape_mnk[1]
+                    tile_base = cutlass.Int64(c.iterator.toint()) + (
+                        cutlass.Int64(tile_info[0]) * n_tiles + cutlass.Int64(mma_tile_coord_mnl[1])
+                    ) * (self.cta_tile_shape_mnk[0] * row_bytes)
+                    if cutlass.const_expr(self.tile_store_ops == 128):
+                        permuted_row = tile_m_start + epi_tidx
+                        if permuted_row < tile_info[4]:
+                            blk_copy_addr(
+                                tile_base + cutlass.Int64(epi_tidx) * row_bytes,
+                                sC[epi_tidx, None, 0],
+                                cutlass.Int32(row_bytes),
+                            )
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        self.epilog_sync_barrier.arrive_and_wait()
+                    elif cutlass.const_expr(self.tile_store_ops == 4):
+                        # Each warp wrote rows 32w..32w+31 of sC (thread = row) and copies only those: warp-local sync.
+                        lane = epi_tidx % 32
+                        wrow0 = epi_tidx - lane
+                        cute.arch.sync_warp()
+                        if lane == 0:
+                            nvalid = cutlass.max(cutlass.min(tile_info[4] - (tile_m_start + wrow0), cutlass.Int32(32)), cutlass.Int32(0))
+                            if nvalid > 0:
+                                blk_copy_addr(
+                                    tile_base + cutlass.Int64(wrow0) * row_bytes,
+                                    sC[wrow0, None, 0],
+                                    cutlass.Int32(nvalid * row_bytes),
+                                )
+                            cute.arch.cp_async_bulk_commit_group()
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        cute.arch.sync_warp()
+                    else:
+                        self.epilog_sync_barrier.arrive_and_wait()
+                        if epi_tidx == 0:
+                            nvalid = cutlass.max(cutlass.min(tile_info[4] - tile_m_start, cutlass.Int32(128)), cutlass.Int32(0))
+                            if nvalid > 0:
+                                blk_copy_addr(tile_base, sC[0, None, 0], cutlass.Int32(nvalid * row_bytes))
+                            cute.arch.cp_async_bulk_commit_group()
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        self.epilog_sync_barrier.arrive_and_wait()
+                else:
+                    # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
+                    # Block reduce for all m-iterations
+                    for m_iter_idx in cutlass.range(m_iter_cnt):
+                        permuted_row = tile_m_start + m_iter_idx * 128 + epi_tidx
+                        is_valid_row = permuted_row < tile_info[4]
 
-                    if is_valid_row:
-                        expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
-                        # Fused: accumulate into the token's row. Unfused: each
-                        # expanded slot is written by exactly one permuted row.
-                        output_idx = expanded_idx
-                        if cutlass.const_expr(self.use_fused_finalize):
-                            output_idx = expanded_idx // self.topK
-                        coord_n = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
-                        scatter_out_offset = cute.domain_offset((output_idx, coord_n, 0), c)
+                        if is_valid_row:
+                            expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
+                            # Fused: accumulate into the token's row. Unfused: each
+                            # expanded slot is written by exactly one permuted row.
+                            output_idx = expanded_idx
+                            if cutlass.const_expr(self.use_fused_finalize):
+                                output_idx = expanded_idx // self.topK
+                            coord_n = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
+                            scatter_out_offset = cute.domain_offset((output_idx, coord_n, 0), c)
 
-                        # sC row index: m_iter_idx * 128 + epi_tidx
-                        sC_row = m_iter_idx * 128 + epi_tidx
+                            # sC row index: m_iter_idx * 128 + epi_tidx
+                            sC_row = m_iter_idx * 128 + epi_tidx
 
-                        if cutlass.const_expr(not self.use_fused_finalize):
-                            blk_copy(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
-                            blk_reduce_bf16(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
-                            blk_reduce_fp32(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.Float16):
-                            blk_reduce_fp16(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                # The next tile reuses sC. Finish the async reductions' reads
-                # before any epilogue thread overwrites its shared rows.
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.epilog_sync_barrier.arrive_and_wait()
+                            if cutlass.const_expr(not self.use_fused_finalize):
+                                blk_copy(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
+                                blk_reduce_bf16(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
+                                blk_reduce_fp32(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.Float16):
+                                blk_reduce_fp16(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                    # The next tile reuses sC. Finish the async reductions' reads
+                    # before any epilogue thread overwrites its shared rows.
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    self.epilog_sync_barrier.arrive_and_wait()
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================

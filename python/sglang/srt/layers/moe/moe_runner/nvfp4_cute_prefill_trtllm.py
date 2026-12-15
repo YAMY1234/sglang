@@ -295,6 +295,7 @@ def fc2(
     cluster: tuple,
     fused_finalize: bool = False,
     max_active_clusters: Optional[int] = None,
+    tile_store_ops: int = 0,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -302,6 +303,8 @@ def fc2(
     `out`'s dtype (BF16: order-dependent BF16 accumulation; FP32: unrounded rows, order-dependent FP32 sums);
     `out` must be zeroed or hold the addend.
     max_active_clusters: persistent grid cap (None = every SM).
+    tile_store_ops: 1 / 4 / 128 bulk copies per tile into the tile-major layout of `tile_store_buffer` instead of
+    one 512 B copy per expanded row (same values; read back by moe_finalize_tile_store).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -320,6 +323,8 @@ def fc2(
     sf = get_cutlass_dtype("float8_e4m3fn")
     if out.dtype == torch.float32 and not fused_finalize:
         raise ValueError("an FP32 GEMM2 output needs fused_finalize")
+    if tile_store_ops and out.numel() < permuted_m * (n + 8 * n // mma_tiler[1]):
+        raise ValueError("tile_store_ops needs a tile_store_buffer-sized output")
     c_dt = get_cutlass_dtype("float32" if out.dtype == torch.float32 else "bfloat16")
     gmem = cute.AddressSpace.gmem
     ptrs = (
@@ -337,7 +342,7 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, out.dtype, max_active_clusters)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, out.dtype, max_active_clusters, tile_store_ops)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -356,6 +361,7 @@ def fc2(
             topK=top_k,
             use_fused_finalize=fused_finalize,
             b_rows_shuffled_blk32=True,
+            tile_store_ops=tile_store_ops,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -368,6 +374,11 @@ def fc2(
         )
         _FC2_KERNELS[key] = compiled
     compiled(*ptrs, *sizes, stream=stream)
+
+
+def tile_store_buffer(permuted_m: int, n: int, device, tile_n: int = 256) -> torch.Tensor:
+    """GEMM2 output for tile_store_ops: [permuted_m / 128][n / tile_n][128][tile_n + 8] BF16 (C staging rows)."""
+    return torch.empty(permuted_m * (n + 8 * n // tile_n), dtype=torch.bfloat16, device=device)
 
 
 def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefillWeights):
