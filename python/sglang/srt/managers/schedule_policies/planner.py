@@ -62,6 +62,10 @@ IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
 
+# Ranking matches a request with no output on its prompt array itself instead of
+# a fresh concatenated copy (same tokens; no per-pass copy of every queued prompt).
+RANK_MATCH_WITHOUT_CONCAT = os.environ.get("SGLANG_RANK_MATCH_NO_CONCAT", "0") == "1"
+
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
@@ -390,7 +394,10 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            if RANK_MATCH_WITHOUT_CONCAT and not r.output_ids:
+                prefix_ids = r.origin_input_ids
+            else:
+                prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
