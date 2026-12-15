@@ -57,11 +57,15 @@ def apply_trtllm_moe_sm107_pdl() -> None:
     if stock_gate is None or getattr(stock_gate, "_sglang_sm107_pdl", False):
         return
     opened = set()
+    dep = envs.SGLANG_TRTLLM_MOE_SM107_PDL_DEP.get()
 
     def _device_support_moe_pdl(device) -> bool:
         if stock_gate(device):
             return True
-        if get_parallel().tp_size != 1:
+        par = get_parallel()
+        if par.tp_size != 1 and not (
+            dep and par.moe_tp_size == 1 and par.attn_tp_size == 1
+        ):
             return False
         if core.get_compute_capability(device) != (10, 7):
             return False
@@ -77,4 +81,8 @@ def apply_trtllm_moe_sm107_pdl() -> None:
 
     _device_support_moe_pdl._sglang_sm107_pdl = True
     core._device_support_moe_pdl = _device_support_moe_pdl
-    logger.info("trtllm-gen MoE PDL re-enabled on SM107 for TP1 (ops=%s)", mode)
+    logger.info(
+        "trtllm-gen MoE PDL re-enabled on SM107 for TP1%s (ops=%s)",
+        " and per-rank DEP MoE" if dep else "",
+        mode,
+    )
