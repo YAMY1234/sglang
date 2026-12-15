@@ -939,6 +939,9 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch
         )
+        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+            local_prefill_queue=IndexedReqList(ListKind.PD_LOCAL_PREFILL)
+        )
         kept = FakeReq(
             rid="kept",
             kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),

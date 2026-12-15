@@ -1031,6 +1031,9 @@ class Envs:
     # draft window), DFLASH draft ring, request rows and Mamba state, a prefill
     # HiCache with an L3 storage backend or write-through, and staging buffers.
     SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
+    # Decode: a prefill-only request (max_new_tokens 1) sent without bootstrap
+    # info is prefilled on this server instead of waiting for a prefill peer.
+    SGLANG_DISAGG_DECODE_LOCAL_PREFILL = EnvBool(False)
     # Shortest-prefill-first on prefill: a request requeued after a failed KV load
     # goes first in the waiting queue, in requeue order, instead of by its work.
     SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)

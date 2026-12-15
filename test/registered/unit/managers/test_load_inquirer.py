@@ -124,6 +124,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 ListKind.PD_PREALLOC: prealloc,
                 ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
                 ListKind.PD_RETRACTED: IndexedReqList(ListKind.PD_RETRACTED),
+                ListKind.PD_LOCAL_PREFILL: IndexedReqList(ListKind.PD_LOCAL_PREFILL),
             },
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,

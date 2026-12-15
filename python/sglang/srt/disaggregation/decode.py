@@ -205,6 +205,17 @@ class _HostStagedAdmissionStats:
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
 
 
+def is_decode_local_prefill(req: Req) -> bool:
+    """A prefill-only request sent to a decode server with no prefill peer:
+    the decode server prefills it itself (SGLANG_DISAGG_DECODE_LOCAL_PREFILL)."""
+    return (
+        req.bootstrap_room is None
+        and req.bootstrap_host is None
+        and req.sampling_params.max_new_tokens == 1
+        and envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL.get()
+    )
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -602,6 +613,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         self.retracted_queue = IndexedReqList(
             ListKind.PD_RETRACTED, abort=self._abort_retracted
+        )
+        # Prefill-only requests prefilled here (`is_decode_local_prefill`).
+        self.local_prefill_queue = IndexedReqList(
+            ListKind.PD_LOCAL_PREFILL, abort=self._abort_local_prefill
         )
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
@@ -1412,6 +1427,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for req in [r for r in self.retracted_queue if recv_req.matches(r.rid)]:
             self.scheduler.request_retirer.abort(req)
 
+    def _abort_local_prefill(self, recv_req: AbortReq) -> None:
+        # Not started: no KV yet (a started one is the scheduler's chunked_req).
+        for req in [
+            r for r in self.local_prefill_queue if recv_req.matches(r.rid)
+        ]:
+            self.scheduler.request_retirer.abort(
+                req, finished_reason=recv_req.finished_reason
+            )
+
+    def _local_prefill_fits(self, full_tokens: int, window_tokens: int) -> bool:
+        """Whether the pools have ``full_tokens`` full-attention and
+        ``window_tokens`` window tokens free for a local prefill. Asked only
+        when the prefill pass admitted nothing; a cache plugin may free held
+        pages here."""
+        allocator = self.token_to_kv_pool_allocator
+        return allocator.owner_available_size() >= full_tokens and all(
+            allocator.window_available_size(name) >= window_tokens
+            for name in allocator.window_pool_names()
+        )
+
     def _abort_held(self, recv_req: AbortReq) -> None:
         # Held requests hold no KV.
         for req in [r for r in self.held_rebootstrap_reqs if recv_req.matches(r.rid)]:
@@ -1424,6 +1459,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ListKind.PD_PREALLOC: self.queue,
             ListKind.PD_RETRACTED: self.retracted_queue,
             ListKind.PD_HELD: self.held_rebootstrap_reqs,
+            ListKind.PD_LOCAL_PREFILL: self.local_prefill_queue,
         }
 
     def release_memory_occupation(self):
@@ -4719,7 +4755,7 @@ class SchedulerDisaggregationDecodeMixin:
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
-            assert self.chunked_req is None
+            # A local prefill's chunked_req is not in any decode batch.
             self.batch_result_processor.process_batch_result_prebuilt(
                 new_prebuilt_batch
             )
@@ -4732,8 +4768,13 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
+        local_plan = self.get_new_local_prefill_batch(running_batch)
+        if local_plan is not None:
+            running_batch = local_plan.running_batch
+        if local_plan is not None and local_plan.batch_to_run is not None:
+            ret = local_plan.batch_to_run
         # Schedule decode batch
-        if running_batch.is_empty():
+        elif running_batch.is_empty():
             ret = None
         else:
             running_batch = self.update_running_batch(running_batch)
@@ -4743,6 +4784,41 @@ class SchedulerDisaggregationDecodeMixin:
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def get_new_local_prefill_batch(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Optional[NextBatchPlan]:
+        """The next chunk of the prefill-only requests this server prefills
+        itself, through the aggregated prefill path; None when there are none.
+        It takes turns with a non-empty decode batch."""
+        local_queue = self.disagg_decode_prealloc_queue.local_prefill_queue
+        if not local_queue and self.chunked_req is None:
+            return None
+        if (
+            not running_batch.is_empty()
+            and self.last_batch is not None
+            and self.last_batch.forward_mode.is_extend()
+        ):
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+        self.process_pending_chunked_abort()
+        if self.chunked_req is not None:
+            # As get_next_batch_to_run: its KV so far joins its prefix.
+            if self.chunked_req.extend_end > self.chunked_req.prefix_len:
+                self.stash_chunked_request(self.chunked_req)
+        # The aggregated pass reads self.waiting_queue, which on a decode
+        # server holds landed requests: point it at the local queue for it.
+        landed, self.waiting_queue = self.waiting_queue, local_queue
+        try:
+            plan = self.get_new_batch_prefill(running_batch)
+        finally:
+            self.waiting_queue = landed
+        if plan.batch_to_run is None and self.chunked_req is None and local_queue:
+            req = local_queue[0]
+            full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+            window = min(full, self.chunked_prefill_size)
+            # A plugin holding pages may free them here; the next pass admits.
+            self.disagg_decode_prealloc_queue._local_prefill_fits(full, window)
+        return plan
 
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch
