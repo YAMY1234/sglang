@@ -323,3 +323,77 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
     req.time_stats.reset_prefill_retry_time.assert_called_once_with()
     req.time_stats.set_wait_queue_entry_time.assert_called_once_with()
     req.advance_cache_request_handle.assert_called_once_with()
+
+
+def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back():
+    """``hold_kv``: the row leaves the request and the tree now; its pages and
+    row go back only at ``release_held_kv``, counted as session rows until then."""
+    events = []
+    storage = SimpleNamespace(
+        end_network_transfer=lambda r: events.append(("end", r.rid)),
+        hold_row=lambda h: events.append(("hold", h.kv.req_pool_idx)),
+        release_row=lambda h: events.append(("release_row", h.kv.req_pool_idx)),
+    )
+
+    class Req:
+        pass
+
+    names = dict(kv_storage_of=lambda *_: storage, Req=Req)
+    path, cls = "disaggregation/prefill.py", "SchedulerDisaggregationPrefillMixin"
+    detach = method(path, cls, "_detach_failed_load_kv", **names)
+    give_back = method(path, cls, "release_held_kv", **names)
+    released = Mock()
+    requeue = method(
+        path,
+        cls,
+        "requeue_failed_load",
+        array=array,
+        release_kv_cache=released,
+        move=lambda reqs, dst, *, at: dst.insert(at, *reqs),
+        CacheRequestOutcome=SimpleNamespace(ABORT="abort"),
+    )
+    rows = method(
+        "managers/scheduler_components/pool_stats_observer.py",
+        "SchedulerPoolStatsObserver",
+        "_session_kv_rows",
+    )
+    tree = SimpleNamespace(
+        finish=Mock(),
+        on_release=lambda r, checkpointed: events.append(("on_release", checkpointed)),
+        unlock=lambda lock: events.append(("unlock", lock)),
+        free_kv_row=lambda kv, ranges: events.append(("free", kv.req_pool_idx, ranges)),
+        session_records=dict,
+    )
+    tree.failed_load_rows = lambda: method(
+        "mem_cache/base_prefix_cache.py", "BasePrefixCache", "failed_load_rows"
+    )(tree)
+
+    def kv(row):
+        return SimpleNamespace(
+            req_pool_idx=row,
+            holds_kv=row is not None,
+            holds_mamba=False,
+            cache_protected_len=0,
+            kv_allocated_len=256 if row is not None else 0,
+        )
+
+    req = Mock(rid="failed", kv=kv(3), lock="lock", output_ids=[])
+    req.detach_kv = lambda: (req.kv, setattr(req, "kv", kv(None)))[0]
+    sched = SimpleNamespace(
+        tree_cache=tree,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        waiting_queue=[],
+        processed_tokens_counter=0,
+    )
+    sched._detach_failed_load_kv = lambda r: detach(sched, r)
+    held = []
+    requeue(sched, req, hold_kv=held.append)
+    released.assert_not_called()
+    assert sched.waiting_queue == [req] and not req.kv.holds_kv and req.lock is None
+    assert [h.kv.req_pool_idx for h in held] == [3]
+    assert events == [("on_release", False), ("unlock", "lock"), ("end", "failed"), ("hold", 3)]
+    assert [r.req_pool_idx for r in rows(SimpleNamespace(tree_cache=tree))] == [3]
+    give_back(sched, held[0])
+    assert events[4:] == [("free", 3, [(0, 256)]), ("release_row", 3)]
+    assert rows(SimpleNamespace(tree_cache=tree)) == [] and tree.failed_load_rows() == {}
