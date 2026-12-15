@@ -296,6 +296,7 @@ def fc2(
     fused_finalize: bool = False,
     max_active_clusters: Optional[int] = None,
     tile_store_ops: int = 0,
+    row_local_sync: bool = False,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -305,6 +306,7 @@ def fc2(
     max_active_clusters: persistent grid cap (None = every SM).
     tile_store_ops: 1 / 4 / 128 bulk copies per tile into the tile-major layout of `tile_store_buffer` instead of
     one 512 B copy per expanded row (same values; read back by moe_finalize_tile_store).
+    row_local_sync: unfused store without the per-tile 4-warp barrier (each thread waits on its own row's copy).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -342,7 +344,7 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, out.dtype, max_active_clusters, tile_store_ops)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, out.dtype, max_active_clusters, tile_store_ops, row_local_sync)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -362,6 +364,7 @@ def fc2(
             use_fused_finalize=fused_finalize,
             b_rows_shuffled_blk32=True,
             tile_store_ops=tile_store_ops,
+            row_local_sync=row_local_sync,
         )
         compiled = cute.compile(
             kernel.wrapper,

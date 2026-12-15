@@ -205,6 +205,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         b_rows_shuffled_blk32: bool = False,
         tile_store_ops: int = 0,
+        row_local_sync: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -225,6 +226,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # staging rows (528 B each) into the tile-major buffer [m_tile][n_tile][128][N_tile + 8] with 1 (whole
         # tile), 4 (one per epilogue warp) or 128 (one per row) bulk copies per tile. Values are unchanged.
         self.tile_store_ops = tile_store_ops
+        # row_local_sync (unfused store): each epilogue thread writes and copies only its own sC row, so its own
+        # wait_group.read(0) already orders the next tile's write of that row; the 4-warp barrier is dropped.
+        self.row_local_sync = row_local_sync
+        assert not (row_local_sync and use_fused_finalize)
         assert tile_store_ops in (0, 1, 4, 128) and not (tile_store_ops and use_fused_finalize)
         assert not tile_store_ops or (mma_tiler[0] == 128 and mma_inst_shape[0] == 128), "tile store: 128-row 1-CTA tiles only"
 
@@ -1772,7 +1777,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     # before any epilogue thread overwrites its shared rows.
                     cute.arch.cp_async_bulk_commit_group()
                     cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    if cutlass.const_expr(not self.row_local_sync):
+                        self.epilog_sync_barrier.arrive_and_wait()
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================
