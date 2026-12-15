@@ -2486,7 +2486,7 @@ class SchedulerDisaggregationPrefillMixin:
 
     def requeue_failed_load(
         self: Scheduler, req: Req, src=None, *, kept_at_decode: bool = False,
-        new_room=None,
+        new_room=None, hold_kv=None,
     ) -> None:
         """Retry a failed external read without changing the decode handshake.
 
@@ -2497,6 +2497,10 @@ class SchedulerDisaggregationPrefillMixin:
         for callers shared with the source-list queue API; this tree's move
         finds the owner directly. A stage already complete at decode keeps its
         sender's cursor and conclusion; the caller withholds its retry's sends.
+        ``hold_kv`` (opt-in, the linker's): a read of the failed load may still
+        write the row's pages, so the row is detached and handed to it instead of
+        freed; the caller gives it back with ``release_held_kv`` once nothing
+        writes it. The request retries in a fresh row either way.
         """
         if new_room is not None and kept_at_decode:
             raise ValueError("a fresh room cannot keep any old-room success")
@@ -2512,6 +2516,8 @@ class SchedulerDisaggregationPrefillMixin:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).end_network_transfer(req)
+        elif hold_kv is not None and req.kv.holds_kv and not req.kv.holds_mamba:
+            hold_kv(self._detach_failed_load_kv(req))
         else:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         if req.output_ids:
@@ -2563,6 +2569,29 @@ class SchedulerDisaggregationPrefillMixin:
             # prompt; it goes first instead, in requeue order, until admitted.
             self.disagg_void_retries = [*self.disagg_void_retries, req]
         move([req], self.waiting_queue, at=0)
+
+    def _detach_failed_load_kv(self: Scheduler, req: Req) -> Req:
+        """``release_kv_cache`` without its frees: the request leaves the tree and
+        its transfers end now; its row and pages go with the returned holder."""
+        tree = self.tree_cache
+        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
+        tree.on_release(req, checkpointed=False)
+        tree.unlock(req.lock)
+        req.lock = None
+        storage.end_network_transfer(req)
+        held = Req.__new__(Req)  # (a holder: only ``kv``, as a retained window's)
+        held.kv = req.detach_kv()
+        storage.hold_row(held)
+        tree.failed_load_rows()[id(held)] = held
+        return held
+
+    def release_held_kv(self: Scheduler, held: Req) -> None:
+        """Give back a row ``requeue_failed_load`` handed to ``hold_kv``, as a
+        streaming session's release does: its pages, then its row."""
+        kv = held.kv
+        del self.tree_cache.failed_load_rows()[id(held)]
+        self.tree_cache.free_kv_row(kv, [(kv.cache_protected_len, kv.kv_allocated_len)])
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).release_row(held)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
