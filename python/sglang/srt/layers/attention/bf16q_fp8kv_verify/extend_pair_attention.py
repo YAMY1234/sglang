@@ -15,7 +15,7 @@ exactly to BF16, kind::f16), the same lazy max, E4M3 P and PV k-steps (kind::f8f
 epilogue and merge. With one CTA the output, FP32 partials and LSEs equal the extend mode's bit
 for bit; with many CTAs the flat split boundaries (and so the merged partials) differ.
 
-16 warps, setmaxnreg 192 / 192 / 80 / 48 per warpgroup:
+16 warps, setmaxnreg 200 / 200 / 80 / 32 per warpgroup:
   - warps 0..3, 4..7: softmax of chunk 2p, 2p + 1 (one row per thread, TMEM lanes 0..127).
   - warps 8..11: K dequant; warp 12: V gate; 13 TMA K, 14 TMA V, 15 MMA.
 TMEM: S0 [0, 128), S1 [128, 256), O0 [256, 384), O1 [384, 512). S is single-buffered per WG:
@@ -62,7 +62,6 @@ from .verify_attention import (
     NEG_BIG,
     NEG_INF,
     P_SHIFT,
-    REG_TMA_MMA,
     RESCALE_P,
     SEG_OVH,
     SLOT_BYTES,
@@ -82,9 +81,11 @@ HALF_ROWS = CHUNK * HEADS  # one chunk's rows = one WG's TMEM lanes
 FP8_STAGES = 2  # Q takes the SMEM of X's other two ring stages
 DEQUANT_WARP0 = 8
 V_GATE_WARP = 12
-# 4 x 32 x (192 + 192 + 80 + 48) = 65,536 registers.
-REG_SOFTMAX = 192
+# 4 x 32 x (200 + 200 + 80 + 32) = 65,536 registers. From SASS: at 192 the softmax spilled in
+# its tile loop; the dequant warps use 72 registers, the V gate / TMA / MMA warps 30.
+REG_SOFTMAX = 200
 REG_DEQUANT = 80
+REG_MISC = 32
 TMEM_S = 0  # S_h at TMEM_S + h * TILE
 TMEM_O = 2 * TILE  # O_h at TMEM_O + h * HEAD_DIM
 
@@ -189,17 +190,17 @@ class ErgoPairExtendKernel(VA.ErgoGlobalAttnKernel):
         k_mbars = (fp8_k_full, fp8_k_empty, k_full, k_empty)
         tma_args = (ring, block_table, seq_lens, sched, nseg, s_page16, s_head16)
         if warp == Int32(TMA_K_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            cute.arch.setmaxregister_decrease(REG_MISC)
             with cute.arch.elect_one():
                 nvvm.prefetch(k_tmap.get_ptr().ir_value(), tensormap=True)
             self._tma_loop(k_tmap, *tma_args, k_mbars, 0)
         elif warp == Int32(TMA_V_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            cute.arch.setmaxregister_decrease(REG_MISC)
             with cute.arch.elect_one():
                 nvvm.prefetch(v_tmap.get_ptr().ir_value(), tensormap=True)
             self._tma_loop(v_tmap, *tma_args, (fp8_v_full, fp8_v_empty), 1)
         elif warp == Int32(MMA_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            cute.arch.setmaxregister_decrease(REG_MISC)
             tcgen05.alloc(s_tmem_base.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
             tcgen05.fence_before_thread_sync()
@@ -212,7 +213,7 @@ class ErgoPairExtendKernel(VA.ErgoGlobalAttnKernel):
                 ring, k_smem, q_smem, s_tmem_base[0], seq_lens, sched, nseg, mbars
             )
         elif warp == Int32(V_GATE_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            cute.arch.setmaxregister_decrease(REG_MISC)
             self._v_gate_loop(
                 ring, lane, seq_lens, sched, nseg, fp8_v_full, v_ready
             )
