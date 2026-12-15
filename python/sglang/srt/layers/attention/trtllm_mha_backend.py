@@ -13,9 +13,11 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import itertools
 import logging
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
 import torch
 
@@ -249,6 +251,9 @@ class TRTLLMMHAMetadata:
     max_seq_len_q: int = 1
     # Cumulative sequence lengths for `query
     cu_seqlens_q: torch.Tensor = None
+    # Host copy of cu_seqlens_q when it is built from host extend lengths, so the
+    # grouped BF16-Q context never reads it back from the device.
+    cu_seqlens_q_cpu: Optional[List[int]] = None
     # Cumulative sequence lengths for key
     cu_seqlens_k: torch.Tensor = None
     # Page table, the index of KV Cache Tables/Blocks
@@ -636,6 +641,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """BF16-Q policy state (SGLANG_ATTN_Q_BF16_STRICT,
         SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM) and its start-up checks."""
         self._q_strict = envs.SGLANG_ATTN_Q_BF16_STRICT.get()
+        # Split BF16-Q context groups by host cu_seqlens_q (no per-layer D2H sync).
+        self._bf16q_host_cu_q = (
+            os.environ.get("SGLANG_BF16Q_FP8KV_HOST_CU_SEQLENS_Q", "0") == "1"
+        )
         mode = envs.SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM.get().strip() or "k_only"
         if mode not in ("k_only", "separate_kv"):
             raise ValueError(
@@ -2517,6 +2526,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.cu_seqlens_q = torch.nn.functional.pad(
                     torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
                 )
+                host_lens = forward_batch.extend_seq_lens_cpu
+                if (
+                    self._bf16q_host_cu_q
+                    and host_lens is not None
+                    and len(host_lens) == extend_seq_lens.shape[0]
+                ):
+                    metadata.cu_seqlens_q_cpu = [0, *itertools.accumulate(host_lens)]
             else:
                 metadata.cu_seqlens_q = metadata.cu_seqlens_k
             if self.use_fmha_v2 and not forward_batch.forward_mode.is_draft_extend_v2():
@@ -2910,6 +2926,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return None
         return [int(x) for x in cpu[: cache_seqlens.shape[0]].tolist()]
 
+    def _cu_seqlens_q_cpu(self, cu_seqlens_q: torch.Tensor):
+        """Host values of ``cu_seqlens_q`` when it is the batch's ``cu_seqlens_q`` or a
+        leading slice of it and the plan built it from host lengths, else None (the
+        caller reads them from the device)."""
+        full = self.forward_metadata.cu_seqlens_q
+        cpu = self.forward_metadata.cu_seqlens_q_cpu
+        n = cu_seqlens_q.shape[0]
+        if (
+            cpu is None
+            or full is None
+            or cu_seqlens_q.data_ptr() != full.data_ptr()
+            or len(cpu) < n
+        ):
+            return None
+        return cpu[:n]
+
     def _bf16q_fp8kv_context(
         self,
         q: torch.Tensor,
@@ -2927,6 +2959,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         out: Optional[torch.Tensor],
         causal: bool,
         seq_lens_cpu=None,
+        cu_seqlens_q_cpu=None,
     ) -> torch.Tensor:
         """Context attention of a BF16 Q over FP8 E4M3 paged K/V: each group of
         requests (whole requests, at most _BF16Q_FP8KV_SCRATCH_TOKENS cached tokens
@@ -2952,7 +2985,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 start, tokens = i, 0
             tokens += n
         groups.append((start, batch))
-        cu_q_cpu = None if len(groups) == 1 else [int(x) for x in cu_seqlens_q.tolist()]
+        if len(groups) == 1:
+            cu_q_cpu = None
+        elif cu_seqlens_q_cpu is not None:
+            cu_q_cpu = cu_seqlens_q_cpu
+        else:
+            cu_q_cpu = [int(x) for x in cu_seqlens_q.tolist()]
         for r0, r1 in groups:
             k_bf16, v_bf16, tables = gather_dequant_fp8_pages(
                 k_cache,
@@ -3389,6 +3427,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                             None
                             if cp_active
                             else self._extend_seq_lens_cpu(forward_batch, cache_seqlens)
+                        ),
+                        cu_seqlens_q_cpu=(
+                            None if cp_active else self._cu_seqlens_q_cpu(cu_seqlens_q)
                         ),
                     )
                 return flashinfer.prefill.trtllm_batch_context_with_kv_cache(
