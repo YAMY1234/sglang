@@ -325,6 +325,31 @@ class TestPrefillSendProtection(CustomTestCase):
             release_kv_cache(req, cache, checkpoint=False)
             self.assertEqual(allocator.freed, set(row[8:]))
 
+    def test_released_hit_prefix_stops_where_decode_cannot_land_it(self):
+        """Hit pages past the landable length are the request's only copy:
+        prefill frees and announces only the head before them and keeps the
+        rest for the send; with nothing landable it frees nothing."""
+        for landable, released in ((4, 4), (0, 0)):
+            with (
+                self.subTest(landable=landable),
+                get_context().override_server_args(page_size=1),
+            ):
+                pool, allocator, cache = _pools("python")
+                scheduler = _scheduler(cache, allocator, pool)
+                scheduler.disagg_release_hit_prefix = True
+                req = _hit_prefix_req(pool, allocator, cache)
+                req.disagg_hit_prefix_landable_len = landable
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+
+                scheduler._mark_prefill_complete(req)
+                sent = req.disagg_kv_sender.mark_prefill_complete
+                if released:
+                    sent.assert_called_once_with(released_prefix_len=released)
+                else:
+                    sent.assert_called_once_with()
+                self.assertEqual(allocator.freed, set(row[:released]))
+                self.assertEqual(req.kv.released_prefix_len, released)
+
     def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
         """Prefill keeps the loaded prefix of a request that may still insert
         it into its tree, is voided for a recompute, cannot be recomputed from

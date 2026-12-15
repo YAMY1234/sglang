@@ -827,6 +827,10 @@ class Req(ReqDllmMixin):
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
         # PD: prefill keeps the loaded hit prefix for decode (a landing retry).
         self.disagg_keep_hit_prefix: bool = disagg_keep_hit_prefix
+        # PD: tokens of the loaded hit prefix decode can land from its source
+        # (None: all); a cache linker lowers it where later hit pages are this
+        # request's only copy (adopted from prefill HBM), which the send carries.
+        self.disagg_hit_prefix_landable_len: Optional[int] = None
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 

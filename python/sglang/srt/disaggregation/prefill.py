@@ -263,6 +263,9 @@ class HitPrefixReleaseStats(msgspec.Struct):
     kept_reqs: int = 0
     # Decode asked for less than the released prefix; the send failed.
     send_refused: int = 0
+    # Released below the loaded hit: its pages past the landable length were
+    # the request's only copy, so the send carries them.
+    landable_capped_reqs: int = 0
 
 
 class PrefillBootstrapQueue:
@@ -794,7 +797,11 @@ class SchedulerDisaggregationPrefillMixin:
         queue = self.disagg_prefill_bootstrap_queue
         kv = req.kv
         page_size = self.token_to_kv_pool_allocator.page_size
-        loaded = req.materialized_host_hit_len() // page_size * page_size
+        hit = req.materialized_host_hit_len() // page_size * page_size
+        landable = req.disagg_hit_prefix_landable_len
+        loaded = hit
+        if landable is not None:
+            loaded = min(hit, landable // page_size * page_size)
         if (
             loaded == 0
             or kv.cache_protected_len
@@ -813,6 +820,7 @@ class SchedulerDisaggregationPrefillMixin:
         stats = queue.hit_prefix_stats
         stats.released_reqs += 1
         stats.released_tokens += loaded
+        stats.landable_capped_reqs += loaded < hit
         if stats.released_reqs % 256 == 0:
             logger.info("Hit prefix release: %s", stats)
         return loaded
