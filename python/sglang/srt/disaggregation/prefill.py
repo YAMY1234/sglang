@@ -807,7 +807,6 @@ class SchedulerDisaggregationPrefillMixin:
             or kv.cache_protected_len
             # A released prefix must never reach the tree (checkpoint_kv_cache).
             or not req.skip_radix_cache_insert
-            or (self.disagg_void_recompute and req.rid in self.disagg_void_rids)
             # Decode's retry, should the prefix not land, is a rebootstrap.
             or not req.resumable_by_rebootstrap
         ):

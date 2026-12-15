@@ -307,23 +307,32 @@ class TestPrefillSendProtection(CustomTestCase):
 
     def test_released_hit_prefix_is_freed_once(self):
         """Prefill frees the loaded hit prefix at prefill complete and tells
-        decode its length; the final release must not free it again."""
-        with get_context().override_server_args(page_size=1):
-            pool, allocator, cache = _pools("python")
-            scheduler = _scheduler(cache, allocator, pool)
-            scheduler.disagg_release_hit_prefix = True
-            req = _hit_prefix_req(pool, allocator, cache)
-            row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+        decode its length; the final release must not free it again. A request
+        this stage voided frees the same: under PP the void is stage-local and
+        every stage schedules on its own free memory."""
+        for voided in (False, True):
+            with (
+                self.subTest(voided=voided),
+                get_context().override_server_args(page_size=1),
+            ):
+                pool, allocator, cache = _pools("python")
+                scheduler = _scheduler(cache, allocator, pool)
+                scheduler.disagg_release_hit_prefix = True
+                req = _hit_prefix_req(pool, allocator, cache)
+                if voided:
+                    scheduler.disagg_void_recompute = True
+                    scheduler.disagg_void_rids = {req.rid}
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
 
-            scheduler._mark_prefill_complete(req)
-            req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with(
-                released_prefix_len=8
-            )
-            self.assertEqual(allocator.freed, set(row[:8]))
+                scheduler._mark_prefill_complete(req)
+                req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with(
+                    released_prefix_len=8
+                )
+                self.assertEqual(allocator.freed, set(row[:8]))
 
-            allocator.freed.clear()
-            release_kv_cache(req, cache, checkpoint=False)
-            self.assertEqual(allocator.freed, set(row[8:]))
+                allocator.freed.clear()
+                release_kv_cache(req, cache, checkpoint=False)
+                self.assertEqual(allocator.freed, set(row[8:]))
 
     def test_released_hit_prefix_stops_where_decode_cannot_land_it(self):
         """Hit pages past the landable length are the request's only copy:
@@ -352,15 +361,11 @@ class TestPrefillSendProtection(CustomTestCase):
 
     def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
         """Prefill keeps the loaded prefix of a request that may still insert
-        it into its tree, is voided for a recompute, cannot be recomputed from
-        token ids, or is the recompute after a failed landing."""
+        it into its tree, cannot be recomputed from token ids, or is the
+        recompute after a failed landing."""
         cases = {
             "tree insert": lambda req, s: setattr(
                 req, "skip_radix_cache_insert", False
-            ),
-            "voided": lambda req, s: (
-                setattr(s, "disagg_void_recompute", True),
-                setattr(s, "disagg_void_rids", {req.rid}),
             ),
             "multimodal": lambda req, s: setattr(req, "multimodal_inputs", object()),
             "landing retry": lambda req, s: setattr(
