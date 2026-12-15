@@ -1,9 +1,12 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
 hybrid-linear models and NPU MLA pools."""
 
+import ctypes
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.common.conn import CommonKVManager
@@ -18,6 +21,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -62,7 +66,9 @@ class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
     _generic_entry_pairs = MooncakeKVManager._generic_entry_pairs
+    _send_kvcache_generic = MooncakeKVManager._send_kvcache_generic
     _transfer_copies = MooncakeKVManager._transfer_copies
+    _validate_envelope_kv_layout = MooncakeKVManager._validate_envelope_kv_layout
 
     def __init__(self, *, prefill_start_layer: int, pp_size: int):
         self.is_mla_backend = False
@@ -364,6 +370,137 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+
+# Muse Spark: 62 layers, a full-attention layer every 4th from layer 1; a PP4
+# prefill splits them 15/17/16/14, so each stage holds 4 full-attention layers.
+_MUSE_FULL = [i for i in range(62) if i % 4 == 1]
+_MUSE_STAGE_STARTS = (0, 15, 32, 48)
+
+
+def _swa_pool(*, start_layer: int) -> SWAKVPool:
+    pool = SWAKVPool.__new__(SWAKVPool)
+    pool.start_layer = start_layer
+    # An SWA pool wraps no token KV view: its KV entries are its full sub-pool.
+    pool.layer_router = SimpleNamespace(wrapped_view=lambda: None)
+    return pool
+
+
+def _muse_stage_offset(start_layer: int) -> int:
+    return _transfer_start_layer(
+        pool=_swa_pool(start_layer=start_layer),
+        hf_text_config=SimpleNamespace(),
+        full_attention_layer_ids=_MUSE_FULL,
+    )
+
+
+class TestSwaPipelineToAttentionDpDecode(CustomTestCase):
+    """Bug regression (Muse Spark, PP4 prefill -> attention-DP decode, equal
+    attention TP, so the same-TP MHA path): each side registers only its
+    full-attention layers as [K..., V...] (P stage 8 entries, D 32), but the
+    stage start was the global layer (15, 32, 48). Stage 1 paired D K15, V0..V2
+    as its K slots and a 1-entry V slice (IndexError in the transfer worker);
+    stages 2 and 3 got empty slices."""
+
+    PAGE = 16
+
+    def _manager(self, *, start, num_src_draft=0):
+        manager = _RecordingKVManager(prefill_start_layer=start, pp_size=4)
+        n = 8 + num_src_draft
+        manager.kv_args.kv_item_lens = [self.PAGE] * n
+        manager.kv_args.kv_layer_ids = []
+        manager.kv_args.num_draft_entries = num_src_draft
+        return manager
+
+    def _send(self, manager, src, dst, *, src_pages, dst_pages, num_dst_draft=0):
+        manager.attach(
+            kv=[t.data_ptr() for t in src], peer_kv=[t.data_ptr() for t in dst]
+        )
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            ret = MooncakeKVManager.send_kvcache(
+                manager,
+                "session",
+                np.array(src_pages, dtype=np.int32),
+                [t.data_ptr() for t in dst],
+                np.array(dst_pages, dtype=np.int32),
+                executor=None,
+                dst_num_draft_entries=num_dst_draft,
+            )
+        for src_addr, dst_addr, length in manager.blocks:
+            ctypes.memmove(dst_addr, src_addr, length)
+        return ret
+
+    @staticmethod
+    def _buffers(count, pages, *, fill):
+        return [
+            torch.full((pages * TestSwaPipelineToAttentionDpDecode.PAGE,), fill(i),
+                       dtype=torch.uint8)
+            for i in range(count)
+        ]
+
+    def test_stage_start_is_the_full_attention_offset(self):
+        self.assertEqual(
+            [_muse_stage_offset(s) for s in _MUSE_STAGE_STARTS], [0, 4, 8, 12]
+        )
+
+    def test_global_stage_start_is_refused_not_sliced_short(self):
+        for start in _MUSE_STAGE_STARTS[1:]:
+            with self.subTest(start=start):
+                manager = self._manager(start=start)
+                src = self._buffers(8, 2, fill=lambda i: i + 1)
+                dst = self._buffers(32, 2, fill=lambda i: 0)
+                ret = self._send(manager, src, dst, src_pages=[0, 1], dst_pages=[0, 1])
+                self.assertNotEqual(ret, 0)
+                self.assertEqual(manager.blocks, [])
+
+    def test_each_stage_lands_on_its_decode_layers(self):
+        src_pages, dst_pages = [0, 1, 2], [3, 0, 2]
+        dst = self._buffers(32, 4, fill=lambda i: 0)
+        for stage, start in enumerate(_MUSE_STAGE_STARTS):
+            manager = self._manager(start=_muse_stage_offset(start))
+            src = self._buffers(8, 3, fill=lambda i, s=stage: 16 * s + i + 1)
+            ret = self._send(
+                manager, src, dst, src_pages=src_pages, dst_pages=dst_pages
+            )
+            self.assertEqual(ret, 0)
+        page = lambda t, p: t[p * self.PAGE : (p + 1) * self.PAGE]
+        for entry, buf in enumerate(dst):
+            kind, layer = divmod(entry, 16)
+            stage, i = divmod(layer, 4)
+            marker = 16 * stage + 4 * kind + i + 1
+            for dp in dst_pages:
+                self.assertTrue(bool((page(buf, dp) == marker).all()), (entry, dp))
+            self.assertTrue(bool((page(buf, 1) == 0).all()), entry)
+
+    def test_draft_entries_pair_by_registered_count(self):
+        # Last stage with 2 draft entries; the decode peer registers 2 too.
+        manager = self._manager(start=_muse_stage_offset(48), num_src_draft=2)
+        src = self._buffers(10, 1, fill=lambda i: i + 1)
+        dst = self._buffers(34, 1, fill=lambda i: 0)
+        ret = self._send(
+            manager, src, dst, src_pages=[0], dst_pages=[0], num_dst_draft=2
+        )
+        self.assertEqual(ret, 0)
+        got = {j: int(dst[j][0]) for j in range(34) if int(dst[j][0])}
+        self.assertEqual(
+            got,
+            {12: 1, 13: 2, 14: 3, 15: 4, 28: 5, 29: 6, 30: 7, 31: 8, 32: 9, 33: 10},
+        )
+        # A peer registering no draft entries refuses this stage's draft.
+        manager = self._manager(start=_muse_stage_offset(48), num_src_draft=2)
+        ret = self._send(
+            manager,
+            src,
+            self._buffers(32, 1, fill=lambda i: 0),
+            src_pages=[0],
+            dst_pages=[0],
+            num_dst_draft=0,
+        )
+        self.assertNotEqual(ret, 0)
+        self.assertEqual(manager.blocks, [])
 
 
 if __name__ == "__main__":
