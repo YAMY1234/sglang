@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    DSAFp8RopeRecordTokenToKVPool,
     DSATRTRowNVFP4TokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
@@ -2261,7 +2262,16 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
-        if dsa_trtrow_d.enabled():
+        if dsa_trtrow_d.d576_enabled():
+            unsupported = dsa_trtrow_d.d576_unsupported_modes(self.kv_cache_dtype_str)
+            if unsupported:
+                raise NotImplementedError(
+                    f"{dsa_trtrow_d.D576_REFUSAL} PD decode with "
+                    "SGLANG_DSA_D_NVFP4_TRTROW=1; unsupported here: "
+                    + ", ".join(unsupported)
+                )
+            PoolCls = DSAFp8RopeRecordTokenToKVPool
+        elif dsa_trtrow_d.enabled():
             unsupported = dsa_trtrow_d.unsupported_modes(self.kv_cache_dtype_str)
             if unsupported:
                 raise ValueError(

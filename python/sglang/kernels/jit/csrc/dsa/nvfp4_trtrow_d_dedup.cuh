@@ -82,149 +82,151 @@ __device__ __forceinline__ bool valid_pick(int32_t v, int32_t seq_len, int64_t m
   return v >= 0 && v < seq_len && static_cast<int64_t>(v) < max_seq_len;
 }
 
-constexpr int32_t kUnionMaxRows = 64;   // rows_per_req bound (per-row seq_lens staged in smem)
-constexpr int32_t kUlistBatch = 8;      // req_to_token loads issued back to back per thread before their stores
+constexpr int32_t kUnionMaxRows = 64;  // rows_per_req bound (per-row seq_lens staged in smem)
+#ifndef SGL_TRTROW_UCHUNK
+#define SGL_TRTROW_UCHUNK 32768
+#endif
+constexpr int32_t kUChunk = SGL_TRTROW_UCHUNK;  // logical positions per union CTA
+constexpr int32_t kUWords = kUChunk / 32;
+static_assert(kUWords <= kUnionThreads, "one mask word per thread");
 
-// kRows / kChunks > 0: rows_per_req == kRows and topk == kChunks * 1024; each thread holds its kRows * kChunks picks
-// (k = threadIdx.x + 1024 * c) in registers for both the bitmap and the remap pass. kRows == 0: any shape, picks
-// re-read for the remap pass.
+// One CTA per (request, kUChunk-position chunk of its context), grid (chunks, num_reqs). The chunks partition the positions, so a
+// distinct pick belongs to exactly one CTA and no CTA needs another's result: each CTA counts its distinct valid picks, reserves
+// that many scratch rows with one atomicAdd on counters[parity], and writes its ulist entries (ascending logical order within the
+// chunk) and the remap of the picks that fall in the chunk (chunk 0 also writes -1 for invalid picks). Membership is a byte flag
+// per position (plain same-value stores, no atomics), compressed with ballot into mask words and scanned with one cub BlockScan.
+// kRows / kChunks > 0: rows_per_req == kRows and topk == kChunks * 1024; the picks stay in registers (k = tid + 1024 * j).
 template <typename TIdx, int32_t kRows, int32_t kChunks>
 __global__ void __launch_bounds__(kUnionThreads) union_kernel(const DedupParams p) {
-  extern __shared__ uint32_t union_smem[];
-  uint32_t* bits = union_smem;
-  int32_t* pre = reinterpret_cast<int32_t*>(union_smem + p.ctx_words);
-  __shared__ int32_t base;
+  __shared__ __align__(16) uint8_t flags[kUChunk];
+  __shared__ uint32_t mask_w[kUWords];
+  __shared__ int32_t pre_w[kUWords];
   __shared__ int32_t row_len[kUnionMaxRows];
-  __shared__ int32_t n_valid;
+  __shared__ int32_t s_valid;
+  __shared__ int32_t s_base;
   using Scan = cub::BlockScan<int32_t, kUnionThreads>;
   __shared__ typename Scan::TempStorage scan_tmp;
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
+  const int32_t tid = threadIdx.x;
+  const int32_t c = blockIdx.x;
+  const int64_t req = blockIdx.y;
+  if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
     p.counters[1 - p.parity] = 0;
     if (p.stats != nullptr) atomicAdd(p.stats + 2, 1ull);
   }
-  const int64_t req = blockIdx.x;
   if (req >= p.num_reqs) return;  // an empty batch still launches one CTA so the parity protocol advances
-
   constexpr bool kFixed = kRows > 0;
   constexpr int32_t kPicks = kFixed ? kRows * kChunks : 1;
   const int32_t rows = kFixed ? kRows : p.rows_per_req;
   const int64_t row0 = req * rows;
-  // Issue every independent global load first: this thread's picks, its row's seq_len, the request's token row.
+  const int32_t cstart = c * kUChunk;
   int32_t v[kPicks];
   if constexpr (kFixed) {
 #pragma unroll
     for (int32_t j = 0; j < kPicks; ++j) {
-      v[j] = p.topk[(row0 + j / kChunks) * p.topk_stride + threadIdx.x + kUnionThreads * (j % kChunks)];
+      v[j] = p.topk[(row0 + j / kChunks) * p.topk_stride + tid + kUnionThreads * (j % kChunks)];
     }
   }
-  if (threadIdx.x < rows) row_len[threadIdx.x] = p.seq_lens[(row0 + threadIdx.x) / p.seq_div];
-  if (threadIdx.x == 0) n_valid = 0;
-  const int32_t* tokens = p.req_to_token + static_cast<int64_t>(static_cast<const TIdx*>(p.req_pool_indices)[req]) * p.req_to_token_stride;
+  if (tid < rows) row_len[tid] = p.seq_lens[(row0 + tid) / p.seq_div];
+  if (tid == 0) s_valid = 0;
   __syncthreads();
-  // Valid picks are < the longest row's KV length: zero / scan only this request's words.
   int32_t req_len = 0;
   for (int32_t r = 0; r < rows; ++r) req_len = max(req_len, row_len[r]);
-  const int64_t req_bound = req_len < p.max_seq_len ? req_len : p.max_seq_len;
-  const int32_t words = static_cast<int32_t>((req_bound + 31) / 32);
+  const int64_t bound = req_len < p.max_seq_len ? req_len : p.max_seq_len;
+  const bool live = cstart < bound;
+  if (!live && c != 0) return;
+  const int32_t limit = live ? static_cast<int32_t>((bound - cstart) < kUChunk ? (bound - cstart) : kUChunk) : 0;
+  const int32_t live_words = (limit + 31) / 32;
 
-  for (int32_t w = threadIdx.x; w < words; w += kUnionThreads) bits[w] = 0;
+  {
+    uint4* f4 = reinterpret_cast<uint4*>(flags);
+    for (int32_t i = tid; i < live_words * 2; i += kUnionThreads) f4[i] = make_uint4(0, 0, 0, 0);
+  }
   __syncthreads();
   int32_t my_valid = 0;
   if constexpr (kFixed) {
 #pragma unroll
     for (int32_t j = 0; j < kPicks; ++j) {
       if (valid_pick(v[j], row_len[j / kChunks], p.max_seq_len)) {
-        atomicOr(&bits[v[j] >> 5], 1u << (v[j] & 31));
         ++my_valid;
+        const uint32_t off = static_cast<uint32_t>(v[j] - cstart);
+        if (off < static_cast<uint32_t>(kUChunk)) flags[off] = 1;
       }
     }
   } else {
     for (int32_t r = 0; r < rows; ++r) {
       const int32_t* picks = p.topk + (row0 + r) * p.topk_stride;
-      for (int32_t k = threadIdx.x; k < p.topk_k; k += kUnionThreads) {
+      for (int32_t k = tid; k < p.topk_k; k += kUnionThreads) {
         const int32_t x = picks[k];
         if (valid_pick(x, row_len[r], p.max_seq_len)) {
-          atomicOr(&bits[x >> 5], 1u << (x & 31));
           ++my_valid;
+          const uint32_t off = static_cast<uint32_t>(x - cstart);
+          if (off < static_cast<uint32_t>(kUChunk)) flags[off] = 1;
         }
       }
     }
   }
-  if (p.stats != nullptr) {
+  if (p.stats != nullptr && c == 0) {
     my_valid = __reduce_add_sync(0xFFFFFFFFu, my_valid);
-    if (threadIdx.x % 32 == 0 && my_valid) atomicAdd(&n_valid, my_valid);
+    if (tid % 32 == 0 && my_valid) atomicAdd(&s_valid, my_valid);
   }
   __syncthreads();
 
-  // Contiguous word ranges per thread (as gk4); the word-4g prefix is stored by whichever thread scans word 4g.
-  const int32_t per = (words + kUnionThreads - 1) / kUnionThreads;
-  const int32_t w0 = threadIdx.x * per;
-  const int32_t w1 = min(w0 + per, words);
-  int32_t local = 0;
-  for (int32_t w = w0; w < w1; ++w) local += __popc(bits[w]);
-  int32_t excl;
-  int32_t total;
-  Scan(scan_tmp).ExclusiveSum(local, excl, total);
-  if (threadIdx.x == 0) {
-    base = atomicAdd(&p.counters[p.parity], total);
+  // mask words: warp w builds words 32w .. 32w+31 (lane i keeps word 32w+i); then the exclusive scan of their popcounts.
+  const int32_t warp = tid / 32, lane = tid % 32;
+  uint32_t mw = 0;
+#pragma unroll
+  for (int32_t i = 0; i < 32; ++i) {
+    const int32_t w = warp * 32 + i;
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, w < live_words && flags[w * 32 + lane] != 0);
+    if (lane == i) mw = m;
+  }
+  int32_t excl = 0, total = 0;
+  Scan(scan_tmp).ExclusiveSum(static_cast<int32_t>(__popc(mw)), excl, total);
+  if (tid == 0) {
+    s_base = total > 0 ? atomicAdd(&p.counters[p.parity], total) : 0;
     if (p.stats != nullptr) {
       atomicAdd(p.stats + 0, static_cast<unsigned long long>(total));
-      atomicAdd(p.stats + 1, static_cast<unsigned long long>(n_valid));
-      atomicAdd(p.stats + 3, 1ull);
+      if (c == 0) {
+        atomicAdd(p.stats + 1, static_cast<unsigned long long>(s_valid));
+        atomicAdd(p.stats + 3, 1ull);
+      }
     }
   }
-  for (int32_t w = w0, acc = excl; w < w1; ++w) {
-    if (w % kPrefixGroup == 0) pre[w / kPrefixGroup] = acc;
-    acc += __popc(bits[w]);
+  if (tid < kUWords) {
+    mask_w[tid] = mw;
+    pre_w[tid] = excl;
   }
   __syncthreads();
-  const int32_t b0 = base;
+  const int32_t b0 = s_base;
 
-  // ulist: physical slots in ascending logical order, kUlistBatch token loads in flight before their stores.
-  {
-    int32_t w = w0;
-    uint32_t word = w0 < w1 ? bits[w0] : 0u;
-    int32_t r = b0 + excl;
-    while (true) {
-      int32_t pos[kUlistBatch];
-#pragma unroll
-      for (int32_t i = 0; i < kUlistBatch; ++i) {
-        while (word == 0u && w + 1 < w1) word = bits[++w];
-        pos[i] = word ? w * 32 + __ffs(word) - 1 : -1;
-        word &= word - 1u;
-      }
-      if (pos[0] < 0) break;
-      int32_t tok[kUlistBatch];
-#pragma unroll
-      for (int32_t i = 0; i < kUlistBatch; ++i) tok[i] = pos[i] >= 0 ? tokens[pos[i]] : 0;
-#pragma unroll
-      for (int32_t i = 0; i < kUlistBatch; ++i) {
-        if (pos[i] >= 0) p.ulist[r + i] = tok[i];
-      }
-      r += kUlistBatch;
+  const int32_t* tokens = p.req_to_token + static_cast<int64_t>(static_cast<const TIdx*>(p.req_pool_indices)[req]) * p.req_to_token_stride;
+  for (int32_t pos = tid; pos < limit; pos += kUnionThreads) {
+    if (flags[pos]) {
+      const int32_t w = pos >> 5;
+      p.ulist[b0 + pre_w[w] + __popc(mask_w[w] & ((1u << (pos & 31)) - 1u))] = tokens[cstart + pos];
     }
   }
-
-  const auto remap_of = [&](int32_t x, int32_t len) {
-    int32_t out = -1;
+  const auto remap_of = [&](int32_t x, int32_t len, int32_t* dst) {
     if (valid_pick(x, len, p.max_seq_len)) {
-      const int32_t w = x >> 5;
-      out = b0 + pre[w / kPrefixGroup] + __popc(bits[w] & ((1u << (x & 31)) - 1u));
-      for (int32_t u = w - w % kPrefixGroup; u < w; ++u) out += __popc(bits[u]);
+      const uint32_t off = static_cast<uint32_t>(x - cstart);
+      if (off < static_cast<uint32_t>(kUChunk)) {
+        const int32_t w = static_cast<int32_t>(off >> 5);
+        *dst = b0 + pre_w[w] + __popc(mask_w[w] & ((1u << (off & 31)) - 1u));
+      }
+    } else if (c == 0) {
+      *dst = -1;
     }
-    return out;
   };
   if constexpr (kFixed) {
 #pragma unroll
     for (int32_t j = 0; j < kPicks; ++j) {
-      p.remap[(row0 + j / kChunks) * p.remap_stride + threadIdx.x + kUnionThreads * (j % kChunks)] =
-          remap_of(v[j], row_len[j / kChunks]);
+      remap_of(v[j], row_len[j / kChunks], p.remap + (row0 + j / kChunks) * p.remap_stride + tid + kUnionThreads * (j % kChunks));
     }
   } else {
     for (int32_t r = 0; r < rows; ++r) {
       const int32_t* picks = p.topk + (row0 + r) * p.topk_stride;
       int32_t* out_row = p.remap + (row0 + r) * p.remap_stride;
-      for (int32_t k = threadIdx.x; k < p.topk_k; k += kUnionThreads) out_row[k] = remap_of(picks[k], row_len[r]);
+      for (int32_t k = tid; k < p.topk_k; k += kUnionThreads) remap_of(picks[k], row_len[r], out_row + k);
     }
   }
 }
@@ -376,7 +378,8 @@ struct DedupGatherKernel {
       int64_t parity,
       int64_t page_size,
       int64_t page_stride_bytes,
-      tvm::ffi::Optional<tvm::ffi::TensorView> stats) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> stats,
+      int64_t mode) {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto K = SymbolicSize{"topk"};
@@ -428,7 +431,7 @@ struct DedupGatherKernel {
     RuntimeCheck(rows_per_req * k <= INT32_MAX && need <= INT32_MAX, "NVFP4 MLA dedup gather too large");
     if (!dedup && (num_reqs == 0 || k == 0)) return;
 
-    const int64_t ctx_words = (max_seq_len + 31) / 32;
+    const int64_t ctx_words = 0;
     const DedupParams d{
         static_cast<const int32_t*>(topk.data_ptr()),
         topk.stride(0),
@@ -462,22 +465,24 @@ struct DedupGatherKernel {
     const bool idx32 = idx_dtype.is_type<int32_t>();
     const DLDevice dev = device.unwrap();
 
-    if (dedup) {
-      const int64_t smem = ctx_words * 4 + (ctx_words + kPrefixGroup - 1) / kPrefixGroup * 4;
-      RuntimeCheck(smem <= kUnionMaxDynamicSmem, "NVFP4 MLA dedup bitmap exceeds shared memory: max_seq_len ", max_seq_len);
+    // mode 0: union + gather; 1: gather only over the union already in ulist / counters[parity] (same picks, earlier
+    // layer of the shared-indexer group); 2: union only (verify shadow). W == 1 has no union: mode must be 0.
+    RuntimeCheck(mode >= 0 && mode <= 2 && (dedup || mode == 0), "NVFP4 MLA dedup: bad mode ", mode);
+    if (dedup && mode != 1) {
       RuntimeCheck(rows_per_req <= kUnionMaxRows, "NVFP4 MLA dedup: rows_per_req > ", kUnionMaxRows);
-      // Register-resident picks for the verify shapes (W 8, topk 1024 / 2048); anything else takes the generic form.
-      const bool w8 = rows_per_req == 8 && (k == 1024 || k == 2048);
-      const auto union_ptr = !w8 ? (idx32 ? union_kernel<int32_t, 0, 0> : union_kernel<int64_t, 0, 0>)
-                             : k == 1024 ? (idx32 ? union_kernel<int32_t, 8, 1> : union_kernel<int64_t, 8, 1>)
-                                         : (idx32 ? union_kernel<int32_t, 8, 2> : union_kernel<int64_t, 8, 2>);
-      static std::unordered_map<const void*, int64_t> configured_smem;
-      int64_t& configured = configured_smem[reinterpret_cast<const void*>(union_ptr)];
-      if (smem > configured) {
-        RuntimeDeviceCheck(cudaFuncSetAttribute(union_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-        configured = smem;
-      }
-      LaunchKernel(static_cast<uint32_t>(std::max<int64_t>(num_reqs, 1)), kUnionThreads, dev, static_cast<std::size_t>(smem))(union_ptr, d);
+      // Register-resident picks for the verify shapes (W 6 / 7 / 8, topk 1024 / 2048); anything else takes the generic form.
+      const bool wfix = rows_per_req >= 6 && rows_per_req <= 8 && (k == 1024 || k == 2048);
+#define SGL_UNION_FIXED(W)                                                                                    \
+  (k == 1024 ? (idx32 ? union_kernel<int32_t, W, 1> : union_kernel<int64_t, W, 1>)                            \
+             : (idx32 ? union_kernel<int32_t, W, 2> : union_kernel<int64_t, W, 2>))
+      const auto union_ptr = !wfix ? (idx32 ? union_kernel<int32_t, 0, 0> : union_kernel<int64_t, 0, 0>)
+                             : rows_per_req == 8 ? SGL_UNION_FIXED(8)
+                             : rows_per_req == 7 ? SGL_UNION_FIXED(7)
+                                                 : SGL_UNION_FIXED(6);
+#undef SGL_UNION_FIXED
+      const int64_t bound = std::min<int64_t>(max_seq_len, req_to_token.size(1));
+      const dim3 grid(static_cast<uint32_t>((bound + kUChunk - 1) / kUChunk), static_cast<uint32_t>(std::max<int64_t>(num_reqs, 1)));
+      LaunchKernel(grid, kUnionThreads, dev)(union_ptr, d);
     }
 
     static const uint32_t sm_count = runtime::get_sm_count(dev.device_id);
@@ -490,7 +495,7 @@ struct DedupGatherKernel {
     const auto gather_ptr = dedup ? (idx32 ? SGL_TRTROW_GATHER(true, int32_t) : SGL_TRTROW_GATHER(true, int64_t))
                                   : (idx32 ? SGL_TRTROW_GATHER(false, int32_t) : SGL_TRTROW_GATHER(false, int64_t));
 #undef SGL_TRTROW_GATHER
-    LaunchKernel(blocks, kGatherThreads, dev)(gather_ptr, g);
+    if (mode != 2) LaunchKernel(blocks, kGatherThreads, dev)(gather_ptr, g);
   }
 };
 

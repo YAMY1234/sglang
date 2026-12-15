@@ -5083,13 +5083,21 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for kv_cache in self.kv_buffer:
             kv_cache[tgt_loc_flat] = kv_cache[src_loc_flat]
 
+    def _retraction_chunk_rows(self):
+        # Pinned host blocks are rounded up to a power of two: fill one 8 MiB block per chunk.
+        buf = self.kv_buffer[0]
+        row_bytes = buf.element_size()
+        for d in buf.shape[1:]:
+            row_bytes *= d
+        return max(1, (8 << 20) // row_bytes)
+
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         indices = maybe_dcp_kernel_indices(
             indices, self._write_loc_dcp_span, get_parallel().attn_dcp_rank
         )
         current_platform.synchronize()
         kv_cache_cpu = []
-        chunk_size = self.cpu_offloading_chunk_size
+        chunk_size = self._retraction_chunk_rows()
         for layer_id in range(self.layer_num):
             kv_cache_cpu.append([])
             if self.kv_buffer[layer_id].shape[0] == 0:
@@ -5110,7 +5118,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             indices, self._write_loc_dcp_span, get_parallel().attn_dcp_rank
         )
         current_platform.synchronize()
-        chunk_size = self.cpu_offloading_chunk_size
+        chunk_size = self._retraction_chunk_rows()
         for layer_id in range(self.layer_num):
             if self.kv_buffer[layer_id].shape[0] == 0:
                 continue
@@ -5736,6 +5744,99 @@ class DSATokenToKVPool(MLATokenToKVPool):
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         return kv_size_bytes
+
+
+class DSATRTRowNVFP4TokenToKVPool(DSATokenToKVPool):
+    """PD-decode DSA pool (SGLANG_DSA_D_NVFP4_TRTROW=1): each token's 576-wide MLA row
+    (target or MTP draft) is TensorRT-LLM's NVFP4 row from trtrow-core (360 content
+    bytes at a 368 B stride, fixed global scale); the indexer cache keeps its FP8 layout.
+
+    Rows move as opaque bytes (move_kv_cache, retraction copies, PD pages). The DSA
+    backend writes them with the fused RoPE/quant writer and reads them through the
+    per-request dedup gather into compact FP8.
+    """
+
+    def _create_buffers(self):
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360_layout import (
+            GLOBAL_DEQUANT_SCALE,
+            GLOBAL_QUANT_SCALE,
+            HEAD_DIM,
+            row_stride,
+        )
+
+        assert self.kv_lora_rank + self.qk_rope_head_dim == HEAD_DIM
+        self.nvfp4_row_stride = row_stride()
+        self.kv_cache_dim = self.nvfp4_row_stride
+        self.store_dtype = torch.uint8
+        super()._create_buffers()
+        self.kv_global_dequant_scale = torch.full(
+            (1,), GLOBAL_DEQUANT_SCALE, dtype=torch.float32, device=self.device
+        )
+        self.kv_global_quant_scale = torch.full(
+            (1,), GLOBAL_QUANT_SCALE, dtype=torch.float32, device=self.device
+        )
+
+    def set_mla_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import quantize_write
+
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (DSA TRT row)")
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        quantize_write(
+            self.kv_buffer[layer_id - self.start_layer],
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            self.kv_global_quant_scale,
+        )
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """One layer's rows as [slots, row_stride] uint8 and the global dequant scale [1]."""
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        rows = self.kv_buffer[layer_id - self.start_layer]
+        return rows.view(rows.shape[0], self.nvfp4_row_stride), self.kv_global_dequant_scale
+
+
+class DSAFp8RopeRecordTokenToKVPool(DSATRTRowNVFP4TokenToKVPool):
+    """SGLANG_DSA_D576_INPLACE: the TRT-row decode pool with 352-byte nvfp4.fp8rope
+    records (no global scale) instead of 368-byte TRT rows, target and MTP draft alike.
+    The fused D writer fills them and FlashInfer PrimTS reads them in place; the
+    indexer cache is unchanged. Rows still move as opaque bytes."""
+
+    def _create_buffers(self):
+        from sglang.srt.mem_cache.dsa_trtrow_d import FP8ROPE_RECORD_BYTES
+
+        assert self.kv_lora_rank + self.qk_rope_head_dim == 576
+        self.nvfp4_row_stride = FP8ROPE_RECORD_BYTES
+        self.kv_cache_dim = FP8ROPE_RECORD_BYTES
+        self.store_dtype = torch.uint8
+        DSATokenToKVPool._create_buffers(self)
+        # Records carry no global scale; the writer takes this one and ignores it.
+        self.kv_global_dequant_scale = None
+        self.kv_global_quant_scale = torch.ones(1, dtype=torch.float32, device=self.device)
+        logger.info(
+            f"DSA_D576_INPLACE pool rows={self.size + self.page_size} "
+            f"bytes_per_row={FP8ROPE_RECORD_BYTES} layers={self.layer_num}"
+        )
+
+    def _refuse(self, *args, **kwargs):
+        from sglang.srt.mem_cache.dsa_trtrow_d import refuse_d576
+
+        refuse_d576("a raw MLA KV read or combined-row write")
+
+    set_mla_kv_buffer = _refuse
+    set_kv_buffer = _refuse
+    get_mla_kv_buffer = _refuse
 
 
 def move_kv_cache_native(

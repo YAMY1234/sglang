@@ -48,32 +48,39 @@ def _workspace(logits):
     return _workspaces[key]
 
 
-def gvr_decode_topk_logical(logits, cache_lengths):
+def gvr_decode_topk_logical(logits, cache_lengths, next_n=8):
     """GVR's request-local picks [rows, 2048] (-1 padded), without the page map."""
     run_deferred()
     raw = logits.new_empty((logits.shape[0], 2048), dtype=torch.int32)
     gvr.run_varlen(
-        logits, None, cache_lengths, raw, next_n=8, compress_ratio=1,
+        logits, None, cache_lengths, raw, next_n=next_n, compress_ratio=1,
         max_seq_len=logits.shape[1], workspace=_workspace(logits),
     )
+    global _logged
+    if not _logged:
+        _logger.info(
+            "DSA_GVR_DECODE_TOPK_ENQUEUED rows=%s cols=%s next_n=%s k=2048 logical=1",
+            logits.shape[0], logits.shape[1], next_n,
+        )
+        _logged = True
     return raw
 
 
-def gvr_decode_topk(logits, lengths, page_table, cache_lengths):
+def gvr_decode_topk(logits, lengths, page_table, cache_lengths, next_n=8):
     global _logged
     run_deferred()
     rows = logits.shape[0]
     raw = logits.new_empty((rows, 2048), dtype=torch.int32)
     output = torch.empty_like(raw)
     gvr.run_varlen(
-        logits, None, cache_lengths, raw, next_n=8, compress_ratio=1,
+        logits, None, cache_lengths, raw, next_n=next_n, compress_ratio=1,
         max_seq_len=logits.shape[1], workspace=_workspace(logits),
     )
     page_map(raw, page_table, lengths, output, block=256, page=64)
     if not _logged:
         _logger.info(
-            "DSA_GVR_DECODE_TOPK_ENQUEUED rows=%s cols=%s next_n=8 k=2048 page=64",
-            rows, logits.shape[1],
+            "DSA_GVR_DECODE_TOPK_ENQUEUED rows=%s cols=%s next_n=%s k=2048 page=64",
+            rows, logits.shape[1], next_n,
         )
         _logged = True
     return output

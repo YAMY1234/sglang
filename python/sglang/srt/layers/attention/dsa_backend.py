@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -136,10 +137,74 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
 
-if TYPE_CHECKING:
-    from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.speculative.spec_info import SpecInput
+# SGLANG_SPEC_META_SIDE_STREAM=1: the EAGLE worker stages the target-verify and
+# draft-extend replay metadata before the draft graph; their kernels then run on a
+# side stream beside it instead of between graph replays (see SideMetadataStage).
+META_SIDE_STREAM = os.environ.get("SGLANG_SPEC_META_SIDE_STREAM", "0") == "1"
+_meta_side_streams: dict = {}
+
+
+@dataclass
+class SideMetadataStage:
+    """Inputs of one replay-metadata build, final on the main stream at ``event``.
+
+    The build depends only on (seq_lens + seq_lens_offset, req_pool_indices,
+    req_to_token), not on any graph output, so it may run on a side stream as soon
+    as ``event`` completes. Taken by the next ``forward_mode`` metadata build of
+    the backend it was staged on when rows <= bs; padded rows get the graph
+    runners' padding (seq_lens fill value, req_pool slot 0)."""
+
+    event: torch.cuda.Event
+    seq_lens: torch.Tensor
+    req_pool_indices: torch.Tensor
+    seq_lens_offset: int
+    forward_mode: ForwardMode
+
+
+# Side builds so far (and how many of them padded), fallbacks by kind, and which
+# fallback lines were printed (once per process each).
+_side_meta_stats = {
+    "builds": 0,
+    "padded": 0,
+    "fallbacks": {},
+    "first_fallback": False,
+    "late_fallback": False,
+}
+# A fallback after this many side builds is past warmup: logged once more as "late".
+SIDE_META_LATE_AFTER = 100
+
+
+def _meta_side_stream(device) -> torch.cuda.Stream:
+    stream = _meta_side_streams.get(device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _meta_side_streams[device] = stream
+    return stream
+
+
+def note_side_metadata_fallback(kind: str, detail: str = "") -> None:
+    """Count a fallback to the serial build by kind; log the first one, and the
+    first one after SIDE_META_LATE_AFTER side builds (past warmup), once each."""
+    stats = _side_meta_stats
+    stats["fallbacks"][kind] = stats["fallbacks"].get(kind, 0) + 1
+    late = stats["builds"] >= SIDE_META_LATE_AFTER
+    key = "late_fallback" if late else "first_fallback"
+    if stats[key]:
+        return
+    stats[key] = True
+    logger.info(
+        "SPEC_META_SIDE_STREAM fallback%s: %s %s(after %d side builds)",
+        " late" if late else "",
+        kind,
+        f"{detail} " if detail else "",
+        stats["builds"],
+    )
+
+
+def side_metadata_counters() -> str:
+    stats = _side_meta_stats
+    fb = ",".join(f"{k}:{v}" for k, v in sorted(stats["fallbacks"].items())) or "0"
+    return f"side_builds={stats['builds']} side_padded={stats['padded']} side_fallbacks={fb}"
 
 
 def prepare_kv_for_attention(
@@ -671,10 +736,18 @@ class DeepseekSparseAttnBackend(
         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
-        from sglang.srt.mem_cache.memory_pool import DSATRTRowNVFP4TokenToKVPool
+        from sglang.srt.mem_cache.memory_pool import (
+            DSAFp8RopeRecordTokenToKVPool,
+            DSATRTRowNVFP4TokenToKVPool,
+        )
 
         self.d_nvfp4_trtrow = isinstance(
             model_runner.token_to_kv_pool, DSATRTRowNVFP4TokenToKVPool
+        )
+        # SGLANG_DSA_D576_INPLACE: the fused writer fills 352-byte records and PrimTS
+        # reads them in place (no dedup gather, no FP8 scratch).
+        self.d576_inplace = isinstance(
+            model_runner.token_to_kv_pool, DSAFp8RopeRecordTokenToKVPool
         )
         if self.d_nvfp4_trtrow:
             # Attention reads the gathered FP8 scratch at the full MLA width.
@@ -796,6 +869,7 @@ class DeepseekSparseAttnBackend(
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_step_id = speculative_step_id
+        self._side_meta_stage: Optional[SideMetadataStage] = None
         self.use_fused_topk = should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend)
         if envs.SGLANG_DSA_FUSE_TOPK.get() and not self.use_fused_topk:
             print_warning_once(
@@ -1130,7 +1204,7 @@ class DeepseekSparseAttnBackend(
             not envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get()
             or context_lens is None
             or context_lens.dim() != 2
-            or context_lens.shape[1] != 8
+            or context_lens.shape[1] not in (6, 7, 8)
             or self.dsa_shards_index_k
             or self.dsa_index_kpool != 1
         ):
@@ -1282,6 +1356,71 @@ class DeepseekSparseAttnBackend(
             0, max_seqlen_k, page_size, device=page_table.device, dtype=torch.int32
         )
         return page_table[:, strided_indices] // page_size
+
+    def stage_side_metadata(self, stage: Optional[SideMetadataStage]) -> None:
+        self._side_meta_stage = stage
+
+    def _run_staged_metadata(
+        self,
+        stage: SideMetadataStage,
+        *,
+        bs: int,
+        forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+        actual_forward_mode: Optional[ForwardMode],
+    ) -> bool:
+        """This replay's metadata from the staged inputs on the side stream; the
+        main stream waits for it here, before the graph that reads it."""
+        rows = stage.seq_lens.shape[0]
+        kind = None
+        if stage.forward_mode != forward_mode:
+            kind, detail = "mode", f"staged {stage.forward_mode.name} built {forward_mode.name}"
+        elif rows == 0 or rows > bs or stage.req_pool_indices.shape[0] != rows:
+            kind, detail = "rows", f"{forward_mode.name} rows {rows} bs {bs}"
+        elif rows < bs and self.dsa_index_kpool > 1:
+            kind, detail = "padded_kpool", f"{forward_mode.name} rows {rows} bs {bs}"
+        elif torch.cuda.is_current_stream_capturing():
+            kind, detail = "capture", forward_mode.name
+        if kind is not None:
+            note_side_metadata_fallback(kind, detail)
+            return False
+        main = torch.cuda.current_stream()
+        side = _meta_side_stream(stage.seq_lens.device)
+        side.wait_event(stage.event)
+        with torch.cuda.stream(side):
+            seq_lens = stage.seq_lens
+            req_pool_indices = stage.req_pool_indices
+            if stage.seq_lens_offset:
+                seq_lens = seq_lens + stage.seq_lens_offset
+            if rows < bs:
+                # Graph padding as the runners' replay inputs: seq_lens fill value
+                # (kpool 1) and req_pool slot 0 past the live rows.
+                padded = seq_lens.new_full((bs,), self.get_cuda_graph_seq_len_fill_value())
+                padded[:rows] = seq_lens
+                seq_lens = padded
+                padded = req_pool_indices.new_zeros((bs,))
+                padded[:rows] = req_pool_indices
+                req_pool_indices = padded
+            self._apply_cuda_graph_metadata(
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                seq_lens_cpu=None,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                actual_forward_mode=actual_forward_mode,
+            )
+            done = torch.cuda.Event()
+            done.record(side)
+        # Main-stream tensors read on the side stream stay allocated until it is done.
+        stage.seq_lens.record_stream(side)
+        stage.req_pool_indices.record_stream(side)
+        main.wait_event(done)
+        if _side_meta_stats["builds"] == 0:
+            logger.info("SPEC_META_SIDE_STREAM engaged (%s, bs %d)", forward_mode.name, bs)
+        _side_meta_stats["builds"] += 1
+        _side_meta_stats["padded"] += rows < bs
+        return True
 
     def init_forward_metadata_out_graph(
         self,
@@ -1758,7 +1897,7 @@ class DeepseekSparseAttnBackend(
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
-        if self.d_nvfp4_trtrow:
+        if self.d_nvfp4_trtrow and not self.d576_inplace:
             from sglang.srt.mem_cache import dsa_trtrow_d
 
             dsa_trtrow_d.reserve_graph_buffers(
@@ -2090,6 +2229,18 @@ class DeepseekSparseAttnBackend(
                 actual_forward_mode,
             )
             return
+
+        stage = self._side_meta_stage
+        if stage is not None:
+            self._side_meta_stage = None
+            if self._run_staged_metadata(
+                stage,
+                bs=bs,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                actual_forward_mode=actual_forward_mode,
+            ):
+                return
 
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]
 
@@ -2479,6 +2630,11 @@ class DeepseekSparseAttnBackend(
             )
             else "prefill"
         )
+        if self.d576_inplace and phase == "prefill":
+            raise NotImplementedError(
+                "SGLANG_DSA_D576_INPLACE supports only decode, target verify and "
+                f"draft extend v2, got {forward_batch.forward_mode}"
+            )
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
 
@@ -4383,9 +4539,9 @@ class DeepseekSparseAttnBackend(
             # output is zero-filled back to the physical batch below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
-        if self.d_nvfp4_trtrow:
+        if self.d_nvfp4_trtrow and not self.d576_inplace:
             kv_cache, page_table_1 = self._d_nvfp4_dedup_gather(
-                layer, forward_batch, topk_indices
+                layer, forward_batch, topk_indices, shared_topk_indices
             )
         elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
@@ -4432,6 +4588,38 @@ class DeepseekSparseAttnBackend(
             else 1.0
         )
         bmm1_scale = q_scale * k_scale * layer.scaling
+
+        if self.d576_inplace:
+            from sglang.srt.mem_cache import dsa_trtrow_d
+
+            # page_table_1: global token-level slot rows (page size 1), -1 holes.
+            rows, heads, head_dim = q_all.shape
+            # Invalid picks are already -1 holes (picks_to_slots_fused), so the planned constant lengths suffice.
+            wrapper, lengths = dsa_trtrow_d.primts_plan(
+                q_all.device, rows, heads, page_table_1.shape[1], self.qk_rope_head_dim
+            )
+            records, _ = self.token_to_kv_pool.get_nvfp4_mla_buffers(layer.layer_id)
+            out = q_all.new_empty(
+                (rows, 1, heads, self.kv_lora_rank), dtype=torch.bfloat16
+            )
+            wrapper.run(
+                q_all.view(rows, 1, heads, head_dim),
+                records.view(-1, 1, dsa_trtrow_d.FP8ROPE_RECORD_BYTES),
+                page_table_1,
+                lengths,
+                softmax_scale=bmm1_scale,
+                output_scale=1.0,
+                out=out,
+                validate=False,
+            )
+            if dsa_trtrow_d.check_active("read"):
+                dsa_trtrow_d.check_read(
+                    q_all, records, page_table_1, lengths, bmm1_scale, out,
+                    layer.layer_id, forward_batch.forward_mode.name,
+                )
+            if heads != layer.tp_q_head_num:
+                out = out[..., : layer.tp_q_head_num, :].contiguous()
+            return _restore_live_rows(out, row_plan)
 
         batch_size, num_heads, head_dim = q_all.shape
 
@@ -4521,6 +4709,40 @@ class DeepseekSparseAttnBackend(
             (q_rope.shape[0], q_rope.shape[1], self.kv_cache_dim),
             dtype=torch.float8_e4m3fn,
         )
+        if self.d576_inplace:
+            from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_fused2_d import (
+                rope_quantize_write_record,
+            )
+
+            # Same launch shape; K goes into the layer's 352-byte records (no global scale).
+            if dsa_trtrow_d.check_active("read"):
+                dsa_trtrow_d.stash_q(q, q_rope, forward_batch.positions, cos_sin_cache)
+            check = dsa_trtrow_d.check_active("write")
+            debug_pe = (
+                torch.empty((k.shape[0], 32), dtype=torch.int32, device=k.device)
+                if check
+                else None
+            )
+            rope_quantize_write_record(
+                q,
+                q_rope,
+                k,
+                k_rope,
+                cos_sin_cache,
+                forward_batch.positions,
+                forward_batch.out_cache_loc,
+                q_out,
+                kv_rows,
+                self.token_to_kv_pool.kv_global_quant_scale,
+                debug_pe=debug_pe,
+            )
+            if check:
+                dsa_trtrow_d.check_write(
+                    kv_rows, forward_batch.out_cache_loc, k,
+                    debug_pe.view(torch.bfloat16).view(k.shape[0], 64),
+                    layer.layer_id, forward_batch.forward_mode.name,
+                )
+            return q_out
         rope_quantize_write(
             q,
             q_rope,
@@ -4540,12 +4762,15 @@ class DeepseekSparseAttnBackend(
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         topk_indices: torch.Tensor,
+        share_key: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """FP8 rows of each request's unique top-k picks as a paged KV cache, and the
         picks remapped to those rows (the sparse block table)."""
         from sglang.kernels.ops.attention.dsa.nvfp4_trtrow_d import dedup_gather
         from sglang.srt.mem_cache import dsa_trtrow_d
 
+        if self.d576_inplace:
+            dsa_trtrow_d.refuse_d576("the dedup gather")
         kv_rows, global_scale = self.token_to_kv_pool.get_nvfp4_mla_buffers(
             layer.layer_id
         )
@@ -4560,8 +4785,50 @@ class DeepseekSparseAttnBackend(
         if local_layer == 0:
             # Every forward starts both counters at zero; the layers then alternate them.
             counters.zero_()
+            self._d_nvfp4_union = None
+            counts = self.__dict__.get("_d_nvfp4_group_counts")
+            if counts:   # the previous captured forward's unions / reused layers (boot proof of the reuse)
+                for (fmode, rows), (unions, reused) in counts.items():
+                    logger.info("D_NVFP4_UNION_GROUPS mode=%s rows=%d unions=%d reused=%d verify=%d",
+                                fmode, rows, unions, reused, int(dsa_trtrow_d.GROUP_VERIFY))
+                counts.clear()
         # Per-row KV lengths: a verify row never reads past its own causal position.
         seq_lens = self.forward_metadata.dsa_seqlens_expanded
+        rows_per_req = (
+            1
+            if forward_batch.forward_mode.is_decode_or_idle()
+            else self.speculative_num_draft_tokens
+        )
+        mode, parity = 0, local_layer & 1
+        if dsa_trtrow_d.UNION_PER_GROUP and rows_per_req > 1:
+            # Layers of one shared-indexer group get the same top-k object: the union (picks, seq lens,
+            # req_to_token, W) is the same, so only its first layer builds it. Unions alternate parity.
+            last = getattr(self, "_d_nvfp4_union", None)
+            if last is not None and share_key is not None and last[0] is share_key and last[1] == topk_indices.shape:
+                mode, parity = 1, last[2]
+            else:
+                parity = 0 if last is None else 1 - last[2]
+                self._d_nvfp4_union = (share_key, topk_indices.shape, parity)
+            if torch.cuda.is_current_stream_capturing():
+                key = (forward_batch.forward_mode.name.lower(), topk_indices.shape[0])
+                n = self.__dict__.setdefault("_d_nvfp4_group_counts", {}).setdefault(key, [0, 0])
+                n[mode] += 1
+        if mode == 1 and dsa_trtrow_d.GROUP_VERIFY:
+            s_ulist, s_remap, s_counters, vstats = dsa_trtrow_d.shadow(
+                self.device, topk_indices.shape[0], self.dsa_index_topk, self.physical_page_size
+            )
+            s_counters.zero_()
+            dedup_gather(
+                kv_rows, topk_indices, seq_lens, self.req_to_token, forward_batch.req_pool_indices,
+                s_ulist, s_remap, s_counters, scratch, global_scale, rows_per_req,
+                self.req_to_token.shape[1], 0, mode=2,
+            )
+            valid = remap >= 0
+            slot = torch.where(valid, ulist[remap.clamp(min=0).long()], -1)
+            s_slot = torch.where(s_remap >= 0, s_ulist[s_remap.clamp(min=0).long()], -1)
+            vstats[0] += 1
+            vstats[1] += valid.sum()
+            vstats[2] += (slot != s_slot).sum()
         dedup_gather(
             kv_rows,
             topk_indices,
@@ -4573,12 +4840,11 @@ class DeepseekSparseAttnBackend(
             counters,
             scratch,
             global_scale,
-            1
-            if forward_batch.forward_mode.is_decode_or_idle()
-            else self.speculative_num_draft_tokens,
+            rows_per_req,
             self.req_to_token.shape[1],
-            local_layer & 1,
-            stats=stats,
+            parity,
+            stats=stats if mode == 0 else None,
+            mode=mode,
         )
         return (
             scratch.view(-1, self.physical_page_size, self.kv_cache_dim).unsqueeze(1),

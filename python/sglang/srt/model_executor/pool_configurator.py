@@ -431,12 +431,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             if kvc.modelslim_cache_layout is not None:
                 per_layer_bytes = kvc.modelslim_cache_layout.bytes_per_token
             elif dsa_trtrow_d.enabled():
-                from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360_layout import (
-                    row_stride,
-                )
-
-                # DSATRTRowNVFP4TokenToKVPool: one padded TRT NVFP4 row per layer.
-                per_layer_bytes = row_stride()
+                # DSATRTRowNVFP4TokenToKVPool: one padded TRT NVFP4 row per layer
+                # (368 B), or one 352 B record under SGLANG_DSA_D576_INPLACE.
+                per_layer_bytes = dsa_trtrow_d.row_bytes()
             else:
                 per_layer_bytes = (
                     calculate_mla_kv_cache_dim(

@@ -33,7 +33,7 @@ def _module(use_pdl: bool) -> Module:
         raise RuntimeError("The NVFP4 TRT-row D kernels require SM10x")
     args = make_cpp_args(use_pdl)
     return load_jit(
-        "nvfp4_trtrow_d_sm10x",
+        "nvfp4_trtrow_d_ug_wgen_sm10x",   # union v3 + mode + W 6/7/8 fixed instances (new name: never load a stale build)
         *args,
         cuda_files=[
             "dsa/nvfp4_trtrow_d_writer.cuh",
@@ -100,6 +100,15 @@ def rope_quantize_write(
     )
 
 
+def _rows_expand(t: torch.Tensor, rep: int, num_rows: int) -> torch.Tensor:
+    """One entry per top-k row: repeat each entry rep times, then cut or extend (with the last entry) to num_rows.
+    Extended rows only occur for metadata-padded rows, whose picks are all -1."""
+    t = t.repeat_interleave(rep) if rep > 1 else t
+    if t.shape[0] >= num_rows:
+        return t[:num_rows].contiguous()
+    return torch.cat([t, t[-1:].expand(num_rows - t.shape[0])])
+
+
 def dedup_gather(
     kv_rows: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -117,6 +126,7 @@ def dedup_gather(
     page_size: int = 1,
     page_stride_bytes: int | None = None,
     stats: torch.Tensor | None = None,
+    mode: int = 0,
 ) -> None:
     """``topk_indices`` [R, K] int32 LOGICAL positions (R = num_reqs * rows_per_req, a request's rows
     contiguous); ``seq_lens`` int32 KV length per row [R] or per request [num_reqs];
@@ -125,10 +135,20 @@ def dedup_gather(
     ``counters`` [2] int32 starts zeroed; consecutive calls on it must alternate ``parity``.
     ``stats`` (optional int64 [4], device, accumulated in place, graph-safe): [0] += unique rows,
     [1] += valid picks (so f = [0] / [1]), [2] += union launches, [3] += requests; W == 1 adds valid
-    pairs to [0] and [1] only."""
+    pairs to [0] and [1] only. ``mode`` 0: union + gather; 1: gather only over the union already in ``ulist`` /
+    ``counters[parity]`` (same picks as that union); 2: union only."""
     rows = _rows_2d(kv_rows)
     if page_stride_bytes is None:
         page_stride_bytes = page_size * rows.stride(0)
+    num_rows = topk_indices.shape[0]
+    if num_rows != req_pool_indices.shape[0] * rows_per_req:
+        # Eager decode under DP (verify rpr > 1 and draft decode rpr 1): the top-k rows are trimmed to the live rows while
+        # req_pool_indices keeps the padded batch. Gather per row instead (no dedup): same picks, same FP8 rows.
+        req_pool_indices = _rows_expand(req_pool_indices, rows_per_req, num_rows)
+        if seq_lens.shape[0] != num_rows:
+            per_req = seq_lens.shape[0] * rows_per_req >= num_rows and seq_lens.shape[0] < num_rows
+            seq_lens = _rows_expand(seq_lens, rows_per_req if per_req else 1, num_rows)
+        rows_per_req, mode, parity, stats = 1, 0, parity, None
     _module(is_arch_support_pdl()).dedup_gather(
         rows,
         topk_indices,
@@ -146,4 +166,5 @@ def dedup_gather(
         page_size,
         page_stride_bytes,
         stats,
+        mode,
     )

@@ -1378,6 +1378,15 @@ class Envs:
     # End the SM107 inference kernel with one NVLink barrier instead of two
     # (FlashInfer 0.7.3); outputs are unchanged. Every EP rank must set the same value.
     SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_SINGLE_TAIL_BARRIER = EnvBool(False)
+    # SM107 inference kernel (FlashInfer 0.7.3), intermediate 2048: FC2 waits per K tile for the FC1
+    # tiles that write it, not for the whole token block. Bitwise equal. All EP ranks alike.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT = EnvBool(False)
+    # With FC1_KBLOCK_WAIT: read each slot's K-tile counters with one acquire v8 load instead of relaxed
+    # loads plus a GPU fence (D3b). Bitwise equal. All EP ranks alike.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT_ACQUIRE_V8 = EnvBool(False)
+    # MegaMoE epilogue: release PDL dependents right after griddepcontrol.wait (norm
+    # weight loaded before the wait) instead of after the stores. Arithmetic unchanged.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_EPILOGUE_EARLY_PDL = EnvBool(False)
     # On that SM107 inference kernel (FlashInfer 0.7.3), send each route's dispatch
     # metadata as a tagged word without a trailing fence or ready counter, and pull
     # each row as its word lands. Bitwise equal; every EP rank must set the same value.
@@ -1510,6 +1519,8 @@ class Envs:
     # attention TP 1, measured on SM107) to split-K kernels; (M, N, K) in the SM107
     # tuned-tactic table keep that route. Needs --bf16-gemm-backend cutedsl.
     SGLANG_ENABLE_BF16_SPLITK_GEMM_HEURISTIC = EnvBool(False)
+    # With the heuristic on: also route o_proj and dense MLP down at M 129..176 to TGV (64,192,5) split-K 2.
+    SGLANG_BF16_SPLITK_GEMM_WIDE_M = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1679,6 +1690,8 @@ class Envs:
     # RMSNorms, which also sums fused_qkv_a's split-K partials when it splits K.
     # Same math in another reduction order, so default off.
     SGLANG_OPT_FUSED_MLA_QKV_A_NORM = EnvBool(False)
+    # o_proj TGV split-K partial sum fused into the post-attention fused add-RMSNorm
+    SGLANG_OPT_SPLITK_SUM_ADD_RMSNORM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -2263,6 +2276,15 @@ class Envs:
     # PD decode: store target/draft MLA KV as TensorRT-LLM's NVFP4 row (368 B stride, indexer
     # stays FP8); attention reads it through a per-request dedup gather into FP8 scratch.
     SGLANG_DSA_D_NVFP4_TRTROW = EnvBool(False)
+    # PD decode with SGLANG_DSA_D_NVFP4_TRTROW=1 only: store 352-byte nvfp4.fp8rope MLA records
+    # (target and MTP draft) and run sparse decode attention with FlashInfer PrimTS on them in
+    # place, instead of the dedup gather into FP8 scratch + trtllm-gen.
+    SGLANG_DSA_D576_INPLACE = EnvBool(False)
+    # PD prefill only (read on P): the MLA pool stores 352 B nvfp4.fp8rope records and sends them
+    # unconverted. A SGLANG_DSA_D576_INPLACE decode accepts such a P without any D-side flag.
+    SGLANG_DSA_P_RECORDS = EnvBool(False)
+    # Module providing PrimTS mla_decode for SGLANG_DSA_D576_INPLACE.
+    SGLANG_DSA_D576_PRIMTS_MODULE = EnvStr("flashinfer.attention.prims_ts.mla_decode")
     # Experimental decode-shaped eight-query paged selector.
     SGLANG_DSA_DECODE_GVR_TOPK = EnvBool(False)
     # Bound the per-replay DSA metadata kernels (decode, target verify, draft

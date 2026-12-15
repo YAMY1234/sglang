@@ -1610,9 +1610,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     ),
                 )
             if use_cap8:
+                if not getattr(self, "_cap8_logged", False):
+                    self._cap8_logged = True
+                    logger.info("DSA cap8 logits engaged: next_n=%d", next_n)
                 logits = cutedsl_paged_mqa_logits_cap8(
                     q_fp8, kv_cache_fp8, weights, cap8_lengths, block_tables,
-                    cap8_schedule, max_seq_len, B=B,
+                    cap8_schedule, max_seq_len, B=B, next_n=next_n,
                 )
             else:
                 logits = deepgemm_paged_mqa_logits_native(

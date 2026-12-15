@@ -41,6 +41,16 @@ from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+
+def _route_sm_budget():
+    """route()'s SM budget (host _sm_budget), for the launch-computed big flag."""
+    try:
+        from . import gvr_topk_decode_self_sampling_host as _host  # in-tree
+    except ImportError:  # standalone dir
+        import gvr_topk_decode_self_sampling_host as _host
+    return _host._sm_budget()
+
+
 # `C.` references throughout resolve against this module itself.
 C = sys.modules[__name__]
 
@@ -4997,7 +5007,7 @@ class GvrClusKernel:
                 if x6 - ri * ri > ri:
                     r6 = ri + cutlass.Int32(1)
                 # aim_base: R = CS > 1 always for this family; bigf is the
-                # launch-computed occupancy flag (num_rows * CS <= 148).
+                # launch-computed occupancy flag (num_rows * CS <= SM budget, route()'s big).
                 aim = k << cutlass.Int32(1)
                 if bigf == cutlass.Int32(0):
                     if k >= cutlass.Int32(1024):
@@ -5889,7 +5899,7 @@ class GvrClusKernel:
         # of (rows, CS) so it is launch-computed, not an ABI scalar.
         b = out.shape[0]
         bigf = cutlass.Int32(0)
-        if b * cutlass.Int32(self.cs) <= cutlass.Int32(148):
+        if b * cutlass.Int32(self.cs) <= cutlass.Int32(_route_sm_budget()):
             bigf = cutlass.Int32(1)
         self.kern(
             logits, pre_idx, kv_lens, out, n, npad, k, SCAP, CMP, SMP, TGT, Q, SS2, TGT2, bigf

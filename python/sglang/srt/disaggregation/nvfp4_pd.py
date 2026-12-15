@@ -13,6 +13,18 @@ CAPABILITY = "dsa_nvfp4_to_fp8_unit_v1"
 # Both ends store TensorRT-LLM NVFP4 rows at a 368-byte stride: pages move as plain bytes.
 TRTROW_CAPABILITY = "dsa_nvfp4_trtrow368_v1"
 TRTROW_ROW = 368
+# SGLANG_DSA_D576_INPLACE decode: 352-byte nvfp4.fp8rope records; a TRTROW_CAPABILITY prefill
+# converts its rows at send time (kv_transfer_converter = FP8ROPE_CAPABILITY).
+FP8ROPE_CAPABILITY = "dsa_nvfp4_fp8rope352_v1"
+FP8ROPE_ROW = 352
+# Converter marker of a SGLANG_DSA_P_RECORDS prefill, whose own pool holds FP8ROPE records
+# (kv_row_capability = FP8ROPE_CAPABILITY): pages arrive as plain bytes, no conversion.
+FP8ROPE_NATIVE_CAPABILITY = "dsa_nvfp4_fp8rope352_native_v1"
+# Prefill (kv_row_capability, kv_transfer_converter) pairs an FP8ROPE_CAPABILITY decode accepts.
+FP8ROPE_PREFILL_PAIRS = {
+    (TRTROW_CAPABILITY, FP8ROPE_CAPABILITY): "psend",
+    (FP8ROPE_CAPABILITY, FP8ROPE_NATIVE_CAPABILITY): "native",
+}
 # Poisoned transfer handles can outlive their manager during a role switch.
 # Keep allocation/pool ownership until process exit; never recycle these buffers.
 _QUARANTINED_SENDERS = []
@@ -76,10 +88,42 @@ def _pool_entries(target, draft, total_layers, pointers, *, nvfp4):
 
 
 def trtrow368_capability(target, draft):
-    """TRTROW_CAPABILITY when the target and draft pools hold 368-byte TRT rows."""
+    """TRTROW_CAPABILITY when the target and draft pools hold 368-byte TRT rows;
+    FP8ROPE_CAPABILITY when both are SGLANG_DSA_D576_INPLACE record pools."""
+    from sglang.srt.mem_cache.memory_pool import DSAFp8RopeRecordTokenToKVPool
+
     pools = [pool for pool in (target, draft) if pool is not None]
     if all(pool.kv_cache_dim == TRTROW_ROW for pool in pools):
         return TRTROW_CAPABILITY
+    if all(
+        isinstance(pool, DSAFp8RopeRecordTokenToKVPool)
+        and pool.kv_cache_dim == FP8ROPE_ROW
+        for pool in pools
+    ):
+        return FP8ROPE_CAPABILITY
+    return None
+
+
+def decode_peer_refusal(decode_capability, prefill_capability, prefill_converter):
+    """None when a decode with ``decode_capability`` may take this prefill's KV pages, else why not.
+
+    An FP8ROPE_CAPABILITY (SGLANG_DSA_D576_INPLACE) decode takes a TRT-row prefill with the
+    FP8ROPE converter (PSEND) or a records prefill (SGLANG_DSA_P_RECORDS); nothing else."""
+    if decode_capability == FP8ROPE_CAPABILITY:
+        if (prefill_capability, prefill_converter) in FP8ROPE_PREFILL_PAIRS:
+            return None
+        return (
+            f"KV row capability mismatch: decode stores {decode_capability} records and needs "
+            f"a prefill with {TRTROW_CAPABILITY} rows + the {FP8ROPE_CAPABILITY} converter "
+            f"(P SGLANG_DSA_D576_PSEND=1) or {FP8ROPE_CAPABILITY} records + "
+            f"{FP8ROPE_NATIVE_CAPABILITY} (P SGLANG_DSA_P_RECORDS=1), but prefill advertises "
+            f"{prefill_capability} / {prefill_converter}."
+        )
+    if decode_capability is not None and prefill_capability != decode_capability:
+        return (
+            f"KV row capability mismatch: decode stores {decode_capability} "
+            f"rows, but prefill advertises {prefill_capability}."
+        )
     return None
 
 
@@ -208,6 +252,17 @@ def bind_destination(args, target, draft, total_layers, models):
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
     args.kv_row_capability = trtrow368_capability(target, draft)
+    if args.kv_row_capability == FP8ROPE_CAPABILITY:
+        item_len = FP8ROPE_ROW * PAGE_SIZE
+        if any(length != item_len for length in args.kv_item_lens):
+            raise ValueError(
+                f"{FP8ROPE_CAPABILITY} destination needs {item_len}-byte KV pages, "
+                f"got {sorted(set(args.kv_item_lens))}"
+            )
+        logger.info(
+            "DSA_D576_INPLACE capability %s item_len=%d", FP8ROPE_CAPABILITY, item_len
+        )
+        return
     if args.kv_row_capability is not None:
         logger.info("TRT-row PD decode destination: %s", args.kv_row_capability)
         return

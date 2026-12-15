@@ -20,7 +20,10 @@ logger = logging.getLogger(__name__)
 # late-binding experiment); off unless set, so P logs nothing new by default.
 _LOG_P_KV_WAIT = os.environ.get("SGLANG_DISAGG_LATE_BINDING_P_LOG", "0") == "1"
 
-BootstrapNotification = tuple[tuple[str, int], bool] | None
+# (endpoint, failed), or (endpoint, False, gen) for recompute readiness.
+BootstrapNotification = (
+    tuple[tuple[str, int], bool] | tuple[tuple[str, int], bool, int] | None
+)
 
 
 @dataclass
@@ -37,6 +40,8 @@ class BootstrapRoom:
     # Decode's registration of the room's next request, which arrived while
     # this one was concluded but not released.
     next_endpoint: tuple[str, int] | None = None
+    # Recompute generation; separate from a late-binding endpoint handoff.
+    gen = 0
     # Late binding: decode endpoints this request was moved away from (REBIND).
     # Their late BOOTSTRAP/ABORT/metadata must not touch the room.
     stale_endpoints: set = field(default_factory=set)
@@ -79,6 +84,8 @@ class DeferredBootstrap:
                 # that stage's Success; so none can trail the room's Success
                 # and accidentally admit the next transfer using this room.
                 state.ready_notified = True
+                if state.gen:
+                    return state.endpoint, False, state.gen
                 return state.endpoint, False
         return None
 
@@ -230,6 +237,31 @@ class DeferredBootstrap:
             # next request may legitimately register from the old endpoint.
             state.stale_endpoints.clear()
             return True
+
+    def rebind_for_recompute(
+        self, room: int, owner: object, gen: int
+    ) -> tuple[bool, tuple[str, int] | None]:
+        """Take the room's readiness back for a recompute of the same request
+        (gen: the how-many-th time): the next ``complete`` notifies decode
+        again, with gen. Returns whether the room took it, and decode's
+        endpoint if it registered (to tell it the room is not ready). A failed
+        room refuses. A concluded one (this stage sent KV that another stage's
+        void made useless; decode holds no Success for the room) is reopened."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is not owner or state.failed:
+                return False, None
+            state.concluded = False
+            state.ready = False
+            state.ready_notified = False
+            state.gen = gen
+            return True, state.endpoint
+
+    def cancelled(self, room: int) -> bool:
+        """Whether decode aborted the room or it failed."""
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.failed
 
     def awaits_release(self, room: int) -> bool:
         """Whether the room's previous request succeeded but is not released;

@@ -54,6 +54,23 @@ import torch
 
 _dev_mod = None
 _GVR_SPLIT4 = os.environ.get("TRTLLM_GVR_SPLIT4", "0") == "1"
+# Opt-in: size the dispatch for the device's SMs instead of GB300's 148, and
+# run the balanced split as TRT's mid-batch DEP decode does.
+_GVR_SM_FROM_DEVICE = os.environ.get("SGLANG_GVR_SM_BUDGET_FROM_DEVICE", "0") == "1"
+_GVR_BALANCED_SPLIT = os.environ.get("SGLANG_GVR_BALANCED_SPLIT", "0") == "1"
+_SM_BUDGET = None
+
+
+def _sm_budget():
+    """SM budget of the dispatch: 148 (GB300) unless SGLANG_GVR_SM_BUDGET_FROM_DEVICE=1."""
+    global _SM_BUDGET
+    if _SM_BUDGET is None:
+        _SM_BUDGET = (
+            torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            if _GVR_SM_FROM_DEVICE
+            else 148
+        )
+    return _SM_BUDGET
 
 
 def _device():
@@ -113,13 +130,14 @@ def route(b: int, n: int, npad: int, k: int) -> dict[str, object]:
     """Mirror of the CUDA gvr_topk_launch dispatch. Pure. See module doc."""
     if b < 1:
         raise RuntimeError(f"route requires b >= 1, got {b}")
-    wide = b <= 148
+    sm = _sm_budget()
+    wide = b <= sm
 
     # ======================= register-resident block ========================
     n4 = n >> 2
     CMP = n if n < 2560 else 2560
-    QC = 1024 if b > 148 else QUADC
-    CURE = not (n < 2 * k and b > 148)
+    QC = 1024 if b > sm else QUADC
+    CURE = not (n < 2 * k and b > sm)
     DEGE = (n <= 3 * k) or (n <= 4 * k + 64)
     if DEGE and CMP < n:
         CMP = n
@@ -186,7 +204,7 @@ def route(b: int, n: int, npad: int, k: int) -> dict[str, object]:
 
     # ---- clustered register-resident path ----
     if n4 > 4096 and n4 <= 8 * BLKC * 4 and k <= BLKC:
-        av = 148 // (b if b > 0 else 1)  # truncating
+        av = sm // (b if b > 0 else 1)  # truncating
         amax = 1
         while (amax << 1) <= av and amax < 8:
             amax <<= 1
@@ -224,7 +242,7 @@ def route(b: int, n: int, npad: int, k: int) -> dict[str, object]:
     # ====================== streaming / collect path ========================
     R = 1
     if b <= 32:
-        r1 = 148 // b
+        r1 = sm // b
         if r1 < 1:
             r1 = 1
         r2 = ((n >> 2) + 1023) // 1024
@@ -248,7 +266,7 @@ def route(b: int, n: int, npad: int, k: int) -> dict[str, object]:
         R = p2
         useclus = True
 
-    big = b * R <= 148
+    big = b * R <= sm
     SCAP = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
     CMP = (4096 if k > 1024 else 2048) if big else 1024
 
@@ -487,7 +505,7 @@ def route_dynamic(static: dict[str, object], n: int) -> tuple[dict[str, object],
     else:
         R = static["rt"]["R"]
         scap = static["rt"]["SCAP_"]
-    big = b * R <= 148
+    big = b * R <= _sm_budget()
     aim = (
         ((4 * k if k >= 1024 else 2 * k) if R == 1 else 2 * k)
         if big
@@ -565,7 +583,7 @@ def route_streaming(
         raise RuntimeError(f"route_streaming requires b >= 1, got {b}")
     R = 1
     if b <= 32:
-        r1 = max(148 // b, 1)
+        r1 = max(_sm_budget() // b, 1)
         if sm_budget is not None:
             r1 = max(min(r1, sm_budget // b), 1)
         r2 = max(((n >> 2) + 1023) // 1024, 1)
@@ -584,7 +602,7 @@ def route_streaming(
             p2 = 4
         R = p2
         useclus = True
-    big = split_rows or b * R <= 148
+    big = split_rows or b * R <= _sm_budget()
     scap = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
     cmp_ = (4096 if k > 1024 else 2048) if big else 1024
     aim = (
@@ -707,8 +725,11 @@ def _mid_batch_dep_decode():
     Set by the model loader before any launch (decode_shape.py of
     tensorrt_llm._torch). On that shape a varlen launch that the dispatch
     gives one gvr_main CTA per row runs the balanced split instead
-    (_balanced_launcher). False where the module runs standalone.
+    (_balanced_launcher). False where the module runs standalone, unless
+    SGLANG_GVR_BALANCED_SPLIT=1.
     """
+    if _GVR_BALANCED_SPLIT:
+        return True
     try:
         from tensorrt_llm._torch.decode_shape import mid_batch_dep_decode_enabled
     except ImportError:  # the module runs standalone too

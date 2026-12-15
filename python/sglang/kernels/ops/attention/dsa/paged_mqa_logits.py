@@ -7,24 +7,27 @@ from collections.abc import Callable
 import torch
 
 
+CAP8_ROWS = (6, 7, 8)  # N = 32 * rows must fit the 256-column single-MMA TMEM accumulator
+
+
 def can_use_cutedsl_cap8(
     q, kv, weights, context_lens, schedule, block_tables, max_seq_len,
     *, B, next_n, q_offset, extend_lens, graph_query_group_size=None,
 ) -> bool:
-    """Only the fixed-eight 32-head FP8 ABI; no tensor-value/host reads."""
+    """The 32-head FP8 ABI with next_n verify rows per request (next_n in CAP8_ROWS); no tensor-value/host reads."""
     return (
-        next_n == 8
+        next_n in CAP8_ROWS
         and 0 < B <= 32
-        and q_offset == B * 8
+        and q_offset == B * next_n
         and (
             (
                 graph_query_group_size is None
                 and len(extend_lens) == B
-                and all(n == 8 for n in extend_lens)
+                and all(n == next_n for n in extend_lens)
             )
             or (
-                graph_query_group_size == 8
-                and len(extend_lens) == B * 8
+                graph_query_group_size == next_n
+                and len(extend_lens) == B * next_n
                 and all(n == 1 for n in extend_lens)
             )
         )
@@ -56,15 +59,15 @@ def can_use_cutedsl_cap8(
 
 
 def cutedsl_paged_mqa_logits_cap8(
-    q, kv, weights, context_lens, block_tables, schedule, max_seq_len, *, B,
+    q, kv, weights, context_lens, block_tables, schedule, max_seq_len, *, B, next_n=8,
 ):
     from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
         CuteDSLPagedMQALogitsRunner,
     )
 
     return CuteDSLPagedMQALogitsRunner.forward(
-        q.view(B, 8, 32, 128), kv, weights, context_lens,
-        block_tables[::8], schedule, max_seq_len,
+        q.view(B, next_n, 32, 128), kv, weights, context_lens,
+        block_tables[::next_n], schedule, max_seq_len,
         num_epi_subtiles=1, pipeline_flags={"max_w_in_reg": 8},
         block_table_strided=True,
     )

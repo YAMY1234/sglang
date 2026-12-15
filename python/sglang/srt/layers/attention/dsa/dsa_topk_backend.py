@@ -5,6 +5,8 @@ import logging
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
+import os
+
 import torch
 
 from sglang.srt.environ import envs
@@ -115,14 +117,17 @@ class DSATopKBackend(Enum):
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
-        if envs.SGLANG_DSA_D_NVFP4_TRTROW.get():
-            # The TRT-row dedup gather maps request-local picks to slots itself.
+        if envs.SGLANG_DSA_D_NVFP4_TRTROW.get() and not envs.SGLANG_DSA_D576_INPLACE.get():
+            # The TRT-row dedup gather maps request-local picks to slots itself; D576 records take the
+            # same fused physical-slot top-k as FP8-D (no gather, no map).
             if row_starts is None and _gvr_decode_eligible(logits, topk, attn_metadata):
                 from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
                     gvr_decode_topk_logical,
                 )
 
-                return gvr_decode_topk_logical(logits, attn_metadata.cache_seqlens_int32)
+                return gvr_decode_topk_logical(
+                    logits, attn_metadata.cache_seqlens_int32, next_n=_GVR_NEXT_N
+                )
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
@@ -404,7 +409,7 @@ def _topk_transform_v2_paged(
         # These physical columns are distinct from each row's live KV length.
         and logits.shape[1] <= 1048576 + 128
         and attn_metadata.cache_seqlens_int32.dim() == 1
-        and num_rows == 8 * attn_metadata.cache_seqlens_int32.shape[0]
+        and num_rows == _GVR_NEXT_N * attn_metadata.cache_seqlens_int32.shape[0]
     ):
         from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
             gvr_decode_topk,
@@ -412,11 +417,16 @@ def _topk_transform_v2_paged(
 
         return gvr_decode_topk(
             logits, lengths, page_table,
-            attn_metadata.cache_seqlens_int32,
+            attn_metadata.cache_seqlens_int32, next_n=_GVR_NEXT_N,
         )
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
     return out
+
+
+# Verify rows per request the GVR decode gate expects (= speculative_num_draft_tokens); default 8 (MTP K7) keeps the
+# stock gate. MTP K5 / K6 runs set it to K + 1 so their verify batches stay on GVR.
+_GVR_NEXT_N = int(os.environ.get("SGLANG_DSA_GVR_NEXT_N", "8"))
 
 
 def _gvr_decode_eligible(logits: torch.Tensor, topk: int, attn_metadata) -> bool:
@@ -431,7 +441,7 @@ def _gvr_decode_eligible(logits: torch.Tensor, topk: int, attn_metadata) -> bool
         and 0 < num_rows <= 256
         and logits.shape[1] <= 1048576 + 128
         and attn_metadata.cache_seqlens_int32.dim() == 1
-        and num_rows == 8 * attn_metadata.cache_seqlens_int32.shape[0]
+        and num_rows == _GVR_NEXT_N * attn_metadata.cache_seqlens_int32.shape[0]
     )
 
 
