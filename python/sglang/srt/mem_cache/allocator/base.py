@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Dict, Hashable, List, Optional, Protocol
 
 import torch
 
+from sglang.srt.environ import envs
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -41,6 +43,23 @@ class MambaFullCacheDonor(Protocol):
         ...
 
 
+class ExternalKVCache(Protocol):
+    """Full-attention pages held at rest outside any request or tree, released
+    synchronously on the scheduler thread; counts are in tokens."""
+
+    def reclaimable_tokens(self, admission: bool = False) -> int:
+        """``admission``: only what ``reclaim(..., admission=True)`` may free."""
+        ...
+
+    def unreclaimable_tokens(self) -> int: ...
+
+    def reclaim(self, num_tokens: int, admission: bool = False) -> int:
+        """Free at least ``num_tokens`` (whole pages) if held; return tokens freed.
+        ``admission``: for a request not yet running, which may wait; the cache
+        then keeps pages an in-flight transfer reads and may free less."""
+        ...
+
+
 class BaseTokenToKVPoolAllocator(abc.ABC):
     # Ids handed out index a virtual space the allocator translates to physical
     # rows (a unified pool's chain), not the pool's rows themselves.
@@ -58,6 +77,17 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # Whether freed pages can wait for in-flight KV writes before PD reuse.
     supports_reuse_guard = False
+    # At-rest full-attention pages another component keeps allocated and gives
+    # back on demand (attach_external_cache); None unless attached.
+    external_cache: Optional[ExternalKVCache] = None
+
+    def attach_external_cache(self, cache: ExternalKVCache) -> bool:
+        """Let ``cache`` give its pages back before decode waits or retracts
+        (SGLANG_ENABLE_DISAGG_DECODE_YIELD); returns whether it was attached."""
+        if not envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.get():
+            return False
+        self.external_cache = cache
+        return True
 
     @abc.abstractmethod
     def __init__(
@@ -228,6 +258,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         ``requests`` and ``spec_algorithm`` provide optional request-level context for allocators
         whose demand cannot be represented by a single token count."""
         self.evict_to_free_tokens(tree_cache, num_tokens)
+        if self.external_cache is not None:
+            shortfall = num_tokens - self.available_size()
+            if shortfall > 0:
+                self.external_cache.reclaim(shortfall)
         return self.available_size() >= num_tokens
 
     def verify_byte_accounting(self) -> list:

@@ -193,6 +193,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.mem_cache.allocator.base import ExternalKVCache
     from sglang.srt.mem_cache.kv.storage import KVStorage
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
@@ -229,6 +230,7 @@ class DecodeOutputReserve:
 
     WINDOW = 256  # Arbitrary; long enough to smooth single giants.
     LOG_INTERVAL_S = 10.0
+    LOG_TAG = "DECODE_RESERVE"
 
     def __init__(
         self,
@@ -277,20 +279,38 @@ class DecodeOutputReserve:
         dp_rank: int = 0,
     ) -> Optional[DecodeOutputReserve]:
         """The reserve under SGLANG_DISAGG_DECODE_OUTPUT_RESERVE, else None (the
-        native fixed reserve per request)."""
+        native fixed reserve per request); with SGLANG_ENABLE_DISAGG_DECODE_YIELD,
+        the reserve an external at-rest cache yields to."""
+        decode_yield = envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.get()
         if not envs.SGLANG_DISAGG_DECODE_OUTPUT_RESERVE.get():
+            if decode_yield:
+                raise RuntimeError(
+                    "SGLANG_ENABLE_DISAGG_DECODE_YIELD frees at-rest KV for the "
+                    "output reserve's admission: also set "
+                    "SGLANG_DISAGG_DECODE_OUTPUT_RESERVE=1."
+                )
             return None
         page_size = allocator.page_size
-        reserve = cls(
+        kwargs = dict(
             initial=initial,
             extra=get_alloc_reserve_per_decode() + page_size - 1,
             capacity=capacity,
             page_size=page_size,
             dp_rank=dp_rank,
         )
+        if decode_yield:
+            reserve = DecodeYieldReserve(allocator=allocator, **kwargs)
+        else:
+            reserve = cls(**kwargs)
         logger.info(
             "Disagg decode admits by each request's remaining output "
             f"(start {initial} tokens, +{reserve.extra} per request)"
+            + (
+                "; an external KV cache attached to the allocator yields before "
+                "decode waits"
+                if decode_yield
+                else ""
+            )
         )
         return reserve
 
@@ -395,9 +415,10 @@ class DecodeOutputReserve:
         )
         deferred_s = self.deferred_s + sum(now - t for t in self._deferred.values())
         logger.info(
-            "DECODE_RESERVE dp=%d reserve=%d mean_out=%d finished=%d slack=%s "
+            "%s dp=%d reserve=%d mean_out=%d finished=%d slack=%s "
             "free=%d deferred=%d/%.1fs waiting_deferred=%d retracted=%d/%.1fs "
-            "retract_aborts=%d rebinds=%d",
+            "retract_aborts=%d rebinds=%d%s",
+            self.LOG_TAG,
             self.dp_rank,
             self.total(),
             self.mean_output_tokens(),
@@ -411,6 +432,35 @@ class DecodeOutputReserve:
             retracted_s,
             self.retract_aborts,
             self.rebinds,
+            self._log_suffix(),
+        )
+
+    def _log_suffix(self) -> str:
+        return ""
+
+
+class DecodeYieldReserve(DecodeOutputReserve):
+    """The output reserve with an external at-rest KV cache on the allocator
+    (SGLANG_ENABLE_DISAGG_DECODE_YIELD): admission counts the cache's
+    reclaimable pages as free and asks it for them before allocating. Also
+    counts those reclaims and logs the cache's state."""
+
+    LOG_TAG = "DECODE_YIELD"
+
+    def __init__(self, *, allocator: BaseTokenToKVPoolAllocator, **kwargs):
+        super().__init__(**kwargs)
+        self._allocator = allocator
+        self.prealloc_reclaims = 0
+        # Preallocations the external cache could not cover; the request waits.
+        self.prealloc_short = 0
+
+    def _log_suffix(self) -> str:
+        cache = self._allocator.external_cache
+        return " reclaimable=%d unreclaimable=%d prealloc_reclaims=%d short=%d" % (
+            cache.reclaimable_tokens() if cache is not None else 0,
+            cache.unreclaimable_tokens() if cache is not None else 0,
+            self.prealloc_reclaims,
+            self.prealloc_short,
         )
 
 
@@ -987,6 +1037,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_required,
         )
 
+    def _external_cache(self) -> Optional[ExternalKVCache]:
+        # Attached only under SGLANG_ENABLE_DISAGG_DECODE_YIELD (DecodeYieldReserve).
+        return (
+            None
+            if self.output_reserve is None
+            else self.token_to_kv_pool_allocator.external_cache
+        )
+
     def _note_admission_slack(self, slack: int) -> None:
         self.output_reserve.note_slack(slack)
         self.output_reserve.maybe_log(free_tokens=self._radix_full_available())
@@ -1483,6 +1541,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     is not None
                 ):
                     break
+
+            if not self._reclaim_external_for(req):
+                break
 
             resumed_reqs.append(req)
             req.is_retracted = False
@@ -2128,6 +2189,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     break
                 passed_over.append(decode_req)
                 continue
+
+            if not self._reclaim_external_for(
+                decode_req.req, required_tokens=required_alloc_tokens
+            ):
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
+                break
 
             if swa_allocatable_tokens is not None:
                 reclaim_error = self._reclaim_swa_tail_capacity(
@@ -2793,7 +2862,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_required_tokens,
             full_allocatable_tokens=full_allocatable_tokens,
             swa_allocatable_tokens=swa_allocatable_tokens,
-        ):
+        ) or not self._reclaim_external_for(req):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
@@ -2983,6 +3052,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # can be freed on demand before allocation.
             if get_disagg().disaggregation_decode_enable_radix_cache:
                 available_size += self._radix_full_evictable()
+        cache = self._external_cache()
+        if cache is not None:
+            # Freed on demand before allocation (_pre_alloc): what an admission may take.
+            available_size += cache.reclaimable_tokens(admission=True)
         allocatable_tokens = available_size - max(
             reserved_tokens, need_space_for_single_req
         )
@@ -3121,6 +3194,28 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return alloc_for_decode_prealloc(
             storage, allocator, stated_window_tails=stated_window_tails, **kwargs
         )
+
+    def _reclaim_external_for(
+        self, req: Req, *, required_tokens: Optional[int] = None
+    ) -> bool:
+        """Admission counted the external cache's pages; free them before
+        ``_pre_alloc`` if the allocator lacks them. False on a short reclaim:
+        the request stays queued instead of failing its allocation."""
+        cache = self._external_cache()
+        if cache is None:
+            return True
+        if required_tokens is None:
+            required_tokens = self._required_alloc_tokens(
+                fill_len=pre_alloc_fill_len(req), prefix_len=0
+            )
+        shortfall = required_tokens - self._radix_full_available()
+        if shortfall <= 0:
+            return True
+        self.output_reserve.prealloc_reclaims += 1
+        if cache.reclaim(shortfall, admission=True) >= shortfall:
+            return True
+        self.output_reserve.prealloc_short += 1
+        return False
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int

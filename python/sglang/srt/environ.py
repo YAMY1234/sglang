@@ -867,6 +867,10 @@ class Envs:
     # output length), instead of a fixed reserve per request. Late binding then
     # sizes requests the same way.
     SGLANG_DISAGG_DECODE_OUTPUT_RESERVE = EnvBool(False)
+    # On that reserve, an external cache of at-rest KV attached to the allocator
+    # (attach_external_cache) counts as free and gives pages back before PD
+    # decode waits or retracts. Requires SGLANG_DISAGG_DECODE_OUTPUT_RESERVE.
+    SGLANG_ENABLE_DISAGG_DECODE_YIELD = EnvBool(False)
     # Shortest-prefill-first on prefill: a request requeued after a failed KV load
     # goes first in the waiting queue, in requeue order, instead of by its work.
     SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
