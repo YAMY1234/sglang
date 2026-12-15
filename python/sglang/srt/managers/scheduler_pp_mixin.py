@@ -229,6 +229,9 @@ class SchedulerPPMixin:
     _pp_prefetch_verdict_relay: bool = False
     _pp_prefill_relay_before_d2h: bool = False
     _pp_prefill_host_output_copy: bool = False
+    # SGLANG_PP_PREFILL_FREE_AT_TRANSFER: PP0's pick of requests to free rides the
+    # transferred relay under this key; the last stage strips it before the ring.
+    _pp_free_key = "__pp_free_at_transfer__"
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -924,6 +927,8 @@ class SchedulerPPMixin:
             self._pp_hicache_piggyback,
             self._pp_prefetch_verdict_relay,
         )
+        if os.environ.get("SGLANG_PP_PREFILL_FREE_AT_TRANSFER", "0") == "1":
+            self.init_free_at_transfer()
 
     def _pp_prefill_output_d2h_sync(self: Scheduler, event) -> None:
         # One direct wait scope, timed by the diagnostic helper in BOTH arms.
@@ -1030,16 +1035,25 @@ class SchedulerPPMixin:
         curr_transferred.update(dict.fromkeys(failed, True))
         relay = self._pp_external_linker()
         if self.pp_group.is_first_rank:
+            if self.disagg_free_at_transfer:
+                curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
+                    succeeded
+                )
             if relay is not None:
                 return PPLinkerReport(curr_transferred, {self.pp_group.rank_in_group: relay.report()})
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        if self.disagg_free_at_transfer:
+            freed = prev_transferred.pop(self._pp_free_key)
+            self.free_kv_at_transfer(freed, curr_transferred)
         outcomes = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
+            outcomes[self._pp_free_key] = freed
         if relay is not None:
             assert isinstance(prev_transferred, PPLinkerReport)
             reports = dict(prev_transferred.reports)
@@ -1071,16 +1085,25 @@ class SchedulerPPMixin:
         curr_transferred.update(dict.fromkeys(failed, True))
         relay = self._pp_external_linker()
         if self.pp_group.is_first_rank:
+            if self.disagg_free_at_transfer:
+                curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
+                    succeeded
+                )
             if relay is not None:
                 return PPLinkerReport(curr_transferred, {self.pp_group.rank_in_group: relay.report()})
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        if self.disagg_free_at_transfer:
+            freed = prev_transferred.pop(self._pp_free_key)
+            self.free_kv_at_transfer(freed, curr_transferred)
         outcomes = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
+            outcomes[self._pp_free_key] = freed
         if relay is not None:
             assert isinstance(prev_transferred, PPLinkerReport)
             reports = dict(prev_transferred.reports)
