@@ -4481,6 +4481,35 @@ class BatchCountGCFreezer:
         return True
 
 
+# PyObject_GC_UnTrack (stable C API), resolved once; [fn] or [None] once resolution failed.
+_GC_UNTRACK: list = []
+
+
+def _gc_untrack_fn():
+    if not _GC_UNTRACK:
+        try:
+            fn = ctypes.pythonapi.PyObject_GC_UnTrack
+            fn.argtypes = [ctypes.py_object]
+            fn.restype = None
+            probe = [1, 2]
+            fn(probe)
+            if gc.is_tracked(probe):
+                raise RuntimeError("PyObject_GC_UnTrack left the probe list tracked")
+            _GC_UNTRACK.append(fn)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("GC policy: prompt untrack unavailable (%s); left off", e)
+            _GC_UNTRACK.append(None)
+    return _GC_UNTRACK[0]
+
+
+def _gc_policy_flag(prefix: str, raw) -> bool:
+    if not raw:
+        return False
+    if raw not in ("0", "1"):
+        raise ValueError(f"{prefix}UNTRACK_PROMPT={raw!r}")
+    return raw == "1"
+
+
 class _GCWalkMark:
     """A self-referencing object made when a collection starts. It is young, so every
     collection includes it and finds it unreachable; the collector runs finalizers
@@ -4525,6 +4554,15 @@ class GCPolicy:
                                  walk, free, collected, young objects, frozen, page
                                  faults, involuntary switches) and once a minute a
                                  summary with per-generation object counts
+      UNTRACK_PROMPT=1         take each request's prompt token-id list out of cyclic
+                                 GC as it arrives (untrack_prompt). A young collection
+                                 traverses every element of every tracked list it
+                                 holds, so each prompt costs a walk per element in the
+                                 young collection that first meets it and again in the
+                                 next older one (until the refreeze), and GC time per
+                                 request grows with the prompt length. A list of ints
+                                 cannot be part of a reference cycle; reference counting
+                                 still frees it.
     """
 
     SUMMARY_S = 60.0
@@ -4538,6 +4576,7 @@ class GCPolicy:
         refreeze_reqs: int = 0,
         refreeze_secs: float = 0.0,
         log_ms: float = 0.0,
+        untrack_prompt: bool = False,
     ):
         self.context = context
         self.threshold = tuple(threshold) if threshold else None
@@ -4545,6 +4584,9 @@ class GCPolicy:
         self.refreeze_reqs = refreeze_reqs
         self.refreeze_secs = refreeze_secs
         self.log_ms = log_ms
+        self.untrack_prompt = untrack_prompt
+        self.untracked = 0  # prompt lists taken out of cyclic GC
+        self.untracked_tokens = 0  # their elements
         self.pid = os.getpid()
         self.requests = 0
         self.freezes = 0
@@ -4578,6 +4620,7 @@ class GCPolicy:
                 "REFREEZE_REQS",
                 "REFREEZE_SECS",
                 "LOG_MS",
+                "UNTRACK_PROMPT",
             )
         )
         raw = {n: os.environ.get(prefix + n, "").strip() for n in names}
@@ -4600,6 +4643,7 @@ class GCPolicy:
                 refreeze_reqs=int(raw.get("REFREEZE_REQS") or 0),
                 refreeze_secs=float(raw.get("REFREEZE_SECS") or 0.0),
                 log_ms=float(raw.get("LOG_MS") or 0.0),
+                untrack_prompt=_gc_policy_flag(prefix, raw.get("UNTRACK_PROMPT")),
             )
             if min(policy.refreeze_reqs, policy.refreeze_secs, policy.log_ms) < 0:
                 raise ValueError("negative value")
@@ -4615,18 +4659,45 @@ class GCPolicy:
             gc.set_threshold(*self.threshold)
         if self.log_ms:
             gc.callbacks.append(self._callback)
+        if self.untrack_prompt and _gc_untrack_fn() is None:
+            self.untrack_prompt = False
+        if self.untrack_prompt and not self.log_ms:
+            logger.warning(
+                "%s GC policy: UNTRACK_PROMPT is on but LOG_MS is not set; the untracked "
+                "counters print only in the once-a-minute summary (set LOG_MS=50)",
+                self.context,
+            )
         logger.warning(
             "%s GC policy: threshold=%s freeze_after=%d refreeze_reqs=%d refreeze_secs=%g "
-            "log_ms=%g (pid %d)",
+            "log_ms=%g%s (pid %d)",
             self.context,
             ",".join(map(str, gc.get_threshold())),
             self.freeze_after,
             self.refreeze_reqs,
             self.refreeze_secs,
             self.log_ms,
+            " untrack_prompt=1" if self.untrack_prompt else "",
             self.pid,
         )
         return self
+
+    def untrack_ids(self, ids) -> None:
+        """UNTRACK_PROMPT: take a request's prompt token ids (a list of ints, or a batch
+        of such lists) out of cyclic GC. Only a list whose first and last items are ints
+        is untracked; an untracked list is still freed by reference counting, and the
+        worst case of a non-int item in between is a cycle through it that is never
+        collected (a leak), never an early free."""
+        if type(ids) is not list or not ids:
+            return
+        if type(ids[0]) is list:
+            for one in ids:
+                self.untrack_ids(one)
+            return
+        if type(ids[0]) is not int or type(ids[-1]) is not int or not gc.is_tracked(ids):
+            return
+        _GC_UNTRACK[0](ids)
+        self.untracked += 1
+        self.untracked_tokens += len(ids)
 
     def _callback(self, phase, info):
         if os.getpid() != self.pid:  # a forked child inherits the callback
@@ -4691,7 +4762,7 @@ class GCPolicy:
         counts = gc_object_counts() if self.freezes else None  # unfrozen heap only
         count_ms = (time.perf_counter() - t) * 1e3
         logger.warning(
-            "%s GC: %s requests=%d freezes=%d frozen=%d objects=%s (counted in %.1f ms) threshold=%s",
+            "%s GC: %s requests=%d freezes=%d frozen=%d objects=%s (counted in %.1f ms) threshold=%s%s",
             self.context,
             " ".join(
                 f"gen{g}={s[0]}/{s[1]:.0f}ms/max{s[2]:.1f}ms/walk{s[3]:.0f}ms/free{s[4]:.0f}ms/cpu{s[5]:.0f}ms"
@@ -4703,6 +4774,11 @@ class GCPolicy:
             "/".join(map(str, counts)) if counts else "-",
             count_ms,
             ",".join(map(str, gc.get_threshold())),
+            (
+                f" untracked_prompts={self.untracked} untracked_tokens={self.untracked_tokens}"
+                if self.untrack_prompt
+                else ""
+            ),
         )
 
     def note_request(self) -> None:

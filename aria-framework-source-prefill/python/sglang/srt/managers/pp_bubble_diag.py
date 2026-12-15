@@ -15,6 +15,7 @@ import gc
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -38,6 +39,78 @@ _MAX_PENDING_FORWARDS = 256
 _FULL_SHARE = 0.95
 FWD_CSV_HEADER = "wall_s,fwd_ms,gap_cpu_ms,gap_dep_ms,new_tokens,cached_tokens,has_load,queue_len\n"
 _NULL = nullcontext()
+# SGLANG_PP_BUBBLE_DIAG_ADMIT_SPANS=1 (default off; needs SGLANG_PP_BUBBLE_DIAG): split
+# host.admit into host.sub.admit_<site> spans, plus host.sub.load_back and
+# host.sub.l3_gate_peek.<phase>. Off, the admission labels are unchanged.
+_ADMIT_SPANS = os.environ.get("SGLANG_PP_BUBBLE_DIAG_ADMIT_SPANS", "0") == "1"
+# SGLANG_PP_BUBBLE_DIAG_THREAD_CPU=1 (default off; needs SGLANG_PP_BUBBLE_DIAG): the
+# scheduler thread's CPU time (time.thread_time_ns, a syscall on some hosts) is read at
+# each phase mark and at each switch into or out of a wait.* label only, so per phase the
+# host work's wall and CPU (host_wall_ms, host_cpu_ms; off-CPU = wall minus CPU: GIL
+# waits, preemption, faults) stand apart from the waits (wait_cpu_ms per wait label).
+# The interval line and the slow-iteration line carry them. Logging only.
+_THREAD_CPU = os.environ.get("SGLANG_PP_BUBBLE_DIAG_THREAD_CPU", "0") == "1"
+# Forwards in one interval before the stamp cost is measured again under load.
+_LOADED_COST_MIN_FWD = 32
+
+# K31_ONCPU v0.3 (prefill-k PFKG414.2, 12-13 PST, Claude Code; VR200 internal; default off; Grace G-961). SGLANG_K31_PPDIAG_ONCPU=1
+# (with SGLANG_PP_BUBBLE_DIAG on) adds on-CPU time to the diag, so off-CPU = wall - on-CPU:
+#   oncpu.ms         per label, the scheduler thread's CPU time (time.thread_time_ns read at every label switch, beside the wall clock);
+#   oncpu.host_cpu_ms / host_off_ms  the host.* labels' on-CPU and wall minus on-CPU;
+#   oncpu.threads_ms per interval every Python thread's CPU time (its kernel TID's CPU clock), grouped by name ('Thread-N (fn)' -> fn,
+#                    'X_k' -> X): the transfer workers and executor threads included;
+#   oncpu.proc_cpu_ms the process CPU time (time.process_time_ns); native_other_ms = proc - Python threads (native threads, and Python
+#                    threads that ended within the interval);
+#   oncpu.cost_ms    switch_n x call_ns: the time the rider adds (call_ns = one tick, calibrated at init on a throwaway instance);
+#   oncpu.sched_runq_ms / threads_runq_ms  run-queue wait (runnable but not running: waiting for a CPU) of the scheduler thread /
+#                    each Python thread group, from /proc/self/task/<tid>/schedstat (-1: unreadable); sched_off_ms = the interval's
+#                    wall minus sched_cpu_ms (run-queue wait + GIL and blocking waits + sleeps);
+#   forwards CSV     two more columns host_wall_ms,host_cpu_ms: the scheduler thread's wall and CPU from the previous forward's launch.
+# Unset, or any value but 1: the diag as before (no oncpu key, the CSV header unchanged).
+_K31_ONCPU = os.environ.get("SGLANG_K31_PPDIAG_ONCPU", "0").strip() == "1"
+_K31_ONCPU_CSV = ",host_wall_ms,host_cpu_ms"
+_K31_THREAD_RE = re.compile(r"Thread-\d+ \((.+)\)$")
+_K31_WORKER_RE = re.compile(r"_\d+$")
+
+
+def _k31_calibrate_ns() -> float:
+    """Median ns that one _k31_tick call adds to a label switch, timed on a throwaway instance (a loop of ticks minus an empty
+    loop). v0.1 timed only get_ident + thread_time_ns, which read 351 ns where the switch cost 747 ns more (desktop, test_oncpu T5)."""
+    d = PPBubbleDiag.__new__(PPBubbleDiag)
+    d._owner, d._label, d._k31_c = threading.get_ident(), "host.other", time.thread_time_ns()
+    d.cpu_ns, d.oncpu_switch_n, d.oncpu_foreign_n = defaultdict(int), 0, 0
+    runs = []
+    for _ in range(5):
+        t0 = time.perf_counter_ns()
+        for _ in range(2000):
+            d._k31_tick()
+        t1 = time.perf_counter_ns()
+        for _ in range(2000):
+            pass
+        runs.append((2 * t1 - t0 - time.perf_counter_ns()) / 2000)
+    return sorted(runs)[2]
+
+
+def _k31_thread_group(name: str) -> str:
+    m = _K31_THREAD_RE.match(name)
+    return m.group(1) if m else _K31_WORKER_RE.sub("", name)
+
+
+def _k31_tid_clock(tid: int) -> int:
+    """Clock id of kernel thread tid's CPU time (glibc MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)). The kernel serves it only for a
+    live thread of this process (else EINVAL); a pthread handle (Thread.ident) is reused by later threads and its descriptor is not
+    valid after the thread ends, so it is not used here."""
+    return ((~tid) << 3) | 6
+
+
+def _k31_runq_ns(tid: int) -> int:
+    """run_delay of kernel thread tid: ns it waited runnable on a run queue (field 2 of /proc/self/task/<tid>/schedstat); -1 if
+    unreadable (thread ended, or a kernel without schedstat)."""
+    try:
+        with open("/proc/self/task/%d/schedstat" % tid, "rb") as f:
+            return int(f.read().split()[1])
+    except (OSError, ValueError, IndexError):
+        return -1
 
 
 def _bin(queue_len: int) -> int:
@@ -70,6 +143,44 @@ class _Span:
                 time.time(),
             )
         return False
+
+
+def _stamp_cost_ns(n: int = 2000) -> dict:
+    """This node's cost, on a scratch diag, of one host label switch, one host sub-span
+    (two switches included), one wait span (two switches and two thread CPU reads
+    included) and one thread CPU read (a phase mark)."""
+    scratch = PPBubbleDiag(pp_rank=-1)
+    scratch._cpu_on = True
+    out = {}
+    t = time.perf_counter_ns()
+    for _ in range(n):
+        scratch._switch("host.sub.calibrate")
+    out["switch"] = (time.perf_counter_ns() - t) / n
+    t = time.perf_counter_ns()
+    for _ in range(n):
+        with _Span(scratch, "host.sub.calibrate"):
+            pass
+    out["span"] = (time.perf_counter_ns() - t) / n
+    t = time.perf_counter_ns()
+    for _ in range(n):
+        with _Span(scratch, "wait.calibrate"):
+            pass
+    out["wait_span"] = (time.perf_counter_ns() - t) / n
+    t = time.perf_counter_ns()
+    for _ in range(n):
+        scratch._cpu_read(time.perf_counter_ns())
+    out["read"] = (time.perf_counter_ns() - t) / n
+    return out
+
+
+def _stamp_ns(cost: dict, switches: int, spans: int, reads: int) -> float:
+    """The stamps' own cost for these counts: every label switch, each span's cost
+    beyond its two switches, and each thread CPU read."""
+    return (
+        switches * cost["switch"]
+        + spans * max(0.0, cost["span"] - 2 * cost["switch"])
+        + reads * cost["read"]
+    )
 
 
 def _fold_stack(frame, max_depth: int = 96) -> str:
@@ -204,6 +315,14 @@ class PPBubbleDiag:
         self._phase = "other"
         self._label = "host.other"
         self._t = time.perf_counter_ns()
+        # SGLANG_PP_BUBBLE_DIAG_THREAD_CPU: thread CPU and wall at the last read.
+        self._cpu_on = _THREAD_CPU
+        self._tid = threading.get_ident()
+        self._c = time.thread_time_ns() if self._cpu_on else 0
+        self._pt = self._t
+        self._it_cpu_ns: dict[str, int] = defaultdict(int)
+        self._it_wall_ns: dict[str, int] = defaultdict(int)
+        self._loaded_cost_done = False
         self._logged_at = time.monotonic()
         self._pending: deque = deque()
         self._prev_end = None
@@ -219,10 +338,32 @@ class PPBubbleDiag:
         self._it_ns: dict[str, int] = defaultdict(int)
         self._it_t0 = self._t
         self._it_walls: deque = deque(maxlen=64)
+        self._oncpu = _K31_ONCPU  # K31_ONCPU v0.3
+        if self._oncpu:
+            self._owner = threading.get_ident()
+            self._oncpu_call_ns = _k31_calibrate_ns()
+            self._t = self._it_t0 = time.perf_counter_ns()  # keeps the calibration out of the first interval's wall
+            if self._cpu_on:  # SGLANG_PP_BUBBLE_DIAG_THREAD_CPU shares this read point: re-base it past the calibration too
+                self._c, self._pt = time.thread_time_ns(), self._t
+            self._k31_c = time.thread_time_ns()
+            self._fwd_t, self._fwd_c = self._t, self._k31_c
+            self._owner_tid = threading.get_native_id()
+            self._thr_prev: dict[int, int] = {}
+            self._rq_prev: dict[int, int] = {}
+            self._k31_thread_delta()  # baseline for the first interval
+            self._proc_prev = time.process_time_ns()
         self._reset()
 
     def _reset(self) -> None:
         self.ns: dict[str, int] = defaultdict(int)
+        # SGLANG_PP_BUBBLE_DIAG_THREAD_CPU: host work's CPU and wall per phase, each wait
+        # label's CPU, label switches, thread CPU reads, reads from another thread.
+        self.host_cpu_ns: dict[str, int] = defaultdict(int)
+        self.host_wall_ns: dict[str, int] = defaultdict(int)
+        self.wait_cpu_ns: dict[str, int] = defaultdict(int)
+        self.switches = 0
+        self.reads = 0
+        self.cpu_offthread = 0
         self.calls: dict[str, int] = defaultdict(int)
         self.passes = 0
         self.queued_passes = 0
@@ -258,21 +399,116 @@ class PPBubbleDiag:
         self.bin_vote_ms = [0.0] * n
         self.bin_vote_calls = [0] * n
         self.bin_ticket_ms = [0.0] * n
+        self.cpu_ns: dict[str, int] = defaultdict(int)  # K31_ONCPU v0.3
+        self.oncpu_switch_n = 0
+        self.oncpu_foreign_n = 0
 
     # ---- wall-time partition ----
 
     def _switch(self, label: str) -> str:
         now = time.perf_counter_ns()
         self.ns[self._label] += now - self._t
+        if self._oncpu:
+            self._k31_tick()
         if self.slow_ns:
             self._it_ns[self._label] += now - self._t
         self._t = now
+        if self._cpu_on:
+            self.switches += 1
+            if label.startswith("wait.") or self._label.startswith("wait."):
+                self._cpu_read(now)
         prev = self._label
         self._label = label
         return prev
 
+    def _cpu_read(self, now: int) -> None:
+        """SGLANG_PP_BUBBLE_DIAG_THREAD_CPU: book the thread CPU and wall since the last
+        read to the current wait label, else to the current phase's host work."""
+        if threading.get_ident() != self._tid:
+            self.cpu_offthread += 1
+            return
+        cpu = time.thread_time_ns()
+        dc = cpu - self._c
+        label = self._label
+        if label.startswith("wait."):
+            self.wait_cpu_ns[label] += dc
+        else:
+            dw = now - self._pt
+            self.host_cpu_ns[self._phase] += dc
+            self.host_wall_ns[self._phase] += dw
+            if self.slow_ns:
+                self._it_cpu_ns[self._phase] += dc
+                self._it_wall_ns[self._phase] += dw
+        self._c = cpu
+        self._pt = now
+        self.reads += 1
+
+    def _k31_tick(self) -> None:
+        """K31_ONCPU v0.3: the scheduler thread's CPU time since the last switch, booked to the label being left. A switch from
+        another thread is only counted (its CPU clock is not the scheduler's)."""
+        if threading.get_ident() != self._owner:
+            self.oncpu_foreign_n += 1
+            return
+        c = time.thread_time_ns()
+        self.cpu_ns[self._label] += c - self._k31_c
+        self._k31_c = c
+        self.oncpu_switch_n += 1
+
+    def _k31_thread_delta(self) -> dict:
+        """K31_ONCPU v0.3: CPU ms of every live Python thread since the previous call, summed by thread group. Keyed by kernel TID
+        (a new thread can reuse an ended thread's pthread handle, which would subtract the old thread's total)."""
+        out: dict[str, float] = defaultdict(float)
+        rq_out: dict[str, float] = defaultdict(float)
+        cur, rq_cur, self._sched_rq_ms = {}, {}, -1.0
+        for t in threading.enumerate():
+            tid = t.native_id
+            if tid is None:
+                continue
+            try:
+                ns = time.clock_gettime_ns(_k31_tid_clock(tid))
+            except (OSError, OverflowError, ValueError, TypeError):  # ended between enumerate and the read (EINVAL); never raises
+                continue
+            cur[tid] = ns
+            out[_k31_thread_group(t.name)] += (ns - self._thr_prev.get(tid, 0)) / 1e6
+            rq = _k31_runq_ns(tid)
+            if rq >= 0:
+                rq_cur[tid] = rq
+                d = (rq - self._rq_prev.get(tid, 0)) / 1e6
+                rq_out[_k31_thread_group(t.name)] += d
+                if tid == self._owner_tid:
+                    self._sched_rq_ms = d
+        self._thr_prev, self._rq_prev, self._rq_delta = cur, rq_cur, rq_out
+        return out
+
+    def _k31_oncpu_stats(self) -> dict:
+        r = lambda x: round(x, 2)
+        thr = self._k31_thread_delta()
+        p = time.process_time_ns()
+        proc = (p - self._proc_prev) / 1e6
+        self._proc_prev = p
+        host_cpu = sum(v for k, v in self.cpu_ns.items() if k.startswith("host.")) / 1e6
+        host_wall = sum(v for k, v in self.ns.items() if k.startswith("host.")) / 1e6
+        return {
+            "ms": {k: r(v / 1e6) for k, v in sorted(self.cpu_ns.items())},
+            "sched_cpu_ms": r(sum(self.cpu_ns.values()) / 1e6),
+            "host_cpu_ms": r(host_cpu),
+            "host_off_ms": r(host_wall - host_cpu),
+            "sched_off_ms": r(sum(self.ns.values()) / 1e6 - sum(self.cpu_ns.values()) / 1e6),
+            "sched_runq_ms": r(self._sched_rq_ms),
+            "threads_ms": {k: r(v) for k, v in sorted(thr.items())},
+            "threads_runq_ms": {k: r(v) for k, v in sorted(self._rq_delta.items())},
+            "proc_cpu_ms": r(proc),
+            "native_other_ms": r(proc - sum(thr.values())),
+            "switch_n": self.oncpu_switch_n,
+            "foreign_n": self.oncpu_foreign_n,
+            "call_ns": r(self._oncpu_call_ns),
+            "cost_ms": r(self.oncpu_switch_n * self._oncpu_call_ns / 1e6),
+        }
+
     def phase(self, name: str) -> None:
         """Mark the loop phase; host time from here on is booked to it."""
+        if self._cpu_on:
+            self._cpu_read(time.perf_counter_ns())
         self._phase = name
         if self._label.startswith("host."):
             self._switch("host." + name)
@@ -293,17 +529,33 @@ class PPBubbleDiag:
                     for k, v in self._it_ns.items()
                     if v >= 2_000_000
                 }
+                cpu = ""
+                if self._cpu_on:
+                    # Host work per phase in this iteration: wall and thread CPU.
+                    cpu = " host_wall=%s host_cpu=%s" % (
+                        json.dumps(
+                            {k: round(v / 1e6, 1) for k, v in self._it_wall_ns.items()},
+                            separators=(",", ":"),
+                        ),
+                        json.dumps(
+                            {k: round(v / 1e6, 1) for k, v in self._it_cpu_ns.items()},
+                            separators=(",", ":"),
+                        ),
+                    )
                 logger.info(
-                    "PP slow iter rank %d: wall_ms=%.1f median_ms=%.1f gc_ms=%.1f end=%.3f labels=%s",
+                    "PP slow iter rank %d: wall_ms=%.1f median_ms=%.1f gc_ms=%.1f end=%.3f labels=%s%s",
                     self.pp_rank,
                     wall / 1e6,
                     median / 1e6,
                     gc_ms,
                     time.time(),
                     json.dumps(labels, separators=(",", ":")),
+                    cpu,
                 )
         self._it_walls.append(wall)
         self._it_ns.clear()
+        self._it_cpu_ns.clear()
+        self._it_wall_ns.clear()
         self._it_t0 = self._t
 
     def span(self, label: str) -> _Span:
@@ -369,6 +621,14 @@ class PPBubbleDiag:
         the forward. Gaps are read only once the later event has completed."""
         if len(self._pending) >= _MAX_PENDING_FORWARDS:
             self._pending.popleft()
+        k31 = ()
+        if self._oncpu:  # K31_ONCPU v0.3: host wall / CPU since the previous forward's launch (scheduler thread only)
+            if threading.get_ident() == self._owner:
+                t, c = time.perf_counter_ns(), time.thread_time_ns()
+                k31 = ((t - self._fwd_t) / 1e6, (c - self._fwd_c) / 1e6)
+                self._fwd_t, self._fwd_c = t, c
+            else:
+                k31 = (-1.0, -1.0)
         self._pending.append(
             (
                 self._prev_end,
@@ -381,6 +641,7 @@ class PPBubbleDiag:
                 has_load,
                 time.time(),
             )
+            + k31
         )
         self._prev_end = end
         self._drain_events()
@@ -391,9 +652,8 @@ class PPBubbleDiag:
 
     def _drain_events(self) -> None:
         while self._pending and self._pending[0][3].query():
-            prev_end, pre, start, end, q, new, cached, has_load, wall = (
-                self._pending.popleft()
-            )
+            item = self._pending.popleft()
+            prev_end, pre, start, end, q, new, cached, has_load, wall = item[:9]
             fwd = start.elapsed_time(end)
             self.fwd_n += 1
             self.fwd_ms += fwd
@@ -420,13 +680,17 @@ class PPBubbleDiag:
             if self._fwd_file is not None:
                 self._fwd_file.write(
                     f"{wall:.3f},{fwd:.3f},{cpu:.3f},{dep:.3f},{new},{cached},"
-                    f"{int(has_load)},{q}\n"
+                    f"{int(has_load)},{q}"
+                    + ("".join(f",{x:.3f}" for x in item[9:]))
+                    + "\n"
                 )
 
     # ---- interval log ----
 
     def snapshot(self, interval_s: float) -> dict:
         self._switch(self._label)
+        if self._cpu_on:
+            self._cpu_read(self._t)
         r = lambda x: round(x, 2)
         stats = {
             "pp_rank": self.pp_rank,
@@ -465,8 +729,23 @@ class PPBubbleDiag:
             "bin_vote_calls": self.bin_vote_calls,
             "bin_ticket_ms": [r(x) for x in self.bin_ticket_ms],
         }
+        if self._cpu_on:
+            # Per phase, host work only (the phase's waits are apart): wall, thread CPU and
+            # wall minus CPU (off CPU: GIL waits, preemption, faults); per wait label its CPU.
+            stats["host_wall_ms"] = {k: r(v / 1e6) for k, v in sorted(self.host_wall_ns.items())}
+            stats["host_cpu_ms"] = {k: r(v / 1e6) for k, v in sorted(self.host_cpu_ns.items())}
+            stats["host_offcpu_ms"] = {
+                k: r((v - self.host_cpu_ns.get(k, 0)) / 1e6)
+                for k, v in sorted(self.host_wall_ns.items())
+            }
+            stats["wait_cpu_ms"] = {k: r(v / 1e6) for k, v in sorted(self.wait_cpu_ns.items())}
+            stats["switches"] = self.switches
+            stats["cpu_reads"] = self.reads
+            stats["cpu_offthread"] = self.cpu_offthread
         if self.gc_timer is not None:
             stats["gc"] = self.gc_timer.snapshot()
+        if self._oncpu:
+            stats["oncpu"] = self._k31_oncpu_stats()
         if self.extra_stats is not None:
             stats.update(self.extra_stats())
         if torch.cuda.is_available():
@@ -479,11 +758,53 @@ class PPBubbleDiag:
             }
         return stats
 
+    def _log_loaded_cost(self) -> None:
+        """SGLANG_PP_BUBBLE_DIAG_THREAD_CPU, once, after the first interval with serving
+        load: measure the stamp cost again (the boot line is measured before load) and log
+        it as an effective cost per label switch for this interval's mix of switches,
+        spans and thread CPU reads, so that x switches per forward prices the stamps. The
+        measurement is booked to host.sub.calibrate in phase calibrate."""
+        self._loaded_cost_done = True
+        switches, reads = self.switches, self.reads
+        spans = sum(self.calls.values())
+        phase = self._phase
+        self._cpu_read(time.perf_counter_ns())
+        self._phase = "calibrate"
+        prev = self._switch("host.sub.calibrate")
+        cost = _stamp_cost_ns(500)
+        self._switch(prev)
+        self._cpu_read(self._t)
+        self._phase = phase
+        total = _stamp_ns(cost, switches, spans, reads)
+        logger.info(
+            "PP bubble diag thread CPU per label on, rank %d: %.0f ns per label switch, "
+            "%.0f ns per sub-span (under load, after %d forwards: effective per switch "
+            "for %d switches, %d spans, %d CPU reads; %.1f us per forward; switch %.0f, "
+            "wait span %.0f, CPU read %.0f ns)",
+            self.pp_rank,
+            total / max(1, switches),
+            cost["span"],
+            self.fwd_n,
+            switches,
+            spans,
+            reads,
+            total / max(1, self.fwd_n) / 1e3,
+            cost["switch"],
+            cost["wait_span"],
+            cost["read"],
+        )
+
     def maybe_log(self, now: Optional[float] = None) -> Optional[dict]:
         now = time.monotonic() if now is None else now
         if now - self._logged_at < self.interval_s:
             return None
         self._drain_events()
+        if (
+            self._cpu_on
+            and not self._loaded_cost_done
+            and self.fwd_n >= _LOADED_COST_MIN_FWD
+        ):
+            self._log_loaded_cost()
         stats = self.snapshot(now - self._logged_at)
         logger.info("PP bubble diag: %s", json.dumps(stats, separators=(",", ":")))
         if self._fwd_file is not None:
@@ -510,7 +831,9 @@ def init(pp_rank: int, event_factory, chunk_budget: int) -> Optional[PPBubbleDia
             os.makedirs(fwd_dir, exist_ok=True)
             path = os.path.join(fwd_dir, f"fwd-pp{pp_rank}-{os.getpid()}.csv")
             fwd_file = open(path, "a", buffering=1 << 20)
-            fwd_file.write(FWD_CSV_HEADER)
+            fwd_file.write(
+                FWD_CSV_HEADER[:-1] + _K31_ONCPU_CSV + "\n" if _K31_ONCPU else FWD_CSV_HEADER
+            )
         _diag = PPBubbleDiag(
             pp_rank,
             event_factory,
@@ -519,6 +842,32 @@ def init(pp_rank: int, event_factory, chunk_budget: int) -> Optional[PPBubbleDia
             fwd_file,
         )
         logger.info("PP bubble diag on (SGLANG_PP_BUBBLE_DIAG), rank %d", pp_rank)
+        if _THREAD_CPU:
+            cost = _stamp_cost_ns()
+            logger.info(
+                "PP bubble diag thread CPU per label on, rank %d: %.0f ns per label switch, "
+                "%.0f ns per sub-span (before load; wait span %.0f, CPU read %.0f ns; "
+                "SGLANG_PP_BUBBLE_DIAG_THREAD_CPU: host_wall_ms, host_cpu_ms, host_offcpu_ms "
+                "per phase, wait_cpu_ms per wait label, switches, cpu_reads)",
+                pp_rank,
+                cost["switch"],
+                cost["span"],
+                cost["wait_span"],
+                cost["read"],
+            )
+        if _ADMIT_SPANS:
+            logger.info(
+                "PP bubble diag admission sub-spans on "
+                "(SGLANG_PP_BUBBLE_DIAG_ADMIT_SPANS), rank %d: host.sub.admit_<site>, "
+                "host.sub.load_back, host.sub.l3_gate_peek.<phase>",
+                pp_rank,
+            )
+        if _K31_ONCPU:
+            logger.info(
+                "K31_ONCPU v0.3 on (SGLANG_K31_PPDIAG_ONCPU), rank %d, %.0f ns a label switch",
+                pp_rank,
+                _diag._oncpu_call_ns,
+            )
         slow_ms = envs.SGLANG_PP_DIAG_SLOW_MS.get()
         if slow_ms > 0:
             _diag.slow_ns = int(slow_ms * 1e6)
@@ -534,6 +883,18 @@ def init(pp_rank: int, event_factory, chunk_budget: int) -> Optional[PPBubbleDia
             logger.info(
                 "PP stack sampler on, rank %d, %.1f Hz -> %s", pp_rank, hz, path
             )
+    elif _ADMIT_SPANS:
+        logger.warning(
+            "SGLANG_PP_BUBBLE_DIAG_ADMIT_SPANS is set without SGLANG_PP_BUBBLE_DIAG; "
+            "no admission sub-spans, rank %d",
+            pp_rank,
+        )
+    if _THREAD_CPU and _diag is None:
+        logger.warning(
+            "SGLANG_PP_BUBBLE_DIAG_THREAD_CPU is set without SGLANG_PP_BUBBLE_DIAG; "
+            "no thread CPU stamps, rank %d",
+            pp_rank,
+        )
     return _diag
 
 
@@ -549,6 +910,18 @@ def wait(label: str):
 def sub(name: str):
     """Context for a named piece of host work, booked as host.sub.<name>."""
     return _NULL if _diag is None else _Span(_diag, "host.sub." + name)
+
+
+def admit_sub(name: str):
+    """sub(name) under SGLANG_PP_BUBBLE_DIAG_ADMIT_SPANS, else a no-op."""
+    return _NULL if _diag is None or not _ADMIT_SPANS else _Span(_diag, "host.sub." + name)
+
+
+def admit_sub_in_phase(name: str):
+    """admit_sub, labelled with the loop phase it runs in."""
+    if _diag is None or not _ADMIT_SPANS:
+        return _NULL
+    return _Span(_diag, f"host.sub.{name}.{_diag._phase}")
 
 
 def wait_in_phase(prefix: str):

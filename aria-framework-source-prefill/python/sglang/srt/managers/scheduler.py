@@ -419,6 +419,17 @@ _K31_L3_LOOKUP_GATE = (
     _K31_VICTIM_L3_TREE_ANCHOR
     and os.environ.get("SGLANG_K31_VICTIM_L3_LOOKUP_GATE", "0") == "1"
 )
+# SGLANG_K31_VICTIM_L3_STATE_REQUERY=1 (rev13, default off): re-query a resident node's KDA
+# state from L3 (the rev13 A-165 node-start lookup) when the lookup past the node finds
+# nothing. The arrival lookup gate declines that lookup without a miss, so the armed
+# node-start query never ran (unified_radix_cache.py k31_l3_a165_requery_on_absent); it is now
+# issued at once, and every node-start lookup is held under best_effort until its query
+# drains, as a gate-issued one.
+_K31_L3_STATE_REQUERY = (
+    _K31_VICTIM_L3_TREE_ANCHOR
+    and os.environ.get("SGLANG_K31_VICTIM_L3_STATE_REQUERY", "0") == "1"
+)
+_K31_L3_STATE_REQUERY_LOG_S = 60.0
 # SGLANG_SPF_RESERVE_SKIP_PREFETCHING=1 (default off): the shortest-prefill-first chunk
 # limit reserves budget only for waiters that the last admission pass did not skip on a
 # pending storage prefetch (check_prefetch_progress False). A skipped waiter cannot use
@@ -444,6 +455,7 @@ class _HitLossReissueStats:
 
     def __init__(self):
         self.reissued = 0
+        self.issued = 0  # re-issues that created a storage operation
         self.landed = 0
         self.with_storage_hit = 0
         self.storage_tokens = 0
@@ -455,9 +467,13 @@ class _HitLossReissueStats:
         self.query_cut = 0  # cut at the poll bound (a deadline, the request recomputes)
         self._pending: "OrderedDict[str, list]" = OrderedDict()
 
-    def note_reissue(self, rid: str, current_match_len: int) -> None:
+    def note_reissue(
+        self, rid: str, current_match_len: int, prior_hit=(0, None)
+    ) -> None:
+        # prior_hit: the request's (storage_hit_length, storage_hit_start) at re-issue,
+        # left by its arrival load; only a change after it counts as this lookup's load.
         self.reissued += 1
-        self._pending[rid] = [current_match_len, None]
+        self._pending[rid] = [current_match_len, None, tuple(prior_hit)]
         self._pending.move_to_end(rid)
         while len(self._pending) > self._PENDING_CAP:
             self._pending.popitem(last=False)
@@ -465,12 +481,22 @@ class _HitLossReissueStats:
     def note_operation(self, rid: str, operation) -> None:
         if rid in self._pending:
             self._pending[rid][1] = operation
+            self.issued += 1
 
-    def note_result(self, rid: str, match_len: int, storage_hit_len: int) -> None:
+    def note_result(
+        self,
+        rid: str,
+        match_len: int,
+        storage_hit_len: int,
+        storage_hit_start=None,
+    ) -> int:
+        """Returns the tokens this re-issue's own load brought (0 if none or not pending)."""
         pending = self._pending.pop(rid, None)
         if pending is None:
-            return
-        shrunk_to, operation = pending
+            return 0
+        shrunk_to, operation, prior_hit = pending
+        if (storage_hit_len, storage_hit_start) == prior_hit:
+            storage_hit_len = 0  # still the arrival load's value, not a new load
         self.landed += 1
         waits = getattr(operation, "k31_gate_query_waits", 0)
         if waits:
@@ -484,10 +510,12 @@ class _HitLossReissueStats:
             self.with_storage_hit += 1
             self.storage_tokens += storage_hit_len
         self.recovered_tokens += max(0, match_len - shrunk_to)
+        return storage_hit_len
 
     def summary(self) -> str:
         return (
-            f"{self.reissued} storage lookups re-issued, {self.landed} back at "
+            f"{self.reissued} storage lookups re-issued ({self.issued} created an "
+            f"operation), {self.landed} back at "
             f"admission, {self.with_storage_hit} with an L3 hit "
             f"({self.storage_tokens} tokens loaded, {self.recovered_tokens} tokens "
             f"of match recovered); query hold: {self.query_held} held, "
@@ -3395,6 +3423,7 @@ class Scheduler(
                 stream=recv_req.stream,
                 lora_id=recv_req.lora_id,
                 session_id=recv_req.session_id,
+                parent_session_id=recv_req.parent_session_id,
                 input_embeds=recv_req.input_embeds,
                 positional_embed_overrides=recv_req.positional_embed_overrides,
                 token_type_ids=recv_req.token_type_ids,
@@ -3909,7 +3938,7 @@ class Scheduler(
                     if tree_cache.hicache_storage_pass_prefix_keys
                     else None
                 )
-                return tree_cache.prefetch_from_storage(
+                decision = tree_cache.prefetch_from_storage(
                     req.cache_request_handle,
                     last_host_node,
                     new_input_tokens,
@@ -3923,6 +3952,63 @@ class Scheduler(
                     **saved_from,
                     **({"l3_gate": l3_gate} if l3_gate is not None and saved_from else {}),
                 )
+                if _K31_L3_STATE_REQUERY and saved_from:
+                    return self._k31_l3_state_requery(
+                        req, l3_gate, decision, storage_hit_end
+                    )
+                return decision
+
+    def _k31_l3_state_requery(self, req: Req, l3_gate, decision, storage_hit_end):
+        """SGLANG_K31_VICTIM_L3_STATE_REQUERY, after a rev13 lookup was offered.
+        - A node-start lookup (req.k31_l3_node_start_anchor) that created an operation is
+          marked gate-issued, so under best_effort the urc query hold keeps it for up to
+          ADMISSION_WAIT_POLLS admission polls until its exists query drains (the read hold
+          then keeps a hit); without the mark best_effort cuts it at its first poll.
+        - An arrival lookup past an A-165 candidate node that the gate declined as absent
+          (no lookup, so no miss) makes the armed node-start query due and issues it at once,
+          ungated (the gate is taken once per arrival). Every stage takes the same branch: the
+          gate verdict is PP0's, relayed with the request, and the A-165 state follows the
+          rank-identical tree."""
+        tree_cache = self.tree_cache
+        if getattr(req, "k31_l3_node_start_anchor", False):
+            ongoing = getattr(tree_cache, "ongoing_prefetch", None) or {}
+            info = ongoing.get(req.cache_request_handle)
+            operation = getattr(info, "operation", None)
+            if operation is not None and not getattr(operation, "k31_gate_issued", False):
+                operation.k31_gate_issued = True
+                tree_cache.k31_l3_requery_count("a165_requery_held")
+            self._k31_l3_state_requery_log()
+            return decision
+        if (
+            l3_gate is not None
+            and l3_gate.absent
+            and tree_cache.k31_l3_a165_requery_on_absent(req.rid)
+        ):
+            # The gate is taken: this call goes ungated; the node-start anchor is due.
+            decision = self._prefetch_kvcache(
+                req, storage_hit_end, within_tree_done=True
+            )
+        self._k31_l3_state_requery_log()
+        return decision
+
+    def _k31_l3_state_requery_log(self) -> None:
+        """Once a minute: the hit-loss re-issue summary (H1708 fix B; its own line prints only
+        at the 1st and every 50th re-issue) beside the re-query's counters, which the rev13
+        window line carries in sched= (a165_requery_*)."""
+        now = time.monotonic()
+        nxt = getattr(self, "_k31_l3_requery_next_log", None)
+        if nxt is None:
+            self._k31_l3_requery_next_log = now + _K31_L3_STATE_REQUERY_LOG_S
+            return
+        if now < nxt:
+            return
+        self._k31_l3_requery_next_log = now + _K31_L3_STATE_REQUERY_LOG_S
+        stats = getattr(self, "_hit_loss_reissue_stats", None)
+        logger.info(
+            "K31 victim-L3 state re-query window: %s; hit-loss re-issue: %s",
+            self.tree_cache.k31_l3_requery_summary(),
+            stats.summary() if stats is not None else "none",
+        )
 
     def _k31_victim_anchor(self, req: Req, anchor, matched_len: int, anchor_ok: bool):
         """Victim L3 (SGLANG_K31_VICTIM_L3=1): the victim tier holds what left
@@ -3945,6 +4031,15 @@ class Scheduler(
                 "lookups anchor at the deepest %s FULL-KV node",
                 "device or host" if _K31_VICTIM_L3_TREE_ANCHOR else "device",
             )
+            if _K31_L3_STATE_REQUERY:
+                logger.info(
+                    "K31 victim-L3 state re-query: on (SGLANG_K31_VICTIM_L3_STATE_REQUERY=1, "
+                    "PP%d): a gate-declined lookup past a resident node without a KDA state "
+                    "issues its node-start query at once; node-start queries are held up to "
+                    "%d admission polls",
+                    get_parallel().pp_rank,
+                    tree_cache.k31_l3_admission_polls(),
+                )
             if _K31_VICTIM_L3_TREE_ANCHOR and hasattr(tree_cache, "k31_l3_outcome"):
                 logger.info(
                     "K31 victim-L3 anchor: L3 reads load %s (load_deepest_resumable=%d "
@@ -3960,6 +4055,8 @@ class Scheduler(
                 tree_cache.k31_l3_outcome()
         out = getattr(tree_cache, "_k31_l3_out", None) if _K31_VICTIM_L3_TREE_ANCHOR else None
         req.k31_l3_saved_from = matched_len
+        if _K31_L3_STATE_REQUERY:
+            req.k31_l3_node_start_anchor = False
         stats["calls"] += 1
         if stats["calls"] % 2000 == 0:
             logger.info("K31 victim-L3 anchor: %s", dict(stats))
@@ -4002,6 +4099,8 @@ class Scheduler(
                 )
                 if node_start is not None:
                     stats[node_start[2]] += 1
+                    if _K31_L3_STATE_REQUERY:
+                        req.k31_l3_node_start_anchor = True
                     if out is not None:
                         out.lookup(req.rid, q=node_start[1], s=saved_from, k=dev_len,
                                    anchor=node_start[2])
@@ -4350,7 +4449,11 @@ class Scheduler(
         re-issues stay cancelled and a second hit loss is admitted as is."""
         req.storage_prefetch_retry_attempts += 1
         stats = self._hit_loss_reissue_state()
-        stats.note_reissue(req.rid, current_match_len)
+        stats.note_reissue(
+            req.rid,
+            current_match_len,
+            (req.storage_hit_length, getattr(req, "storage_hit_start", None)),
+        )
         if stats.reissued == 1 or stats.reissued % _HIT_LOSS_REISSUE_LOG_EVERY == 0:
             logger.info(
                 "HiCache device prefix shrank before admission: %s "
@@ -4378,8 +4481,11 @@ class Scheduler(
         stats = getattr(self, "_hit_loss_reissue_stats", None)
         if stats is not None:
             gained = stats.with_storage_hit + stats.recovered_tokens
-            stats.note_result(
-                req.rid, req.prefix_len + req.host_hit_length, req.storage_hit_length
+            loaded = stats.note_result(
+                req.rid,
+                req.prefix_len + req.host_hit_length,
+                req.storage_hit_length,
+                getattr(req, "storage_hit_start", None),
             )
             # A read that restores only a state (its KV still in the tree) loads 0 new
             # tokens but lengthens the match: either counts as the first gain.
@@ -4388,7 +4494,7 @@ class Scheduler(
                     "HiCache device prefix shrank before admission: first re-issued "
                     "lookup back with a longer match (req=%s, %d tokens loaded); %s",
                     req.rid,
-                    req.storage_hit_length,
+                    loaded,
                     stats.summary(),
                 )
 
@@ -5085,17 +5191,18 @@ class Scheduler(
             return None, running_batch
 
         # Get priority queue
-        self.policy.calc_priority(
-            self.waiting_queue,
-            running_batch,
-            processed_tokens=self.processed_tokens_counter,
-            bootstrap_queue=(
-                self.disagg_prefill_bootstrap_queue.queue
-                if self.disagg_prefill_bootstrap_queue is not None
-                else []
-            ),
-            chunked_req=self.chunked_req,
-        )
+        with pp_bubble_diag.admit_sub("admit_priority"):
+            self.policy.calc_priority(
+                self.waiting_queue,
+                running_batch,
+                processed_tokens=self.processed_tokens_counter,
+                bootstrap_queue=(
+                    self.disagg_prefill_bootstrap_queue.queue
+                    if self.disagg_prefill_bootstrap_queue is not None
+                    else []
+                ),
+                chunked_req=self.chunked_req,
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5123,39 +5230,41 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
-        adder = self.get_prefill_adder_class()(
-            self.page_size,
-            self.tree_cache,
-            self.token_to_kv_pool_allocator,
-            running_batch,
-            self.new_token_ratio_tracker.current,
-            self.max_prefill_tokens,
-            chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
-            self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
-            prefill_max_requests=get_schedule().prefill_max_requests,
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
-            waiting_queue_len=len(self.waiting_queue),
-            prefill_tile_block_m=prefill_tile_block_m,
-        )
+        with pp_bubble_diag.admit_sub("admit_adder"):
+            adder = self.get_prefill_adder_class()(
+                self.page_size,
+                self.tree_cache,
+                self.token_to_kv_pool_allocator,
+                running_batch,
+                self.new_token_ratio_tracker.current,
+                self.max_prefill_tokens,
+                chunked_prefill_size,
+                running_bs if self.is_mixed_chunk else 0,
+                self.priority_scheduling_preemption_threshold,
+                max_prefill_bs=int(self.max_prefill_bs),
+                max_running_requests=self.max_running_requests,
+                prefill_max_requests=get_schedule().prefill_max_requests,
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                dllm_config=self.dllm_config,
+                waiting_queue_len=len(self.waiting_queue),
+                prefill_tile_block_m=prefill_tile_block_m,
+            )
 
         # Restored if the built batch turns out not to fit (see below).
         prior_chunked_req = self.chunked_req
         prior_chunk_end = None
         if self.chunked_req is not None:
-            prior_chunk_end = self.chunked_req.extend_end
-            self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                self.chunked_req,
-                self._spf_reserve_queue(),
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                adder=adder,
-            )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            with pp_bubble_diag.admit_sub("admit_chunk"):
+                prior_chunk_end = self.chunked_req.extend_end
+                self.chunked_req.init_next_round_input()
+                adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+                    self.chunked_req,
+                    self._spf_reserve_queue(),
+                    adder.rem_chunk_tokens or 0,
+                    self.page_size,
+                    adder=adder,
+                )
+                self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:
             running_loras = {
@@ -5233,9 +5342,10 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
+                with pp_bubble_diag.admit_sub("admit_prefetch"):
+                    prefetch_done = self.tree_cache.check_prefetch_progress(
+                        req.cache_request_handle
+                    )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     if spf_held_now is not None:
@@ -5251,9 +5361,12 @@ class Scheduler(
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail eviction.
-                loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
-                    req.cache_request_handle
-                )
+                with pp_bubble_diag.admit_sub("admit_prefetch"):
+                    loaded_tokens, loaded_start = (
+                        self.tree_cache.pop_prefetch_loaded_span(
+                            req.cache_request_handle
+                        )
+                    )
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
                     req.storage_hit_start = loaded_start
@@ -5261,27 +5374,30 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            req.init_next_round_input(self.tree_cache)
+            with pp_bubble_diag.admit_sub("admit_match"):
+                req.init_next_round_input(self.tree_cache)
             if pp_full_chunk is not None:
                 chunked_prefill_size = self._pp_restore_full_chunk(
                     req, adder, chunked_prefill_size, pp_full_chunk
                 )
-            if self.enable_hicache_storage and (
-                self._prefetch_after_device_hit_loss(req)
-            ):
-                self._revert_unadmitted_mamba(req)
-                continue
+            if self.enable_hicache_storage:
+                with pp_bubble_diag.admit_sub("admit_reissue"):
+                    reissued = self._prefetch_after_device_hit_loss(req)
+                if reissued:
+                    self._revert_unadmitted_mamba(req)
+                    continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     self._revert_unadmitted_mamba(req)
                     continue
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            with pp_bubble_diag.admit_sub("admit_add"):
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -5315,8 +5431,13 @@ class Scheduler(
                 self._add_request_to_queue(req)
             return None, running_batch
 
-        if self._prefill_kv_shortfall(can_run_list, prior_chunked_req) > 0:
-            self._defer_unallocatable_prefill(adder, prior_chunked_req, prior_chunk_end)
+        with pp_bubble_diag.admit_sub("admit_shortfall"):
+            kv_shortfall = self._prefill_kv_shortfall(can_run_list, prior_chunked_req)
+            if kv_shortfall > 0:
+                self._defer_unallocatable_prefill(
+                    adder, prior_chunked_req, prior_chunk_end
+                )
+        if kv_shortfall > 0:
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -5344,16 +5465,17 @@ class Scheduler(
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # Create a new batch
-        new_batch = ScheduleBatch.init_new(
-            can_run_list,
-            self.req_to_token_pool,
-            self.token_to_kv_pool_allocator,
-            self.tree_cache,
-            self.model_config,
-            self.enable_overlap,
-            self.spec_algorithm,
-            chunked_req=self.chunked_req,
-        )
+        with pp_bubble_diag.admit_sub("admit_init"):
+            new_batch = ScheduleBatch.init_new(
+                can_run_list,
+                self.req_to_token_pool,
+                self.token_to_kv_pool_allocator,
+                self.tree_cache,
+                self.model_config,
+                self.enable_overlap,
+                self.spec_algorithm,
+                chunked_req=self.chunked_req,
+            )
 
         new_batch.contains_last_prefill_chunk = (
             self.chunked_req is None or len(can_run_list) != 1
@@ -5362,27 +5484,30 @@ class Scheduler(
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
-            )
+            with pp_bubble_diag.admit_sub("admit_load_issue"):
+                new_batch.hicache_consumer_index = (
+                    self.tree_cache.ready_to_load_host_cache()
+                )
 
-        new_batch.prepare_for_extend()
+        with pp_bubble_diag.admit_sub("admit_alloc"):
+            new_batch.prepare_for_extend()
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
                 req.kv.swa_evict_floor = req.extend_end
 
         # Record prefill stats for logging after forward.
-        new_batch.prefill_stats = PrefillStats.from_adder(
-            adder,
-            running_batch.reqs,
-            self.enable_priority_scheduling,
-            num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
-                chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+        with pp_bubble_diag.admit_sub("admit_stats"):
+            new_batch.prefill_stats = PrefillStats.from_adder(
+                adder,
+                running_batch.reqs,
+                self.enable_priority_scheduling,
+                num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
+                    chunk_deduct=(
+                        self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    ),
                 ),
-            ),
-        )
+            )
 
         # Mixed-style chunked prefill
         if (

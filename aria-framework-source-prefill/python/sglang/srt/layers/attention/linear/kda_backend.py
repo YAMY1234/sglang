@@ -54,7 +54,107 @@ from sglang.srt.runtime_context import (
 )
 
 
+# K31PF_CONVFE v0.1 (prefill-k PFKG372.3, CONVF-E, DESIGN_CONVF_1209 s16 / s17): inert unless K31PF_CONVFE=1.
+_K31PF_CONVFE = __import__("os").environ.get("K31PF_CONVFE", "0") == "1"
+
+
+def _k31pf_convfe_mod():
+    import sys as _sys
+
+    mod = _sys.modules.get("k31_convfe")
+    if mod is not None or _sys.modules.get("k31_convfe__failed"):
+        return mod
+    try:
+        import importlib.util as _ilu
+        import os as _os
+
+        path = _os.environ.get("K31PF_CONVFE_FILE", "")
+        if path:
+            spec = _ilu.spec_from_file_location("k31_convfe", path)
+            mod = _ilu.module_from_spec(spec)
+            _sys.modules["k31_convfe"] = mod
+            spec.loader.exec_module(mod)
+        else:
+            from sglang.srt.layers.attention.linear import k31_convfe as mod
+
+            _sys.modules["k31_convfe"] = mod
+        __import__("logging").getLogger(__name__).info(
+            "K31PF_CONVFE module v%s md5 %s from %s", mod.VERSION, mod.FILE_MD5, mod.__file__
+        )
+    except Exception as exc:  # noqa: BLE001 -- the served path stays
+        _sys.modules.pop("k31_convfe", None)
+        _sys.modules["k31_convfe__failed"] = True
+        __import__("logging").getLogger(__name__).warning(
+            "K31PF_CONVFE module not loaded (%s: %s); served path", type(exc).__name__, exc
+        )
+        mod = None
+    return mod
+
+
+def _k31pf_convfe_plan(backend, forward_batch) -> None:
+    mod = _k31pf_convfe_mod()
+    if mod is not None:
+        mod.plan_pass(backend, forward_batch)
+
+
+def _k31pf_convfe_take(layer, mixed_qkv):
+    mod = _k31pf_convfe_mod()
+    return None if mod is None else mod.take(layer, mixed_qkv)
+
+
+def _k31pf_convfe_finish(entry, backend, layer, forward_batch, conv_pool, n):
+    return _k31pf_convfe_mod().finish(entry, backend, layer, forward_batch, conv_pool, n)
+
+
 _P1_HOIST_LOGGED = False
+
+
+# K31PF_CONVK v0.1 (prefill-k PFKG373.5, CONVK v0.3 E1 served host module): inert unless K31PF_CONVK=1.
+_K31PF_CONVK = __import__("os").environ.get("K31PF_CONVK", "0") == "1"
+
+
+def _k31pf_convk_mod():
+    import sys as _sys
+
+    mod = _sys.modules.get("k31_convk")
+    if mod is not None or _sys.modules.get("k31_convk__failed"):
+        return mod
+    try:
+        import importlib.util as _ilu
+        import os as _os
+
+        path = _os.environ.get("K31PF_CONVK_FILE", "")
+        if path:
+            spec = _ilu.spec_from_file_location("k31_convk", path)
+            mod = _ilu.module_from_spec(spec)
+            _sys.modules["k31_convk"] = mod
+            spec.loader.exec_module(mod)
+        else:
+            from sglang.srt.layers.attention.linear import k31_convk as mod
+
+            _sys.modules["k31_convk"] = mod
+        __import__("logging").getLogger(__name__).info(
+            "K31PF_CONVK module v%s md5 %s from %s", mod.VERSION, mod.FILE_MD5, mod.__file__
+        )
+    except Exception as exc:  # noqa: BLE001 -- the served path stays
+        _sys.modules.pop("k31_convk", None)
+        _sys.modules["k31_convk__failed"] = True
+        __import__("logging").getLogger(__name__).warning(
+            "K31PF_CONVK module not loaded (%s: %s); served path", type(exc).__name__, exc
+        )
+        mod = None
+    return mod
+
+
+def _k31pf_convk_run(
+    backend, layer, forward_batch, mixed_qkv, conv_states, cache_indices, split_size, caller
+):
+    mod = _k31pf_convk_mod()
+    if mod is None:
+        return None
+    return mod.run(
+        backend, layer, forward_batch, mixed_qkv, conv_states, cache_indices, split_size, caller
+    )
 
 
 def _validate_flashinfer_kda_prefill(
@@ -843,6 +943,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.device,
                     self.mamba_chunk_size,
                 )
+        if _K31PF_CONVFE:
+            _k31pf_convfe_plan(self, forward_batch)
 
     def forward_decode(
         self,
@@ -1123,6 +1225,20 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "KDA prefill: causal conv writes contiguous Q/K/V planes "
                 "(SGLANG_KDA_PREFILL_CONV_QKV_PLANES)"
             )
+        if _K31PF_CONVK:
+            # CONVK: the planes from the CONVK kernel (bitwise the served conv), or None
+            _ck = _k31pf_convk_run(
+                self,
+                layer,
+                forward_batch,
+                mixed_qkv,
+                conv_states,
+                cache_indices,
+                split_size,
+                __import__("sys")._getframe(1).f_globals.get("__name__", ""),
+            )
+            if _ck is not None:
+                return _ck
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1213,19 +1329,27 @@ class KDAAttnBackend(MambaAttnBackendBase):
             a = a[:, :logical_num_tokens]
             b = b[:, :logical_num_tokens]
 
-        if self.forward_metadata.has_mamba_track_mask:
-            # Snapshot the conv sliding window at the last track-aligned chunk
-            # boundary into the ping-pong track slots (the prefix-cache restore
-            # source). The KDA pool stores conv states as [kernel-1, dim], so
-            # rows of the raw [tokens, dim] pre-conv input index in directly
-            # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+        _cvf = _k31pf_convfe_take(layer, mixed_qkv) if _K31PF_CONVFE else None
+        if _cvf is not None:
+            # CONVF-E: snapshot from the side rows, fix-up + conv-state write-back
+            q, k, v = _k31pf_convfe_finish(
+                _cvf, self, layer, forward_batch, mamba_cache_params.conv[0],
+                logical_num_tokens,
+            )
+        else:
+            if self.forward_metadata.has_mamba_track_mask:
+                # Snapshot the conv sliding window at the last track-aligned chunk
+                # boundary into the ping-pong track slots (the prefix-cache restore
+                # source). The KDA pool stores conv states as [kernel-1, dim], so
+                # rows of the raw [tokens, dim] pre-conv input index in directly
+                # (GDN needs a transpose here; KDA does not).
+                mamba_cache_params.conv[0][
+                    self.forward_metadata.conv_states_mask_indices
+                ] = mixed_qkv[self.forward_metadata.track_conv_indices]
 
-        q, k, v = self._convolve_prefill(
-            layer, forward_batch, mixed_qkv, conv_states, cache_indices
-        )
+            q, k, v = self._convolve_prefill(
+                layer, forward_batch, mixed_qkv, conv_states, cache_indices
+            )
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

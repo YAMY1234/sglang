@@ -1433,6 +1433,139 @@ class _OpPlan:
                  "page_ids", "state_ids", "offs", "soffs", "fps", "sfps", "cold")
 
 
+# ---- writer op stamps (SGLANG_K31_VICTIM_L3_OP_STAMPS=1, log-only) ----
+# Writer-thread parts of one write pass (_write_ops: one evict record, or a deferred flush):
+# take (pop the record, build the op), prepare (plan, D2H wait, block reserve), stage (copy into
+# the put staging), fp (barrier, epoch re-check, fingerprints), pace (pacer sleep), put (transport
+# write), ack (index commit). The scheduler thread's enqueue (evict_records) is kept apart.
+_OS_PARTS = ("take", "prepare", "stage", "fp", "pace", "put", "ack")
+_OS_TAKE, _OS_PREPARE, _OS_STAGE, _OS_FP, _OS_PACE, _OS_PUT, _OS_ACK = range(len(_OS_PARTS))
+
+
+class _OpStamps:
+    """perf_counter split of every writer pass plus its thread CPU, summed per window into
+    ms per second held by part; with a directory, one CSV row per pass (epoch start)."""
+
+    CSV_HEADER = "t0_epoch,wall_ms,cpu_ms,ops,bytes," + ",".join(f"{p}_ms" for p in _OS_PARTS) + "\n"
+
+    def __init__(self, out_dir: str):
+        n = len(_OS_PARTS)
+        self.cur = [0.0] * n
+        self.win = [0.0] * n
+        self.take_s = 0.0  # take time since the last pass (its row carries it)
+        self.t0 = 0.0
+        self.c0 = 0.0
+        self.e0 = 0.0
+        self.passes = 0
+        self.ops = 0
+        self.bytes = 0
+        self.wall_s = 0.0
+        self.cpu_s = 0.0
+        self.pass_ms: list = []
+        # Scheduler thread (evict_records), cumulative; the writer reads deltas per window.
+        self.enq_calls = 0
+        self.enq_records = 0
+        self.enq_s = 0.0
+        self._enq_last = (0, 0, 0.0)
+        self.file = None
+        self.path = ""
+        if out_dir:
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+                self.path = os.path.join(out_dir, f"l3ops-{os.getpid()}.csv")
+                self.file = open(self.path, "a", buffering=1 << 20)
+                self.file.write(self.CSV_HEADER)
+            except OSError:
+                self.file = None
+                self.path = ""
+
+    def note_take(self, dt: float) -> None:
+        self.take_s += dt
+        self.win[_OS_TAKE] += dt
+
+    def lap(self, i: int, t: float) -> float:
+        now = time.perf_counter()
+        self.cur[i] += now - t
+        return now
+
+    def begin(self) -> None:
+        cur = self.cur
+        for i in range(len(cur)):
+            cur[i] = 0.0
+        self.e0 = time.time()
+        self.c0 = time.thread_time()
+        self.t0 = time.perf_counter()
+
+    def end(self, ops: int, nbytes: int) -> None:
+        wall = time.perf_counter() - self.t0
+        cpu = time.thread_time() - self.c0
+        cur, win = self.cur, self.win
+        cur[_OS_TAKE], self.take_s = self.take_s, 0.0
+        for i in range(1, len(cur)):
+            win[i] += cur[i]
+        self.passes += 1
+        self.ops += ops
+        self.bytes += nbytes
+        self.wall_s += wall
+        self.cpu_s += cpu
+        if len(self.pass_ms) < 8192:
+            self.pass_ms.append(wall * 1e3)
+        if self.file is not None:
+            try:
+                self.file.write(
+                    f"{self.e0:.4f},{wall * 1e3:.3f},{cpu * 1e3:.3f},{ops},{nbytes},"
+                    + ",".join(f"{x * 1e3:.3f}" for x in cur)
+                    + "\n"
+                )
+            except (OSError, ValueError):
+                self.file = None
+
+    def log_window(self, dt: float) -> None:
+        dt = max(dt, 1e-9)
+        calls, records, secs = self.enq_calls, self.enq_records, self.enq_s
+        c0, r0, s0 = self._enq_last
+        self._enq_last = (calls, records, secs)
+        win, n = self.win, max(1, self.passes)
+        xs = sorted(self.pass_ms)
+
+        def pct(q: float) -> float:
+            return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else 0.0
+
+        parts = sum(win[1:])
+        _VLOG.info(
+            "K31 L3 rev13 op stamps %.0fs: enqueue calls=%d records=%d ms/s=%.3f | writer passes=%d "
+            "ops=%d MB=%.0f held ms/s=%.1f (take + passes) pass cpu ms/s=%.1f pass offcpu ms/s=%.1f | "
+            "ms/s %s other=%.1f | "
+            "ms/pass %s | pass_ms p50/p99/max=%.1f/%.1f/%.1f%s",
+            dt,
+            calls - c0,
+            records - r0,
+            (secs - s0) * 1e3 / dt,
+            self.passes,
+            self.ops,
+            self.bytes / 1e6,
+            (self.wall_s + win[_OS_TAKE]) * 1e3 / dt,
+            self.cpu_s * 1e3 / dt,
+            (self.wall_s - self.cpu_s) * 1e3 / dt,
+            " ".join(f"{p}={win[i] * 1e3 / dt:.1f}" for i, p in enumerate(_OS_PARTS)),
+            max(0.0, self.wall_s - parts) * 1e3 / dt,
+            " ".join(f"{p}={win[i] * 1e3 / n:.2f}" for i, p in enumerate(_OS_PARTS)),
+            pct(0.5),
+            pct(0.99),
+            xs[-1] if xs else 0.0,
+            f" csv={self.path}" if self.file is not None else "",
+        )
+        self.win = [0.0] * len(_OS_PARTS)
+        self.passes = self.ops = self.bytes = 0
+        self.wall_s = self.cpu_s = 0.0
+        self.pass_ms = []
+        if self.file is not None:
+            try:
+                self.file.flush()
+            except (OSError, ValueError):
+                self.file = None
+
+
 class VictimL3Storage(HiCacheStorage):
     """HiCache storage backend for the decode-node DRAM victim tier (write-behind).
 
@@ -1525,6 +1658,10 @@ class VictimL3Storage(HiCacheStorage):
         self._layout_why: dict = {}
         self._layout_rr = 0
         self._native_cpu_s = 0.0  # writer thread CPU inside GIL-free calls (transfers, staging copy)
+        # OP_STAMPS=1 (default 0 = off): log-only split of the writer's passes (_OpStamps).
+        self._op_stamps: Optional[_OpStamps] = (
+            _OpStamps(_venv("OP_STAMPS_DIR", "")) if _venv("OP_STAMPS", "0") == "1" else None
+        )
 
         # Index, arena and LRU: shared by the writer and the prefetch threads only.
         self._ix_lock = threading.Lock()
@@ -1622,6 +1759,11 @@ class VictimL3Storage(HiCacheStorage):
 
         self._opq: "queue.SimpleQueue" = queue.SimpleQueue()
         self._stop = threading.Event()
+        if self._op_stamps is not None:
+            _VLOG.info("K31 L3 rev13 op stamps: on (%s_OP_STAMPS=1): writer parts %s, ms/s held per "
+                       "window (%.0f s) next to the window line; enqueue on the scheduler thread%s", _V,
+                       ",".join(_OS_PARTS), self.window_s,
+                       f"; one CSV row per writer pass: {self._op_stamps.path}" if self._op_stamps.path else "")
         if self.evict_d2h_event and self.write_mode == "evict":
             _VLOG.info("K31 L3 rev13 D2H event at eviction on (%s_EVICT_D2H_EVENT=1): the writer waits on the "
                        "event evict_records records (d2h_ev_evict in the window line)", _V)
@@ -2007,6 +2149,8 @@ class VictimL3Storage(HiCacheStorage):
         EVICT_QUEUE_MAX_MIB the oldest records are dropped."""
         if self._disabled_reason is not None or self._ix is None:
             return
+        osx = self._op_stamps
+        t_os = time.perf_counter() if osx is not None else 0.0
         q, pb, sb = self._evq, self._page_bytes, self._state_bytes
         ev = self._evict_d2h_event() if records else None
         for parent_key, keys, kv, state in records:
@@ -2021,6 +2165,10 @@ class VictimL3Storage(HiCacheStorage):
             except IndexError:  # the writer took the rest
                 break
             self._evq_cut += old[4]
+        if osx is not None:
+            osx.enq_s += time.perf_counter() - t_os
+            osx.enq_records += len(records)
+            osx.enq_calls += 1
 
     def _evict_d2h_event(self):
         """EVICT_D2H_EVENT only: one event on the D2H stream for this eviction's records, else None
@@ -2166,6 +2314,8 @@ class VictimL3Storage(HiCacheStorage):
     def _evict_pass(self) -> None:
         """Take the oldest queued record, turn it into an op and write it on its own (the
         per-op path: one batch transfer per record). Every op taken ends in _op_done."""
+        osx = self._op_stamps
+        t_os = time.perf_counter() if osx is not None else 0.0
         self._evq_busy = True
         try:
             try:
@@ -2180,6 +2330,8 @@ class VictimL3Storage(HiCacheStorage):
             op = self._evicted_op(rec, self._evq_pass, 0)
         finally:
             self._evq_busy = False
+        if osx is not None:
+            osx.note_take(time.perf_counter() - t_os)
         if op is None:
             return
         self._pending, self._pending_bytes = [op], op.nbytes
@@ -2257,11 +2409,15 @@ class VictimL3Storage(HiCacheStorage):
     def _write_ops(self, ops: list, final: bool) -> None:
         """Plan and reserve each op in queue order, write them together, commit each in order. A key
         already planned in this pass writes the pass first, so dedupe sees it committed."""
+        osx = self._op_stamps
+        if osx is not None:
+            osx.begin()
         ready, keys = [], set()
         for n_op, op in enumerate(ops):
             if ready and (not keys.isdisjoint(op.page_keys) or not keys.isdisjoint(op.state_keys)):
                 self._write_ready(ready)
                 ready, keys = [], set()
+            t_os = time.perf_counter() if osx is not None else 0.0
             try:
                 prep = self._prepare_op(op, final)
             except Exception:  # noqa: BLE001
@@ -2270,6 +2426,8 @@ class VictimL3Storage(HiCacheStorage):
                 self._note_error("write_op")
                 op.fate = op.fate or "error"
                 prep = None
+            if osx is not None:
+                osx.lap(_OS_PREPARE, t_os)
             if prep is None and op.fate is not None and not op.deferred:
                 self._note_fate(op, op.fate)
             if prep is not None:
@@ -2280,6 +2438,8 @@ class VictimL3Storage(HiCacheStorage):
                 _gil_yield()
         if ready:
             self._write_ready(ready)
+        if osx is not None:
+            osx.end(len(ops), sum(op.nbytes for op in ops))
 
     def _prepare_op(self, op: L3Op, final: bool) -> Optional[tuple]:
         """(plan, blocks) for an op that has something to write, else None (counted)."""
@@ -2317,9 +2477,13 @@ class VictimL3Storage(HiCacheStorage):
         write fails releases its blocks and the rest of the pass carries on, so a failure never
         leaves reserved blocks behind or costs later ops."""
         oks = [False] * len(ready)
+        osx = self._op_stamps
         try:
             if self._zc:
+                t_os = time.perf_counter() if osx is not None else 0.0
                 oks = self._zc_write_batch(ready)
+                if osx is not None:
+                    osx.lap(_OS_PUT, t_os)
             else:
                 oks = []
                 for op, plan, blocks in ready:
@@ -2335,7 +2499,10 @@ class VictimL3Storage(HiCacheStorage):
             for i, (op, plan, blocks) in enumerate(ready):
                 try:
                     written = bool(oks[i])
+                    t_os = time.perf_counter() if osx is not None else 0.0
                     ok = written and self._commit(plan, blocks)
+                    if osx is not None:
+                        osx.lap(_OS_ACK, t_os)
                 except Exception:  # noqa: BLE001
                     # _OpIndex.commit publishes nothing until it cannot fail, so a raise leaves
                     # the index without this op: its blocks go back (counted); later ops commit.
@@ -2522,6 +2689,7 @@ class VictimL3Storage(HiCacheStorage):
 
     def _copy_and_write(self, op: L3Op, plan: _OpPlan, blocks: np.ndarray) -> bool:
         st = self._stats
+        osx = self._op_stamps
         stage, stage_n = self._put_stage.data_ptr(), self._put_stage.numel()
         ep_kv, ep_m = self._epochs.get("kv"), self._epochs.get(self._state_space())
         units, u = plan.units, 0
@@ -2543,9 +2711,12 @@ class VictimL3Storage(HiCacheStorage):
                 st["epoch_discard_pre"] += 1
                 op.fate = "epoch"
                 return False
+            t_os = time.perf_counter() if osx is not None else 0.0
             if not self._stage_chunk(plan, chunk, stage, c0):
                 st["op_bad_shape"] += 1
                 return False
+            if osx is not None:
+                t_os = osx.lap(_OS_STAGE, t_os)
             _full_barrier()
             if self._test_after_stage is not None:
                 self._test_after_stage(op, chunk)
@@ -2554,12 +2725,18 @@ class VictimL3Storage(HiCacheStorage):
                 op.fate = "epoch"
                 return False
             self._fingerprint_chunk(plan, chunk, stage, c0)
+            if osx is not None:
+                t_os = osx.lap(_OS_FP, t_os)
             delay = self.pacer.delay(size)
             if delay > 0:
                 self._lat["pace"].append(delay)
                 time.sleep(delay)
+            if osx is not None:
+                t_os = osx.lap(_OS_PACE, t_os)
             if not self._write_range(blocks, c0, size, stage):
                 return False
+            if osx is not None:
+                osx.lap(_OS_PUT, t_os)
             u = v
         return True
 
@@ -3487,6 +3664,8 @@ class VictimL3Storage(HiCacheStorage):
         )
         if self._cold_on:
             self._log_cold_window(s, p)
+        if self._op_stamps is not None:
+            self._op_stamps.log_window(dt)
 
     def _log_cold_window(self, s: dict, p: dict) -> None:
         """U2_COLD: the cold split next to the window line. evict_age_live_s is the gate's gauge

@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
-from sglang.srt.environ import envs
+from sglang.srt.environ import PPEarlySendLinkerLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -193,9 +193,8 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                            recv_reqs,
-                            async_send=True,
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(
+                            recv_reqs
                         )
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     plan = self.get_next_batch_to_run(
@@ -323,6 +322,11 @@ class SchedulerPPMixin:
             self.disagg_prefill_early_send_pending = deque()
             self.disagg_prefill_early_send_stats = {"early": 0, "waited": 0}
             self._pp_early_send_when_ready = envs.SGLANG_PP_PD_EARLY_SEND_WHEN_READY.get()
+            self._pp_early_send_hold_loaded = (
+                self.enable_unified_cache_external_linker
+                and envs.SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER.get()
+                < PPEarlySendLinkerLevel.LANDED
+            )
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward of it completes; the last stage sends the first-token "
@@ -348,6 +352,10 @@ class SchedulerPPMixin:
             # Victim-L3 rev13: the engage vote spans every stage, so it runs here, before
             # any stage waits on a peer's send.
             self.tree_cache.k31_l3_walk_engage_now()
+        evict_stamps = self._pp_prefill_evict_ahead_init()
+        # SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest (voted with the other words): the mark
+        # pass runs at the loop top instead of after the launch.
+        evict_at_top = evict_stamps and self.tree_cache.evict_ahead_at_loop_top()
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -373,6 +381,12 @@ class SchedulerPPMixin:
                     self._pp_bound_host_lead()
                     if early_send:
                         self._pp_pd_flush_early_sends()
+                if evict_at_top:
+                    # Before the first stage waits for its launch credit and the others
+                    # for their relay input, so the eviction falls in that wait. Every
+                    # stage reaches this point after the same previous pass (its result,
+                    # releases and sends done), so the pool sizes and the tree agree.
+                    self.tree_cache.evict_ahead_loop_top()
                 if self._pp_launch_credit and self.pp_group.is_first_rank:
                     # Before ingest too, so what lands while it waits joins this batch.
                     self._pp_wait_launch_credit(early_send)
@@ -406,7 +420,17 @@ class SchedulerPPMixin:
                     if diag is not None:
                         diag.phase("admit")
                         diag.begin_pass(len(self.waiting_queue))
-                    prefill_plan = self.get_new_batch_prefill(self.running_batch)
+                    if evict_stamps:
+                        self.tree_cache.evict_site_enter("admit")
+                        admit_t0 = time.perf_counter()
+                        try:
+                            prefill_plan = self.get_new_batch_prefill(self.running_batch)
+                        finally:
+                            self.tree_cache.evict_site_exit(
+                                time.perf_counter() - admit_t0
+                            )
+                    else:
+                        prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     if diag is not None:
                         diag.end_pass((batch.extend_num_tokens or 0) if batch else 0)
@@ -480,6 +504,16 @@ class SchedulerPPMixin:
                 if tmbs[next_mb_id] is not None:
                     next_release_rids = self._pp_recv_pyobj_from_prev_stage()
                 self._pp_commit_comm_work(send_release_work, window=windows.release)
+                if evict_stamps:
+                    # SGLANG_PP_PREFILL_EVICT_AHEAD: the next admission's device eviction,
+                    # here, while this pass's forward runs, at the same point on every
+                    # stage. The tree, pools and waiting queue are the same on every
+                    # stage at this point (the batches above are), so is the eviction.
+                    # With SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest the eviction runs at
+                    # the loop top instead; this call keeps the counters and stats line.
+                    self.tree_cache.evict_ahead_pass(
+                        self.waiting_queue, self.chunked_req, cur_batch is not None
+                    )
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     with self.scheduler_stage_metrics.record(
@@ -527,9 +561,7 @@ class SchedulerPPMixin:
                 if diag is not None:
                     diag.phase("send")
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
-                    )
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     if not release_relay:
                         send_transfer_work = self._pp_send_pyobj_to_next_stage(
                             transferred_rids, async_send=True
@@ -718,9 +750,7 @@ class SchedulerPPMixin:
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
-                    )
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     send_retract_work = self._pp_send_pyobj_to_next_stage(
                         retract_rids, async_send=True
                     )
@@ -1031,6 +1061,55 @@ class SchedulerPPMixin:
                 k=self._pp_launch_credit,
                 between=self._pp_pd_flush_early_sends if early_send else None,
             )
+
+    def _pp_prefill_evict_ahead_init(self: Scheduler) -> bool:
+        """SGLANG_PP_PREFILL_EVICT_AHEAD=1: device eviction for the next admission at
+        a fixed post-launch point of the PD prefill loop (stamps included);
+        SGLANG_PP_PREFILL_EVICT_STAMPS=1: the stamps alone. Default off: the loop is
+        unchanged. Every stage must set the same words (they shape its tree)."""
+        ahead = os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD", "0") == "1"
+        stamps = os.environ.get("SGLANG_PP_PREFILL_EVICT_STAMPS", "0") == "1"
+        if not (ahead or stamps):
+            return False
+        cache = self.tree_cache
+        init = getattr(cache, "init_evict_ahead", None)
+        ok = init is not None and getattr(cache, "cache_controller", None) is not None
+        vote_min = getattr(cache, "_k31_all_stage_min", None)
+        if vote_min is not None:
+            # One decision for every stage and rank, taken where no stage waits on a
+            # peer's send (the top of the loop, as the victim-L3 engage vote).
+            # The words that shape the tree ride the same collective (fixed shape):
+            # ahead, the mark, its cap and the loop-top site. MIN and -MAX of each;
+            # equal on every rank when min == max, else evict-ahead is off everywhere.
+            words_of = getattr(cache, "evict_ahead_words", None)
+            w = words_of(ahead) if (ok and words_of is not None) else [0, 0, 0, 0]
+            n = len(w)
+            vote = torch.tensor([int(ok)] + w + [-x for x in w], dtype=torch.int64)
+            vote_min(vote)
+            ok = bool(vote[0].item())
+            vals = [int(x) for x in vote.tolist()]
+            lo, hi = vals[1 : 1 + n], [-x for x in vals[1 + n :]]
+            if ok and lo != hi:
+                logger.warning(
+                    "SGLANG_PP_PREFILL_EVICT_AHEAD/MARK/MARK_MAX_TOKENS words differ across "
+                    "ranks (with SGLANG_PP_PREFILL_EVICT_AHEAD_AT; ahead, mark*2**53, "
+                    "mark_max_tokens, at_loop_top: min %s max %s): evict-ahead off on every "
+                    "rank",
+                    lo,
+                    hi,
+                )
+                return False
+        if not ok:
+            logger.warning(
+                "SGLANG_PP_PREFILL_EVICT_AHEAD/STAMPS set but off on every rank: needs "
+                "the unified radix cache with HiCache on all ranks (tree cache here %s)",
+                type(cache).__name__,
+            )
+            return False
+        return init(
+            ahead=ahead,
+            chunk_tokens=self.chunked_prefill_size or self.max_prefill_tokens,
+        )
 
     def _pp_count_launch_credit(self: Scheduler) -> None:
         """After a stage launched a micro-batch (and on the last stage released its input slot): the first stage
@@ -1359,6 +1438,10 @@ class SchedulerPPMixin:
             self.pp_outputs,
         )
         return next_pp_outputs, next_batch_result, d2h_event
+
+    def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List):
+        """Send this iteration's request list on; plugins hook this name."""
+        return self._pp_send_pyobj_to_next_stage(recv_reqs, async_send=True)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PP_COMM_WAIT)
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):

@@ -634,10 +634,12 @@ class SchedulePolicy:
                 queue_len=len(waiting_queue),
                 num_candidates=num_candidates,
                 copies_skipped=copies_skipped,
+                rematched=len(waiting_queue) if rematch is None else len(rematch),
             )
         return temporary_deprioritized
 
-    # [passes, seconds, queued, candidates, copies skipped]; None until the first pass.
+    # [passes, seconds, queued, candidates, copies skipped, rematched]; None until
+    # the first pass.
     _prefix_match_stats: Optional[List[Union[int, float]]] = None
 
     def _note_prefix_match_pass(
@@ -647,6 +649,7 @@ class SchedulePolicy:
         queue_len: int,
         num_candidates: int,
         copies_skipped: int,
+        rematched: int,
     ) -> None:
         stats = self._prefix_match_stats
         if stats is None:
@@ -655,25 +658,29 @@ class SchedulePolicy:
                 "(SGLANG_K31_WAITING_PREFIX_MATCH_NO_COPY=1): in-batch key %d tokens",
                 max(0, IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD),
             )
-            stats = self._prefix_match_stats = [0, 0.0, 0, 0, 0]
+            stats = self._prefix_match_stats = [0, 0.0, 0, 0, 0, 0]
         stats[0] += 1
         stats[1] += seconds
         stats[2] += queue_len
         stats[3] += num_candidates
         stats[4] += copies_skipped
+        stats[5] += rematched
         if stats[0] % WAITING_PREFIX_MATCH_LOG_EVERY == 0:
             passes = WAITING_PREFIX_MATCH_LOG_EVERY
             logger.info(
                 "Waiting-queue prefix match: passes=%d mean_ms=%.3f last_ms=%.3f "
-                "mean_queue=%.1f mean_candidates=%.1f copies_skipped=%d",
+                "mean_queue=%.1f mean_candidates=%.1f copies_skipped=%d "
+                "rematched=%d (refresh passes %d)",
                 stats[0],
                 stats[1] * 1e3 / passes,
                 seconds * 1e3,
                 stats[2] / passes,
                 stats[3] / passes,
                 stats[4],
+                stats[5],
+                envs.SGLANG_SPF_MATCH_REFRESH_PASSES.get(),
             )
-            stats[1:] = [0.0, 0, 0, 0]
+            stats[1:] = [0.0, 0, 0, 0, 0]
 
     def _prefix_rematch_rids(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
@@ -1490,11 +1497,7 @@ class PrefillAdder:
         prefix, as its admission check will."""
         if not self.reserve_chunked_tail:
             return None
-        with (
-            self._lock_node(beside.last_node)
-            if beside.last_node is not None
-            else nullcontext()
-        ):
+        with self._lock_waiting_prefix(beside):
             remaining = int(self.rem_total_tokens)
         return (
             remaining
@@ -1930,6 +1933,31 @@ class PrefillAdder:
         finally:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
+
+    @contextmanager
+    def _lock_waiting_prefix(self, req: Req):
+        """Pin a waiting request's cached prefix. SGLANG_SPF_MATCH_REFRESH_PASSES
+        keeps a skipped waiter's last match, whose node a device eviction may have
+        deleted since (no host tier keeps it); re-match it as admission will."""
+        if req.last_node is None:
+            yield None
+            return
+        try:
+            lock = self.tree_cache.lock(req.last_node)
+        except KeyError as e:
+            # Node ids are never re-minted: only this id missing means a stale match.
+            if e.args[:1] != (req.last_node,):
+                raise
+            match_kv_cache(
+                req,
+                self.tree_cache,
+                req.origin_input_ids if not req.output_ids else None,
+            )
+            lock = self.tree_cache.lock(req.last_node)
+        try:
+            yield None
+        finally:
+            self.tree_cache.unlock(lock)
 
     def add_one_req_ignore_eos(self, req: Req):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -2392,6 +2420,9 @@ class PrefillAdder:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
+        branch_head_fate = getattr(self.tree_cache, "branch_head_fate", None)
+        if branch_head_fate is not None:
+            branch_head_fate.on_admit(req)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req

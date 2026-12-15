@@ -92,6 +92,485 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
+
+# K31_PFUSE v1.0 (prefill-k PFKG414.1, 12-13 PST, Claude Code; VR200 internal; default off). The served form of PFUSE (PFAB
+# hecate:1597648: UP +7.92 ms a forward on PP1-PP6, descriptors equal, engaged). SGLANG_K31_PFUSE=1: send_kvcache_dcp sends the packed
+# DCP chunk from one vectorized pass per chunk for every decode DCP rank: the same pack rows, descriptors, SEND_CALLS split and engine
+# calls as the served packed path (gates: lev/pfuse_srv/test_pfuse_srv.py, lev/skipkv/v06/test_pfuse_v06.py,
+# kit/pfab/test/test_pfuse_served.py). A layout it does not cover (draft entries, no pack cache, SEND_CALLS <= 0, no custom pool, an
+# odd index-K layout, a pack that does not fit) runs the served path (counted fb). Unset, or any value but 1: the served code.
+# In-situ check: the first SGLANG_K31_PFUSE_CHECK_FIRST (8) rank sends of a process and every SGLANG_K31_PFUSE_CHECK_EVERY-th (61;
+# 0 = none) are checked before PFUSE submits anything: the served packed path runs on the CPU (private cache, computed bases, a
+# capture executor: no device op, no transfer); its pack segments (pointers, rows, widths) must equal the segments PFUSE packed for
+# this chunk (kept in the real chunk cache, so a pack reused across ranks is checked too) and its engine-call lists must equal PFUSE's.
+# A mismatch fails loudly: a 'K31_PFUSE v1.0 CHECK FAIL' line on stderr and logger.error, PFUSE off for the rest of the process, and
+# this send goes through the served path, so no PFUSE bytes leave after a failed check (SGLANG_K31_PFUSE_ON_FAIL=raise raises).
+# Proof lines on stderr: 'K31_PFUSE v1.0 engaged' at import; every 60 s of sends the counts and the check time ('on').
+_K31_PFUSE = os.environ.get("SGLANG_K31_PFUSE", "0").strip() == "1"
+_K31_PFUSE_CHECK_FIRST = int(os.environ.get("SGLANG_K31_PFUSE_CHECK_FIRST", "8"))
+_K31_PFUSE_CHECK_EVERY = int(os.environ.get("SGLANG_K31_PFUSE_CHECK_EVERY", "61"))
+_K31_PFUSE_ON_FAIL = os.environ.get("SGLANG_K31_PFUSE_ON_FAIL", "served").strip()
+if _K31_PFUSE_CHECK_FIRST < 0 or _K31_PFUSE_CHECK_EVERY < 0 or _K31_PFUSE_ON_FAIL not in ("served", "raise"):
+    raise ValueError(
+        "K31_PFUSE v1.0: SGLANG_K31_PFUSE_CHECK_FIRST and _CHECK_EVERY must be >= 0, SGLANG_K31_PFUSE_ON_FAIL served or raise"
+    )
+_K31_PFUSE_LOCK = threading.Lock()
+_K31_PFUSE_KEYS = ("sends", "fb", "redst", "chk_ok", "chk_fail", "chk_skip", "chk_err")
+_k31_pf = {"n": dict.fromkeys(_K31_PFUSE_KEYS, 0), "seq": 0, "off": False, "chk_s": 0.0, "chk_max_s": 0.0, "t_log": 0.0}
+_K31_Z1 = np.zeros(1, dtype=np.int64)
+if _K31_PFUSE:
+    os.write(2, ("K31_PFUSE v1.0 engaged pid=%d check_first=%d check_every=%d on_fail=%s\n" % (
+        os.getpid(), _K31_PFUSE_CHECK_FIRST, _K31_PFUSE_CHECK_EVERY, _K31_PFUSE_ON_FAIL)).encode())
+
+
+def _k31_pf_line(tag):
+    st = _k31_pf
+    n = st["n"]
+    nchk = n["chk_ok"] + n["chk_fail"] + n["chk_skip"] + n["chk_err"]
+    return "K31_PFUSE v1.0 %s pid=%d %s chk_ms_total=%.1f chk_ms_mean=%.3f chk_ms_max=%.3f off=%d\n" % (
+        tag, os.getpid(), " ".join("%s=%d" % (k, n[k]) for k in _K31_PFUSE_KEYS), st["chk_s"] * 1e3,
+        st["chk_s"] * 1e3 / nchk if nchk else 0.0, st["chk_max_s"] * 1e3, st["off"])
+
+
+def _k31_pf_count(key, clock=time.monotonic):
+    st = _k31_pf
+    with _K31_PFUSE_LOCK:
+        st["n"][key] += 1
+        now = clock()
+        if now - st["t_log"] >= 60.0:
+            st["t_log"] = now
+            os.write(2, _k31_pf_line("on").encode())
+
+
+def _k31_plan_only_bases(pack_buffer, segments):
+    """pack_dcp_row_segments (common/dcp_pack.py fb66a5c5 l.103-165) without the device: the same plan loop, None cases, row
+    concatenation and bases; no set_device, H2D row copy, gather launch or stream sync (modes planonly / hostonly)."""
+    from sglang.srt.disaggregation.common.dcp_pack import (
+        _GATHER_BLOCK_BYTES,
+        _MAX_GATHER_GRID_Y,
+    )
+
+    plan = []
+    offset = 0
+    for ptrs, rows, widths in segments:
+        n = int(np.asarray(rows).size)
+        widths = [int(width) for width in widths]
+        if len(ptrs) != len(widths):
+            raise ValueError(
+                f"PD DCP pack segment has {len(ptrs)} buffers but {len(widths)} widths"
+            )
+        if n == 0 or not ptrs:
+            plan.append((rows, widths, offset, n))
+            continue
+        if -(-n * max(widths) // _GATHER_BLOCK_BYTES) > _MAX_GATHER_GRID_Y:
+            return None
+        plan.append((rows, widths, offset, n))
+        offset += n * sum(widths)
+    if not pack_buffer.fits(offset):
+        return None
+    all_rows = [np.asarray(rows, dtype=np.int64) for rows, _, _, n in plan if n]
+    if all_rows:
+        np.concatenate(all_rows)  # the served host step before its H2D copy
+    base_ptr = pack_buffer.get_ptr()
+    bases = []
+    for _, widths, seg_offset, n in plan:
+        seg_bases = []
+        entry_offset = seg_offset
+        for width in widths:
+            seg_bases.append(base_ptr + entry_offset)
+            entry_offset += n * width
+        bases.append(seg_bases)
+    return bases
+
+def _k31_pfuse_runs(brk, n):
+    """Run starts and lengths of n rows given brk[i] = 'a run ends after row i' (row_transfer_blocks' run_starts / run_lens)."""
+    starts = np.flatnonzero(brk)
+    starts += 1
+    starts = np.concatenate((_K31_Z1, starts))
+    lens = np.empty_like(starts)
+    lens[:-1] = starts[1:] - starts[:-1]
+    lens[-1] = n - starts[-1]
+    return starts, lens
+
+def _k31_pfuse_desc(chunk, dst_kv_indices, page_size):
+    """The rank-independent part of every decode rank's descriptors for one destination page table: source addresses and lengths
+    for the whole chunk in the served order (rank, then entry, then run), destination offsets without the rank's buffer bases,
+    and each rank's run ranges and place in that order."""
+    spans, local, bases, widths, pieces = chunk["spans"], chunk["local"], chunk["bases"], chunk["widths"], chunk["pieces"]
+    dst_pages = np.asarray(dst_kv_indices, dtype=np.int64)
+    lq, lr = np.divmod(local, page_size)
+    pg = dst_pages[lq]
+    rows = pg * page_size
+    rows += lr
+    n = int(rows.size)
+    brk = (rows[1:] - rows[:-1]) != 1  # packed sources are consecutive, so a run breaks where the destination row does
+    for start, _ in spans:  # runs never cross decode ranks (served: one row_transfer_blocks call per rank)
+        if 0 < start < n:
+            brk[start - 1] = True
+    starts_m, lens_m = _k31_pfuse_runs(brk, n)
+    bounds = [b for span in spans for b in span]
+    mr = np.searchsorted(starts_m, bounds).tolist()
+    w = np.asarray(widths, dtype=np.int64)[:, None]
+    src_m = starts_m * w
+    src_m += np.asarray(bases[0], dtype=np.int64)[:, None]
+    dst_m = rows[starts_m] * w
+    len_m = lens_m * w
+    xr = None
+    src_x, dst_x, len_x = [], [], []
+    if pieces:
+        # index-K units are consecutive only within one destination page (every piece has more units a page than tokens)
+        brk_x = brk | (lr[1:] == 0)
+        starts_x, lens_x = _k31_pfuse_runs(brk_x, n)
+        xr = np.searchsorted(starts_x, bounds).tolist()
+        pg_x = pg[starts_x]
+        lr_x = lr[starts_x]
+        for (width, unit_offset, units_per_page), piece_bases in zip(pieces, bases[1:]):
+            units = pg_x * units_per_page
+            units += lr_x
+            if unit_offset:
+                units += unit_offset
+            sx = starts_x * width
+            src_x.append(sx[None, :] + np.asarray(piece_bases, dtype=np.int64)[:, None])
+            dst_x.append(units * width)
+            len_x.append(lens_x * width)
+    parts_s, parts_l, place = [], [], []
+    pos = 0
+    for r in range(len(spans)):
+        a, b = mr[2 * r], mr[2 * r + 1]
+        count = 0
+        for e in range(src_m.shape[0]):
+            parts_s.append(src_m[e, a:b])
+            parts_l.append(len_m[e, a:b])
+            count += b - a
+        if xr is not None:
+            c, d = xr[2 * r], xr[2 * r + 1]
+            for k in range(len(src_x)):
+                for j in range(src_x[k].shape[0]):
+                    parts_s.append(src_x[k][j, c:d])
+                    parts_l.append(len_x[k][c:d])
+                    count += d - c
+        place.append((pos, count))
+        pos += count
+    return {
+        "src": np.concatenate(parts_s) if parts_s else _K31_Z1[:0],
+        "len": np.concatenate(parts_l) if parts_l else _K31_Z1[:0],
+        "dst_m": dst_m,
+        "dst_x": dst_x,
+        "mr": mr,
+        "xr": xr,
+        "place": place,
+        "nbuf": [x.shape[0] for x in src_x],
+    }
+
+class _K31Capture:
+    """K31_SKIPKV v0.6: an executor that runs nothing; it records each submitted send's three lists (from the (session, blocks) form of
+    _transfer_data / _k31_transfer_surrogate or the (session, src, dst, lengths) form of the engine call) and returns a finished 0."""
+
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, fn, mooncake_session_id, *args):
+        if len(args) == 1:
+            blocks = args[0]
+            lists = tuple(list(x) for x in zip(*blocks)) if blocks else ([], [], [])
+        else:
+            lists = tuple(list(x) for x in args)
+        self.calls.append(lists)
+        future = concurrent.futures.Future()
+        future.set_result(0)
+        return future
+
+
+def _k31_segs_diff(got, ref):
+    """None when PFUSE's pack segments equal the served path's (pointers, rows by value, widths), else where they first differ."""
+    if ref is None:
+        return "served path made no pack"
+    if got is None or len(got) != len(ref):
+        return "segment count %s vs served %d" % (None if got is None else len(got), len(ref))
+    for i, ((pg, rg, wg), (pr, rr, wr)) in enumerate(zip(got, ref)):
+        if [int(p) for p in pg] != [int(p) for p in pr]:
+            return "segment %d pointers" % i
+        if [int(w) for w in wg] != [int(w) for w in wr]:
+            return "segment %d widths" % i
+        rg, rr = np.asarray(rg), np.asarray(rr)
+        if rg.shape != rr.shape:
+            return "segment %d rows %s vs served %s" % (i, rg.shape, rr.shape)
+        bad = np.flatnonzero(rg != rr)
+        if bad.size:
+            j = int(bad[0])
+            return "segment %d row %d: %d vs served %d (%d rows differ)" % (i, j, int(rg[j]), int(rr[j]), bad.size)
+    return None
+
+
+def _k31_pfuse_check(mgr, mooncake_session_id, prefill_kv_indices, dst_kv_indices, kw, segs, calls):
+    """K31_PFUSE v1.0 in-situ check of one rank send before it is submitted: the served packed path on the CPU (private cache,
+    computed bases, capture executor; no device op, no transfer) against PFUSE's pack segments and engine-call lists. Returns None
+    when they are equal, or when the check is skipped (a layout the served path does not pack) or errs (counted); else the first
+    mismatch."""
+    t0 = time.perf_counter()
+    what = None
+    try:
+        cap = _K31Capture()
+        ref_cache = {}
+        plan = build_dcp_token_transfer_plan(
+            prefill_kv_indices,
+            dst_kv_indices,
+            physical_page_size=mgr.kv_args.page_size,
+            dcp_size=kw["dst_dcp_size"],
+            dcp_rank=kw["dst_dcp_rank"],
+            src_page_offset=kw["src_page_offset"],
+            decode_prefix_len=kw["decode_prefix_len"],
+            num_kv_tokens=kw["num_kv_tokens"],
+            draft_rows_collapsed=kw["draft_rows_collapsed"],
+        )
+        if plan.empty():
+            what = "calls: the served plan of this rank is empty, PFUSE has %d calls" % len(calls)
+        else:
+            ret = mgr._send_kvcache_dcp_chunk_packed(
+                mooncake_session_id,
+                prefill_kv_indices,
+                plan,
+                dst_kv_indices=dst_kv_indices,
+                src_kv_ptrs=kw["src_kv_ptrs"],
+                dst_kv_ptrs=kw["dst_kv_ptrs"],
+                dst_kv_item_lens=kw["dst_kv_item_lens"],
+                dcp_token_item_lens=kw["dcp_token_item_lens"],
+                num_target=kw["num_target"],
+                dst_dcp_size=kw["dst_dcp_size"],
+                dst_dcp_rank=kw["dst_dcp_rank"],
+                src_page_offset=kw["src_page_offset"],
+                decode_prefix_len=kw["decode_prefix_len"],
+                num_kv_tokens=kw["num_kv_tokens"],
+                draft_rows_collapsed=kw["draft_rows_collapsed"],
+                dsa_index_k=kw["dsa_index_k"],
+                pack_buffer=kw["pack_buffer"],
+                pack_cache=ref_cache,
+                executor=cap,
+                k31_ref=True,
+            )
+            if ret is None:
+                _k31_pf_count("chk_skip")
+                return None
+            what = _k31_segs_diff(segs, ref_cache.get("k31_ref_segments"))
+            if what is None:
+                got = [tuple(c) for c in calls]
+                if cap.calls != got:
+                    i = next((i for i, (a, b) in enumerate(zip(cap.calls, got)) if a != b), min(len(cap.calls), len(got)))
+                    what = "calls: first differing call %d of served %d / PFUSE %d (descriptors served %d / PFUSE %d)" % (
+                        i, len(cap.calls), len(got), sum(len(c[0]) for c in cap.calls), sum(len(c[0]) for c in got))
+    except Exception as e:  # a check that cannot run never breaks the send; it is counted and printed
+        _k31_pf_count("chk_err")
+        if _k31_pf["n"]["chk_err"] <= 3:
+            os.write(2, ("K31_PFUSE v1.0 CHECK ERR pid=%d %s: %s\n" % (os.getpid(), type(e).__name__, str(e)[:300])).encode())
+        return None
+    finally:
+        dt = time.perf_counter() - t0
+        with _K31_PFUSE_LOCK:
+            _k31_pf["chk_s"] += dt
+            _k31_pf["chk_max_s"] = max(_k31_pf["chk_max_s"], dt)
+    if what is None:
+        _k31_pf_count("chk_ok")
+    return what
+
+
+def _k31_pfuse_fail(what, dst_dcp_rank, num_kv_tokens, seq):
+    """A failed in-situ check: loud line, PFUSE off for the rest of the process; raise under SGLANG_K31_PFUSE_ON_FAIL=raise."""
+    st = _k31_pf
+    with _K31_PFUSE_LOCK:
+        st["n"]["chk_fail"] += 1
+        st["off"] = True
+        nfail = st["n"]["chk_fail"]
+    line = ("K31_PFUSE v1.0 CHECK FAIL pid=%d rank=%d tokens=%d seq=%d what=%s; PFUSE is off for the rest of this process and "
+            "this send goes through the served path" % (os.getpid(), dst_dcp_rank, num_kv_tokens, seq, what))
+    if nfail <= 20 or nfail % 100 == 0:
+        os.write(2, (line + "\n").encode())
+        os.write(2, _k31_pf_line("fail").encode())
+        logger.error(line)
+    if _K31_PFUSE_ON_FAIL == "raise":
+        raise RuntimeError(line)
+
+
+def _k31_pfuse_send(
+    mgr,
+    mooncake_session_id,
+    prefill_kv_indices,
+    dst_kv_indices,
+    *,
+    src_kv_ptrs,
+    dst_kv_ptrs,
+    dst_kv_item_lens,
+    dcp_token_item_lens,
+    num_target,
+    num_draft,
+    dst_dcp_size,
+    dst_dcp_rank,
+    src_page_offset,
+    decode_prefix_len,
+    num_kv_tokens,
+    draft_rows_collapsed,
+    dsa_index_k,
+    pack_buffer,
+    pack_cache,
+    executor,
+):
+    """One decode DCP rank's share of a chunk, sent as the served packed path sends it, from one vectorized pass per chunk for
+    every rank (K31_SKIPKV v0.6 mode pfuse, which PFAB measured; here always with the real pack). Returns None, having sent nothing,
+    when the served path must run: a layout PFUSE does not cover (draft entries, no pack cache, SEND_CALLS <= 0, no custom pool,
+    odd index-K layout), an input the served path rejects (it raises there), a pack that does not fit (the served path then falls
+    back per rank), or a failed in-situ check."""
+    page_size = mgr.kv_args.page_size
+    dcp = dst_dcp_size
+    served_calls = envs.SGLANG_DISAGG_DCP_SEND_CALLS.get()
+    if (
+        num_draft
+        or num_target <= 0
+        or pack_buffer is None
+        or pack_cache is None
+        or not mgr.enable_custom_mem_pool
+        or not envs.SGLANG_DISAGG_DCP_CHUNK_PACK.get()
+        or served_calls <= 0
+        or not num_kv_tokens
+        or num_kv_tokens < 0
+        or dcp <= 0
+        or not 0 <= dst_dcp_rank < dcp
+        or len(dst_kv_ptrs) < num_target
+        or decode_prefix_len % (page_size * dcp)
+    ):
+        return None
+    pieces = ()
+    ix_dst = ()
+    if dsa_index_k is not None:
+        ix_src, ix_dst, page_bytes = dsa_index_k
+        value_bytes, scale_bytes = mgr.kv_args.dsa_index_k_token_bytes
+        if (
+            not ix_src
+            or len(ix_dst) != len(ix_src)
+            or page_bytes % value_bytes
+            or (page_size * value_bytes) % scale_bytes
+        ):
+            return None
+        pieces = tuple(
+            (width, offset // width, page_bytes // width)
+            for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes))
+        )
+        if min(units_per_page for _, _, units_per_page in pieces) <= page_size:
+            return None
+    widths = [dcp_token_item_lens[e] for e in range(num_target)]
+    key = (
+        "k31_pfuse",
+        dcp,
+        src_page_offset,
+        decode_prefix_len,
+        num_kv_tokens,
+        tuple((src_kv_ptrs[e], widths[e]) for e in range(num_target)),
+        None if dsa_index_k is None else (tuple(dsa_index_k[0]), dsa_index_k[2]),
+    )
+    chunk = pack_cache.get(key)
+    if chunk is None:
+        from sglang.srt.disaggregation.common.dcp_pack import pack_dcp_row_segments
+
+        # Rank r owns the chunk offsets t = first_r + k * dcp (build_dcp_token_transfer_plan); its local destination row is
+        # (src_page_offset * page_size + t) // dcp = (src_page_offset * page_size + first_r) // dcp + k.
+        chunk_start = decode_prefix_len + src_page_offset * page_size
+        base_local = src_page_offset * page_size
+        t_parts, l_parts, spans = [], [], []
+        pos = 0
+        for r in range(dcp):
+            first = (r - chunk_start) % dcp
+            t = np.arange(first, num_kv_tokens, dcp, dtype=np.int64)
+            lo = (base_local + first) // dcp
+            t_parts.append(t)
+            l_parts.append(np.arange(lo, lo + t.size, dtype=np.int64))
+            spans.append((pos, pos + int(t.size)))
+            pos += int(t.size)
+        offsets = np.concatenate(t_parts)
+        local = np.concatenate(l_parts)
+        q, rem = np.divmod(offsets, page_size)
+        src_page = np.asarray(prefill_kv_indices, dtype=np.int64)[q]
+        rows = src_page * page_size
+        rows += rem
+        segments = [([src_kv_ptrs[e] for e in range(num_target)], rows, list(widths))]
+        for width, unit_offset, units_per_page in pieces:
+            units = src_page * units_per_page  # = rows // page_size * units_per_page + unit_offset + rows % page_size
+            if unit_offset:
+                units += unit_offset
+            units += rem
+            segments.append((dsa_index_k[0], units, [width] * len(dsa_index_k[0])))
+        pack_cache.clear()
+        bases = pack_dcp_row_segments(pack_buffer, segments)
+        if bases is None:
+            return None
+        chunk = {"spans": spans, "local": local, "bases": bases, "widths": widths, "pieces": pieces, "dst": None, "desc": None,
+                 "segs": segments}
+        pack_cache[key] = chunk
+    if chunk["dst"] is None or (
+        chunk["dst"] is not dst_kv_indices and not np.array_equal(chunk["dst"], dst_kv_indices)
+    ):
+        if chunk["dst"] is not None:
+            _k31_pf_count("redst")
+        chunk["desc"] = _k31_pfuse_desc(chunk, dst_kv_indices, page_size)
+        chunk["dst"] = dst_kv_indices
+    desc = chunk["desc"]
+    pos, count = desc["place"][dst_dcp_rank]
+    if count == 0:
+        _k31_pf_count("sends")
+        return mgr._await_transfer_futures([])
+    a, b = desc["mr"][2 * dst_dcp_rank], desc["mr"][2 * dst_dcp_rank + 1]
+    parts_d = [desc["dst_m"][e, a:b] + int(dst_kv_ptrs[e]) for e in range(num_target)]
+    if desc["xr"] is not None:
+        c, d = desc["xr"][2 * dst_dcp_rank], desc["xr"][2 * dst_dcp_rank + 1]
+        for dst_x in desc["dst_x"]:
+            parts_d.extend(dst_x[c:d] + int(ptr) for ptr in ix_dst)
+    dst = np.concatenate(parts_d)
+    src = desc["src"][pos : pos + count]
+    lens = desc["len"][pos : pos + count]
+    step = -(-count // served_calls)
+    calls = [
+        (src[i : i + step].tolist(), dst[i : i + step].tolist(), lens[i : i + step].tolist())
+        for i in range(0, count, step)
+    ]
+    with _K31_PFUSE_LOCK:
+        seq = _k31_pf["seq"]
+        _k31_pf["seq"] = seq + 1
+    if seq < _K31_PFUSE_CHECK_FIRST or (_K31_PFUSE_CHECK_EVERY and seq % _K31_PFUSE_CHECK_EVERY == 0):
+        what = _k31_pfuse_check(
+            mgr,
+            mooncake_session_id,
+            prefill_kv_indices,
+            dst_kv_indices,
+            dict(
+                src_kv_ptrs=src_kv_ptrs,
+                dst_kv_ptrs=dst_kv_ptrs,
+                dst_kv_item_lens=dst_kv_item_lens,
+                dcp_token_item_lens=dcp_token_item_lens,
+                num_target=num_target,
+                dst_dcp_size=dst_dcp_size,
+                dst_dcp_rank=dst_dcp_rank,
+                src_page_offset=src_page_offset,
+                decode_prefix_len=decode_prefix_len,
+                num_kv_tokens=num_kv_tokens,
+                draft_rows_collapsed=draft_rows_collapsed,
+                dsa_index_k=dsa_index_k,
+                pack_buffer=pack_buffer,
+            ),
+            chunk["segs"],
+            calls,
+        )
+        if what is not None:
+            _k31_pfuse_fail(what, dst_dcp_rank, num_kv_tokens, seq)
+            return None
+    _k31_pf_count("sends")
+    futures = [
+        executor.submit(mgr.engine.batch_transfer_sync, mooncake_session_id, s, d, n)
+        for s, d, n in calls
+    ]
+    try:
+        return mgr._await_transfer_futures(futures)
+    finally:
+        # No write may outlive this call: the next rank reuses the pack.
+        concurrent.futures.wait(futures)
+
+
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
     "Number of mooncake_session_ids un-blacklisted via probe.",
@@ -1749,6 +2228,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         pack_buffer,
         pack_cache: Optional[dict],
         executor: concurrent.futures.ThreadPoolExecutor,
+        k31_ref: bool = False,  # K31_PFUSE v1.0: the in-situ check's reference call (no device op)
     ) -> Optional[int]:
         """Send one decode DCP rank's rows of a chunk from a shared pack.
 
@@ -1836,7 +2316,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             if pack_cache is not None:
                 pack_cache.clear()
-            bases = pack_dcp_row_segments(pack_buffer, segments)
+            if k31_ref:  # K31_PFUSE v1.0 check: the served bases on the CPU, no H2D copy, gather or sync; segments kept
+                bases = _k31_plan_only_bases(pack_buffer, segments)
+                pack_cache["k31_ref_segments"] = segments
+            else:
+                bases = pack_dcp_row_segments(pack_buffer, segments)
             if bases is None:
                 return None
             chunk_pack = (spans, bases)
@@ -1962,6 +2446,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         num_draft = self.kv_args.num_draft_entries
         num_target = len(src_kv_ptrs) - num_draft
+        if _K31_PFUSE and not _k31_pf["off"]:  # K31_PFUSE v1.0 (default off): the packed send from one pass per chunk
+            ret = _k31_pfuse_send(
+                self,
+                mooncake_session_id,
+                prefill_kv_indices,
+                dst_kv_indices,
+                src_kv_ptrs=src_kv_ptrs,
+                dst_kv_ptrs=dst_kv_ptrs,
+                dst_kv_item_lens=dst_kv_item_lens,
+                dcp_token_item_lens=dcp_token_item_lens,
+                num_target=num_target,
+                num_draft=num_draft,
+                dst_dcp_size=dst_dcp_size,
+                dst_dcp_rank=dst_dcp_rank,
+                src_page_offset=src_page_offset,
+                decode_prefix_len=decode_prefix_len,
+                num_kv_tokens=num_kv_tokens,
+                draft_rows_collapsed=draft_rows_collapsed,
+                dsa_index_k=dsa_index_k,
+                pack_buffer=pack_buffer,
+                pack_cache=pack_cache,
+                executor=executor,
+            )
+            if ret is not None:
+                self._dcp_send_stats["packed"] += 1
+                return ret
+            _k31_pf_count("fb")
         vectorized = envs.SGLANG_DISAGG_DCP_VECTORIZED_BLOCKS.get()
         group = contiguous_runs if vectorized else group_concurrent_contiguous
         stats_on = envs.SGLANG_DISAGG_DCP_SEND_STATS_INTERVAL.get() > 0

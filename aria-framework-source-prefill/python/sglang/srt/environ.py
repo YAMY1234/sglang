@@ -207,6 +207,21 @@ class EnvFloat(EnvField):
             raise ValueError(f'"{value}" is not a valid float value')
 
 
+class PPEarlySendLinkerLevel(IntEnum):
+    """PP PD early send of a last KV chunk when an external cache linker loads prefixes.
+
+    OFF: no early send with an external linker
+    UNLOADED: only requests the linker loaded nothing for in that micro-batch;
+        the early-sent set is then the same on every stage
+    LANDED: also requests whose load landed on this stage; a stage whose load
+        failed keeps the request for its result, which aborts it there
+    """
+
+    OFF = 0
+    UNLOADED = 1
+    LANDED = 2
+
+
 class GateGemvMode(IntEnum):
     """Small-batch Inkling gate linear implementation.
 
@@ -996,6 +1011,9 @@ class Envs:
     # worker only once its forward completed, as the last stage does, instead of at launch with the forward's
     # event; a transfer worker blocked on that event holds up every ready chunk queued behind it.
     SGLANG_PP_PD_EARLY_SEND_WHEN_READY = EnvBool(False)
+    # Under SGLANG_PP_PD_PREFILL_EARLY_SEND: also with an external cache linker, for the requests
+    # PPEarlySendLinkerLevel names. A load's verdict is one stage's own; the set of loads is not.
+    SGLANG_PP_PD_EARLY_SEND_EXTERNAL_LINKER = EnvInt(PPEarlySendLinkerLevel.OFF)
     # Under SGLANG_PP_PD_PREFILL_EARLY_SEND and SGLANG_PP_PD_PREFILL_RELEASE_RELAY: each stage frees an early-sent
     # request's row, KV lock and Mamba slot in the Nth release round after it enters the inflight queue (1 = that
     # round), once its own send of it has ended; streaming, the sender and the metadata buffer still wait for

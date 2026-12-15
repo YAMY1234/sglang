@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from array import array
 from collections import OrderedDict
 from dataclasses import replace
@@ -81,7 +83,14 @@ def _k31_note_skipped_donation(req) -> None:
 # is a chunk-end checkpoint, and the cap walk below keeps it next to the path tip.
 # Arbitrary bound on remembered branch-head node ids; ids of evicted nodes age out.
 _MAMBA_BRANCH_HEAD_MAX_PINS = 1 << 16
-_mamba_branch_head_stats = {"pins": 0, "holds": 0, "splits": 0, "tracks": 0}
+_mamba_branch_head_stats = {
+    "pins": 0,
+    "holds": 0,
+    "splits": 0,
+    "tracks": 0,
+    "reages": 0,
+    "reage_noop": 0,
+}
 
 
 @lru_cache(maxsize=1)
@@ -154,6 +163,223 @@ def note_mamba_branch_head_event(kind: str, depth: int) -> None:
         )
 
 
+# SGLANG_MAMBA_BRANCH_HEAD_HOST_REAGE (default off): each cap walk through a pinned
+# branch head whose state is host-only re-ages it to host MRU, as a match ending there
+# would, so the head lives as long as its path stays active. Heads on device are left
+# alone: device eviction backs them up to host MRU anyway.
+BRANCH_HEAD_HOST_REAGE_ENV = "SGLANG_MAMBA_BRANCH_HEAD_HOST_REAGE"
+# SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS (default off; logging only): MambaBranchHeadFate.
+BRANCH_HEAD_FATE_STATS_ENV = "SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS"
+
+
+class MambaBranchHeadFate:
+    """Where a request's branch-head state was when it was admitted, and how long
+    host Mamba states lived (SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS=1; logging only).
+
+    Each match notes its result on the request; at admission the request is classified
+    and counted once, with the served length read after the host load-back
+    (req.prefix_len), so a declined load is not counted as served:
+      served      the served prefix ends at the head (its state was used);
+      past        the matched state lies past the head (a continuation turn);
+      declined    the head's state matched on host but the load was declined;
+      dev, host   a node ends at the head and holds a state the match did not use;
+      lost_dev, lost_host, lost_unseen
+                  the head node is a pinned head with no state left; the suffix is the
+                  tier the cap walk last saw it in (unseen: no cap walk since its pin);
+      nopin       the head node has no state and was never pinned here;
+      nonode      the Full KV reaches the head but no node ends there;
+      nokv, nokv_sub
+                  the Full KV in the tree stops short of the head (another worker, KV
+                  evicted, or a first turn); _sub: the request names a parent session;
+      gone        the matched KV end left the tree between the match and admission.
+    Host state age: seconds from a state's host backup to its host free, for frees
+    outside the per-path cap walk (watermark and leaf eviction); cap-walk frees are
+    counted apart. One window line per LOG_EVERY_S on attention TP rank 0.
+    Counters are cumulative; ages are per window. Never raises into the scheduler.
+    """
+
+    LOG_EVERY_S = 60.0
+    FATES = (
+        "served",
+        "past",
+        "declined",
+        "dev",
+        "host",
+        "lost_dev",
+        "lost_host",
+        "lost_unseen",
+        "nopin",
+        "nonode",
+        "nokv",
+        "nokv_sub",
+        "gone",
+    )
+    MAX_LOST = 1 << 16
+    MAX_AGES = 1 << 16
+
+    def __init__(self, mamba: "MambaComponent", log_rank: bool):
+        self.mamba = mamba
+        self.log_rank = log_rank
+        self.counts = dict.fromkeys(self.FATES, 0)
+        # Pinned head node ids whose state the cap walk found gone -> last tier seen.
+        self.lost: OrderedDict = OrderedDict()
+        self.born: dict = {}  # host Mamba slot -> monotonic time of its backup
+        self.ages: list = []
+        self.cap_frees = 0
+        self.unstamped = 0
+        self.errors = 0
+        self.windows = 0
+        self.t0 = time.monotonic()
+
+    def _err(self, where: str) -> None:
+        self.errors += 1
+        if self.errors <= 3:
+            logger.exception("Mamba branch-head fate: error in %s (counted)", where)
+
+    # ---- head fate ----
+
+    def note_lost(self, node_id, tier: Optional[str]) -> None:
+        self.lost[node_id] = tier
+        self.lost.move_to_end(node_id)
+        while len(self.lost) > self.MAX_LOST:
+            self.lost.popitem(last=False)
+
+    def on_match(self, req, match_result) -> None:
+        """Note what the match found; on_admit classifies it once (a waiting request
+        is matched again every scheduling round)."""
+        req.branch_head_fate = None
+        try:
+            head = mamba_branch_head_len(req, self.mamba.mamba_checkpoint_grid)
+            if head is None:
+                return
+            req.branch_head_fate = (
+                head,
+                match_result.device_prefix_len + match_result.host_hit_length,
+                match_result.full_kv_hit_length,
+                match_result.last_visited_node_id,
+            )
+        except Exception:  # noqa: BLE001
+            self._err("match")
+
+    def on_admit(self, req) -> None:
+        """Count the request once, at its admission, after the host load-back."""
+        try:
+            noted = getattr(req, "branch_head_fate", None)
+            if noted is None or getattr(req, "branch_head_fate_done", False):
+                return
+            req.branch_head_fate_done = True
+            self.counts[self._classify(req, *noted)] += 1
+            self.tick()
+        except Exception:  # noqa: BLE001
+            self._err("admit")
+
+    def _classify(self, req, head: int, state: int, kv: int, end) -> str:
+        if state > head:
+            return "past"
+        if state == head:
+            # Served is read after the load-back folded the host hit into prefix_len.
+            return "served" if int(req.prefix_len) >= head else "declined"
+        if kv < head or end is None:
+            return "nokv_sub" if getattr(req, "parent_session_id", None) else "nokv"
+        return self._head_node_fate(end, head)
+
+    def _head_node_fate(self, end_node_id, head: int) -> str:
+        mamba = self.mamba
+        tc = mamba.tree_core
+        ct = mamba.component_type
+        try:
+            (path,) = tc.collect_path_info([end_node_id])
+        except Exception:  # noqa: BLE001  (the matched node left the tree before admission)
+            return "gone"
+        for info in path:
+            if info.path_end < head:
+                continue
+            if info.path_end > head:
+                return "nonode"
+            node_id = info.node_id
+            if tc.get_component_device_value(node_id, ct) is not None:
+                return "dev"
+            if tc.component_has_host_value_only(node_id, ct):
+                return "host"
+            pins = mamba.branch_head_pins
+            if node_id in pins:
+                return "lost_" + (pins[node_id] or "unseen")
+            if node_id in self.lost:
+                return "lost_" + (self.lost[node_id] or "unseen")
+            return "nopin"
+        return "nonode"
+
+    # ---- host state age ----
+
+    @staticmethod
+    def _slots(t) -> list:
+        if t is None or t.device.type != "cpu":
+            return []  # never read a device tensor
+        return t.reshape(-1).tolist()
+
+    def on_backup(self, comp_xfers) -> None:
+        try:
+            now = time.monotonic()
+            for transfer in comp_xfers.get(ComponentType.MAMBA, ()):
+                for slot in self._slots(transfer.host_indices):
+                    self.born[slot] = now
+        except Exception:  # noqa: BLE001
+            self._err("backup")
+
+    def on_host_free(self, tensors, cap: bool) -> None:
+        try:
+            now = time.monotonic()
+            for t in tensors:
+                for slot in self._slots(t):
+                    born = self.born.pop(slot, None)
+                    if cap:
+                        self.cap_frees += 1
+                    elif born is None:
+                        self.unstamped += 1
+                    elif len(self.ages) < self.MAX_AGES:
+                        self.ages.append(now - born)
+            self.tick()
+        except Exception:  # noqa: BLE001
+            self._err("free")
+
+    # ---- window line ----
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if now - self.t0 < self.LOG_EVERY_S:
+            return
+        secs, self.t0 = now - self.t0, now
+        ages, self.ages = sorted(self.ages), []
+        cap, self.cap_frees = self.cap_frees, 0
+        unstamped, self.unstamped = self.unstamped, 0
+        self.windows += 1
+        if not self.log_rank:
+            return
+
+        def q(p: float) -> float:
+            return round(ages[min(len(ages) - 1, int(p * len(ages)))], 1) if ages else -1.0
+
+        stats = _mamba_branch_head_stats
+        logger.info(
+            "Mamba branch-head fate window: secs=%.1f fate=%s pins=%d reages=%d "
+            "reage_noop=%d host_age_s={'n': %d, 'p10': %s, 'p50': %s, 'p90': %s, "
+            "'max': %s} host_cap_frees=%d host_unstamped=%d errors=%d",
+            secs,
+            self.counts,
+            len(self.mamba.branch_head_pins or ()),
+            stats["reages"],
+            stats["reage_noop"],
+            len(ages),
+            q(0.1),
+            q(0.5),
+            q(0.9),
+            q(1.0),
+            cap,
+            unstamped,
+            self.errors,
+        )
+
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -202,6 +428,10 @@ class MambaComponent(TreeComponent):
             and not params.disable
             else None
         )
+        self._in_path_cap = False  # set while the per-path cap walk frees states
+        self.branch_head_fate: Optional[MambaBranchHeadFate] = None
+        self._branch_head_host_reage: Optional[bool] = None  # resolved at first use
+        self._init_branch_head_words(getattr(params, "tp_cache_group", None))
         # SGLANG_K31_MAMBA_PREV_STATE_HOLD: the cap walk keeps the tip's nearest state ancestor.
         self.k31_prev_state_hold = (
             envs.SGLANG_K31_MAMBA_PREV_STATE_HOLD.get() and not params.disable
@@ -235,6 +465,76 @@ class MambaComponent(TreeComponent):
                 "checkpoints"
             )
 
+    def _init_branch_head_words(self, tp_group=None) -> None:
+        """SGLANG_MAMBA_BRANCH_HEAD_HOST_REAGE and SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS;
+        both act only where branch heads are pinned."""
+        reage = os.environ.get(BRANCH_HEAD_HOST_REAGE_ENV, "0") == "1"
+        fate = os.environ.get(BRANCH_HEAD_FATE_STATS_ENV, "0") == "1"
+        self._branch_head_host_reage = False if not reage else None
+        self.branch_head_fate = None
+        if self.branch_head_pins is None:
+            for word, on in ((BRANCH_HEAD_HOST_REAGE_ENV, reage), (BRANCH_HEAD_FATE_STATS_ENV, fate)):
+                if on:
+                    logger.warning(
+                        "Mamba branch-head snapshot: %s=1 requested but inactive: no "
+                        "branch-head pins (SGLANG_MAMBA_BRANCH_HEAD_TOKEN_IDS unset, no "
+                        "Mamba extra buffer, or the cache is disabled)",
+                        word,
+                    )
+            self._branch_head_host_reage = False
+            return
+        if fate:
+            try:
+                log_rank = tp_group is None or torch.distributed.get_rank(group=tp_group) == 0
+            except Exception:  # noqa: BLE001  (no process group: a single rank)
+                log_rank = True
+            self.branch_head_fate = MambaBranchHeadFate(self, log_rank)
+            self.cache.branch_head_fate = self.branch_head_fate
+            logger.info(
+                "Mamba branch-head fate stats: on (%s=1), window line every %.0f s",
+                BRANCH_HEAD_FATE_STATS_ENV,
+                MambaBranchHeadFate.LOG_EVERY_S,
+            )
+
+    def _host_reage_enabled(self) -> bool:
+        """Resolve SGLANG_MAMBA_BRANCH_HEAD_HOST_REAGE against the tree core once."""
+        if self._branch_head_host_reage is None:
+            tc = self.tree_core
+            refresh = getattr(tc, "k31_refresh_session_path", None)
+            supported = getattr(tc, "k31_session_refresh_supported", None)
+            ok = refresh is not None and (supported is None or bool(supported()))
+            self._branch_head_host_reage = ok
+            if ok:
+                logger.info(
+                    "Mamba branch-head snapshot: host re-age on (%s=1), tree core %s",
+                    BRANCH_HEAD_HOST_REAGE_ENV,
+                    type(tc).__name__,
+                )
+            else:
+                logger.warning(
+                    "Mamba branch-head snapshot: %s=1 requested but inactive: %s has no "
+                    "session-path refresh",
+                    BRANCH_HEAD_HOST_REAGE_ENV,
+                    type(tc).__name__,
+                )
+        return self._branch_head_host_reage
+
+    def _reage_branch_head(self, node_id: NodeId, depth: int) -> None:
+        """Move a host-only branch-head state to host MRU (H113 S3b's refresh)."""
+        out = self.tree_core.k31_refresh_session_path(node_id)
+        stats = _mamba_branch_head_stats
+        if out is not None and out[1]:
+            stats["reages"] += 1
+            if stats["reages"] == 1 or stats["reages"] % 10000 == 0:
+                logger.info(
+                    "Mamba branch-head snapshot: host re-age at depth %d (reages=%d noop=%d)",
+                    depth,
+                    stats["reages"],
+                    stats["reage_noop"],
+                )
+        else:
+            stats["reage_noop"] += 1
+
     def note_branch_head_insert(
         self, *, req: Req, inserted_len: int, tail_node_id: NodeId
     ) -> None:
@@ -264,16 +564,25 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         skip = tuple(c for c in self.cache.tree_components if c != ct)
         (path,) = self.tree_core.collect_path_info([tail_node_id])
+        fate = self.branch_head_fate
+        reage = self._branch_head_host_reage is not False and self._host_reage_enabled()
         for info in path:
             node_id = info.node_id
             if node_id == tail_node_id or node_id not in pins:
                 continue
-            has_state = self.tree_core.get_component_device_value(
+            on_device = self.tree_core.get_component_device_value(node_id, ct) is not None
+            host_only = not on_device and self.tree_core.component_has_host_value_only(
                 node_id, ct
-            ) is not None or self.tree_core.component_has_host_value_only(node_id, ct)
-            if not has_state:
+            )
+            if not (on_device or host_only):
+                if fate is not None:
+                    fate.note_lost(node_id, pins[node_id])
                 del pins[node_id]
                 continue
+            if fate is not None:
+                pins[node_id] = "dev" if on_device else "host"  # last tier seen
+            if host_only and reage:
+                self._reage_branch_head(node_id, info.path_end)
             if info.num_children != 1:
                 continue
             receipt = self.tree_core.inc_lock_ref(node_id, skip_lock_components=skip)
@@ -1533,6 +1842,8 @@ class MambaComponent(TreeComponent):
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
         if self._mamba_pool_host is None:
             return
+        if self.branch_head_fate is not None:
+            self.branch_head_fate.on_host_free(host_values, self._in_path_cap)
         if self.cache._k31_state_fate is not None:
             self.cache._k31_state_fate.on_free("host", host_values)
         for host_value in host_values:
@@ -1552,27 +1863,31 @@ class MambaComponent(TreeComponent):
             fate_ctx = None if fate is None else fate.ctx
             if fate is not None:
                 fate.ctx = "caph"  # the frees below are the per-path cap's
+            in_path_cap, self._in_path_cap = self._in_path_cap, True
             try:
-                self._hold_branch_heads(action.tail_node_id, held)
-                if self.k31_prev_state_hold:
-                    self._hold_prev_state(action.tail_node_id, held)
-                self.tree_core.evict_excess_path_states(
-                    action.tail_node_id,
-                    result.device_frees,
-                    result.host_frees,
-                    result.cache_actions,
-                )
-                if self.cache._mamba_path_cap_counts_host:
-                    self.cache.mamba_retention_counts["path_cap_host_frees"] += len(
-                        result.host_frees.get(self.component_type, ())
-                    )
-            finally:
                 try:
-                    self.cache._apply_eviction_result(result)
+                    self._hold_branch_heads(action.tail_node_id, held)
+                    if self.k31_prev_state_hold:
+                        self._hold_prev_state(action.tail_node_id, held)
+                    self.tree_core.evict_excess_path_states(
+                        action.tail_node_id,
+                        result.device_frees,
+                        result.host_frees,
+                        result.cache_actions,
+                    )
+                    if self.cache._mamba_path_cap_counts_host:
+                        self.cache.mamba_retention_counts["path_cap_host_frees"] += len(
+                            result.host_frees.get(self.component_type, ())
+                        )
                 finally:
-                    self._release_branch_heads(held)
-                    if fate is not None:
-                        fate.ctx = fate_ctx
+                    try:
+                        self.cache._apply_eviction_result(result)
+                    finally:
+                        self._release_branch_heads(held)
+                        if fate is not None:
+                            fate.ctx = fate_ctx
+            finally:
+                self._in_path_cap = in_path_cap
             if getattr(self.cache, "_k31_caph_on", False):
                 self.cache._k31_caph_tick()
             return
@@ -1585,6 +1900,8 @@ class MambaComponent(TreeComponent):
         if isinstance(action, FreeComponentHostSlot):
             if self.cache._k31_state_fate is not None:
                 self.cache._k31_state_fate.on_free("host", action.host_indices)
+            if self.branch_head_fate is not None:
+                self.branch_head_fate.on_host_free(action.host_indices, self._in_path_cap)
             for host_indices in action.host_indices:
                 if host_indices is not None and host_indices.numel() > 0:
                     self.cache.cache_controller.append_host_mem_release(

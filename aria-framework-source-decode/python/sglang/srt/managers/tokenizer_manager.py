@@ -916,6 +916,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if (
+            self.gc_policy is not None
+            and self.gc_policy.untrack_prompt
+            and isinstance(obj, GenerateReqInput)
+        ):
+            # SGLANG_K31_TM_GC_UNTRACK_PROMPT: young collections stop walking the prompt ids.
+            self.gc_policy.untrack_ids(obj.input_ids)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)

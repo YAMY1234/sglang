@@ -176,6 +176,7 @@ def _k31pf_bf16r_check_logits(*args, **kwargs):
 
 
 _k31pf_bf16r_u_logged = False
+_K31_IDXMX_GRAPH_LOGGED = False  # K31_IDXK4: the prefill graph split op's MXFP4 query line, once a process
 
 
 def _k31pf_bf16r_unfused_logits(*args, **kwargs):
@@ -907,6 +908,62 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.wk.weight.data = merged[: self.head_dim]
         self.weights_proj.weight.data = merged[self.head_dim :]
         self._wk_gate_weight = merged
+
+    def _k31_idxmx_graph_query(
+        self, query: torch.Tensor, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
+    ):
+        """K31_IDXK4 in the prefill graph split op (PCG/BCG): the MXFP4 index query and head gates that the eager prefill path
+        makes in forward_cuda (the same head-gate input, then _k31ht_idxmx.quantize_query). The split op's own FP8 query
+        (act_quant or the FP8 head-gate kernel) is not a K31_IDXK4 operand: the MXFP4 ragged logits and the fused scorer read
+        q.q4 / q.sf. Returns None when K31_IDXK4 is off, so the split op is unchanged then."""
+        global _K31_IDXMX_GRAPH_LOGGED
+        if _k31ht_idxmx is None:
+            return None
+        # The head-gate input exactly as forward_cuda builds x_for_gate for its K31_IDXK4 branch.
+        if _use_aiter and _is_gfx95_supported and isinstance(x, tuple) and len(x) == 3:
+            x_for_gate = x
+        elif isinstance(x, tuple):
+            assert len(x) in (
+                2,
+                3,
+            ), "For tuple input, only (x, x_s) or (x, x_s, y) formats are accepted"
+            x_q, x_s = x[0], x[1]
+            if (
+                x_s is not None
+                and x_q.dim() == 2
+                and x_s.dim() == 2
+                and x_q.shape[0] == x_s.shape[0]
+            ):
+                m, n = x_q.shape
+                ng = x_s.shape[1]
+                if ng > 0 and n % ng == 0:
+                    group = n // ng
+                    x_for_gate = (
+                        x_q.to(torch.float32)
+                        .view(m, ng, group)
+                        .mul_(x_s.to(torch.float32).unsqueeze(-1))
+                        .view(m, n)
+                        .to(torch.bfloat16)
+                    )
+                else:
+                    x_for_gate = x_q.to(torch.bfloat16)
+            else:
+                x_for_gate = x_q.to(torch.bfloat16)
+        else:
+            x_for_gate = x
+        if not _K31_IDXMX_GRAPH_LOGGED:
+            _K31_IDXMX_GRAPH_LOGGED = True
+            logger.info(
+                "K31_IDXK4 prefill graph split op: MXFP4 index query + head gates "
+                "(the eager prefill path's quantize_query), rows %d",
+                query.shape[0],
+            )
+        return _k31ht_idxmx.quantize_query(
+            query.contiguous(),
+            self._weights_proj_bf16_in_fp32_out(x_for_gate),
+            self.softmax_scale,
+            id(self),
+        )
 
     def _weights_proj_bf16_in_fp32_out(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]

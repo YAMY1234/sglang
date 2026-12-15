@@ -3865,8 +3865,17 @@ class KimiK3DeltaAttention(nn.Module):
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 cur.wait_stream(alt)
             else:
-                fused_states, _ = self.fused_qkvg_proj(hidden_states)
-                qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
+                _cvf = (
+                    _k31pf_convfe_inproj(self, hidden_states) if _K31PF_CONVFE else None
+                )
+                if _cvf is not None:
+                    # CONVF-E: q / k / v already convolved (planes view), g its own plane
+                    qkv, g_proj_states = _cvf
+                else:
+                    fused_states, _ = self.fused_qkvg_proj(hidden_states)
+                    qkv, g_proj_states = torch.split(
+                        fused_states, self.split_sizes, dim=-1
+                    )
                 beta, forget_gate = self._unfused_b_f(hidden_states, defer_f_b)
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
@@ -3900,6 +3909,8 @@ class KimiK3DeltaAttention(nn.Module):
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
+            if _K31PF_CONVFE:
+                _k31pf_convfe_note_fb(forward_batch)
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
                 hidden_states, defer_f_b=defer_f_b
             )
@@ -4487,6 +4498,54 @@ def _k31po_mxq1_parse() -> int:
 _K31PO_MXQ1 = _k31po_mxq1_parse()
 _K31PO_MXQ1_ON = _K31PO_MXQ1 == 1
 _K31PO_MXQ1_MERGED = _K31PO_MXQ1 == 2
+
+
+# K31PF_CONVFE v0.1 (prefill-k PFKG372.3, CONVF-E, DESIGN_CONVF_1209 s16 / s17): inert unless K31PF_CONVFE=1.
+_K31PF_CONVFE = __import__("os").environ.get("K31PF_CONVFE", "0") == "1"
+
+
+def _k31pf_convfe_mod():
+    import sys as _sys
+
+    mod = _sys.modules.get("k31_convfe")
+    if mod is not None or _sys.modules.get("k31_convfe__failed"):
+        return mod
+    try:
+        import importlib.util as _ilu
+        import os as _os
+
+        path = _os.environ.get("K31PF_CONVFE_FILE", "")
+        if path:
+            spec = _ilu.spec_from_file_location("k31_convfe", path)
+            mod = _ilu.module_from_spec(spec)
+            _sys.modules["k31_convfe"] = mod
+            spec.loader.exec_module(mod)
+        else:
+            from sglang.srt.layers.attention.linear import k31_convfe as mod
+
+            _sys.modules["k31_convfe"] = mod
+        __import__("logging").getLogger(__name__).info(
+            "K31PF_CONVFE module v%s md5 %s from %s", mod.VERSION, mod.FILE_MD5, mod.__file__
+        )
+    except Exception as exc:  # noqa: BLE001 -- the served path stays
+        _sys.modules.pop("k31_convfe", None)
+        _sys.modules["k31_convfe__failed"] = True
+        __import__("logging").getLogger(__name__).warning(
+            "K31PF_CONVFE module not loaded (%s: %s); served path", type(exc).__name__, exc
+        )
+        mod = None
+    return mod
+
+
+def _k31pf_convfe_note_fb(forward_batch) -> None:
+    mod = _k31pf_convfe_mod()
+    if mod is not None:
+        mod.note_fb(forward_batch)
+
+
+def _k31pf_convfe_inproj(kda_layer, hidden_states):
+    mod = _k31pf_convfe_mod()
+    return None if mod is None else mod.inproj(kda_layer, hidden_states)
 # Eager calls in this process: [quantize once (1), merged GEMM (2)].
 K31PO_MXQ1_CALLS = [0, 0]
 

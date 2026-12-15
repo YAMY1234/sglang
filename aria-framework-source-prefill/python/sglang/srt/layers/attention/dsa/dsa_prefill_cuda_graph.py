@@ -174,7 +174,11 @@ def pcg_dsa_indexer_prefill_split(
         enable_dual_stream=False,
         forward_batch=forward_batch,
     )
-    if (
+    # K31_IDXK4: the MXFP4 index query + head gates of the eager prefill path (None when off).
+    mx_query = indexer._k31_idxmx_graph_query(query, x)
+    if mx_query is not None:
+        q_fp8, weights = mx_query
+    elif (
         _is_cuda
         and indexer.bf16_head_gate
         and indexer.skip_rope

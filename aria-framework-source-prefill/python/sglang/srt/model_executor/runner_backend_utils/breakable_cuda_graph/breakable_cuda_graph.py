@@ -23,6 +23,7 @@ captured region needs no other owner.
 """
 
 import functools
+import gc
 import threading
 import warnings
 from contextvars import ContextVar
@@ -296,6 +297,30 @@ class BreakableCUDAGraph:
         self._segments.append(graph)
 
 
+# K31 PCAPFIX v0 (gc-quiet capture, 11-27; Modified by NVIDIA). PyTorch's pinned CachingHostAllocator records a
+# block's free event on every stream the block was used on; if a cyclic-gc run frees a pinned block (used by a
+# non_blocking copy on the capture stream) while that stream captures, the event is recorded inside the graph,
+# cudaEventQuery on it returns cudaErrorInvalidValue, and the next pinned allocation raises 'invalid argument'.
+# freeze_gc() collects once before the whole capture loop; garbage made after that (e.g. by an earlier shape's
+# metadata) can still be freed by automatic gc inside a later capture. Collect before each outermost capture
+# opens (its stream is not capturing yet) and keep automatic gc off until it closes.
+_gc_quiet = {"depth": 0, "was_enabled": False}
+
+
+def _gc_quiet_enter() -> None:
+    if _gc_quiet["depth"] == 0:
+        gc.collect()
+        _gc_quiet["was_enabled"] = gc.isenabled()
+        gc.disable()
+    _gc_quiet["depth"] += 1
+
+
+def _gc_quiet_exit() -> None:
+    _gc_quiet["depth"] = max(0, _gc_quiet["depth"] - 1)
+    if _gc_quiet["depth"] == 0 and _gc_quiet["was_enabled"]:
+        gc.enable()
+
+
 class BreakableCUDAGraphCapture:
     """Context manager that captures the enclosed code as one or more
     torch.cuda.CUDAGraph segments separated by eager break points.
@@ -329,6 +354,14 @@ class BreakableCUDAGraphCapture:
         self._current_graph_needs_instantiate = False
 
     def __enter__(self):
+        _gc_quiet_enter()
+        try:
+            return self._enter()
+        except BaseException:
+            _gc_quiet_exit()
+            raise
+
+    def _enter(self):
         _install_wait_stream_hook()
         if self._stream is not None:
             self._stream_ctx = get_device_module().stream(self._stream)
@@ -342,6 +375,12 @@ class BreakableCUDAGraphCapture:
         return self
 
     def __exit__(self, *args: object):
+        try:
+            return self._exit(*args)
+        finally:
+            _gc_quiet_exit()
+
+    def _exit(self, *args: object):
         try:
             self._end_current_segment()
         finally:

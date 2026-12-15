@@ -303,6 +303,22 @@ _K31_L3_SPLIT_AT_STATES = (
 )
 _K31_L3_SPLIT_KEYS_MAX = 1 << 16  # cut keys remembered for the restore count (stats only)
 
+# SGLANG_K31_VICTIM_L3_STATE_REQUERY=1 (rev13, default off; scheduler.py has the issuing half):
+# an arrival lookup past an A-165 candidate node (host KV, no KDA state) that the lookup gate
+# declines as absent counts as the miss the armed node-start query waits for, so that query is
+# issued.
+_K31_L3_STATE_REQUERY = (
+    _K31_VICTIM_L3
+    and _K31_L3_REV13
+    and os.environ.get("SGLANG_K31_VICTIM_L3_STATE_REQUERY", "0") == "1"
+)
+_K31_L3_REQUERY_KEYS = (
+    "a165_requery_gate_absent",  # gate-declined lookups past an armed node: node-start now due
+    "a165_requery_held",  # node-start lookups marked for the query hold
+    "gate_absent_kv_over_state",  # gate-declined lookups whose anchor is past the state match
+    "gate_absent_kv_over_state_tokens",  # resident KV between that match and the anchor
+)
+
 
 def _k31_pool_tokens(pool) -> int:
     """Host pool capacity in the units available_size() and the peek budget use: logical
@@ -312,6 +328,152 @@ def _k31_pool_tokens(pool) -> int:
 
 def _k31_env_float(name: str, default: float) -> float:
     return float(os.environ.get(name, "") or default)
+
+
+# ---- victim-L3 rev13 evict-tick stamps (SGLANG_K31_VICTIM_L3_TICK_STAMPS=1, log-only) ----
+# Parts of one evict-mode tick (_K31L3Walk._evict_tick, scheduler thread, after the launch):
+# the occupancy check, the dry-run peek, the records (_evict_records, evict_seq, walk gen),
+# the state fate (on_watermark), the stock host eviction, the writer enqueue and the
+# window publish. "other" is the rest of the tick (the stamps' own laps included).
+_K31_TS_PARTS = ("check", "peek", "records", "fate", "evict_host", "enqueue", "publish", "other")
+(
+    _K31_TS_CHECK,
+    _K31_TS_PEEK,
+    _K31_TS_RECORDS,
+    _K31_TS_FATE,
+    _K31_TS_EVICT_HOST,
+    _K31_TS_ENQUEUE,
+    _K31_TS_PUBLISH,
+    _K31_TS_OTHER,
+) = range(len(_K31_TS_PARTS))
+
+
+class _K31TickStamps:
+    """Untraced perf_counter split of every evict-mode tick, plus thread CPU per tick. One
+    line per tick that walked at least min_tokens KV tokens or took slow_ms; one window
+    line per window_s with ms per second held by part (scheduler thread only)."""
+
+    def __init__(self, window_s: float, min_tokens: int, slow_ms: float):
+        self.window_s = window_s
+        self.min_tokens = min_tokens
+        self.slow_s = slow_ms / 1e3
+        n = len(_K31_TS_PARTS)
+        self.cur = [0.0] * n
+        self.t0 = self.t = 0.0
+        self.c0 = 0.0
+        self.walked = [0, 0]  # FULL tokens, MAMBA units, this tick
+        self.nodes = 0
+        self.records = 0
+        self._win_reset()
+        self.window_t0 = time.monotonic()
+
+    def _win_reset(self) -> None:
+        self.win = [0.0] * len(_K31_TS_PARTS)
+        self.win_ticks = 0
+        self.win_evicting = 0
+        self.win_cpu = 0.0
+        self.win_tot_ms: list = []
+        self.win_walked = [0, 0]
+        self.win_nodes = 0
+        self.win_records = 0
+        self.win_lines = 0
+        self.win_idle_s = 0.0
+
+    def begin(self) -> None:
+        self.c0 = time.thread_time()
+        self.t0 = self.t = time.perf_counter()
+        cur = self.cur
+        for i in range(len(cur)):
+            cur[i] = 0.0
+        self.walked[0] = self.walked[1] = 0
+        self.nodes = self.records = 0
+
+    def lap(self, i: int) -> None:
+        now = time.perf_counter()
+        self.cur[i] += now - self.t
+        self.t = now
+
+    def note(self, full: bool, walked: int, nodes: int, records: int) -> None:
+        self.walked[0 if full else 1] += walked
+        self.nodes += nodes
+        self.records += records
+
+    def end(self, evicted: bool) -> None:
+        now = time.perf_counter()
+        cur = self.cur
+        cur[_K31_TS_OTHER] += now - self.t
+        tot = now - self.t0
+        self.win_ticks += 1
+        if not evicted:
+            # O(1) passes: one occupancy check per pool; only their total is kept.
+            self.win_idle_s += tot
+        else:
+            cpu = time.thread_time() - self.c0
+            self.win_evicting += 1
+            self.win_cpu += cpu
+            if len(self.win_tot_ms) < 8192:
+                self.win_tot_ms.append(tot * 1e3)
+            win = self.win
+            for i in range(len(cur)):
+                win[i] += cur[i]
+            self.win_walked[0] += self.walked[0]
+            self.win_walked[1] += self.walked[1]
+            self.win_nodes += self.nodes
+            self.win_records += self.records
+            if self.walked[0] >= self.min_tokens or tot >= self.slow_s:
+                self.win_lines += 1
+                logger.info(
+                    "K31 L3 evict tick: wall=%.3f ms=%.3f cpu_ms=%.3f kv_walked=%d "
+                    "mamba_walked=%d nodes=%d records=%d | %s",
+                    time.time(),
+                    tot * 1e3,
+                    cpu * 1e3,
+                    self.walked[0],
+                    self.walked[1],
+                    self.nodes,
+                    self.records,
+                    " ".join(
+                        f"{name}={cur[i] * 1e3:.3f}" for i, name in enumerate(_K31_TS_PARTS)
+                    ),
+                )
+        mono = time.monotonic()
+        if mono - self.window_t0 >= self.window_s:
+            self._log(mono - self.window_t0)
+            self.window_t0 = mono
+            self._win_reset()
+
+    def _log(self, window_s: float) -> None:
+        win, n = self.win, max(1, self.win_evicting)
+        tots = sorted(self.win_tot_ms)
+
+        def pct(q: float) -> float:
+            return tots[min(len(tots) - 1, int(q * len(tots)))] if tots else 0.0
+
+        held = (sum(win) + self.win_idle_s) * 1e3 / window_s
+        logger.info(
+            "K31 L3 evict tick window_s=%.0f: ticks=%d evicting=%d held_ms/s=%.3f "
+            "cpu_ms/s=%.3f idle_ms/s=%.4f | evicting tick ms p50=%.3f p99=%.3f max=%.3f | "
+            "ms/s %s | ms/evicting tick %s | kv_walked=%d mamba_walked=%d nodes=%d "
+            "records=%d tick_lines=%d",
+            window_s,
+            self.win_ticks,
+            self.win_evicting,
+            held,
+            self.win_cpu * 1e3 / window_s,
+            self.win_idle_s * 1e3 / window_s,
+            pct(0.5),
+            pct(0.99),
+            tots[-1] if tots else 0.0,
+            " ".join(
+                f"{name}={win[i] * 1e3 / window_s:.3f}" for i, name in enumerate(_K31_TS_PARTS)
+            ),
+            " ".join(f"{name}={win[i] * 1e3 / n:.3f}" for i, name in enumerate(_K31_TS_PARTS)),
+            self.win_walked[0],
+            self.win_walked[1],
+            self.win_nodes,
+            self.win_records,
+            self.win_lines,
+        )
 
 
 class _K31L3Walk:
@@ -362,6 +524,14 @@ class _K31L3Walk:
         # record, one KDA state at its tip). The host slots are freed at once; allocation stamps
         # void a write whose pages were reused first. =walk keeps the write-behind walk below.
         self.write_mode = "walk" if os.environ.get(e + "WRITE", "evict") == "walk" else "evict"
+        # TICK_STAMPS=1 (evict mode; default 0 = off): log-only split of each evict tick.
+        self._tick_stamps: Optional[_K31TickStamps] = None
+        if self.write_mode == "evict" and os.environ.get(e + "TICK_STAMPS", "0") == "1":
+            self._tick_stamps = _K31TickStamps(
+                window_s=float(getattr(backend, "window_s", 60.0) or 60.0),
+                min_tokens=int(_k31_env_float(e + "TICK_STAMPS_MIN_TOKENS", 65536)),
+                slow_ms=_k31_env_float(e + "TICK_STAMPS_SLOW_MS", 50.0),
+            )
         self.mark = min(0.999, max(0.5, _k31_env_float(e + "EVICT_MARK", 0.95)))
         self.evict_pass_nodes = max(1, int(_k31_env_float(e + "EVICT_PASS_NODES", 256)))
         # MIN_TIP_TOKENS > 0 (evict mode; default 0 = off): a chain record whose tip sits under
@@ -475,6 +645,9 @@ class _K31L3Walk:
         """O(1) per host pool unless its occupancy reached the mark. Every rank evicts the same
         nodes at the same pass (identical trees and pool occupancy, as for the stock on-demand
         host eviction); only the records, which never feed back, are rank-local."""
+        st = self._tick_stamps
+        if st is not None:
+            st.begin()
         evicted = False
         for ct, pool in ((ComponentType.FULL, self.kv_pool), (ComponentType.MAMBA, self.mamba_pool)):
             if pool is None:
@@ -482,13 +655,21 @@ class _K31L3Walk:
             size = _k31_pool_tokens(pool)
             need = int((1.0 - self.mark) * size) + 1 - int(pool.available_size())
             if need > 0:
+                if st is not None:
+                    st.lap(_K31_TS_CHECK)
                 self._evict(ct, need)
                 evicted = True
         if evicted:
+            if st is not None:
+                st.lap(_K31_TS_CHECK)
             try:
                 self._publish()
             except Exception:  # noqa: BLE001
                 self._error("publish")
+            if st is not None:
+                st.lap(_K31_TS_PUBLISH)
+        if st is not None:
+            st.end(evicted)
 
     def _evict(self, ct, need: int) -> None:
         # The dry run names, in order, the nodes the stock eviction of `walked` units frees
@@ -500,6 +681,9 @@ class _K31L3Walk:
         except Exception:  # noqa: BLE001  (no eviction this pass; the stock path still guards)
             self._error("peek")
             return
+        st = self._tick_stamps
+        if st is not None:
+            st.lap(_K31_TS_PEEK)
         if not walked:
             return
         records, seq = [], 0
@@ -515,20 +699,29 @@ class _K31L3Walk:
             except Exception:  # noqa: BLE001
                 records = []
                 self._error("enqueue")
+        if st is not None:
+            st.lap(_K31_TS_RECORDS)
         fate = self.cache._k31_state_fate
         fate_ctx = None if fate is None else fate.ctx
         if fate is not None:
             fate.on_watermark(ct, nodes, records, self._PEEK_LEAF)
+        if st is not None:
+            st.lap(_K31_TS_FATE)
         try:
             self.cache.evict_host(walked, ct)
         finally:
             if fate is not None:
                 fate.ctx = fate_ctx
+        if st is not None:
+            st.lap(_K31_TS_EVICT_HOST)
         if records:
             try:
                 self.backend.evict_records(records, seq, time.monotonic())
             except Exception:  # noqa: BLE001
                 self._error("enqueue")
+        if st is not None:
+            st.lap(_K31_TS_ENQUEUE)
+            st.note(ct == ComponentType.FULL, int(walked), len(nodes), len(records))
 
     def _evict_records(self, ct, nodes) -> tuple:
         """One record per evicted chain (a run where each node is the parent of the one before):
@@ -2318,6 +2511,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _wb_evict_batch = False
     # SGLANG_MAMBA_PATH_CAP_COUNTS_HOST, set by _init_mamba_path_cap_counts_host.
     _mamba_path_cap_counts_host = False
+    # SGLANG_MAMBA_BRANCH_HEAD_FATE_STATS: the Mamba component's MambaBranchHeadFate.
+    branch_head_fate = None
     # SGLANG_HICACHE_MAMBA_BACKUP_BEFORE_DEMOTE / SGLANG_LOG_MAMBA_DEMOTE_DROPS,
     # set by _init_mamba_demote_watch.
     _mamba_demote_watch = False
@@ -4064,6 +4259,88 @@ class UnifiedRadixCache(BasePrefixCache):
             split.wrap_controller(self.cache_controller)
         split.tick()
 
+    # ---- PP prefill evict-ahead (SGLANG_PP_PREFILL_EVICT_AHEAD=1) and its untraced
+    # eviction-site and load-back stamps (SGLANG_PP_PREFILL_EVICT_STAMPS=1) ----
+    # Device eviction for the next admission runs at a fixed point of the PP prefill
+    # loop, after this pass's launch, where the host otherwise waits on a forward the
+    # GPU is still running. Admission then finds the room free and evicts less itself.
+    # It is the stock eviction walk, run earlier: it sizes against the free space and
+    # locks before this pass's result processing and releases, so it can evict more
+    # than admission would have (at most cap_tokens, kept as free room) and pick
+    # other LRU victims. Every input is rank-identical, so every rank picks the same.
+
+    _evict_ahead: Optional["_EvictAhead"] = None
+
+    def init_evict_ahead(self, *, ahead: bool, chunk_tokens: int) -> bool:
+        """Engage the evict-ahead stamps, and with ``ahead`` the eviction itself
+        (PP prefill event loop entry, after HiCache init). Returns whether it runs."""
+        if self.disable or self._evict_ahead is not None:
+            return self._evict_ahead is not None
+        self._evict_ahead = _EvictAhead(self, ahead=ahead, chunk_tokens=chunk_tokens)
+        ea = self._evict_ahead
+        logger.info(
+            "PP prefill evict-ahead: %s (SGLANG_PP_PREFILL_EVICT_AHEAD=%d, "
+            "SGLANG_PP_PREFILL_EVICT_STAMPS=%s): head_reqs=%d chunk_tokens=%d "
+            "cap_tokens=%d (max_fraction %.3f of %d) log_every=%d forwards; stamps: "
+            "eviction by site (ahead, admit, admit/lb, other) and load-back spans; "
+            "tree core %s%s",
+            "on" if ahead else "stamps only",
+            int(ahead),
+            os.environ.get("SGLANG_PP_PREFILL_EVICT_STAMPS", "0"),
+            ea.head_reqs,
+            ea.chunk_tokens,
+            ea.cap_tokens,
+            ea.max_fraction,
+            ea.pool_tokens,
+            ea.log_every,
+            type(self.tree_core).__name__,
+            ea.mark_text(),
+        )
+        return True
+
+    def evict_ahead_words(self, ahead: bool) -> list:
+        """The env words that shape this rank's evict-ahead tree, as ints for the stage
+        vote: [ahead, mark (exact, scaled by 2**53), mark_max_tokens (page-rounded),
+        at the loop top (SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest, mark mode only)]."""
+        mark, cap = _EvictAhead.read_mark_words(ahead, self.page_size, warn=False)
+        at_top = _EvictAhead.read_at_loop_top(ahead, mark, warn=False)
+        return [int(ahead), int(mark * (1 << 53)), cap, int(at_top)]
+
+    def evict_ahead_at_loop_top(self) -> bool:
+        """Whether the engaged evict-ahead runs its pass at the PP loop top."""
+        ea = self._evict_ahead
+        return ea is not None and ea.at_loop_top
+
+    def evict_ahead_loop_top(self) -> None:
+        """Once per PP prefill pass at the loop top, on every stage, before it waits
+        for its launch credit (first stage) or its relay input (the others); only with
+        SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest. evict_ahead_pass then keeps only the
+        counters and the stats line."""
+        ea = self._evict_ahead
+        if ea is not None and ea.at_loop_top:
+            ea.loop_top()
+
+    def evict_site_enter(self, site: str) -> None:
+        """Label the device evictions that follow (scheduler thread)."""
+        ea = self._evict_ahead
+        if ea is not None:
+            ea.site = site
+
+    def evict_site_exit(self, admit_seconds: float) -> None:
+        ea = self._evict_ahead
+        if ea is not None:
+            ea.site = "other"
+            ea.admit_s += admit_seconds
+
+    def evict_ahead_pass(self, waiting_queue, chunked_req, launched: bool) -> None:
+        """Once per PP prefill pass at its fixed post-launch point, on every stage."""
+        # SGLANG_K31_EVICT_SPLIT_STAMPS: close one pass of the eviction split (log-only;
+        # a no-op when off).
+        self.k31_evict_split_pass()
+        ea = self._evict_ahead
+        if ea is not None:
+            ea.pass_end(waiting_queue, chunked_req, launched)
+
     # ---- K31: coalesced frees for the batched walk (SGLANG_K31_EVICT_BATCH_COALESCE=1) ----
     # A batch's demotes run back to back: nothing between them reads the KV
     # allocator, and the walk reads it again only after the batch. So the
@@ -5144,6 +5421,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 walk.evict_pass_nodes,
                 int(getattr(walk.backend, "evq_max", 0)) >> 20,
             )
+            ts = walk._tick_stamps
+            if ts is not None:
+                logger.info(
+                    "K31 L3 evict tick stamps: on (SGLANG_K31_VICTIM_L3_TICK_STAMPS=1): parts %s; "
+                    "one line per tick walking >= %d KV tokens or >= %.0f ms, one window line "
+                    "per %.0f s (ms/s held by part)",
+                    ",".join(_K31_TS_PARTS),
+                    ts.min_tokens,
+                    ts.slow_s * 1e3,
+                    ts.window_s,
+                )
             if walk.state_tips:
                 logger.info(
                     "K31 L3 rev13 state restore: on (SGLANG_K31_VICTIM_L3_STATE_RESTORE=1): "
@@ -5254,10 +5542,39 @@ class UnifiedRadixCache(BasePrefixCache):
             self._k31_l3_a165_stats = dict.fromkeys(
                 ("a165_armed", "a165_refetch", "a165_issued", "a165_direct", "a165_hit",
                  "a165_attached", "a165_lost", "a165_miss", "a165_no_start", "a165_short",
-                 "a165_skip_missed"),
+                 "a165_skip_missed")
+                + (_K31_L3_REQUERY_KEYS if _K31_L3_STATE_REQUERY else ()),
                 0,
             )
         return self._k31_l3_a165
+
+    def k31_l3_requery_count(self, key: str, n: int = 1) -> None:
+        """SGLANG_K31_VICTIM_L3_STATE_REQUERY counters (printed in the rev13 window's sched=)."""
+        self._k31_l3_a165_state()
+        self._k31_l3_a165_stats[key] = self._k31_l3_a165_stats.get(key, 0) + n
+
+    def k31_l3_requery_summary(self) -> str:
+        self._k31_l3_a165_state()
+        st = self._k31_l3_a165_stats
+        keys = ("a165_armed", "a165_refetch", "a165_issued", "a165_direct", "a165_hit",
+                "a165_attached", "a165_lost", "a165_miss") + _K31_L3_REQUERY_KEYS
+        gate = self._k31_l3_gate_stats or {}
+        return " ".join(f"{k}={st.get(k, 0)}" for k in keys) + " " + " ".join(
+            f"{k}={gate.get(k, 0)}"
+            for k in ("l3_gate_query_held", "l3_gate_query_waits", "l3_gate_query_cut")
+        )
+
+    def k31_l3_a165_requery_on_absent(self, rid: str) -> bool:
+        """STATE_REQUERY: the gate declined rid's lookup past its armed node (phase 1): that
+        decline is the miss the node-start query waits for. Make it due (phase 2) and say so;
+        the scheduler then issues it at once. False when nothing is armed for rid."""
+        state = self._k31_l3_a165
+        st = None if state is None else state.get(rid)
+        if st is None or st[0] != 1:
+            return False
+        self._k31_l3_a165_put(rid, 2, st[1], st[2])
+        self.k31_l3_requery_count("a165_requery_gate_absent")
+        return True
 
     def k31_l3_a165_candidate(self, node_id: NodeId) -> bool:
         """The node holds host KV (the stock prefetch insert attaches a fetched state only to
@@ -6106,6 +6423,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             if self._k31_state_fate is not None:
                 self._k31_state_fate.on_backup(node_id, comp_xfers)
+            if self.branch_head_fate is not None:
+                self.branch_head_fate.on_backup(comp_xfers)
             lock_params = None
             if not write_back:
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
@@ -6634,6 +6953,8 @@ class UnifiedRadixCache(BasePrefixCache):
             if host_indices is None:
                 break
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
+            if self.branch_head_fate is not None:
+                self.branch_head_fate.on_backup(comp_xfers)
             lock_params = self.inc_lock_ref(node_id).to_dec_params()
             publish_node_ids = self.tree_core.mark_write_through_pending(
                 self._backup_publish_node_ids(node_id, comp_xfers), ack_id=node_id
@@ -6989,7 +7310,10 @@ class UnifiedRadixCache(BasePrefixCache):
         held = None
         if peek is not None and len(prefetch_key) >= self.page_size:
             try:
-                held = peek(_k31_first_page_key(prefetch_key, last_hash, self.page_size))
+                with pp_bubble_diag.admit_sub_in_phase("l3_gate_peek"):
+                    held = peek(
+                        _k31_first_page_key(prefetch_key, last_hash, self.page_size)
+                    )
             except Exception:  # noqa: BLE001  (unknown: issue the lookup)
                 if not getattr(self, "_k31_l3_gate_err_logged", False):
                     self._k31_l3_gate_err_logged = True
@@ -7107,6 +7431,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 l3_gate.absent = self._k31_l3_gate_decide(prefetch_key, last_hash)
             if l3_gate.absent:
                 stats["declined_l3_absent"] = stats.get("declined_l3_absent", 0) + 1
+                if _K31_L3_STATE_REQUERY and saved_base:
+                    self.k31_l3_requery_count("gate_absent_kv_over_state")
+                    self.k31_l3_requery_count("gate_absent_kv_over_state_tokens", saved_base)
                 if saved_base is not None:
                     self._k31_l3_note(
                         req_id, cls="gate_absent", load=prefetch_length, saved=saved_base
@@ -9500,7 +9827,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 and (req.swa_host_hit_length > 0 or req.mamba_host_hit_length > 0)
             )
         ):
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            with pp_bubble_diag.admit_sub("load_back"):
+                loaded = self.load_back(best_match_node_id, mem_quota, req=req)
+            if loaded:
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -10865,3 +11194,443 @@ class _K31EvictSplit:
             self.wrap_us,
             wrapped_calls * self.wrap_us / 1e3 / per,
         )
+
+
+# ---- PP prefill evict-ahead (SGLANG_PP_PREFILL_EVICT_AHEAD) ----
+class _Ols:
+    """Running least-squares fit y = a + b * x (sums only, no samples kept)."""
+
+    __slots__ = ("n", "sx", "sy", "sxx", "sxy", "syy")
+
+    def __init__(self):
+        self.n = 0
+        self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
+
+    def add(self, x: float, y: float) -> None:
+        self.n += 1
+        self.sx += x
+        self.sy += y
+        self.sxx += x * x
+        self.sxy += x * y
+        self.syy += y * y
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def text(self, label: str) -> str:
+        """x in ktokens, y in ms: ``label n= mean_x= mean_y= a_ms= b_ms_per_ktok= r2=``."""
+        n = self.n
+        if n < 3:
+            return "%s n=%d" % (label, n)
+        mx, my = self.sx / n, self.sy / n
+        vx = self.sxx / n - mx * mx
+        vy = self.syy / n - my * my
+        if vx <= 1e-12:
+            return "%s n=%d mean_ktok=%.2f mean_ms=%.3f (no spread in tokens)" % (label, n, mx, my)
+        cov = self.sxy / n - mx * my
+        b = cov / vx
+        r2 = cov * cov / (vx * vy) if vy > 1e-12 else 0.0
+        return "%s n=%d mean_ktok=%.2f mean_ms=%.3f a_ms=%.3f b_ms_per_ktok=%.4f r2=%.3f" % (
+            label, n, mx, my, my - b * mx, b, r2)
+
+
+_EVICT_AHEAD_LB_SPANS = ("ilb", "lb", "lock", "prep", "spec", "load", "commit", "fin", "issue")
+
+
+class _EvictAhead:
+    """Evict-ahead at the PP prefill loop's post-launch point, and untraced stamps
+    (scheduler thread only).
+
+    Rank agreement: every input of the decision is the same on every PP/TP rank at
+    this loop point: the waiting queue (same requests in the same order, matched
+    against the same tree), the chunked request, the FULL pool size and its free
+    size (same admissions, frees and evictions so far), the page and chunk sizes and
+    the pass count. The eviction is the stock evict_to_free_tokens, so the victims
+    are the stock walk's. Nothing here reads a clock, an event or a rank-local queue;
+    the stamps only time and count."""
+
+    def __init__(self, cache, *, ahead: bool, chunk_tokens: int):
+        import hashlib
+
+        self.cache = cache
+        self.ahead = ahead
+        self.tid = threading.get_ident()
+        self.head_reqs = max(0, int(os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_HEAD_REQS", "2")))
+        self.max_fraction = float(
+            os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_MAX_FRACTION", "0.04")
+        )
+        self.log_every = max(
+            1, int(os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_LOG_EVERY", "500"))
+        )
+        self.chunk_tokens = max(0, int(chunk_tokens or 0))
+        self.pool_tokens = int(cache.token_to_kv_pool_allocator.size)
+        page = cache.page_size
+        self.cap_tokens = int(self.pool_tokens * self.max_fraction) // page * page
+        self.site = "other"
+        self.depth = 0
+        self.in_lb = 0
+        # Device evictions by site: [calls, seconds, tokens], window and total.
+        self.ev: dict[str, list] = {}
+        self.ev_total: dict[str, list] = {}
+        self.lb = {name: [0, 0.0] for name in _EVICT_AHEAD_LB_SPANS}
+        self.passes = 0
+        self.win_passes = 0
+        self.win_forwards = 0
+        self.admit_s = 0.0
+        # Decision counters (window): triggered, skipped with room, capped, short.
+        self.trig = self.skip_room = self.capped = self.short = 0
+        self.want_tokens = self.freed_tokens = 0
+        # Queued heads passed over because admission holds their storage prefetch
+        # (window), and write_back blocking fallbacks taken inside the ahead walk.
+        self.skip_held = 0
+        self.ahead_blocking = 0
+        self.digest = hashlib.blake2b(digest_size=8)
+        self.digest_passes = 0
+        # SGLANG_PP_PREFILL_EVICT_AHEAD_MARK (float in (0.5, 0.999), unset: off): the
+        # ahead pass keeps the device pool at this occupancy instead of sizing for the
+        # next heads (the L3 writer's watermark tick, on the device pool).
+        self.mark, self.mark_max_tokens = self.read_mark_words(ahead, page)
+        if self.mark:
+            self.mark_free = int((1.0 - self.mark) * self.pool_tokens) + 1
+            # Per-pass and per-call fits of ms = a + b * tokens over the ahead site.
+            self.fit_pass = [_Ols(), _Ols()]  # window, total
+            self.fit_call = [_Ols(), _Ols()]
+            self.mark_calls = 0
+        # SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest (mark mode only): the mark pass runs at
+        # the PP loop top (loop_top) instead of here at pass_end, so it falls in the
+        # stage's launch-credit or relay-input wait rather than between its relay input
+        # and its relay output.
+        self.at_loop_top = self.read_at_loop_top(ahead, self.mark)
+        self._wrap()
+
+    @staticmethod
+    def read_mark_words(ahead: bool, page: int, warn: bool = True) -> tuple:
+        """(mark, mark_max_tokens) from the two env words: (0.0, 0) when evict-ahead is
+        off or the mark is unset or invalid; the cap is page-rounded up and 0 when
+        unparsable. The one parse the engine's init and the stage vote both use."""
+        if not ahead:
+            return 0.0, 0
+        raw = os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_MARK", "").strip()
+        if not raw:
+            return 0.0, 0
+        try:
+            mark = float(raw)
+        except ValueError:
+            mark = 0.0
+        if not 0.5 < mark < 0.999:
+            if warn:
+                logger.warning(
+                    "SGLANG_PP_PREFILL_EVICT_AHEAD_MARK=%r is not a float in (0.5, 0.999): "
+                    "ignored, evict-ahead sizes for the next heads",
+                    raw,
+                )
+            return 0.0, 0
+        raw_cap = os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_MARK_MAX_TOKENS", "").strip()
+        cap = 0
+        if raw_cap:
+            try:
+                cap = max(0, int(raw_cap))
+            except ValueError:
+                if warn:
+                    logger.warning(
+                        "SGLANG_PP_PREFILL_EVICT_AHEAD_MARK_MAX_TOKENS=%r is not an integer: "
+                        "ignored, the mark pass is not capped",
+                        raw_cap,
+                    )
+        return mark, -(-cap // page) * page
+
+    @staticmethod
+    def read_at_loop_top(ahead: bool, mark: float, warn: bool = True) -> bool:
+        """SGLANG_PP_PREFILL_EVICT_AHEAD_AT: post_launch (default) or ingest. ingest
+        needs the mark mode (its pass reads no queue); otherwise it is ignored with a
+        warning. The one parse the engine's init and the stage vote both use."""
+        raw = os.environ.get("SGLANG_PP_PREFILL_EVICT_AHEAD_AT", "").strip().lower()
+        if raw in ("", "post_launch"):
+            return False
+        if raw != "ingest":
+            if warn:
+                logger.warning(
+                    "SGLANG_PP_PREFILL_EVICT_AHEAD_AT=%r is not post_launch or ingest: "
+                    "ignored, evict-ahead runs after the launch",
+                    raw,
+                )
+            return False
+        if not (ahead and mark):
+            if warn:
+                logger.warning(
+                    "SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest needs SGLANG_PP_PREFILL_EVICT_AHEAD=1 "
+                    "and SGLANG_PP_PREFILL_EVICT_AHEAD_MARK: ignored, evict-ahead runs after "
+                    "the launch"
+                )
+            return False
+        return True
+
+    def mark_text(self) -> str:
+        """The engage line's mark fields (empty with the word unset)."""
+        if not self.mark:
+            return ""
+        return " mark=%.4f (free target %d of %d tokens) mark_max_tokens=%d%s" % (
+            self.mark,
+            self.mark_free,
+            self.pool_tokens,
+            self.mark_max_tokens,
+            " at=ingest (PP loop top, before the launch-credit wait or relay input)"
+            if self.at_loop_top
+            else "",
+        )
+
+    # ---- decision ----
+
+    def _held(self, req) -> bool:
+        """Admission holds this queued request's storage prefetch: an L3 lookup or read
+        it waits on for up to ADMISSION_WAIT_POLLS polls (the state re-query holds every
+        node-start lookup this way), so the next admission skips it. Read from what this
+        pass's admission left (its poll counters and the prefetch table, which change
+        only in admission and in the synced drains), so it is the same on every rank."""
+        handle = getattr(req, "cache_request_handle", None)
+        if handle is None:
+            return False
+        info = self.cache.ongoing_prefetch.get(handle)
+        if info is None:
+            return False
+        op = info.operation
+        return bool(
+            getattr(op, "k31_gate_query_waits", 0)
+            or getattr(op, "k31_admission_waits", 0)
+        )
+
+    def _want(self, waiting_queue, chunked_req) -> int:
+        """Device tokens the next admission takes: the host hits it loads back, and
+        its new tokens up to one chunk. Held heads are passed over: admission skips
+        them, so the room goes to the next requests instead."""
+        page = self.cache.page_size
+        loads = extend = 0
+        heads = []
+        if chunked_req is not None:
+            heads.append((chunked_req, False))
+        taken = 0
+        for req in waiting_queue:
+            if taken >= self.head_reqs:
+                break
+            if self._held(req):
+                self.skip_held += 1
+                continue
+            heads.append((req, True))
+            taken += 1
+        for req, queued in heads:
+            seq = len(req.origin_input_ids) + len(req.output_ids)
+            # The chunked request's prefix_len advances to extend_end only when the
+            # next pass processes this chunk, so its in-flight chunk is already
+            # taken: count from extend_end.
+            if not queued and req.extend_end is not None:
+                dev = int(req.extend_end)
+            else:
+                dev = int(req.prefix_len or 0)
+            host = int(req.host_hit_length or 0) if queued else 0
+            loads += -(-host // page) * page
+            extend += max(0, seq - dev - host)
+        extend = min(extend, self.chunk_tokens)
+        return loads + -(-extend // page) * page
+
+    def pass_end(self, waiting_queue, chunked_req, launched: bool) -> None:
+        self.passes += 1
+        self.win_passes += 1
+        if launched:
+            self.win_forwards += 1
+        if self.ahead and not self.at_loop_top:
+            self._evict_ahead(waiting_queue, chunked_req)
+        # Idle loop spins count as passes but not forwards: log every log_every
+        # forwards, so the window is never idle and ms_fwd divides by real forwards.
+        if launched and self.win_forwards >= self.log_every:
+            self._log()
+
+    def loop_top(self) -> None:
+        """The mark pass at the PP loop top (SGLANG_PP_PREFILL_EVICT_AHEAD_AT=ingest).
+        Its inputs are the pool sizes left by the previous pass, the same on every
+        stage there: that pass's result, releases and sends are done, this pass's
+        ingest, bootstrap and admission have not run."""
+        self._evict_ahead(None, None)
+
+    def _evict_ahead(self, waiting_queue, chunked_req) -> None:
+        import struct
+
+        cache = self.cache
+        if self.mark:
+            # Mark mode: need = int((1 - mark) * size) + 1 - available, as the L3 tick.
+            # evict_to_free_tokens takes the free target (need + available).
+            avail = cache._component_available_size(ComponentType.FULL)
+            need = self.mark_free - avail
+            if self.mark_max_tokens and need > self.mark_max_tokens:
+                need = self.mark_max_tokens
+                self.capped += 1
+            want = avail + need if need > 0 else 0
+        else:
+            want = self._want(waiting_queue, chunked_req)
+            if want > self.cap_tokens:
+                want = self.cap_tokens
+                self.capped += 1
+            avail = cache._component_available_size(ComponentType.FULL)
+        after = avail
+        if want > avail:
+            wb = getattr(cache, "_k31_wb_async_stats", None)
+            wb0 = wb[2] if wb is not None else 0
+            row0 = self.ev.get("ahead")
+            n0, s0, t0 = row0 if row0 is not None else (0, 0.0, 0)
+            self.site = "ahead"
+            try:
+                cache.token_to_kv_pool_allocator.evict_to_free_tokens(cache, want)
+            finally:
+                self.site = "other"
+                if wb is not None:
+                    self.ahead_blocking += wb[2] - wb0
+            after = cache._component_available_size(ComponentType.FULL)
+            self.trig += 1
+            self.want_tokens += want - avail
+            self.freed_tokens += after - avail
+            if after < want:
+                self.short += 1
+            if self.mark:
+                row = self.ev.get("ahead")
+                if row is not None:
+                    # This pass's eviction calls, tokens and ms.
+                    dn, ds, dt = row[0] - n0, row[1] - s0, row[2] - t0
+                    self.mark_calls += dn
+                    for fit in self.fit_pass:
+                        fit.add(dt / 1e3, ds * 1e3)
+        elif want > 0 or (self.mark and avail >= self.mark_free):
+            self.skip_room += 1
+        self.digest.update(struct.pack("<qqqq", self.passes, want, avail, after))
+        self.digest_passes = self.passes
+
+    # ---- stamps (untraced perf_counter; timing labels only) ----
+
+    def _wrap(self) -> None:
+        cache = self.cache
+        pc = time.perf_counter
+        tid = self.tid
+
+        evict_impl = cache._evict_impl
+
+        def timed_evict_impl(*args, **kwargs):
+            if self.depth or threading.get_ident() != tid:
+                return evict_impl(*args, **kwargs)
+            self.depth += 1
+            t0 = pc()
+            try:
+                result = evict_impl(*args, **kwargs)
+            finally:
+                self.depth -= 1
+            dt = pc() - t0
+            key = self.site + ("/lb" if self.in_lb else "")
+            row = self.ev.get(key)
+            if row is None:
+                row = self.ev[key] = [0, 0.0, 0]
+            row[0] += 1
+            row[1] += dt
+            row[2] += int(result.num_tokens_evicted)
+            if self.mark and key == "ahead":
+                for fit in self.fit_call:
+                    fit.add(int(result.num_tokens_evicted) / 1e3, dt * 1e3)
+            return result
+
+        cache._evict_impl = timed_evict_impl
+
+        def span(name, fn, lb_only=False, enters_lb=False):
+            row = self.lb[name]
+
+            def wrapped(*args, **kwargs):
+                if threading.get_ident() != tid or (lb_only and not self.in_lb):
+                    return fn(*args, **kwargs)
+                if enters_lb:
+                    self.in_lb += 1
+                t0 = pc()
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    row[0] += 1
+                    row[1] += pc() - t0
+                    if enters_lb:
+                        self.in_lb -= 1
+
+            return wrapped
+
+        cache.init_load_back = span("ilb", cache.init_load_back)
+        cache.load_back = span("lb", cache.load_back, enters_lb=True)
+        cache.inc_lock_ref = span("lock", cache.inc_lock_ref, lb_only=True)
+        cache.inc_host_lock_ref = span("lock", cache.inc_host_lock_ref, lb_only=True)
+        cache.ready_to_load_host_cache = span("issue", cache.ready_to_load_host_cache)
+        for comp in cache._components_tuple:
+            comp.prepare_load_back = span("prep", comp.prepare_load_back, lb_only=True)
+            comp.finalize_load_back = span("fin", comp.finalize_load_back, lb_only=True)
+        core = cache.tree_core
+        core.build_load_back_spec = span("spec", core.build_load_back_spec, lb_only=True)
+        core.commit_load_back = span("commit", core.commit_load_back, lb_only=True)
+        cc = cache.cache_controller
+        if cc is not None:
+            cc.load = span("load", cc.load, lb_only=True)
+
+    def _mark_text_stats(self) -> str:
+        """Mark mode: this window's and the run's per-pass and per-call cost fits of the
+        ahead eviction (CPU or served host time, whichever process this is)."""
+        if not self.mark:
+            return ""
+        return " | mark=%.4f calls=%d | %s | %s | total: %s | %s%s" % (
+            self.mark,
+            self.mark_calls,
+            self.fit_pass[0].text("pass-fit"),
+            self.fit_call[0].text("call-fit"),
+            self.fit_pass[1].text("pass-fit"),
+            self.fit_call[1].text("call-fit"),
+            " | at=ingest" if self.at_loop_top else "",
+        )
+
+    def _log(self) -> None:
+        fwd = max(self.win_forwards, 1)
+        parts = []
+        for key in sorted(self.ev):
+            n, s, tok = self.ev[key]
+            parts.append("%s n=%d tok=%d ms=%.1f ms_fwd=%.3f" % (key, n, tok, s * 1e3, s * 1e3 / fwd))
+            tot = self.ev_total.setdefault(key, [0, 0.0, 0])
+            tot[0] += n
+            tot[1] += s
+            tot[2] += tok
+        lb = " ".join(
+            "%s=%d/%.3f" % (name, n, s * 1e3 / fwd) for name, (n, s) in self.lb.items()
+        )
+        logger.info(
+            "PP prefill evict-ahead stats: passes=%d forwards=%d ahead=%d "
+            "triggered=%d skipped_room=%d capped=%d short=%d want_tok=%d freed_tok=%d "
+            "skip_held=%d ahead_blocking=%d "
+            "digest=%s@%d | admit_ms_fwd=%.3f | evict %s | lb calls/ms_fwd %s%s",
+            self.passes,
+            self.win_forwards,
+            int(self.ahead),
+            self.trig,
+            self.skip_room,
+            self.capped,
+            self.short,
+            self.want_tokens,
+            self.freed_tokens,
+            self.skip_held,
+            self.ahead_blocking,
+            self.digest.hexdigest(),
+            self.digest_passes,
+            self.admit_s * 1e3 / fwd,
+            "; ".join(parts) or "-",
+            lb,
+            self._mark_text_stats(),
+        )
+        if self.mark:
+            for fit in (self.fit_pass[0], self.fit_call[0]):
+                fit.reset()
+            self.mark_calls = 0
+        self.ev = {}
+        for row in self.lb.values():
+            # In place: the span wrappers hold these rows.
+            row[0] = 0
+            row[1] = 0.0
+        self.win_passes = self.win_forwards = 0
+        self.admit_s = 0.0
+        self.trig = self.skip_room = self.capped = self.short = 0
+        self.want_tokens = self.freed_tokens = 0
+        self.skip_held = self.ahead_blocking = 0

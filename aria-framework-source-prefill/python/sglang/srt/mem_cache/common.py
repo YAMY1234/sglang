@@ -352,6 +352,9 @@ def match_kv_cache(
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
         req.kv.cache_protected_len = match_result.cache_protected_len
+    branch_head_fate = getattr(tree_cache, "branch_head_fate", None)
+    if branch_head_fate is not None:
+        branch_head_fate.on_match(req, match_result)
     return match_result
 
 

@@ -375,3 +375,10 @@ def k31_warm_max_rows(model_runner) -> int:
 
 
 # K31HT<<<
+
+# K31PF MBR v1 (prefill-k PFKG373.20, default off): balanced registers on the HT packed 2cta sparse-MLA plan (k31_pf_mbr.py);
+# env K31PF_MLA_BR2=1 (on), K31PF_MLA_BR2_MIN_ROWS (default 16384), K31PF_MLA_BR2_LOG (default 3). Off = this block does nothing.
+if os.environ.get("K31PF_MLA_BR2", "0").strip() not in ("", "0"):
+    from sglang.srt.layers.attention.dsa import k31_pf_mbr as _k31pf_mbr
+
+    _k31pf_mbr.install(sys.modules[__name__])
