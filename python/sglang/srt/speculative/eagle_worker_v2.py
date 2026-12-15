@@ -1804,7 +1804,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def _init_post_verify_graphs(self) -> None:
         # A key is captured at its first rounds, which attention-DP ranks do not reach
         # together, and a capture may end in a collective over the TP group.
-        if not _is_cuda or self.topk != 1 or get_parallel().attn_dp_enabled:
+        # SGLANG_Q38_POST_VERIFY_GRAPH_DP=1: with attention TP 1 the body has no collective, so
+        # each DP rank captures alone, outside the groups' graph_capture contexts.
+        dp_ok = (
+            os.environ.get("SGLANG_Q38_POST_VERIFY_GRAPH_DP") == "1"
+            and get_parallel().attn_tp_size == 1
+        )
+        if not _is_cuda or self.topk != 1 or (get_parallel().attn_dp_enabled and not dp_ok):
             logger.warning(
                 "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
                 "draft (topk 1) and no DP attention"

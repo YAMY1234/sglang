@@ -6,6 +6,7 @@ reproduce; any other batch runs SGLang's eager path."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from types import SimpleNamespace
@@ -39,6 +40,9 @@ _SIM_PREDRAW = envs.SGLANG_PERFLL_HOST_SIM_PREDRAW.get()
 _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else torch.int32
 # SGLANG_PERFLL_STEP5A_SEQ_LENS: a batch's lengths may be a slot's new_seq_lens output
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
+# SGLANG_Q38_POST_VERIFY_GRAPH_DP: attention-DP ranks (attention TP 1) capture without the groups'
+# graph_capture contexts, whose exit runs a collective the other ranks do not reach at that round
+_DP_CAPTURE = os.environ.get("SGLANG_Q38_POST_VERIFY_GRAPH_DP") == "1"
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -624,7 +628,12 @@ class _PostVerifyGraphs:
             if self.presize is not None:
                 presize = self.presize(slot)
         graph = torch.cuda.CUDAGraph()
-        with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+        capture_ctx = (
+            contextlib.nullcontext(SimpleNamespace(stream=torch.cuda.current_stream()))
+            if _DP_CAPTURE
+            else graph_capture(stream=torch.cuda.current_stream())
+        )
+        with capture_ctx as ctx:
             with torch.cuda.graph(
                 graph,
                 pool=self._pool,
