@@ -417,7 +417,11 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import (
+    is_confidential_compute,
+    is_npu,
+    reserve_driver_launch_memory,
+)
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -1388,6 +1392,9 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+        if self.device == "cuda":
+            cap_bytes = reserve_driver_launch_memory(gpu_id=get_device().gpu_id)
+            logger.info(f"PyTorch allocator cap={cap_bytes / (1 << 30):.2f} GB")
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:

@@ -607,6 +607,24 @@ def get_available_gpu_memory(
     return free_gpu_memory / (1 << 30)
 
 
+# Driver allocations at kernel launch (lazy module loads, local-memory growth);
+# PyTorch's cache never yields to them. An estimate, not a measurement: safe to change.
+DRIVER_LAUNCH_RESERVE_BYTES = 2 << 30
+
+
+def reserve_driver_launch_memory(gpu_id: int) -> int:
+    """Cap PyTorch's caching allocator so the device keeps the driver's launch reserve.
+
+    Call once after the static allocations (weights, KV pools); returns the cap in bytes.
+    """
+    free_bytes, total_bytes = torch.cuda.mem_get_info(gpu_id)
+    cap_bytes = (
+        torch.cuda.memory_reserved(gpu_id) + free_bytes - DRIVER_LAUNCH_RESERVE_BYTES
+    )
+    torch.cuda.set_per_process_memory_fraction(cap_bytes / total_bytes, gpu_id)
+    return cap_bytes
+
+
 def is_pin_memory_available(device=None) -> bool:
     # Under NVIDIA Confidential Computing host<->device copies go through a
     # bounce buffer, so host staging is pageable there.

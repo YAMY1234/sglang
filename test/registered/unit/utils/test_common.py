@@ -11,12 +11,14 @@ from PIL import Image
 from sglang.srt.multimodal.media_io import _load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
+    DRIVER_LAUNCH_RESERVE_BYTES,
     _get_device_sm_via_nvml,
     get_nvidia_driver_version_str,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
+    reserve_driver_launch_memory,
 )
 from sglang.srt.utils.log_utils import freeze_gc
 from sglang.test.ci.ci_register import (
@@ -273,6 +275,32 @@ class TestFreezeGc(CustomTestCase):
     def test_applies_configured_threshold(self):
         freeze_gc("test", [700, 10, 1000])
         self.assertEqual(gc.get_threshold(), (700, 10, 1000))
+
+
+class TestReserveDriverLaunchMemory(CustomTestCase):
+    """A kernel launch hit OOM once PyTorch's cache held every free byte; at its cap
+    the cache must leave the driver its reserve, whatever memory sits outside PyTorch."""
+
+    def test_cache_at_its_cap_leaves_the_driver_reserve_free(self):
+        gib = 1 << 30
+        total, outside_torch, reserved = 277 * gib, 3 * gib, 213 * gib
+        free = total - outside_torch - reserved
+        fractions = []
+        with (
+            mock.patch.object(torch.cuda, "mem_get_info", lambda gpu_id: (free, total)),
+            mock.patch.object(torch.cuda, "memory_reserved", lambda gpu_id: reserved),
+            mock.patch.object(
+                torch.cuda,
+                "set_per_process_memory_fraction",
+                lambda fraction, gpu_id: fractions.append((fraction, gpu_id)),
+            ),
+        ):
+            cap = reserve_driver_launch_memory(gpu_id=3)
+        ((fraction, gpu_id),) = fractions
+        self.assertEqual(gpu_id, 3)
+        self.assertAlmostEqual(fraction * total, cap, delta=4096)
+        free_at_cap = total - outside_torch - fraction * total
+        self.assertAlmostEqual(free_at_cap, DRIVER_LAUNCH_RESERVE_BYTES, delta=4096)
 
 
 if __name__ == "__main__":
