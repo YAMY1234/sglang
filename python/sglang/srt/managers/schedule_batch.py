@@ -856,6 +856,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Requeue order after a failed KV load, None otherwise; with
+        # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE such requests go first by it.
+        self.void_retry_order: Optional[int] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""

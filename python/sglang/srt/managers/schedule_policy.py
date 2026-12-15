@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -201,6 +202,7 @@ class SchedulePolicy:
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
+        self.retry_keeps_place = envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get()
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -249,6 +251,8 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_shortest_prefill(
                     waiting_queue, temporary_deprioritized
                 )
+                if self.retry_keeps_place:
+                    SchedulePolicy._sort_void_retries_first(waiting_queue)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     logger.info(
@@ -421,6 +425,14 @@ class SchedulePolicy:
                 SchedulePolicy._shortest_prefill_work(r),
                 r.time_stats.wait_queue_entry_time,
             )
+        )
+
+    @staticmethod
+    def _sort_void_retries_first(waiting_queue: List[Req]) -> None:
+        # Stable: requeues after a failed KV load go first, in requeue order,
+        # and the rest keep the order the policy gave them.
+        waiting_queue.sort(
+            key=lambda r: math.inf if r.void_retry_order is None else r.void_retry_order
         )
 
     def shortest_prefill_chunk_limit(

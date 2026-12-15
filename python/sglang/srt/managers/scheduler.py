@@ -4794,6 +4794,10 @@ class Scheduler(
             for req in can_run_list:
                 retries.cancel(req.rid)
         self.waiting_queue.leave(can_run_set)
+        if self.policy.retry_keeps_place:
+            # Admitted: a later requeue (an optimistic yield) keeps no retry place.
+            for req in can_run_list:
+                req.void_retry_order = None
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
