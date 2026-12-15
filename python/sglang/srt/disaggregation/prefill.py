@@ -2499,14 +2499,18 @@ class SchedulerDisaggregationPrefillMixin:
         sender's cursor and conclusion; the caller withholds its retry's sends.
         ``hold_kv`` (opt-in, the linker's): a read of the failed load may still
         write the row's pages, so the row is detached and handed to it instead of
-        freed; the caller gives it back with ``release_held_kv`` once nothing
-        writes it. The request retries in a fresh row either way.
+        freed, a streaming turn's slot row too; the caller gives it back with
+        ``release_held_kv`` once nothing writes it. The request retries in a
+        fresh row either way.
         """
         if new_room is not None and kept_at_decode:
             raise ValueError("a fresh room cannot keep any old-room success")
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         session = self.tree_cache.session if new_room is not None else None
-        if session is not None and session.borrowed_slot(req) is not None:
+        if hold_kv is not None and req.kv.holds_kv and not req.kv.holds_mamba:
+            # First: the read may be writing a streaming turn's slot row.
+            hold_kv(self._detach_failed_load_kv(req))
+        elif session is not None and session.borrowed_slot(req) is not None:
             # Old sends reach only the old room's destination, which decode
             # keeps until their drain proof. Discard the failed turn's slot
             # without claim_kv_row committing that turn as a session success.
@@ -2516,8 +2520,6 @@ class SchedulerDisaggregationPrefillMixin:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).end_network_transfer(req)
-        elif hold_kv is not None and req.kv.holds_kv and not req.kv.holds_mamba:
-            hold_kv(self._detach_failed_load_kv(req))
         else:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         if req.output_ids:
@@ -2572,12 +2574,20 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _detach_failed_load_kv(self: Scheduler, req: Req) -> Req:
         """``release_kv_cache`` without its frees: the request leaves the tree and
-        its transfers end now; its row and pages go with the returned holder."""
+        its transfers end now; its row and pages go with the returned holder. A
+        streaming turn's slot leaves its session as at ``release_session``, its
+        tree lock too; the retry's allocation lends a fresh slot."""
         tree = self.tree_cache
         storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
-        tree.on_release(req, checkpointed=False)
-        tree.unlock(req.lock)
-        req.lock = None
+        slot = tree.session.borrowed_slot(req)
+        if slot is not None:
+            del tree.session.slots[req.session.session_id]
+            tree.unlock(slot.lock)
+            slot.lock = None
+        else:
+            tree.on_release(req, checkpointed=False)
+            tree.unlock(req.lock)
+            req.lock = None
         storage.end_network_transfer(req)
         held = Req.__new__(Req)  # (a holder: only ``kv``, as a retained window's)
         held.kv = req.detach_kv()

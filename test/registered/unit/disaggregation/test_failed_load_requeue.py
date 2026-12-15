@@ -340,11 +340,16 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(
     req.advance_cache_request_handle.assert_called_once_with()
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streaming"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["same-room", "eager-room"])
-def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(fresh):
+def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(
+    fresh, streaming
+):
     """``hold_kv``: the row leaves the request and the tree now; its pages and
     row go back only at ``release_held_kv``, counted as session rows until then.
-    An eager recompute's fresh room holds the row the same way."""
+    An eager recompute's fresh room holds the row the same way. A streaming
+    turn's row is its session slot's: the slot leaves the session and its tree
+    lock goes now, before the session would free the row under the read."""
     events = []
     storage = SimpleNamespace(
         end_network_transfer=lambda r: events.append(("end", r.rid)),
@@ -369,20 +374,32 @@ def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(fresh):
         move=lambda reqs, dst, *, at: dst.insert(at, *reqs),
         CacheRequestOutcome=SimpleNamespace(ABORT="abort"),
         envs=runpy.run_path(str(ROOT / "environ.py"))["envs"],
+        **names,
     )
     rows = method(
         "managers/scheduler_components/pool_stats_observer.py",
         "SchedulerPoolStatsObserver",
         "_session_kv_rows",
     )
+    session = SimpleNamespace(slots={}, _free_slot_mamba=lambda slot: None)
     tree = SimpleNamespace(
         finish=Mock(),
         on_release=lambda r, checkpointed: events.append(("on_release", checkpointed)),
         unlock=lambda lock: events.append(("unlock", lock)),
         free_kv_row=lambda kv, ranges: events.append(("free", kv.req_pool_idx, ranges)),
-        session_records=dict,
-        session=SimpleNamespace(borrowed_slot=lambda r: None),
+        session_records=lambda: {sid: s.kv for sid, s in session.slots.items()},
+        session=session,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
     )
+    session.cache = tree
+    streaming_path = "session/streaming_session.py", "StreamingSession"
+    borrowed = method(
+        *streaming_path, "borrowed_slot", _is_streaming=lambda r: r.session is not None
+    )
+    release = method(*streaming_path, "release_session", logger=Mock(), **names)
+    session.borrowed_slot = lambda r: borrowed(session, r)
+    session.release_session = lambda sid: release(session, sid)
     tree.failed_load_rows = lambda: method(
         "mem_cache/base_prefix_cache.py", "BasePrefixCache", "failed_load_rows"
     )(tree)
@@ -398,6 +415,12 @@ def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(fresh):
 
     req = Mock(rid="failed", kv=kv(3), lock="lock", output_ids=[])
     req.detach_kv = lambda: (req.kv, setattr(req, "kv", kv(None)))[0]
+    if streaming:  # (a turn borrows its slot's record; the slot keeps the lock)
+        slot = SimpleNamespace(kv=req.kv, lock="slot-lock")
+        session.slots[req.session.session_id] = slot
+        req.lock = None
+    else:
+        req.session = None
     sched = SimpleNamespace(
         tree_cache=tree,
         req_to_token_pool=None,
@@ -419,8 +442,17 @@ def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(fresh):
     assert (req.disagg_kv_sender is fresh_sender) is fresh
     assert sched.waiting_queue == [req] and not req.kv.holds_kv and req.lock is None
     assert [h.kv.req_pool_idx for h in held] == [3]
-    assert events == [("on_release", False), ("unlock", "lock"), ("end", "failed"), ("hold", 3)]
+    released_lock = (
+        [("unlock", "slot-lock")]
+        if streaming
+        else [("on_release", False), ("unlock", "lock")]
+    )
+    assert events == [*released_lock, ("end", "failed"), ("hold", 3)]
+    assert session.slots == {} and (not streaming or slot.lock is None)
     assert [r.req_pool_idx for r in rows(SimpleNamespace(tree_cache=tree))] == [3]
     give_back(sched, held[0])
-    assert events[4:] == [("free", 3, [(0, 256)]), ("release_row", 3)]
+    assert events[len(released_lock) + 2 :] == [
+        ("free", 3, [(0, 256)]),
+        ("release_row", 3),
+    ]
     assert rows(SimpleNamespace(tree_cache=tree)) == [] and tree.failed_load_rows() == {}
