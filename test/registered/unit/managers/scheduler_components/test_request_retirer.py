@@ -121,6 +121,22 @@ class TestRelease(CustomTestCase):
         self._release(_req(FINISH_LENGTH(length=0), calls), calls)
         self.assertEqual(calls, [False])
 
+    def test_kv_given_back_in_flight_is_not_released_again(self):
+        # SGLANG_PP_PREFILL_FREE_AT_TRANSFER: the KV goes once the request's own
+        # send ended; its release at the consensus finds no KV left to free.
+        calls = []
+        req = _req(FINISH_LENGTH(length=0), calls)
+
+        def release(req, cache, *, checkpoint):
+            calls.append(checkpoint)
+            req.kv.holds_kv = False
+
+        retirer = release_only_retirer(MagicMock())
+        with patch.object(request_retirer, "release_kv_cache", side_effect=release):
+            retirer.release_kv(req)
+            retirer.release(req, checkpoint=True)
+        self.assertEqual(calls, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

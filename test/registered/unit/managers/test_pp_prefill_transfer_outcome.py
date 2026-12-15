@@ -92,7 +92,12 @@ def _free_stage(rank, queue, succeeded, failed=(), prev=None, last=False):
         disagg_free_at_transfer=True,
         disagg_freed_in_transfer=[],
         free_at_transfer_stats=[0, 0, 0, 0.0, 0.0],
-        tree_cache=object(),
+        # As RequestRetirer.release_kv: the request no longer holds KV.
+        request_retirer=SimpleNamespace(
+            release_kv=mock.Mock(
+                side_effect=lambda req: setattr(req.kv, "holds_kv", False)
+            )
+        ),
     )
 
 
@@ -109,15 +114,6 @@ def _req(rid, **fields):
     return SimpleNamespace(**req)
 
 
-def _release():
-    """release_kv_cache that only drops the request's KV, as the real one does."""
-
-    def release(req, tree_cache, *, checkpoint):
-        req.kv.holds_kv = False
-
-    return mock.patch.object(prefill_mod, "release_kv_cache", side_effect=release)
-
-
 class TestPPPrefillFreeAtTransfer(CustomTestCase):
     def test_first_stage_frees_its_own_concluded_sends_and_relays_the_pick(self):
         queue = [
@@ -129,50 +125,46 @@ class TestPPPrefillFreeAtTransfer(CustomTestCase):
             _req("f"),
         ]
         stage = _free_stage(0, queue, succeeded=["a", "b", "c", "d", "e"], failed=["f"])
-        with _release() as release:
-            out = _consensus(stage)
-            self.assertEqual(
-                out,
-                {"a": False, "b": False, "c": False, "d": False, "e": False,
-                 "f": True, KEY: ["a"]},
-            )
-            release.assert_called_once_with(queue[0], stage.tree_cache, checkpoint=True)
-            # Still awaiting the release consensus: not freed twice.
-            self.assertEqual(_consensus(stage)[KEY], [])
-            self.assertEqual(release.call_count, 1)
+        release = stage.request_retirer.release_kv
+        out = _consensus(stage)
+        self.assertEqual(
+            out,
+            {"a": False, "b": False, "c": False, "d": False, "e": False,
+             "f": True, KEY: ["a"]},
+        )
+        release.assert_called_once_with(queue[0])
+        # Still awaiting the release consensus: not freed twice.
+        self.assertEqual(_consensus(stage)[KEY], [])
+        self.assertEqual(release.call_count, 1)
         self.assertEqual(stage.disagg_freed_in_transfer, [])
 
     def test_later_stage_frees_the_pick_while_its_own_send_still_runs(self):
         a, g = _req("a"), _req("g")
         stage = _free_stage(1, [a, g], succeeded=["a"], prev={"a": False, KEY: ["a", "g"]})
-        with _release() as release:
-            out = _consensus(stage)
+        out = _consensus(stage)
         # The consensus is unchanged; the pick travels on to the next stage.
         self.assertEqual(out, {"a": False, KEY: ["a", "g"]})
-        self.assertEqual(release.call_count, 2)
+        self.assertEqual(stage.request_retirer.release_kv.call_count, 2)
         self.assertEqual(stage.disagg_freed_in_transfer, [g])
 
     def test_last_stage_strips_the_pick_before_the_release_ring(self):
         a = _req("a")
         stage = _free_stage(3, [a], succeeded=["a"], prev={"a": False, KEY: ["a"]}, last=True)
-        with _release():
-            self.assertEqual(_consensus(stage), {"a": False})
+        self.assertEqual(_consensus(stage), {"a": False})
 
     def test_freed_request_leaves_the_wait_list_once_its_own_send_concludes(self):
         g = _req("g", kv=SimpleNamespace(holds_kv=False))
         stage = _free_stage(1, [g], succeeded=["g"], prev={KEY: []})
         stage.disagg_freed_in_transfer = [g]
-        with _release() as release:
-            self.assertEqual(_consensus(stage), {KEY: []})
-        release.assert_not_called()
+        self.assertEqual(_consensus(stage), {KEY: []})
+        stage.request_retirer.release_kv.assert_not_called()
         self.assertEqual(stage.disagg_freed_in_transfer, [])
 
     def test_void_variant_relays_the_pick_too(self):
         a = _req("a")
         stage = _free_stage(1, [a], succeeded=["a"], prev={"a": False, KEY: ["a"]})
         stage.disagg_void_rids = set()
-        with _release():
-            out = SchedulerPPMixin._pp_pd_get_prefill_transferred_ids_void(stage)
+        out = SchedulerPPMixin._pp_pd_get_prefill_transferred_ids_void(stage)
         self.assertEqual(out, {"a": False, KEY: ["a"]})
 
     def test_reuse_of_freed_pages_waits_for_this_stages_own_sends(self):

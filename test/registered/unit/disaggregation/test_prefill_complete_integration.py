@@ -413,6 +413,7 @@ class TestAllocationIntegration(CustomTestCase):
             metrics_reporter=SimpleNamespace(enable_metrics=False),
             processed_tokens_counter=0,
             req_to_metadata_buffer_idx_allocator=Mock(),
+            disagg_free_at_transfer=False,
         )
         launched = scheduler.prefill_launched_reqs
         with (
@@ -490,6 +491,7 @@ class TestAllocationIntegration(CustomTestCase):
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
             metrics_reporter=SimpleNamespace(enable_metrics=False),
             processed_tokens_counter=0,
+            disagg_free_at_transfer=False,
         )
         with (
             patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),

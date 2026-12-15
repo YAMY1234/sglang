@@ -2223,7 +2223,7 @@ class SchedulerDisaggregationPrefillMixin:
                 or req.return_routed_experts
             ):
                 continue
-            release_kv_cache(req, self.tree_cache, checkpoint=True)
+            self.request_retirer.release_kv(req)
             freed.append(rid)
             in_transfer = concluded is not None and rid not in concluded
             if in_transfer:

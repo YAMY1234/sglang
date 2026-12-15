@@ -89,6 +89,11 @@ class RequestRetirer:
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
+    def release_kv(self, req: Req) -> None:
+        """Give back the KV of a request still in flight whose own send ended
+        (SGLANG_PP_PREFILL_FREE_AT_TRANSFER); its `release` then skips the KV."""
+        release_kv_cache(req, self.tree_cache, checkpoint=True)
+
     def retract(self, req: Req, *, offload_kv: bool, rebind: bool = False) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume.
         ``rebind``: late binding sends it back to the preallocation queue."""
