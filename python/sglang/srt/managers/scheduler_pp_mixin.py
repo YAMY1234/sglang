@@ -157,6 +157,22 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
     return fwd_batch
 
 
+def _pp_prefill_proxy_recv_after_forward_engages(*, comm_overlap: bool) -> bool:
+    """SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD is on for the PP PD prefill loop;
+    it needs SGLANG_PP_COMM_OVERLAP's communication stream."""
+    if not comm_overlap:
+        logger.info(
+            "SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD declined: needs "
+            "SGLANG_PP_COMM_OVERLAP on a CUDA device"
+        )
+        return False
+    logger.info(
+        "SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD engaged: a stage posts its next "
+        "proxy receive only after its forward in flight"
+    )
+    return True
+
+
 def _pp_exchange_outputs_before_forward(
     cur_batch: Optional[ScheduleBatch],
     spec_relay: bool,
@@ -376,6 +392,16 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
         self._pp_init_pd_async_options()
+        # PP rank 0 receives no proxy tensors.
+        if (
+            envs.SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD.get()
+            and not self.pp_group.is_first_rank
+        ):
+            self._pp_proxy_recv_after_forward = (
+                _pp_prefill_proxy_recv_after_forward_engages(
+                    comm_overlap=self.pp_comm_stream is not None
+                )
+            )
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
@@ -805,6 +831,8 @@ class SchedulerPPMixin:
                 "SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE=1 requires the PP "
                 "comm stream (SGLANG_PP_COMM_OVERLAP=1 on CUDA)"
             )
+        # Set by the PP PD prefill loop (SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD).
+        self._pp_proxy_recv_after_forward = False
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1401,6 +1429,15 @@ class SchedulerPPMixin:
     def _pp_recv_proxy_tensors(self: Scheduler) -> Optional[PPProxyTensors]:
         pp_proxy_tensors = None
         if not self.pp_group.is_first_rank:
+            if (
+                self._pp_proxy_recv_after_forward
+                and self.launch_event is not None
+                and not self._pp_tensor_dict_inbox.get("proxy")
+            ):
+                # A posted NCCL recv holds SMs until the previous stage sends, and a
+                # cooperative kernel (MoE routing) in the forward in flight waits behind it.
+                with self.pp_comm_stream_ctx:
+                    self.device_module.current_stream().wait_event(self.launch_event)
             tensor_dict, self.pp_proxy_recv_event = self._pp_recv_typed_dict(
                 expected_kind="proxy",
                 all_gather_group=(self.attn_tp_group),
