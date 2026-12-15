@@ -700,6 +700,8 @@ class SchedulerDisaggregationPrefillMixin:
     """
 
     disagg_void_recompute = False
+    # Requeues after a failed KV load so far; every PP stage counts the same ones.
+    disagg_void_retries = 0
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -2866,6 +2868,8 @@ class SchedulerDisaggregationPrefillMixin:
         if rebind and get_parallel().pp_size > 1:
             req.disagg_kv_sender.rebind_for_recompute()
         insert = self.tree_cache.forget_failed_external_load(req)
+        self.disagg_void_retries += 1
+        req.void_retry_order = self.disagg_void_retries
         self.optimistic_release_and_requeue(req, src)
         if insert:  # (off for the release: the void KV stays out of the tree)
             req.skip_radix_cache_insert = False

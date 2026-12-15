@@ -856,6 +856,9 @@ class Envs:
     # Decode preallocation may admit a later request past one whose KV does not
     # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
     SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
+    # Shortest-prefill-first on prefill: a request requeued after a failed KV load
+    # goes first in the waiting queue, in requeue order, instead of by its work.
+    SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

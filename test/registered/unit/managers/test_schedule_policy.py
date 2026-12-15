@@ -2,6 +2,7 @@ import unittest
 from array import array
 from unittest.mock import patch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -176,6 +177,36 @@ class TestShortestPrefillFirst(CustomTestCase):
         queue = [replay, short]
         self.policy._sort_by_shortest_prefill(queue, set())
         self.assertEqual(queue, [short, replay])
+
+    def test_void_retry_keeps_its_place(self):
+        """A request requeued after a failed external load recomputes its whole
+        prompt. With SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE it still goes first,
+        in requeue order; without it, the sort stays by work."""
+        giant = self.make_req("giant", 600_000, arrived=3)
+        later_retry = self.make_req("later-retry", 1024, arrived=1)
+        short = self.make_req("short", 32, arrived=2)
+        giant.void_retry_order, later_retry.void_retry_order = 1, 2
+        with envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.override(True):
+            keeps_place = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+            )
+        for policy, expected in [
+            (keeps_place, ["giant", "later-retry", "short"]),
+            (self.policy, ["short", "later-retry", "giant"]),
+        ]:
+            with (
+                self.subTest(expected=expected),
+                # (a retry that a duplicate prefix would defer still goes first)
+                patch.object(
+                    policy, "_compute_prefix_matches", return_value={giant.rid}
+                ),
+            ):
+                queue = policy.calc_priority([short, later_retry, giant])
+            self.assertEqual([req.rid for req in queue], expected)
 
     def test_chunk_limit_reserves_complete_short_prefills(self):
         continuation = self.make_req("continuation", 16384)
