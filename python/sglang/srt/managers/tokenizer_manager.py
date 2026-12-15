@@ -209,6 +209,26 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
 
+
+# OUTPATH toggle rig: with OUTPATH_FLAGS_FILE set, an OUTPATH change runs only while its flag is listed in
+# that file (re-read at most once a second); unset (production), every change is on.
+_OP_FILE = os.environ.get("OUTPATH_FLAGS_FILE")
+_op_state = [0.0, frozenset()]
+
+
+def _op_flag(name):
+    if _OP_FILE is None:
+        return True
+    now = time.monotonic()
+    if now - _op_state[0] > 1.0:
+        _op_state[0] = now
+        try:
+            with open(_OP_FILE) as f:
+                _op_state[1] = frozenset(f.read().split())
+        except OSError:
+            _op_state[1] = frozenset()
+    return name in _op_state[1]
+
 logger = logging.getLogger(__name__)
 
 
@@ -1568,6 +1588,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Create a tokenized request object from common parameters."""
         prompt_ids_elided = (
             self._elide_prompt_ids
+            and _op_flag("el")
             and isinstance(obj, GenerateReqInput)
             and input_ids is not None
             and input_embeds is None
