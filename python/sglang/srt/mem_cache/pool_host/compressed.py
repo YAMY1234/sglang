@@ -13,8 +13,10 @@
   tail) per page in ``alloc``; too few free tails make ``alloc`` return None, the stock "host full" path (the tree
   waits for in-flight write-backs and retries, else drops the subtree: a later miss, never a wrong page). When a
   write-back completes (its own event), pages that fit give their tails back; spilled pages keep them until ``free``.
+- Layer counts come from the device pools (1..13 KV layers incl. packed MTP draft layers, 1..13 indexer layers): agg
+  packs 13, a PD prefill 12. The encoder / decoder modules are built per layer count.
 - Not supported (refused at construction): L3 storage pages, layouts other than ``page_first``, io backends other
-  than ``kernel``, non-FP8 or non-(13 layers x 512 B) KV, non-2048 B indexer rows.
+  than ``kernel``, non-FP8 or non-512 B KV rows, more than 13 layers, non-2048 B indexer rows.
 """
 
 from __future__ import annotations
@@ -177,22 +179,28 @@ class RuntimeTables:
 
     MAX_PAGES_PER_OP = 256  # bounds the histogram temporaries (~64 MB per layer buffer)
 
-    def __init__(self, device, with_idx: bool):
+    def __init__(self, device, kv_layers: int):
         self.device = device
-        self.hk = torch.zeros(hc.KV_LAYERS * hc.KV_ROW * 256, dtype=torch.int64, device=device)
+        self.kv_layers = kv_layers
+        self.idx_layers = 0
+        self.hk = torch.zeros(kv_layers * hc.KV_ROW * 256, dtype=torch.int64, device=device)
         self.hv = torch.zeros_like(self.hk)
-        self.hi = torch.zeros(hc.IDX_LAYERS * hc.IDX_D * 256, dtype=torch.int64, device=device) if with_idx else None
+        self.hi = None  # attach_idx: the compressed indexer pool, if any
         self.kv_pages = self.idx_pages = 0
         self.done = False
         self.pools: list = []
         self.retired: list = []  # codecs in-flight kernels may still read
+
+    def attach_idx(self, layers: int) -> None:
+        self.idx_layers = layers
+        self.hi = torch.zeros(layers * hc.IDX_D * 256, dtype=torch.int64, device=self.device)
 
     def observe_kv(self, k_bufs, v_bufs, dev_tok: torch.Tensor) -> None:
         dev_tok = dev_tok[: self.MAX_PAGES_PER_OP]
         rows = (dev_tok[:, None] + torch.arange(hc.KV_PAGE, device=self.device)).reshape(-1)
         chan = torch.arange(hc.KV_ROW, device=self.device) * 256
         n = hc.KV_ROW * 256
-        for layer in range(hc.KV_LAYERS):
+        for layer in range(self.kv_layers):
             for bufs, h in ((k_bufs, self.hk), (v_bufs, self.hv)):
                 x = bufs[layer].view(torch.uint8)[rows].reshape(-1, hc.KV_ROW).long() + chan
                 h[layer * n : (layer + 1) * n] += torch.bincount(x.reshape(-1), minlength=n)
@@ -202,7 +210,7 @@ class RuntimeTables:
         dev_page = dev_page[: self.MAX_PAGES_PER_OP]
         n = hc.IDX_D * 256
         chan = torch.arange(hc.IDX_D, device=self.device) * 256
-        for layer in range(hc.IDX_LAYERS):
+        for layer in range(self.idx_layers):
             x = bufs[layer][dev_page].reshape(-1, hc.IDX_D).long() + chan
             self.hi[layer * n : (layer + 1) * n] += torch.bincount(x.reshape(-1), minlength=n)
         self.idx_pages += int(dev_page.numel())
@@ -219,7 +227,7 @@ class RuntimeTables:
         HV = self.hv.view(-1, 256).cpu().numpy()
         HI = self.hi.view(-1, 256).cpu().numpy() if self.hi is not None else None
         tables = hc.tables_from_hist(HK, HV, HI, {"source": "runtime", "kv_pages": self.kv_pages,
-                                                  "idx_pages": self.idx_pages})
+                                                  "idx_pages": self.idx_pages}, idx_layers=self.idx_layers or hc.IDX_LAYERS)
         for pool in self.pools:
             self.retired.append(pool.codec)
             pool.install_tables(tables)
@@ -273,15 +281,20 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             raise NotImplementedError(f"{hc.ENV}: needs plain FP8 device rows")
         layers = len(info.buffers.k) + len(draft_buffer_infos)
         row = info.head_num * info.head_dim * info.dtype.itemsize
-        if (info.dtype.itemsize, row, info.v_head_dim, layers, page_size) != (1, hc.KV_ROW, info.head_dim, hc.KV_LAYERS, hc.KV_PAGE):
+        if (info.dtype.itemsize, row, info.v_head_dim, page_size) != (1, hc.KV_ROW, info.head_dim, hc.KV_PAGE) or not (
+            1 <= layers <= hc.KV_LAYERS
+        ):
             raise NotImplementedError(
-                f"{hc.ENV}: tables and kernels are built for FP8 KV of {hc.KV_LAYERS} layers x {hc.KV_ROW} B rows, page "
-                f"{hc.KV_PAGE}; got itemsize {info.dtype.itemsize}, row {row} B, {layers} layers, page {page_size}"
+                f"{hc.ENV}: tables and kernels are built for FP8 KV of 1..{hc.KV_LAYERS} layers x {hc.KV_ROW} B rows, "
+                f"page {hc.KV_PAGE}; got itemsize {info.dtype.itemsize}, row {row} B, {layers} layers, page {page_size}"
             )
         if host_token_capacity is None:
             raise ValueError(f"{hc.ENV}: the compressed KV host pool is sized by its caller (host_token_capacity)")
-        self.tables = tables or hc.load_tables()
-        self.geom = hc.kv_geometry()
+        self.kv_layers = layers
+        self.tables = tables or hc.load_tables(kv_layers=layers)
+        self.tables.kv_grp_for(layers)  # a table file must cover the pool's layers
+        self.geom = hc.kv_geometry(layers=layers)
+        self.idx_raw = None  # set by a compressed indexer pool riding this one (log only)
         self.n_tail = tail_pages or hc.TAIL_PAGES
         self.slots = self.tails = None
         self.book = None
@@ -377,23 +390,24 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         # The controller keeps CPU host indices for this pool (as for the stock staged write-back).
         self.can_use_write_back_jit = True
         dev = self._transfer_device
-        self.codec = Codec(self.tables.kv_lens, self.tables.kv_grp, self.tables.table_tag, dev)
+        self.codec = Codec(self.tables.kv_lens, self.tables.kv_grp_for(self.kv_layers), self.tables.table_tag, dev)
         self._k_ptrs = self.device_k_data_ptrs.view(torch.int64) if self.device_k_data_ptrs.dtype == torch.uint64 else self.device_k_data_ptrs
         self._v_ptrs = self.device_v_data_ptrs.view(torch.int64) if self.device_v_data_ptrs.dtype == torch.uint64 else self.device_v_data_ptrs
         self.enc_stats = torch.zeros(4, dtype=torch.int32, device=dev)
         self._enc_ctas = hc.enc_ctas(dev)
-        self.runtime = RuntimeTables(dev, with_idx=hc.IDX_ENABLED) if hc.RUNTIME else None
+        self.runtime = RuntimeTables(dev, self.kv_layers) if hc.RUNTIME else None
         if self.runtime is not None:
             self.runtime.pools.append(self)
         self._warm_up()
 
     def install_tables(self, tables: hc.Tables) -> None:
         self.tables = tables
-        self.codec = Codec(tables.kv_lens, tables.kv_grp, tables.table_tag, self._transfer_device)
+        self.codec = Codec(tables.kv_lens, tables.kv_grp_for(self.kv_layers), tables.table_tag, self._transfer_device)
 
     def used_bytes(self, pages: np.ndarray) -> np.ndarray:
-        # off[26] (16 B units, from the slot base) is the low half of header word 13
-        return (self._slot_words[pages, 13].view(np.uint32) & 0xFFFF).astype(np.int64) * hc.ALIGN
+        # off16[2 L] (16 B units, from the slot base): the end of the last block
+        word, shift = hc.end_offset_field(2 * self.kv_layers)
+        return ((self._slot_words[pages, word].view(np.uint32) >> shift) & 0xFFFF).astype(np.int64) * hc.ALIGN
 
     def _warm_up(self) -> None:
         """Build the encoder now rather than at the first eviction."""
@@ -503,7 +517,7 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
                 "%.4f (pages that fit); tails free kv %d%s; refused allocs %d%s",
                 self._ops, s["kv_pages"], s["kv_spilled_pages"], s["idx_spilled_pages"], s["idx_pages"],
                 s["kv_fit_bytes"] / max(s["kv_fit_pages"], 1) / self.geom.raw,
-                s["idx_fit_bytes"] / max(s["idx_fit_pages"], 1) / hc.idx_geometry().raw,
+                s["idx_fit_bytes"] / max(s["idx_fit_pages"], 1) / (self.idx_raw or hc.idx_geometry().raw),
                 self.book.free_tails("kv"),
                 f", idx {self.book.free_tails('idx')}" if "idx" in self.book.kinds else "",
                 s["refused"],
@@ -520,8 +534,8 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             want = np.stack([
                 np.stack([self.device_k_buffers[l][tok : tok + 64].view(torch.uint8).cpu().numpy(),
                           self.device_v_buffers[l][tok : tok + 64].view(torch.uint8).cpu().numpy()])
-                for l in range(hc.KV_LAYERS)
-            ]).reshape(hc.KV_BLOCKS, hc.KV_PAGE, hc.KV_ROW)
+                for l in range(self.kv_layers)
+            ]).reshape(2 * self.kv_layers, hc.KV_PAGE, hc.KV_ROW)
             got = hc.ref_decode_kv_page(self.slots[int(pages[i])].numpy(), self.tails.numpy(), self.tables, self.geom)
             bad += int(not np.array_equal(got, want))
         self.book.stats["verify_pages"] += min(hc.VERIFY, pages.size)
@@ -580,9 +594,9 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         pools = (device_pool, *mtp_draft_device_pools)
         buffers = [b for pool in pools for b in pool.qsa_compressed_k_buffer_pool]
         item_bytes = buffers[0][0].nbytes * (page_size // ratio) if buffers else 0
-        if len(buffers) != hc.IDX_LAYERS or item_bytes != hc.IDX_ITEM or page_size % ratio:
+        if not 1 <= len(buffers) <= hc.IDX_LAYERS or item_bytes != hc.IDX_ITEM or page_size % ratio:
             raise NotImplementedError(
-                f"{hc.ENV}=kv,idx: tables and kernels are built for {hc.IDX_LAYERS} indexer layers of {hc.IDX_ITEM} B "
+                f"{hc.ENV}=kv,idx: tables and kernels are built for 1..{hc.IDX_LAYERS} indexer layers of {hc.IDX_ITEM} B "
                 f"page rows (FP8 indexer); got {len(buffers)} layers of {item_bytes} B"
             )
         self.device_pool = device_pool
@@ -613,7 +627,9 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         self.staging_buffer = None
         self.anchor = anchor_host
         self.tables = anchor_host.tables
-        self.geom = hc.idx_geometry()
+        self.tables.idx_grp_for(self.layer_num)  # a table file must cover the pool's layers
+        self.geom = hc.idx_geometry(item_bytes, self.layer_num)
+        anchor_host.idx_raw = self.geom.raw
         self.n_tail = anchor_host.n_tail
         slot_bytes = self.num_host_pages * self.geom.slot
         tail_bytes = self.n_tail * self.geom.tail_stride
@@ -628,17 +644,20 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         self.tails = self._tails_flat[:tail_bytes].view(self.n_tail, self.geom.tail_stride)
         self._slot_words = self._slots_flat[:slot_bytes].view(torch.int32).view(self.num_host_pages, self.geom.slot // 4).numpy()
         self.kv_buffer = [self._slots_flat, self._tails_flat]
-        self.codec = Codec(self.tables.idx_lens, self.tables.idx_grp, self.tables.table_tag, self.gpu_device)
+        self.codec = Codec(self.tables.idx_lens, self.tables.idx_grp_for(self.layer_num), self.tables.table_tag,
+                           self.gpu_device)
         self.enc_stats = torch.zeros(4, dtype=torch.int32, device=self.gpu_device)
         self._enc_ctas = hc.enc_ctas(self.gpu_device)
         from sglang.kernels.ops.kvcache import hicache_compress_encode, hicache_compress_load
 
-        hicache_compress_encode._jit_module()  # built at construction, not in the first write-back / load-back
-        hicache_compress_load.prebuild()
+        # built at construction, not in the first write-back / load-back
+        hicache_compress_encode.prebuild_idx(self.layer_num)
+        hicache_compress_load.prebuild_idx(self.layer_num)
         self.book = anchor_host.book
         self.book.add_kind("idx", self.n_tail, self.spilled_pages, self.used_bytes)
         self.runtime = anchor_host.runtime
         if self.runtime is not None:
+            self.runtime.attach_idx(self.layer_num)
             self.runtime.pools.append(self)
         self.size_per_token = self.get_size_per_token()
         self.clear()
@@ -660,7 +679,7 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
 
     def install_tables(self, tables: hc.Tables) -> None:
         self.tables = tables
-        self.codec = Codec(tables.idx_lens, tables.idx_grp, tables.table_tag, self.gpu_device)
+        self.codec = Codec(tables.idx_lens, tables.idx_grp_for(self.layer_num), tables.table_tag, self.gpu_device)
 
     def used_bytes(self, pages: np.ndarray) -> np.ndarray:
         # off[1] (16 B units) is the high half of header word 0

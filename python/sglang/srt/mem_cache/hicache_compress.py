@@ -13,10 +13,14 @@ read path in ``sglang.kernels.ops.kvcache.hicache_compress_load``):
 - KV: block ``b = 2 * layer + kv`` (K 0, V 1) = one device layer page ``[64 tok][512 B]``. One
   fixed-size slot per host page: a 64 B header (27 u16 block offsets in 16 B units from the slot
   base, table tag, flags, tail id), then the blocks, each 16 B aligned.
-- Indexer: one block per page = ``[13 layers][16][128]`` (the FP8 indexer page), same header.
+- Indexer: one block per page = ``[L layers][16][128]`` (the FP8 indexer page), same header.
+- Layer counts come from the pool: up to 13 KV layers (the header holds 26 block offsets) and up to
+  13 indexer layers. Agg serving packs 12 target layers + the MTP draft layer (13); a PD prefill
+  has no draft (12). A table file built on 13 layers serves a pool of L <= 13 layers with its first
+  L layers (the target layers); runtime tables are built on the pool's own layers.
 - A page whose code does not fit its slot is stored raw: ``raw[0, P)`` in the slot payload and
   ``raw[P, RAW)`` in a tail entry reserved when the host page was allocated (raw order: KV block
-  major ``[b][64][512]``, indexer ``[13][2048]``).
+  major ``[b][64][512]``, indexer ``[L][2048]``).
 - Tables: built offline (``python -m sglang.srt.mem_cache.hicache_compress build``) and shipped
   as a ``.npz`` of code lengths and channel groups (``SGLANG_HICACHE_COMPRESS_TABLES``).
 
@@ -104,12 +108,12 @@ HDR_FLAGS = 56
 HDR_TAIL = 60
 
 KV_PAGE = 64
-KV_LAYERS = 13
+KV_LAYERS = 13  # most KV layers a slot header can address (26 block offsets); tables default to this
 KV_ROW = 512  # bytes per token per layer (2 heads x 256, FP8)
 KV_BLOCKS = 2 * KV_LAYERS
 KV_BLOCK_BYTES = KV_PAGE * KV_ROW
 KV_GROUPS = 16  # per K and per V; V's groups are 16..31 in the joint table
-IDX_LAYERS = 13
+IDX_LAYERS = 13  # most indexer layers per page (decoder registers); tables default to this
 IDX_ROWS = 16
 IDX_D = 128
 IDX_ITEM = IDX_ROWS * IDX_D  # 2048 B per layer per page (FP8 indexer)
@@ -145,15 +149,30 @@ class SlotGeometry:
         return cls(raw=raw, slot=slot, tail_len=tail_len, tail_stride=_round_up(max(tail_len, ALIGN), SLOT_ALIGN))
 
 
-def kv_geometry(fraction: float = None) -> SlotGeometry:
-    return SlotGeometry.for_raw(KV_BLOCKS * KV_BLOCK_BYTES, SLOT_KV if fraction is None else fraction)
+def check_layers(kind: str, layers: int, most: int) -> int:
+    if not 1 <= int(layers) <= most:
+        raise ValueError(f"{ENV}: {kind} pool of {layers} layers; the format holds 1..{most}")
+    return int(layers)
+
+
+def kv_geometry(fraction: float = None, layers: int = KV_LAYERS) -> SlotGeometry:
+    layers = check_layers("KV", layers, KV_LAYERS)
+    return SlotGeometry.for_raw(2 * layers * KV_BLOCK_BYTES, SLOT_KV if fraction is None else fraction)
 
 
 def idx_geometry(item_bytes: int = IDX_ITEM, layers: int = IDX_LAYERS, fraction: float = None) -> SlotGeometry:
+    layers = check_layers("indexer", layers, IDX_LAYERS)
     return SlotGeometry.for_raw(layers * item_bytes, SLOT_IDX if fraction is None else fraction)
 
 
+def end_offset_field(blocks: int) -> tuple[int, int]:
+    """(header u32 word, bit shift) of off16[blocks], the end of the last block: a page's used bytes / 16."""
+    return blocks // 2, 16 * (blocks % 2)
+
+
 def pack_header(offsets_16b, *, spill: bool, tail_id: int = NO_TAIL, table_tag: int = 0) -> np.ndarray:
+    if len(offsets_16b) > NUM_OFFSETS:
+        raise ValueError(f"{len(offsets_16b)} block offsets; the header holds {NUM_OFFSETS}")
     h = np.zeros(HDR_BYTES, dtype=np.uint8)
     off = np.zeros(NUM_OFFSETS, dtype="<u2")
     off[: len(offsets_16b)] = offsets_16b
@@ -214,15 +233,34 @@ def build_codes(lens: np.ndarray, lmax: int = LMAX) -> tuple[np.ndarray, np.ndar
 @dataclasses.dataclass
 class Tables:
     kv_lens: np.ndarray  # [32][256]
-    kv_grp: np.ndarray  # [26][512], by block b = 2 * layer + kv
+    kv_grp: np.ndarray  # [2 L][512], by block b = 2 * layer + kv (L <= 13)
     idx_lens: np.ndarray  # [16][256]
-    idx_grp: np.ndarray  # [13 * 128]
+    idx_grp: np.ndarray  # [L * 128] (L <= 13)
     meta: dict
     table_id: int  # first 8 bytes of the sha256 of the arrays
 
     @property
     def table_tag(self) -> int:
         return self.table_id & 0xFFFF
+
+    @property
+    def kv_layers(self) -> int:
+        return self.kv_grp.shape[0] // 2
+
+    @property
+    def idx_layers(self) -> int:
+        return self.idx_grp.shape[0] // IDX_D
+
+    def kv_grp_for(self, layers: int) -> np.ndarray:
+        """Channel groups of a KV pool of ``layers`` layers: the tables' first ``layers`` layers."""
+        if layers > self.kv_layers:
+            raise ValueError(f"{ENV}: KV pool of {layers} layers, tables {self.table_id:016x} cover {self.kv_layers}")
+        return self.kv_grp[: 2 * layers]
+
+    def idx_grp_for(self, layers: int) -> np.ndarray:
+        if layers > self.idx_layers:
+            raise ValueError(f"{ENV}: indexer pool of {layers} layers, tables {self.table_id:016x} cover {self.idx_layers}")
+        return self.idx_grp[: layers * IDX_D]
 
 
 def tables_id(kv_lens, kv_grp, idx_lens, idx_grp) -> int:
@@ -235,9 +273,11 @@ def tables_id(kv_lens, kv_grp, idx_lens, idx_grp) -> int:
 def validate_tables(t: Tables) -> None:
     if t.kv_lens.shape != (2 * KV_GROUPS, 256) or t.idx_lens.shape != (IDX_GROUPS, 256):
         raise ValueError("table code lengths have the wrong shape")
-    if t.kv_grp.shape != (KV_BLOCKS, KV_ROW) or t.idx_grp.shape != (IDX_LAYERS * IDX_D,):
-        raise ValueError("table channel groups have the wrong shape")
-    for b in range(KV_BLOCKS):
+    if (t.kv_grp.ndim != 2 or t.kv_grp.shape[1] != KV_ROW or t.kv_grp.shape[0] % 2
+            or not 1 <= t.kv_layers <= KV_LAYERS or t.idx_grp.ndim != 1 or t.idx_grp.shape[0] % IDX_D
+            or not 1 <= t.idx_layers <= IDX_LAYERS):
+        raise ValueError(f"table channel groups have the wrong shape: KV {t.kv_grp.shape}, indexer {t.idx_grp.shape}")
+    for b in range(t.kv_grp.shape[0]):
         lo = 0 if b % 2 == 0 else KV_GROUPS
         if t.kv_grp[b].min() < lo or t.kv_grp[b].max() >= lo + KV_GROUPS:
             raise ValueError(f"KV block {b}: groups outside the {'K' if lo == 0 else 'V'} range")
@@ -258,33 +298,35 @@ def save_tables(path: str, kv_lens, kv_grp, idx_lens, idx_grp, meta: dict) -> Ta
     return t
 
 
-def bootstrap_tables() -> Tables:
+def bootstrap_tables(kv_layers: int = KV_LAYERS, idx_layers: int = IDX_LAYERS) -> Tables:
     """Flat 8-bit codes, the tables of ``SGLANG_HICACHE_COMPRESS_TABLES=runtime`` until the runtime tables are built:
     no block fits in 8 bits per byte plus its stream tail, so every page is stored raw (spill) and nothing written
     meanwhile depends on these tables."""
     kv_lens = np.full((2 * KV_GROUPS, 256), 8, dtype=np.uint8)
-    kv_grp = np.zeros((KV_BLOCKS, KV_ROW), dtype=np.uint8)
+    kv_grp = np.zeros((2 * kv_layers, KV_ROW), dtype=np.uint8)
     kv_grp[1::2] = KV_GROUPS
     idx_lens = np.full((IDX_GROUPS, 256), 8, dtype=np.uint8)
-    idx_grp = np.zeros(IDX_LAYERS * IDX_D, dtype=np.uint8)
+    idx_grp = np.zeros(idx_layers * IDX_D, dtype=np.uint8)
     t = Tables(kv_lens, kv_grp, idx_lens, idx_grp, meta={"source": "bootstrap"},
                table_id=tables_id(kv_lens, kv_grp, idx_lens, idx_grp))
     validate_tables(t)
     return t
 
 
-def tables_from_hist(HK: np.ndarray, HV: np.ndarray, HI: Optional[np.ndarray], meta: dict) -> Tables:
-    """Tables from channel histograms (as ``build_from_dump``): HK / HV [13 * 512][256] with channel = layer * 512 + d,
-    HI [13 * 128][256] with channel = layer * 128 + d (None: the indexer keeps flat codes)."""
+def tables_from_hist(HK: np.ndarray, HV: np.ndarray, HI: Optional[np.ndarray], meta: dict,
+                     idx_layers: int = IDX_LAYERS) -> Tables:
+    """Tables from channel histograms (as ``build_from_dump``): HK / HV [L * 512][256] with channel = layer * 512 + d,
+    HI [L' * 128][256] with channel = layer * 128 + d (None: the indexer keeps flat codes for ``idx_layers``)."""
+    kv_layers = HK.shape[0] // KV_ROW
     gk, lk = _build_pool(HK, KV_GROUPS, LMAX)
     gv, lv = _build_pool(HV, KV_GROUPS, LMAX)
-    kv_grp = np.empty((KV_BLOCKS, KV_ROW), dtype=np.uint8)
-    kv_grp[0::2] = gk.reshape(KV_LAYERS, KV_ROW)
-    kv_grp[1::2] = gv.reshape(KV_LAYERS, KV_ROW) + KV_GROUPS
+    kv_grp = np.empty((2 * kv_layers, KV_ROW), dtype=np.uint8)
+    kv_grp[0::2] = gk.reshape(kv_layers, KV_ROW)
+    kv_grp[1::2] = gv.reshape(kv_layers, KV_ROW) + KV_GROUPS
     kv_lens = np.concatenate([lk, lv])
     meta = dict(meta, bits_K=round(_bits(HK, gk, lk), 4), bits_V=round(_bits(HV, gv, lv), 4))
     if HI is None:
-        boot = bootstrap_tables()
+        boot = bootstrap_tables(kv_layers, idx_layers)
         idx_lens, idx_grp = boot.idx_lens, boot.idx_grp
     else:
         idx_grp, idx_lens = _build_pool(HI, IDX_GROUPS, LMAX)
@@ -294,10 +336,11 @@ def tables_from_hist(HK: np.ndarray, HV: np.ndarray, HI: Optional[np.ndarray], m
     return t
 
 
-def load_tables(path: Optional[str] = None) -> Tables:
+def load_tables(path: Optional[str] = None, kv_layers: int = KV_LAYERS, idx_layers: int = IDX_LAYERS) -> Tables:
+    """The table file (13 layers when built by ``build``), or for ``runtime`` the bootstrap tables of these layers."""
     path = path or os.environ.get(TABLES_ENV, "")
     if path == RUNTIME_TABLES:
-        return bootstrap_tables()
+        return bootstrap_tables(kv_layers, idx_layers)
     if not path:
         raise ValueError(f"{ENV} needs {TABLES_ENV}=<tables .npz> (built offline)")
     with np.load(path, allow_pickle=False) as z:
@@ -400,13 +443,17 @@ def ref_decode_block(words: np.ndarray, grp: np.ndarray, lut: np.ndarray, A: int
 
 
 def ref_encode_kv_page(blocks: np.ndarray, tables: Tables, geom: SlotGeometry, tail_id: int = NO_TAIL):
-    """blocks [26][64][512] (block-major raw page) -> (slot bytes [geom.slot], tail bytes or None)."""
+    """blocks [2 L][64][512] (block-major raw page, L = the geometry's layers) -> (slot bytes, tail bytes or None)."""
     enc, _ = build_codes(tables.kv_lens)
     raw = np.ascontiguousarray(blocks, dtype=np.uint8).reshape(-1)
+    nblk = geom.raw // KV_BLOCK_BYTES
+    if raw.size != geom.raw:
+        raise ValueError(f"KV page of {raw.size} B, geometry {geom.raw} B")
+    grp = tables.kv_grp_for(nblk // 2)
     pieces, off = [], [HDR_BYTES // ALIGN]
     fits = True
-    for b in range(KV_BLOCKS):
-        w = ref_encode_block(raw[b * KV_BLOCK_BYTES : (b + 1) * KV_BLOCK_BYTES], tables.kv_grp[b], enc, 1, KV_PAGE, KV_ROW)
+    for b in range(nblk):
+        w = ref_encode_block(raw[b * KV_BLOCK_BYTES : (b + 1) * KV_BLOCK_BYTES], grp[b], enc, 1, KV_PAGE, KV_ROW)
         nbytes = _round_up(4 * len(w), ALIGN)
         fits &= 4 * len(w) <= KV_BLOCK_BYTES
         piece = np.zeros(nbytes, dtype=np.uint8)
@@ -417,10 +464,13 @@ def ref_encode_kv_page(blocks: np.ndarray, tables: Tables, geom: SlotGeometry, t
 
 
 def ref_encode_idx_page(page: np.ndarray, tables: Tables, geom: SlotGeometry, tail_id: int = NO_TAIL):
-    """page [13][2048] raw -> (slot bytes, tail bytes or None)."""
+    """page [L][2048] raw (L = the geometry's layers) -> (slot bytes, tail bytes or None)."""
     enc, _ = build_codes(tables.idx_lens)
     raw = np.ascontiguousarray(page, dtype=np.uint8).reshape(-1)
-    w = ref_encode_block(raw, tables.idx_grp, enc, IDX_LAYERS, IDX_ROWS, IDX_D)
+    layers = geom.raw // IDX_ITEM
+    if raw.size != geom.raw:
+        raise ValueError(f"indexer page of {raw.size} B, geometry {geom.raw} B")
+    w = ref_encode_block(raw, tables.idx_grp_for(layers), enc, layers, IDX_ROWS, IDX_D)
     nbytes = _round_up(4 * len(w), ALIGN)
     piece = np.zeros(nbytes, dtype=np.uint8)
     piece[: 4 * len(w)] = w.astype("<u4").view(np.uint8)
@@ -442,33 +492,36 @@ def _assemble(raw, pieces, off, fits, tables, geom, tail_id):
 
 
 def ref_decode_kv_page(slot: np.ndarray, tails: Optional[np.ndarray], tables: Tables, geom: SlotGeometry) -> np.ndarray:
-    """slot bytes (+ the tail pool) -> raw page [26][64][512]."""
+    """slot bytes (+ the tail pool) -> raw page [2 L][64][512]."""
+    nblk = geom.raw // KV_BLOCK_BYTES
     h = unpack_header(slot[:HDR_BYTES])
     if h["magic"] != MAGIC or h["version"] != FORMAT_VERSION:
         raise ValueError(f"bad slot header {h}")
     if h["spill"]:
         tail = tails[h["tail_id"]][: geom.tail_len]
-        return np.concatenate([slot[HDR_BYTES : geom.slot][: geom.payload], tail]).reshape(KV_BLOCKS, KV_PAGE, KV_ROW)
+        return np.concatenate([slot[HDR_BYTES : geom.slot][: geom.payload], tail]).reshape(nblk, KV_PAGE, KV_ROW)
     _, lut = build_codes(tables.kv_lens)
-    out = np.empty((KV_BLOCKS, KV_PAGE * KV_ROW), dtype=np.uint8)
+    grp = tables.kv_grp_for(nblk // 2)
+    out = np.empty((nblk, KV_PAGE * KV_ROW), dtype=np.uint8)
     off = h["off"]
-    for b in range(KV_BLOCKS):
+    for b in range(nblk):
         words = slot[off[b] * ALIGN : off[b + 1] * ALIGN].view("<u4")
-        out[b] = ref_decode_block(words, tables.kv_grp[b], lut, 1, KV_PAGE, KV_ROW)
-    return out.reshape(KV_BLOCKS, KV_PAGE, KV_ROW)
+        out[b] = ref_decode_block(words, grp[b], lut, 1, KV_PAGE, KV_ROW)
+    return out.reshape(nblk, KV_PAGE, KV_ROW)
 
 
 def ref_decode_idx_page(slot: np.ndarray, tails: Optional[np.ndarray], tables: Tables, geom: SlotGeometry) -> np.ndarray:
+    layers = geom.raw // IDX_ITEM
     h = unpack_header(slot[:HDR_BYTES])
     if h["magic"] != MAGIC or h["version"] != FORMAT_VERSION:
         raise ValueError(f"bad slot header {h}")
     if h["spill"]:
         tail = tails[h["tail_id"]][: geom.tail_len]
-        return np.concatenate([slot[HDR_BYTES:][: geom.payload], tail]).reshape(IDX_LAYERS, IDX_ITEM)
+        return np.concatenate([slot[HDR_BYTES:][: geom.payload], tail]).reshape(layers, IDX_ITEM)
     _, lut = build_codes(tables.idx_lens)
     off = h["off"]
     words = slot[off[0] * ALIGN : off[1] * ALIGN].view("<u4")
-    return ref_decode_block(words, tables.idx_grp, lut, IDX_LAYERS, IDX_ROWS, IDX_D).reshape(IDX_LAYERS, IDX_ITEM)
+    return ref_decode_block(words, tables.idx_grp_for(layers), lut, layers, IDX_ROWS, IDX_D).reshape(layers, IDX_ITEM)
 
 
 # ---------------------------------------------------------------- sizing

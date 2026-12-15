@@ -1,7 +1,8 @@
 // HiCache compressed host tier: write-back encoder (sglang.srt.mem_cache.pool_host.compressed,
 // SGLANG_HICACHE_COMPRESS; format in sglang.srt.mem_cache.hicache_compress).
 //
-// KV: one CTA per page, one warp per block b = 2 * layer + kv ([64 tok][512 B] of one device layer page).
+// KV: one CTA per page, one warp per block b = 2 * layer + kv ([64 tok][512 B] of one device layer page); the
+//   pool's layer count L (1..13) is a template argument, so a page has 2 L blocks.
 //   1. Size pass: each lane replays the decoder's refill rule on its own code lengths, so the block's word
 //      count is the warp sum of the lanes' reserved words (no ballots, no stores).
 //   2. A CTA prefix sum places the blocks in the slot (16 B aligned); a page that does not fit is spilled.
@@ -11,7 +12,7 @@
 //      (pathological lane skew) abandons the code and spills the page.
 //   Spill: raw[0, P) into the slot payload, raw[P, RAW) into the page's reserved tail (block-major raw order).
 //   The header is written last; the host sees all of it after this kernel, before the write's finish event.
-// Indexer: one warp per page, the page ([13 layers][16][128]) one block; same passes, no CTA prefix.
+// Indexer: one warp per page, the page ([L layers][16][128]) one block; same passes, no CTA prefix.
 
 #pragma once
 
@@ -38,13 +39,11 @@ inline constexpr uint32_t kFlags = (0xC4u << 24) | (1u << 16);
 inline constexpr uint32_t kSpill = 1u;
 inline constexpr uint32_t kNoTail = 0xffffffffu;
 
-inline constexpr int kKvLayers = 13;
-inline constexpr int kKvBlocks = 2 * kKvLayers;
+inline constexpr int kMaxLayers = 13;  // the header holds 2 * 13 + 1 block offsets
 inline constexpr int kKvRow = 512;
 inline constexpr int kKvRows = 64;
 inline constexpr int kKvBlockBytes = kKvRows * kKvRow;
 inline constexpr int kKvGroups = 32;
-inline constexpr int kIdxLayers = 13;
 inline constexpr int kIdxRows = 16;
 inline constexpr int kIdxD = 128;
 inline constexpr int kIdxItem = kIdxRows * kIdxD;
@@ -58,7 +57,7 @@ struct EncodeParams {
   const int64_t* host_page;  // per page: host page id
   const int32_t* tail_id;    // per page: reserved tail entry (-1: none)
   const uint32_t* enc;       // [groups][256] code | len << 16
-  const uint8_t* grp;        // KV [26][512] by block, indexer [13 * 128]
+  const uint8_t* grp;        // KV [2 L][512] by block, indexer [L * 128]
   uint8_t* slots;            // pinned host slots
   uint8_t* tails;            // pinned host tails
   uint32_t* stats;           // [0] spilled pages, [1] ring overflows, [2] pages
@@ -223,13 +222,16 @@ SGL_DEVICE bool encode_block(
   return true;
 }
 
-SGL_DEVICE void write_header(uint8_t* slot, const uint32_t* off, uint32_t table_tag, bool spill, uint32_t tail, int lane) {
+// off[0..nblk]: the block offsets of the page (16 B units); the unused header offsets are zero.
+SGL_DEVICE void write_header(
+    uint8_t* slot, const uint32_t* off, int nblk, uint32_t table_tag, bool spill, uint32_t tail, int lane) {
   if (lane >= 16) return;
+  const auto get = [&](int i) { return (spill || i > nblk) ? 0u : off[i]; };
   uint32_t v;
-  if (lane < 13) {
-    v = spill ? 0u : (off[2 * lane] | (off[2 * lane + 1] << 16));
-  } else if (lane == 13) {
-    v = (spill ? 0u : off[26]) | ((table_tag & 0xffffu) << 16);
+  if (lane < kMaxLayers) {
+    v = get(2 * lane) | (get(2 * lane + 1) << 16);
+  } else if (lane == kMaxLayers) {
+    v = get(2 * kMaxLayers) | ((table_tag & 0xffffu) << 16);
   } else if (lane == 14) {
     v = kFlags | (spill ? kSpill : 0u);
   } else {
@@ -238,19 +240,19 @@ SGL_DEVICE void write_header(uint8_t* slot, const uint32_t* off, uint32_t table_
   reinterpret_cast<uint32_t*>(slot)[lane] = v;
 }
 
-template <int kThreads>
+template <int kLayers, int kBlocks = 2 * kLayers, int kThreads = kBlocks * 32>
 __global__ void __launch_bounds__(kThreads, 1) kv_encode_kernel(const EncodeParams p) {
-  static_assert(kThreads == kKvBlocks * 32, "one warp per block");
+  static_assert(kLayers >= 1 && kLayers <= kMaxLayers, "1..13 KV layers per page");
   extern __shared__ uint4 smem4[];
   uint32_t* enc_s = reinterpret_cast<uint32_t*>(smem4);
   uint8_t* grp_s = reinterpret_cast<uint8_t*>(enc_s + kKvGroups * 256);
-  uint32_t* ring_s = reinterpret_cast<uint32_t*>(grp_s + kKvBlocks * kKvRow);
-  __shared__ uint32_t nw_s[kKvBlocks];
-  __shared__ uint32_t off_s[kKvBlocks + 1];
+  uint32_t* ring_s = reinterpret_cast<uint32_t*>(grp_s + kBlocks * kKvRow);
+  __shared__ uint32_t nw_s[kBlocks];
+  __shared__ uint32_t off_s[kBlocks + 1];
   __shared__ int spill_s;  // the page does not fit its slot (set before the barrier, read-only after)
   __shared__ int fail_s;   // an encode pass abandoned its block (ring wrap)
   for (int i = threadIdx.x; i < kKvGroups * 256; i += kThreads) enc_s[i] = p.enc[i];
-  for (int i = threadIdx.x; i < kKvBlocks * kKvRow / 4; i += kThreads)
+  for (int i = threadIdx.x; i < kBlocks * kKvRow / 4; i += kThreads)
     reinterpret_cast<uint32_t*>(grp_s)[i] = reinterpret_cast<const uint32_t*>(p.grp)[i];
   __syncthreads();
   const int lane = threadIdx.x & 31;
@@ -269,7 +271,7 @@ __global__ void __launch_bounds__(kThreads, 1) kv_encode_kernel(const EncodePara
     if (threadIdx.x == 0) {
       uint32_t off = kHdr / 16;
       off_s[0] = off;
-      for (int b = 0; b < kKvBlocks; ++b) {
+      for (int b = 0; b < kBlocks; ++b) {
         off += (4 * nw_s[b] + 15) / 16;
         off_s[b + 1] = off;
       }
@@ -293,7 +295,7 @@ __global__ void __launch_bounds__(kThreads, 1) kv_encode_kernel(const EncodePara
       tail = static_cast<uint32_t>(t);
       const int64_t payload = p.slot_bytes - kHdr;
       uint8_t* tail_ptr = p.tails + static_cast<int64_t>(t) * p.tail_stride;
-      for (int64_t o = 16 * static_cast<int64_t>(threadIdx.x); o < kKvBlocks * kKvBlockBytes; o += 16 * kThreads) {
+      for (int64_t o = 16 * static_cast<int64_t>(threadIdx.x); o < kBlocks * kKvBlockBytes; o += 16 * kThreads) {
         const int b = static_cast<int>(o >> 15);
         const int w = static_cast<int>(o & (kKvBlockBytes - 1));
         const uint64_t a = ((b & 1) ? p.src_b : p.src_a)[b >> 1] +
@@ -306,38 +308,40 @@ __global__ void __launch_bounds__(kThreads, 1) kv_encode_kernel(const EncodePara
         if (spill == 2) atomicAdd(p.stats + 1, 1u);
       }
     }
-    if (warp == 0) write_header(slot, off_s, p.table_tag, spill != 0, tail, lane);
+    if (warp == 0) write_header(slot, off_s, kBlocks, p.table_tag, spill != 0, tail, lane);
     if (threadIdx.x == 0) atomicAdd(p.stats + 2, 1u);
     __syncthreads();  // nw_s / off_s / spill_s / the rings are reused by the next page
   }
 }
 
+template <int kLayers>
 __global__ void __launch_bounds__(kIdxWarps * 32, 1) idx_encode_kernel(const EncodeParams p) {
+  static_assert(kLayers >= 1 && kLayers <= kMaxLayers, "1..13 indexer layers per page");
   extern __shared__ uint4 smem4[];
   uint32_t* enc_s = reinterpret_cast<uint32_t*>(smem4);
   uint64_t* bases_s = reinterpret_cast<uint64_t*>(enc_s + kIdxGroups * 256);
   uint32_t* ring_s = reinterpret_cast<uint32_t*>(bases_s + kIdxWarps * 16);
   uint8_t* grp_s = reinterpret_cast<uint8_t*>(ring_s + kIdxWarps * kRing);
   for (int i = threadIdx.x; i < kIdxGroups * 256; i += kIdxWarps * 32) enc_s[i] = p.enc[i];
-  for (int i = threadIdx.x; i < kIdxLayers * kIdxD; i += kIdxWarps * 32) grp_s[i] = p.grp[i];
+  for (int i = threadIdx.x; i < kLayers * kIdxD; i += kIdxWarps * 32) grp_s[i] = p.grp[i];
   __syncthreads();
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   uint64_t* bases = bases_s + warp * 16;
   uint32_t* ring = ring_s + warp * kRing;
-  uint32_t off[kKvBlocks + 1] = {};
+  uint32_t off[2] = {};
   for (uint32_t page = blockIdx.x * kIdxWarps + warp; page < p.num_pages; page += gridDim.x * kIdxWarps) {
     const int64_t row = p.dev_idx[page];
     uint8_t* slot = p.slots + p.host_page[page] * p.slot_bytes;
-    if (lane < kIdxLayers) bases[lane] = p.src_a[lane] + static_cast<uint64_t>(row * p.src_stride);
+    if (lane < kLayers) bases[lane] = p.src_a[lane] + static_cast<uint64_t>(row * p.src_stride);
     __syncwarp();
     const IdxSrc src{bases, 4 * lane};
-    const uint32_t nw = block_words<kIdxRows, kIdxLayers>(src, enc_s, grp_s, lane);
+    const uint32_t nw = block_words<kIdxRows, kLayers>(src, enc_s, grp_s, lane);
     off[0] = kHdr / 16;
     off[1] = off[0] + (4 * nw + 15) / 16;
     int spill = static_cast<int64_t>(off[1]) * 16 > p.slot_bytes ? 1 : 0;
     if (!spill &&
-        !encode_block<kIdxRows, kIdxLayers>(src, enc_s, grp_s, ring, reinterpret_cast<uint32_t*>(slot + kHdr), nw, lane)) {
+        !encode_block<kIdxRows, kLayers>(src, enc_s, grp_s, ring, reinterpret_cast<uint32_t*>(slot + kHdr), nw, lane)) {
       spill = 2;
     }
     uint32_t tail = kNoTail;
@@ -347,7 +351,7 @@ __global__ void __launch_bounds__(kIdxWarps * 32, 1) idx_encode_kernel(const Enc
       tail = static_cast<uint32_t>(t);
       const int64_t payload = p.slot_bytes - kHdr;
       uint8_t* tail_ptr = p.tails + static_cast<int64_t>(t) * p.tail_stride;
-      for (int o = 16 * lane; o < kIdxLayers * kIdxItem; o += 16 * 32) {
+      for (int o = 16 * lane; o < kLayers * kIdxItem; o += 16 * 32) {
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(bases[o / kIdxItem] + (o % kIdxItem)));
         *reinterpret_cast<uint4*>(o < payload ? slot + kHdr + o : tail_ptr + (o - payload)) = v;
       }
@@ -356,7 +360,7 @@ __global__ void __launch_bounds__(kIdxWarps * 32, 1) idx_encode_kernel(const Enc
         if (spill == 2) atomicAdd(p.stats + 1, 1u);
       }
     }
-    write_header(slot, off, p.table_tag, spill != 0, tail, lane);
+    write_header(slot, off, 1, p.table_tag, spill != 0, tail, lane);
     if (lane == 0) atomicAdd(p.stats + 2, 1u);
     __syncwarp();  // the bases / ring are reused by the warp's next page
   }
@@ -364,19 +368,7 @@ __global__ void __launch_bounds__(kIdxWarps * 32, 1) idx_encode_kernel(const Enc
 
 }  // namespace device::hicache_compress
 
-struct HiCacheCompressEncode {
-  static constexpr int kKvThreads = device::hicache_compress::kKvBlocks * 32;
-
-  static int64_t kv_smem() {
-    using namespace device::hicache_compress;
-    return kKvGroups * 256 * 4 + kKvBlocks * kKvRow + kKvBlocks * kRing * 4;
-  }
-
-  static int64_t idx_smem() {
-    using namespace device::hicache_compress;
-    return kIdxGroups * 256 * 4 + kIdxWarps * 16 * 8 + kIdxWarps * kRing * 4 + kIdxLayers * kIdxD;
-  }
-
+struct HiCacheCompressEncodeBase {
   template <int kTag, typename K>
   static void allow_smem(K kernel, int64_t smem) {
     static bool done = false;  // once per kernel (tag) and process
@@ -409,7 +401,19 @@ struct HiCacheCompressEncode {
     RuntimeCheck(src_stride % 16 == 0, "HiCache compress encode: device rows must be 16 B aligned");
   }
 
-  // One write-back op of the KV pool: pages (device first-token rows, host page ids, reserved tails) on `stream`.
+};
+
+// One write-back op of a kLayers-layer KV pool: pages (device first-token rows, host page ids, reserved tails).
+template <int kLayers>
+struct HiCacheCompressEncodeKv : HiCacheCompressEncodeBase {
+  static constexpr int kBlocks = 2 * kLayers;
+  static constexpr int kThreads = kBlocks * 32;
+
+  static int64_t smem() {
+    using namespace device::hicache_compress;
+    return kKvGroups * 256 * 4 + kBlocks * kKvRow + kBlocks * kRing * 4;
+  }
+
   static void encode_kv(
       const tvm::ffi::TensorView k_ptrs,
       const tvm::ffi::TensorView v_ptrs,
@@ -431,9 +435,9 @@ struct HiCacheCompressEncode {
     using namespace device::hicache_compress;
     auto P = SymbolicSize{"pages"};
     auto device_ = SymbolicDevice{};
-    TensorMatcher({kKvLayers}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device_).verify(k_ptrs).verify(v_ptrs);
+    TensorMatcher({kLayers}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device_).verify(k_ptrs).verify(v_ptrs);
     TensorMatcher({kKvGroups * 256}).with_dtype<int32_t, uint32_t>().with_device<kDLGPU>(device_).verify(enc);
-    TensorMatcher({kKvBlocks * kKvRow}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(grp);
+    TensorMatcher({kBlocks * kKvRow}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(grp);
     check_common(dev_idx, host_page, tail_id, stats, slots, slot_bytes, tails, tail_stride, src_stride, device_, P);
     RuntimeCheck(src_stride >= kKvRow, "HiCache compress encode: KV rows are 512 B");
     RuntimeCheck(block_quota > 0, "HiCache compress encode: block quota must be positive");
@@ -456,13 +460,21 @@ struct HiCacheCompressEncode {
         .num_pages = static_cast<uint32_t>(pages),
         .table_tag = static_cast<uint32_t>(table_tag),
     };
-    const auto kernel = kv_encode_kernel<kKvThreads>;
-    allow_smem<0>(kernel, kv_smem());
+    const auto kernel = kv_encode_kernel<kLayers>;
+    allow_smem<kLayers>(kernel, smem());
     const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>(pages, block_quota));
-    LaunchKernel(grid, kKvThreads, reinterpret_cast<cudaStream_t>(stream), kv_smem())(kernel, params);
+    LaunchKernel(grid, kThreads, reinterpret_cast<cudaStream_t>(stream), smem())(kernel, params);
+  }
+};
+
+// One write-back op of a kLayers-layer indexer pool: pages (device page rows, host page ids, reserved tails).
+template <int kLayers>
+struct HiCacheCompressEncodeIdx : HiCacheCompressEncodeBase {
+  static int64_t smem() {
+    using namespace device::hicache_compress;
+    return kIdxGroups * 256 * 4 + kIdxWarps * 16 * 8 + kIdxWarps * kRing * 4 + kLayers * kIdxD;
   }
 
-  // One write-back op of the indexer pool: pages (device page rows, host page ids, reserved tails).
   static void encode_idx(
       const tvm::ffi::TensorView layer_ptrs,
       const tvm::ffi::TensorView dev_idx,
@@ -483,9 +495,9 @@ struct HiCacheCompressEncode {
     using namespace device::hicache_compress;
     auto P = SymbolicSize{"pages"};
     auto device_ = SymbolicDevice{};
-    TensorMatcher({kIdxLayers}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device_).verify(layer_ptrs);
+    TensorMatcher({kLayers}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device_).verify(layer_ptrs);
     TensorMatcher({kIdxGroups * 256}).with_dtype<int32_t, uint32_t>().with_device<kDLGPU>(device_).verify(enc);
-    TensorMatcher({kIdxLayers * kIdxD}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(grp);
+    TensorMatcher({kLayers * kIdxD}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(grp);
     check_common(dev_idx, host_page, tail_id, stats, slots, slot_bytes, tails, tail_stride, item_bytes, device_, P);
     RuntimeCheck(item_bytes == kIdxItem, "HiCache compress encode: the indexer page rows must be 2048 B (FP8)");
     RuntimeCheck(block_quota > 0, "HiCache compress encode: block quota must be positive");
@@ -508,10 +520,10 @@ struct HiCacheCompressEncode {
         .num_pages = static_cast<uint32_t>(pages),
         .table_tag = static_cast<uint32_t>(table_tag),
     };
-    const auto kernel = idx_encode_kernel;
-    allow_smem<1>(kernel, idx_smem());
+    const auto kernel = idx_encode_kernel<kLayers>;
+    allow_smem<16 + kLayers>(kernel, smem());
     const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>(div_ceil(pages, int64_t{kIdxWarps}), block_quota));
-    LaunchKernel(grid, kIdxWarps * 32, reinterpret_cast<cudaStream_t>(stream), idx_smem())(kernel, params);
+    LaunchKernel(grid, kIdxWarps * 32, reinterpret_cast<cudaStream_t>(stream), smem())(kernel, params);
   }
 };
 

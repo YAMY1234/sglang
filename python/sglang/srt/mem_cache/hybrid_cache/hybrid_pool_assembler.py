@@ -327,6 +327,7 @@ def _compressed_indexer_host_cls():
 def _compressed_host_capacity(
     *,
     kv_pool: Any,
+    kv_layers: int,
     kv_share_gb: Optional[float],
     qsa_pools: tuple[Any, ...],
     use_mla: bool,
@@ -337,7 +338,8 @@ def _compressed_host_capacity(
     """(KV host token capacity, compress the indexer) under SGLANG_HICACHE_COMPRESS, else (None, False).
 
     The KV + indexer share of --hicache-size holds the compressed KV slots, the indexer slots (or the stock
-    indexer pages) and both spill-tail pools, so the host tier stays within --hicache-size."""
+    indexer pages) and both spill-tail pools, so the host tier stays within --hicache-size. ``kv_layers``: the
+    packed host layers (target + draft), which set the slot geometry."""
     if not hicache_compress.KV_ENABLED:
         return None, False
     memory = get_memory()
@@ -364,16 +366,18 @@ def _compressed_host_capacity(
             item_bytes = b[0].nbytes * (page_size // pool.qsa_compress_ratio)
     compress_idx = hicache_compress.IDX_ENABLED and bool(qsa_pools)
     if compress_idx and (
-        idx_layers != hicache_compress.IDX_LAYERS
+        not 1 <= idx_layers <= hicache_compress.IDX_LAYERS
         or item_bytes != hicache_compress.IDX_ITEM
     ):
         raise ValueError(
             f"{hicache_compress.ENV}=kv,idx: the indexer has {idx_layers} layers of "
-            f"{item_bytes} B page rows; the codec is built for "
-            f"{hicache_compress.IDX_LAYERS} x {hicache_compress.IDX_ITEM} B (FP8)"
+            f"{item_bytes} B page rows; the codec is built for 1..{hicache_compress.IDX_LAYERS} "
+            f"layers of {hicache_compress.IDX_ITEM} B (FP8)"
         )
-    kv_geom = hicache_compress.kv_geometry()
-    idx_geom = hicache_compress.idx_geometry() if compress_idx else None
+    kv_geom = hicache_compress.kv_geometry(layers=kv_layers)
+    idx_geom = (
+        hicache_compress.idx_geometry(item_bytes, idx_layers) if compress_idx else None
+    )
     pages, tails = hicache_compress.size_host_tier(
         kv_share_gb=kv_share_gb,
         idx_layers=idx_layers,
@@ -384,8 +388,7 @@ def _compressed_host_capacity(
     )
     # Stock host bytes per token: K + V of every packed layer (draft included) plus the indexer page rows.
     stock_bpt = (
-        hicache_compress.KV_BLOCKS * hicache_compress.KV_ROW
-        + idx_layers * item_bytes / page_size
+        2 * kv_layers * hicache_compress.KV_ROW + idx_layers * item_bytes / page_size
     )
     stock_tokens = int(kv_share_gb * 1e9 / stock_bpt)
     logger.info(
@@ -1503,6 +1506,8 @@ def build_hybrid_mamba_stack(
         )
     compress_capacity, compress_idx = _compressed_host_capacity(
         kv_pool=kv_pool,
+        kv_layers=len(kv_pool.get_device_pool_infos()[0].buffer_info.buffers.k)
+        + len(root.packed_draft_device_pools),
         kv_share_gb=kv_share,
         qsa_pools=(qsa_pool, *qsa_draft_pools) if qsa_pool is not None else (),
         use_mla=use_mla,

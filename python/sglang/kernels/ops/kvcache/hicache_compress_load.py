@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -28,25 +28,39 @@ _verify = {"kv_loads": 0, "kv_blocks": 0, "idx_pages": 0, "bad": 0}
 KV_ROW_BYTES = 512
 IDX_ROW_BYTES = 2048
 
-# Per-pool device pointer tables of the 13 indexer layer buffers (pools live for the server lifetime).
+# Per-pool device pointer tables of the indexer layer buffers (pools live for the server lifetime).
 _idx_dst_tabs: dict[int, torch.Tensor] = {}
 
 
 @cache_once
 def _module() -> Module:
+    """The KV decoder (one [64][512] block per warp; the pool's layer count is a runtime argument)."""
     return load_jit(
         "hicache_compress_load",
         cuda_files=["kvcacheio/hicache_compress_load.cuh"],
-        cuda_wrappers=[
-            ("run_kv", "&HiCacheCompressLoad::run_kv"),
-            ("run_idx", "&HiCacheCompressLoad::run_idx"),
-        ],
+        cuda_wrappers=[("run_kv", "&HiCacheCompressLoad::run_kv")],
+    )
+
+
+@cache_once
+def _idx_module(layers: int) -> Module:
+    """The indexer decoder for pages of ``layers`` layers (the whole page is one block)."""
+    args = make_cpp_args(layers)
+    return load_jit(
+        "hicache_compress_load_idx",
+        *args,
+        cuda_files=["kvcacheio/hicache_compress_load.cuh"],
+        cuda_wrappers=[("run_idx", f"&HiCacheCompressLoadIdx<{args}>::run_idx")],
     )
 
 
 def prebuild() -> None:
     """Compile the decoder at pool construction, not inside the first load-back (a ~5 s stall of that request)."""
     _module()
+
+
+def prebuild_idx(layers: int) -> None:
+    _idx_module(layers)
 
 
 def _rows(buf: torch.Tensor, row_bytes: int) -> torch.Tensor:
@@ -114,7 +128,7 @@ def _verify_kv(pool, host_indices, device_indices, layer_id):
 
 
 def load_idx_layer(pool, host_indices, device_indices, layer_id, *, is_draft: bool) -> None:
-    """The indexer block is a whole page (13 layers): decode it on the first target layer, no-op on the others.
+    """The indexer block is a whole page (all layers): decode it on the first target layer, no-op on the others.
 
     The L2 engine issues the target transfer's local layer 0 before any draft transfer of the same submission and
     before on_layer_done(0), so every indexer layer is on the device by the first layer event.
@@ -129,7 +143,7 @@ def load_idx_layer(pool, host_indices, device_indices, layer_id, *, is_draft: bo
             device=pool.device_buffers[0].device,
         )
         _idx_dst_tabs[id(pool)] = tab
-    _module().run_idx(
+    _idx_module(len(pool.device_buffers)).run_idx(
         pool.slots,
         pool.tails,
         host_indices,

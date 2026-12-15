@@ -93,14 +93,20 @@ C4_DEVICE void bulk_g2s(void* dst_smem, const void* src, uint32_t bytes, uint64_
 }
 
 // Geometry of one block: [A][R][D] bytes, channel c = a * D + d, Q = A * D / 128 quads per lane.
+// KV: one block per layer and K/V (the layer count is a runtime argument); IDX: the whole page of kLayers layers.
 struct KvGeom {
-  static constexpr int A = 1, R = 64, D = 512, Q = 4, kBlocksPerPage = 26, kRawBlockBytes = 64 * 512;
+  static constexpr int A = 1, R = 64, D = 512, Q = 4, kRawBlockBytes = 64 * 512;
   static constexpr bool kHoist = true;  // the lane's 16 LUT bases fit in registers
+  static constexpr bool kIsKv = true;
 };
-struct IdxGeom {
-  static constexpr int A = 13, R = 16, D = 128, Q = 13, kBlocksPerPage = 1, kRawBlockBytes = 13 * 16 * 128;
+template <int kLayers>
+struct IdxGeomT {
+  static_assert(kLayers >= 1 && kLayers <= 13, "indexer pages hold 1..13 layers");
+  static constexpr int A = kLayers, R = 16, D = 128, Q = kLayers, kRawBlockBytes = kLayers * 16 * 128;
   static constexpr bool kHoist = false;
+  static constexpr bool kIsKv = false;
 };
+using IdxGeom = IdxGeomT<13>;
 
 struct LoadParams {
   const uint8_t* slots;      // host-mapped [host_pages][slot_bytes]
@@ -108,10 +114,10 @@ struct LoadParams {
   const int64_t* host_idx;   // token indices, one page every `page_size` entries
   const int64_t* dev_idx;
   const uint16_t* lut;       // [G][2^kLmax], sym | len << 8
-  const uint8_t* grp;        // KV: [26][512] (block b -> group of channel); IDX: [13 * 128]
+  const uint8_t* grp;        // KV: [2 L][512] (block b -> group of channel); IDX: [L * 128]
   uint8_t* dst_k;            // KV: this layer's device K / V buffers
   uint8_t* dst_v;
-  const uint64_t* dst_tab;   // IDX: device array of the 13 indexer layer buffers
+  const uint64_t* dst_tab;   // IDX: device array of the L indexer layer buffers
   int64_t slot_bytes;
   int64_t tail_bytes;
   int64_t dst_row_stride;    // KV: bytes between token rows; IDX: bytes between page rows
@@ -263,7 +269,7 @@ C4_DEVICE void copy_spilled_block(const uint8_t* prefix, uint32_t prefix_bytes, 
 template <class Geo, int kChunkBytes, int kRingChunks>
 C4_DEVICE void c4_load_body(const LoadParams& p) {
   using C = Cfg<Geo, kChunkBytes, kRingChunks>;
-  constexpr bool kKv = Geo::kBlocksPerPage == 26;
+  constexpr bool kKv = Geo::kIsKv;
   extern __shared__ __align__(128) uint8_t smem[];
   const int lut_n = (int)p.lut_groups << kLmax;
   const int nwarps = blockDim.x >> 5;
@@ -472,6 +478,7 @@ struct HiCacheCompressLoad {
   }
 
   // One layer of K and V: dst_k / dst_v are that layer's device buffers viewed as [rows, 512] uint8.
+  // grp is the pool's [2 L][512] channel -> group map (L = pool layers, 1..13).
   static void run_kv(
       const tvm::ffi::TensorView slots,
       const tvm::ffi::TensorView tails,
@@ -491,9 +498,12 @@ struct HiCacheCompressLoad {
     auto M = SymbolicSize{"dst row stride"};
     TensorMatcher({-1, c4dec::KvGeom::D}).with_strides({M, 1}).with_dtype<uint8_t>().with_device<kDLGPU>()
         .verify(dst_k).verify(dst_v);
-    TensorMatcher({26, c4dec::KvGeom::D}).with_dtype<uint8_t>().with_device<kDLGPU>().verify(grp);
+    auto NB = SymbolicSize{"kv blocks per page"};
+    TensorMatcher({NB, c4dec::KvGeom::D}).with_dtype<uint8_t>().with_device<kDLGPU>().verify(grp);
+    const int64_t nb = NB.unwrap();
+    RuntimeCheck(nb >= 2 && nb <= 26 && nb % 2 == 0, "KV grp must be [2 L, 512] with 1 <= L <= 13");
     RuntimeCheck(p.lut_groups == 32, "KV lut must have 32 groups");
-    RuntimeCheck(layer >= 0 && layer < 13 && quota > 0, "HiCacheCompressLoad: bad layer / quota");
+    RuntimeCheck(layer >= 0 && layer < nb / 2 && quota > 0, "HiCacheCompressLoad: bad layer / quota");
     p.dst_k = static_cast<uint8_t*>(dst_k.data_ptr());
     p.dst_v = static_cast<uint8_t*>(dst_v.data_ptr());
     p.dst_row_stride = M.unwrap();
@@ -501,7 +511,12 @@ struct HiCacheCompressLoad {
     dispatch<c4dec::KvGeom>(p, 2u * p.n_pages, static_cast<uint32_t>(quota), device);
   }
 
-  // All 13 indexer layers of each page: dst_tab = uint64 device pointers of the per-layer [pages, row_bytes] rows.
+};
+
+// All kLayers indexer layers of each page: dst_tab = uint64 device pointers of the per-layer [pages, row_bytes] rows.
+template <int kLayers>
+struct HiCacheCompressLoadIdx {
+  using Geo = c4dec::IdxGeomT<kLayers>;
   static void run_idx(
       const tvm::ffi::TensorView slots,
       const tvm::ffi::TensorView tails,
@@ -516,14 +531,14 @@ struct HiCacheCompressLoad {
     using namespace host;
     c4dec::LoadParams p{};
     DLDevice device{};
-    fill_common(p, slots, tails, host_idx, dev_idx, lut, grp, page_size, device);
-    TensorMatcher({13}).with_dtype<uint64_t>().with_device<kDLGPU>().verify(dst_tab);
-    TensorMatcher({c4dec::IdxGeom::A * c4dec::IdxGeom::D}).with_dtype<uint8_t>().with_device<kDLGPU>().verify(grp);
+    HiCacheCompressLoad::fill_common(p, slots, tails, host_idx, dev_idx, lut, grp, page_size, device);
+    TensorMatcher({kLayers}).with_dtype<uint64_t>().with_device<kDLGPU>().verify(dst_tab);
+    TensorMatcher({Geo::A * Geo::D}).with_dtype<uint8_t>().with_device<kDLGPU>().verify(grp);
     RuntimeCheck(p.lut_groups == 16, "indexer lut must have 16 groups");
-    RuntimeCheck(row_bytes == c4dec::IdxGeom::R * c4dec::IdxGeom::D && quota > 0, "indexer page row must be 2048 B");
+    RuntimeCheck(row_bytes == Geo::R * Geo::D && quota > 0, "indexer page row must be 2048 B");
     p.dst_tab = static_cast<const uint64_t*>(dst_tab.data_ptr());
     p.dst_row_stride = row_bytes;
-    dispatch<c4dec::IdxGeom>(p, p.n_pages, static_cast<uint32_t>(quota), device);
+    HiCacheCompressLoad::dispatch<Geo>(p, p.n_pages, static_cast<uint32_t>(quota), device);
   }
 };
 
