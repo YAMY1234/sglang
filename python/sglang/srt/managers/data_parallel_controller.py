@@ -186,6 +186,10 @@ class HeadroomBudget(DPBudget):
         # Per rank: (send seq, tokens, rid) not yet in the rank's snapshot.
         self.inflight: list[deque] = [deque() for _ in range(num_dp_ranks)]
         self.inflight_tokens = [0] * num_dp_ranks
+        # Under SGLANG_ENABLE_DISAGG_DECODE_YIELD KV at rest counts as headroom,
+        # so idle ranks tie: break ties by KV free of it, then round-robin.
+        self.decode_yield = envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.get()
+        self.next_tie_rank = 0
 
     def update_budget(self, loads):
         for load in loads:
@@ -246,16 +250,29 @@ class HeadroomBudget(DPBudget):
 
     def bind(self, ranks: list[int], tokens: int, rid: str, req) -> int:
         needs = {r: self.need(r, tokens, req) for r in ranks}
+
         # A rank with retracted requests preallocates nothing until they resume,
         # so it comes after every rank that can admit, whatever its headroom.
-        rank = max(
-            ranks,
-            key=lambda r: (
+        def key(r):
+            return (
                 self.retracted[r] == 0,
                 self.headroom(r) - needs[r],
                 -self.num_reqs(r),
-            ),
-        )
+            )
+
+        if not self.decode_yield:
+            rank = max(ranks, key=key)
+        else:
+            n = self.num_dp_ranks
+            rank = max(
+                ranks,
+                key=lambda r: (
+                    *key(r),
+                    self.free[r],
+                    -((r - self.next_tie_rank) % n),
+                ),
+            )
+            self.next_tie_rank = (rank + 1) % n
         self.record(rank, needs[rank], rid)
         return rank
 

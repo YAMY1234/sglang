@@ -37,6 +37,7 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
+    HeadroomBudget,
     LoadBalanceMethod,
     WorkerPortHandshake,
     _PrefillRoute,
@@ -922,6 +923,32 @@ class TestDecodeLateBind(CustomTestCase):
         self.prefill_reports(21)
         self.assertEqual(self.sent(0), [forced])
         self.assertEqual(self.binder.budget.headroom(0), 500 - (100 + 200 + 2))
+
+    def test_decode_yield_ties_go_to_kv_free_of_cache_then_round_robin(self):
+        # SGLANG_ENABLE_DISAGG_DECODE_YIELD counts KV at rest as headroom, so
+        # idle ranks tie. Rank 0 first holds more KV at rest, then both hold the same.
+        used = [(600, 300), (300, 300), (300, 300)]
+        for decode_yield, expected in ((False, [0, 0, 0]), (True, [1, 0, 1])):
+            with envs.SGLANG_ENABLE_DISAGG_DECODE_YIELD.override(decode_yield):
+                budget = HeadroomBudget(2)
+            self.ctl.dp_budget = self.binder.budget = budget
+            ranks = []
+            for i, pair in enumerate(used):
+                self.report(
+                    *(
+                        dict(committed=0, mean=10, extra=0, used=u, ingested=sent)
+                        for u, sent in zip(pair, budget.sent)
+                    )
+                )
+                room = 40 + 10 * decode_yield + i
+                req = _req(bootstrap_room=room, input_ids=[0] * 100)
+                req.sampling_params = SimpleNamespace(
+                    max_new_tokens=10, ignore_eos=False
+                )
+                self.binder.arrive(req)
+                self.prefill_reports(room)
+                ranks.append(0 if req in self.sent(0) else 1)
+            self.assertEqual(ranks, expected, f"{decode_yield=}")
 
     def test_forced_request_need_is_clamped_like_the_rank(self):
         # The rank's scheduler clamps max_new_tokens to max_req_len - input - 1.
