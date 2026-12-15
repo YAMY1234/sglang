@@ -112,7 +112,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
 )
 from sglang.srt.utils import is_npu, rank_consensus_checker
-from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.device import async_d2h, async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -706,6 +706,13 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_void_recompute = False
     # SGLANG_PP_PREFILL_FREE_AT_TRANSFER, set by _pp_init_pd_async_options.
     disagg_free_at_transfer = False
+    # SGLANG_PP_PREFILL_STATIC_SWAP, set by _pp_init_pd_async_options.
+    disagg_static_swap = False
+    # Set by the static prefill-HBM region: static_swap_decide(req, k) -> token or
+    # None (stage 0, prefill done, k pages); static_swap_apply(req, token, row_pages)
+    # -> host page ids it gives back, or None: not applied (every stage, n+1).
+    static_swap_decide = None
+    static_swap_apply = None
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -1364,6 +1371,8 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                if self.disagg_static_swap and self.pp_group.is_first_rank:
+                    self.decide_static_swap(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1650,6 +1659,8 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                if self.disagg_static_swap and self.pp_group.is_first_rank:
+                    self.decide_static_swap(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -2073,13 +2084,9 @@ class SchedulerDisaggregationPrefillMixin:
             "ahead of the PP release consensus"
         )
 
-    def init_free_at_transfer(self: Scheduler) -> None:
-        """SGLANG_PP_PREFILL_FREE_AT_TRANSFER: every stage frees a request's KV at
-        the PP iteration where PP0's own send of it concluded, not at the release
-        consensus. PP0's pick rides the transferred relay, so every stage frees
-        the same requests at the same iteration and the allocators stay equal. A
-        stage whose own send still runs keeps the freed pages staged: they count
-        as free but merge_and_sort_free waits for that send before reusing them."""
+    def _pp_prefill_page_scope(self: Scheduler, switch: str) -> None:
+        """Refuse a PP prefill page-ownership switch outside the scope it was
+        built for (stages that free by the relay, one rank each, Mooncake)."""
         from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
         parallel = get_parallel()
@@ -2101,7 +2108,18 @@ class SchedulerDisaggregationPrefillMixin:
             if not ok
         ]
         if unmet:
-            raise ValueError(f"SGLANG_PP_PREFILL_FREE_AT_TRANSFER needs: {unmet}")
+            raise ValueError(f"{switch} needs: {unmet}")
+
+    def init_free_at_transfer(self: Scheduler) -> None:
+        """SGLANG_PP_PREFILL_FREE_AT_TRANSFER: every stage frees a request's KV at
+        the PP iteration where PP0's own send of it concluded, not at the release
+        consensus. PP0's pick rides the transferred relay, so every stage frees
+        the same requests at the same iteration and the allocators stay equal. A
+        stage whose own send still runs keeps the freed pages staged: they count
+        as free but merge_and_sort_free waits for that send before reusing them."""
+        self._pp_prefill_page_scope("SGLANG_PP_PREFILL_FREE_AT_TRANSFER")
+        parallel = get_parallel()
+        alloc = self.token_to_kv_pool_allocator
         self.disagg_free_at_transfer = True
         self.disagg_freed_in_transfer = []
         # freed, freed while this stage's send ran, merge waits, wait s, max wait s
@@ -2151,9 +2169,11 @@ class SchedulerDisaggregationPrefillMixin:
                 or req.return_routed_experts
             ):
                 continue
+            # A request swapped into the static region frees its row only.
+            owns_pages = req.kv.cache_protected_len < req.owned_kv_len()
             self.request_retirer.release_kv(req)
             freed.append(rid)
-            in_transfer = concluded is not None and rid not in concluded
+            in_transfer = concluded is not None and rid not in concluded and owns_pages
             if in_transfer:
                 self.disagg_freed_in_transfer.append(req)
             stats[0] += 1
@@ -2195,6 +2215,116 @@ class SchedulerDisaggregationPrefillMixin:
         stats[2] += 1
         stats[3] += waited
         stats[4] = max(stats[4], waited)
+
+    def init_static_swap(self: Scheduler) -> None:
+        """SGLANG_PP_PREFILL_STATIC_SWAP: a request's pages pass to the static
+        prefill-HBM region at the iteration after its prefill is done, and the
+        allocator gets back as many pages from the region. Stage 0's region
+        decides when the prefill result is processed; the decision rides the
+        transferred relay, so every stage swaps the same requests at the same
+        iteration, before admission."""
+        self._pp_prefill_page_scope("SGLANG_PP_PREFILL_STATIC_SWAP")
+        first = self.pp_group.is_first_rank
+        if self.static_swap_apply is None or (
+            first and self.static_swap_decide is None
+        ):
+            raise ValueError(
+                "SGLANG_PP_PREFILL_STATIC_SWAP needs a static prefill-HBM region "
+                "(static_swap_apply, and static_swap_decide on stage 0)"
+            )
+        self.disagg_static_swap = True
+        self.disagg_static_swaps_pending = []
+        # swaps, pages, pages given back, not applied, apply s, max apply s
+        self.static_swap_stats = [0, 0, 0, 0, 0.0, 0.0]
+        logger.info(
+            "PP prefill swaps a finished prefill's pages into the static region "
+            "(SGLANG_PP_PREFILL_STATIC_SWAP): engaged pp_rank=%d",
+            get_parallel().pp_rank,
+        )
+
+    def decide_static_swap(self: Scheduler, req: Req) -> None:
+        """Stage 0, prefill done: queue the region's swap of ``req`` for the
+        next relay. A request the tree takes keeps the native path."""
+        owned = req.owned_kv_len()
+        if (
+            not req.kv.holds_kv
+            or not req.skip_radix_cache_insert
+            # Routed experts are read through the row's slots at its Success.
+            or req.return_routed_experts
+            or req.kv.cache_protected_len >= owned
+        ):
+            return
+        page_size = self.token_to_kv_pool_allocator.page_size
+        token = self.static_swap_decide(req, -(-owned // page_size))
+        if token is not None:
+            self.disagg_static_swaps_pending.append((req, token))
+
+    def apply_static_swaps(self: Scheduler, swaps: List) -> List:
+        """Swap the pages of ``swaps`` into the static region; return the swaps
+        applied as (rid, token). Stage 0 gets (req, token) from its decider and
+        drops a request that holds no pages of its own any more; a later stage
+        gets stage 0's (rid, token). The request keeps its row, so its send
+        reads the same pages; protecting the whole row makes its release free
+        the row alone."""
+        if not swaps:
+            return swaps
+        t0 = time.perf_counter()
+        first = self.pp_group.is_first_rank
+        if not first:
+            reqs = {req.rid: req for req in self.disagg_prefill_transfer_queue}
+        allocator = self.token_to_kv_pool_allocator
+        page_size = allocator.page_size
+        stats = self.static_swap_stats
+        applied = []
+        for key, token in swaps:
+            req = key if first else reqs[key]
+            if first and (
+                not req.kv.holds_kv or req.kv.cache_protected_len >= req.owned_kv_len()
+            ):
+                stats[3] += 1
+                continue
+            end = -(-req.owned_kv_len() // page_size) * page_size
+            row_pages = (
+                self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :end:page_size]
+                // page_size
+            )
+            give = self.static_swap_apply(req, token, row_pages)
+            if give is None:
+                stats[3] += 1
+                continue
+            if len(give):
+                allocator.free_page_ids(
+                    async_h2d(give, dtype=torch.int64, device=row_pages.device)
+                )
+            req.kv.protect_prefix(end)
+            applied.append((req.rid, token))
+            stats[0] += 1
+            stats[1] += end // page_size
+            stats[2] += len(give)
+            if _LOG_FREE_AT_TRANSFER:
+                logger.info(
+                    "PP_STATIC_SWAP room=%d pages=%d given=%d swapped_ns=%d",
+                    req.bootstrap_room,
+                    end // page_size,
+                    len(give),
+                    time.time_ns(),
+                )
+        took = time.perf_counter() - t0
+        stats[4] += took
+        stats[5] = max(stats[5], took)
+        if applied and stats[0] // 1024 != (stats[0] - len(applied)) // 1024:
+            logger.info(
+                "PP_STATIC_SWAP_SUMMARY pp_rank=%d swaps=%d pages=%d given=%d "
+                "not_applied=%d apply_ms=%.1f apply_max_ms=%.3f",
+                get_parallel().pp_rank,
+                stats[0],
+                stats[1],
+                stats[2],
+                stats[3],
+                stats[4] * 1e3,
+                stats[5] * 1e3,
+            )
+        return applied
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req

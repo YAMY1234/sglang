@@ -223,6 +223,9 @@ class SchedulerPPMixin:
     # SGLANG_PP_PREFILL_FREE_AT_TRANSFER: PP0's pick of requests to free rides the
     # transferred relay under this key; the last stage strips it before the ring.
     _pp_free_key = "__pp_free_at_transfer__"
+    # SGLANG_PP_PREFILL_STATIC_SWAP: stage 0's static-region swaps ride the
+    # transferred relay under this key; the last stage strips it before the ring.
+    _pp_swap_key = "__pp_static_swap__"
     _pp_prefill_host_output_copy: bool = False
 
     @DynamicGradMode()
@@ -949,6 +952,8 @@ class SchedulerPPMixin:
         )
         if os.environ.get("SGLANG_PP_PREFILL_FREE_AT_TRANSFER", "0") == "1":
             self.init_free_at_transfer()
+        if os.environ.get("SGLANG_PP_PREFILL_STATIC_SWAP", "0") == "1":
+            self.init_static_swap()
 
     def _pp_prefill_output_d2h_sync(self: Scheduler, event) -> None:
         # One direct wait scope, timed by the diagnostic helper in BOTH arms.
@@ -1050,6 +1055,12 @@ class SchedulerPPMixin:
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
         if self.pp_group.is_first_rank:
+            if self.disagg_static_swap:
+                swaps, self.disagg_static_swaps_pending = (
+                    self.disagg_static_swaps_pending,
+                    [],
+                )
+                curr_transferred[self._pp_swap_key] = self.apply_static_swaps(swaps)
             if self.disagg_free_at_transfer:
                 curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
                     succeeded
@@ -1057,6 +1068,9 @@ class SchedulerPPMixin:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        if self.disagg_static_swap:
+            swaps = prev_transferred.pop(self._pp_swap_key)
+            self.apply_static_swaps(swaps)
         if self.disagg_free_at_transfer:
             freed = prev_transferred.pop(self._pp_free_key)
             self.free_kv_at_transfer(freed, curr_transferred)
@@ -1065,8 +1079,11 @@ class SchedulerPPMixin:
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
-        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
-            transferred[self._pp_free_key] = freed
+        if not self.pp_group.is_last_rank:
+            if self.disagg_static_swap:
+                transferred[self._pp_swap_key] = swaps
+            if self.disagg_free_at_transfer:
+                transferred[self._pp_free_key] = freed
         return transferred
 
     def _pp_pd_get_prefill_transferred_ids_void(self: Scheduler) -> Dict[str, bool]:
@@ -1092,6 +1109,12 @@ class SchedulerPPMixin:
             curr_transferred.update(dict.fromkeys(voided[0], RELEASE_VOID))
         curr_transferred.update(dict.fromkeys(failed, True))
         if self.pp_group.is_first_rank:
+            if self.disagg_static_swap:
+                swaps, self.disagg_static_swaps_pending = (
+                    self.disagg_static_swaps_pending,
+                    [],
+                )
+                curr_transferred[self._pp_swap_key] = self.apply_static_swaps(swaps)
             if self.disagg_free_at_transfer:
                 curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
                     succeeded
@@ -1099,6 +1122,9 @@ class SchedulerPPMixin:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
+        if self.disagg_static_swap:
+            swaps = prev_transferred.pop(self._pp_swap_key)
+            self.apply_static_swaps(swaps)
         if self.disagg_free_at_transfer:
             freed = prev_transferred.pop(self._pp_free_key)
             self.free_kv_at_transfer(freed, curr_transferred)
@@ -1107,8 +1133,11 @@ class SchedulerPPMixin:
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
-        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
-            transferred[self._pp_free_key] = freed
+        if not self.pp_group.is_last_rank:
+            if self.disagg_static_swap:
+                transferred[self._pp_swap_key] = swaps
+            if self.disagg_free_at_transfer:
+                transferred[self._pp_free_key] = freed
         return transferred
 
     def _pp_pd_send_consensus_bootstrapped_ids(
