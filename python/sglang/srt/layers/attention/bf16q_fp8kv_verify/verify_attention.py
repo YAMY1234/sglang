@@ -329,7 +329,7 @@ class ErgoGlobalAttnKernel:
             self.merge_rows_kernel(seq_lens, out, workspace, v_scale).launch(
                 grid=(
                     (self.q_rows + MERGE_ROW_WARPS - 1) // MERGE_ROW_WARPS,
-                    seq_lens.shape[0] * self.kvh,
+                    self._n_reqs(seq_lens) * self.kvh,
                     1,
                 ),
                 block=(32 * MERGE_ROW_WARPS, 1, 1),
@@ -340,7 +340,7 @@ class ErgoGlobalAttnKernel:
             self.merge_kernel(seq_lens, out, workspace, v_scale).launch(
                 grid=(
                     self.q_rows,
-                    (seq_lens.shape[0] * self.kvh) if self.multi else 1,
+                    (self._n_reqs(seq_lens) * self.kvh) if self.multi else 1,
                     1,
                 ),
                 block=(32 * MERGE_WARPS, 1, 1),
@@ -390,10 +390,10 @@ class ErgoGlobalAttnKernel:
         nseg = Int32(1)
         if const_expr(self.multi):
             # Before the PDL wait: seq_lens is stable at launch (see vs_verify_attn).
-            items = seq_lens.shape[0] * self.kvh
+            items = self._n_reqs(seq_lens) * self.kvh
             sl = Int32(0)
             if thread_idx < items:
-                sl = seq_lens[thread_idx // self.kvh]
+                sl = self._req_len(seq_lens, thread_idx // self.kvh)
             tiles = (sl + TILE - 1) // TILE
             # bqv V5: each item also weighs SEG_OVH tiles ahead of its first one (a segment's
             # fixed cost), so a CTA holding many short items gets fewer tiles.
@@ -615,6 +615,17 @@ class ErgoGlobalAttnKernel:
         # kernel start measured 0.4 us slower at 8K.
         cute.arch.griddepcontrol_launch_dependents()
 
+    # A work item's request: one query chunk here; the pair extend kernel overrides these
+    # (extend_pair_attention.py: two chunks of one request per item).
+    def _n_reqs(self, seq_lens):
+        return seq_lens.shape[0]
+
+    def _req_len(self, seq_lens, b):
+        return seq_lens[b]
+
+    def _bt_row(self, b):
+        return b
+
     @cute.jit
     def _block_scan(self, x, warp_tot, warp, lane):
         """Inclusive prefix sum of x over the CTA's THREADS threads (thread order) and the total."""
@@ -663,7 +674,7 @@ class ErgoGlobalAttnKernel:
         g0 = a - lo
         if const_expr(self.multi):
             g0 = sc_g0[sg]
-        return w, a, e, seq_lens[w // self.kvh], g0
+        return w, a, e, self._req_len(seq_lens, w // self.kvh), g0
 
     @cute.jit
     def _meta(self, workspace):
@@ -692,7 +703,9 @@ class ErgoGlobalAttnKernel:
             meta = self._meta(workspace)
             first_slot = meta[0, req] + req
             n = cutlass.select_(
-                seq_lens[req // self.kvh] > Int32(0), meta[1, req], Int32(0)
+                self._req_len(seq_lens, req // self.kvh) > Int32(0),
+                meta[1, req],
+                Int32(0),
             )
             parts = cute.make_tensor(
                 cute.recast_ptr(workspace.iterator, dtype=Float32),
@@ -766,7 +779,9 @@ class ErgoGlobalAttnKernel:
             first_slot = meta[0, req] + req
             # An empty request has no CTA to write its entry.
             n = cutlass.select_(
-                seq_lens[req // self.kvh] > Int32(0), meta[1, req], Int32(0)
+                self._req_len(seq_lens, req // self.kvh) > Int32(0),
+                meta[1, req],
+                Int32(0),
             )
         else:
             first_slot = Int32(0)
@@ -848,7 +863,8 @@ class ErgoGlobalAttnKernel:
         w, a, _, seq_len, _ = self._seg(sched, sg, seq_lens)
         last_page = (seq_len - 1) // PAGE
         return block_table[
-            w // self.kvh, cutlass.min(PAGES_PER_TILE * a + 32 * k + lane, last_page)
+            self._bt_row(w // self.kvh),
+            cutlass.min(PAGES_PER_TILE * a + 32 * k + lane, last_page),
         ]
 
     @cute.jit

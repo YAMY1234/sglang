@@ -1801,6 +1801,10 @@ class Envs:
     # 128-dim heads, 8 q heads per KV head and 1-2 KV heads per rank, batches with >= 256
     # new tokens; anything else runs as before.
     SGLANG_OPT_XK_EXTEND = EnvBool(False)
+    # With SGLANG_OPT_XK_EXTEND: a work item is two chunks of one request (256 rows), so each
+    # K/V tile is loaded and dequantized once for both and two softmax warpgroups alternate
+    # with the tensor pipe (extend_pair_attention.py); the per-row math is unchanged.
+    SGLANG_OPT_XK_EXTEND_PAIR = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page

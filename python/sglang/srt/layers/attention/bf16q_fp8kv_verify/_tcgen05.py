@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # From vLLM (https://github.com/vllm-project/vllm) main @ 5d8fb5b037,
 # vllm/cute_utils/_tcgen05.py; Apache License 2.0. Used by verify_attention.py (bqv). Trimmed to
-# the ops that kernel issues (no SS-operand MMA, MXFP8 or tcgen05.cp helpers); the bodies are
-# unmodified.
+# the ops that kernel issues (no MXFP8 or tcgen05.cp helpers); the bodies are unmodified.
+# mma_ss_f16 (A from an SMEM descriptor) is added for extend_pair_attention.py.
 # this module is named _tcgen05 to avoid name collision with cute.nvgpu.tcgen05
 
 import cutlass
@@ -100,6 +100,32 @@ def mma_ts_f16(
             NVVM_CTA_GROUP_MAP[cta_group],
             _make_tmem_llvm_ptr(d_tmem, loc=loc, ip=ip),
             _make_tmem_llvm_ptr(a_tmem, loc=loc, ip=ip),
+            Uint64(b_desc).ir_value(loc=loc, ip=ip),
+            Int32(idesc).ir_value(loc=loc, ip=ip),
+            Boolean(enable_input_d).ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+
+
+@dsl_user_op
+def mma_ss_f16(
+    d_tmem,
+    a_desc,
+    b_desc,
+    idesc,
+    enable_input_d,
+    cta_group: int = 1,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    with cute.arch.elect_one():
+        nvvm.tcgen05_mma(
+            nvvm.Tcgen05MMAKind.F16,
+            NVVM_CTA_GROUP_MAP[cta_group],
+            _make_tmem_llvm_ptr(d_tmem, loc=loc, ip=ip),
+            Uint64(a_desc).ir_value(loc=loc, ip=ip),
             Uint64(b_desc).ir_value(loc=loc, ip=ip),
             Int32(idesc).ir_value(loc=loc, ip=ip),
             Boolean(enable_input_d).ir_value(loc=loc, ip=ip),

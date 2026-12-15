@@ -10,7 +10,8 @@
 - GPU (skipped without CUDA): gather_dequant_fp8_pages is exact and its table
   addresses the scratch pages.
 - GPU (sm_10x with the CuTe DSL): the xk EXTEND kernel (SGLANG_OPT_XK_EXTEND) with 2 KV
-  heads per rank matches an FP32 causal reference within its E4M3-P error.
+  heads per rank matches an FP32 causal reference within its E4M3-P error; its pair mode
+  (SGLANG_OPT_XK_EXTEND_PAIR) equals it bit for bit on one CTA.
 
     python -m pytest test/registered/unit/layers/attention/test_trtllm_mha_bf16_q.py -v
 """
@@ -228,39 +229,56 @@ class TestGatherDequant(CustomTestCase):
     "bqv / xk kernels: sm_10x only",
 )
 class TestXkExtendTwoKvHeadsGpu(CustomTestCase):
-    def test_against_fp32_reference(self):
+    KV_HEADS, Q_HEADS, PAGE, DIM = 2, 16, 64, 128
+    # Ragged tails, a pad-row request, odd and even chunk counts (the pair plan repeats a
+    # request's last chunk when its count is odd).
+    PREFIX, NEW = [300, 0, 2000, 40], [200, 7, 300, 64]
+
+    def setUp(self):
         try:
             from sglang.srt.layers.attention.bf16q_fp8kv_verify import (
                 extend_attention as xa,
             )
         except Exception as e:  # noqa: BLE001
             raise unittest.SkipTest(repr(e))
-        kv_heads, q_heads, page, dim = 2, 16, 64, 128
-        prefix, new = [300, 0, 2000], [200, 7, 300]  # ragged tails, a pad-row request
+        self.xa = xa
+        kvh, page, dim = self.KV_HEADS, self.PAGE, self.DIM
         g = torch.Generator(device="cuda").manual_seed(0)
-        pages = 120
-        k = torch.randn(pages, kv_heads, page, dim, device="cuda", generator=g).to(FP8)
-        v = torch.randn(pages, kv_heads, page, dim, device="cuda", generator=g).to(FP8)
-        table = (
+        pages = 160
+        self.k = torch.randn(pages, kvh, page, dim, device="cuda", generator=g).to(FP8)
+        self.v = torch.randn(pages, kvh, page, dim, device="cuda", generator=g).to(FP8)
+        self.table = (
             torch.randperm(pages, device="cuda", generator=g)
-            .view(3, 40)
+            .view(len(self.NEW), -1)
             .to(torch.int32)
         )
-        tokens = sum(new)
-        q = torch.randn(tokens, q_heads * dim, device="cuda", generator=g).to(BF16)
-        out = torch.empty_like(q)
-        k4, v4 = xa.VA.paged_view(k, kv_heads), xa.VA.paged_view(v, kv_heads)
-        self.assertIsNone(xa.unsupported(k4, v4, q_heads))
-        plan = xa.build_plan(prefix, new, table, q.device)
-        scale = dim**-0.5
-        xa.xk_extend_attn(q, k4, v4, plan, out, scale, 1.0, 1.0)
+        tokens = sum(self.NEW)
+        self.q = torch.randn(
+            tokens, self.Q_HEADS * dim, device="cuda", generator=g
+        ).to(BF16)
+        self.k4 = xa.VA.paged_view(self.k, kvh)
+        self.v4 = xa.VA.paged_view(self.v, kvh)
+
+    def _run(self, pair, num_ctas=None):
+        xa = self.xa
+        out = torch.empty_like(self.q)
+        plan = xa.build_plan(self.PREFIX, self.NEW, self.table, self.q.device, pair=pair)
+        scale = self.DIM**-0.5
+        xa.xk_extend_attn(
+            self.q, self.k4, self.v4, plan, out, scale, 1.0, 1.0, num_ctas=num_ctas
+        )
+        return out
+
+    def _max_mean_err(self, out):
+        kvh, qh, page, dim = self.KV_HEADS, self.Q_HEADS, self.PAGE, self.DIM
         errs, row0 = [], 0
-        for b, (p, n) in enumerate(zip(prefix, new)):
+        for b, (p, n) in enumerate(zip(self.PREFIX, self.NEW)):
             pos = torch.arange(p + n, device="cuda")
-            kb = k[table[b][pos // page].long(), :, pos % page].float()  # [L, kvh, D]
-            vb = v[table[b][pos // page].long(), :, pos % page].float()
-            qb = q[row0 : row0 + n].float().view(n, kv_heads, q_heads // kv_heads, dim)
-            s = torch.einsum("tkhd,lkd->tkhl", qb, kb) * scale
+            idx = self.table[b][pos // page].long()
+            kb = self.k[idx, :, pos % page].float()  # [L, kvh, D]
+            vb = self.v[idx, :, pos % page].float()
+            qb = self.q[row0 : row0 + n].float().view(n, kvh, qh // kvh, dim)
+            s = torch.einsum("tkhd,lkd->tkhl", qb, kb) * dim**-0.5
             causal = pos[None, :] <= (p + torch.arange(n, device="cuda"))[:, None]
             s = s.masked_fill(~causal[:, None, None, :], float("-inf"))
             ref = torch.einsum("tkhl,lkd->tkhd", torch.softmax(s, -1), vb)
@@ -268,10 +286,23 @@ class TestXkExtendTwoKvHeadsGpu(CustomTestCase):
             errs.append((got - ref).abs().flatten())
             row0 += n
         err = torch.cat(errs)
+        return float(err.max()), float(err.mean())
+
+    def test_against_fp32_reference(self):
+        self.assertIsNone(self.xa.unsupported(self.k4, self.v4, self.Q_HEADS))
+        err_max, err_mean = self._max_mean_err(self._run(pair=False))
         # E4M3 P (3 mantissa bits): GB300 measured max 0.006-0.03 / mean 2e-4 to 2e-3 on
         # unit-variance inputs; a wrong KV-head or causal mapping is off by ~0.1-1.
-        self.assertLess(float(err.mean()), 4e-3)
-        self.assertLess(float(err.max()), 6e-2)
+        self.assertLess(err_mean, 4e-3)
+        self.assertLess(err_max, 6e-2)
+
+    def test_pair_kernel(self):
+        """SGLANG_OPT_XK_EXTEND_PAIR runs the one-chunk kernel's per-row ops: with one CTA
+        (no split) the outputs are equal bit for bit; split over all SMs, the same bound."""
+        self.assertTrue(torch.equal(self._run(pair=True, num_ctas=1), self._run(False, 1)))
+        err_max, err_mean = self._max_mean_err(self._run(pair=True))
+        self.assertLess(err_mean, 4e-3)
+        self.assertLess(err_max, 6e-2)
 
 
 if __name__ == "__main__":

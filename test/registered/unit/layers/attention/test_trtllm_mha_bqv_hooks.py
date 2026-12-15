@@ -216,7 +216,7 @@ def _fake_extend_module():
     mod = SimpleNamespace(VA=SimpleNamespace(paged_view=lambda cache, kv_heads: cache))
     mod.unsupported = mock.Mock(return_value=None)
     mod.build_plan = mock.Mock(
-        side_effect=lambda prefix, new, page_table, device: SimpleNamespace(
+        side_effect=lambda prefix, new, page_table, device, pair=False: SimpleNamespace(
             chunks=sum(-(-int(n) // 16) for n in new)
         )
     )
@@ -325,7 +325,7 @@ class TestXkInit(CustomTestCase):
             _init_env(module="extend_attention") as fake,
         ):
             self.assertIs(_init_backend()._init_xk_extend(_runner()), fake)
-            fake.compile_extend.assert_called_once_with(1)
+            fake.compile_extend.assert_called_once_with(1, pair=False)
             self.assertIsNone(_init_backend(draft=True)._init_xk_extend(_runner()))
 
     def test_on_with_two_kv_heads_per_rank(self):
@@ -335,7 +335,7 @@ class TestXkInit(CustomTestCase):
         ):
             runner = _runner(q_heads=128, kv_heads=16)
             self.assertIs(_init_backend()._init_xk_extend(runner), fake)
-            fake.compile_extend.assert_called_once_with(2)
+            fake.compile_extend.assert_called_once_with(2, pair=False)
 
     def test_ignored_where_it_cannot_apply(self):
         cases = {

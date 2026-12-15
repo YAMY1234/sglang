@@ -318,6 +318,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # SGLANG_OPT_XK_EXTEND: the extend kernel module when on (_init_xk_extend).
     _xk: Optional[object] = None
     _xk_served: bool = False
+    # SGLANG_OPT_XK_EXTEND_PAIR: two chunks of one request per work item.
+    _xk_pair: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -622,6 +624,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         self._prims_ts = self._init_prims_ts(model_runner)
         self._bqv = self._init_bqv(model_runner)
+        self._xk_pair = envs.SGLANG_OPT_XK_EXTEND_PAIR.get()
         self._xk = self._init_xk_extend(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
@@ -1178,13 +1181,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return None
         from sglang.srt.layers.attention.bf16q_fp8kv_verify import extend_attention
 
-        extend_attention.compile_extend(kv_heads)
+        extend_attention.compile_extend(kv_heads, pair=self._xk_pair)
         logger.info(
             "SGLANG_OPT_XK_EXTEND: global-layer EXTEND on the xk BF16-Q x FP8-KV kernel "
             "(k_only: P E4M3 x V E4M3, 16-token chunks, >= %d new tokens per batch, "
-            "%d KV heads per rank).",
+            "%d KV heads per rank, %s).",
             _XK_EXTEND_MIN_TOKENS,
             kv_heads,
+            "chunk pairs" if self._xk_pair else "one chunk per work item",
         )
         return extend_attention
 
@@ -1213,7 +1217,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
         ):
             plan = self._xk.build_plan(
-                prefix_lens, q_lens, page_table, page_table.device
+                prefix_lens, q_lens, page_table, page_table.device, pair=self._xk_pair
             )
         md.xk_extend_plan = plan
         return plan or None

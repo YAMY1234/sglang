@@ -18,7 +18,9 @@ online max, FP32 row sums); P E4M3 x V E4M3 via kind::f8f6f4 with FP32 accumulat
 partials and an FP32 merge.
 
 A plan (chunk rows, block-table rows, per-chunk lengths) is built once per forward from host
-lengths and shared by every global layer of that forward.
+lengths and shared by every global layer of that forward. A pair plan (SGLANG_OPT_XK_EXTEND_PAIR)
+rounds each request's chunk count up to even by repeating its last chunk, for the pair kernel
+(extend_pair_attention.py: two chunks of one request per work item, same per-row math).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from typing import Optional, Sequence
 
 import torch
 
+from . import extend_pair_attention as EP
 from . import verify_attention as VA
 
 CHUNK = VA.MAX_QT_EXTEND  # query tokens per work item (128 rows)
@@ -48,6 +51,7 @@ class ExtendPlan:
     identity: (
         bool  # chunk row i == token row i for every i (no gather / scatter needed)
     )
+    pair: bool = False  # for the pair kernel: an even chunk count per request
 
 
 def build_plan(
@@ -55,6 +59,7 @@ def build_plan(
     extend_lens: Sequence[int],
     page_table: torch.Tensor,
     device: torch.device,
+    pair: bool = False,
 ) -> ExtendPlan:
     """Chunk plan for requests b with prefix_lens[b] cached and extend_lens[b] new tokens, their
     new tokens laid out back to back in the Q / output rows; page_table [reqs, pages] int32.
@@ -72,18 +77,22 @@ def build_plan(
             t0 += n
     tokens = t0
     nch_l = [(n + CHUNK - 1) // CHUNK for n in n_l]
-    chunks = sum(nch_l)
-    identity = all(n % CHUNK == 0 for n in n_l)
+    # chunks in the plan per request (pair: rounded up to even, the last chunk repeated)
+    ncp_l = [c + (c & 1) for c in nch_l] if pair else nch_l
+    chunks = sum(ncp_l)
+    identity = all(n % (CHUNK * (1 + pair)) == 0 for n in n_l)
     nr = len(req)
-    meta = torch.tensor(req + p_l + n_l + t0_l + nch_l, dtype=torch.int64).to(
-        device, non_blocking=True
-    )
-    req_d, p, n, t0, nch = meta.view(5, nr).unbind(0)
+    meta = torch.tensor(
+        req + p_l + n_l + t0_l + nch_l + ncp_l, dtype=torch.int64
+    ).to(device, non_blocking=True)
+    req_d, p, n, t0, nch, ncp = meta.view(6, nr).unbind(0)
     ar = torch.arange(nr, device=device)
-    c_first = torch.cumsum(nch, 0) - nch
+    c_first = torch.cumsum(ncp, 0) - ncp
     # per chunk: request, index j within the request, first token (the last chunk is end-aligned)
-    c_req = torch.repeat_interleave(ar, nch, output_size=chunks)
+    c_req = torch.repeat_interleave(ar, ncp, output_size=chunks)
     j = torch.arange(chunks, device=device) - c_first[c_req]
+    if pair:
+        j = torch.minimum(j, nch[c_req] - 1)
     nc = n[c_req]
     start = torch.where(
         j == nch[c_req] - 1, torch.minimum(j * CHUNK, nc - CHUNK), j * CHUNK
@@ -109,6 +118,7 @@ def build_plan(
         .contiguous(),
         seq_lens=lens,
         identity=identity,
+        pair=pair,
     )
 
 
@@ -117,11 +127,22 @@ def unsupported(k4: torch.Tensor, v4: torch.Tensor, q_heads: int) -> Optional[st
     return VA.unsupported(k4, v4, 1, q_heads, 1)
 
 
-def compile_extend(kv_heads: int = 1, num_ctas: Optional[int] = None):
+def _kernel(kv_heads: int, num_ctas: int, device: int, pair: bool):
+    """(compiled kernel, workspace, chunks per launch): a launch takes at most MAX_ITEMS work
+    items, chunks (pairs of chunks for the pair kernel) x KV heads."""
+    if pair:
+        kernel = EP._compile(kv_heads, num_ctas, device)
+        return kernel, EP._workspace(device, num_ctas), 2 * (VA.MAX_ITEMS // kv_heads)
+    kernel = VA._compile(CHUNK, kv_heads, True, num_ctas, device, True, True)
+    return kernel, VA._workspace_extend(device, num_ctas), VA.MAX_ITEMS // kv_heads
+
+
+def compile_extend(
+    kv_heads: int = 1, num_ctas: Optional[int] = None, pair: bool = False
+):
     """Compile ahead of use (not under CUDA graph capture)."""
     device = torch.cuda.current_device()
-    num_ctas = num_ctas or VA._sm_count(device)
-    return VA._compile(CHUNK, kv_heads, True, num_ctas, device, True, True)
+    return _kernel(kv_heads, num_ctas or VA._sm_count(device), device, pair)[0]
 
 
 def xk_extend_attn(
@@ -140,8 +161,7 @@ def xk_extend_attn(
     device = q.device.index
     num_ctas = num_ctas or VA._sm_count(device)
     kv_heads = k4.shape[2]
-    kernel = VA._compile(CHUNK, kv_heads, True, num_ctas, device, True, True)
-    ws = VA._workspace_extend(device, num_ctas)
+    kernel, ws, chunks_per_launch = _kernel(kv_heads, num_ctas, device, plan.pair)
     es = k4.element_size()
     st = [x * es // 16 for x in k4.stride()]  # page, slot, head (16 B units)
     kb, vb = VA._bytes(k4), VA._bytes(v4)
@@ -151,8 +171,6 @@ def xk_extend_attn(
         q_c = q.index_select(0, plan.q_src)
         o_c = torch.empty_like(q_c)
     scale_log2 = scale * k_scale * VA.LOG2E
-    # A launch takes at most MAX_ITEMS work items: chunks x KV heads.
-    chunks_per_launch = VA.MAX_ITEMS // kv_heads
     for c0 in range(0, plan.chunks, chunks_per_launch):
         c1 = min(plan.chunks, c0 + chunks_per_launch)
         r0, r1 = c0 * CHUNK, c1 * CHUNK
