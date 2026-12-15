@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -32,6 +33,23 @@ ENV = "SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM"
 ENABLED = get_bool_env_var(ENV, "false")
 # Decode / verify calls stay on trtllm-gen.
 MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
+
+
+def _int_tuple(name: str, n: int) -> Optional[tuple]:
+    v = os.environ.get(name, "").strip()
+    if not v:
+        return None
+    t = tuple(int(x) for x in v.split(","))
+    if len(t) != n:
+        raise ValueError(f"{name}={v!r}: expected {n} comma-separated integers")
+    return t
+
+
+# GEMM2-only tactic "N,CLUSTER_M,CLUSTER_N" (tile 128, K 256; e.g. "256,1,2"); unset keeps GEMM1's tactic.
+# The output columns of each row are the same products in the same K order, so the rows are bit-identical.
+FC2_TACTIC = _int_tuple("SGLANG_QWEN_MOE_PREFILL_FC2_TACTIC", 3)
+# Persistent grid caps "FC1,FC2" in clusters (= CTAs at cluster 1x1; 0 = all SMs): leaves SMs to the other stream.
+FC_GRID_CAPS = _int_tuple("SGLANG_QWEN_MOE_PREFILL_FC_GRID_CAPS", 2)
 
 
 class TrtllmLayoutPrefillWeights(NamedTuple):
@@ -184,8 +202,12 @@ def fc1(
     mma_tiler: tuple,
     mma_inst: tuple,
     cluster: tuple,
+    max_active_clusters: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather GEMM1 + SwiGLU + NVFP4 quant: ([permuted_m, I/2] uint8 FP4, its scales in the MMA layout)."""
+    """Gather GEMM1 + SwiGLU + NVFP4 quant: ([permuted_m, I/2] uint8 FP4, its scales in the MMA layout).
+
+    max_active_clusters: persistent grid cap (None = every SM); tiles and their arithmetic are unchanged.
+    """
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -221,7 +243,7 @@ def fc1(
     )
     sizes = (orig_m, permuted_m, n, k, num_experts)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl, max_active_clusters)
     compiled = _FC1_KERNELS.get(key)
     if compiled is None:
         cls = _fc1_kernel_cls()
@@ -248,7 +270,7 @@ def fc1(
             *sizes,
             tile_size=tile,
             scaling_vector_size=sf_vec,
-            max_active_clusters=get_max_active_clusters(cluster[0] * cluster[1]),
+            max_active_clusters=max_active_clusters or get_max_active_clusters(cluster[0] * cluster[1]),
             stream=stream,
         )
         _FC1_KERNELS[key] = compiled
@@ -272,11 +294,14 @@ def fc2(
     mma_inst: tuple,
     cluster: tuple,
     fused_finalize: bool = False,
+    max_active_clusters: Optional[int] = None,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
-    fused_finalize: BF16 reduce-add of each row times its router weight into token row `out[token]` instead
-    (order-dependent BF16 accumulation; `out` must be zeroed or hold the addend).
+    fused_finalize: reduce-add of each row times its router weight into token row `out[token]` instead, in
+    `out`'s dtype (BF16: order-dependent BF16 accumulation; FP32: unrounded rows, order-dependent FP32 sums);
+    `out` must be zeroed or hold the addend.
+    max_active_clusters: persistent grid cap (None = every SM).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -293,14 +318,16 @@ def fc2(
     num_tokens, top_k = token_final_scales.shape
     fp4 = get_cutlass_dtype("float4_e2m1fn")
     sf = get_cutlass_dtype("float8_e4m3fn")
-    bf16 = get_cutlass_dtype("bfloat16")
+    if out.dtype == torch.float32 and not fused_finalize:
+        raise ValueError("an FP32 GEMM2 output needs fused_finalize")
+    c_dt = get_cutlass_dtype("float32" if out.dtype == torch.float32 else "bfloat16")
     gmem = cute.AddressSpace.gmem
     ptrs = (
         make_ptr(fp4, a.data_ptr(), gmem, assumed_align=32),
         make_ptr(fp4, weights.w2.data_ptr(), gmem, assumed_align=32),
         make_ptr(sf, a_scale.data_ptr(), gmem, assumed_align=16),
         make_ptr(sf, weights.w2_sf.data_ptr(), gmem, assumed_align=16),
-        make_ptr(bf16, out.data_ptr(), gmem, assumed_align=32),
+        make_ptr(c_dt, out.data_ptr(), gmem, assumed_align=32),
         make_ptr(cutlass.Float32, weights.w2_alpha.data_ptr(), gmem),
         make_ptr(cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), gmem),
         make_ptr(cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), gmem),
@@ -310,12 +337,12 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, out.dtype, max_active_clusters)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
         if n % mma_tiler[1] or not Fc2Kernel.can_implement(
-            a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=16, c_dtype=bf16,
+            a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=16, c_dtype=c_dt,
             mma_inst_shape=mma_inst, mma_tiler=mma_tiler, cluster_shape_mn=cluster,
             m=permuted_m, n=n, k=k, l=num_experts, a_major="k", b_major="k", c_major="n",
         ):
@@ -336,7 +363,7 @@ def fc2(
             *sizes,
             tile_size=tile,
             scaling_vector_size=16,
-            max_active_clusters=get_max_active_clusters(cluster[0] * cluster[1]),
+            max_active_clusters=max_active_clusters or get_max_active_clusters(cluster[0] * cluster[1]),
             stream=stream,
         )
         _FC2_KERNELS[key] = compiled
@@ -361,6 +388,11 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
     top_k = ncp.TOP_K
     pdl = trtllm_moe_enable_pdl(m)
     tactic = dict(tile=ncp._TILE, mma_tiler=ncp._MMA_TILER, mma_inst=ncp._MMA_INST, cluster=ncp._CLUSTER)
+    fc2_tactic = dict(tactic)
+    if FC2_TACTIC is not None:
+        n2, cm, cn = FC2_TACTIC
+        fc2_tactic.update(mma_tiler=(ncp._TILE, n2, 256), mma_inst=(ncp._TILE, n2, 128), cluster=(cm, cn))
+    cap1, cap2 = FC_GRID_CAPS or (0, 0)
 
     # Before the first kernel of the call: a lazily built index or buffer must precede the non-PDL GEMM2.
     identity = ncp._identity_index(m * top_k, router_logits.device)
@@ -393,6 +425,7 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         num_non_exiting_tiles=num_tiles,
         top_k=top_k,
         enable_pdl=pdl,
+        max_active_clusters=cap1 or None,
         **tactic,
     )
     fc2(
@@ -405,7 +438,8 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         permuted_idx_to_expanded_idx=permuted_to_expanded,
         token_final_scales=scales_f32,
         out=expanded,
-        **tactic,
+        max_active_clusters=cap2 or None,
+        **fc2_tactic,
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)
     if is_deferred_finalize_enabled():
