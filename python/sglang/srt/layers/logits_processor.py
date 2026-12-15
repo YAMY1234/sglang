@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils.common import (
     is_cpu,
@@ -106,6 +107,9 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
 # per step instead of tp times. Off by default.
 _HEAD_SHARD = os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
 _HEAD_SHARD_K = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_K", "20"))
+# SGLANG_Q38_HEAD_SHARD_DRAFT: only the draft half of the head shard (k = 1, the draft argmax), which is exact for any
+# request sampling params; the target verify keeps the full head and no request guard is armed. Off by default.
+_HEAD_SHARD_DRAFT = os.environ.get("SGLANG_Q38_HEAD_SHARD_DRAFT", "0") == "1"
 # SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard engage under SGLANG_BF16_GEMM_PIN_FILE (the pins then keep
 # serving their non-lm_head shapes; the full-vocab lm_head pins go unused). Off by default.
 _HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") == "1"
@@ -595,7 +599,7 @@ class LogitsProcessor(nn.Module):
         ):
             self.final_logit_softcapping = None
         self.head_shard = (
-            _HEAD_SHARD
+            (_HEAD_SHARD or _HEAD_SHARD_DRAFT)
             and self.use_attn_tp_group
             and get_parallel().tp_size > 1
             and get_parallel().attn_dp_size == get_parallel().tp_size
@@ -826,8 +830,11 @@ class LogitsProcessor(nn.Module):
         if getattr(self, "_q38_is_draft_lm_head", False):
             if not (mode.is_decode() or mode.is_draft_extend_v2()):
                 return 0
+            # Rejection sampling reads the full draft distribution, which the top-1 path does not keep.
+            if _HEAD_SHARD_DRAFT and not _HEAD_SHARD and get_spec().speculative_use_rejection_sampling:
+                return 0
             k = 1
-        elif mode.is_target_verify():
+        elif mode.is_target_verify() and _HEAD_SHARD:
             k = _HEAD_SHARD_K
         else:
             return 0
