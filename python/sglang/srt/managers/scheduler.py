@@ -4936,6 +4936,7 @@ class Scheduler(
                         else []
                     ),
                     chunked_req=self.chunked_req,
+                    void_retries=self.disagg_void_retries,
                 )
             )
         else:
@@ -4950,6 +4951,7 @@ class Scheduler(
                         else []
                     ),
                     chunked_req=self.chunked_req,
+                    void_retries=self.disagg_void_retries,
                 )
             )
 
@@ -5269,10 +5271,12 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
-        if self.policy.retry_keeps_place:
-            # Admitted: a later requeue (an optimistic yield) keeps no retry place.
-            for req in admitted:
-                req.void_retry_order = None
+        if self.disagg_void_retries:
+            # Admitted (or aborted) retries keep no place: a later requeue (an
+            # optimistic yield) does not inherit it.
+            self.disagg_void_retries = [
+                req for req in self.disagg_void_retries if req in self.waiting_queue
+            ]
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)

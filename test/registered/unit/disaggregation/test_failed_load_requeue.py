@@ -226,9 +226,13 @@ def test_unhandled_result_keeps_native_error_state(enabled, handle):
     assert not req.skip_radix_cache_insert
 
 
+@pytest.mark.parametrize("keeps_place", [False, True], ids=["native", "keeps-place"])
 @pytest.mark.parametrize("pending", [False, True], ids=["resolved", "parked"])
 @pytest.mark.parametrize("kept", [False, True], ids=["withheld", "kept-at-decode"])
-def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
+def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(
+    monkeypatch, pending, kept, keeps_place
+):
+    monkeypatch.setenv("SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE", str(int(keeps_place)))
     released = Mock()
 
     def move(reqs, dst, *, at=None):
@@ -246,6 +250,7 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
         release_kv_cache=released,
         move=move,
         CacheRequestOutcome=SimpleNamespace(ABORT="abort"),
+        envs=runpy.run_path(str(ROOT / "environ.py"))["envs"],
     )
     sender = SimpleNamespace(
         curr_idx=7, conclude_state="success", _prefill_complete_time=123
@@ -293,11 +298,12 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
     transfer = [req]
     req.owner_list = transfer
     peer = object()
+    earlier_retry = object()
     sched = SimpleNamespace(
         tree_cache=Mock(),
         waiting_queue=[peer],
         processed_tokens_counter=37,
-        disagg_void_retries=4,
+        disagg_void_retries=(earlier_retry,),
     )
     requeue(sched, req, transfer, kept_at_decode=kept)
     sched.tree_cache.finish.assert_called_once_with("attempt-0", "abort")
@@ -320,9 +326,11 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
     assert req.storage_prefetch_retry_attempts == 0
     assert req.storage_prefetch_last_match_len is None
     assert req.arrival_processed_tokens == 37
-    # The retry's place under SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the next
-    # requeue number. Every PP stage runs the same requeues in the same order.
-    assert req.void_retry_order == sched.disagg_void_retries == 5
+    # With SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE the retry goes first after the
+    # earlier ones; every PP stage runs the same requeues in the same order.
+    assert list(sched.disagg_void_retries) == (
+        [earlier_retry, req] if keeps_place else [earlier_retry]
+    )
     req.grammar.rollback.assert_called_once_with(1)
     assert not req.grammar.finished
     assert all(values == [] for values in vars(lp).values())

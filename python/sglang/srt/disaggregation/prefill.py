@@ -25,7 +25,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -810,8 +810,10 @@ class SchedulerDisaggregationPrefillMixin:
     Mixin for Scheduler to handle disaggregation prefill
     """
 
-    # Requeues after a failed KV load so far; every PP stage counts the same ones.
-    disagg_void_retries = 0
+    # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the requests requeued after a failed
+    # KV load, in requeue order, until admitted. Every PP stage runs the same requeues
+    # in the same order. While it is empty, ranking and admission run as natively.
+    disagg_void_retries: Tuple[Req, ...] | List[Req] = ()
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -2556,10 +2558,10 @@ class SchedulerDisaggregationPrefillMixin:
         req.storage_prefetch_last_match_len = None
         req.time_stats.set_wait_queue_entry_time()
         req.arrival_processed_tokens = self.processed_tokens_counter
-        # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE ranks by this stamp, not by the
-        # whole prompt the forced miss leaves; admission clears it.
-        self.disagg_void_retries += 1
-        req.void_retry_order = self.disagg_void_retries
+        if envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get():
+            # Shortest-prefill-first would rank this forced miss by its whole
+            # prompt; it goes first instead, in requeue order, until admitted.
+            self.disagg_void_retries = [*self.disagg_void_retries, req]
         move([req], self.waiting_queue, at=0)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:

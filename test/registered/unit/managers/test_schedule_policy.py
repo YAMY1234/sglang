@@ -1,4 +1,3 @@
-import os
 import random
 import unittest
 from array import array
@@ -203,37 +202,34 @@ class TestShortestPrefillFirst(CustomTestCase):
 
     def test_failed_load_retry_goes_first_in_requeue_order(self):
         """A request requeued after a failed KV load is a forced miss: its work is
-        its whole prompt. With SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE it goes
-        first, in requeue order; without it the order is the policy's."""
+        its whole prompt. Passed as a void retry it goes first, in requeue order,
+        even when a duplicate prefix would defer it; otherwise the order is the
+        policy's. A retry that left the queue is skipped."""
         giant = self.make_req("giant", 600_000, arrived=3)
         later_retry = self.make_req("later-retry", 1024, arrived=1)
         short = self.make_req("short", 32, arrived=2)
-        giant.void_retry_order, later_retry.void_retry_order = 1, 2
-        with patch.dict(os.environ, {"SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE": "1"}):
-            keeps_place = SchedulePolicy(
-                policy="shortest-prefill-first",
-                tree_cache=RadixCache.create_simulated(),
-                enable_hierarchical_cache=True,
-                enable_priority_scheduling=False,
-                schedule_low_priority_values_first=False,
-            )
-        for policy, expected in [
-            (keeps_place, ["giant", "later-retry", "short"]),
-            (self.policy, ["short", "later-retry", "giant"]),
+        aborted = self.make_req("aborted", 16)
+        for void_retries, expected in [
+            ([giant, later_retry], ["giant", "later-retry", "short"]),
+            ([aborted, giant, later_retry, giant], ["giant", "later-retry", "short"]),
+            ((), ["short", "later-retry", "giant"]),
         ]:
             with (
                 self.subTest(expected=expected),
-                # (a retry that a duplicate prefix would defer still goes first)
                 patch.object(
-                    policy, "_compute_prefix_matches", return_value={giant.rid}
+                    self.policy, "_compute_prefix_matches", return_value={giant.rid}
                 ),
             ):
-                queue = policy.calc_priority([short, later_retry, giant])
+                queue = self.policy.calc_priority(
+                    [short, later_retry, giant], void_retries=void_retries
+                )
             self.assertEqual([req.rid for req in queue], expected)
 
-    def test_retry_stamps_leave_the_order_unchanged_with_the_switch_off(self):
+    def test_no_void_retries_take_the_native_path(self):
+        """SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE on with no retry waiting ranks
+        exactly as with it off: same order, and the retry step never runs."""
         rng = random.Random(0)
-        for trial in range(20):
+        for _ in range(20):
             reqs = [
                 self.make_req(
                     f"r{i}",
@@ -244,14 +240,23 @@ class TestShortestPrefillFirst(CustomTestCase):
                 for i in range(40)
             ]
             deferred = {req.rid for req in rng.sample(reqs, 5)}
-            with patch.object(
-                self.policy, "_compute_prefix_matches", return_value=deferred
+            with (
+                patch.object(
+                    self.policy, "_compute_prefix_matches", return_value=deferred
+                ),
+                patch.object(
+                    SchedulePolicy,
+                    "_put_void_retries_first",
+                    side_effect=AssertionError("not the native path"),
+                ),
             ):
-                unstamped = self.policy.calc_priority(reqs)
-                for order, req in enumerate(rng.sample(reqs, 6), start=1):
-                    req.void_retry_order = order
-                stamped = self.policy.calc_priority(reqs)
-            self.assertEqual(stamped, unstamped, f"trial {trial}")
+                native = self.policy.calc_priority(reqs)
+                self.assertEqual(
+                    self.policy.calc_priority(reqs, void_retries=()), native
+                )
+                self.assertEqual(
+                    self.policy.calc_priority(reqs, void_retries=[]), native
+                )
 
     def test_chunk_limit_reserves_complete_short_prefills(self):
         continuation = self.make_req("continuation", 16384)

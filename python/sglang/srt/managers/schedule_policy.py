@@ -55,6 +55,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Set,
     Union,
 )
@@ -271,7 +272,6 @@ class SchedulePolicy:
         self.shortest_prefill_class_boundary = math.inf
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
-        self.retry_keeps_place = envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get()
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -297,8 +297,11 @@ class SchedulePolicy:
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
         chunked_req: Optional[Req] = None,
+        void_retries: Sequence[Req] = (),
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under
+        shortest-prefill-first, void_retries (requests requeued after a failed KV
+        load, in requeue order) go first."""
         waiting_queue = list(waiting)
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
@@ -403,8 +406,8 @@ class SchedulePolicy:
                     temporary_deprioritized,
                     processed_tokens=processed_tokens,
                 )
-                if self.retry_keeps_place:
-                    SchedulePolicy._sort_void_retries_first(waiting_queue)
+                if void_retries:
+                    SchedulePolicy._put_void_retries_first(waiting_queue, void_retries)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     self._log_shortest_prefill(waiting_queue)
@@ -841,14 +844,16 @@ class SchedulePolicy:
         waiting_queue.sort(key=key)
 
     @staticmethod
-    def _sort_void_retries_first(waiting_queue: List[Req]) -> None:
-        # Stable: requeues after a failed KV load go first, in requeue order, and
-        # the rest keep the policy's order. requeue_failed_load sets the stamp.
-        def key(r: Req):
-            order = getattr(r, "void_retry_order", None)
-            return math.inf if order is None else order
-
-        waiting_queue.sort(key=key)
+    def _put_void_retries_first(
+        waiting_queue: List[Req], void_retries: Sequence[Req]
+    ) -> None:
+        # The retries still waiting go first, in requeue order; the rest keep the
+        # policy's order. A retry that left the queue is skipped.
+        first = {id(r): r for r in void_retries}
+        rest = [r for r in waiting_queue if id(r) not in first]
+        if len(rest) < len(waiting_queue):
+            waiting = {id(r) for r in waiting_queue}
+            waiting_queue[:] = [r for i, r in first.items() if i in waiting] + rest
 
     def _update_shortest_prefill_load(
         self, waiting_queue: List[Req], chunked_req: Optional[Req]

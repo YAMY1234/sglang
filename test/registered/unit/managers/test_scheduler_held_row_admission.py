@@ -369,7 +369,7 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
     is a forced miss ranked by its whole prompt, so while shorter requests keep
     arriving it never reaches the head unless it keeps its place."""
 
-    def _stage(self, keeps_place, replay):
+    def _stage(self, keeps_place, replay, failed_load=True):
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
@@ -378,17 +378,13 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
-        with patch.dict(
-            os.environ,
-            {"SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE": str(int(keeps_place))},
-        ):
-            s.policy = SchedulePolicy(
-                policy="shortest-prefill-first",
-                tree_cache=RadixCache.create_simulated(),
-                enable_hierarchical_cache=True,
-                enable_priority_scheduling=False,
-                schedule_low_priority_values_first=False,
-            )
+        s.policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
         s.dynamic_chunk_sizer = None
@@ -440,6 +436,10 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
         in_flight.prefix_len = CHUNK
         move([in_flight], s.chunked_reqs)
         retry = _prompt_req("retry", PROMPT, PROMPT - 365, next(clock))
+        if not failed_load:  # (the same prompt, never loaded: a plain miss)
+            retry.num_matched_prefix_tokens = retry.prefix_len = 0
+            move([retry], s.waiting_queue)
+            return s, retry, clock
         move([retry], s.disagg_prefill_transfer_queue)
         retry.reset_for_retract = Mock()
         retry.clear_requested_finish = Mock()
@@ -447,7 +447,13 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
         retry.disagg_kv_sender = SimpleNamespace(curr_idx=3)
         retry.disagg_decode_prefix_len = 0
         # The load failed; every stage requeues it at the same input boundary.
-        with patch("sglang.srt.disaggregation.prefill.release_kv_cache"):
+        with (
+            patch.dict(
+                os.environ,
+                {"SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE": str(int(keeps_place))},
+            ),
+            patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
+        ):
             s.requeue_failed_load(retry)
         # Atrium forgets the failed load: the retry's next lookup is a miss.
         retry.num_matched_prefix_tokens = retry.prefix_len = 0
@@ -475,11 +481,12 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
                 return built.args[0]
         raise AssertionError("no batch")
 
-    def _run(self, keeps_place, replay=False):
+    def _run(self, keeps_place, replay=False, failed_load=True):
         """Two PP stages, each with its own queue, take the same passes. Returns
         each pass's batch (the same on both stages) and each stage's retry."""
         stages = [
-            self._stage(keeps_place, rank if replay else None) for rank in range(2)
+            self._stage(keeps_place, rank if replay else None, failed_load)
+            for rank in range(2)
         ]
         batches = []
         with get_context().override_server_args(
@@ -509,6 +516,7 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
                 self.assertFalse(any("retry" in batch for batch in batches))
                 for s, retry, _ in stages:
                     self.assertIn(retry, list(s.waiting_queue))
+                    self.assertEqual(s.disagg_void_retries, ())
 
     def test_with_the_switch_the_retry_goes_right_after_the_chunk_in_flight(self):
         for replay in (False, True):
@@ -517,9 +525,44 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
                 self.assertEqual(batches[0], ["in-flight", "retry"])
                 self.assertEqual(batches[1:], [["retry"]] * (PASSES - 1))
                 for s, retry, _ in stages:
-                    self.assertIsNone(retry.void_retry_order)  # (cleared at admission)
+                    self.assertEqual(s.disagg_void_retries, [])  # (left at admission)
                     self.assertNotIn(retry, list(s.waiting_queue))
                     self.assertIs(s.chunked_req, retry)
+
+    def test_with_the_switch_and_no_failed_load_every_pass_is_native(self):
+        """No retry waiting: ranking and admission run exactly as with the switch
+        off; the retry step never runs and the retry list is never written."""
+        switch = "SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE"
+        with patch.dict(os.environ, {switch: "0"}):
+            native, _ = self._run(keeps_place=False, failed_load=False)
+        for replay in (False, True):
+            with (
+                self.subTest(replay=replay),
+                patch.dict(os.environ, {switch: "1"}),
+                patch.object(
+                    SchedulePolicy,
+                    "_put_void_retries_first",
+                    side_effect=AssertionError("not the native path"),
+                ),
+            ):
+                batches, stages = self._run(
+                    keeps_place=True, replay=replay, failed_load=False
+                )
+                self.assertEqual(batches, native)
+                for s, _, _ in stages:
+                    self.assertIs(s.disagg_void_retries, Scheduler.disagg_void_retries)
+
+    def test_an_aborted_retry_leaves_no_place_behind(self):
+        s, retry, clock = self._stage(keeps_place=True, replay=None)
+        s.waiting_queue._leave([retry])  # (as the retirer does for an abort)
+        with get_context().override_server_args(
+            pp_max_micro_batch_size=1 << 20,
+            optimistic_prefill_attempts=1,
+            disaggregation_decode_allocation_policy="prefill_complete",
+        ):
+            self.assertEqual(s.disagg_void_retries, [retry])
+            self.assertEqual(self._pass(s, 0, next(clock)), ["in-flight", "short-0"])
+        self.assertEqual(s.disagg_void_retries, [])
 
 
 if __name__ == "__main__":
