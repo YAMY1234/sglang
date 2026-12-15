@@ -9,7 +9,8 @@
 """Per CTA (one per SM, 256 threads): warps 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage the B
 operands of alternate stages, 7 claims jobs and issues the weight copies.
 
-Jobs of a die (virtual experts v of the die's routing tiles, experts 0-255 on die 0, 256-511 on die 1):
+Jobs of a die (virtual experts v of the die's routing tiles, experts 0-255 on die 0, 256-511 on die 1; with
+`n_exp` local experts, e.g. 128 on a DEP4 rank, local experts [0, n_exp / 2) on die 0 and the rest on die 1):
   FC1 job (v, jb < 10): w13 rows [128 jb, +128) of expert e over K 2560 in 4 stages of 640 -> SwiGLU -> NVFP4 into
                         H[pos, 64 jb .. +64) and its scales; then flag[v, jb] = tag
   FC2 job (v, p < 10):  waits flag[v, 0..9] == tag; w2 rows [256 p, +256) (two 128-row stages, one B operand) ->
@@ -366,8 +367,13 @@ class TcgMoE:
       jobs, 12 epilogue done, 13 exit, 14 / 15 FC1 / FC2 jobs this CTA ran."""
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
-                 ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False):
+                 ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
+                 n_exp: int = E):
         self.G = grid
+        # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
+        assert 2 <= n_exp <= E and n_exp % 2 == 0
+        self.ne = n_exp
+        self.half = n_exp // 2
         # v2 (K-MOED4) options, all off = the K-MOED3 kernel:
         #   grp   the tiles of one expert take turns job by job (FC1 (v, jb), (v + 1, jb), ...), so a multi-tile expert's
         #         weights are re-read from L2 right after the first read instead of from DRAM ~10 jobs later
@@ -519,11 +525,11 @@ class TcgMoE:
             e = _ldg(t_e + Int64(t) * 4)
             c = cutlass.min(_ldg(t_lim + Int64(t) * 4) - t * TT, TT)
             vinfo[t] = e | ((t * TT) << 9) | (c << 25)
-            if e < HALF:
-                en = Int32(E)
+            if e < self.half:
+                en = Int32(self.ne)
                 if t + 1 < nt:
                     en = _ldg(t_e + Int64(t + 1) * 4)
-                if en >= HALF:
+                if en >= self.half:
                     misc[_M_NU0] = t + 1
             t += THREADS
         if tidx == 0:
@@ -948,7 +954,7 @@ class TcgMoE:
                         al = _ldg(a1 + Int64(e) * 4, Float32)
                         cl = al
                         if cutlass.const_expr(self.fv >= 0 and fv_bits(self.fv)[0] >= 1):
-                            cl = _ldg(a1 + Int64(E + e) * 4, Float32)  # g1_scale_c (a1 = [gate alpha, scale_c])
+                            cl = _ldg(a1 + Int64(self.ne + e) * 4, Float32)  # g1_scale_c (a1 = [gate alpha, scale_c])
                         self._fc1_out(ta, cnt, start, jb * 4 + warp, al, cl, nc, hq, hs, tb, dbg)
                     self._acc_free(base, ka)
                     cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
@@ -1136,10 +1142,10 @@ class TcgRunner:
     CTA parity). `a1` / `a2`: per-expert FC1 / FC2 alphas, `norm`: 1 / FC2 input global scale (fp32 [1])."""
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
-                 c1=None, grp=False, split=0, prew=False, nslot=1):
+                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E):
         props = torch.cuda.get_device_properties(dev)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
-                        evict_first, ts, fv, grp=grp, split=split, prew=prew)
+                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
             a1 = torch.cat([a1.reshape(-1).float(), c1.reshape(-1).float().to(a1.device)])
@@ -1159,10 +1165,10 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne}
 
     def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None):
-        """w1 [512, 1280, 1280 B], w2 [512, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
+        """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
         x_sf: the layer input rows (NVFP4, linear scales); md: the tile-32 routing metadata; a1 / a2 / norm: this
         layer's fp32 alphas and FC2 input scale (default: the runner's). Writes self.g2 rows at the permuted positions."""
         key = w1.data_ptr()
