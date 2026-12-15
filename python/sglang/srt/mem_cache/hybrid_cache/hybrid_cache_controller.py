@@ -148,6 +148,10 @@ class StorageOperation(BaseStorageOperation):
     # the store removes queued before them; never a host lock.
     dtier = False
     dtier_remove_keys: Optional[List[str]] = None
+    dtier_gen_probe = None
+    dtier_done_gen = None
+    dtier_wb_event = None
+    dtier_wb_waited = False
 
 
 class PrefetchOperation(StorageOperation):
@@ -216,6 +220,9 @@ class HybridCacheController(BaseHiCacheController):
     # dtier: P's tier index (mem_cache/dtier.py); set, it answers the storage
     # hit query instead of the store's existence RPC.
     dtier_index = None
+    dtier_urgent = None  # dtier: deque of copies the backup thread takes first
+    # Last device-ordered write-back copy's finish event (write_back_order.note_pending).
+    wb_last_event = None
     # Set only inside _move_write_operation (SGLANG_HICACHE_WRITE_BACK_DEVICE_ORDERED).
     _pin_write_indices: bool = False
 
@@ -1472,18 +1479,31 @@ class HybridCacheController(BaseHiCacheController):
         hash_value: List[str],
         extra_pools: Optional[list[PoolTransfer]],
         remove_keys: Optional[List[str]],
+        gen_probe=None,
+        urgent: bool = False,
     ) -> StorageOperation:
         operation = StorageOperation(
             host_indices, [], hash_value=hash_value, pool_transfers=extra_pools
         )
         operation.dtier = True
         operation.dtier_remove_keys = remove_keys
-        self.backup_queue.put(operation)
+        operation.dtier_gen_probe = gen_probe
+        operation.dtier_wb_event = self.wb_last_event
+        if urgent:
+            self.dtier_urgent.append(operation)
+            self.backup_queue.put(None)  # wakes the backup thread
+        else:
+            self.backup_queue.put(operation)
         return operation
 
     def _dtier_backup(self, operation) -> None:
         """Backup thread: removes first (a re-put of a removed key then lands),
         then put-only writes; per-page KV results and one state result."""
+        ev = operation.dtier_wb_event
+        if ev is not None and not ev.query():
+            # Host rows written by a device-ordered write-back land in stream order.
+            operation.dtier_wb_waited = True
+            ev.synchronize()
         t0 = time.perf_counter()
         n_pages = len(operation.hash_value)
         operation.dtier_remove_rc = []
@@ -1510,6 +1530,10 @@ class HybridCacheController(BaseHiCacheController):
                     results = self.storage_backend.batch_set_v2(
                         operation.pool_transfers, extra_info=info
                     )
+            # Slot generations once the puts are done: unchanged means no slot
+            # was freed while it was read, whenever the ack is drained.
+            if operation.dtier_gen_probe is not None:
+                operation.dtier_done_gen = operation.dtier_gen_probe()
             state_ok = None
             for transfer in operation.pool_transfers or ():
                 ok = results.get(transfer.name)
@@ -1713,6 +1737,11 @@ class HybridCacheController(BaseHiCacheController):
         return host_indices, device_indices, resolved_pool_transfers
 
     def _page_transfer(self, operation: PrefetchOperation) -> bool:
+        ev = self.wb_last_event
+        if ev is not None and not ev.query():
+            # Device-ordered write-back (dtier): a row freed while its copy was in
+            # flight may be this read's target; let the copy land first.
+            ev.synchronize()
         with self.mem_pool_host.layout_lease():
             return self._page_transfer_with_stable_layout(operation)
 
@@ -1878,7 +1907,11 @@ class HybridCacheController(BaseHiCacheController):
         """
         while not self.storage_stop_event.is_set():
             try:
-                operation = self.backup_queue.get(block=True, timeout=1)
+                urgent = self.dtier_urgent
+                if urgent:  # dtier copies of the host order's new front go first
+                    operation = urgent.popleft()
+                else:
+                    operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
                     continue
                 if operation.dtier:

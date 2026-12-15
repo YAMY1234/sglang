@@ -26,7 +26,7 @@ import logging
 import math
 import os
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -128,6 +128,9 @@ class DTier:
         self.used = 0
         self.inflight_kv: dict[str, int] = {}
         self.inflight_state: dict[str, int] = {}
+        # victims whose copy was in flight at eviction: saved or lost at its ack
+        self.pend_kv: set[str] = set()
+        self.pend_state: set[str] = set()
         self.ops: dict[int, _Op] = {}
         self.removes: list[str] = []
         self.remove_tries: dict[str, int] = {}
@@ -139,7 +142,27 @@ class DTier:
         self.dead_at: dict[str, float] = {}
         self.st: Counter = Counter()
         self.t_log = time.monotonic()
+        # Diagnostics: the last walks' candidate node ids, and node ids the
+        # sub-agent tracker marked host evict-first (they jump the host order).
+        self.cand_f: set = set()
+        self.cand_m: set = set()
+        self.ef: set = set()
+        subs = cache._residency.subagents if cache._residency is not None else None
+        if subs is not None:
+            mark = subs._mark
+
+            def mark_and_note(node_ids, _mark=mark):
+                if len(self.ef) > 1 << 17:  # ids of nodes freed some other way
+                    self.ef.clear()
+                self.ef.update(node_ids)
+                n = _mark(node_ids)
+                if n:  # marked host nodes now lead the host eviction order
+                    self.on_order_change()
+                return n
+
+            subs._mark = mark_and_note
         cc.dtier_index = self
+        cc.dtier_urgent = deque()
         self.tc.set_dtier_evict_log(True)
         logger.info(
             "DTIER_INIT cap=%.2fGB kv_page_bytes=%d state_bytes=%d ahead_tokens=%d "
@@ -197,29 +220,66 @@ class DTier:
         if now - self.t_log >= self.log_s:
             self.log()
 
+    def on_order_change(self) -> None:
+        """An evict-first mark, or the demote of a marked node, put nodes at
+        the front of the host order after the last walk: copy the new front
+        now, ahead of the queued bulk copies, if the host is near full."""
+        self.st["order_changes"] += 1
+        if self.kv_pool.available_size() < self.ahead_tokens:
+            self._walk_full(urgent=True)
+        if self.state_ahead and self.mamba.available_size() < self.state_ahead:
+            self._walk_state(urgent=True)
+
+    def on_demote(self, node_ids) -> None:
+        if self.ef and not self.ef.isdisjoint(node_ids):
+            self.on_order_change()
+
     def before_evict(self) -> None:
         if not self.walked:
             self.walked = True
             self._walk_full()
             self._walk_state()
 
-    def after_evict(self) -> None:
+    def after_evict(self, driver=None) -> None:
         idx = self.index
-        for _nid, tok, kind, hashes in self.tc.take_dtier_evict_log():
+        st = self.st
+        tag = "m" if driver == ComponentType.MAMBA else "f"  # which pool's pressure evicted
+        lost0, lost_s0, call_tok = st["lost_tok"], st["lost_states"], 0
+        cand = self.cand_f | self.cand_m
+        now = time.perf_counter()
+        for nid, tok, kind, hashes in self.tc.take_dtier_evict_log():
+            ef = nid in self.ef
+            if ef:
+                self.ef.discard(nid)
+            if kind != 2:
+                call_tok += tok
+                if ef:
+                    st["victim_ef_tok"] += tok
             if kind != 2:
                 # Host leaf: its pages leave the host now. Saved = in the tier.
                 self.st["victim_tok"] += tok
                 self.since_full += tok
-                held = 0
+                held = pend = 0
                 for h in hashes:
                     if idx.get(h, 0) & KV:
                         idx.move_to_end(h)  # evicted again: newest in the tier
                         held += 1
                     elif h in self.inflight_kv:
-                        self.st["lost_inflight_tok"] += self.ps
+                        self.pend_kv.add(h)  # its ack decides
+                        pend += 1
+                        op = self.ops.get(self.inflight_kv[h])
+                        age = now - op.t0 if op is not None else -1.0
+                        b = "na" if age < 0 else "10ms" if age < 0.01 else "100ms" if age < 0.1 else "1s" if age < 1 else "gt1s"
+                        st[f"pend_age_{b}"] += 1
+                        st["pend_ef"] += int(ef)
                 saved = min(tok, held * self.ps)
                 self.st["saved_tok"] += saved
-                self.st["lost_tok"] += tok - saved
+                lost = max(0, tok - saved - pend * self.ps)
+                self.st["lost_tok"] += lost
+                if lost:
+                    st["lost_cand_tok" if nid in cand else "lost_jump_tok"] += lost
+                    st["lost_ef_tok"] += lost if ef else 0
+                    st["lost_partial_tok"] += lost if held or pend else 0
             if kind != 0 and hashes:
                 self.since_state += 1
                 self.st["victim_states"] += 1
@@ -227,9 +287,18 @@ class DTier:
                 if idx.get(h, 0) & STATE:
                     idx.move_to_end(h)
                     self.st["saved_states"] += 1
+                elif h in self.inflight_state:
+                    self.pend_state.add(h)
                 else:
                     self.st["lost_states"] += 1
-                    self.st["lost_inflight_states"] += int(h in self.inflight_state)
+                    st["lost_states_cand" if nid in cand else "lost_states_jump"] += 1
+                    st["lost_states_ef"] += int(ef)
+        st[f"evict_calls_{tag}"] += 1
+        st[f"victim_tok_{tag}"] += call_tok
+        st[f"lost_tok_{tag}"] += st["lost_tok"] - lost0
+        st[f"lost_states_{tag}"] += st["lost_states"] - lost_s0
+        st["max_call_tok"] = max(st["max_call_tok"], call_tok)
+        st["calls_over_w"] += int(call_tok > self.ahead_tokens)
         if self.since_full >= self.ahead_tokens // 8:
             self._walk_full()
         if self.state_ahead and self.since_state >= max(1, self.state_ahead // 8):
@@ -248,38 +317,47 @@ class DTier:
             or last in self.inflight_state
         )
 
-    def _walk_full(self) -> None:
+    def _walk_full(self, urgent: bool = False) -> None:
         """Copy the next ahead_tokens of Full host victims, parents included."""
         t0 = time.perf_counter()
-        for nid, _tok, has_state, last in self.tc.host_eviction_candidates_cascade(
-            self.ahead_tokens, _MAX_NODES
-        ):
-            if last and not self._covered(last, has_state):
-                self._copy(nid, with_state=True)
+        cands = self.tc.host_eviction_candidates_cascade(self.ahead_tokens, _MAX_NODES)
+        self.st["walk_rust_us"] += int((time.perf_counter() - t0) * 1e6)
+        self.cand_f = {c[0] for c in cands}
+        for nid, _tok, has_state, last in cands:
+            if not last:
+                self.st["skip_nohash"] += 1
+            elif not self._covered(last, has_state):
+                self._copy(nid, with_state=True, urgent=urgent)
         self.since_full = 0
         self.t_walk = time.monotonic()
         self.st["walks_full"] += 1
         self.st["walk_us"] += int((time.perf_counter() - t0) * 1e6)
 
-    def _walk_state(self) -> None:
+    def _walk_state(self, urgent: bool = False) -> None:
         """Copy the Mamba host LRU's next victims with the KV that restores them."""
         if not self.state_ahead:
             return
         t0 = time.perf_counter()
         tc = self.tc
-        for nid, _tok, _s, last in tc.mamba_host_eviction_candidates(self.state_ahead):
-            if not last or self._covered(last, True):
+        cands = tc.mamba_host_eviction_candidates(self.state_ahead)
+        self.cand_m = {c[0] for c in cands}
+        for nid, _tok, _s, last in cands:
+            if not last:
+                self.st["skip_nohash"] += 1
                 continue
-            self._copy(nid, with_state=True)
+            if self._covered(last, True):
+                continue
+            self._copy(nid, with_state=True, urgent=urgent)
             for anc in tc.dtier_state_kv_chain(nid, 64)[1:]:
-                self._copy(anc, with_state=False)
+                self._copy(anc, with_state=False, urgent=urgent)
         self.since_state = 0
         self.st["walks_state"] += 1
         self.st["walk_us"] += int((time.perf_counter() - t0) * 1e6)
 
-    def _copy(self, nid, with_state: bool) -> None:
+    def _copy(self, nid, with_state: bool, urgent: bool = False) -> None:
         spec = self.tc.build_storage_backup_spec(nid, False)
         if spec is None:
+            self.st["skip_nospec"] += 1
             return
         hashes = spec.hash_value or []
         host = spec.host_value
@@ -297,6 +375,8 @@ class DTier:
                     for x in xfers:
                         if x.name == PoolName.MAMBA and x.host_indices is not None:
                             mamba_xfer = x
+        if with_state and mamba_xfer is None and self.mamba is not None:
+            self.st["state_noxfer"] += int(not (idx.get(hashes[-1], 0) & STATE))
         if not miss and mamba_xfer is None:
             return
         kv_hashes = [hashes[i] for i in miss]
@@ -322,7 +402,19 @@ class DTier:
             state_slots = mamba_xfer.host_indices.clone()
             state_gen = self.mamba.dtier_gen[state_slots].clone()
         removes, self.removes = self.removes, []
-        op = self.cc.write_storage_dtier(host_idx, kv_hashes, transfers or None, removes)
+        kvg = self.kv_pool.dtier_gen
+        mg = self.mamba.dtier_gen if state_slots is not None else None
+
+        def gen_probe(ks=kv_slots, ss=state_slots):
+            return (
+                kvg[ks].clone() if ks is not None else None,
+                mg[ss].clone() if ss is not None else None,
+            )
+
+        op = self.cc.write_storage_dtier(
+            host_idx, kv_hashes, transfers or None, removes, gen_probe, urgent
+        )
+        self.st["issued_urgent_ops"] += int(urgent)
         self.ops[op.id] = _Op(
             kv_hashes, kv_slots, kv_gen, state_hash, state_slots, state_gen, removes,
             time.perf_counter(),
@@ -343,6 +435,7 @@ class DTier:
         if op is None:
             return operation.dtier
         st, idx = self.st, self.index
+        st["wb_waits"] += int(operation.dtier_wb_waited)
         rcs = operation.dtier_remove_rc
         rcs = list(rcs) + [-1] * (len(op.remove_keys) - len(rcs))
         for key, rc in zip(op.remove_keys, rcs):
@@ -357,12 +450,22 @@ class DTier:
                 else:
                     self.remove_tries.pop(key, None)
                     st["remove_failed_objs"] += 1
+        done = operation.dtier_done_gen or (None, None)
         if op.kv_hashes:
-            gen_ok = (self.kv_pool.dtier_gen[op.kv_slots] == op.kv_gen).tolist()
+            n = len(op.kv_hashes)
+            gen_ok = (done[0] == op.kv_gen).tolist() if done[0] is not None else [False] * n
             dead = []
             for h, put_ok, live in zip(op.kv_hashes, operation.dtier_kv_ok, gen_ok):
                 if self.inflight_kv.get(h) == operation.id:
                     del self.inflight_kv[h]
+                if h in self.pend_kv:  # evicted while in flight
+                    self.pend_kv.discard(h)
+                    if put_ok and live:
+                        st["saved_tok"] += self.ps
+                        st["saved_inflight_tok"] += self.ps
+                    else:
+                        st["lost_tok"] += self.ps
+                        st["lost_inflight_tok"] += self.ps
                 if put_ok and live:
                     flags = idx.get(h, 0)
                     if not flags & KV:
@@ -383,7 +486,12 @@ class DTier:
             h = op.state_hash
             if self.inflight_state.get(h) == operation.id:
                 del self.inflight_state[h]
-            live = bool((self.mamba.dtier_gen[op.state_slots] == op.state_gen).all())
+            live = done[1] is not None and bool((done[1] == op.state_gen).all())
+            if h in self.pend_state:
+                self.pend_state.discard(h)
+                ok = operation.dtier_state_ok and live
+                st["saved_states" if ok else "lost_states"] += 1
+                st["saved_inflight_states" if ok else "lost_inflight_states"] += 1
             if operation.dtier_state_ok and live:
                 flags = idx.get(h, 0)
                 if not flags & STATE:
@@ -445,6 +553,10 @@ class DTier:
         self.ops.clear()
         self.inflight_kv.clear()
         self.inflight_state.clear()
+        self.st["lost_tok"] += len(self.pend_kv) * self.ps
+        self.st["lost_states"] += len(self.pend_state)
+        self.pend_kv.clear()
+        self.pend_state.clear()
         self.walked = False
         self.since_full = self.since_state = 0
         self.tc.set_dtier_evict_log(True)
@@ -461,7 +573,8 @@ class DTier:
             "failed_states=%d tier_evicted_pages=%d tier_evicted_states=%d "
             "removed_objs=%d remove_failed_objs=%d pending_removes=%d walks_full=%d "
             "walks_state=%d walk_ms=%.1f io_s=%.1f acked_ops=%d skip_unaligned=%d "
-            "saved_states=%d lost_inflight_states=%d read_suspect=%d",
+            "saved_states=%d lost_inflight_states=%d read_suspect=%d saved_inflight_tok=%d "
+            "saved_inflight_states=%d pend=%d diag=%s",
             self.used / 1e9,
             len(self.index),
             len(self.ops),
@@ -494,4 +607,20 @@ class DTier:
             st["saved_states"],
             st["lost_inflight_states"],
             st["read_suspect"],
+            st["saved_inflight_tok"],
+            st["saved_inflight_states"],
+            len(self.pend_kv) + len(self.pend_state),
+            ",".join(
+                f"{k}:{st[k]}"
+                for k in (
+                    "evict_calls_f", "evict_calls_m", "victim_tok_f", "victim_tok_m",
+                    "lost_tok_f", "lost_tok_m", "lost_states_f", "lost_states_m",
+                    "max_call_tok", "calls_over_w", "skip_nohash", "skip_nospec",
+                    "state_noxfer", "victim_ef_tok", "lost_ef_tok", "lost_jump_tok",
+                    "lost_cand_tok", "lost_partial_tok", "lost_states_jump",
+                    "lost_states_cand", "lost_states_ef", "pend_ef", "pend_age_10ms",
+                    "pend_age_100ms", "pend_age_1s", "pend_age_gt1s", "pend_age_na",
+                    "order_changes", "issued_urgent_ops", "walk_rust_us", "wb_waits",
+                )
+            ),
         )
