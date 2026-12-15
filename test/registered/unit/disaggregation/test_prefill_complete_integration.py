@@ -103,6 +103,8 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.local_ip, mgr.rank_port = ip, port
         mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
         mgr.request_status = {}
+        mgr._rebind_queue, mgr._rebind_gens = deque(), {}
+        mgr._rebind_early, mgr._rebind_rooms = {}, set()
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr.waiting_timeout = 5
@@ -140,6 +142,7 @@ class TestAllocationIntegration(CustomTestCase):
                     status=status,
                     prefill_rank=rank,
                     failure_reason=reason,
+                    released_prefix_len=self.decode.parse_released_prefix_len(msg),
                 )
 
     def sender(self, room=1):
@@ -237,6 +240,18 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertNotIn(1, self.prefill.request_status)
                 self.assertEqual(list(self.wire), [])
                 retired.append((sender, receiver))
+
+    def test_readiness_tells_decode_the_released_hit_prefix(self):
+        """Decode lands [0, K) itself only when the readiness says prefill freed
+        K tokens."""
+        for room, released in ((1, 8), (2, 0)):
+            with self.subTest(released=released):
+                sender, receiver = self.sender(room), self.receiver(room)
+                self.flush()
+                sender.mark_prefill_complete(released_prefix_len=released)
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                self.assertEqual(receiver.released_prefix_len, released)
 
     def test_sender_abort_fails_decoder_before_metadata(self):
         sender, receiver = self.sender(), self.receiver()

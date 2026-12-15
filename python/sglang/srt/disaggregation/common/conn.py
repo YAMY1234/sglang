@@ -306,6 +306,9 @@ class CommonKVManager(BaseKVManager):
     _rebind_gens: Optional[Dict[int, int]] = None
     _rebind_early: Optional[Dict[int, Dict[str, tuple]]] = None
     _rebind_rooms: Optional[Set[int]] = None
+    # Decode: tokens of hit prefix prefill freed per room, from its readiness;
+    # created at the first such readiness.
+    released_prefix_lens: Optional[Dict[int, int]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -764,6 +767,16 @@ class CommonKVManager(BaseKVManager):
                     [notification[0]], room, KVPoll.WaitingForInput, notification[2]
                 )
                 return
+        if len(notification) == 4:
+            endpoint, _, gen, released_prefix_len = notification
+            self.send_status_with_gen(
+                [endpoint],
+                room,
+                KVPoll.WaitingForInput,
+                gen,
+                released_prefix_len=released_prefix_len,
+            )
+            return
         endpoint, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
@@ -836,15 +849,24 @@ class CommonKVManager(BaseKVManager):
             logger.warning(f"Failed to wake the bootstrap thread for rebinds: {e}")
 
     def send_status_with_gen(
-        self, targets: List[Tuple[str, int]], room: int, status: KVPoll, gen: int
+        self,
+        targets: List[Tuple[str, int]],
+        room: int,
+        status: KVPoll,
+        gen: int,
+        released_prefix_len: int = 0,
     ) -> None:
         """A status frame carrying the room's rebind gen where the reason goes;
-        decode reads it as the gen (apply_prefill_status)."""
+        decode reads it as the gen (apply_prefill_status). Gen 0 is empty."""
+        gen_text = str(gen) if gen else None
         parts = self._encode_kv_status_message(
-            bootstrap_room=room, status=status, failure_reason=str(gen)
+            bootstrap_room=room, status=status, failure_reason=gen_text
         )
         if not self.kv_status_msg_carries_reason:
-            parts.append(str(gen).encode("ascii"))
+            parts.append((gen_text or "").encode("ascii"))
+        if released_prefix_len:
+            # The frame after the gen (parse_released_prefix_len).
+            parts.append(b"hp=%d" % released_prefix_len)
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
             try:
@@ -1083,6 +1105,14 @@ class CommonKVManager(BaseKVManager):
                 failure_reason = "0"
         return bootstrap_room, status, prefill_rank, failure_reason
 
+    def parse_released_prefix_len(self, msg: List[bytes]) -> int:
+        """The hit prefix a readiness says prefill freed (send_status_with_gen),
+        0 when none."""
+        frame = 5 if self.kv_status_msg_tag is not None else 4
+        if len(msg) > frame and msg[frame].startswith(b"hp="):
+            return int(msg[frame][3:])
+        return 0
+
     def send_kv_status_message(
         self,
         *,
@@ -1235,6 +1265,7 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        released_prefix_len: int = 0,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
@@ -1270,6 +1301,12 @@ class CommonKVManager(BaseKVManager):
             if failure_reason is not None:
                 if not self._rebind_admits(bootstrap_room, failure_reason, prefill_rank):
                     return
+            if released_prefix_len:
+                if self.released_prefix_lens is None:
+                    self.released_prefix_lens = {}
+                self.released_prefix_lens[bootstrap_room] = released_prefix_len
+            elif self.released_prefix_lens:
+                self.released_prefix_lens.pop(bootstrap_room, None)
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
         if (
@@ -2625,7 +2662,7 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def mark_prefill_complete(self) -> None:
+    def mark_prefill_complete(self, released_prefix_len: int = 0) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
         # Give decode admission a fresh budget, excluding prefill queue/compute.
@@ -2633,7 +2670,9 @@ class CommonKVSender(BaseKVSender):
             self._prefill_complete_time = time.time()
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
-                self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
+                self.kv_mgr.deferred_bootstrap.complete(
+                    self.bootstrap_room, self, released_prefix_len
+                ),
             )
 
     def mark_load_void(self) -> None:
@@ -3005,6 +3044,11 @@ class CommonKVReceiver(BaseKVReceiver):
     # Generation whose readiness the next allocation follows.
     alloc_gen: int = 0
     _lifecycle_lock = nullcontext()
+
+    @property
+    def released_prefix_len(self) -> int:
+        lens = self.kv_mgr.released_prefix_lens
+        return lens.get(self.bootstrap_room, 0) if lens else 0
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3482,6 +3526,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr.released_prefix_lens:
+            self.kv_mgr.released_prefix_lens.pop(self.bootstrap_room, None)
         if self.kv_mgr._rebind_gens:
             self.kv_mgr._rebind_gens.pop(self.bootstrap_room, None)
             if self.kv_mgr._rank_gens:
@@ -3527,6 +3573,8 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.request_status.pop(room, None)
             self.kv_mgr.required_prefill_response_num_table.pop(room, None)
             self.kv_mgr.prefill_response_tracker.pop(room, None)
+            if self.kv_mgr.released_prefix_lens:
+                self.kv_mgr.released_prefix_lens.pop(room, None)
             self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(room)
             with self.kv_mgr.failure_lock:
                 self.kv_mgr.failure_records.pop(room, None)
