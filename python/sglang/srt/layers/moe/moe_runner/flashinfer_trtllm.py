@@ -2328,6 +2328,35 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
     torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
 
 
+def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
+    """SGLANG_L44_D2_CHECK on the routed (packed ids) front: the stock routed call at the same tactic on the same
+    inputs; counts rows whose sorted weights or finalized outputs differ (ids are inside the packed words)."""
+    rows = tw.shape[0]
+    if "chk" not in _L44_STATE:
+        _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=tw.device)
+        _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=tw.device)
+        _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=tw.device)
+        _l44_check_thread(tw.device)
+    _L44_PIN.append([tile, config])
+    try:
+        ref = orig(**kw)
+    finally:
+        _L44_PIN.pop()
+    as_t = lambda x: x if isinstance(x, torch.Tensor) else torch.from_dlpack(x)  # noqa: E731
+    rw = tw if ref[1] is None else as_t(ref[1])
+    wd = (tw.float().sort(dim=1).values - rw.float().view(rows, -1).sort(dim=1).values).abs()
+
+    def fin(g, w, e):
+        e = as_t(e).view(rows, 10).long()
+        return (as_t(g)[e.clamp(min=0)].float() * (as_t(w).float().view(rows, 10) * (e >= 0)).unsqueeze(-1)).sum(1)
+
+    a, b = fin(gemm2, tw, e2p), fin(ref[0], rw, ref[2])
+    one = torch.ones((), dtype=torch.int64, device=tw.device)
+    _L44_STATE["chk"] += torch.stack([one, one * rows, one * 0, wd.gt(0).any(dim=1).sum(), (a != b).any(dim=1).sum(), one * 0])
+    torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
+    torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
+
+
 def _l44_front_moe(form, rows_set, tac, kw, src, orig):
     """Front + DA body for one call, or None (caller runs stock). form: "route front" (logits) / "routed front" (packed ids)."""
     packed = form == "routed front"
@@ -2428,6 +2457,8 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
         gemm2 = _l44_lowm(kw, md, _L44_STATE[wkey], gemm2, _L44_LOWM_TK[(tile, config)], wkey, form)
     if _L44_D2_CHECK and not packed:
         _l44_check(kw, orig, src, tids, tw, e2p, gemm2, tile, config, nl, off)
+    elif _L44_D2_CHECK:
+        _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config)
     return [gemm2, tw, e2p]
 
 
