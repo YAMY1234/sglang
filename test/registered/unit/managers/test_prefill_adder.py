@@ -2053,6 +2053,103 @@ class TestPrefillAdder(CustomTestCase):
             ).memory_budget.swa_never_fits(**req)
         )
 
+    def create_fork_cut_adder(self, *, fork_cut: bool, chunk_tokens=16384):
+        """A 64-page shortest-prefill adder with SGLANG_MAMBA_TRACK_FORK_AND_END
+        resolved on (min tail 256) or off."""
+        if fork_cut:
+            for name, value in (
+                ("mamba_fork_cut_min_tail", 256),
+                ("mamba_checkpoint_grid", 64),
+            ):
+                patcher = patch.object(schedule_policy, name, return_value=value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        override = get_context().override_server_args(
+            schedule_policy="shortest-prefill-first"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 65536
+        return self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=chunk_tokens
+        )
+
+    def create_fork_req(self, rid, *, prompt_len, prefix_len, fork):
+        req = self.create_shared_req(rid)
+        req.full_untruncated_fill_ids = list(range(prompt_len))
+        req.prefix_len = prefix_len
+        req.mamba_branching_seqlen = fork
+        return req
+
+    def test_fork_cut_stops_the_final_chunk_at_the_fork(self):
+        adder = self.create_fork_cut_adder(fork_cut=True)
+        req = self.create_fork_req("fork", prompt_len=9000, prefix_len=4096, fork=6016)
+        self.assertEqual(
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        self.assertEqual(req.extend_end, 6016)
+        self.assertIs(adder.new_chunked_req, req)
+
+    def test_fork_cut_switch_off_prefills_the_whole_prompt(self):
+        adder = self.create_fork_cut_adder(fork_cut=False)
+        req = self.create_fork_req("fork", prompt_len=9000, prefix_len=4096, fork=6016)
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(req.extend_end, 9000)
+        self.assertIsNone(adder.new_chunked_req)
+
+    def test_fork_cut_skips_short_tails_and_off_grid_forks(self):
+        for fork in (8960, 6000):
+            with self.subTest(fork=fork):
+                adder = self.create_fork_cut_adder(fork_cut=True)
+                req = self.create_fork_req(
+                    "fork", prompt_len=9000, prefix_len=4096, fork=fork
+                )
+                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                self.assertEqual(req.extend_end, 9000)
+                self.assertIsNone(adder.new_chunked_req)
+
+    def test_fork_cut_keeps_one_request_mid_chunk(self):
+        adder = self.create_fork_cut_adder(fork_cut=True, chunk_tokens=8192)
+        fork_req = self.create_fork_req(
+            "fork", prompt_len=9000, prefix_len=4096, fork=6016
+        )
+        adder.add_one_req(fork_req, has_chunked_req=False, truncation_align_size=None)
+        # A request that fits whole still joins; none may become a second chunk.
+        short = self.create_fork_req("short", prompt_len=1024, prefix_len=0, fork=640)
+        self.assertEqual(
+            adder.add_one_req(short, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        self.assertEqual(short.extend_end, 1024)
+        long = self.create_fork_req("long", prompt_len=20000, prefix_len=0, fork=None)
+        self.assertEqual(
+            adder.add_one_req(long, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        self.assertIsNone(long.extend_end)
+        self.assertEqual(adder.can_run_list, [fork_req, short])
+        self.assertIs(adder.new_chunked_req, fork_req)
+
+    def test_fork_cut_applies_to_the_final_continuation_chunk(self):
+        adder = self.create_fork_cut_adder(fork_cut=True)
+        req = self.create_fork_req(
+            "fork", prompt_len=30000, prefix_len=16384, fork=24000
+        )
+        req.kv = SimpleNamespace(req_pool_idx=0)
+        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertEqual(req.extend_end, 24000)
+
+        # The next round resumes at the donated fork state and runs to the end.
+        adder = self.create_fork_cut_adder(fork_cut=True)
+        req.prefix_len = 24000
+        resumed = schedule_policy._mamba_fork_cuts["chunks"]
+        self.assertIsNone(adder.add_chunked_req(req))
+        self.assertEqual(req.extend_end, 30000)
+        self.assertEqual(schedule_policy._mamba_fork_cuts["chunks"], resumed + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

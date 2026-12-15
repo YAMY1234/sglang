@@ -12,8 +12,14 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     mamba_cache_chunk_size,
+    mamba_checkpoint_grid,
 )
-from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
+from sglang.srt.utils import (
+    get_bool_env_var,
+    get_int_env_var,
+    is_gfx95_supported,
+    is_hip,
+)
 
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
 logger = logging.getLogger(__name__)
@@ -688,6 +694,74 @@ def mamba_prefill_chunk_grid() -> int:
     return mamba_cache_chunk_size()
 
 
+@lru_cache(maxsize=1)
+def mamba_fork_cut_min_tail() -> int:
+    """The shortest fork-to-prompt-end tail that gets its own prefill chunk,
+    or 0 when SGLANG_MAMBA_TRACK_FORK_AND_END is off.
+
+    An extend donates one mamba state. When the matched K/V runs past the last
+    state (a fork point inside the extend), that state is the fork's and the
+    prompt end gets none, so the request's next turn recomputes the tail.
+    Cutting the chunk at the fork donates the fork state as a chunk end and
+    leaves the prompt end to the final chunk, for one more prefill round.
+    Read after the server config is published; DCP keeps its own grid rule.
+    """
+    if not get_bool_env_var("SGLANG_MAMBA_TRACK_FORK_AND_END"):
+        return 0
+    if not (
+        get_exec().mamba.enable_mamba_extra_buffer and not get_parallel().dcp_enabled
+    ):
+        logger.warning(
+            "SGLANG_MAMBA_TRACK_FORK_AND_END needs the mamba extra buffer "
+            "without DCP; leaving prefill chunks uncut."
+        )
+        return 0
+    min_tail = max(get_int_env_var("SGLANG_MAMBA_TRACK_FORK_AND_END_MIN_TAIL", 256), 1)
+    logger.info(
+        "SGLANG_MAMBA_TRACK_FORK_AND_END=1: a final prefill chunk is cut at its "
+        f"mamba fork point when the tail is >= {min_tail} tokens."
+    )
+    return min_tail
+
+
+def mamba_fork_cut_len(
+    fork: Optional[int],
+    prefix_len: int,
+    extend_len: int,
+    prompt_len: int,
+    grid: int,
+    min_tail: int,
+) -> Optional[int]:
+    """The extend length that stops a final chunk at the fork, or None."""
+    if min_tail <= 0 or fork is None:
+        return None
+    if not prefix_len < fork < prefix_len + extend_len:
+        return None
+    # A non-final chunk is not the request's last donation; leave it.
+    if prefix_len + extend_len < prompt_len or prompt_len - fork < min_tail:
+        return None
+    cut = fork - prefix_len
+    # The tracker donates a chunk end only on the checkpoint grid measured
+    # from the prefix, and the chunk end must be an absolute page boundary.
+    if fork % grid or cut % grid:
+        return None
+    return cut
+
+
+_mamba_fork_cuts = Counter()
+
+
+def _note_mamba_fork_resume(tail_tokens: int) -> None:
+    _mamba_fork_cuts["chunks"] += 1
+    _mamba_fork_cuts["tail_tokens"] += tail_tokens
+    n = _mamba_fork_cuts["chunks"]
+    if n == 1 or n % 1000 == 0:
+        logger.info(
+            f"Mamba fork cuts: {n} requests resumed at a donated fork state, "
+            f"{_mamba_fork_cuts['tail_tokens']} tail tokens to their prompt end."
+        )
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -1231,6 +1305,23 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if (
+            (min_tail := mamba_fork_cut_min_tail())
+            and not truncated
+            and self.dllm_config is None
+            and not self.kv_shard_granule
+        ):
+            cut = mamba_fork_cut_len(
+                req.mamba_branching_seqlen,
+                req.prefix_len,
+                new_len,
+                len(req.full_untruncated_fill_ids),
+                mamba_checkpoint_grid(self.page_size),
+                min_tail,
+            )
+            if cut is not None:
+                new_len = cut
+                truncated = True
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1251,6 +1342,8 @@ class PrefillAdder:
         )
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
+        if mamba_fork_cut_min_tail() and req.mamba_branching_seqlen == req.prefix_len:
+            _note_mamba_fork_resume(cand_extend_input_len)
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -1743,6 +1836,30 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+
+        if (min_tail := mamba_fork_cut_min_tail()) and self.dllm_config is None:
+            mid_chunk = has_chunked_req or self.new_chunked_req is not None
+            if is_chunked and mid_chunk:
+                # A fork cut leaves chunk budget behind its request, and only
+                # one request may be mid-chunk.
+                return AddReqResult.OTHER
+            cut = None
+            if not is_chunked and not mid_chunk and not self.kv_shard_granule:
+                cut = mamba_fork_cut_len(
+                    req.mamba_branching_seqlen,
+                    prefix_len,
+                    extend_len,
+                    len(req.full_untruncated_fill_ids),
+                    mamba_checkpoint_grid(self.page_size),
+                    min_tail,
+                )
+            if cut is not None and not (
+                truncation_align_size and cut % truncation_align_size
+            ):
+                extend_len = cut
+                is_chunked = True
+                max_new_tokens = 0
+                tile_tokens = extend_len
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
             return verdict
