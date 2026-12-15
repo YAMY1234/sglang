@@ -120,6 +120,11 @@ def s17_spf_switches() -> Tuple[bool, str]:
     return fill, os.environ.get("SGLANG_S17_SPF_PREPASS", "2" if tp1 else "0")
 
 
+# Shortest-prefill-first wait bound in seconds (0 = off): a request that has waited longer goes
+# first, oldest first, and its in-progress chunk is not cut down for shorter waiting requests.
+SPF_AGE_S_ENV = "SGLANG_S17_SPF_AGE_S"
+
+
 IGNORE_EOS_RESERVE_TOKENS = 1
 # AMD/HIP-only: the prefill tile-budget admission control is part of the AMD
 # compact extend-attention work and is gated on HIP (see _check_prefill_tile_budget),
@@ -227,6 +232,11 @@ class SchedulePolicy:
             logger.info("S17 SPF_FILL_IDS on: SPF matches on maintained fill ids")
         self._spf_age_cap = envs.SGLANG_PERFPF_SPF_AGE_CAP.get()
         self._spf_chunk_min_pct = envs.SGLANG_PERFPF_SPF_CHUNK_MIN_PCT.get()
+        self._spf_age_raw: Optional[str] = None
+        self._spf_age_s = 0.0
+        # Wall-clock ages differ across TP ranks near the bound, so only attention TP 1 uses it.
+        self._spf_age_tp1: Optional[bool] = None
+        self._spf_aged_first = self._spf_aged_uncapped = 0
         self._spf_match_round = 0
         # rid -> round of its last prefix match in calc_priority
         self._spf_matched: Dict[str, int] = {}
@@ -280,7 +290,12 @@ class SchedulePolicy:
                     waiting_queue, temporary_deprioritized, processed_tokens
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
-                if self._spf_age_rounds > 0:
+                age_s = self._spf_age_bound()
+                if age_s > 0:
+                    self._sort_by_shortest_prefill_age_s(
+                        waiting_queue, temporary_deprioritized, age_s
+                    )
+                elif self._spf_age_rounds > 0:
                     self._sort_by_shortest_prefill_aged(
                         waiting_queue, temporary_deprioritized
                     )
@@ -612,6 +627,48 @@ class SchedulePolicy:
             )
         )
 
+    def _spf_age_bound(self) -> float:
+        # Read per pass (not frozen at init) so the in-server toggle rig can flip it via os.environ.
+        raw = os.environ.get(SPF_AGE_S_ENV, "0")
+        if raw != self._spf_age_raw:
+            self._spf_age_raw, self._spf_age_s = raw, float(raw)
+            if self._spf_age_s > 0 and self._spf_age_tp1 is None:
+                self._spf_age_tp1 = get_parallel().attn_tp_size == 1
+                if not self._spf_age_tp1:
+                    logger.warning("%s ignored: needs attention TP 1", SPF_AGE_S_ENV)
+            logger.info("%s=%s", SPF_AGE_S_ENV, raw)
+        return self._spf_age_s if self._spf_age_tp1 else 0.0
+
+    def _sort_by_shortest_prefill_age_s(
+        self, waiting_queue: List[Req], temporary_deprioritized: Set[int], age_s: float
+    ) -> None:
+        # Requests that waited more than age_s go first in arrival order; the rest keep SPF order.
+        oldest = time.perf_counter() - age_s
+        aged = 0
+
+        def key(r):
+            nonlocal aged
+            t = r.time_stats.wait_queue_entry_time
+            if t < oldest:
+                aged += 1
+                return (False, t)
+            return (
+                True,
+                r.rid in temporary_deprioritized,
+                SchedulePolicy._shortest_prefill_work(r),
+                t,
+            )
+
+        waiting_queue.sort(key=key)
+        self._spf_aged_first += aged
+        if aged and self._shortest_prefill_calls % 128 == 1:
+            logger.info(
+                "%s: aged_first=%d chunk_uncapped=%d",
+                SPF_AGE_S_ENV,
+                self._spf_aged_first,
+                self._spf_aged_uncapped,
+            )
+
     def shortest_prefill_chunk_limit(
         self, chunked_req: Req, waiting_queue: List[Req], budget: int, page_size: int
     ) -> Optional[int]:
@@ -620,6 +677,14 @@ class SchedulePolicy:
             self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
             or budget < 2 * page_size
         ):
+            return None
+        age_s = self._spf_age_bound()
+        if (
+            age_s > 0
+            and chunked_req.time_stats.wait_queue_entry_time
+            < time.perf_counter() - age_s
+        ):
+            self._spf_aged_uncapped += 1
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         # The chunk keeps at least min_chunk tokens per batch, so it always progresses.

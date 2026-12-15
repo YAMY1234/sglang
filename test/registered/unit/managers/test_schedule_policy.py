@@ -1,9 +1,15 @@
+import os
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.schedule_policy import (
+    SPF_AGE_S_ENV,
+    CacheAwarePolicy,
+    SchedulePolicy,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -214,6 +220,70 @@ class TestShortestPrefillFirst(CustomTestCase):
                         continuation, waiting, budget, 256
                     )
                 )
+
+    def _age_bound(self, value, attn_tp_size=1):
+        return (
+            patch.dict(os.environ, {SPF_AGE_S_ENV: value}),
+            patch(
+                "sglang.srt.managers.schedule_policy.get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=attn_tp_size),
+            ),
+            patch(
+                "sglang.srt.managers.schedule_policy.time.perf_counter",
+                return_value=100.0,
+            ),
+        )
+
+    def _age_queue(self):
+        return [
+            self.make_req("young-long", 1024, arrived=95),
+            self.make_req("old-long", 100000, arrived=10),
+            self.make_req("young-short", 32, arrived=90),
+            self.make_req("older-long", 50000, arrived=5),
+        ]
+
+    def test_age_bound_puts_waited_requests_first_in_arrival_order(self):
+        queue = self._age_queue()
+        env, par, clock = self._age_bound("30")
+        with env, par, clock, patch.object(
+            self.policy, "_compute_prefix_matches", return_value=set()
+        ):
+            self.policy.calc_priority(queue)
+        self.assertEqual(
+            [req.rid for req in queue],
+            ["older-long", "old-long", "young-short", "young-long"],
+        )
+
+    def test_age_bound_off_by_default_and_needs_attn_tp1(self):
+        for value, attn_tp_size in [("0", 1), ("30", 2)]:
+            with self.subTest(value=value, attn_tp_size=attn_tp_size):
+                self.setUp()
+                queue = self._age_queue()
+                env, par, clock = self._age_bound(value, attn_tp_size)
+                with env, par, clock, patch.object(
+                    self.policy, "_compute_prefix_matches", return_value=set()
+                ):
+                    self.policy.calc_priority(queue)
+                self.assertEqual(
+                    [req.rid for req in queue],
+                    ["young-short", "young-long", "older-long", "old-long"],
+                )
+
+    def test_age_bound_leaves_waited_chunk_uncapped(self):
+        waiting = [self.make_req("a", 512, arrived=99)]
+        env, par, clock = self._age_bound("30")
+        with env, par, clock:
+            self.assertIsNone(
+                self.policy.shortest_prefill_chunk_limit(
+                    self.make_req("old", 16384, arrived=10), waiting, 4096, 256
+                )
+            )
+            self.assertEqual(
+                self.policy.shortest_prefill_chunk_limit(
+                    self.make_req("young", 16384, arrived=80), waiting, 4096, 256
+                ),
+                3584,
+            )
 
     def test_other_policy_keeps_normal_chunk_limit(self):
         self.policy.policy = CacheAwarePolicy.HRRN
