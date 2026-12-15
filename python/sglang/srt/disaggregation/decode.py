@@ -25,6 +25,7 @@ import copy
 import hashlib
 import logging
 import random
+import secrets
 import time
 from collections import deque
 from concurrent.futures import Future
@@ -37,6 +38,8 @@ from typing import (
     Dict,
     List,
     Optional,
+    Protocol,
+    Sequence,
     Tuple,
 )
 
@@ -96,7 +99,11 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_batch import (
+    NextBatchPlan,
+    ScheduleBatch,
+    retract_all,
+)
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_swa_tokens,
     kv_private_tokens,
@@ -410,6 +417,207 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         self.state.slots.clear()
 
 
+# Hit prefix landing (decode_hit_prefix.py inlined: a single-file overlay
+# cannot add a module). Decode side of a hit prefix prefill freed.
+#
+# Under the prefill_complete policy with ``SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE``,
+# prefill frees the hit prefix [0, K) it loaded and announces K at readiness.
+# Decode allocates the whole prompt, asks prefill only for [K, L), and an attached
+# lander (an external KV cache manager) writes [0, K) from wherever the prefix
+# lives. The request leaves the transfer queue only once both arrived. When the
+# prefix cannot land, decode keeps the token prefill sampled and has prefill
+# compute the whole prompt again, keeping its prefix this time.
+
+
+class HitPrefixLander(Protocol):
+    """Lands a request's released hit prefix into its decode pages. Every call
+    runs on the scheduler thread and must not block."""
+
+    def start(self, req: Req, *, k_tokens: int, page_ids: np.ndarray) -> None:
+        """Write [0, k_tokens) into ``page_ids`` (int64 decode page index per page)."""
+
+    def poll(self, rid: str) -> int:
+        """LAND_PENDING, LAND_DONE (visible to the next forward) or LAND_FAILED."""
+
+    def cancel(self, rid: str) -> bool:
+        """True once no read of the request can still write its pages."""
+
+
+LAND_PENDING = 0
+LAND_DONE = 1
+LAND_FAILED = 2
+
+# HitPrefixLanding.state; BOUND: picked, its destination not yet out.
+_BOUND, _STARTED, _LANDED, _FAILED = range(4)
+
+
+class HitPrefixLanding(msgspec.Struct):
+    """One request's landing of [0, k_tokens), from its pick to its exit."""
+
+    k_tokens: int
+    page_ids: Optional[np.ndarray] = None
+    state: int = _BOUND
+    # No read can write the pages: never started, landed or cancelled.
+    quiet: bool = True
+    started_at: float = 0.0
+
+    @property
+    def failed(self) -> bool:
+        return self.state == _FAILED
+
+
+class HitPrefixLandStats(msgspec.Struct):
+    """Cumulative counters of this decode rank."""
+
+    land_started: int = 0
+    landed: int = 0
+    land_failed: int = 0
+    recomputes: int = 0
+    no_lander: int = 0
+    # Scheduler loops a free or an exit waited on lander.cancel.
+    cancel_waits: int = 0
+    land_ms_sum: float = 0.0
+    land_ms_max: float = 0.0
+
+
+def kv_addressed_by_token_pages(state_types: Sequence[StateType]) -> bool:
+    """A hit prefix moves as token page ids, valid for every KV buffer only when
+    no window, ring or state layer group has indices of its own (DSA is paged)."""
+    return set(state_types) <= {StateType.DSA}
+
+
+def hit_prefix_landing_enabled(*, state_types: Sequence[StateType]) -> bool:
+    if not envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
+        return False
+    parallel = get_parallel()
+    # The landing state is rank-local, so every rank of the request's attention
+    # group must be this one.
+    eligible = (
+        get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+        and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        and parallel.attn_tp_size == 1
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and kv_addressed_by_token_pages(state_types)
+    )
+    if not eligible:
+        logger.warning(
+            "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on decode: it needs the "
+            "prefill_complete policy, no staging buffer, attention TP and CP 1, "
+            "PP 1 and one full-attention KV layer group"
+        )
+    return eligible
+
+
+class HitPrefixLandings:
+    """The decode queues' view of released hit prefixes and the lander."""
+
+    def __init__(self) -> None:
+        self.lander: Optional[HitPrefixLander] = None
+        self.stats = HitPrefixLandStats()
+
+    def bind(self, decode_req: DecodeRequest) -> int:
+        """At the pick: the hit prefix prefill freed, to land here (0: none)."""
+        k_tokens = decode_req.kv_receiver.released_prefix_len
+        if k_tokens:
+            decode_req.hit_prefix = HitPrefixLanding(k_tokens=k_tokens)
+            # Prefill digested only what it sent.
+            decode_req.req.disagg_decode_prefix_len = k_tokens
+        return k_tokens
+
+    @staticmethod
+    def capture_pages(
+        decode_req: DecodeRequest, row: torch.Tensor, page_size: int
+    ) -> None:
+        """At publish, beside the destination's own readback."""
+        landing = decode_req.hit_prefix
+        landing.page_ids = kv_to_page_indices(
+            row[: landing.k_tokens], page_size
+        ).astype(np.int64, copy=False)
+
+    def gate(self, decode_req: DecodeRequest, poll: int) -> int:
+        """The transfer poll of a request with a landing: Success only once the
+        prefix landed (or failed, for the recompute), and nothing leaves while a
+        read can still write its pages."""
+        landing = decode_req.hit_prefix
+        if (
+            landing.state == _BOUND
+            and poll != KVPoll.Failed
+            and not decode_req.awaiting_publish
+            and decode_req.pending_metadata is None
+        ):
+            # Its pages are as safe to write as prefill's destination now.
+            self._start(decode_req)
+        if landing.state == _STARTED and not landing.quiet:
+            self._poll(decode_req)
+        if landing.state == _STARTED and poll != KVPoll.Failed:
+            return KVPoll.Transferring if poll == KVPoll.Success else poll
+        if not self.quiet(decode_req):
+            return KVPoll.Transferring
+        return poll
+
+    def quiet(self, decode_req: DecodeRequest) -> bool:
+        """Before the request's pages are freed: cancels its reads first."""
+        landing = decode_req.hit_prefix
+        if landing is None or landing.quiet:
+            return True
+        if self.lander.cancel(decode_req.req.rid):
+            landing.quiet = True
+            return True
+        self.stats.cancel_waits += 1
+        return False
+
+    def _start(self, decode_req: DecodeRequest) -> None:
+        landing = decode_req.hit_prefix
+        if self.lander is None:
+            self.stats.no_lander += 1
+            self._fail(decode_req)
+            return
+        landing.state, landing.quiet = _STARTED, False
+        landing.started_at = time.perf_counter()
+        self.stats.land_started += 1
+        self.lander.start(
+            decode_req.req, k_tokens=landing.k_tokens, page_ids=landing.page_ids
+        )
+
+    def _poll(self, decode_req: DecodeRequest) -> None:
+        landing = decode_req.hit_prefix
+        outcome = self.lander.poll(decode_req.req.rid)
+        if outcome == LAND_DONE:
+            landing.state, landing.quiet = _LANDED, True
+            elapsed_ms = (time.perf_counter() - landing.started_at) * 1e3
+            stats = self.stats
+            stats.landed += 1
+            stats.land_ms_sum += elapsed_ms
+            stats.land_ms_max = max(stats.land_ms_max, elapsed_ms)
+            if stats.landed % 256 == 0:
+                logger.info("Hit prefix landing: %s", stats)
+        elif outcome == LAND_FAILED:
+            self._fail(decode_req)
+
+    def _fail(self, decode_req: DecodeRequest) -> None:
+        decode_req.hit_prefix.state = _FAILED
+        self.stats.land_failed += 1
+        logger.info(
+            "Hit prefix of rid %s (room %s, %d tokens) did not land; "
+            "prefill computes the request again",
+            decode_req.req.rid,
+            decode_req.req.bootstrap_room,
+            decode_req.hit_prefix.k_tokens,
+        )
+
+
+class HitPrefixGatedKVReceiver:
+    """Poll a request's transfer through its landing (HitPrefixLandings.gate)."""
+
+    def __init__(self, decode_req: DecodeRequest, landings: HitPrefixLandings):
+        self.decode_req = decode_req
+        self.landings = landings
+
+    def poll(self) -> KVPoll:
+        return self.landings.gate(self.decode_req, self.decode_req.kv_receiver.poll())
+
+
 @dataclass
 class DecodeRequest:
     req: Req
@@ -427,6 +635,8 @@ class DecodeRequest:
     num_prealloc_overtakes: int = 0
     # Late binding: 1 once this request was handed here from another DP rank.
     late_binding_hops: int = 0
+    # The hit prefix prefill freed, landing here (HitPrefixLandings).
+    hit_prefix: Optional[HitPrefixLanding] = None
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -457,6 +667,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     _defer_publish: bool = False
     prealloc_max_overtakes: int = 0
     late_binding: Optional[DecodeLateBinding] = None
+    hit_prefix: Optional[HitPrefixLandings] = None
     _num_overtaking_admissions: int = 0
     _num_overtake_limit_stops: int = 0
     _overtake_log_time: float = float("-inf")
@@ -565,6 +776,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.kv_manager._rebind_rooms = None
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
+        if hit_prefix_landing_enabled(state_types=self.kv_manager.kv_args.state_types):
+            self.hit_prefix = HitPrefixLandings()
+            self.transfer_queue.hit_prefix = self.hit_prefix
         if get_disagg().disaggregation_decode_late_binding:
             self.late_binding = self._init_late_binding()
 
@@ -1440,6 +1654,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         return resumed_reqs
 
+    def attach_hit_prefix_lander(self, lander: HitPrefixLander) -> bool:
+        """Attach the lander of hit prefixes prefill frees, before serving.
+        False: this decode does not land them (hit_prefix_landing_enabled)."""
+        if self.hit_prefix is None:
+            return False
+        self.hit_prefix.lander = lander
+        return True
+
+    def retry_hit_prefix(self, req: Req) -> None:
+        """The hit prefix did not land. Prefill computes the whole prompt again
+        and keeps its prefix; decode resumes from the token it committed. The
+        room is fresh: the first attempt may still be live on prefill."""
+        self.hit_prefix.stats.recomputes += 1
+        if retract_all(
+            reqs=[req],
+            tree_cache=self.tree_cache,
+            request_retirer=self.scheduler.request_retirer,
+            offload_kv=False,
+        ):
+            self.scheduler.request_retirer.abort_retracted(req, reason=req.to_finish)
+            return
+        req.disagg_keep_hit_prefix = True
+        req.disagg_decode_prefix_len = 0
+        req.bootstrap_room = secrets.randbelow(2**63 - 1) + 1
+        self.add(req, is_rebootstrap=True)
+
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.kv_receiver.init(prefill_dp_rank)
         if (
@@ -1482,6 +1722,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
             gen = mgr._rebind_gens.get(room, 0)
             if receiver.alloc_gen < gen:
+                if self.hit_prefix is not None and not self.hit_prefix.quiet(
+                    decode_req
+                ):
+                    mgr._rebind_rooms.add(room)  # (its landing still writes)
+                    continue
                 receiver.alloc_gen = gen
                 back.append(decode_req)
         if not back:
@@ -1514,6 +1759,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         decode_req.awaiting_publish = False
         decode_req.pending_metadata = None
         decode_req.prefix_match = None
+        if self.hit_prefix is not None:
+            decode_req.hit_prefix = None
+            req.disagg_decode_prefix_len = 0
         receiver = decode_req.kv_receiver
         receiver.init_time = None
         receiver._prefill_wait_start = time.time()  # (a fresh request's budget)
@@ -1528,9 +1776,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
         if _is_fake_transfer(decode_req.req):
             return
-        self.kv_manager.submit_prefill_recompute(
-            decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
-        )
+        payload = decode_req.req.build_rebootstrap_payload()
+        if self.hit_prefix is not None and decode_req.req.disagg_keep_hit_prefix:
+            # The first attempt can still be live on prefill under the plain rid.
+            payload.update(rid=f"{payload['rid']}-hp", disagg_keep_hit_prefix=True)
+        self.kv_manager.submit_prefill_recompute(decode_req.kv_receiver, payload)
 
     def _update_handshake_waiters(
         self,
@@ -2079,6 +2329,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     extra_reserved_reqs=num_device_preallocated + 1,
                 )
             decode_req.req.kv.protect_prefix(total_prefix_len)
+            if self.hit_prefix is not None:
+                # Allocated whole and owned; prefill sends only past its freed
+                # prefix (decode radix is off under prefill_complete).
+                total_prefix_len = self.hit_prefix.bind(decode_req)
 
             if self._defer_publish:
                 decode_req.metadata_buffer_index = (
@@ -2192,6 +2446,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         raw_kv_indices = self.req_to_token_pool.req_to_token[
             decode_req.req.kv.req_pool_idx
         ][total_prefix_len:fill_len]
+        if self.hit_prefix is not None and decode_req.hit_prefix is not None:
+            HitPrefixLandings.capture_pages(
+                decode_req,
+                self.req_to_token_pool.req_to_token[decode_req.req.kv.req_pool_idx],
+                page_size,
+            )
         if self.scheduler.enable_hisparse:
             # Direct-to-host sends host/C4 rows; keep allocator.page_size
             # logical and use the compressed page size only for these indices.
@@ -3297,6 +3557,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    # Set by DecodePreallocQueue when hit prefixes land here.
+    hit_prefix: Optional[HitPrefixLandings] = None
 
     def __init__(
         self,
@@ -3558,6 +3820,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def _pollers(self) -> list:
         if self.scheduler.enable_decode_hicache:
             return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
+        if self.hit_prefix is not None:
+            return [
+                dr.kv_receiver
+                if dr.hit_prefix is None
+                else HitPrefixGatedKVReceiver(dr, self.hit_prefix)
+                for dr in self.queue.items()
+            ]
         return [dr.kv_receiver for dr in self.queue.items()]
 
     def _poll_with_metadata_gate(self) -> List[int]:
@@ -3663,6 +3932,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # teardown below.
         deferred_indices = set()
         failed: List[Tuple[int, DecodeRequest, bool]] = []
+        hit_prefix_retries: List[Req] = []
         outcomes: Dict[str, bool] = {}
         admission_stats = None
         queue = list(self.queue.items())
@@ -3780,6 +4050,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self._record_transfer_failure(
                         decode_req.req.finished_reason.message
                     )
+                elif (
+                    self.hit_prefix is not None
+                    and decode_req.hit_prefix is not None
+                    and decode_req.hit_prefix.failed
+                ):
+                    hit_prefix_retries.append(decode_req.req)
                 else:
                     transferred_reqs.append(decode_req.req)
             elif poll in [
@@ -3832,6 +4108,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.req_to_metadata_buffer_idx_allocator.free(idx)
 
         self.queue.leave([queue[i].req for i in indices_to_remove])
+        for req in hit_prefix_retries:
+            self.scheduler.disagg_decode_prealloc_queue.retry_hit_prefix(req)
         polls = [poll for i, poll in enumerate(polls) if i not in indices_to_remove]
 
         self.publish_pending_metadata(polls)
@@ -4230,6 +4508,9 @@ class SchedulerDisaggregationDecodeMixin:
             # decode promised at bootstrap, so prefill sent and digested only
             # what follows it.
             start_idx = req.kv.cache_protected_len
+            if prealloc_queue.hit_prefix is not None:
+                # Nor was a landed hit prefix sent.
+                start_idx = max(start_idx, req.disagg_decode_prefix_len)
             page_indices_gpu = page_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )

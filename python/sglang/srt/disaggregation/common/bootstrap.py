@@ -21,8 +21,13 @@ logger = logging.getLogger(__name__)
 _LOG_P_KV_WAIT = os.environ.get("SGLANG_DISAGG_LATE_BINDING_P_LOG", "0") == "1"
 
 # (endpoint, failed), or (endpoint, False, gen) for recompute readiness.
+# (endpoint, False, gen, released_prefix_len): a readiness whose request freed
+# its loaded hit prefix [0, released_prefix_len) on prefill.
 BootstrapNotification = (
-    tuple[tuple[str, int], bool] | tuple[tuple[str, int], bool, int] | None
+    tuple[tuple[str, int], bool]
+    | tuple[tuple[str, int], bool, int]
+    | tuple[tuple[str, int], bool, int, int]
+    | None
 )
 
 
@@ -48,6 +53,8 @@ class BootstrapRoom:
     # time.time_ns() of prefill completion and of decode's first destination.
     ready_ns: int = 0
     metadata_ns: int = 0
+    # Tokens of hit prefix this round's request freed on prefill.
+    released_prefix_len: int = 0
 
 
 class DeferredBootstrap:
@@ -84,6 +91,8 @@ class DeferredBootstrap:
                 # that stage's Success; so none can trail the room's Success
                 # and accidentally admit the next transfer using this room.
                 state.ready_notified = True
+                if state.released_prefix_len:
+                    return state.endpoint, False, state.gen, state.released_prefix_len
                 if state.gen:
                     return state.endpoint, False, state.gen
                 return state.endpoint, False
@@ -124,12 +133,15 @@ class DeferredBootstrap:
             state.endpoint = endpoint
             return self._notification(state)
 
-    def complete(self, room: int, owner: object) -> BootstrapNotification:
+    def complete(
+        self, room: int, owner: object, released_prefix_len: int = 0
+    ) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner or state.failed:
                 return None
             state.ready = True
+            state.released_prefix_len = released_prefix_len
             if state.ready_ns == 0:
                 state.ready_ns = time.time_ns()
             return self._notification(state)
