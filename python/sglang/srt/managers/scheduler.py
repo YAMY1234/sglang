@@ -4824,6 +4824,12 @@ class Scheduler(
                         kv_storage_of(
                             self.req_to_token_pool, self.token_to_kv_pool_allocator
                         ).release_state_slot(req)
+                if (
+                    res == AddReqResult.CHUNK_IN_FLIGHT
+                    and self.policy.shortest_prefill_aging_factor
+                ):
+                    # Aging can put a long request ahead of short ones; let them pass.
+                    continue
                 break
 
         if mamba_allocator is not None:

@@ -264,7 +264,7 @@ class TestPrefillAdder(CustomTestCase):
         req.full_untruncated_fill_ids = list(range(1024))
         self.assertEqual(
             adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
+            AddReqResult.CHUNK_IN_FLIGHT,
         )
         self.assertEqual(adder.can_run_list, [])
         self.assertIsNone(adder.new_chunked_req)
@@ -282,7 +282,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.init_load_back.return_value = (0, req.last_node)
         self.assertEqual(
             adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
+            AddReqResult.CHUNK_IN_FLIGHT,
         )
         self.mock_tree_cache.init_load_back.assert_called_once()
         self.assertEqual(adder.can_run_list, [])

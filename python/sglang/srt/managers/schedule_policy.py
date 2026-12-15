@@ -482,16 +482,23 @@ class SchedulePolicy:
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
         chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
+        # Aging orders waiters by age too: waiters the chunk outranks still get
+        # up to half the budget, and one that does not fit is passed over.
+        aging = self.shortest_prefill_aging_factor > 0
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
-            if (
-                self._shortest_prefill_rank(req, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
+            if self._shortest_prefill_rank(req, processed_tokens) < chunked_rank:
+                cap = budget - page_size
+            elif aging:
+                cap = budget // 2 // page_size * page_size
+            else:
                 break
-            reserved += charge
+            if reserved + charge <= cap:
+                reserved += charge
+            elif not aging:
+                break
         if not reserved:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
@@ -632,6 +639,7 @@ class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
     OTHER = auto()  # Other reasons to stop adding requests
+    CHUNK_IN_FLIGHT = auto()  # Needs a chunk while another chunked request runs
 
 
 @dataclass(frozen=True, slots=True)
@@ -1729,7 +1737,7 @@ class PrefillAdder:
                 or int(os.environ.get("SGLANG_PREFILL_SHORT_RESERVE_TOKENS", "0")) > 0
             ):
                 # Only one unfinished chunked request can be tracked.
-                return AddReqResult.OTHER
+                return AddReqResult.CHUNK_IN_FLIGHT
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
                 # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`

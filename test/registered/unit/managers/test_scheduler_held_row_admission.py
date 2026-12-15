@@ -1,4 +1,6 @@
-"""A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537)."""
+"""Prefill admission loop: a request that already holds a req_to_token row is not
+counted twice (#38118, #35537), and aged shortest-prefill-first lets short requests
+pass a long head that must wait for the in-flight chunk."""
 
 import unittest
 from types import SimpleNamespace
@@ -53,6 +55,34 @@ class _Adder(PrefillAdder):
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
+class _SizedReq(_Req):
+    def __init__(self, tokens):
+        super().__init__(holds_row=False)
+        self.kv.holds_mamba = False
+        self.tokens = tokens
+
+
+class _OneChunkAdder(_Adder):
+    """Admits whole requests into the chunk budget. Like PrefillAdder under
+    shortest-prefill-first, it refuses a request that needs a second chunk."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.rem_chunk_tokens = 8
+
+    def add_chunked_req(self, req):
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= 4
+        return req
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        if req.tokens > self.rem_chunk_tokens:
+            return AddReqResult.CHUNK_IN_FLIGHT
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= req.tokens
         return AddReqResult.CONTINUE
 
 
@@ -144,6 +174,37 @@ class TestHeldRowAdmission(CustomTestCase):
                 can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
+
+    def test_aged_head_waiting_for_the_chunk_lets_shorts_pass(self):
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        for factor, expect_shorts in ((0.5, True), (0.0, False)):
+            with self.subTest(aging_factor=factor):
+                chunk = _Req(holds_row=True)
+                giant, short, shorter = _SizedReq(600), _SizedReq(3), _SizedReq(1)
+                s = self._scheduler(
+                    DisaggregationMode.PREFILL, [], chunk, [giant, short, shorter]
+                )
+                s.get_prefill_adder_class = lambda: _OneChunkAdder
+                s.policy.shortest_prefill_aging_factor = factor
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                # Without aging the giant is never the head; the refusal still stops.
+                self.assertEqual(
+                    built.exception.args[0],
+                    [chunk, short, shorter] if expect_shorts else [chunk],
+                )
 
 
 if __name__ == "__main__":

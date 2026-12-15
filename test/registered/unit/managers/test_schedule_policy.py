@@ -294,12 +294,66 @@ class TestShortestPrefillFirst(CustomTestCase):
             ),
             3840,
         )
+        # The aged continuation outranks a fresh short but still leaves it its page.
         fresh_short = self.make_req("fresh_short", 10)
         fresh_short.arrival_processed_tokens = 40000
-        self.assertIsNone(
+        self.assertEqual(
             policy.shortest_prefill_chunk_limit(
                 continuation, [fresh_short], 4096, 256, processed_tokens=40000
+            ),
+            3840,
+        )
+
+    def test_aged_chunk_leaves_up_to_half_the_budget_to_waiters(self):
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            shortest_prefill_aging_factor=0.5,
+        )
+        # Both giants have waited long enough to outrank every fresh waiter.
+        processed = 2_000_000
+        giant = self.make_req("giant", 600_000)
+        older_giant = self.make_req("older_giant", 700_000)
+        fresh = [
+            self.make_req(rid, work)
+            for rid, work in [("a", 3000), ("b", 3000), ("c", 3000), ("d", 2176)]
+        ]
+        for req in fresh:
+            req.arrival_processed_tokens = processed
+
+        def limit(waiting):
+            return policy.shortest_prefill_chunk_limit(
+                giant, waiting, 16384, 64, processed_tokens=processed
             )
+
+        # Waiters too large for the half (older_giant, c) are passed over.
+        self.assertEqual(limit([older_giant, *fresh]), 16384 // 2)
+        # Budget no waiter can use stays with the chunk.
+        self.assertIsNone(limit([older_giant]))
+        self.assertEqual(limit(fresh[:1]), 16384 - 3008)
+
+    def test_without_aging_waiting_time_changes_nothing(self):
+        old_giant = self.make_req("old_giant", 600_000)
+        fresh_short = self.make_req("fresh_short", 1000)
+        fresh_short.arrival_processed_tokens = 10**9
+        queue = [old_giant, fresh_short]
+        self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=10**9)
+        self.assertEqual(queue, [fresh_short, old_giant])
+        # Reservation stops at the first waiter the continuation outranks.
+        continuation = self.make_req("continuation", 2048)
+        waiting = [
+            self.make_req("a", 512),
+            self.make_req("longer", 3000),
+            self.make_req("late", 256),
+        ]
+        self.assertEqual(
+            self.policy.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, processed_tokens=10**9
+            ),
+            3584,
         )
 
     def test_invalid_aging_factor_is_rejected(self):
