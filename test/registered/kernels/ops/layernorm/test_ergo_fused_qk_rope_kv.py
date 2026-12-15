@@ -9,7 +9,8 @@ store), RoPE (sliding) and no-RoPE (global) layers.
   (SGLANG_ERGO_FUSE_QK_NORM);
 * Triton per-row kernel (SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV);
 * token-major kernel fused_qk_rope_kv_rows (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5,
-  rows 2; SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS, rows 1);
+  rows 2; SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS, rows 1), also at TP4 (2 k/v heads)
+  against the unfused chain;
 * CuTe QKV GEMM epilogue (SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE) against the plain warp
   split-K GEMM with the same tactic plus the unfused chain (sm_107 tactics only).
 
@@ -205,6 +206,67 @@ def test_token_rows(env, m, rows, rope, kvdt):
         rows=rows,
     )
     q2 = _per_row(env, qkv, pos, loc, k2, v2, rope)
+    _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)
+
+
+@pytest.mark.parametrize("m", [1, 7, 144, 1000])
+@pytest.mark.parametrize("rows", [1, 2, 4])
+@pytest.mark.parametrize("rope", [True, False])
+@pytest.mark.parametrize("kvdt", KV_DTYPES)
+def test_token_rows_two_kv_heads(env, m, rows, rope, kvdt):
+    """TP4 per-rank shapes (16 q + 2 k/v heads): the token-major kernel against the
+    unfused chain the extend path runs without it."""
+    from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
+    from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import (
+        fused_fp8_qkv_kv_cache,
+    )
+    from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+        fused_qk_rope_kv_rows,
+    )
+    from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_qk_rmsnorm_from_qkv
+
+    g, dev = env["g"], env["dev"]
+    nq, nkv, slots = 2 * NQ, 2 * NKV, 4096
+    qs, ks = nq * HD, nkv * HD
+    qkv = (torch.randn(m, qs + 2 * ks, device=dev, generator=g) * 2.0).to(BF16)
+    pos = torch.randint(0, 60000, (m,), device=dev, generator=g)
+    loc = torch.randperm(slots, device=dev, generator=g)[:m].to(torch.int64)
+    bk, bv = (
+        torch.randn(slots, ks, device=dev, generator=g).to(BF16).to(kvdt)
+        for _ in range(2)
+    )
+    k1, v1, k2, v2 = bk.clone(), bv.clone(), bk.clone(), bv.clone()
+    common = dict(q_size=qs, k_size=ks, head_dim=HD)
+    q1 = fused_qk_rope_kv_rows(
+        qkv,
+        env["qw"],
+        env["kw"],
+        EPS,
+        k_cache=k1,
+        v_cache=v1,
+        cache_loc=loc,
+        k_scale=env["ks"],
+        v_scale=env["vs"],
+        positions=pos if rope else None,
+        cos_sin_cache=env["cs"] if rope else None,
+        rows=rows,
+        **common,
+    )
+    q2, k = fused_qk_rmsnorm_from_qkv(qkv, env["qw"], env["kw"], EPS, **common)
+    v = qkv[:, qs + ks :]
+    if rope:
+        apply_rope_with_cos_sin_cache_inplace(
+            q=q2.view(m, nq, HD),
+            k=k.view(m, nkv, HD),
+            cos_sin_cache=env["cs"],
+            positions=pos,
+            is_neox=False,
+        )
+    if kvdt == FP8:
+        fused_fp8_qkv_kv_cache(None, k, v, k2, v2, loc, env["ks"], env["vs"])
+    else:
+        k2[loc] = k
+        v2[loc] = v
     _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)
 
 

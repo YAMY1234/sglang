@@ -789,7 +789,8 @@ _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
 _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
 # SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5: EXTEND passes on trtllm_mha, the same norm +
 # RoPE + K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
-# program); FP8 or BF16 K/V per the layer's pool. Bit-identical.
+# program; power-of-two q and KV heads a rank); FP8 or BF16 K/V per the layer's pool.
+# Bit-identical.
 _PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
 if _PREFILL_QK_ROPE_KV not in (0, 5):
     raise ValueError(
@@ -807,6 +808,8 @@ _VERIFY_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS.get
 
 
 class ErgoAttention(nn.Module):
+    _prefill_qk_rope_kv_logged = False
+
     def __init__(self, c: ErgoConfig, layer_id: int, prefix: str) -> None:
         super().__init__()
         h, hd, eps = c.hidden_size, c.head_dim, c.rms_norm_eps
@@ -1033,7 +1036,8 @@ class ErgoAttention(nn.Module):
             target is None
             or qkv.dtype != torch.bfloat16
             or self.head_dim != 128
-            or kvs != self.head_dim
+            or kvs % self.head_dim
+            or (kvs // self.head_dim) & (kvs // self.head_dim - 1)
             or (qs // self.head_dim) & (qs // self.head_dim - 1)
             or target.cache_loc.shape != (qkv.shape[0],)
             or target.k_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
@@ -1048,6 +1052,16 @@ class ErgoAttention(nn.Module):
             fused_qk_rope_kv_rows,
         )
 
+        if not ErgoAttention._prefill_qk_rope_kv_logged:
+            # Once per process: the P log shows the fused extend path was taken.
+            ErgoAttention._prefill_qk_rope_kv_logged = True
+            logger.info(
+                "Ergo prefill q/k norm + RoPE + K/V store: one token-major launch "
+                "(SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5), %d q / %d kv heads, %d rows",
+                qs // self.head_dim,
+                kvs // self.head_dim,
+                _PREFILL_QK_ROPE_KV_ROWS,
+            )
         return fused_qk_rope_kv_rows(
             qkv,
             self.q_norm.weight,

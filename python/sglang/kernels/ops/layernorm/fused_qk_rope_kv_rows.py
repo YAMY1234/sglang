@@ -22,7 +22,7 @@ the RoPE FMA with the other product rounded (`mul_rn_f32`), FP8 through
 `_to_fp8_e4m3_satfinite` with an IEEE reciprocal of the scale. What decides
 bit-exactness is the fp32 sum of squares per head: `_tree_sum_128` writes out the
 per-row kernel's reduction tree as pairwise sums, so the result does not depend on the
-tile layout (head_dim 128, one k/v head per rank).
+tile layout (head_dim 128, a power-of-two number of q and of k/v heads per rank).
 """
 
 import torch
@@ -93,8 +93,9 @@ def _qk_rope_kv_tok_kernel(
     USE_PDL: tl.constexpr = False,
     PDL_EARLY_TRIGGER: tl.constexpr = False,
     STORE_FP8_KV: tl.constexpr = True,
+    KH: tl.constexpr = 1,
 ):
-    """TOK tokens per program, token-major (q [TOK*QH, 128], k / v [TOK, 128]);
+    """TOK tokens per program, token-major (q [TOK*QH, 128], k / v [TOK*KH, 128]);
     contiguous loads, no per-element index division; the per-row kernel's sum tree
     spelled out, so the result does not depend on the layout."""
     if USE_PDL:
@@ -112,15 +113,19 @@ def _qk_rope_kv_tok_kernel(
     qm = tm[:, None, None] & (q_off < QH * D)
     a_q = tl.load(row[:, None, None] + q_off, mask=qm, other=0.0).to(tl.float32)
     a_q = tl.reshape(a_q, [TOK * QH, D])
-    a_k = tl.load(row[:, None] + QH * D + d[None, :], mask=tm[:, None], other=0.0)
-    a_k = a_k.to(tl.float32)
+    # k / v: [TOK, KH, D]; a k/v head's columns are its cache row's columns.
+    hk = tl.arange(0, KH)
+    k_off = hk[None, :, None] * D + d[None, None, :]
+    km = tm[:, None, None] & (k_off < KH * D)
+    a_k = tl.load(row[:, None, None] + QH * D + k_off, mask=km, other=0.0)
+    a_k = tl.reshape(a_k.to(tl.float32), [TOK * KH, D])
     # V raw: a BF16 cache stores it as loaded, an FP8 one scales it in fp32.
-    a_v = tl.load(row[:, None] + QH * D + D + d[None, :], mask=tm[:, None], other=0.0)
+    a_v = tl.load(row[:, None, None] + (QH + KH) * D + k_off, mask=km, other=0.0)
     loc = tl.load(cache_loc_ptr + t, mask=tm, other=0).to(tl.int64)
     w_q = tl.load(q_weight_ptr + d).to(tl.float32)
     w_k = tl.load(k_weight_ptr + d).to(tl.float32)
     rms_q = tl.sqrt(_tree_sum_128(a_q * a_q, TOK * QH) / D + eps)
-    rms_k = tl.sqrt(_tree_sum_128(a_k * a_k, TOK) / D + eps)
+    rms_k = tl.sqrt(_tree_sum_128(a_k * a_k, TOK * KH) / D + eps)
     if APPLY_ROPE:
         pos = tl.load(positions_ptr + t, mask=tm, other=0).to(tl.int64)
         p = tl.arange(0, D // 2)
@@ -133,18 +138,24 @@ def _qk_rope_kv_tok_kernel(
         sin_q = tl.reshape(
             tl.broadcast_to(sin[:, None, :], [TOK, QH, D // 2]), [TOK * QH, D // 2]
         )
+        cos_k = tl.reshape(
+            tl.broadcast_to(cos[:, None, :], [TOK, KH, D // 2]), [TOK * KH, D // 2]
+        )
+        sin_k = tl.reshape(
+            tl.broadcast_to(sin[:, None, :], [TOK, KH, D // 2]), [TOK * KH, D // 2]
+        )
     else:
-        cos = 0.0
-        sin = 0.0
         cos_q = 0.0
         sin_q = 0.0
+        cos_k = 0.0
+        sin_k = 0.0
     q = _norm_rope_tile(a_q, w_q, cos_q, sin_q, rms_q, TOK * QH, APPLY_ROPE)
-    k = _norm_rope_tile(a_k, w_k, cos, sin, rms_k, TOK, APPLY_ROPE)
+    k = _norm_rope_tile(a_k, w_k, cos_k, sin_k, rms_k, TOK * KH, APPLY_ROPE)
     q_st = tl.reshape(q.to(tl.bfloat16), [TOK, QH, D])
     tl.store(q_out_ptr + (t * (QH * D))[:, None, None] + q_off, q_st, mask=qm)
-    km = tm[:, None]
-    k_dst = k_cache_ptr + (loc * k_cache_row_stride)[:, None] + d[None, :]
-    v_dst = v_cache_ptr + (loc * v_cache_row_stride)[:, None] + d[None, :]
+    k = tl.reshape(k, [TOK, KH, D])
+    k_dst = k_cache_ptr + (loc * k_cache_row_stride)[:, None, None] + k_off
+    v_dst = v_cache_ptr + (loc * v_cache_row_stride)[:, None, None] + k_off
     if STORE_FP8_KV:
         inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
         inv_v = tl.div_rn(1.0, tl.load(v_scale_ptr))
@@ -176,13 +187,14 @@ def fused_qk_rope_kv_rows(
 ) -> torch.Tensor:
     """`fused_qk_rmsnorm_rope_kv_from_qkv` (same arguments and outputs: bf16 Q; K/V in
     the cache's dtype, FP8 E4M3 scaled or BF16 unscaled) with `rows` tokens per program.
-    head_dim 128, one k/v head, a power-of-two number of q heads."""
+    head_dim 128, power-of-two numbers of q heads and of k/v heads."""
     assert head_dim == 128
     assert qkv.dim() == 2 and qkv.stride(1) == 1 and qkv.dtype == torch.bfloat16
-    assert q_size % head_dim == 0 and k_size == head_dim
+    assert q_size % head_dim == 0 and k_size % head_dim == 0
     assert q_size + 2 * k_size <= qkv.shape[1]
-    num_q_heads = q_size // head_dim
+    num_q_heads, num_kv_heads = q_size // head_dim, k_size // head_dim
     assert num_q_heads == triton.next_power_of_2(num_q_heads)
+    assert num_kv_heads == triton.next_power_of_2(num_kv_heads)
     assert q_weight.shape == (head_dim,) and k_weight.shape == (head_dim,)
     assert q_weight.is_contiguous() and k_weight.is_contiguous()
     assert k_cache.dtype == v_cache.dtype
@@ -232,6 +244,7 @@ def fused_qk_rope_kv_rows(
         TOK=rows,
         APPLY_ROPE=apply_rope,
         STORE_FP8_KV=store_fp8_kv,
+        KH=num_kv_heads,
         num_warps=4,
         **_pdl_kwargs(),
     )
