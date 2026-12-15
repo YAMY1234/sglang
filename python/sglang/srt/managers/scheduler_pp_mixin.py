@@ -234,6 +234,13 @@ class SchedulerPPMixin:
     _pp_hicache_piggyback: bool = False
     _pp_prefetch_verdict_relay: bool = False
     _pp_prefill_relay_before_d2h: bool = False
+    # PD prefill: pick the next micro-batch right after launching the current
+    # one, before the result wait. An external cache linker sets it on every
+    # rank at startup (Atrium's ATRIUM_SGL_P_READ_AHEAD): the ranks must agree.
+    pp_pick_ahead: bool = False
+    # The batch picked ahead, and the chunked request its chunk step saw.
+    _pp_ahead: Optional[ScheduleBatch] = None
+    _pp_ahead_chunked: Optional[Req] = None
     # SGLANG_HICACHE_PP_LAGGED_DRAIN: the ring min rides the release consensus to PP0.
     _pp_lagged_drain: bool = False
     _pp_prefill_host_output_copy: bool = False
@@ -392,6 +399,12 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
         self._pp_init_pd_async_options()
+        pick_ahead = self.pp_pick_ahead
+        if pick_ahead:
+            logger.info(
+                "PP prefill picks each micro-batch right after the previous "
+                "launch, before the result wait (pp_pick_ahead)"
+            )
         # PP rank 0 receives no proxy tensors.
         if (
             envs.SGLANG_OPT_PP_PROXY_RECV_AFTER_FORWARD.get()
@@ -448,16 +461,19 @@ class SchedulerPPMixin:
                 self._pp_commit_comm_work(send_transfer_work)
                 tmbs[mb_id] = transferred_rids
 
-                self.process_prefill_chunk(
-                    last_batch=self.last_batch, running_batch=self.running_batch
-                )
-                self._process_hicache_events()
-                batch = None
-                if self._pp_may_launch():
-                    prefill_plan = self.get_new_batch_prefill(self.running_batch)
-                    batch = prefill_plan.batch_to_run
-                    self.running_batch = prefill_plan.running_batch
-                    batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                if pick_ahead:
+                    batch = self._pp_take_picked_ahead()
+                else:
+                    self.process_prefill_chunk(
+                        last_batch=self.last_batch, running_batch=self.running_batch
+                    )
+                    self._process_hicache_events()
+                    batch = None
+                    if self._pp_may_launch():
+                        prefill_plan = self.get_new_batch_prefill(self.running_batch)
+                        batch = prefill_plan.batch_to_run
+                        self.running_batch = prefill_plan.running_batch
+                        batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 
@@ -485,6 +501,10 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if pick_ahead:
+                        self._pp_pick_ahead(next_mb_id)
+                        if self._pp_ahead is not None:
+                            server_is_idle = False
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -756,7 +776,9 @@ class SchedulerPPMixin:
     def _pp_ingest_requests(self: Scheduler) -> List:
         """Hold a pause, and the inputs after it, until no micro-batch is
         unprocessed."""
-        has_unprocessed_mb = any(mb is not None for mb in self.mbs)
+        has_unprocessed_mb = self._pp_ahead is not None or any(
+            mb is not None for mb in self.mbs
+        )
         return self.ingest_requests(
             stop_at_pause=has_unprocessed_mb,
             take_relay_extras=(
@@ -769,6 +791,42 @@ class SchedulerPPMixin:
     def _pp_may_launch(self: Scheduler) -> bool:
         """No new micro-batch once a pause is held or applied."""
         return not (self._engine_paused or self._deferred_input_requests)
+
+    def _pp_pick_ahead(self: Scheduler, next_mb_id: int) -> None:
+        """pp_pick_ahead, right after a launch, on every rank: the chunk step of
+        the batch just launched, then the pick of the next slot's batch."""
+        running_batch = self.running_mbs[next_mb_id]
+        self._pp_ahead_chunked = self.chunked_req
+        self.process_prefill_chunk(last_batch=None, running_batch=running_batch)
+        if not self._pp_may_launch():
+            return
+        self._process_hicache_events()
+        prefill_plan = self.get_new_batch_prefill(running_batch)
+        self.running_mbs[next_mb_id] = prefill_plan.running_batch
+        self._pp_ahead = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+            prefill_plan.batch_to_run
+        )
+
+    def _pp_take_picked_ahead(self: Scheduler) -> Optional[ScheduleBatch]:
+        """pp_pick_ahead, at an iteration's top: the slot's last batch filtered
+        as process_prefill_chunk does, then the batch picked at the previous
+        launch, which always runs; with none (idle, paused), a pick here."""
+        last_batch = self.last_batch
+        if last_batch and last_batch.forward_mode.is_extend():
+            exclude = {self._pp_ahead_chunked, last_batch.chunked_req} - {None}
+            last_bs = last_batch.batch_size()
+            last_batch.filter_batch(reqs_to_exclude=list(exclude))
+            if last_batch.batch_size() < last_bs:
+                self.running_batch.batch_is_full = False
+        self._process_hicache_events()
+        batch, self._pp_ahead = self._pp_ahead, None
+        if batch is None and self._pp_may_launch():
+            prefill_plan = self.get_new_batch_prefill(self.running_batch)
+            self.running_batch = prefill_plan.running_batch
+            batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                prefill_plan.batch_to_run
+            )
+        return batch
 
     def _pp_retract_microbatches(self: Scheduler) -> None:
         """Retract the requests of every micro-batch, none of them in flight."""
@@ -786,6 +844,7 @@ class SchedulerPPMixin:
         )
         self.mbs = [None] * self.pp_loop_size
         self.last_mbs = [None] * self.pp_loop_size
+        self._pp_ahead = self._pp_ahead_chunked = None
         self.running_mbs = [
             ScheduleBatch(reqs=[], batch_is_full=False)
             for _ in range(self.pp_loop_size)

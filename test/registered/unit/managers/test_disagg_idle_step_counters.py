@@ -216,6 +216,83 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
                             0 if pending_transfer else 1 + (pattern == "idle_cycle"),
                         )
 
+    @parameterized.expand([("pick_at_launch", False), ("pick_ahead", True)])
+    def test_pp_prefill_pick_order(self, name, pick_ahead):
+        # pp_pick_ahead: each batch is picked right after the previous launch,
+        # after that batch's chunk step and before the older result; the next
+        # iteration launches it without a pick, and picks only when none came.
+        batches = self.make_batches(ForwardMode.EXTEND)
+        names = {id(b): f"b{i}" for i, b in enumerate(batches)}
+        schedule = batches + [None, None]
+        scheduler = self.make_scheduler(schedule)
+        self.prepare_pp_scheduler(scheduler)
+        scheduler.pp_pick_ahead = pick_ahead
+        # (the PD prefill options keep their class defaults)
+        scheduler._pp_init_pd_async_options = Mock()
+        log = []
+        picks = iter(schedule)
+
+        def pick(running_batch):
+            batch = next(picks, None)
+            log.append(("pick", names.get(id(batch))))
+            return SimpleNamespace(running_batch=running_batch, batch_to_run=batch)
+
+        def run_batch(batch, pp_proxy_tensors=None):
+            log.append(("launch", names[id(batch)]))
+            return GenerationBatchResult(copy_done=Mock(query=Mock(return_value=True)))
+
+        scheduler.get_new_batch_prefill = pick
+        scheduler.run_batch = run_batch
+        scheduler.process_prefill_chunk = Mock(
+            side_effect=lambda **kw: log.append(("chunk",))
+        )
+        scheduler.process_batch_result = lambda batch, result: log.append(
+            ("result", names[id(batch)])
+        )
+        scheduler._record_step_counters = Mock()
+        with (
+            get_parallel().override(pp_size=2, pp_async_batch_depth=0),
+            patch(
+                f"{PP_MODULE}.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_enable_offload_kvcache=False,
+                    disaggregation_decode_allocation_policy="none",
+                ),
+            ),
+            patch(f"{PP_MODULE}.set_time_batch"),
+            self.assertRaises(StopIteration),
+        ):
+            Scheduler.event_loop_pp_disagg_prefill(scheduler)
+        launches = [e for e in log if e[0] == "launch"]
+        self.assertEqual(launches, [("launch", f"b{i}") for i in range(4)])
+        if not pick_ahead:
+            self.assertEqual(
+                log[:4], [("chunk",), ("pick", "b0"), ("launch", "b0"), ("chunk",)]
+            )
+            return
+        self.assertEqual(
+            log,
+            [("pick", "b0"), ("launch", "b0"), ("chunk",), ("pick", "b1")]
+            + [("launch", "b1"), ("chunk",), ("pick", "b2"), ("result", "b0")]
+            + [("launch", "b2"), ("chunk",), ("pick", "b3"), ("result", "b1")]
+            + [("launch", "b3"), ("chunk",), ("pick", None), ("result", "b2")]
+            + [("pick", None), ("result", "b3"), ("pick", None)],
+        )
+        self.assertIsNone(scheduler._pp_ahead)
+        self.assertEqual(scheduler.on_idle.call_count, 1)
+
+    def test_pp_batch_picked_ahead_holds_a_pause_and_takes_aborts(self):
+        scheduler = self.make_scheduler([])
+        self.prepare_pp_scheduler(scheduler)
+        scheduler.init_pp_loop_state()
+        req = _Request(rid="r", finished=lambda: False)
+        scheduler._pp_ahead = SimpleNamespace(reqs=[req], is_empty=lambda: False)
+        scheduler.ingest_requests = Mock(return_value=[])
+        scheduler._pp_ingest_requests()
+        self.assertTrue(scheduler.ingest_requests.call_args.kwargs["stop_at_pause"])
+        self.assertIn(scheduler._pp_ahead, scheduler._collect_inflight_batches())
+        self.assertFalse(scheduler._pp_microbatches_drained())
+
     @parameterized.expand([("fresh", False), ("chained", True)])
     def test_mlx_idle_gap(self, name, chained):
         module = load_mlx_scheduler_module()
@@ -565,9 +642,11 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.tp_size = get_parallel().tp_size
         scheduler.dp_tp_group = SimpleNamespace(
-            world_size=get_parallel().attn_tp_size
-            if get_parallel().attn_dp_enabled
-            else get_parallel().tp_size
+            world_size=(
+                get_parallel().attn_tp_size
+                if get_parallel().attn_dp_enabled
+                else get_parallel().tp_size
+            )
         )
         scheduler.gracefully_exit = False
         scheduler._engine_paused = False
