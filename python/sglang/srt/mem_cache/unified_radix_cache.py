@@ -2886,10 +2886,11 @@ class UnifiedRadixCache(BasePrefixCache):
         operation = self.ongoing_prefetch[request].operation
 
         if not operation.is_terminated():
-            if not self._can_terminate_prefetch(operation):
+            # dtier reads at pick and never holds the request: what landed is used, the rest recomputes.
+            if self.dtier is None and not self._can_terminate_prefetch(operation):
                 self._start_storage_prefetch_wait(operation)
                 return False
-            if self.prefetch_stop_policy == "timeout":
+            if self.dtier is None and self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
