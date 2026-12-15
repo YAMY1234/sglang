@@ -1335,6 +1335,9 @@ class UnifiedRadixCache(BasePrefixCache):
         """Wait once for the queued copies, then demote the nodes in order."""
         if not node_ids:
             return
+        if self.dtier is not None:
+            # The demotes below put marked nodes at the host order's front.
+            demoted = list(node_ids)
         self.writing_check(write_back=True)
         full_ct = self.slot_id(TREE_TOKEN)
         if (
@@ -1343,10 +1346,12 @@ class UnifiedRadixCache(BasePrefixCache):
             and self._grouped_frees_allocator_ok(full_ct)
         ):
             self._demote_batch_grouped_frees(node_ids, tracker, full_ct=full_ct)
-            return
-        for node_id in node_ids:
-            self._demote(node_id, tracker)
-        node_ids.clear()
+        else:
+            for node_id in node_ids:
+                self._demote(node_id, tracker)
+            node_ids.clear()
+        if self.dtier is not None:
+            self.dtier.on_demote(demoted)
 
     def _demote_batch_grouped_frees(
         self,
@@ -1853,7 +1858,7 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
         if dtier is not None:
-            dtier.after_evict()
+            dtier.after_evict(component_type)
         return result.tracker.get(component_type, 0)
 
     # ---- Decode retraction ----
@@ -4069,7 +4074,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and cc.write_policy == "write_back"
             and cc.io_backend == "kernel"
             and self.token_to_kv_pool_allocator.storage is None
-            and not self.enable_storage
+            # dtier's CPU readers / writers of host rows (tier copies, L3
+            # prefetch) wait for the landed copy on their own threads.
+            and (not self.enable_storage or self.dtier is not None)
             and self.buffer_pipeline is None
             and self.linker is None
             and torch.cuda.is_available()

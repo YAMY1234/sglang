@@ -88,6 +88,9 @@ def order_after(cache_controller, finish_event) -> None:
 
 def note_pending(cache_controller, finish_event) -> None:
     _PENDING[id(cache_controller)] = finish_event
+    # Never popped: CPU-thread readers of host rows (dtier copies, L3 prefetch
+    # writes) wait on it off the scheduler thread.
+    cache_controller.wb_last_event = finish_event
 
 
 def wait_landed() -> None:
