@@ -3670,7 +3670,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
     def __init__(self, host: str, port: int):
         self.host = host
         self.port = port
-        self.app = web.Application()
+        # /generate bodies carry a request's full token ids (several MB for long
+        # contexts); aiohttp's 1 MiB default would reject them with 413.
+        self.app = web.Application(client_max_size=1 << 30)
         self.store = dict()
         self.lock = asyncio.Lock()
         # The event loop only keeps weak references to tasks, so a long-lived
