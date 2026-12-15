@@ -250,10 +250,12 @@ def fc1_units(*, a, a_scale, weights, tile_idx_to_expert_idx, tile_idx_to_mn_lim
     )
     sizes = (orig_m, permuted_m, n, k, num_experts)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (top_k, enable_pdl, max_active_clusters)
+    from sglang.srt.layers.moe.moe_runner.nvfp4_cute_prefill_trtllm import FC1_ACC2, acc2_kernel_cls
+
+    key = (top_k, enable_pdl, max_active_clusters, FC1_ACC2)
     compiled = _KERNELS.get(key)
     if compiled is None:
-        cls = kernel_cls()
+        cls = acc2_kernel_cls(kernel_cls()) if FC1_ACC2 else kernel_cls()
         t = TACTIC2
         if (n // 2) % 64 or not cls.can_implement(
             a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=sf_vec, c_dtype=fp4,

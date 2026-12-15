@@ -35,6 +35,31 @@ MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
 # Calls with at least this many rows run GEMM1 2-CTA on the tile-128 sort (pair units, rubin_fc1_pair_units);
 # 0 = off. GEMM2 and the sort are unchanged; GEMM1's output is bit-identical to the 1-CTA kernel's.
 FC1_UNITS_MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_FC1_UNITS_MIN_ROWS", 0)
+# GEMM1 with a true two-stage TMEM accumulator (2 x 256 columns) instead of FlashInfer's N=256 "overlap" mode, so
+# the next tile's MMAs do not wait for this tile's to drain; SFA TMEM drops 4 -> 2 stages to fit 576 columns.
+# Bitwise equal; measured gain only for the 2-CTA pair-unit path (lane moep2/README.md), so it stays off.
+FC1_ACC2 = get_bool_env_var("SGLANG_QWEN_MOE_PREFILL_FC1_ACC2", "false")
+
+
+def acc2_kernel_cls(base):
+    """`base` (a Rubin FC1 kernel class) with the two-stage accumulator; same MMAs and epilogue math, bitwise."""
+
+    class Acc2(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.use_overlap_accum = False
+
+        # _setup_attributes assigns 4 SFA TMEM stages; 2 is what fits next to 512 accumulator columns.
+        @property
+        def num_sfa_tmem_stage(self):
+            return 1 if self.enable_breuse else 2
+
+        @num_sfa_tmem_stage.setter
+        def num_sfa_tmem_stage(self, value):
+            pass
+
+    Acc2.__name__ = Acc2.__qualname__ = base.__name__ + "Acc2"
+    return Acc2
 
 
 class TrtllmLayoutPrefillWeights(NamedTuple):
@@ -224,10 +249,10 @@ def fc1(
     )
     sizes = (orig_m, permuted_m, n, k, num_experts)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl, FC1_ACC2)
     compiled = _FC1_KERNELS.get(key)
     if compiled is None:
-        cls = _fc1_kernel_cls()
+        cls = acc2_kernel_cls(_fc1_kernel_cls()) if FC1_ACC2 else _fc1_kernel_cls()
         if (n // 2) % 64 or not cls.can_implement(
             a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=sf_vec, c_dtype=fp4,
             mma_inst_shape=mma_inst, mma_tiler=mma_tiler, cluster_shape_mn=cluster,
