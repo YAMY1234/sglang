@@ -155,6 +155,10 @@ _SCHEDULER_WINDOW = object()
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
 
+# SGLANG_PP_PREFILL_FREE_AT_TRANSFER: one line per freed request, with the
+# LATEBIND_P_KV_WAIT lines it joins on room.
+_LOG_FREE_AT_TRANSFER = os.environ.get("SGLANG_DISAGG_LATE_BINDING_P_LOG", "0") == "1"
+
 _is_npu = is_npu()
 
 
@@ -700,6 +704,8 @@ class SchedulerDisaggregationPrefillMixin:
     """
 
     disagg_void_recompute = False
+    # SGLANG_PP_PREFILL_FREE_AT_TRANSFER, set by _pp_init_pd_async_options.
+    disagg_free_at_transfer = False
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -2067,6 +2073,129 @@ class SchedulerDisaggregationPrefillMixin:
             "ahead of the PP release consensus"
         )
 
+    def init_free_at_transfer(self: Scheduler) -> None:
+        """SGLANG_PP_PREFILL_FREE_AT_TRANSFER: every stage frees a request's KV at
+        the PP iteration where PP0's own send of it concluded, not at the release
+        consensus. PP0's pick rides the transferred relay, so every stage frees
+        the same requests at the same iteration and the allocators stay equal. A
+        stage whose own send still runs keeps the freed pages staged: they count
+        as free but merge_and_sort_free waits for that send before reusing them."""
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        parallel = get_parallel()
+        alloc = self.token_to_kv_pool_allocator
+        unmet = [
+            name
+            for name, ok in (
+                ("PP>1", parallel.pp_size > 1),
+                ("TP1", parallel.tp_size == 1),
+                ("Mooncake", self.transfer_backend == TransferBackend.MOONCAKE),
+                ("no staging", not self.enable_staging),
+                ("no hierarchical cache", not self.enable_hierarchical_cache),
+                ("no mamba", not self.tree_cache.supports_mamba()),
+                (
+                    "paged allocator staging its frees",
+                    isinstance(alloc, PagedTokenToKVPoolAllocator) and alloc.need_sort,
+                ),
+            )
+            if not ok
+        ]
+        if unmet:
+            raise ValueError(f"SGLANG_PP_PREFILL_FREE_AT_TRANSFER needs: {unmet}")
+        self.disagg_free_at_transfer = True
+        self.disagg_freed_in_transfer = []
+        # freed, freed while this stage's send ran, merge waits, wait s, max wait s
+        self.free_at_transfer_stats = [0, 0, 0, 0.0, 0.0]
+        if not self.pp_group.is_first_rank:
+            merge = alloc.merge_and_sort_free
+
+            def merge_and_sort_free():
+                if self.disagg_freed_in_transfer:
+                    self._wait_freed_in_transfer()
+                merge()
+
+            alloc.merge_and_sort_free = merge_and_sort_free
+        logger.info(
+            "PP prefill frees a request's KV once PP0's send of it concludes "
+            "(SGLANG_PP_PREFILL_FREE_AT_TRANSFER): engaged pp_rank=%d",
+            parallel.pp_rank,
+        )
+
+    def free_kv_at_transfer(
+        self: Scheduler, rids: List[str], concluded: Optional[Dict] = None
+    ) -> List[str]:
+        """Free the KV of requests still in the transfer queue; return the freed rids.
+
+        PP0 (``concluded`` None) picks, among ``rids`` its own send concluded as
+        Success, the requests whose release would free all their KV. A later
+        stage frees exactly PP0's pick; ``concluded`` holds the rids its own send
+        concluded, and a freed request outside it waits in
+        disagg_freed_in_transfer until it is."""
+        if concluded is not None and self.disagg_freed_in_transfer:
+            self.disagg_freed_in_transfer = [
+                req for req in self.disagg_freed_in_transfer if req.rid not in concluded
+            ]
+        if not rids:
+            return []
+        reqs = {req.rid: req for req in self.disagg_prefill_transfer_queue}
+        stats = self.free_at_transfer_stats
+        freed = []
+        for rid in rids:
+            req = reqs[rid]
+            if concluded is None and (
+                not req.kv.holds_kv
+                or req.pending_bootstrap
+                # Kept out of the tree: the release frees everything it holds.
+                or not req.skip_radix_cache_insert
+                # Routed experts are collected at release, before the stream.
+                or req.return_routed_experts
+            ):
+                continue
+            self.request_retirer.release_kv(req)
+            freed.append(rid)
+            in_transfer = concluded is not None and rid not in concluded
+            if in_transfer:
+                self.disagg_freed_in_transfer.append(req)
+            stats[0] += 1
+            stats[1] += in_transfer
+            if _LOG_FREE_AT_TRANSFER:
+                logger.info(
+                    "PP_FREE_AT_TRANSFER room=%d freed_ns=%d in_transfer=%d",
+                    req.bootstrap_room,
+                    time.time_ns(),
+                    in_transfer,
+                )
+        if freed and stats[0] // 1024 != (stats[0] - len(freed)) // 1024:
+            logger.info(
+                "PP_FREE_AT_TRANSFER_SUMMARY pp_rank=%d freed=%d freed_in_transfer=%d "
+                "merge_waits=%d merge_wait_ms=%.1f merge_wait_max_ms=%.1f",
+                get_parallel().pp_rank,
+                stats[0],
+                stats[1],
+                stats[2],
+                stats[3] * 1e3,
+                stats[4] * 1e3,
+            )
+        return freed
+
+    def _wait_freed_in_transfer(self: Scheduler) -> None:
+        """Before staged pages are reused: this stage's own sends of the requests
+        freed early must have ended, as they still read those pages."""
+        t0 = time.perf_counter()
+        for req in self.disagg_freed_in_transfer:
+            while req.disagg_kv_sender.poll() not in (
+                KVPoll.Success,
+                KVPoll.Failed,
+                KV_POLL_VOID,
+            ):
+                time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+        self.disagg_freed_in_transfer = []
+        waited = time.perf_counter() - t0
+        stats = self.free_at_transfer_stats
+        stats[2] += 1
+        stats[3] += waited
+        stats[4] = max(stats[4], waited)
+
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req
     ) -> Optional[Exception]:
@@ -2878,7 +3007,10 @@ class SchedulerDisaggregationPrefillMixin:
         # decode bootstrap path; a yielded request has no bootstrap to delay, and
         # publishing backs its KV up to L3 so the retry fetches it back instead
         # of recomputing it once the device copy is evicted.
-        checkpoint_kv_cache(req, self.tree_cache)
+        # SGLANG_PP_PREFILL_FREE_AT_TRANSFER may have freed it at PP0's send.
+        holds_kv = not self.disagg_free_at_transfer or req.kv.holds_kv
+        if holds_kv:
+            checkpoint_kv_cache(req, self.tree_cache)
         # The cached prefix is evictable once the KV is released. Its length
         # (capped at what a retry can match) seeds the retry's storage baseline,
         # so an evicted prefix is looked up in L3 once before it is recomputed.
@@ -2895,7 +3027,8 @@ class SchedulerDisaggregationPrefillMixin:
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
-        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if holds_kv:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
         req.reset_for_retract()
         req.output_ids = array("q")
         req.customized_info = None

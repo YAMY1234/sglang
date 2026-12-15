@@ -220,6 +220,9 @@ class SchedulerPPMixin:
     _pp_prefill_relay_before_d2h: bool = False
     # SGLANG_HICACHE_PP_LAGGED_DRAIN: the ring min rides the release consensus to PP0.
     _pp_lagged_drain: bool = False
+    # SGLANG_PP_PREFILL_FREE_AT_TRANSFER: PP0's pick of requests to free rides the
+    # transferred relay under this key; the last stage strips it before the ring.
+    _pp_free_key = "__pp_free_at_transfer__"
     _pp_prefill_host_output_copy: bool = False
 
     @DynamicGradMode()
@@ -944,6 +947,8 @@ class SchedulerPPMixin:
             self._pp_hicache_piggyback,
             self._pp_prefetch_verdict_relay,
         )
+        if os.environ.get("SGLANG_PP_PREFILL_FREE_AT_TRANSFER", "0") == "1":
+            self.init_free_at_transfer()
 
     def _pp_prefill_output_d2h_sync(self: Scheduler, event) -> None:
         # One direct wait scope, timed by the diagnostic helper in BOTH arms.
@@ -1045,14 +1050,24 @@ class SchedulerPPMixin:
         curr_transferred = dict.fromkeys(succeeded, False)
         curr_transferred.update(dict.fromkeys(failed, True))
         if self.pp_group.is_first_rank:
+            if self.disagg_free_at_transfer:
+                curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
+                    succeeded
+                )
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
+        if self.disagg_free_at_transfer:
+            freed = prev_transferred.pop(self._pp_free_key)
+            self.free_kv_at_transfer(freed, curr_transferred)
+        transferred = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
+            transferred[self._pp_free_key] = freed
+        return transferred
 
     def _pp_pd_get_prefill_transferred_ids_void(self: Scheduler) -> Dict[str, bool]:
         """Return {rid: failed} for the transfers every stage so far has concluded.
@@ -1077,14 +1092,24 @@ class SchedulerPPMixin:
             curr_transferred.update(dict.fromkeys(voided[0], RELEASE_VOID))
         curr_transferred.update(dict.fromkeys(failed, True))
         if self.pp_group.is_first_rank:
+            if self.disagg_free_at_transfer:
+                curr_transferred[self._pp_free_key] = self.free_kv_at_transfer(
+                    succeeded
+                )
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
+        if self.disagg_free_at_transfer:
+            freed = prev_transferred.pop(self._pp_free_key)
+            self.free_kv_at_transfer(freed, curr_transferred)
+        transferred = {
             rid: prev_transferred[rid] or rid_failed
             for rid, rid_failed in curr_transferred.items()
             if rid in prev_transferred
         }
+        if self.disagg_free_at_transfer and not self.pp_group.is_last_rank:
+            transferred[self._pp_free_key] = freed
+        return transferred
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
