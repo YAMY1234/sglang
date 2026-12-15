@@ -58,3 +58,7 @@ __all__ = [
 import os as _os
 if _os.environ.get("SGLANG_Q38_MOE_TILE32_ROWS"):
     from sglang.srt.layers.moe import tile32_tactics  # noqa: F401  (L63 overlay)
+if _os.environ.get("SGLANG_Q38_MOE_ROUTED_PIN") == "1":
+    from sglang.srt.layers.moe.flashinfer_tactic_pins import install_uncached_decode_pin
+
+    install_uncached_decode_pin()

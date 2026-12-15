@@ -419,3 +419,49 @@ def pin_decode_moe_tactics() -> int:
         len(set(pins.decode) - {row[0] for row in rows}),
     )
     return pinned
+
+
+def _decode_bucket(rows: int) -> int:
+    """FlashInfer 0.7.2's MoE tuning bucket for ``rows`` (see parse_moe_tactic_pins)."""
+    return 1 << (rows - 1).bit_length() if rows <= 256 else -(-rows // 256) * 256
+
+
+def install_uncached_decode_pin() -> None:
+    """SGLANG_Q38_MOE_ROUTED_PIN=1: give the decode pin to MoE calls whose tuner key no tuning pass filled.
+
+    The pre-routed form (packed top-k ids, e.g. the L47 OWNK DEP decode) has its own AutoTuner key, which the
+    router-logits tuning pass never fills, so its decode calls run FlashInfer's default tactic. Where choose_one
+    returns that default for a call of the pinned shape at a listed decode bucket, take the pin instead, if
+    FlashInfer lists it as valid for that runner and row count."""
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe.core import MoeRunnerInputs
+
+    orig = AutoTuner.choose_one
+    state: dict = {}
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, **kw):
+        runner, tactic = orig(self, custom_op, runners, tuning_config, inputs, **kw)
+        if custom_op != MOE_OP or getattr(self, "is_tuning_mode", False) or normalize_tactic(tactic) != DEFAULT_TACTIC:
+            return runner, tactic
+        if "pins" not in state:
+            state["pins"] = active_moe_tactic_pins()
+        pins = state["pins"]
+        if pins is None or pins.decode is None:
+            return runner, tactic
+        rows = MoeRunnerInputs.from_list(inputs).hidden_states.shape[0]
+        want = pins.decode.get(_decode_bucket(rows), DEFAULT_TACTIC)
+        r = runner
+        ok = (
+            want != DEFAULT_TACTIC
+            and want not in pins.split_k
+            and r.num_fused_shared_experts == 0
+            and (r.hidden_size, r.intermediate_size, r.num_local_experts, r.top_k) == pins.shape
+            and want in {normalize_tactic(t) for t in (r.get_valid_tactics(inputs, None) or [])}
+        )
+        if (rows, ok) not in state:
+            state[(rows, ok)] = True
+            logger.info("MOE_ROUTED_PIN rows=%d bucket=%d pin=%s applied=%s", rows, _decode_bucket(rows), want, ok)
+        return (runner, list(want)) if ok else (runner, tactic)
+
+    AutoTuner.choose_one = choose_one
+    logger.info("MOE_ROUTED_PIN installed")
