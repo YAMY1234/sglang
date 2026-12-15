@@ -495,6 +495,39 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+def mha_main_draft_entry_pairs(
+    *,
+    num_src_entries: int,
+    num_dst_entries: int,
+    num_src_draft: int,
+    num_dst_draft: int,
+    start: int,
+) -> Optional[List[Tuple[int, int]]]:
+    """(src entry, dst entry) for two [K main..., V main..., draft...] lists, each
+    split by its own registered draft count: this stage's main layer i goes to
+    the peer's K and V entries of layer ``start + i``, and draft entries pair one
+    to one when both sides register as many. None, logged, when they do not fit.
+    """
+    src_main = num_src_entries - num_src_draft
+    dst_main = num_dst_entries - num_dst_draft
+    n, total = src_main // 2, dst_main // 2
+    if src_main % 2 or dst_main % 2 or start + n > total:
+        error = (
+            f"main KV layers [{start}, {start + n}) of {src_main} prefill entries "
+            f"do not fit {dst_main} decode entries"
+        )
+    elif num_src_draft and num_src_draft != num_dst_draft:
+        error = f"prefill registers {num_src_draft} draft entries, decode {num_dst_draft}"
+    else:
+        return (
+            [(i, start + i) for i in range(n)]
+            + [(n + i, total + start + i) for i in range(n)]
+            + [(2 * n + j, 2 * total + j) for j in range(num_src_draft)]
+        )
+    logger.error(f"Prefill transfer kvcache error: {error}")
+    return None
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
 
@@ -1583,6 +1616,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        num_src_draft: Optional[int] = None,
+        num_dst_draft: Optional[int] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1641,6 +1676,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             force_flat=force_flat,
             src_layer_ids=src_layer_ids,
             dst_layer_ids=dst_layer_ids,
+            num_src_draft=num_src_draft,
+            num_dst_draft=num_dst_draft,
         )
         if layers_params is None:
             return -1
@@ -1757,6 +1794,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         force_flat: bool,
         src_layer_ids: Optional[List[int]],
         dst_layer_ids: Optional[List[int]],
+        num_src_draft: Optional[int] = None,
+        num_dst_draft: Optional[int] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """(src entry, dst entry, item_len) to copy, or None on a layout error."""
         src_entries = list(range(num_src_entries))
@@ -1811,6 +1850,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     allow_dst_elision=state_type == StateType.DSA,
                 )
             ]
+        if num_dst_draft is not None:
+            # Each side's registered draft count splits its list; never len // 2.
+            pairs = mha_main_draft_entry_pairs(
+                num_src_entries=num_src_entries,
+                num_dst_entries=num_dst_entries,
+                num_src_draft=num_src_draft or 0,
+                num_dst_draft=num_dst_draft,
+                start=self.kv_args.prefill_start_layer,
+            )
+            return None if pairs is None else [(i, j, item_lens[i]) for i, j in pairs]
         src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
             self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
         )
@@ -1955,6 +2004,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
+            num_src_draft=self.kv_args.num_draft_entries,
+            num_dst_draft=dst_num_draft_entries,
         )
 
     def _dsa_index_k_dcp_copies(
