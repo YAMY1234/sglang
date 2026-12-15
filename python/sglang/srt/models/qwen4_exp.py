@@ -3068,6 +3068,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 if selected:
                     raise RuntimeError("K14: select_index-row attention without the matching stream gather")
                 return hidden_states
+        # HCAB: at rows where V6f prunes (33+, K37 / no gate partials) the inject-norm read now leaves bf16
+        # [rows, hc] gate logits (TP1 L1B); cut them with the streams, as L67 does, instead of refusing.
+        cut_gate = _L67_DRAFT_LAST or (
+            rows > 32 and state.gate_partials is not None and state.gate_partials.dtype == torch.bfloat16
+            and state.gate_partials.dim() == 2 and state.gate_partials.shape[0] == rows
+        )
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
             or select is None
@@ -3084,7 +3090,7 @@ class Qwen4ExpAttentionDecoderLayer(
             or state.normed.shape[0] != rows
             # Gate partials exist only at <= 128 rows (macro / side-stream gate); keep those batches stock.
             # L67 checked them itself (row-major, cut below with the streams).
-            or (state.gate_partials is not None and not _L67_DRAFT_LAST)
+            or (state.gate_partials is not None and not cut_gate)
             or self._hc_norms is None
             or self._hc_norms.attn_input is not None
         ):
@@ -3096,21 +3102,21 @@ class Qwen4ExpAttentionDecoderLayer(
         if _SPEC_GLUE:
             # The same index_select calls as below, in one launch (L44).
             sources = [stream.residual, state.normed]
-            if _L67_DRAFT_LAST and state.gate_partials is not None:
+            if cut_gate and state.gate_partials is not None:
                 sources.append(state.gate_partials)
             if not selected:
                 sources.append(hidden_states)
             gathered = spec_glue.gather_rows_multi(sources, select)
         if gathered is not None:
             stream.residual, state.normed = gathered[0], gathered[1]
-            if _L67_DRAFT_LAST and state.gate_partials is not None:
+            if cut_gate and state.gate_partials is not None:
                 state.gate_partials = gathered[2]
             if not selected:
                 gathered_hidden = gathered[-1]
         else:
             stream.residual = stream.residual.index_select(0, select)
             state.normed = state.normed.index_select(0, select)
-            if _L67_DRAFT_LAST and state.gate_partials is not None:
+            if cut_gate and state.gate_partials is not None:
                 state.gate_partials = state.gate_partials.index_select(0, select)
         forward_batch._k14_pruned = True
         dp_note = ""
