@@ -62,6 +62,7 @@ def _scheduler():
     scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     scheduler._pending_chunked_abort_req = None
     scheduler.chunked_prefill_size = 64
+    scheduler.max_prefill_tokens = 128
     scheduler.last_batch = None
     scheduler.scheduler_stage_metrics = None
     scheduler.request_retirer = leaving_retirer()
@@ -134,6 +135,26 @@ class TestDecodeLocalPrefill(CustomTestCase):
         self.assertIsNone(plan.batch_to_run)
         # Full prompt plus its one output token; the window side is one chunk.
         queue._local_prefill_fits.assert_called_once_with(101, 64)
+
+    def test_local_chunk_bounds_the_prefill_pass_then_restores(self):
+        scheduler = _scheduler()
+        queue = scheduler.disagg_decode_prealloc_queue
+        move([_req(input_len=100)], queue.local_prefill_queue)
+        running = SimpleNamespace(is_empty=lambda: True)
+        seen = []
+
+        def prefill(running_batch):
+            seen.append((scheduler.chunked_prefill_size, scheduler.max_prefill_tokens))
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
+        scheduler.get_new_batch_prefill = prefill
+        with envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.override(32):
+            scheduler.get_new_local_prefill_batch(running)
+        self.assertEqual(seen, [(32, 32)])
+        self.assertEqual(
+            (scheduler.chunked_prefill_size, scheduler.max_prefill_tokens), (64, 128)
+        )
+        queue._local_prefill_fits.assert_called_once_with(101, 32)
 
     def test_takes_turns_with_a_running_decode_batch(self):
         scheduler = _scheduler()
