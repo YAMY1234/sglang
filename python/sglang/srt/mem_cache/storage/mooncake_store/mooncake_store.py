@@ -508,6 +508,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"_page{storage_config.logical_page_size}"
                     f"_pp{storage_config.pp_size}_cp{storage_config.attn_cp_size}"
                 )
+            if os.environ.get("SGLANG_DTIER", "0") == "1":
+                # dtier: each P owns its tier objects. Mooncake reports a put of
+                # an existing key as success, so a shared key would be adopted.
+                config_prefix_parts.append(
+                    f"{os.uname().nodename}-g{torch.cuda.current_device()}"
+                )
             if config_prefix_parts:
                 self.config_prefix = "_".join(config_prefix_parts)
                 logger.info(f"Using Mooncake config prefix: {self.config_prefix}")
@@ -1204,9 +1210,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return {}
 
         if is_set and put_only:
-            # dtier: P's tier index decides what to write; a key already in the
-            # store was never published by it, so its put fails instead of
-            # adopting bytes nobody checked.
+            # dtier: P's tier index decides what to write (keys are per P).
             exist_result = [0] * len(all_key_strs)
         else:
             exist_result = self._batch_exist(all_key_strs) if is_set else None

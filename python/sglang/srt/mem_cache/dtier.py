@@ -52,8 +52,8 @@ logger = logging.getLogger(__name__)
 DTIER_ON = os.environ.get("SGLANG_DTIER", "0") == "1"
 KV, STATE = 1, 2
 _MAX_NODES = 4096
-_REMOVE_TRIES = 3
 _RM_GONE = -704  # Mooncake OBJECT_NOT_FOUND: the object is already gone
+_LEASE_S = 10.5  # mooncake_master default_kv_lease_ttl (10 s): a read leases its objects
 
 
 @dataclass
@@ -135,7 +135,10 @@ class DTier:
         self.pend_state: set[str] = set()
         self.ops: dict[int, _Op] = {}
         self.removes: list[str] = []
-        self.remove_tries: dict[str, int] = {}
+        # A remove that fails is tried once more at lease end (a read leases
+        # the object for _LEASE_S); a second failure leaves it counted in held.
+        self.rm_later: deque = deque()
+        self.rm_retried: set = set()
         # The store holds used + writing + held of this P's bytes: issued puts
         # count from issue, and an object whose remove failed stays counted.
         self.writing = 0
@@ -455,6 +458,9 @@ class DTier:
         )
         self.writing += nbytes
         self._fit()  # room first: its removes run ahead of these puts
+        later, now = self.rm_later, time.monotonic()
+        while later and later[0][0] <= now:
+            self.removes.append(later.popleft()[1])
         removes, self.removes = self.removes, []
         kvg = self.kv_pool.dtier_gen
         mg = self.mamba.dtier_gen if state_slots is not None else None
@@ -500,11 +506,11 @@ class DTier:
             st["wb_wait_us"] += int(w * 1e6)
         rcs = operation.dtier_remove_rc
         rcs = list(rcs) + [-1] * (len(op.remove_keys) - len(rcs))
-        info, held_keys = self.rm_info, self.held_keys
+        info, held_keys, now = self.rm_info, self.held_keys, time.monotonic()
         for key, rc in zip(op.remove_keys, rcs):
             if rc == 0 or rc == _RM_GONE:
                 st["removed_objs" if rc == 0 else "removed_gone"] += 1
-                self.remove_tries.pop(key, None)
+                self.rm_retried.discard(key)
                 b = info.pop(key, (0, None))[0]
                 if key in held_keys:
                     held_keys.discard(key)
@@ -514,21 +520,21 @@ class DTier:
             if key not in held_keys:  # still in the store: counted until gone
                 held_keys.add(key)
                 self.held += info.get(key, (0, None))[0]
-            n = self.remove_tries.get(key, 0) + 1
-            if n < _REMOVE_TRIES:
-                self.remove_tries[key] = n
-                self.removes.append(key)
-            else:
-                self.remove_tries.pop(key, None)
+            if st["rm_fail_logged"] < 64:
+                st["rm_fail_logged"] += 1
+                h = info.get(key, (0, None))[1]
+                t = self.read_at.get(h)
+                logger.info(
+                    "DTIER_RM_FAIL rc=%s retried=%d key=..%s read_age_s=%s",
+                    rc, key in self.rm_retried, key[-24:],
+                    "never" if t is None else f"{now - t:.2f}",
+                )
+            if key in self.rm_retried:
+                self.rm_retried.discard(key)
                 st["remove_failed_objs"] += 1
-                if st["rm_fail_logged"] < 64:
-                    st["rm_fail_logged"] += 1
-                    h = info.get(key, (0, None))[1]
-                    t = self.read_at.get(h)
-                    logger.info(
-                        "DTIER_RM_FAIL rc=%s key=..%s read_age_s=%s",
-                        rc, key[-24:], "never" if t is None else f"{time.monotonic() - t:.2f}",
-                    )
+            else:
+                self.rm_retried.add(key)
+                self.rm_later.append((now + _LEASE_S, key))
         done = operation.dtier_done_gen or (None, None)
         if op.kv_hashes:
             n = len(op.kv_hashes)
