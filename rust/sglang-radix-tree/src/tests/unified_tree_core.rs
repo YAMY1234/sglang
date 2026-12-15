@@ -9784,6 +9784,25 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
 }
 
 #[test]
+fn dtier_candidates_carry_a_state_only_on_childless_nodes() {
+    // One Mamba state per chain: a parent with a host state leaves it to its deepest child.
+    let mut tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            mamba_cache_chunk_size: Some(256),
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    let root = tc.arena.root();
+    let a = tc.arena.alloc_child(root, vec![1], 0, None).unwrap();
+    let b = tc.arena.alloc_child(a, vec![2], 0, None).unwrap();
+    tc.arena.set_host_value(a, MAMBA, Tensor::from_slice(&[3i64]));
+    tc.arena.set_host_value(b, MAMBA, Tensor::from_slice(&[4i64]));
+    assert!(!tc.dtier_candidate_(a).2);
+    assert!(tc.dtier_candidate_(b).2);
+}
+
+#[test]
 fn dtier_candidates_cascade_into_parents_like_the_eviction_walk() {
     // root -> p [1,2] -> {a [3], b [4]}, all host-only.
     let mut tc = events_core(1);
