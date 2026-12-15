@@ -1429,9 +1429,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _abort_local_prefill(self, recv_req: AbortReq) -> None:
         # Not started: no KV yet (a started one is the scheduler's chunked_req).
-        for req in [
-            r for r in self.local_prefill_queue if recv_req.matches(r.rid)
-        ]:
+        for req in [r for r in self.local_prefill_queue if recv_req.matches(r.rid)]:
             self.scheduler.request_retirer.abort(
                 req, finished_reason=recv_req.finished_reason
             )
@@ -4806,16 +4804,26 @@ class SchedulerDisaggregationDecodeMixin:
             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
                 self.stash_chunked_request(self.chunked_req)
         # The aggregated pass reads self.waiting_queue, which on a decode
-        # server holds landed requests: point it at the local queue for it.
-        landed, self.waiting_queue = self.waiting_queue, local_queue
+        # server holds landed requests: point it at the local queue for it,
+        # and bound its chunk by the local chunk size.
+        chunk = (
+            envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.get()
+            or self.chunked_prefill_size
+        )
+        saved = self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens
+        self.waiting_queue = local_queue
+        self.chunked_prefill_size = chunk
+        self.max_prefill_tokens = min(self.max_prefill_tokens, chunk)
         try:
             plan = self.get_new_batch_prefill(running_batch)
         finally:
-            self.waiting_queue = landed
+            self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens = (
+                saved
+            )
         if plan.batch_to_run is None and self.chunked_req is None and local_queue:
             req = local_queue[0]
             full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
-            window = min(full, self.chunked_prefill_size)
+            window = min(full, chunk)
             # A plugin holding pages may free them here; the next pass admits.
             self.disagg_decode_prealloc_queue._local_prefill_fits(full, window)
         return plan

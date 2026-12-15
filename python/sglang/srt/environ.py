@@ -1034,6 +1034,9 @@ class Envs:
     # Decode: a prefill-only request (max_new_tokens 1) sent without bootstrap
     # info is prefilled on this server instead of waiting for a prefill peer.
     SGLANG_DISAGG_DECODE_LOCAL_PREFILL = EnvBool(False)
+    # Tokens per chunk of that local prefill (0: --chunked-prefill-size); a
+    # decode server's activation room is sized for its decode steps.
+    SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK = EnvInt(0)
     # Shortest-prefill-first on prefill: a request requeued after a failed KV load
     # goes first in the waiting queue, in requeue order, instead of by its work.
     SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
