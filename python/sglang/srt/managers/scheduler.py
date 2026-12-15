@@ -5223,6 +5223,12 @@ class Scheduler(
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                if (
+                    res == AddReqResult.CHUNK_IN_FLIGHT
+                    and self.policy.shortest_prefill_aging_factor
+                ):
+                    # Aging can put a long request ahead of short ones; let them pass.
+                    continue
                 break
 
         for req in unschedulable:

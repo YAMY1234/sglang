@@ -936,6 +936,9 @@ class SchedulePolicy:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self._prefill_rank(chunked_req, remaining, processed_tokens)
+        # Aging orders waiters by age too: waiters the chunk outranks still get
+        # up to half the budget, and one that does not fit is passed over.
+        aging = self.shortest_prefill_aging_factor > 0
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
@@ -945,13 +948,18 @@ class SchedulePolicy:
             # as many replay rows as it drops extend tokens, so this still fits.
             cached = len(req.origin_input_ids) + len(req.output_ids) - work
             charge += PrefillAdder._replay_len(req, cached)
-            if (
-                self._prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-                or not self.can_join_continuing_chunk(req)
-            ):
+            if not self.can_join_continuing_chunk(req):
                 break
-            reserved += charge
+            if self._prefill_rank(req, work, processed_tokens) < chunked_rank:
+                cap = budget - page_size
+            elif aging:
+                cap = budget // 2 // page_size * page_size
+            else:
+                break
+            if reserved + charge <= cap:
+                reserved += charge
+            elif not aging:
+                break
         if not reserved:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
@@ -1171,6 +1179,7 @@ class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
     OTHER = auto()  # Other reasons to stop adding requests
+    CHUNK_IN_FLIGHT = auto()  # Needs a chunk while another chunked request runs
     # No memory comes back for a request no chunk of which fits now
     # (`PrefillBudget.unschedulable`): it is aborted, not queued.
     UNSCHEDULABLE = auto()
@@ -2549,7 +2558,7 @@ class PrefillAdder:
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
-                return AddReqResult.OTHER
+                return AddReqResult.CHUNK_IN_FLIGHT
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
                 # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`

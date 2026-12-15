@@ -1,7 +1,9 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
 a parked chunked request lets no one be admitted ahead of it, the shortest-prefill-first
-load scaling reaches admission, and a request requeued after a failed KV load is not
-starved by shorter arrivals (SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE)."""
+load scaling reaches admission, a request requeued after a failed KV load is not
+starved by shorter arrivals (SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE), and aged
+shortest-prefill-first bounds a long request's wait and lets short requests pass a long
+head that must wait for the in-flight chunk."""
 
 import inspect
 import itertools
@@ -54,7 +56,7 @@ class _Req:
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
-        self.kv = SimpleNamespace(holds_kv=holds_row)
+        self.kv = SimpleNamespace(holds_kv=holds_row, holds_mamba=False)
         self.beam_group = None
         self.token_indices_to_pool = None
 
@@ -108,6 +110,54 @@ class _LimitsAdder(_Adder):
     def add_chunked_req(self, req):
         self.can_run_list.append(req)
         return req if self.chunk_continues else None
+
+
+class _SizedReq(_Req):
+    def __init__(self, rid, tokens):
+        super().__init__(holds_row=False, rid=rid)
+        self.tokens = tokens
+
+
+class _OneChunkAdder(_Adder):
+    """Admits whole requests into the chunk budget. Like PrefillAdder under
+    shortest-prefill-first, it refuses a request that needs a second chunk."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.rem_chunk_tokens = 8
+
+    def add_chunked_req(self, req):
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= 4
+        return req
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        if req.tokens > self.rem_chunk_tokens:
+            return AddReqResult.CHUNK_IN_FLIGHT
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= req.tokens
+        return AddReqResult.CONTINUE
+
+
+class _ChunkLimitAdder(_LimitsAdder):
+    """As PrefillAdder under shortest-prefill-first: the chunked request runs up
+    to chunked_req_limit, a waiter runs whole, and a waiter that needs a second
+    chunk is refused."""
+
+    def add_chunked_req(self, req):
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= min(
+            self.rem_chunk_tokens, self.chunked_req_limit or self.rem_chunk_tokens
+        )
+        return req
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        work = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if work > self.rem_chunk_tokens:
+            return AddReqResult.CHUNK_IN_FLIGHT
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= work
+        return AddReqResult.CONTINUE
 
 
 class _BatchBuilt(Exception):
@@ -231,11 +281,50 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
 
-    def _build_batch(self, s, running_batch, chunk_continues):
+    def test_aged_head_waiting_for_the_chunk_lets_shorts_pass(self):
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt([req.rid for req in can_run_list])
+
+        for factor, expect_shorts in ((0.5, True), (0.0, False)):
+            with self.subTest(aging_factor=factor):
+                chunk = _Req(holds_row=True, rid="chunk")
+                giant = _SizedReq("giant", 600)
+                short, shorter = _SizedReq("short", 3), _SizedReq("shorter", 1)
+                s = self._scheduler(
+                    DisaggregationMode.PREFILL,
+                    [],
+                    chunk,
+                    [giant, short, shorter],
+                    _OneChunkAdder,
+                )
+                s.policy.shortest_prefill_aging_factor = factor
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=[]),
+                        )
+                # Without aging the giant is never the head; the refusal still stops.
+                self.assertEqual(
+                    built.exception.args[0],
+                    ["chunk", "short", "shorter"] if expect_shorts else ["chunk"],
+                )
+                self.assertEqual(
+                    list(s.waiting_queue),
+                    [giant] if expect_shorts else [giant, short, shorter],
+                )
+
+    def _build_batch(self, s, running_batch, chunk_continues, adder_class=_LimitsAdder):
         adders = []
 
         def make_adder(*args, **kwargs):
-            adders.append(_LimitsAdder(chunk_continues, *args, **kwargs))
+            adders.append(adder_class(chunk_continues, *args, **kwargs))
             return adders[-1]
 
         def capture(can_run_list, *args, **kwargs):
@@ -289,6 +378,41 @@ class TestHeldRowAdmission(CustomTestCase):
             with self.subTest(chunk_continues=chunk_continues):
                 self.assertEqual(self._admit_beside_chunk(chunk_continues)[0], admitted)
 
+    def test_aged_head_and_chunk_leave_room_for_shorts(self):
+        """The real policy with aging: a giant aged to the queue head waits for the
+        chunk in flight, the chunk leaves the shorts behind the giant up to half
+        the pass, and the shorts run beside it. Without aging the giant is last."""
+        processed = 2_000_000
+        for factor in (0.5, 0.0):
+            with self.subTest(aging_factor=factor):
+                policy = SchedulePolicy(
+                    policy="shortest-prefill-first",
+                    tree_cache=RadixCache.create_simulated(),
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=False,
+                    schedule_low_priority_values_first=False,
+                    shortest_prefill_aging_factor=factor,
+                )
+                chunk = _Req(True, rid="chunk", input_len=40_000, prefix_len=8192)
+                giant = _Req(False, rid="giant", input_len=600_000)
+                a = _Req(False, rid="a", input_len=1000)
+                b = _Req(False, rid="b", input_len=2000)
+                a.arrival_processed_tokens = b.arrival_processed_tokens = processed
+                s = self._scheduler(
+                    DisaggregationMode.PREFILL, [], chunk, [a, b, giant]
+                )
+                s.policy = policy
+                s.processed_tokens_counter = processed
+                with patch.object(
+                    policy, "_compute_prefix_matches", return_value=set()
+                ):
+                    can_run_list, adder = self._build_batch(
+                        s, ScheduleBatch(reqs=[]), True, _ChunkLimitAdder
+                    )
+                self.assertEqual([r.rid for r in can_run_list], ["chunk", "a", "b"])
+                self.assertEqual(adder.chunked_req_limit, 8192 - 3000)
+                self.assertEqual(list(s.waiting_queue), [giant])
+
     def test_mixed_decode_rows_do_not_come_out_of_the_budget(self):
         """With mixed chunk the adder takes the decode rows out of its limits, so a
         token budget must reach it with those rows added back."""
@@ -307,6 +431,7 @@ CHUNK = 4096
 PROMPT = 600_000  # the retry's first attempt matched all but 365 tokens of it
 SHORT = 6000  # each newer arrival needs two chunks
 PASSES = 60
+AGING = 8.0  # a plain miss of PROMPT outranks a fresh SHORT after ~74K tokens
 
 
 class _ChunkAdder(_Adder):
@@ -327,6 +452,7 @@ class _ChunkAdder(_Adder):
         total = len(req.full_untruncated_fill_ids)
         take = min(total - req.prefix_len, self.rem_chunk_tokens)
         req.prefix_len += take
+        req.extend_input_len = take
         self.rem_chunk_tokens -= take
         self.can_run_list.append(req)
         return total > req.prefix_len
@@ -337,7 +463,7 @@ class _ChunkAdder(_Adder):
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         work = len(req.full_untruncated_fill_ids) - req.prefix_len
         if work > self.rem_chunk_tokens and has_chunked_req:
-            return AddReqResult.OTHER  # Only one unfinished chunked request.
+            return AddReqResult.CHUNK_IN_FLIGHT  # Only one unfinished chunked request.
         if self._take(req):
             self.new_chunked_req = req
         return self.budget_state()
@@ -369,7 +495,7 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
     is a forced miss ranked by its whole prompt, so while shorter requests keep
     arriving it never reaches the head unless it keeps its place."""
 
-    def _stage(self, keeps_place, replay, failed_load=True):
+    def _stage(self, keeps_place, replay, failed_load=True, aging=0.0):
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
@@ -384,6 +510,7 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
             enable_hierarchical_cache=True,
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
+            shortest_prefill_aging_factor=aging,
         )
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = CHUNK
@@ -461,10 +588,15 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
 
     @staticmethod
     def _pass(s, n, arrived):
-        """One pass with one more short arrival; the rids of the batch it builds."""
-        move([_prompt_req(f"short-{n}", SHORT, 0, arrived)], s.waiting_queue)
+        """One pass with one more short arrival; the rids of the batch it builds.
+        Its launch adds the batch's tokens to the aging counter, as
+        Scheduler._on_step_launch does."""
+        short = _prompt_req(f"short-{n}", SHORT, 0, arrived)
+        short.arrival_processed_tokens = s.processed_tokens_counter
+        move([short], s.waiting_queue)
 
         def capture(can_run_list, *args, **kwargs):
+            s.processed_tokens_counter += sum(r.extend_input_len for r in can_run_list)
             raise _BatchBuilt([req.rid for req in can_run_list])
 
         with (
@@ -481,11 +613,11 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
                 return built.args[0]
         raise AssertionError("no batch")
 
-    def _run(self, keeps_place, replay=False, failed_load=True):
+    def _run(self, keeps_place, replay=False, failed_load=True, aging=0.0):
         """Two PP stages, each with its own queue, take the same passes. Returns
         each pass's batch (the same on both stages) and each stage's retry."""
         stages = [
-            self._stage(keeps_place, rank if replay else None, failed_load)
+            self._stage(keeps_place, rank if replay else None, failed_load, aging)
             for rank in range(2)
         ]
         batches = []
@@ -551,6 +683,46 @@ class TestFailedLoadRetryKeepsPlace(CustomTestCase):
                 self.assertEqual(batches, native)
                 for s, _, _ in stages:
                     self.assertIs(s.disagg_void_retries, Scheduler.disagg_void_retries)
+
+    def test_aging_bounds_the_wait_of_a_plain_miss(self):
+        """A plain miss ranked by its whole prompt: with aging it goes ahead of
+        every request that arrives once (PROMPT - SHORT) / AGING tokens have been
+        processed since it arrived, the same on both stages; without aging it
+        never runs."""
+        boundary = (PROMPT - SHORT) / AGING
+        for aging, replay in itertools.product((0.0, AGING), (False, True)):
+            with self.subTest(aging=aging, replay=replay):
+                batches, stages = self._run(
+                    keeps_place=False, replay=replay, failed_load=False, aging=aging
+                )
+                giant_passes = [
+                    i for i, batch in enumerate(batches) if "retry" in batch
+                ]
+                if not aging:
+                    self.assertEqual(giant_passes, [])
+                    continue
+                first = giant_passes[0]
+                # Once admitted it chunks through every later pass.
+                self.assertEqual(giant_passes, list(range(first, PASSES)))
+                ran_before = {rid for batch in batches[:first] for rid in batch}
+                for s, _, _ in stages:
+                    shorts = [
+                        r
+                        for r in itertools.chain(
+                            s.prefill_launched_reqs, s.chunked_reqs, s.waiting_queue
+                        )
+                        if r.rid.startswith("short-")
+                    ]
+                    self.assertEqual(len(shorts), PASSES)
+                    arrivals = {r.rid: r.arrival_processed_tokens for r in shorts}
+                    self.assertLess(
+                        max(arrivals[rid] for rid in ran_before if rid in arrivals),
+                        boundary,
+                    )
+                    self.assertGreaterEqual(
+                        min(a for rid, a in arrivals.items() if rid not in ran_before),
+                        boundary,
+                    )
 
     def test_an_aborted_retry_leaves_no_place_behind(self):
         s, retry, clock = self._stage(keeps_place=True, replay=None)
