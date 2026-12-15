@@ -619,8 +619,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     and os.environ.get("SGLANG_L41_L3_NO_MNNVL", "0") == "1"
                     else None
                 )
+                # LHR nodes list lepton-pub-dns (192.0.2.53) before bond0 and Mooncake's RPC mapping binds the first
+                # interface: bind the store client's handshake to the address it advertises.
+                if transfer_engine is None and "MC_TCP_BIND_ADDRESS" not in os.environ:
+                    os.environ["MC_TCP_BIND_ADDRESS"] = client_hostname.rsplit(":", 1)[0]
                 print(
                     f"L41_L3_SETUP protocol={self.config.protocol} mnnvl_hidden={int(_l41_mnnvl is not None)} "
+                    f"tcp_bind={os.environ.get('MC_TCP_BIND_ADDRESS', '-')} "
                     f"reuse_te={int(transfer_engine is not None)} segment={per_rank_global_segment_size}",
                     flush=True,
                 )
