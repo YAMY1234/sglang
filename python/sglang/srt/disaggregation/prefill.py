@@ -713,6 +713,9 @@ class SchedulerDisaggregationPrefillMixin:
     # -> host page ids it gives back, or None: not applied (every stage, n+1).
     static_swap_decide = None
     static_swap_apply = None
+    # static_swap_apply may return (give, loose): loose = [lo, hi) page ranges of
+    # the row the region did not take; the request keeps and frees them.
+    static_swap_loose = True
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -2169,8 +2172,12 @@ class SchedulerDisaggregationPrefillMixin:
                 or req.return_routed_experts
             ):
                 continue
-            # A request swapped into the static region frees its row only.
-            owns_pages = req.kv.cache_protected_len < req.owned_kv_len()
+            # A request swapped into the static region frees its row and the
+            # pages the region left to it.
+            owns_pages = (
+                req.kv.cache_protected_len < req.owned_kv_len()
+                or req.kv.static_loose is not None
+            )
             self.request_retirer.release_kv(req)
             freed.append(rid)
             in_transfer = concluded is not None and rid not in concluded and owns_pages
@@ -2234,8 +2241,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
         self.disagg_static_swap = True
         self.disagg_static_swaps_pending = []
-        # swaps, pages, pages given back, not applied, apply s, max apply s
-        self.static_swap_stats = [0, 0, 0, 0, 0.0, 0.0]
+        # swaps, pages, pages given back, not applied, apply s, max apply s, loose pages
+        self.static_swap_stats = [0, 0, 0, 0, 0.0, 0.0, 0]
         logger.info(
             "PP prefill swaps a finished prefill's pages into the static region "
             "(SGLANG_PP_PREFILL_STATIC_SWAP): engaged pp_rank=%d",
@@ -2265,7 +2272,7 @@ class SchedulerDisaggregationPrefillMixin:
         drops a request that holds no pages of its own any more; a later stage
         gets stage 0's (rid, token). The request keeps its row, so its send
         reads the same pages; protecting the whole row makes its release free
-        the row alone."""
+        only the row and the loose ranges the region left to it."""
         if not swaps:
             return swaps
         t0 = time.perf_counter()
@@ -2292,6 +2299,13 @@ class SchedulerDisaggregationPrefillMixin:
             if give is None:
                 stats[3] += 1
                 continue
+            loose = 0
+            if isinstance(give, tuple):
+                give, ranges = give
+                req.kv.static_loose = [
+                    (lo * page_size, hi * page_size) for lo, hi in ranges.tolist()
+                ]
+                loose = int((ranges[:, 1] - ranges[:, 0]).sum())
             if len(give):
                 allocator.free_page_ids(
                     async_h2d(give, dtype=torch.int64, device=row_pages.device)
@@ -2301,12 +2315,14 @@ class SchedulerDisaggregationPrefillMixin:
             stats[0] += 1
             stats[1] += end // page_size
             stats[2] += len(give)
+            stats[6] += loose
             if _LOG_FREE_AT_TRANSFER:
                 logger.info(
-                    "PP_STATIC_SWAP room=%d pages=%d given=%d swapped_ns=%d",
+                    "PP_STATIC_SWAP room=%d pages=%d given=%d loose=%d swapped_ns=%d",
                     req.bootstrap_room,
                     end // page_size,
                     len(give),
+                    loose,
                     time.time_ns(),
                 )
         took = time.perf_counter() - t0
@@ -2315,11 +2331,12 @@ class SchedulerDisaggregationPrefillMixin:
         if applied and stats[0] // 1024 != (stats[0] - len(applied)) // 1024:
             logger.info(
                 "PP_STATIC_SWAP_SUMMARY pp_rank=%d swaps=%d pages=%d given=%d "
-                "not_applied=%d apply_ms=%.1f apply_max_ms=%.3f",
+                "loose=%d not_applied=%d apply_ms=%.1f apply_max_ms=%.3f",
                 get_parallel().pp_rank,
                 stats[0],
                 stats[1],
                 stats[2],
+                stats[6],
                 stats[3],
                 stats[4] * 1e3,
                 stats[5] * 1e3,

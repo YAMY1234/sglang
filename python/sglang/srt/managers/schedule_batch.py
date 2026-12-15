@@ -288,6 +288,9 @@ class ReqKvInfo:
     # batch once it has completed on every rank that shares the request (under PP,
     # admission waits for it), and freeing the row waits for it.
     restore_done_event: Optional[Any] = None
+    # SGLANG_PP_PREFILL_STATIC_SWAP: token ranges of the protected row that the
+    # static prefill-HBM region left to the request; its release frees them.
+    static_loose: Optional[list] = None
 
     # Mamba state: an independent resource; whether it is held is `holds_mamba`.
     mamba_pool_idx: Optional[torch.Tensor] = None  # shape (1)
