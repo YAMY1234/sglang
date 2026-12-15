@@ -180,6 +180,10 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 _L42_L3_LOG = os.environ.get("SGLANG_L42_L3_LOG", "0") == "1"
+# dtier: a request holds at pick only for an index verdict on its way or a tier read in flight, at most
+# SGLANG_DTIER_HOLD_S; SGLANG_DTIER_READ_AT_PICK=1 restores v7 (terminate at the first pick, use what landed).
+_DTIER_READ_AT_PICK = os.environ.get("SGLANG_DTIER_READ_AT_PICK", "0") == "1"
+_DTIER_HOLD_S = float(os.environ.get("SGLANG_DTIER_HOLD_S", "1.0"))
 device_module = get_device_module()
 _HC_PIGGYBACK = envs.SGLANG_PERFLL_HOST_HC_PIGGYBACK.get()
 # SGLANG_HICACHE_GROUPED_DEVICE_FREES (default off): a tree step's, or a write-back batch's,
@@ -2887,11 +2891,17 @@ class UnifiedRadixCache(BasePrefixCache):
         operation = self.ongoing_prefetch[request].operation
 
         if not operation.is_terminated():
-            # dtier reads at pick and never holds the request: what landed is used, the rest recomputes.
-            if self.dtier is None and not self._can_terminate_prefetch(operation):
+            # A tier miss leaves ongoing_prefetch at its verdict, so dtier holds only for a lookup on its way or
+            # a read in flight (agg picks in the arrival pass: terminating there never lets a read land).
+            hold = self.dtier is None or not _DTIER_READ_AT_PICK
+            if hold and not self._can_terminate_prefetch(operation):
                 self._start_storage_prefetch_wait(operation)
+                if self.dtier is not None:
+                    wait = self._storage_prefetch_wait.get(operation.handle)
+                    if wait is not None and wait.timeout_s > _DTIER_HOLD_S:
+                        wait.timeout_s = _DTIER_HOLD_S
                 return False
-            if self.dtier is None and self.prefetch_stop_policy == "timeout":
+            if hold and self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
