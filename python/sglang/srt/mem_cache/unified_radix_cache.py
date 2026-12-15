@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import threading
 import time
 import zlib
@@ -190,6 +191,9 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+
+# Fence the forward stream on a state backup's copy instead of blocking the host.
+_FENCE_STATE_BACKUP = os.environ.get("SGLANG_HICACHE_FENCE_STATE_BACKUP", "0") == "1"
 device_module = get_device_module()
 
 # A drain is an object gather over the attention groups whatever its size,
@@ -2608,17 +2612,27 @@ class UnifiedRadixCache(BasePrefixCache):
         loop runs for leaves, reusable by component evictors ahead of an
         internal-state tombstone. Returns True once the backup is committed.
         """
+        # Under overlap the copy is fenced behind the forward in flight; waiting
+        # on it here stalls the next launch. Order the forward stream behind it.
+        fence = _FENCE_STATE_BACKUP and self._can_fence_write_back_on_streams()
         # An auxiliary backup may already cover this node under another ack.
         # Finish it before building a new transfer and claiming ack ownership.
         if self.ongoing_write_through:
-            self.writing_check(write_back=True)
+            self._land_write_back(fence)
         written = self._execute_and_commit_kv_backup(
             BackupKV(node_ids=[node_id]), write_back=True
         )
         if written is None:
             return False
-        self.writing_check(write_back=True)
+        self._land_write_back(fence)
         return True
+
+    def _land_write_back(self, fence: bool) -> None:
+        if fence:
+            logger.info_once("HiCache state backups fenced on the forward stream")
+            self._fence_write_back_on_streams()
+        else:
+            self.writing_check(write_back=True)
 
     def buffer_backup_pending(self, node_id: NodeId) -> bool:
         """Whether a buffer-mode write of ``node_id`` is queued, staged or
