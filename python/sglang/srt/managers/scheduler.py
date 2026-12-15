@@ -4532,18 +4532,30 @@ class Scheduler(
             logger.info("Test eviction before prefill: %d device tokens.", evicted)
 
         # Get priority queue
-        self.waiting_queue.replace(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-            )
+        order = self.policy.calc_priority(
+            self.waiting_queue,
+            running_batch,
+            processed_tokens=self.processed_tokens_counter,
+            bootstrap_queue=(
+                self.disagg_prefill_bootstrap_queue.queue
+                if self.disagg_prefill_bootstrap_queue is not None
+                else []
+            ),
         )
+        void_chunked = False
+        if self.disagg_void_head:
+            # Voided requests compute again from the queue head, their chunks
+            # uncapped (prefill.py _requeue_voided); forgotten once neither
+            # waiting nor chunking.
+            head = self.disagg_void_head
+            first = [req for req in order if req.rid in head]
+            void_chunked = self.chunked_req is not None and self.chunked_req.rid in head
+            head.intersection_update(
+                [req.rid for req in first] + ([self.chunked_req.rid] if void_chunked else [])
+            )
+            if first:
+                order = first + [req for req in order if req.rid not in head]
+        self.waiting_queue.replace(order)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4590,7 +4602,9 @@ class Scheduler(
 
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            if _SHORT_RESERVE > 0 and get_schedule().schedule_policy == "fcfs":
+            if void_chunked:
+                adder.chunked_req_limit = None
+            elif _SHORT_RESERVE > 0 and get_schedule().schedule_policy == "fcfs":
                 # Shrink only when free KV covers the whole remaining request plus the reserve.
                 fits = adder.memory_budget.remaining_total >= _SHORT_RESERVE + (
                     _chunk_tail_hold(

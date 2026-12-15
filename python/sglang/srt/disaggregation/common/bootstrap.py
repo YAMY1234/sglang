@@ -194,6 +194,10 @@ class DeferredBootstrap:
                     endpoint,
                 )
                 return False
+            if state.gen and not state.ready_notified:
+                # Before this gen's readiness: an older gen's destination, which
+                # the backend drops (admit_rebound_metadata); no binding.
+                return True
             if state.metadata_ns:
                 return True
             state.metadata_ns = time.time_ns()
@@ -255,6 +259,9 @@ class DeferredBootstrap:
             state.ready = False
             state.ready_notified = False
             state.gen = gen
+            # This gen's wait line counts from its own readiness; its
+            # destination binds the room again.
+            state.ready_ns = state.metadata_ns = 0
             return True, state.endpoint
 
     def cancelled(self, room: int) -> bool:

@@ -716,6 +716,9 @@ class SchedulerDisaggregationPrefillMixin:
     # static_swap_apply may return (give, loose): loose = [lo, hi) page ranges of
     # the row the region did not take; the request keeps and frees them.
     static_swap_loose = True
+    # Rids of voided requests that compute again first, whatever the policy
+    # (Scheduler._get_new_batch_prefill_raw); a set once void recompute is on.
+    disagg_void_head = frozenset()
 
     def _configure_void_recompute(self: Scheduler, enabled: bool) -> None:
         """Select void handlers when the linker attaches, before serving requests.
@@ -747,11 +750,13 @@ class SchedulerDisaggregationPrefillMixin:
             mgr._rebind_gens = {}
             mgr._rebind_early = {}
             self.disagg_void_rids = set()
+            self.disagg_void_head = set()
         else:
             mgr._rebind_queue = None
             mgr._rebind_gens = None
             mgr._rebind_early = None
             self.__dict__.pop("disagg_void_rids", None)
+            self.__dict__.pop("disagg_void_head", None)
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -3139,6 +3144,9 @@ class SchedulerDisaggregationPrefillMixin:
         failed load is forgotten so the new round looks the prefix up again.
         rebind=False: a yield, before any readiness."""
         self.disagg_void_rids.discard(req.rid)
+        # Its new lookup misses (the failed load's lease is spent), so a policy
+        # ranking by uncached work would put it behind the queue.
+        self.disagg_void_head.add(req.rid)
         if rebind and get_parallel().pp_size > 1:
             req.disagg_kv_sender.rebind_for_recompute()
         insert = self.tree_cache.forget_failed_external_load(req)
