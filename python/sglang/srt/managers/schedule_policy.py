@@ -271,6 +271,7 @@ class SchedulePolicy:
         self.shortest_prefill_class_boundary = math.inf
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
+        self.retry_keeps_place = envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get()
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -402,6 +403,8 @@ class SchedulePolicy:
                     temporary_deprioritized,
                     processed_tokens=processed_tokens,
                 )
+                if self.retry_keeps_place:
+                    SchedulePolicy._sort_void_retries_first(waiting_queue)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     self._log_shortest_prefill(waiting_queue)
@@ -834,6 +837,16 @@ class SchedulePolicy:
                 ),
                 arrived,
             )
+
+        waiting_queue.sort(key=key)
+
+    @staticmethod
+    def _sort_void_retries_first(waiting_queue: List[Req]) -> None:
+        # Stable: requeues after a failed KV load go first, in requeue order, and
+        # the rest keep the policy's order. requeue_failed_load sets the stamp.
+        def key(r: Req):
+            order = getattr(r, "void_retry_order", None)
+            return math.inf if order is None else order
 
         waiting_queue.sort(key=key)
 

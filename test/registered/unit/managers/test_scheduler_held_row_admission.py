@@ -1,8 +1,11 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, the shortest-prefill-first
+load scaling reaches admission, and a request requeued after a failed KV load is not
+starved by shorter arrivals (SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE)."""
 
 import inspect
+import itertools
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +16,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.pp_schedule_replay import PPScheduleReplay
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -28,7 +32,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
+from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -295,6 +301,225 @@ class TestHeldRowAdmission(CustomTestCase):
         _, adder = self._build_batch(s, ScheduleBatch(reqs=running), False)
         self.assertEqual(adder.rem_input_tokens, 1024 + len(running))
         self.assertEqual(adder.rem_chunk_tokens, 1024 + len(running))
+
+
+CHUNK = 4096
+PROMPT = 600_000  # the retry's first attempt matched all but 365 tokens of it
+SHORT = 6000  # each newer arrival needs two chunks
+PASSES = 60
+
+
+class _ChunkAdder(_Adder):
+    """A pass budget of CHUNK tokens and one unfinished chunked request at a time,
+    as PrefillAdder under shortest-prefill-first."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.rem_chunk_tokens = CHUNK
+
+    def budget_state(self):
+        if self.rem_chunk_tokens <= 0:
+            return AddReqResult.OTHER
+        return AddReqResult.CONTINUE
+
+    def _take(self, req):
+        """Runs this pass's part of req; whether req needs another chunk."""
+        total = len(req.full_untruncated_fill_ids)
+        take = min(total - req.prefix_len, self.rem_chunk_tokens)
+        req.prefix_len += take
+        self.rem_chunk_tokens -= take
+        self.can_run_list.append(req)
+        return total > req.prefix_len
+
+    def add_chunked_req(self, req):
+        return req if self._take(req) else None
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        work = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if work > self.rem_chunk_tokens and has_chunked_req:
+            return AddReqResult.OTHER  # Only one unfinished chunked request.
+        if self._take(req):
+            self.new_chunked_req = req
+        return self.budget_state()
+
+
+def _prompt_req(rid, prompt, matched, arrived):
+    req = FakeReq(
+        rid=rid,
+        origin_input_ids=range(prompt),
+        output_ids=[],
+        full_untruncated_fill_ids=range(prompt),
+        num_matched_prefix_tokens=matched,
+        prefix_len=matched,
+        arrival_processed_tokens=0,
+        cache_request_handle=None,
+        time_stats=SchedulerReqTimeStats(disagg_mode=DisaggregationMode.PREFILL),
+        kv=SimpleNamespace(holds_kv=False),
+        beam_group=None,
+        token_indices_to_pool=None,
+        init_next_round_input=lambda tree_cache=None, **_: None,
+    )
+    req.time_stats.set_wait_queue_entry_time(arrived)
+    return req
+
+
+class TestFailedLoadRetryKeepsPlace(CustomTestCase):
+    """Under shortest-prefill-first a pass admits one unfinished chunked request
+    and stops at the first request it cannot add. The retry of a failed KV load
+    is a forced miss ranked by its whole prompt, so while shorter requests keep
+    arriving it never reaches the head unless it keeps its place."""
+
+    def _stage(self, keeps_place, replay):
+        s = Scheduler.__new__(Scheduler)
+        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.min_free_slots_delayer = None
+        s.invariant_checker = Mock()
+        with patch.dict(
+            os.environ,
+            {"SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE": str(int(keeps_place))},
+        ):
+            s.policy = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+            )
+        s.processed_tokens_counter = 0
+        s.chunked_prefill_size = CHUNK
+        s.dynamic_chunk_sizer = None
+        s.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        s.get_prefill_adder_class = lambda: _ChunkAdder
+        s.request_retirer = None
+        s.page_size = 1
+        s.tree_cache = SimpleNamespace(
+            buffer_pipeline=None, storage_prefetch_retries=None, finish=Mock()
+        )
+        s.token_to_kv_pool_allocator = SimpleNamespace(
+            state_slots=None, pools_share_memory=False
+        )
+        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        s.max_prefill_tokens = CHUNK
+        s.is_mixed_chunk = False
+        s.priority_scheduling_preemption_threshold = 0
+        s.max_prefill_bs = 0
+        s.max_running_requests = 1 << 20
+        s.dllm_config = None
+        s.enable_lora = False
+        s.disaggregation_mode = DisaggregationMode.PREFILL
+        s.disagg_prefill_bootstrap_queue = None
+        s.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+        s.enable_hicache_storage = False
+        s.enable_lmcache = False
+        s.enable_unified_cache_external_linker = False
+        s.truncation_align_size = None
+        s.model_config = None
+        s.spec_algorithm = None
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 1 << 20)
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.running_reqs = KeyedReqList(ListKind.DECODING)
+        s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        if replay is not None:
+            # SGLANG_PP_EXECUTOR_MODE / SGLANG_PP_REPLAY_SCHEDULE: stage 0 ranks,
+            # later stages adopt its order.
+            s._pp_replay = PPScheduleReplay.__new__(PPScheduleReplay)
+            s._pp_replay.replay, s._pp_replay.ex = True, True
+            s._pp_replay.is_first = replay == 0
+            s._pp_replay.strict = True
+            s._pp_replay.n_mismatch = s._pp_replay.n_pass = 0
+        clock = itertools.count(1)
+        in_flight = _prompt_req("in-flight", SHORT, 0, next(clock))
+        in_flight.prefix_len = CHUNK
+        move([in_flight], s.chunked_reqs)
+        retry = _prompt_req("retry", PROMPT, PROMPT - 365, next(clock))
+        move([retry], s.disagg_prefill_transfer_queue)
+        retry.reset_for_retract = Mock()
+        retry.clear_requested_finish = Mock()
+        retry.advance_cache_request_handle = Mock()
+        retry.disagg_kv_sender = SimpleNamespace(curr_idx=3)
+        retry.disagg_decode_prefix_len = 0
+        # The load failed; every stage requeues it at the same input boundary.
+        with patch("sglang.srt.disaggregation.prefill.release_kv_cache"):
+            s.requeue_failed_load(retry)
+        # Atrium forgets the failed load: the retry's next lookup is a miss.
+        retry.num_matched_prefix_tokens = retry.prefix_len = 0
+        return s, retry, clock
+
+    @staticmethod
+    def _pass(s, n, arrived):
+        """One pass with one more short arrival; the rids of the batch it builds."""
+        move([_prompt_req(f"short-{n}", SHORT, 0, arrived)], s.waiting_queue)
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt([req.rid for req in can_run_list])
+
+        with (
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+            patch.object(s.policy, "_compute_prefix_matches", return_value=set()),
+        ):
+            try:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+            except _BatchBuilt as built:
+                return built.args[0]
+        raise AssertionError("no batch")
+
+    def _run(self, keeps_place, replay=False):
+        """Two PP stages, each with its own queue, take the same passes. Returns
+        each pass's batch (the same on both stages) and each stage's retry."""
+        stages = [
+            self._stage(keeps_place, rank if replay else None) for rank in range(2)
+        ]
+        batches = []
+        with get_context().override_server_args(
+            pp_max_micro_batch_size=1 << 20,
+            optimistic_prefill_attempts=1,
+            disaggregation_decode_allocation_policy="prefill_complete",
+        ):
+            for s, retry, _ in stages:
+                self.assertEqual(list(s.waiting_queue), [retry])
+                self.assertEqual(s.policy._shortest_prefill_work(retry), PROMPT)
+            for n in range(PASSES):
+                arrived = [next(clock) for _, _, clock in stages]
+                first = self._pass(stages[0][0], n, arrived[0])
+                if replay:
+                    perm = stages[0][0]._pp_replay._perm
+                    decision = {"perm": perm, "qlen": len(perm)}
+                    stages[1][0]._pp_replay._decision = decision
+                self.assertEqual(self._pass(stages[1][0], n, arrived[1]), first)
+                batches.append(first)
+        return batches, stages
+
+    def test_without_the_switch_the_retry_waits_behind_every_shorter_arrival(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                batches, stages = self._run(keeps_place=False, replay=replay)
+                self.assertEqual(batches[0], ["in-flight", "short-0"])
+                self.assertFalse(any("retry" in batch for batch in batches))
+                for s, retry, _ in stages:
+                    self.assertIn(retry, list(s.waiting_queue))
+
+    def test_with_the_switch_the_retry_goes_right_after_the_chunk_in_flight(self):
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                batches, stages = self._run(keeps_place=True, replay=replay)
+                self.assertEqual(batches[0], ["in-flight", "retry"])
+                self.assertEqual(batches[1:], [["retry"]] * (PASSES - 1))
+                for s, retry, _ in stages:
+                    self.assertIsNone(retry.void_retry_order)  # (cleared at admission)
+                    self.assertNotIn(retry, list(s.waiting_queue))
+                    self.assertIs(s.chunked_req, retry)
 
 
 if __name__ == "__main__":

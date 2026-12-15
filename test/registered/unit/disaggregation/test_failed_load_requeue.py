@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[4] / "python/sglang/srt"
     [
         "SGLANG_DISAGG_PP_EAGER_SEND",
         "SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID",
+        "SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE",
         "SGLANG_HICACHE_SWA_BACKUP_ENDPOINTS_ONLY",
     ],
 )
@@ -293,7 +294,10 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
     req.owner_list = transfer
     peer = object()
     sched = SimpleNamespace(
-        tree_cache=Mock(), waiting_queue=[peer], processed_tokens_counter=37
+        tree_cache=Mock(),
+        waiting_queue=[peer],
+        processed_tokens_counter=37,
+        disagg_void_retries=4,
     )
     requeue(sched, req, transfer, kept_at_decode=kept)
     sched.tree_cache.finish.assert_called_once_with("attempt-0", "abort")
@@ -316,6 +320,9 @@ def test_requeue_keeps_handshake_and_restarts_only_unsent_stage(pending, kept):
     assert req.storage_prefetch_retry_attempts == 0
     assert req.storage_prefetch_last_match_len is None
     assert req.arrival_processed_tokens == 37
+    # The retry's place under SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the next
+    # requeue number. Every PP stage runs the same requeues in the same order.
+    assert req.void_retry_order == sched.disagg_void_retries == 5
     req.grammar.rollback.assert_called_once_with(1)
     assert not req.grammar.finished
     assert all(values == [] for values in vars(lp).values())

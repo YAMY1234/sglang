@@ -5269,6 +5269,10 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        if self.policy.retry_keeps_place:
+            # Admitted: a later requeue (an optimistic yield) keeps no retry place.
+            for req in admitted:
+                req.void_retry_order = None
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)

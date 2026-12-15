@@ -1,3 +1,5 @@
+import os
+import random
 import unittest
 from array import array
 from unittest.mock import patch
@@ -198,6 +200,58 @@ class TestShortestPrefillFirst(CustomTestCase):
         queue = [replay, short]
         self.policy._sort_by_shortest_prefill(queue, set(), processed_tokens=0)
         self.assertEqual(queue, [short, replay])
+
+    def test_failed_load_retry_goes_first_in_requeue_order(self):
+        """A request requeued after a failed KV load is a forced miss: its work is
+        its whole prompt. With SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE it goes
+        first, in requeue order; without it the order is the policy's."""
+        giant = self.make_req("giant", 600_000, arrived=3)
+        later_retry = self.make_req("later-retry", 1024, arrived=1)
+        short = self.make_req("short", 32, arrived=2)
+        giant.void_retry_order, later_retry.void_retry_order = 1, 2
+        with patch.dict(os.environ, {"SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE": "1"}):
+            keeps_place = SchedulePolicy(
+                policy="shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(),
+                enable_hierarchical_cache=True,
+                enable_priority_scheduling=False,
+                schedule_low_priority_values_first=False,
+            )
+        for policy, expected in [
+            (keeps_place, ["giant", "later-retry", "short"]),
+            (self.policy, ["short", "later-retry", "giant"]),
+        ]:
+            with (
+                self.subTest(expected=expected),
+                # (a retry that a duplicate prefix would defer still goes first)
+                patch.object(
+                    policy, "_compute_prefix_matches", return_value={giant.rid}
+                ),
+            ):
+                queue = policy.calc_priority([short, later_retry, giant])
+            self.assertEqual([req.rid for req in queue], expected)
+
+    def test_retry_stamps_leave_the_order_unchanged_with_the_switch_off(self):
+        rng = random.Random(0)
+        for trial in range(20):
+            reqs = [
+                self.make_req(
+                    f"r{i}",
+                    rng.randint(1, 4096),
+                    cached=rng.choice([0, 0, 512]),
+                    arrived=rng.randint(0, 9),
+                )
+                for i in range(40)
+            ]
+            deferred = {req.rid for req in rng.sample(reqs, 5)}
+            with patch.object(
+                self.policy, "_compute_prefix_matches", return_value=deferred
+            ):
+                unstamped = self.policy.calc_priority(reqs)
+                for order, req in enumerate(rng.sample(reqs, 6), start=1):
+                    req.void_retry_order = order
+                stamped = self.policy.calc_priority(reqs)
+            self.assertEqual(stamped, unstamped, f"trial {trial}")
 
     def test_chunk_limit_reserves_complete_short_prefills(self):
         continuation = self.make_req("continuation", 16384)
