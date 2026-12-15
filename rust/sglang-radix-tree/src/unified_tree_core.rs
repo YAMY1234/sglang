@@ -3053,7 +3053,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// dtier: the next Full host-eviction victims in drive_host_eviction's
     /// order, including each parent the walk exposes once all its children are
     /// taken, until `num_tokens` are covered or `max_nodes` are listed.
-    /// Read-only. Returns (node id, host Full tokens, has a host state, last
+    /// Read-only. Returns (node id, host Full tokens, has a host state and no children, last
     /// page hash).
     pub fn host_eviction_candidates_cascade(
         &self,
@@ -3100,7 +3100,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// dtier: the next nodes the Mamba host eviction would take, in its LRU
     /// order (a host leaf goes whole, an internal node loses its state).
-    /// Read-only. Returns (node id, host Full tokens, true, last page hash).
+    /// Read-only. Returns (node id, host Full tokens, childless, last page hash).
     pub fn mamba_host_eviction_candidates(&self, max_nodes: usize) -> Vec<DtierCandidate> {
         let mut out = Vec::new();
         let Some(state) = self.slot_of_family(Family::State) else {
@@ -3159,9 +3159,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     fn dtier_candidate_(&self, x: NodeIdx_) -> DtierCandidate {
         let node = self.arena.node(x);
-        let has_state = self
-            .slot_of_family(Family::State)
-            .is_some_and(|s| node.has_host_value(s));
+        // One Mamba state per chain: a node with children leaves its state to the deepest one.
+        let has_state = node.children.is_empty()
+            && self
+                .slot_of_family(Family::State)
+                .is_some_and(|s| node.has_host_value(s));
         (
             node.id,
             self.arena.host_value_len(x, FULL),
