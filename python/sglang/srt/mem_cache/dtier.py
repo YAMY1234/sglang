@@ -53,6 +53,7 @@ DTIER_ON = os.environ.get("SGLANG_DTIER", "0") == "1"
 KV, STATE = 1, 2
 _MAX_NODES = 4096
 _REMOVE_TRIES = 3
+_RM_GONE = -704  # Mooncake OBJECT_NOT_FOUND: the object is already gone
 
 
 @dataclass
@@ -65,6 +66,7 @@ class _Op:
     state_gen: Optional[torch.Tensor]
     remove_keys: list
     t0: float
+    nbytes: int
 
 
 def _unit_bytes(pool, page_size: int) -> int:
@@ -134,6 +136,14 @@ class DTier:
         self.ops: dict[int, _Op] = {}
         self.removes: list[str] = []
         self.remove_tries: dict[str, int] = {}
+        # The store holds used + writing + held of this P's bytes: issued puts
+        # count from issue, and an object whose remove failed stays counted.
+        self.writing = 0
+        self.held = 0
+        self.rm_info: dict[str, tuple] = {}  # queued remove key -> (bytes, hash)
+        self.held_keys: set = set()
+        self.read_at: dict[str, float] = {}  # hash -> last tier read (diagnostic)
+        self.deeper: set = set()  # node ids whose state a deeper node carries (3a)
         self.walked = False
         self.t_walk = 0.0
         self.since_full = 0
@@ -306,6 +316,8 @@ class DTier:
                     self.st["saved_states"] += 1
                 elif h in self.inflight_state:
                     self.pend_state.add(h)
+                elif nid in self.deeper:
+                    st["states_deeper"] += 1
                 else:
                     self.st["lost_states"] += 1
                     st["lost_states_cand" if nid in cand else "lost_states_jump"] += 1
@@ -348,7 +360,9 @@ class DTier:
             if not last:
                 self.st["skip_nohash"] += 1
             elif not (self._covered(last, has_state) and self._first_ok(nid)):
-                self._copy(nid, with_state=True, urgent=urgent)
+                self._copy(nid, with_state=has_state, urgent=urgent)
+            if not has_state:
+                self.deeper.add(nid)
         self.dem.clear()
         self.since_full = 0
         self.t_walk = time.monotonic()
@@ -363,9 +377,13 @@ class DTier:
         tc = self.tc
         cands = tc.mamba_host_eviction_candidates(self.state_ahead)
         self.cand_m = {c[0] for c in cands}
-        for nid, _tok, _s, last in cands:
+        for nid, _tok, leaf, last in cands:
             if not last:
                 self.st["skip_nohash"] += 1
+                continue
+            if not leaf:  # one state per chain: the deepest node carries it
+                self.deeper.add(nid)
+                self.st["state_skip_deeper"] += 1
                 continue
             if self._covered(last, True) and self._first_ok(nid):
                 continue
@@ -394,6 +412,7 @@ class DTier:
             return
         if len(self.first) > 1 << 17:
             self.first.clear()
+            self.deeper.clear()
         self.first[nid] = hashes[0]
         idx, infl = self.index, self.inflight_kv
         miss = [i for i, h in enumerate(hashes) if not (idx.get(h, 0) & KV) and h not in infl]
@@ -431,6 +450,11 @@ class DTier:
             state_hash = hashes[-1]
             state_slots = mamba_xfer.host_indices.clone()
             state_gen = self.mamba.dtier_gen[state_slots].clone()
+        nbytes = len(kv_hashes) * self.kv_page_bytes + (
+            self.state_bytes if state_hash is not None else 0
+        )
+        self.writing += nbytes
+        self._fit()  # room first: its removes run ahead of these puts
         removes, self.removes = self.removes, []
         kvg = self.kv_pool.dtier_gen
         mg = self.mamba.dtier_gen if state_slots is not None else None
@@ -448,7 +472,7 @@ class DTier:
         self.st["issued_urgent_ops"] += int(urgent)
         self.ops[op.id] = _Op(
             kv_hashes, kv_slots, kv_gen, state_hash, state_slots, state_gen, removes,
-            time.perf_counter(),
+            time.perf_counter(), nbytes,
         )
         for h in kv_hashes:
             infl[h] = op.id
@@ -467,6 +491,7 @@ class DTier:
             return operation.dtier
         t_ack = time.perf_counter()
         st, idx = self.st, self.index
+        self.writing -= op.nbytes
         w = operation.dtier_wb_wait_s
         if w < 0:
             st["wb_unsubmitted"] += 1
@@ -475,18 +500,35 @@ class DTier:
             st["wb_wait_us"] += int(w * 1e6)
         rcs = operation.dtier_remove_rc
         rcs = list(rcs) + [-1] * (len(op.remove_keys) - len(rcs))
+        info, held_keys = self.rm_info, self.held_keys
         for key, rc in zip(op.remove_keys, rcs):
-            if rc == 0:
-                st["removed_objs"] += 1
+            if rc == 0 or rc == _RM_GONE:
+                st["removed_objs" if rc == 0 else "removed_gone"] += 1
                 self.remove_tries.pop(key, None)
+                b = info.pop(key, (0, None))[0]
+                if key in held_keys:
+                    held_keys.discard(key)
+                    self.held -= b
+                continue
+            st[f"remove_rc{rc}"] += 1
+            if key not in held_keys:  # still in the store: counted until gone
+                held_keys.add(key)
+                self.held += info.get(key, (0, None))[0]
+            n = self.remove_tries.get(key, 0) + 1
+            if n < _REMOVE_TRIES:
+                self.remove_tries[key] = n
+                self.removes.append(key)
             else:
-                n = self.remove_tries.get(key, 0) + 1
-                if n < _REMOVE_TRIES:
-                    self.remove_tries[key] = n
-                    self.removes.append(key)
-                else:
-                    self.remove_tries.pop(key, None)
-                    st["remove_failed_objs"] += 1
+                self.remove_tries.pop(key, None)
+                st["remove_failed_objs"] += 1
+                if st["rm_fail_logged"] < 64:
+                    st["rm_fail_logged"] += 1
+                    h = info.get(key, (0, None))[1]
+                    t = self.read_at.get(h)
+                    logger.info(
+                        "DTIER_RM_FAIL rc=%s key=..%s read_age_s=%s",
+                        rc, key[-24:], "never" if t is None else f"{time.monotonic() - t:.2f}",
+                    )
         done = operation.dtier_done_gen or (None, None)
         if op.kv_hashes:
             n = len(op.kv_hashes)
@@ -523,7 +565,7 @@ class DTier:
                 else:
                     st["failed_pages"] += 1
             if dead:
-                self.removes += self._keys(dead, [])
+                self._drop(dead, [])
         if op.state_hash is not None:
             h = op.state_hash
             if self.inflight_state.get(h) == operation.id:
@@ -544,7 +586,7 @@ class DTier:
             elif not live:
                 self.dead_at[h] = time.monotonic()
                 if operation.dtier_state_ok:
-                    self.removes += self._keys([], [h])
+                    self._drop([], [h])
                 st["dropped_states"] += 1
             else:
                 st["failed_states"] += 1
@@ -571,7 +613,7 @@ class DTier:
     def _fit(self) -> None:
         """Hold the slice: drop the oldest tier pages and remove their objects."""
         idx = self.index
-        while self.used > self.cap and idx:
+        while self.used + self.writing + self.held > self.cap and idx:
             h, flags = idx.popitem(last=False)
             if flags & KV:
                 self.used -= self.kv_page_bytes
@@ -579,7 +621,29 @@ class DTier:
             if flags & STATE:
                 self.used -= self.state_bytes
                 self.st["tier_evicted_states"] += 1
-            self.removes += self._keys([h] if flags & KV else [], [h] if flags & STATE else [])
+            self._drop([h] if flags & KV else [], [h] if flags & STATE else [])
+
+    def _drop(self, kv_hashes, state_hashes) -> None:
+        """Queue the removes of these tier objects; the next copy runs them
+        before its puts. Each key carries its share of the bytes."""
+        info = self.rm_info
+        for hs, nb, state in ((kv_hashes, self.kv_page_bytes, False), (state_hashes, self.state_bytes, True)):
+            for h in hs:
+                keys = self._keys([], [h]) if state else self._keys([h], [])
+                share = nb // max(1, len(keys))
+                for k in keys:
+                    info[k] = (share, h)
+                self.removes += keys
+
+    def on_read(self, hashes) -> None:
+        """A tier read is a use: its pages and state move to the newest end."""
+        idx, now = self.index, time.monotonic()
+        for h in hashes:
+            if h in idx:
+                idx.move_to_end(h)
+                self.read_at[h] = now
+        if len(self.read_at) > 1 << 20:
+            self.read_at = {h: t for h, t in self.read_at.items() if now - t < 60}
 
     def _keys(self, kv_hashes, state_hashes) -> list:
         return self.cc.storage_backend.dtier_object_keys(
@@ -590,10 +654,10 @@ class DTier:
         """Flush: the host pool is cleared without frees and its copies dropped;
         the tier (index + store) stays, as an L3 does."""
         for op in self.ops.values():
-            self.removes += self._keys(
-                op.kv_hashes, [op.state_hash] if op.state_hash is not None else []
-            )
+            self._drop(op.kv_hashes, [op.state_hash] if op.state_hash is not None else [])
+            self.removes += op.remove_keys  # their results are not seen
         self.ops.clear()
+        self.writing = 0
         self.inflight_kv.clear()
         self.inflight_state.clear()
         self.st["lost_tok"] += len(self.pend_kv) * self.ps
@@ -610,7 +674,7 @@ class DTier:
         st = self.st
         vt = st["victim_tok"]
         logger.info(
-            "DTIER used=%.2fGB pages=%d inflight_ops=%d victim_tok=%d saved_tok=%d "
+            "DTIER used=%.2fGB writing=%.2fGB held=%.2fGB pages=%d inflight_ops=%d victim_tok=%d saved_tok=%d "
             "lost_tok=%d lost_inflight_tok=%d dtier_lost=%.4f victim_states=%d "
             "lost_states=%d issued_pages=%d written_pages=%d dropped_pages=%d "
             "failed_pages=%d issued_states=%d written_states=%d dropped_states=%d "
@@ -620,6 +684,8 @@ class DTier:
             "saved_states=%d lost_inflight_states=%d read_suspect=%d saved_inflight_tok=%d "
             "saved_inflight_states=%d pend=%d diag=%s",
             self.used / 1e9,
+            self.writing / 1e9,
+            self.held / 1e9,
             len(self.index),
             len(self.ops),
             vt,
@@ -668,7 +734,9 @@ class DTier:
                     "wb_wait_us", "wb_unsubmitted", "pend_ef_age_10ms", "pend_ef_age_100ms",
                     "pend_ef_age_1s", "pend_ef_age_gt1s", "pend_ef_age_na",
                     "lost_inflight_ef_tok", "saved_inflight_ef_tok", "lost_jump_dem_tok",
-                    "copy_us", "ack_us",
+                    "copy_us", "ack_us", "removed_gone", "states_deeper",
+                    "state_skip_deeper",
                 )
-            ),
+            )
+            + "".join(f",{k}:{v}" for k, v in sorted(st.items()) if k.startswith("remove_rc")),
         )

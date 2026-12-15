@@ -2081,7 +2081,7 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
-            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, has state, last hash).
+            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, childless with state, last hash).
             fn host_eviction_candidates_cascade(
                 &self,
                 py: Python<'_>,
@@ -2091,7 +2091,7 @@ macro_rules! tree_core_methods {
                 py.detach(|| self.core().host_eviction_candidates_cascade(num_tokens, max_nodes))
             }
 
-            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, true, last hash).
+            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, childless, last hash).
             fn mamba_host_eviction_candidates(
                 &self,
                 py: Python<'_>,
@@ -3543,7 +3543,7 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.needs_state_backup_before_demote(py, node_id))
             }
 
-            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, has state, last hash).
+            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, childless with state, last hash).
             fn host_eviction_candidates_cascade(
                 &self,
                 py: Python<'_>,
@@ -3555,7 +3555,7 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, true, last hash).
+            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, childless, last hash).
             fn mamba_host_eviction_candidates(
                 &self,
                 py: Python<'_>,

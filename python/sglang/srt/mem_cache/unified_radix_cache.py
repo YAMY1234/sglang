@@ -3067,6 +3067,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # prefetch result is unusable, so discard it and release everything.
         expected_tokens = len(hash_value) * self.page_size
         read_suspect = self.dtier is not None and self.dtier.read_suspect(operation)
+        if self.dtier is not None:
+            self.dtier.on_read(hash_value)
         all_succeeded = (
             not read_suspect
             and completed_tokens == expected_tokens
