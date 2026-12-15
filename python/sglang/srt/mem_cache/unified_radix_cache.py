@@ -110,6 +110,7 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
 )
+from sglang.srt.mem_cache import hcl_write_back as _hcl
 from sglang.srt.mem_cache import write_back_order as _write_back_order
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
@@ -231,6 +232,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _subagents: Optional[SubagentEvictFirstTracker] = None
     # Durations of write-back copies acknowledged on submit, observed once they land.
     _wb_pending_timings: Optional[_write_back_order.PendingTimings] = None
+    # SGLANG_HCL_WRITE_BACK_AHEAD state (hcl_write_back.py); None when off.
+    _hcl: Optional[_hcl.WriteBackAhead] = None
 
     def __init__(
         self,
@@ -472,6 +475,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        if self._hcl is not None:
+            self._hcl.reset()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -628,6 +633,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
         self._init_cache_residency()
+        if _hcl.ENABLED:
+            self._hcl = _hcl.WriteBackAhead(self) if _hcl.device_supported(self) else None
+            if self._hcl is None:
+                logger.warning(
+                    "SGLANG_HCL_WRITE_BACK_AHEAD: off (needs one rank and the write-back policy "
+                    "with device-ordered acks: SGLANG_HICACHE_WRITE_BACK_DEVICE_ORDERED, kernel I/O)"
+                )
         if self._mamba_host_only_checkpoint():
             self.components[ComponentType.MAMBA].log_host_only_engagement(
                 device_kv_tokens=self.token_to_kv_pool_allocator.size_full,
@@ -762,6 +774,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
+        hcl = self._hcl
+        if hcl is not None and hcl.pending and hcl.defer is None:
+            params = hcl.feed_alloc(params)
+            if params is None:
+                return EvictResult()
         return self._evict(params)
 
     @rank_consensus(
@@ -787,6 +804,12 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
+        hcl = self._hcl
+        if hcl is not None and hcl.pending and hcl.defer is None:
+            # Rows held for a copy ahead go to this allocation before any new victim.
+            params = hcl.feed_alloc(params, allocation_reclaim_satisfied)
+            if params is None:
+                return EvictResult()
         if params.mamba_num > 0 and self._mamba_host_only_checkpoint():
             # Host-only keeps no device Mamba state in the tree, so the slots a finished
             # request parked (its checkpoint still copying to host) are the only reclaim.
@@ -1733,6 +1756,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
         # Component actions route to their component class; the rest are
         # cache-owned and handled here by type.
+        if self._hcl is not None and self._hcl.intercept(action):
+            return
         if isinstance(action, ComponentAction):
             if (
                 isinstance(action, UpdatePendingBackupOnNodeSplit)
@@ -3991,6 +4016,23 @@ class UnifiedRadixCache(BasePrefixCache):
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         return get_shm_exchange(group, "hicache", multihost=True)
 
+    def hcl_enabled(self) -> bool:
+        return self._hcl is not None
+
+    def hcl_after_decode_launch(self, passes_before_prefill: int) -> None:
+        """SGLANG_HCL_WRITE_BACK_AHEAD: evict toward the free target under the decode round
+        just launched (hcl_write_back.py)."""
+        if self._hcl is not None:
+            self._hcl.step(passes_before_prefill)
+
+    def hcl_release_all(self) -> None:
+        """Release every row held for a copy ahead (stock ordering for copies still running)."""
+        if self._hcl is not None and self._hcl.pending:
+            self._hcl.drain(urgent=True)
+
+    def hcl_held_tokens(self) -> int:
+        return 0 if self._hcl is None else self._hcl.pending_tokens
+
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
     ) -> None:
@@ -4062,9 +4104,13 @@ class UnifiedRadixCache(BasePrefixCache):
         acks = list(cc.ack_write_queue)
         cc.ack_write_queue.clear()
         num_nodes = num_bytes = 0
+        ahead = self._hcl is not None and self._hcl.defer is not None
         for ack in acks:
-            _write_back_order.order_after(cc, ack.finish_event)
-            _write_back_order.note_pending(cc, ack.finish_event)
+            if ahead:
+                self._hcl.order_ack(cc, ack.finish_event)
+            else:
+                _write_back_order.order_after(cc, ack.finish_event)
+                _write_back_order.note_pending(cc, ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)
@@ -4275,6 +4321,8 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         if cc is not None and getattr(cc, "s11_wants_epochs", False):
             cc.s11_step(self.tree_core)
+        if self._hcl is not None and self._hcl.pending:
+            self._hcl.drain(urgent=False)
         # Reap the previous round's PP-sync sends before issuing new ones.
         self._drain_async_work()
         # Backups queued outside process_batch_result: the chunked-prefill stash

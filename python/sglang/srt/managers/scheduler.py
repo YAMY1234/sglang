@@ -307,6 +307,7 @@ from sglang.srt.managers.utils import (
     is_health_check_generate_req,
     validate_input_length,
 )
+from sglang.srt.mem_cache import hcl_write_back as _hcl
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
@@ -2156,6 +2157,8 @@ class Scheduler(
         ] = deque()
 
         ls = l16_loopstat.init(self)
+        # SGLANG_HCL_WRITE_BACK_AHEAD: the decode passes before a prefill evict ahead of it.
+        hcl_tree = self.tree_cache if _hcl.ENABLED and self.tree_cache.hcl_enabled() else None
 
         def pop_and_process():
             # Process the results of the last batch
@@ -2224,6 +2227,10 @@ class Scheduler(
                 self._apply_war_barrier()
                 if ls is not None:
                     ls.gpu_b(self.forward_stream)
+                if hcl_tree is not None and batch.forward_mode.is_decode():
+                    hcl_tree.hcl_after_decode_launch(
+                        self._prefill_decode_interval_remaining
+                    )
                 self.result_queue.append((batch.copy(), batch_result))
                 if host_trace.ENABLED:
                     host_trace.mark(host_trace.RUN1)
@@ -5520,6 +5527,8 @@ class Scheduler(
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         self.dp_attn_adapter.drop_sync_wait_carry()
+        if _hcl.ENABLED:
+            self.tree_cache.hcl_release_all()
         if self._deferred_responses:
             self.stream_released_deferred_outputs()
         # Flush any health-check signal deferred while the engine was busy.

@@ -14,10 +14,11 @@ from sglang.test.kits.unified_radix_cache.config import (
 )
 from sglang.test.kits.unified_radix_cache.fixtures import (
     build_fixture,
+    match_prefix,
 )
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 
-register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -108,6 +109,71 @@ class TestHiCacheWriteBackOrdering(UnifiedRadixCacheFixtures, unittest.TestCase)
                 )
         finally:
             forward.synchronize()
+
+    def test_write_back_ahead_holds_rows_until_copy_lands(self):
+        """SGLANG_HCL_WRITE_BACK_AHEAD: an ahead walk evicts the stock walk's victims, keeps their
+        rows out of the allocator while the copy runs, and the load-back is bitwise the original."""
+        from sglang.srt.mem_cache import hcl_write_back, write_back_order
+
+        for ahead in (False, True):
+            self.cfg = CacheConfig(
+                page_size=4,
+                num_layers=2,
+                full_attention_layer_ids=(0, 1),
+                kv_size=64,
+                max_context_len=64,
+                head_num=1,
+                head_dim=64,
+            )
+            knobs = dict(ENABLED=ahead, FREE_TARGET_TOKENS=48, PACE_TOKENS=16, LEAD_PASSES=4)
+            with patch.object(write_back_order, "ENABLED", True), patch.multiple(
+                hcl_write_back, **knobs
+            ):
+                cache, allocator, req_pool = build_fixture(self.cfg)
+                self._init_hicache(cache, write_policy="write_back")
+                self.assertEqual(cache.hcl_enabled(), ahead)
+                seqs = [self._make_seq(100 * (i + 1), 2) for i in range(4)]
+                nodes, rows, expected = [], [], []
+                for i, seq in enumerate(seqs):
+                    self._insert(cache, allocator, req_pool, seq)
+                    node = match_prefix(cache, seq).last_device_node
+                    idx = cache.path_device_indices(node).clone()
+                    self._fill_full_kv(allocator, idx, marker=10 + i)
+                    nodes.append(node)
+                    rows.append(idx)
+                    expected.append(self._snapshot_full_kv(allocator, idx))
+                free_before = allocator.available_size()
+                d2h = cache.cache_controller.l2_transfer_engine.device_to_host_stream
+                with torch.cuda.stream(d2h):
+                    torch.cuda._sleep(200_000_000)
+                if ahead:
+                    cache.hcl_after_decode_launch(1)
+                    self.assertEqual(cache.hcl_held_tokens(), 16)
+                    self.assertFalse(cache._hcl.pending[0].landed())
+                    self.assertEqual(allocator.available_size(), free_before)
+                    taken = allocator.alloc(free_before)
+                    victims = torch.cat(rows[:2]).to(taken.device)
+                    self.assertFalse(torch.isin(taken, victims).any().item())
+                    allocator.free(taken)
+                    d2h.synchronize()
+                    cache._hcl.drain(urgent=False)
+                    self.assertEqual(cache.hcl_held_tokens(), 0)
+                else:
+                    cache.evict(EvictParams(num_tokens=16))
+                self.assertEqual(allocator.available_size(), free_before + 16)
+                for i, node in enumerate(nodes):
+                    self.assertEqual(cache.tree_core.is_full_device_evicted(node), i < 2)
+                for i in range(2):
+                    self._fill_full_kv(allocator, rows[i], marker=99)
+                for i in range(2):
+                    self._load_back_node(cache, nodes[i])
+                    idx = cache.path_device_indices(
+                        match_prefix(cache, seqs[i]).last_device_node
+                    )
+                    loaded_k, loaded_v = self._snapshot_full_kv(allocator, idx)
+                    self.assertTrue(torch.equal(loaded_k, expected[i][0]), (ahead, i))
+                    self.assertTrue(torch.equal(loaded_v, expected[i][1]), (ahead, i))
+                cache.sanity_check()
 
 
 if __name__ == "__main__":

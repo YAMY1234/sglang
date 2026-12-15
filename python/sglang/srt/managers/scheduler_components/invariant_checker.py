@@ -283,7 +283,8 @@ class SchedulerInvariantChecker:
 
     def _get_total_uncached_sizes(self, has_window: bool) -> Tuple[int, int]:
         """(full, swa) footprint of the KV rows requests own; 0 swa without a window."""
-        full_uncached = 0
+        # Rows an ahead write-back holds until its copy lands (hcl_write_back.py).
+        full_uncached = self.tree_cache.hcl_held_tokens()
         swa_uncached = self.tree_cache.swa_transient_size()
         for req in self._requests_owning_rows():
             assert req.kv.cache_protected_len % self.page_size == 0

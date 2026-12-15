@@ -720,6 +720,18 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def supports_mamba(self) -> bool:
         return False
 
+    def hcl_enabled(self) -> bool:
+        return False
+
+    def hcl_after_decode_launch(self, passes_before_prefill: int) -> None:
+        pass
+
+    def hcl_release_all(self) -> None:
+        pass
+
+    def hcl_held_tokens(self) -> int:
+        return 0
+
     def release_session(self, session_id: str) -> None:
         pass
 

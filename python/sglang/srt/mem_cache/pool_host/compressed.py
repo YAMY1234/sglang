@@ -403,7 +403,7 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         E.encode_kv(k_ptrs=self.device_k_data_ptrs, v_ptrs=self.device_v_data_ptrs, dev_tok=empty, host_page=empty,
                     tail_id=empty.to(torch.int32), enc=self.codec.enc, grp=self.codec.grp.view(-1), stats=self.enc_stats,
                     slots=self.slots, slot_bytes=self.geom.slot, tails=self.tails, tail_stride=self.geom.tail_stride,
-                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=self._enc_ctas)
+                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=hc.block_quota(self._enc_ctas))
         from sglang.kernels.ops.kvcache import hicache_compress_load
 
         hicache_compress_load.prebuild()  # the decoder too: not inside the first load-back
@@ -482,7 +482,7 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
                     host_page=_upload(pages, torch.int64, dev), tail_id=_upload(tails, torch.int32, dev),
                     enc=self.codec.enc, grp=self.codec.grp.view(-1), stats=self.enc_stats, slots=self.slots,
                     slot_bytes=self.geom.slot, tails=self.tails, tail_stride=self.geom.tail_stride,
-                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=self._enc_ctas)
+                    src_stride=self.device_row_stride_bytes, table_tag=self.codec.table_tag, block_quota=hc.block_quota(self._enc_ctas))
         event = torch.cuda.Event()
         event.record()
         self.book.on_backup("kv", pages, tails, event)
@@ -691,7 +691,7 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
                          tail_id=_upload(tails, torch.int32, dev), enc=self.codec.enc, grp=self.codec.grp.view(-1),
                          stats=self.enc_stats, slots=self.slots, slot_bytes=self.geom.slot, tails=self.tails,
                          tail_stride=self.geom.tail_stride, item_bytes=self.item_bytes, table_tag=self.codec.table_tag,
-                         block_quota=self._enc_ctas)
+                         block_quota=hc.block_quota(self._enc_ctas))
             event = torch.cuda.Event()
             event.record()
             self.book.on_backup("idx", pages, tails, event)

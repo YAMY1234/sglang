@@ -85,6 +85,23 @@ def enc_ctas(device) -> int:
 
     return torch.cuda.get_device_properties(device).multi_processor_count
 
+
+# A write-back issued ahead of the prefill (hcl_write_back.py) encodes with a small CTA quota so it
+# shares the SMs with the decode rounds it runs under; 0 = the pool's own quota.
+_quota_override = [0]
+
+
+def block_quota(pool_quota: int) -> int:
+    return _quota_override[0] or pool_quota
+
+
+def set_quota_override(ctas: int) -> int:
+    """Set the encoder CTA quota override (0 clears it); returns the previous value."""
+    previous = _quota_override[0]
+    _quota_override[0] = ctas
+    return previous
+
+
 # ---------------------------------------------------------------- format
 FORMAT_VERSION = 1
 MAGIC = 0xC4
