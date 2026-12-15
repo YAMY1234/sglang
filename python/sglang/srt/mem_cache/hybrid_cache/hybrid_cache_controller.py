@@ -144,9 +144,14 @@ class StorageOperation(BaseStorageOperation):
         self.pool_transfers = pool_transfers
         self.pool_storage_result = PoolTransferResult.empty()
 
-    # dtier tier copy (DTier.issue): put-only writes with per-page results and
-    # the store removes queued before them; never a host lock.
+    # dtier tier copy: the scheduler hands a node's host pages (write_storage_dtier),
+    # the backup thread turns them into put-only writes with per-page results and
+    # the store removes queued before them (DTier.run); never a host lock.
     dtier = False
+    dtier_node = None
+    dtier_state_xfer = None  # the node's Mamba host transfer, if its state goes too
+    dtier_slot_gen = None  # (KV page-head, Mamba) slot generations read at hand-off
+    dtier_urgent = False
     dtier_remove_keys: Optional[List[str]] = None
     dtier_gen_probe = None
     dtier_done_gen = None
@@ -1520,21 +1525,20 @@ class HybridCacheController(BaseHiCacheController):
 
     def write_storage_dtier(
         self,
+        node_id: int,
         host_indices: torch.Tensor,
         hash_value: List[str],
-        extra_pools: Optional[list[PoolTransfer]],
-        remove_keys: Optional[List[str]],
-        gen_probe=None,
+        state_xfer: Optional[PoolTransfer],
+        kv_gen: torch.Tensor,
+        state_gen: Optional[torch.Tensor],
         urgent: bool = False,
-        wb_rows=None,
     ) -> StorageOperation:
-        operation = StorageOperation(
-            host_indices, [], hash_value=hash_value, pool_transfers=extra_pools
-        )
+        operation = StorageOperation(host_indices, [], hash_value=hash_value)
         operation.dtier = True
-        operation.dtier_remove_keys = remove_keys
-        operation.dtier_gen_probe = gen_probe
-        operation.dtier_wb_rows = wb_rows
+        operation.dtier_node = node_id
+        operation.dtier_state_xfer = state_xfer
+        operation.dtier_slot_gen = (kv_gen, state_gen)
+        operation.dtier_urgent = urgent
         if urgent:
             self.dtier_urgent.append(operation)
             self.backup_queue.put(None)  # wakes the backup thread
@@ -1966,15 +1970,14 @@ class HybridCacheController(BaseHiCacheController):
                     operation = urgent.popleft()
                 else:
                     operation = self.backup_queue.get(block=True, timeout=1)
-                if operation is None:
-                    continue
-                if operation.dtier:
-                    self._dtier_backup(operation)
-                else:
-                    self._page_backup_or_log(operation)
+            except (Empty, IndexError):  # IndexError: a flush emptied the urgent deque
+                operation = None
+            if operation is not None and not operation.dtier:
+                self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
-            except Empty:
-                continue
+            elif self.dtier_index is not None:
+                # dtier: the tier builds, writes and acks its copies on this thread.
+                self.dtier_index.run(operation)
 
     def _resolve_sidecar_kv_derived_pool_transfers(self, operation):
         for transfer in operation.pool_transfers:

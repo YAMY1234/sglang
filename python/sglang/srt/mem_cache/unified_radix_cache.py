@@ -503,12 +503,14 @@ class UnifiedRadixCache(BasePrefixCache):
             # The dropped writes' content no longer reaches a storage ack.
             self.storage_existence_cache.clear_inflight()
 
+        if self.dtier is not None:
+            # Before the storage threads restart: no queued tier copy may read
+            # the host pool cleared below.
+            self.dtier.reset()
         if self.cache_controller is not None:
             self.cache_controller.reset()
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
-        if self.dtier is not None:
-            self.dtier.reset()
 
         self.tree_core.kv_events.record_all_cleared()
 
@@ -3740,8 +3742,6 @@ class UnifiedRadixCache(BasePrefixCache):
             drained = 0
             for operation in _drain_queue(cc.ack_backup_queue, n_backup):
                 drained += 1
-                if self.dtier is not None and self.dtier.on_ack(operation):
-                    continue
                 if buffer_mode:
                     # Storage write acked: free the staging.
                     self.buffer_pipeline.finish_storage_write_ack(operation.id)

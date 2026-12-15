@@ -13,11 +13,17 @@ TRTGAP serving/dtier DESIGN §1/§4 with BOE-SHORTFALL §3 fixes 1-5:
    byte slice. The storage hit query reads it (no ExistKey round trip) and the
    scheduler's is_backuped gate is off.
 5. Never block eviction: the backup thread copies ahead from the host pool with
-   no host lock. A copy whose host slots were freed before its ack is dropped;
-   a victim evicted without a finished copy is counted lost (``dtier_lost``).
+   no host lock. A copy whose host slots were freed before it finished is
+   dropped; a victim evicted without a finished copy is counted lost
+   (``dtier_lost``).
 
-Everything runs on the scheduler thread except ``query`` (prefetch thread),
-which only reads ``index``.
+Threads. The scheduler thread only reads the tree, whose Rust core has that one
+owner: the candidate walks and, for a node the tier lacks, its backup spec and
+slot generations, handed over with one queue put. The backup thread owns the
+tier: it builds, writes and acks each copy, fits the slice, and consumes the
+eviction logs and tier reads the scheduler appends to ``evicts`` / ``reads``.
+``query`` (prefetch thread) and the scheduler's coverage and post-read checks
+only read the tier's dicts and sets, which are mutated in place, never rebound.
 """
 
 from __future__ import annotations
@@ -54,18 +60,21 @@ KV, STATE = 1, 2
 _MAX_NODES = 4096
 _RM_GONE = -704  # Mooncake OBJECT_NOT_FOUND: the object is already gone
 _LEASE_S = 10.5  # mooncake_master default_kv_lease_ttl (10 s): a read leases its objects
+# Counters the scheduler thread writes (``sst``); the backup thread owns ``st``.
+_SCHED_KEYS = (
+    "walks_full", "walks_state", "walk_us", "walk_rust_us", "evict_us", "skip_nohash",
+    "skip_nospec", "skip_unaligned", "state_skip_deeper", "state_noxfer",
+    "order_changes", "read_suspect",
+)
 
 
 @dataclass
 class _Op:
     kv_hashes: list
-    kv_slots: Optional[torch.Tensor]
     kv_gen: Optional[torch.Tensor]
     state_hash: Optional[str]
-    state_slots: Optional[torch.Tensor]
     state_gen: Optional[torch.Tensor]
     remove_keys: list
-    t0: float
     nbytes: int
 
 
@@ -128,19 +137,16 @@ class DTier:
 
         self.index: OrderedDict[str, int] = OrderedDict()
         self.used = 0
-        self.inflight_kv: dict[str, int] = {}
-        self.inflight_state: dict[str, int] = {}
-        # victims whose copy was in flight at eviction: saved or lost at its ack
-        self.pend_kv: set[str] = set()
-        self.pend_state: set[str] = set()
-        self.ops: dict[int, _Op] = {}
+        # pages / states of the copy the backup thread is writing now
+        self.inflight_kv: set[str] = set()
+        self.inflight_state: set[str] = set()
         self.removes: list[str] = []
         # A remove that fails is tried once more at lease end (a read leases
         # the object for _LEASE_S); a second failure leaves it counted in held.
         self.rm_later: deque = deque()
         self.rm_retried: set = set()
-        # The store holds used + writing + held of this P's bytes: issued puts
-        # count from issue, and an object whose remove failed stays counted.
+        # The store holds used + writing + held of this P's bytes: a copy counts
+        # from issue, and an object whose remove failed stays counted.
         self.writing = 0
         self.held = 0
         self.rm_info: dict[str, tuple] = {}  # queued remove key -> (bytes, hash)
@@ -157,17 +163,22 @@ class DTier:
         # hash -> monotonic time a copy of it was found torn (slots freed mid-copy)
         self.dead_at: dict[str, float] = {}
         self.st: Counter = Counter()
+        self.sst: Counter = Counter()
         self.t_log = time.monotonic()
+        # Scheduler -> backup thread: host eviction calls (driver, log) and tier
+        # reads (hashes, time); node ids handed for a copy that has not run yet.
+        self.evicts: deque = deque()
+        self.reads: deque = deque()
+        self.handed: set = set()
         # Diagnostics: the last walks' candidate node ids, and node ids the
         # sub-agent tracker marked host evict-first (they jump the host order).
         self.cand_f: set = set()
         self.cand_m: set = set()
         self.ef: set = set()
-        self.pend_ef_h: set = set()  # in-flight pages of evict-first victims
         self.dem: set = set()  # node ids demoted to host-only since the last walk
-        # node id -> first page hash of its last copy: the tier drops pages in put
-        # order, so a node at the tier's eviction front keeps only its last pages.
-        self.first: dict = {}
+        # node id -> (first, last) page hash of its last copy: the tier drops pages
+        # in put order, so a node at the tier's eviction front keeps only its last pages.
+        self.span: dict = {}
         subs = cache._residency.subagents if cache._residency is not None else None
         if subs is not None:
             mark = subs._mark
@@ -244,14 +255,12 @@ class DTier:
                 self._walk_full()
             if self.state_ahead and self.mamba.available_size() < self.state_ahead:
                 self._walk_state()
-        if now - self.t_log >= self.log_s:
-            self.log()
 
     def on_order_change(self) -> None:
         """An evict-first mark, or the demote of a marked node, put nodes at
         the front of the host order after the last walk: copy the new front
         now, ahead of the queued bulk copies, if the host is near full."""
-        self.st["order_changes"] += 1
+        self.sst["order_changes"] += 1
         if self.kv_pool.available_size() < self.ahead_tokens:
             self._walk_full(urgent=True)
         if self.state_ahead and self.mamba.available_size() < self.state_ahead:
@@ -269,77 +278,49 @@ class DTier:
             self._walk_state()
 
     def after_evict(self, driver=None) -> None:
-        idx = self.index
-        st = self.st
-        tag = "m" if driver == ComponentType.MAMBA else "f"  # which pool's pressure evicted
-        lost0, lost_s0, call_tok = st["lost_tok"], st["lost_states"], 0
-        cand = self.cand_f | self.cand_m
-        now = time.perf_counter()
-        for nid, tok, kind, hashes in self.tc.take_dtier_evict_log():
-            ef = nid in self.ef
-            if ef:
-                self.ef.discard(nid)
+        """Hand this call's host victims to the backup thread; re-walk once an
+        eighth of the window (or of the state window) has left the host."""
+        t0 = time.perf_counter()
+        log = self.tc.take_dtier_evict_log()
+        self.evicts.append((driver, log))
+        for _nid, tok, kind, hashes in log:
             if kind != 2:
-                call_tok += tok
-                if ef:
-                    st["victim_ef_tok"] += tok
-            if kind != 2:
-                # Host leaf: its pages leave the host now. Saved = in the tier.
-                self.st["victim_tok"] += tok
                 self.since_full += tok
-                held = pend = 0
-                for h in hashes:
-                    if idx.get(h, 0) & KV:
-                        idx.move_to_end(h)  # evicted again: newest in the tier
-                        held += 1
-                    elif h in self.inflight_kv:
-                        self.pend_kv.add(h)  # its ack decides
-                        pend += 1
-                        op = self.ops.get(self.inflight_kv[h])
-                        age = now - op.t0 if op is not None else -1.0
-                        b = "na" if age < 0 else "10ms" if age < 0.01 else "100ms" if age < 0.1 else "1s" if age < 1 else "gt1s"
-                        st[f"pend_age_{b}"] += 1
-                        if ef:
-                            st["pend_ef"] += 1
-                            st[f"pend_ef_age_{b}"] += 1
-                            self.pend_ef_h.add(h)
-                saved = min(tok, held * self.ps)
-                self.st["saved_tok"] += saved
-                lost = max(0, tok - saved - pend * self.ps)
-                self.st["lost_tok"] += lost
-                if lost:
-                    st["lost_cand_tok" if nid in cand else "lost_jump_tok"] += lost
-                    if nid not in cand and nid in self.dem:
-                        st["lost_jump_dem_tok"] += lost
-                    st["lost_ef_tok"] += lost if ef else 0
-                    st["lost_partial_tok"] += lost if held or pend else 0
             if kind != 0 and hashes:
                 self.since_state += 1
-                self.st["victim_states"] += 1
-                h = hashes[-1]
-                if idx.get(h, 0) & STATE:
-                    idx.move_to_end(h)
-                    self.st["saved_states"] += 1
-                elif h in self.inflight_state:
-                    self.pend_state.add(h)
-                elif nid in self.deeper:
-                    st["states_deeper"] += 1
-                else:
-                    self.st["lost_states"] += 1
-                    st["lost_states_cand" if nid in cand else "lost_states_jump"] += 1
-                    st["lost_states_ef"] += int(ef)
-        st[f"evict_calls_{tag}"] += 1
-        st[f"victim_tok_{tag}"] += call_tok
-        st[f"lost_tok_{tag}"] += st["lost_tok"] - lost0
-        st[f"lost_states_{tag}"] += st["lost_states"] - lost_s0
-        st["max_call_tok"] = max(st["max_call_tok"], call_tok)
-        st["calls_over_w"] += int(call_tok > self.ahead_tokens)
+        self.sst["evict_us"] += int((time.perf_counter() - t0) * 1e6)
         if self.since_full >= self.ahead_tokens // 8:
             self._walk_full()
         if self.state_ahead and self.since_state >= max(1, self.state_ahead // 8):
             self._walk_state()
 
-    # ---- copy-ahead ----
+    def read_suspect(self, operation) -> bool:
+        """Post-read check: a page or state the read may have met while a copy
+        of it was in flight, or torn since the prefetch began, voids the read
+        (the request recomputes). Content-addressed keys make the rest exact.
+        The backup thread marks a torn page dead before it leaves in flight."""
+        t0 = operation.start_time
+        dead, ikv, ist = self.dead_at, self.inflight_kv, self.inflight_state
+        bad = any(h in ikv or h in ist or dead.get(h, 0.0) >= t0 for h in operation.hash_value)
+        if bad:
+            self.sst["read_suspect"] += 1
+        return bad
+
+    def on_read(self, hashes) -> None:
+        """A tier read is a use: its pages and state move to the newest end."""
+        self.reads.append((hashes, time.monotonic()))
+
+    def reset(self) -> None:
+        """Flush, called before the storage threads stop: a copy not run yet
+        would read the cleared host pool, so it is dropped (the backup queue is
+        cleared at restart). The tier (index + store) stays, as an L3 does."""
+        self.cc.dtier_urgent.clear()
+        self.handed.clear()
+        self.walked = False
+        self.since_full = self.since_state = 0
+        self.tc.set_dtier_evict_log(True)
+
+    # ---- scheduler thread: copy-ahead walks (tree reads) ----
 
     def _covered(self, last: str, has_state: bool) -> bool:
         """The node's last page (and its state, if on host) is in the tier or
@@ -353,93 +334,204 @@ class DTier:
         )
 
     def _first_ok(self, nid) -> bool:
-        h = self.first.get(nid)
-        return h is None or bool(self.index.get(h, 0) & KV) or h in self.inflight_kv
+        s = self.span.get(nid)
+        return s is None or bool(self.index.get(s[0], 0) & KV) or s[0] in self.inflight_kv
+
+    def _held(self, nid, last: str, has_state: bool) -> bool:
+        return nid in self.handed or (self._covered(last, has_state) and self._first_ok(nid))
 
     def _walk_full(self, urgent: bool = False) -> None:
         """Copy the next ahead_tokens of Full host victims, parents included."""
         t0 = time.perf_counter()
+        sst = self.sst
         cands = self.tc.host_eviction_candidates_cascade(self.ahead_tokens, _MAX_NODES)
-        self.st["walk_rust_us"] += int((time.perf_counter() - t0) * 1e6)
+        sst["walk_rust_us"] += int((time.perf_counter() - t0) * 1e6)
         self.cand_f = {c[0] for c in cands}
         for nid, _tok, has_state, last in cands:
             if not last:
-                self.st["skip_nohash"] += 1
-            elif not (self._covered(last, has_state) and self._first_ok(nid)):
-                self._copy(nid, with_state=has_state, urgent=urgent)
+                sst["skip_nohash"] += 1
+            elif not self._held(nid, last, has_state):
+                self._hand(nid, with_state=has_state, urgent=urgent)
             if not has_state:
                 self.deeper.add(nid)
         self.dem.clear()
         self.since_full = 0
         self.t_walk = time.monotonic()
-        self.st["walks_full"] += 1
-        self.st["walk_us"] += int((time.perf_counter() - t0) * 1e6)
+        sst["walks_full"] += 1
+        sst["walk_us"] += int((time.perf_counter() - t0) * 1e6)
 
     def _walk_state(self, urgent: bool = False) -> None:
         """Copy the Mamba host LRU's next victims with the KV that restores them."""
         if not self.state_ahead:
             return
         t0 = time.perf_counter()
-        tc = self.tc
+        tc, sst = self.tc, self.sst
         cands = tc.mamba_host_eviction_candidates(self.state_ahead)
         self.cand_m = {c[0] for c in cands}
         for nid, _tok, leaf, last in cands:
             if not last:
-                self.st["skip_nohash"] += 1
+                sst["skip_nohash"] += 1
                 continue
             if not leaf:  # one state per chain: the deepest node carries it
                 self.deeper.add(nid)
-                self.st["state_skip_deeper"] += 1
+                sst["state_skip_deeper"] += 1
                 continue
-            if self._covered(last, True) and self._first_ok(nid):
+            if self._held(nid, last, True):
                 continue
-            self._copy(nid, with_state=True, urgent=urgent)
+            self._hand(nid, with_state=True, urgent=urgent)
             for anc in tc.dtier_state_kv_chain(nid, 64)[1:]:
-                self._copy(anc, with_state=False, urgent=urgent)
+                s = self.span.get(anc)
+                if s is None or not self._held(anc, s[1], False):
+                    self._hand(anc, with_state=False, urgent=urgent)
         self.since_state = 0
-        self.st["walks_state"] += 1
-        self.st["walk_us"] += int((time.perf_counter() - t0) * 1e6)
+        sst["walks_state"] += 1
+        sst["walk_us"] += int((time.perf_counter() - t0) * 1e6)
 
-    def _copy(self, nid, with_state: bool, urgent: bool = False) -> None:
-        t0 = time.perf_counter()
-        self._copy_body(nid, with_state, urgent)
-        self.st["copy_us"] += int((time.perf_counter() - t0) * 1e6)
-
-    def _copy_body(self, nid, with_state: bool, urgent: bool) -> None:
+    def _hand(self, nid, with_state: bool, urgent: bool) -> None:
+        """Read the node's host pages and their slot generations now (frees run
+        on this thread); the backup thread builds and runs the copy."""
         spec = self.tc.build_storage_backup_spec(nid, False)
         if spec is None:
-            self.st["skip_nospec"] += 1
+            self.sst["skip_nospec"] += 1
             return
-        hashes = spec.hash_value or []
-        host = spec.host_value
-        ps = self.ps
-        if not hashes or len(host) != len(hashes) * ps:
-            self.st["skip_unaligned"] += 1
+        hashes, host = spec.hash_value or [], spec.host_value
+        if not hashes or len(host) != len(hashes) * self.ps:
+            self.sst["skip_unaligned"] += 1
             return
-        if len(self.first) > 1 << 17:
-            self.first.clear()
-            self.deeper.clear()
-        self.first[nid] = hashes[0]
-        idx, infl = self.index, self.inflight_kv
-        miss = [i for i, h in enumerate(hashes) if not (idx.get(h, 0) & KV) and h not in infl]
-        mamba_xfer = None
+        state = None
         if with_state and self.mamba is not None:
-            h = hashes[-1]
-            if not (idx.get(h, 0) & STATE) and h not in self.inflight_state:
-                for xfers in spec.comp_xfers.values():
-                    for x in xfers:
-                        if x.name == PoolName.MAMBA and x.host_indices is not None:
-                            mamba_xfer = x
-        if with_state and mamba_xfer is None and self.mamba is not None:
-            self.st["state_noxfer"] += int(not (idx.get(hashes[-1], 0) & STATE))
-        if not miss and mamba_xfer is None:
+            for xfers in spec.comp_xfers.values():
+                for x in xfers:
+                    if x.name == PoolName.MAMBA and x.host_indices is not None:
+                        state = x
+            if state is None:
+                self.sst["state_noxfer"] += int(not (self.index.get(hashes[-1], 0) & STATE))
+        self.handed.add(nid)
+        self.cc.write_storage_dtier(
+            nid,
+            host,
+            hashes,
+            state,
+            self.kv_pool.dtier_gen[host[:: self.ps]],
+            self.mamba.dtier_gen[state.host_indices] if state is not None else None,
+            urgent,
+        )
+
+    # ---- backup thread: the tier ----
+
+    def run(self, operation) -> None:
+        """Every backup-thread wake: the scheduler's eviction logs and reads,
+        then this tier copy (None: a wake only), built, written and acked."""
+        self.drain()
+        if operation is None:
             return
+        t0 = time.perf_counter()
+        op = self._issue(operation)
+        self.st["copy_us"] += int((time.perf_counter() - t0) * 1e6)
+        if op is not None:
+            self.cc._dtier_backup(operation)
+            self._ack(operation, op)
+        self.handed.discard(operation.dtier_node)
+
+    def drain(self) -> None:
+        evicts, reads = self.evicts, self.reads
+        while evicts:
+            self._account(*evicts.popleft())
+        while reads:
+            self._mru(*reads.popleft())
+        dead = self.dead_at
+        if len(dead) > 65536:  # pruned in place: read_suspect holds this dict
+            horizon = time.monotonic() - 600
+            for h in [h for h, t in dead.items() if t < horizon]:
+                del dead[h]
+        if time.monotonic() - self.t_log >= self.log_s:
+            self.log()
+
+    def _account(self, driver, log) -> None:
+        """One host eviction call: a victim page the tier holds is saved and
+        moves to the tier's newest end; any other is lost. No copy is in flight
+        here (this thread runs them), so a torn one is already dropped."""
+        idx = self.index
+        st = self.st
+        tag = "m" if driver == ComponentType.MAMBA else "f"  # which pool's pressure evicted
+        lost0, lost_s0, call_tok = st["lost_tok"], st["lost_states"], 0
+        cand = self.cand_f | self.cand_m
+        for nid, tok, kind, hashes in log:
+            ef = nid in self.ef
+            if ef:
+                self.ef.discard(nid)
+            if kind != 2:
+                # Host leaf: its pages leave the host now. Saved = in the tier.
+                call_tok += tok
+                st["victim_tok"] += tok
+                if ef:
+                    st["victim_ef_tok"] += tok
+                held = 0
+                for h in hashes:
+                    if idx.get(h, 0) & KV:
+                        idx.move_to_end(h)  # evicted again: newest in the tier
+                        held += 1
+                saved = min(tok, held * self.ps)
+                st["saved_tok"] += saved
+                lost = tok - saved
+                st["lost_tok"] += lost
+                if lost:
+                    st["lost_cand_tok" if nid in cand else "lost_jump_tok"] += lost
+                    if nid not in cand and nid in self.dem:
+                        st["lost_jump_dem_tok"] += lost
+                    st["lost_ef_tok"] += lost if ef else 0
+                    st["lost_partial_tok"] += lost if held else 0
+            if kind != 0 and hashes:
+                st["victim_states"] += 1
+                h = hashes[-1]
+                if idx.get(h, 0) & STATE:
+                    idx.move_to_end(h)
+                    st["saved_states"] += 1
+                elif nid in self.deeper:
+                    st["states_deeper"] += 1
+                else:
+                    st["lost_states"] += 1
+                    st["lost_states_cand" if nid in cand else "lost_states_jump"] += 1
+                    st["lost_states_ef"] += int(ef)
+        st[f"evict_calls_{tag}"] += 1
+        st[f"victim_tok_{tag}"] += call_tok
+        st[f"lost_tok_{tag}"] += st["lost_tok"] - lost0
+        st[f"lost_states_{tag}"] += st["lost_states"] - lost_s0
+        st["max_call_tok"] = max(st["max_call_tok"], call_tok)
+        st["calls_over_w"] += int(call_tok > self.ahead_tokens)
+
+    def _mru(self, hashes, now) -> None:
+        idx = self.index
+        for h in hashes:
+            if h in idx:
+                idx.move_to_end(h)
+                self.read_at[h] = now
+        if len(self.read_at) > 1 << 20:
+            self.read_at = {h: t for h, t in self.read_at.items() if now - t < 60}
+
+    def _issue(self, operation) -> Optional[_Op]:
+        """Turn a handed node into its tier copy: the pages and state the tier
+        lacks, room made first (its removes run ahead of these puts)."""
+        hashes, host, ps = operation.hash_value, operation.host_indices, self.ps
+        if len(self.span) > 1 << 17:
+            self.span.clear()
+            self.deeper.clear()
+        self.span[operation.dtier_node] = (hashes[0], hashes[-1])
+        idx = self.index
+        miss = [i for i, h in enumerate(hashes) if not (idx.get(h, 0) & KV)]
+        mamba_xfer = operation.dtier_state_xfer
+        if mamba_xfer is not None and idx.get(hashes[-1], 0) & STATE:
+            mamba_xfer = None
+        if not miss and mamba_xfer is None:
+            return None
+        kv_gen, state_gen = operation.dtier_slot_gen
         kv_hashes = [hashes[i] for i in miss]
         if miss:
-            pages = host.reshape(-1, ps)[torch.tensor(miss, dtype=torch.int64)]
+            sel = torch.tensor(miss, dtype=torch.int64)
+            pages = host.reshape(-1, ps)[sel]
             host_idx = pages.reshape(-1)
-            kv_slots = pages[:, 0].clone()
-            kv_gen = self.kv_pool.dtier_gen[kv_slots].clone()
+            kv_slots = pages[:, 0]
+            kv_gen = kv_gen[sel]
         else:
             host_idx = torch.empty(0, dtype=torch.int64)
             kv_slots = kv_gen = None
@@ -451,11 +543,12 @@ class DTier:
         if not miss:
             side = [x for x in side if x.indices_from_pool != PoolName.KV]
         transfers = ([mamba_xfer] if mamba_xfer is not None else []) + side
-        state_hash = state_slots = state_gen = None
+        state_hash = state_slots = None
         if mamba_xfer is not None:
             state_hash = hashes[-1]
-            state_slots = mamba_xfer.host_indices.clone()
-            state_gen = self.mamba.dtier_gen[state_slots].clone()
+            state_slots = mamba_xfer.host_indices
+        else:
+            state_gen = None
         nbytes = len(kv_hashes) * self.kv_page_bytes + (
             self.state_bytes if state_hash is not None else 0
         )
@@ -474,30 +567,25 @@ class DTier:
                 mg[ss].clone() if ss is not None else None,
             )
 
-        op = self.cc.write_storage_dtier(
-            host_idx, kv_hashes, transfers or None, removes, gen_probe, urgent,
-            (kv_slots, state_slots),
-        )
-        self.st["issued_urgent_ops"] += int(urgent)
-        self.ops[op.id] = _Op(
-            kv_hashes, kv_slots, kv_gen, state_hash, state_slots, state_gen, removes,
-            time.perf_counter(), nbytes,
-        )
-        for h in kv_hashes:
-            infl[h] = op.id
+        operation.host_indices = host_idx
+        operation.hash_value = kv_hashes
+        operation.pool_transfers = transfers or None
+        operation.dtier_remove_keys = removes
+        operation.dtier_gen_probe = gen_probe
+        operation.dtier_wb_rows = (kv_slots, state_slots)
+        self.inflight_kv.update(kv_hashes)
         if state_hash is not None:
-            self.inflight_state[state_hash] = op.id
-        self.st["issued_ops"] += 1
-        self.st["issued_pages"] += len(kv_hashes)
-        self.st["issued_states"] += int(state_hash is not None)
+            self.inflight_state.add(state_hash)
+        st = self.st
+        st["issued_ops"] += 1
+        st["issued_urgent_ops"] += int(operation.dtier_urgent)
+        st["issued_pages"] += len(kv_hashes)
+        st["issued_states"] += int(state_hash is not None)
+        return _Op(kv_hashes, kv_gen, state_hash, state_gen, removes, nbytes)
 
-    # ---- scheduler thread: backup acks ----
-
-    def on_ack(self, operation) -> bool:
-        """Consume a tier copy's ack; False if it is not a tier op."""
-        op = self.ops.pop(operation.id, None)
-        if op is None:
-            return operation.dtier
+    def _ack(self, operation, op: _Op) -> None:
+        """Index what the copy wrote. A page whose slot was freed mid-copy is
+        marked dead before it leaves in flight (read_suspect checks both)."""
         t_ack = time.perf_counter()
         st, idx = self.st, self.index
         self.writing -= op.nbytes
@@ -544,21 +632,6 @@ class DTier:
             gen_ok = (done[0] == op.kv_gen).tolist() if done[0] is not None else [False] * n
             dead = []
             for h, put_ok, live in zip(op.kv_hashes, operation.dtier_kv_ok, gen_ok):
-                if self.inflight_kv.get(h) == operation.id:
-                    del self.inflight_kv[h]
-                if h in self.pend_kv:  # evicted while in flight
-                    self.pend_kv.discard(h)
-                    ef = h in self.pend_ef_h
-                    if ef:
-                        self.pend_ef_h.discard(h)
-                    if put_ok and live:
-                        st["saved_tok"] += self.ps
-                        st["saved_inflight_tok"] += self.ps
-                        st["saved_inflight_ef_tok"] += self.ps if ef else 0
-                    else:
-                        st["lost_tok"] += self.ps
-                        st["lost_inflight_tok"] += self.ps
-                        st["lost_inflight_ef_tok"] += self.ps if ef else 0
                 if put_ok and live:
                     flags = idx.get(h, 0)
                     if not flags & KV:
@@ -575,18 +648,12 @@ class DTier:
                     st["dropped_pages"] += 1  # host slot freed while copying
                 else:
                     st["failed_pages"] += 1
+                self.inflight_kv.discard(h)
             if dead:
                 self._drop(dead, [])
         if op.state_hash is not None:
             h = op.state_hash
-            if self.inflight_state.get(h) == operation.id:
-                del self.inflight_state[h]
             live = done[1] is not None and bool((done[1] == op.state_gen).all())
-            if h in self.pend_state:
-                self.pend_state.discard(h)
-                ok = operation.dtier_state_ok and live
-                st["saved_states" if ok else "lost_states"] += 1
-                st["saved_inflight_states" if ok else "lost_inflight_states"] += 1
             if operation.dtier_state_ok and live:
                 flags = idx.get(h, 0)
                 if not flags & STATE:
@@ -601,89 +668,52 @@ class DTier:
                 st["dropped_states"] += 1
             else:
                 st["failed_states"] += 1
+            self.inflight_state.discard(h)
         st["io_us"] += int(operation.dtier_io_s * 1e6)
         st["acked_ops"] += 1
         self._fit()
         st["ack_us"] += int((time.perf_counter() - t_ack) * 1e6)
-        return True
-
-    def read_suspect(self, operation) -> bool:
-        """Post-read check: a page or state the read may have met while a copy
-        of it was in flight, or torn since the prefetch began, voids the read
-        (the request recomputes). Content-addressed keys make the rest exact."""
-        t0 = operation.start_time
-        dead, ikv, ist = self.dead_at, self.inflight_kv, self.inflight_state
-        bad = any(h in ikv or h in ist or dead.get(h, 0.0) >= t0 for h in operation.hash_value)
-        if bad:
-            self.st["read_suspect"] += 1
-        if len(dead) > 65536:
-            horizon = time.monotonic() - 600
-            self.dead_at = {h: t for h, t in dead.items() if t >= horizon}
-        return bad
 
     def _fit(self) -> None:
         """Hold the slice: drop the oldest tier pages and remove their objects."""
-        idx = self.index
+        idx, kv_out, state_out = self.index, [], []
         while self.used + self.writing + self.held > self.cap and idx:
             h, flags = idx.popitem(last=False)
             if flags & KV:
                 self.used -= self.kv_page_bytes
                 self.st["tier_evicted_pages"] += 1
                 self.samp.discard(h)
+                kv_out.append(h)
             if flags & STATE:
                 self.used -= self.state_bytes
                 self.st["tier_evicted_states"] += 1
-            self._drop([h] if flags & KV else [], [h] if flags & STATE else [])
+                state_out.append(h)
+        if kv_out or state_out:
+            self._drop(kv_out, state_out)
 
     def _drop(self, kv_hashes, state_hashes) -> None:
         """Queue the removes of these tier objects; the next copy runs them
-        before its puts. Each key carries its share of the bytes."""
+        before its puts. Each key carries its page's share of the bytes."""
         info = self.rm_info
         for hs, nb, state in ((kv_hashes, self.kv_page_bytes, False), (state_hashes, self.state_bytes, True)):
-            for h in hs:
-                keys = self._keys([], [h]) if state else self._keys([h], [])
-                share = nb // max(1, len(keys))
-                for k in keys:
-                    info[k] = (share, h)
-                self.removes += keys
-
-    def on_read(self, hashes) -> None:
-        """A tier read is a use: its pages and state move to the newest end."""
-        idx, now = self.index, time.monotonic()
-        for h in hashes:
-            if h in idx:
-                idx.move_to_end(h)
-                self.read_at[h] = now
-        if len(self.read_at) > 1 << 20:
-            self.read_at = {h: t for h, t in self.read_at.items() if now - t < 60}
+            if not hs:
+                continue
+            keys = self._keys([], hs) if state else self._keys(hs, [])
+            m = len(keys) // len(hs)  # a page's keys are adjacent (dtier_object_keys)
+            for i, h in enumerate(hs):
+                for k in keys[i * m : (i + 1) * m]:
+                    info[k] = (nb // m, h)
+            self.removes += keys
 
     def _keys(self, kv_hashes, state_hashes) -> list:
         return self.cc.storage_backend.dtier_object_keys(
             kv_hashes, self.kv_side, state_hashes, [PoolName.MAMBA, *self.state_side]
         )
 
-    def reset(self) -> None:
-        """Flush: the host pool is cleared without frees and its copies dropped;
-        the tier (index + store) stays, as an L3 does."""
-        for op in self.ops.values():
-            self._drop(op.kv_hashes, [op.state_hash] if op.state_hash is not None else [])
-            self.removes += op.remove_keys  # their results are not seen
-        self.ops.clear()
-        self.writing = 0
-        self.inflight_kv.clear()
-        self.inflight_state.clear()
-        self.st["lost_tok"] += len(self.pend_kv) * self.ps
-        self.st["lost_states"] += len(self.pend_state)
-        self.pend_kv.clear()
-        self.pend_state.clear()
-        self.pend_ef_h.clear()
-        self.walked = False
-        self.since_full = self.since_state = 0
-        self.tc.set_dtier_evict_log(True)
-
     def log(self) -> None:
         self.t_log = time.monotonic()
-        st = self.st
+        st = Counter(self.st)
+        st.update({k: self.sst[k] for k in _SCHED_KEYS})
         vt = st["victim_tok"]
         logger.info(
             "DTIER used=%.2fGB writing=%.2fGB held=%.2fGB pages=%d inflight_ops=%d victim_tok=%d saved_tok=%d "
@@ -699,7 +729,7 @@ class DTier:
             self.writing / 1e9,
             self.held / 1e9,
             len(self.index),
-            len(self.ops),
+            self.cc.backup_queue.qsize() + len(self.cc.dtier_urgent),
             vt,
             st["saved_tok"],
             st["lost_tok"],
@@ -731,7 +761,7 @@ class DTier:
             st["read_suspect"],
             st["saved_inflight_tok"],
             st["saved_inflight_states"],
-            len(self.pend_kv) + len(self.pend_state),
+            len(self.evicts) + len(self.reads),
             ",".join(
                 f"{k}:{st[k]}"
                 for k in (
@@ -740,12 +770,9 @@ class DTier:
                     "max_call_tok", "calls_over_w", "skip_nohash", "skip_nospec",
                     "state_noxfer", "victim_ef_tok", "lost_ef_tok", "lost_jump_tok",
                     "lost_cand_tok", "lost_partial_tok", "lost_states_jump",
-                    "lost_states_cand", "lost_states_ef", "pend_ef", "pend_age_10ms",
-                    "pend_age_100ms", "pend_age_1s", "pend_age_gt1s", "pend_age_na",
-                    "order_changes", "issued_urgent_ops", "walk_rust_us", "wb_waits",
-                    "wb_wait_us", "wb_unsubmitted", "pend_ef_age_10ms", "pend_ef_age_100ms",
-                    "pend_ef_age_1s", "pend_ef_age_gt1s", "pend_ef_age_na",
-                    "lost_inflight_ef_tok", "saved_inflight_ef_tok", "lost_jump_dem_tok",
+                    "lost_states_cand", "lost_states_ef", "order_changes",
+                    "issued_urgent_ops", "walk_rust_us", "evict_us", "wb_waits",
+                    "wb_wait_us", "wb_unsubmitted", "lost_jump_dem_tok",
                     "copy_us", "ack_us", "removed_gone", "states_deeper",
                     "state_skip_deeper",
                 )

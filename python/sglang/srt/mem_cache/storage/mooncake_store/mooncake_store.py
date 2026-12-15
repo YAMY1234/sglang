@@ -1683,26 +1683,36 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         state_pools: List[PoolName],
     ) -> List[str]:
         """Every store object of the given tier pages: KV (+ the pools derived
-        from its indices) and Mamba states (+ theirs), as the writes name them."""
-        out: List[str] = []
+        from its indices) and Mamba states (+ theirs), as the writes name them.
+        Page by page (KV pages first): a page's keys are adjacent."""
+        kv_parts: List[List[str]] = []
         if kv_hashes:
             tagged = self._tag_keys(kv_hashes)
             if self.mem_pool_host.kv_buffer is not None:
                 if self.is_mla_backend:
-                    out += [f"{k}_{self.mla_suffix}_k" for k in tagged]
+                    kv_parts.append([f"{k}_{self.mla_suffix}_k" for k in tagged])
                 else:
-                    for k in tagged:
-                        out += [f"{k}_{self.mha_suffix}_k", f"{k}_{self.mha_suffix}_v"]
+                    sfx = self.mha_suffix
+                    kv_parts.append(
+                        [x for k in tagged for x in (f"{k}_{sfx}_k", f"{k}_{sfx}_v")]
+                    )
             for name in kv_pools:
                 keys, _ = self._get_hybrid_page_component_keys(
                     kv_hashes, PoolTransfer(name=name, keys=kv_hashes)
                 )
-                out += self._tag_keys(keys)
+                kv_parts.append(self._tag_keys(keys))
+        state_parts: List[List[str]] = []
         for name in state_pools if state_hashes else ():
             keys, _ = self._get_hybrid_page_component_keys(
                 state_hashes, PoolTransfer(name=name, keys=state_hashes)
             )
-            out += self._tag_keys(keys)
+            state_parts.append(self._tag_keys(keys))
+        out: List[str] = []
+        for hashes, parts in ((kv_hashes, kv_parts), (state_hashes, state_parts)):
+            mult = [len(p) // len(hashes) for p in parts]
+            for i in range(len(hashes) if parts else 0):
+                for p, m in zip(parts, mult):
+                    out += p[i * m : (i + 1) * m]
         return out
 
     def dtier_remove(self, key_strs: List[str]) -> List[int]:
