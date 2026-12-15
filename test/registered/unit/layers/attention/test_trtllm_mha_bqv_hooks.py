@@ -306,7 +306,7 @@ class TestXkExtendHook(CustomTestCase):
                 self.assertIsNone(o)
                 backend._xk.xk_extend_attn.assert_not_called()
         backend = _extend_backend()
-        backend._xk.unsupported.return_value = "2 KV heads per rank"
+        backend._xk.unsupported.return_value = "kv layout"
         self.assertIsNone(
             backend._run_xk_extend(
                 q, k, v, page_table, _layer(), _extend_batch(), 1.0, 1.0, None
@@ -325,15 +325,25 @@ class TestXkInit(CustomTestCase):
             _init_env(module="extend_attention") as fake,
         ):
             self.assertIs(_init_backend()._init_xk_extend(_runner()), fake)
-            fake.compile_extend.assert_called_once_with()
+            fake.compile_extend.assert_called_once_with(1)
             self.assertIsNone(_init_backend(draft=True)._init_xk_extend(_runner()))
+
+    def test_on_with_two_kv_heads_per_rank(self):
+        with (
+            envs.SGLANG_OPT_XK_EXTEND.override(True),
+            _init_env(module="extend_attention") as fake,
+        ):
+            runner = _runner(q_heads=128, kv_heads=16)
+            self.assertIs(_init_backend()._init_xk_extend(runner), fake)
+            fake.compile_extend.assert_called_once_with(2)
 
     def test_ignored_where_it_cannot_apply(self):
         cases = {
             "sm90": (dict(), dict(cc=(9, 0)), _runner()),
             "bf16 kv": (dict(kv=BF16), dict(), _runner()),
             "separate_kv": (dict(transform="separate_kv"), dict(), _runner()),
-            "2 kv heads": (dict(), dict(), _runner(q_heads=128, kv_heads=16)),
+            "4 kv heads": (dict(), dict(), _runner(q_heads=256, kv_heads=32)),
+            "4 q heads per kv head": (dict(), dict(), _runner(q_heads=64, kv_heads=16)),
         }
         for name, (backend_kw, env_kw, runner) in cases.items():
             with (

@@ -1798,8 +1798,8 @@ class Envs:
     # chunks (128 rows) per work item, k_only semantics (Q BF16 end to end, K widened
     # exactly to BF16 for QK^T kind::f16, P E4M3 x V E4M3 kind::f8f6f4, FP32 softmax,
     # accumulation, partials and merge). Target runner, SM100/103/107, 64-token pages,
-    # 128-dim heads, 8 q heads / 1 KV head per rank, batches with >= 256 new tokens;
-    # anything else runs as before.
+    # 128-dim heads, 8 q heads per KV head and 1-2 KV heads per rank, batches with >= 256
+    # new tokens; anything else runs as before.
     SGLANG_OPT_XK_EXTEND = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")

@@ -9,6 +9,8 @@
 - The k_only V-swizzle fix's kernelParams.h patch text (CPU), its self-test (sm_10x).
 - GPU (skipped without CUDA): gather_dequant_fp8_pages is exact and its table
   addresses the scratch pages.
+- GPU (sm_10x with the CuTe DSL): the xk EXTEND kernel (SGLANG_OPT_XK_EXTEND) with 2 KV
+  heads per rank matches an FP32 causal reference within its E4M3-P error.
 
     python -m pytest test/registered/unit/layers/attention/test_trtllm_mha_bf16_q.py -v
 """
@@ -219,6 +221,57 @@ class TestGatherDequant(CustomTestCase):
             self.assertTrue(
                 torch.equal(srcv, vd[nt[b][pos // page].long(), :, pos % page])
             )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    "bqv / xk kernels: sm_10x only",
+)
+class TestXkExtendTwoKvHeadsGpu(CustomTestCase):
+    def test_against_fp32_reference(self):
+        try:
+            from sglang.srt.layers.attention.bf16q_fp8kv_verify import (
+                extend_attention as xa,
+            )
+        except Exception as e:  # noqa: BLE001
+            raise unittest.SkipTest(repr(e))
+        kv_heads, q_heads, page, dim = 2, 16, 64, 128
+        prefix, new = [300, 0, 2000], [200, 7, 300]  # ragged tails, a pad-row request
+        g = torch.Generator(device="cuda").manual_seed(0)
+        pages = 120
+        k = torch.randn(pages, kv_heads, page, dim, device="cuda", generator=g).to(FP8)
+        v = torch.randn(pages, kv_heads, page, dim, device="cuda", generator=g).to(FP8)
+        table = (
+            torch.randperm(pages, device="cuda", generator=g)
+            .view(3, 40)
+            .to(torch.int32)
+        )
+        tokens = sum(new)
+        q = torch.randn(tokens, q_heads * dim, device="cuda", generator=g).to(BF16)
+        out = torch.empty_like(q)
+        k4, v4 = xa.VA.paged_view(k, kv_heads), xa.VA.paged_view(v, kv_heads)
+        self.assertIsNone(xa.unsupported(k4, v4, q_heads))
+        plan = xa.build_plan(prefix, new, table, q.device)
+        scale = dim**-0.5
+        xa.xk_extend_attn(q, k4, v4, plan, out, scale, 1.0, 1.0)
+        errs, row0 = [], 0
+        for b, (p, n) in enumerate(zip(prefix, new)):
+            pos = torch.arange(p + n, device="cuda")
+            kb = k[table[b][pos // page].long(), :, pos % page].float()  # [L, kvh, D]
+            vb = v[table[b][pos // page].long(), :, pos % page].float()
+            qb = q[row0 : row0 + n].float().view(n, kv_heads, q_heads // kv_heads, dim)
+            s = torch.einsum("tkhd,lkd->tkhl", qb, kb) * scale
+            causal = pos[None, :] <= (p + torch.arange(n, device="cuda"))[:, None]
+            s = s.masked_fill(~causal[:, None, None, :], float("-inf"))
+            ref = torch.einsum("tkhl,lkd->tkhd", torch.softmax(s, -1), vb)
+            got = out[row0 : row0 + n].float().view_as(ref)
+            errs.append((got - ref).abs().flatten())
+            row0 += n
+        err = torch.cat(errs)
+        # E4M3 P (3 mantissa bits): GB300 measured max 0.006-0.03 / mean 2e-4 to 2e-3 on
+        # unit-variance inputs; a wrong KV-head or causal mapping is off by ~0.1-1.
+        self.assertLess(float(err.mean()), 4e-3)
+        self.assertLess(float(err.max()), 6e-2)
 
 
 if __name__ == "__main__":

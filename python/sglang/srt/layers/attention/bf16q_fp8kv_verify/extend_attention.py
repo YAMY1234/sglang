@@ -4,9 +4,9 @@
 """BF16-Q x FP8-KV EXTEND (prefill) attention for the global layers, k_only semantics.
 
 An EXTEND of n new tokens over a cached prefix of P tokens is served as ceil(n / 16) query chunks
-of 16 tokens. Chunk j is one work item of the bqv verify kernel (verify_attention.py) in
-its extend mode: its 128 query rows (16 tokens x 8 q heads of one KV head) fill one M = 128 MMA
-tile, and its key range is the request's first P + 16 j + 16 keys with the verify kernel's causal
+of 16 tokens. Chunk j is one work item per KV head (1 or 2 per rank) of the bqv verify kernel
+(verify_attention.py) in its extend mode: its 128 query rows (16 tokens x 8 q heads of one KV
+head) fill one M = 128 MMA tile, and its key range is the request's first P + 16 j + 16 keys with the verify kernel's causal
 mask over the last 16 (token t of the chunk sees keys < P + 16 j + t + 1), which is exactly the
 EXTEND's causal mask. The last chunk of a request is aligned to its end (tokens n - 16 .. n - 1,
 overlapping the previous chunk; only its new rows are kept); a request with n < 16 gets leading pad
@@ -31,7 +31,6 @@ import torch
 from . import verify_attention as VA
 
 CHUNK = VA.MAX_QT_EXTEND  # query tokens per work item (128 rows)
-MAX_ITEMS_PER_LAUNCH = VA.MAX_ITEMS  # one KV head per rank: items == chunks
 
 
 @dataclass
@@ -115,19 +114,14 @@ def build_plan(
 
 def unsupported(k4: torch.Tensor, v4: torch.Tensor, q_heads: int) -> Optional[str]:
     """None if the extend kernel takes this layer (k4 / v4 from VA.paged_view())."""
-    why = VA.unsupported(k4, v4, 1, q_heads, 1)
-    if why:
-        return why
-    if k4.shape[2] != 1:
-        return f"{k4.shape[2]} KV heads per rank (extend mode serves 1)"
-    return None
+    return VA.unsupported(k4, v4, 1, q_heads, 1)
 
 
-def compile_extend(num_ctas: Optional[int] = None):
+def compile_extend(kv_heads: int = 1, num_ctas: Optional[int] = None):
     """Compile ahead of use (not under CUDA graph capture)."""
     device = torch.cuda.current_device()
     num_ctas = num_ctas or VA._sm_count(device)
-    return VA._compile(CHUNK, 1, True, num_ctas, device, True, True)
+    return VA._compile(CHUNK, kv_heads, True, num_ctas, device, True, True)
 
 
 def xk_extend_attn(
@@ -141,11 +135,12 @@ def xk_extend_attn(
     v_scale: float,
     num_ctas: Optional[int] = None,
 ) -> torch.Tensor:
-    """q, out: [tokens, 8 * 128] BF16 (one KV head per rank); k4, v4: VA.paged_view() of the FP8
-    K / V caches. Runs after the K/V of the new tokens are stored (no PDL on the main kernel)."""
+    """q, out: [tokens, kv_heads * 8 * 128] BF16; k4, v4: VA.paged_view() of the FP8 K / V
+    caches. Runs after the K/V of the new tokens are stored (no PDL on the main kernel)."""
     device = q.device.index
     num_ctas = num_ctas or VA._sm_count(device)
-    kernel = VA._compile(CHUNK, 1, True, num_ctas, device, True, True)
+    kv_heads = k4.shape[2]
+    kernel = VA._compile(CHUNK, kv_heads, True, num_ctas, device, True, True)
     ws = VA._workspace_extend(device, num_ctas)
     es = k4.element_size()
     st = [x * es // 16 for x in k4.stride()]  # page, slot, head (16 B units)
@@ -156,8 +151,10 @@ def xk_extend_attn(
         q_c = q.index_select(0, plan.q_src)
         o_c = torch.empty_like(q_c)
     scale_log2 = scale * k_scale * VA.LOG2E
-    for c0 in range(0, plan.chunks, MAX_ITEMS_PER_LAUNCH):
-        c1 = min(plan.chunks, c0 + MAX_ITEMS_PER_LAUNCH)
+    # A launch takes at most MAX_ITEMS work items: chunks x KV heads.
+    chunks_per_launch = VA.MAX_ITEMS // kv_heads
+    for c0 in range(0, plan.chunks, chunks_per_launch):
+        c1 = min(plan.chunks, c0 + chunks_per_launch)
         r0, r1 = c0 * CHUNK, c1 * CHUNK
         kernel(
             q_c[r0:r1],

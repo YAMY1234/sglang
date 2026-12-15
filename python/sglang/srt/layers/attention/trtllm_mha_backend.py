@@ -1169,20 +1169,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             why = "attention query is not BF16"
         elif not self._bf16q_fp8kv_k_only():
             why = "SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM is not k_only (the kernel's P is E4M3)"
-        elif self.page_size != 64 or config.head_dim != 128 or kv_heads != 1:
+        elif self.page_size != 64 or config.head_dim != 128 or kv_heads not in (1, 2):
             why = f"page {self.page_size}, head dim {config.head_dim}, {kv_heads} KV heads"
-        elif config.num_attention_heads // attn_tp_size != 8:
+        elif config.num_attention_heads // attn_tp_size != 8 * kv_heads:
             why = "the kernel needs 8 q heads per KV head"
         if why is not None:
             logger.warning("SGLANG_OPT_XK_EXTEND ignored: %s.", why)
             return None
         from sglang.srt.layers.attention.bf16q_fp8kv_verify import extend_attention
 
-        extend_attention.compile_extend()
+        extend_attention.compile_extend(kv_heads)
         logger.info(
             "SGLANG_OPT_XK_EXTEND: global-layer EXTEND on the xk BF16-Q x FP8-KV kernel "
-            "(k_only: P E4M3 x V E4M3, 16-token chunks, >= %d new tokens per batch).",
+            "(k_only: P E4M3 x V E4M3, 16-token chunks, >= %d new tokens per batch, "
+            "%d KV heads per rank).",
             _XK_EXTEND_MIN_TOKENS,
+            kv_heads,
         )
         return extend_attention
 
