@@ -283,6 +283,7 @@ class MooncakeBaseStore:
     def __init__(self):
         self.store = None
         self.config = None
+        self.device_name = None
 
     def _import_mooncake_store(self):
         try:
@@ -343,6 +344,33 @@ class MooncakeBaseStore:
 
         return config
 
+    @staticmethod
+    def _numa_local_nics(device_name: str) -> str:
+        """Keep the listed NICs on this worker's GPU NUMA node: every NIC registers the whole host pool."""
+        if not device_name or not torch.cuda.is_available():
+            return device_name
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+
+        def numa(path: str) -> int:
+            try:
+                with open(path) as f:
+                    return int(f.read())
+            except (OSError, ValueError):
+                return -1
+
+        gpu_node = numa(f"/sys/bus/pci/devices/{bdf}/numa_node")
+        nics = [n.strip() for n in device_name.split(",") if n.strip()]
+        local = [
+            n for n in nics
+            if numa(f"/sys/class/infiniband/{n}/device/numa_node") == gpu_node
+        ]
+        logger.info(
+            f"MOONCAKE_LOCAL_NICS gpu={bdf} numa={gpu_node} listed={len(nics)} "
+            f"local={','.join(local) or 'none (keeping all)'}"
+        )
+        return ",".join(local) if gpu_node >= 0 and local else device_name
+
     def register_buffer(self, tensor: torch.Tensor):
         if self.store is None:
             raise RuntimeError("Mooncake store is not initialized.")
@@ -351,12 +379,23 @@ class MooncakeBaseStore:
         if size == 0:
             # conv-only models have a 0-element ssm state; nothing to register
             return
-        ret_code = self.store.register_buffer(ptr, size)
-        if ret_code != 0:
-            logger.error(f"Failed to register buffer, error code: {ret_code}")
-            raise RuntimeError(
-                f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
+        # ibv_reg_mr can fail transiently (ENOMEM); Mooncake's own store service retries its mount the same way.
+        # errno and NIC of each failure are in the rdma_context/rdma_transport lines logged just before.
+        for attempt in range(1, 4):
+            ret_code = self.store.register_buffer(ptr, size)
+            if ret_code == 0:
+                if attempt > 1:
+                    logger.warning(f"MOONCAKE_REG_RETRY ok ptr={ptr:#x} size={size} attempt={attempt}")
+                return
+            logger.error(
+                f"MOONCAKE_REG_RETRY fail ptr={ptr:#x} size={size} attempt={attempt}/3 "
+                f"ret={ret_code} nics={self.device_name}"
             )
+            if attempt < 3:
+                time.sleep(2)
+        raise RuntimeError(
+            f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
+        )
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
@@ -495,6 +534,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         f"Failed to parse device_name as JSON: {device_name}"
                     )
                     device_name = ""
+            device_name = self._numa_local_nics(device_name)
+            self.device_name = device_name
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
