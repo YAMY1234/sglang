@@ -32,6 +32,9 @@ ENV = "SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM"
 ENABLED = get_bool_env_var(ENV, "false")
 # Decode / verify calls stay on trtllm-gen.
 MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
+# Calls with at least this many rows run GEMM1 2-CTA on the tile-128 sort (pair units, rubin_fc1_pair_units);
+# 0 = off. GEMM2 and the sort are unchanged; GEMM1's output is bit-identical to the 1-CTA kernel's.
+FC1_UNITS_MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_FC1_UNITS_MIN_ROWS", 0)
 
 
 class TrtllmLayoutPrefillWeights(NamedTuple):
@@ -383,18 +386,33 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
     )
     if interleave:
         k39_die_local.deinterleave_(tile_to_expert)
-    inter, inter_sf = fc1(
-        a=x_fp4,
-        a_scale=x_sf,
-        weights=weights,
-        tile_idx_to_expert_idx=tile_to_expert,
-        tile_idx_to_mn_limit=tile_to_limit,
-        permuted_idx_to_expanded_idx=permuted_to_expanded,
-        num_non_exiting_tiles=num_tiles,
-        top_k=top_k,
-        enable_pdl=pdl,
-        **tactic,
-    )
+    if FC1_UNITS_MIN_ROWS and m >= FC1_UNITS_MIN_ROWS:
+        from sglang.kernels.ops.moe.rubin_fc1_pair_units import fc1_units
+
+        inter, inter_sf = fc1_units(
+            a=x_fp4,
+            a_scale=x_sf,
+            weights=weights,
+            tile_idx_to_expert_idx=tile_to_expert,
+            tile_idx_to_mn_limit=tile_to_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            num_non_exiting_tiles=num_tiles,
+            top_k=top_k,
+            enable_pdl=pdl,
+        )
+    else:
+        inter, inter_sf = fc1(
+            a=x_fp4,
+            a_scale=x_sf,
+            weights=weights,
+            tile_idx_to_expert_idx=tile_to_expert,
+            tile_idx_to_mn_limit=tile_to_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            num_non_exiting_tiles=num_tiles,
+            top_k=top_k,
+            enable_pdl=pdl,
+            **tactic,
+        )
     fc2(
         a=inter,
         a_scale=inter_sf,
