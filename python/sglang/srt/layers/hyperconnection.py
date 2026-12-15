@@ -77,6 +77,11 @@ _HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
 _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"
 _HC_INJECT_NORM = os.environ.get("SGLANG_Q38_HC_INJECT_NORM", "0") == "1"
 _HC_INJECT_NORM_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS", "129"))  # above the macro / side-stream gate rows
+# SGLANG_Q38_HC_INJECT_NORM_ROWS="lo:hi[,lo:hi]": the inject-norm read only at these rows (TP1: "16:256,321:384" keeps
+# K37 at 257..320, where it beats hc_mix_wide_gate). Empty (default): every row from SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS.
+_HC_INJECT_NORM_ROWS = tuple(
+    tuple(int(v) for v in r.split(":")) for r in os.environ.get("SGLANG_Q38_HC_INJECT_NORM_ROWS", "").split(",") if r
+)
 # L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
 _L42_TC = os.environ.get("SGLANG_Q38_HC_TC_FIRST", "0") == "1"
 _SHARED_EXPERT_FOLD = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FOLD", "0") == "1"
@@ -1135,6 +1140,10 @@ class GatedResidual(HyperConnectionBase):
             and partials is None
             and self._jit_mix_ok
             and _HC_INJECT_NORM_MIN_ROWS <= hyper_input_normed.shape[0] <= self._splitk_mix_wide_max_rows
+            and (
+                not _HC_INJECT_NORM_ROWS
+                or any(lo <= hyper_input_normed.shape[0] <= hi for lo, hi in _HC_INJECT_NORM_ROWS)
+            )
             and hyper_input_normed.dtype == torch.bfloat16
             and hyper_input_normed.is_contiguous()
             and "block_inject_weight" in self._modules
