@@ -147,6 +147,9 @@ class DTier:
         self.held_keys: set = set()
         self.read_at: dict[str, float] = {}  # hash -> last tier read (diagnostic)
         self.deeper: set = set()  # node ids whose state a deeper node carries (3a)
+        # Diagnostic: tier pages whose hash ends in "00" (1/256, the same content
+        # on every P), logged each period to measure content held by several Ps.
+        self.samp: set = set()
         self.walked = False
         self.t_walk = 0.0
         self.since_full = 0
@@ -560,6 +563,8 @@ class DTier:
                     flags = idx.get(h, 0)
                     if not flags & KV:
                         self.used += self.kv_page_bytes
+                        if h.endswith("00"):
+                            self.samp.add(h)
                     idx[h] = flags | KV
                     idx.move_to_end(h)
                     st["written_pages"] += 1
@@ -624,6 +629,7 @@ class DTier:
             if flags & KV:
                 self.used -= self.kv_page_bytes
                 self.st["tier_evicted_pages"] += 1
+                self.samp.discard(h)
             if flags & STATE:
                 self.used -= self.state_bytes
                 self.st["tier_evicted_states"] += 1
@@ -746,3 +752,4 @@ class DTier:
             )
             + "".join(f",{k}:{v}" for k, v in sorted(st.items()) if k.startswith("remove_rc")),
         )
+        logger.info("DTIER_SAMP n=%d %s", len(self.samp), ",".join(h[:16] for h in self.samp))
