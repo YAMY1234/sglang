@@ -730,11 +730,22 @@ _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
 # applies RoPE (sliding-window layers), quantizes Q to FP8 and stores K/V into the
 # cache (replaces the norm, RoPE and fused FP8 store launches; bit-identical).
 _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
+# EXTEND passes with an FP8 KV cache on trtllm_mha: the same norm, RoPE, FP8 Q quant
+# and K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
+# program; power-of-two q and KV heads a rank). Bit-identical.
+_PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
+if _PREFILL_QK_ROPE_KV not in (0, 5):
+    raise ValueError(
+        f"SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV={_PREFILL_QK_ROPE_KV}: expected 0 or 5"
+    )
+_PREFILL_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS.get())
 
 
 class ErgoAttention(nn.Module):
     """QK-normed attention: local layers are windowed with RoPE, every
     `global_attention_every_n_layers`-th layer is full-causal without positions."""
+
+    _prefill_qk_rope_kv_logged = False
 
     def __init__(self, config: ErgoConfig, *, layer_id: int, prefix: str) -> None:
         super().__init__()
@@ -802,6 +813,23 @@ class ErgoAttention(nn.Module):
         qkv, _ = self.wqkv(hidden_states)
         q_size = self.wqkv.q_proj_shard_size
         kv_size = self.wqkv.kv_proj_shard_size
+        if (
+            _PREFILL_QK_ROPE_KV
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            # A breakable prefill graph runs attention (and its K/V store of the
+            # real rows) eagerly between captured segments; the fused store would
+            # run in the captured segment over the bucket's padded rows.
+            and not is_in_breakable_cuda_graph()
+        ):
+            q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
+            if q is not None:
+                attention_output = self.attn(
+                    q, None, None, forward_batch, save_kv_cache=False
+                )
+                if seq_shard is not None:
+                    return seq_shard.row_parallel(self.wo, attention_output)
+                output, _ = self.wo(attention_output)
+                return output
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
@@ -833,14 +861,13 @@ class ErgoAttention(nn.Module):
         output, _ = self.wo(attention_output)
         return output
 
-    def _norm_rope_store_kv(
-        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
-    ) -> Optional[torch.Tensor]:
-        """Q (FP8 for trtllm-gen) normed and rotated, with K/V already in the
-        cache; None when the backend would not store them on its fused FP8 path."""
+    def _fused_kv_write_target(self, forward_batch: ForwardBatch, extend: bool = False):
+        """The backend's fused K/V store target for this layer, or None when it has
+        none for this pass or the layer's RoPE is not the fused kernels' (GPT-J
+        pairs, full-width rotation, fp32 table, as
+        apply_rope_with_cos_sin_cache_inplace). `extend`: for an EXTEND pass
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         rope = self.rotary_emb
-        # The kernel's RoPE is apply_rope_with_cos_sin_cache_inplace's (GPT-J pairs,
-        # full-width rotation, fp32 table).
         if rope is not None and not (
             type(rope) is RotaryEmbedding
             and not rope.is_neox_style
@@ -853,11 +880,81 @@ class ErgoAttention(nn.Module):
         fused_kv_write_target = getattr(
             get_attn_backend(), "fused_kv_write_target", None
         )
-        target = (
-            fused_kv_write_target(self.attn, forward_batch)
-            if fused_kv_write_target is not None
-            else None
+        if fused_kv_write_target is None:
+            return None
+        if extend:
+            return fused_kv_write_target(self.attn, forward_batch, extend=True)
+        return fused_kv_write_target(self.attn, forward_batch)
+
+    def _prefill_norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """`_norm_rope_store_kv` for an EXTEND pass as one token-major launch
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): Q (FP8 for trtllm-gen) with K/V
+        already in the cache, or None when the backend would not take its fused
+        FP8 store path."""
+        target = self._fused_kv_write_target(forward_batch, extend=True)
+        qs = self.wqkv.q_proj_shard_size
+        kvs = self.wqkv.kv_proj_shard_size
+        rope = self.rotary_emb
+        if (
+            target is None
+            or qkv.dtype != torch.bfloat16
+            or self.head_dim != 128
+            or kvs % self.head_dim
+            or (kvs // self.head_dim) & (kvs // self.head_dim - 1)
+            or (qs // self.head_dim) & (qs // self.head_dim - 1)
+            or target.cache_loc.shape != (qkv.shape[0],)
+            or (
+                rope is not None
+                and not (
+                    positions.shape == (qkv.shape[0],) and positions.stride(0) == 1
+                )
+            )
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+            fused_qk_rope_kv_rows,
         )
+
+        if not ErgoAttention._prefill_qk_rope_kv_logged:
+            # Once per process: the P log shows the fused extend path was taken.
+            ErgoAttention._prefill_qk_rope_kv_logged = True
+            logger.info(
+                "Ergo prefill q/k norm + RoPE + K/V store: one token-major launch "
+                "(SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5), %d q / %d kv heads, %d rows, "
+                "FP8 Q %s",
+                qs // self.head_dim,
+                kvs // self.head_dim,
+                _PREFILL_QK_ROPE_KV_ROWS,
+                target.quantize_q,
+            )
+        return fused_qk_rope_kv_rows(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.q_norm.eps,
+            q_size=qs,
+            k_size=kvs,
+            head_dim=self.head_dim,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc.contiguous(),
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+            rows=_PREFILL_QK_ROPE_KV_ROWS,
+            quantize_q=target.quantize_q,
+        )
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Q (FP8 for trtllm-gen) normed and rotated, with K/V already in the
+        cache; None when the backend would not store them on its fused FP8 path."""
+        rope = self.rotary_emb
+        target = self._fused_kv_write_target(forward_batch)
         if target is None:
             return None
         return fused_qk_rmsnorm_rope_kv_from_qkv(

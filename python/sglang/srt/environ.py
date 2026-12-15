@@ -649,6 +649,14 @@ class Envs:
     # K/V cache store in one launch (norm, RoPE and the fused FP8 store otherwise).
     # Bit-identical to the unfused path.
     SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
+    # Ergo EXTEND passes with an FP8 KV cache on trtllm_mha: the q/k RMSNorm, RoPE
+    # (sliding-window layers), the FP8 Q quant and the K/V cache store in one
+    # token-major launch instead of the norm, RoPE and fused FP8 store launches. 5 (the
+    # only build): tiles of tokens with the replaced norm's sum tree written out,
+    # bit-identical; 0 off.
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
+    # Tokens per program of that launch (1 is best on GB300 TP4).
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(1)
     # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
     # FlashInfer's cluster softmax and the top-p renorm on FlashInfer's one-launch cluster
     # kernel, falling back to deterministic AIR top-p where unsupported. Not bitwise:
@@ -2840,6 +2848,13 @@ class Envs:
     # rows = the largest extend pass) that wo and the down projections write
     # into; NCCL when the attention TP group has no multicast workspace.
     SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # Under SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM: the reduce-scatter reads every rank's
+    # partial rows with plain loads and sums them in NCCL's ring order, owner last,
+    # rounding to BF16 after every hop: bit-identical to the BF16 NCCL ring
+    # reduce-scatter of the NCCL path, where multimem.ld_reduce (FP32 accumulation)
+    # is 1-2 BF16 ulps off on ~40 % of the outputs. Checked against the group's NCCL
+    # reduce-scatter at plane creation.
+    SGLANG_ERGO_SP_EXACT_PULL_RS = EnvBool(False)
     # With --enable-shared-experts-attn-tp and one of the sequence-parallel knobs
     # above: every rank also keeps the whole shared expert (2 x hidden x shared
     # intermediate BF16 per MoE layer, 256 MB on Ergo) and runs it on its own

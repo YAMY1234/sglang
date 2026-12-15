@@ -1403,15 +1403,28 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
     def fused_kv_write_target(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        extend: bool = False,
     ) -> Optional[FusedKVWriteTarget]:
         """Where and how decode / target verify would store ``layer``'s K/V on the
         one-launch FP8 path (``_fused_fp8_qkv_kv_cache``), for a producer that fuses
         that store into its own kernel and then calls the layer with
         ``save_kv_cache=False`` and the Q it returns (FP8 when ``quantize_q``).
-        None when the forward would not take that path."""
+        None when the forward would not take that path. With ``extend``, a plain
+        EXTEND pass on the trtllm-gen context kernel instead
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if extend:
+            if (
+                mode != ForwardMode.EXTEND
+                or self.use_fmha_v2
+                or self._forward_extend_uses_native_fp4(forward_batch)
+            ):
+                return None
+        elif not (mode.is_decode() or mode.is_target_verify()):
             return None
         if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
             return None
