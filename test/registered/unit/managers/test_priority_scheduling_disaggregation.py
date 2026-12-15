@@ -991,6 +991,87 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         self.assertEqual(mgr.failure_records, {})
 
 
+class TestBootstrapServerServesRebootstrap(unittest.TestCase):
+    """A decode's rebootstrap /generate reaches the prefill through its bootstrap
+    server, also when no HTTP API serves the registered prefill port (an engine
+    behind another frontend)."""
+
+    def _server(self):
+        from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
+
+        with patch.object(CommonKVBootstrapServer, "run"):
+            server = CommonKVBootstrapServer("127.0.0.1", 7200)
+        server.attn_tp_size = server.attn_cp_size = server.pp_size = 1
+        server.dp_size = server.page_size = server._registered_count = 1
+        server.prefill_http_port = 30000
+        return server
+
+    def _route(self, server):
+        import asyncio
+
+        query = dict.fromkeys(
+            ("prefill_dp_rank", "prefill_cp_rank", "target_tp_rank", "target_pp_rank"),
+            "-1",
+        )
+        response = asyncio.run(server._handle_route_get(SimpleNamespace(query=query)))
+        return json.loads(response.text)["prefill_http_port"]
+
+    def _generate(self, server, payload):
+        import asyncio
+
+        request = SimpleNamespace(json=lambda: asyncio.sleep(0, result=payload))
+        return asyncio.run(server._handle_generate(request))
+
+    def _engine(self, fail=False):
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
+        seen = []
+
+        async def generate_request(obj):
+            seen.append((obj, threading.current_thread()))
+            if fail:
+                raise ValueError("aborted")
+            yield {"meta_info": {}}
+
+        return SimpleNamespace(event_loop=loop, generate_request=generate_request), seen, thread
+
+    def test_without_an_engine_it_keeps_the_registered_port_and_refuses(self):
+        server = self._server()
+        self.assertEqual(self._route(server), 30000)
+        self.assertEqual(self._generate(server, {"rid": "r-hp"}).status, 503)
+
+    def test_with_an_engine_it_names_itself_and_runs_generate_on_the_engine_loop(self):
+        server = self._server()
+        server.tokenizer_manager, seen, thread = self._engine()
+        self.assertEqual(self._route(server), 7200)
+        payload = {
+            "input_ids": [1, 2, 3],
+            "sampling_params": {"max_new_tokens": 1},
+            "rid": "r-hp",
+            "bootstrap_room": 9,
+            "disagg_keep_hit_prefix": True,
+        }
+        self.assertEqual(self._generate(server, payload).status, 200)
+        ((obj, ran_on),) = seen
+        self.assertIs(ran_on, thread)
+        self.assertEqual(
+            (obj.rid, obj.bootstrap_room, obj.disagg_keep_hit_prefix),
+            ("r-hp", 9, True),
+        )
+
+    def test_a_failed_generate_answers_500(self):
+        server = self._server()
+        server.tokenizer_manager, _, _ = self._engine(fail=True)
+        response = self._generate(server, {"input_ids": [1], "rid": "r-hp"})
+        self.assertEqual(response.status, 500)
+        self.assertIn("aborted", response.text)
+
+
 class TestDecodePrebuilt(unittest.TestCase):
     def setUp(self):
         # The code under test reads its config from the bags.

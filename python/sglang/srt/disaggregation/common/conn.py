@@ -3693,6 +3693,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.enable_kv_cache_sharding: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
+        # Set by the prefill's TokenizerManager: this server then serves a
+        # decode's PD rebootstrap /generate itself, so it reaches the prefill
+        # whatever frontend serves (or does not serve) the HTTP API.
+        self.tokenizer_manager = None
         self.decode_allocation_policy = "early"
         self.prefill_port_table: Dict[
             int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
@@ -3731,9 +3735,31 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_post("/register_dp_rank", self._handle_register_dp_rank)
         self.app.router.add_post("/query_dp_ranks", self._handle_query_dp_ranks)
         self.app.router.add_get("/health", self._handle_health_check)
+        self.app.router.add_post("/generate", self._handle_generate)
 
     async def _handle_health_check(self, request):
         return web.Response(text="OK", status=200)
+
+    async def _handle_generate(self, request: web.Request):
+        """A decode's PD rebootstrap (``submit_prefill_recompute``), run on the
+        TokenizerManager's loop as the HTTP API's /generate runs it."""
+        tm = self.tokenizer_manager
+        if tm is None or tm.event_loop is None:
+            return web.Response(text="No prefill engine serves here.", status=503)
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        async def run(obj):
+            async for _ in tm.generate_request(obj):
+                pass
+
+        obj = GenerateReqInput(**await request.json())
+        try:
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(run(obj), tm.event_loop)
+            )
+        except Exception as e:
+            return web.Response(text=f"{type(e).__name__}: {e}", status=500)
+        return web.Response(status=200)
 
     async def _handle_route(self, request: web.Request):
         method = request.method
@@ -3912,7 +3938,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
                 stores_to_linker=bool(self.stores_to_linker),
-                prefill_http_port=self.prefill_http_port,
+                # (this server serves /generate once the prefill engine is attached)
+                prefill_http_port=(
+                    self.port
+                    if self.tokenizer_manager is not None
+                    else self.prefill_http_port
+                ),
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)

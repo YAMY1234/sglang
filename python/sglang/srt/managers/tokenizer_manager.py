@@ -856,6 +856,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.bootstrap_server = (
             start_disagg_service() if start_pd_bootstrap_service else None
         )
+        if self.bootstrap_server is not None:
+            # (a decode's PD rebootstrap reaches this engine through it)
+            self.bootstrap_server.tokenizer_manager = self
         # Single-source counter for auto-assigning fake bootstrap_room.
         self.fake_bootstrap_room_counter = 0
 
