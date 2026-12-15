@@ -150,8 +150,8 @@ class StorageOperation(BaseStorageOperation):
     dtier_remove_keys: Optional[List[str]] = None
     dtier_gen_probe = None
     dtier_done_gen = None
-    dtier_wb_event = None
-    dtier_wb_waited = False
+    dtier_wb_rows = None  # (KV page-head host rows, Mamba host rows) the copy reads
+    dtier_wb_wait_s = 0.0
 
 
 class PrefetchOperation(StorageOperation):
@@ -221,8 +221,13 @@ class HybridCacheController(BaseHiCacheController):
     # hit query instead of the store's existence RPC.
     dtier_index = None
     dtier_urgent = None  # dtier: deque of copies the backup thread takes first
-    # Last device-ordered write-back copy's finish event (write_back_order.note_pending).
-    wb_last_event = None
+    # dtier under device-ordered write-back: the write-back that last wrote each
+    # host page head / Mamba slot (stamped in write(), registered at submit), so
+    # a CPU reader of host rows waits only for its own rows' copy to land.
+    dtier_wb_seq_kv = None
+    dtier_wb_seq_m = None
+    dtier_wb_events = None  # seq -> finish event; landed ones are pruned
+    dtier_wb_next = 1  # seq of the next submitted write-back
     # Set only inside _move_write_operation (SGLANG_HICACHE_WRITE_BACK_DEVICE_ORDERED).
     _pin_write_indices: bool = False
 
@@ -606,6 +611,12 @@ class HybridCacheController(BaseHiCacheController):
         if allocation is None:
             return None
         host_indices, pool_transfers = allocation
+        if self.dtier_wb_seq_kv is not None:
+            seq = self.dtier_wb_next  # submitted by the next start_writing
+            self.dtier_wb_seq_kv[host_indices[:: self.page_size]] = seq
+            for t in pool_transfers or ():
+                if t.name == PoolName.MAMBA and t.host_indices is not None:
+                    self.dtier_wb_seq_m[t.host_indices] = seq
 
         self.write_queue.append(
             CacheOperation(
@@ -619,6 +630,40 @@ class HybridCacheController(BaseHiCacheController):
         if flush:
             self.start_writing()
         return host_indices
+
+    def _enqueue_write_ack(self, op, completion) -> None:
+        super()._enqueue_write_ack(op, completion)
+        events = self.dtier_wb_events
+        if events is None:
+            return
+        events[self.dtier_wb_next] = completion.finish_event
+        self.dtier_wb_next += 1
+        while events:  # forget landed copies, oldest first
+            seq = next(iter(events))
+            if not events[seq].query():
+                break
+            del events[seq]
+
+    def _dtier_wait_rows(self, kv_rows, m_rows) -> Optional[float]:
+        """Off the scheduler thread: wait until the write-backs that last wrote
+        these host rows have landed. Seconds waited; None if a row's write-back
+        was still unsubmitted after 2 s (the caller then skips its read)."""
+        seq = 0
+        if kv_rows is not None and len(kv_rows):
+            seq = int(self.dtier_wb_seq_kv[kv_rows].max())
+        if m_rows is not None and len(m_rows):
+            seq = max(seq, int(self.dtier_wb_seq_m[m_rows].max()))
+        if seq == 0:
+            return 0.0
+        t0 = time.perf_counter()
+        while seq >= self.dtier_wb_next:  # stamped in write(), submit pending
+            if time.perf_counter() - t0 > 2.0:
+                return None
+            time.sleep(0.0005)
+        event = self.dtier_wb_events.get(seq)  # absent: landed and pruned
+        if event is not None and not event.query():
+            event.synchronize()
+        return time.perf_counter() - t0
 
     def _uses_shared_host_domain(
         self, extra_pools: Optional[list[PoolTransfer]]
@@ -1481,6 +1526,7 @@ class HybridCacheController(BaseHiCacheController):
         remove_keys: Optional[List[str]],
         gen_probe=None,
         urgent: bool = False,
+        wb_rows=None,
     ) -> StorageOperation:
         operation = StorageOperation(
             host_indices, [], hash_value=hash_value, pool_transfers=extra_pools
@@ -1488,7 +1534,7 @@ class HybridCacheController(BaseHiCacheController):
         operation.dtier = True
         operation.dtier_remove_keys = remove_keys
         operation.dtier_gen_probe = gen_probe
-        operation.dtier_wb_event = self.wb_last_event
+        operation.dtier_wb_rows = wb_rows
         if urgent:
             self.dtier_urgent.append(operation)
             self.backup_queue.put(None)  # wakes the backup thread
@@ -1499,16 +1545,17 @@ class HybridCacheController(BaseHiCacheController):
     def _dtier_backup(self, operation) -> None:
         """Backup thread: removes first (a re-put of a removed key then lands),
         then put-only writes; per-page KV results and one state result."""
-        ev = operation.dtier_wb_event
-        if ev is not None and not ev.query():
-            # Host rows written by a device-ordered write-back land in stream order.
-            operation.dtier_wb_waited = True
-            ev.synchronize()
         t0 = time.perf_counter()
         n_pages = len(operation.hash_value)
         operation.dtier_remove_rc = []
         operation.dtier_kv_ok = [False] * n_pages
         operation.dtier_state_ok = False
+        if operation.dtier_wb_rows is not None and self.dtier_wb_seq_kv is not None:
+            waited = self._dtier_wait_rows(*operation.dtier_wb_rows)
+            if waited is None:  # rows not written yet: no copy, pages count as failed
+                operation.dtier_io_s = time.perf_counter() - t0
+                return
+            operation.dtier_wb_wait_s = waited
         try:
             if operation.dtier_remove_keys:
                 operation.dtier_remove_rc = list(
@@ -1737,11 +1784,18 @@ class HybridCacheController(BaseHiCacheController):
         return host_indices, device_indices, resolved_pool_transfers
 
     def _page_transfer(self, operation: PrefetchOperation) -> bool:
-        ev = self.wb_last_event
-        if ev is not None and not ev.query():
+        if self.dtier_wb_seq_kv is not None:
             # Device-ordered write-back (dtier): a row freed while its copy was in
-            # flight may be this read's target; let the copy land first.
-            ev.synchronize()
+            # flight may be this read's target; let that copy land first.
+            m_rows = [
+                t.host_indices
+                for t in operation.pool_transfers or ()
+                if t.name == PoolName.MAMBA and t.host_indices is not None
+            ]
+            self._dtier_wait_rows(
+                operation.host_indices[:: self.page_size],
+                torch.cat(m_rows) if m_rows else None,
+            )
         with self.mem_pool_host.layout_lease():
             return self._page_transfer_with_stable_layout(operation)
 
