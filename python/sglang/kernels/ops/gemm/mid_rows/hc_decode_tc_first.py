@@ -228,14 +228,6 @@ def _mbar_init_tx(addr, count, tx, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _mbar_wait0u(addr, *, loc=None, ip=None):
-    """`_mbar_wait0` with a unique label (several waits in one kernel)."""
-    _asm(T.i32(), [cutlass.Int32(addr)],
-         "{ .reg .pred p; HCKU${:uid}: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0; "
-         "@!p bra HCKU${:uid}; mov.u32 $0, 0; }", "=r,r", loc, ip, side_effects=True)
-
-
-@dsl_user_op
 def _mbar_wait0(addr, *, loc=None, ip=None):
     """HCK push: wait for phase 0 of a CTA mbarrier (acquire, cluster scope: peers' bulk writes)."""
     _asm(
@@ -334,12 +326,7 @@ class HcDecodeTcFirstKernel:
     """
 
     def __init__(self, bn, ks, hc, rank, n_cols, k, with_inject, epi_cols=16, tm=128, ss=None, inject_logit=False,
-                 stamp=False, push=False, kmul=4, run_sum=0):
-        # HC2 (push only): `run_sum` G > 0 = one receive mbarrier per sender; the owner sums the slices in K-rank
-        # order, G senders at a time as they land (same order and statements: bitwise the one-mbarrier form).
-        self.run_sum = int(run_sum)
-        assert not self.run_sum or (push and ks % self.run_sum == 0)
-        self.n_recv = ks if self.run_sum else 1
+                 stamp=False, push=False, kmul=4):
         # HCK3: MMA instructions (K = 16 each) per pipeline stage; 4 = the 64-wide k-tile, 8 = a 128-wide k-tile
         # (half the stages, the same MMAs in the same K order: bitwise the 64-wide form).
         self.kmul = kmul
@@ -522,7 +509,7 @@ class HcDecodeTcFirstKernel:
             ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             tmem_dealloc_mbar: cutlass.Int64
-            recv_mbar: cute.struct.MemRange[cutlass.Int64, self.n_recv]
+            recv_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
         smem = utils.SmemAllocator()
@@ -558,13 +545,9 @@ class HcDecodeTcFirstKernel:
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
         rmb = cutlass.Int32(0)
         if cutlass.const_expr(self.push):
-            rmb = cutlass.Int32(storage.recv_mbar.data_ptr().toint())
+            rmb = cutlass.Int32(storage.recv_mbar.ptr.toint())
             if tidx == 0:
-                if cutlass.const_expr(self.run_sum):
-                    for j in cutlass.range_constexpr(self.ks):
-                        _mbar_init_tx(rmb + j * 8, 1, (self.tm // self.ks) * self.p_stride * 4)
-                else:
-                    _mbar_init_tx(rmb, 1, self.tm * self.p_stride * 4)
+                _mbar_init_tx(rmb, 1, self.tm * self.p_stride * 4)
             # Phase 1 of the cluster barrier: every peer's receive mbarrier is initialized.
             cute.arch.cluster_arrive_relaxed()
 
@@ -906,15 +889,11 @@ class HcDecodeTcFirstKernel:
         if tidx == 0:
             # The epilogue warps fenced their partial stores (async proxy) before their named barrier.
             for j in cutlass.range_constexpr(self.ks):
-                if cutlass.const_expr(self.run_sum):
-                    _bulk_s2c(_mapa(rcv + kr * chunk, j), pb + j * chunk, chunk, _mapa(rmb + kr * 8, j))
-                else:
-                    _bulk_s2c(_mapa(rcv + kr * chunk, j), pb + j * chunk, chunk, _mapa(rmb, j))
-        if cutlass.const_expr(not self.run_sum):
-            _mbar_wait0(rmb)
-            # Phase 2 arrive: every slice this CTA receives has landed. The wait at exit then also covers the
-            # bulk copies that read this CTA's partial (each lands in a peer that arrived after it).
-            cute.arch.cluster_arrive_relaxed()
+                _bulk_s2c(_mapa(rcv + kr * chunk, j), pb + j * chunk, chunk, _mapa(rmb, j))
+        _mbar_wait0(rmb)
+        # Phase 2 arrive: every slice this CTA receives has landed. The wait at exit then also covers the
+        # bulk copies that read this CTA's partial (each lands in a peer that arrived after it).
+        cute.arch.cluster_arrive_relaxed()
         if cutlass.const_expr(self.stamp):
             if tidx == 0:
                 _stamp(st + 10 * 16)
@@ -929,20 +908,10 @@ class HcDecodeTcFirstKernel:
             if f < per and row0 + row < m:
                 n = nt * self.bn + col
                 off = rcv + rr * row_b + col * 4
-                if cutlass.const_expr(self.run_sum):
-                    vals = []
-                    for g0 in cutlass.range_constexpr(0, self.ks, self.run_sum):
-                        for j in cutlass.range_constexpr(g0, g0 + self.run_sum):
-                            _mbar_wait0u(rmb + j * 8)
-                        vals += [_lds_f32(off + j * chunk) for j in range(g0, g0 + self.run_sum)]
-                    acc = vals[0]
-                    for j in cutlass.range_constexpr(1, self.ks):
-                        acc = acc + vals[j]
-                else:
-                    vals = [_lds_f32(off + j * chunk) for j in range(self.ks)]
-                    acc = vals[0]
-                    for j in cutlass.range_constexpr(1, self.ks):
-                        acc = acc + vals[j]
+                vals = [_lds_f32(off + j * chunk) for j in range(self.ks)]
+                acc = vals[0]
+                for j in cutlass.range_constexpr(1, self.ks):
+                    acc = acc + vals[j]
                 z = acc * inv_hc
                 sg = cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-z))
                 if n < self.rank:
@@ -955,11 +924,6 @@ class HcDecodeTcFirstKernel:
                             mInj[(row0 + row, n - self.rank)] = (cutlass.Float32(2.0) * sg).to(
                                 self.io_dtype
                             )
-        if cutlass.const_expr(self.run_sum):
-            # Phase 2 arrive once every slice has landed (threads with no output wait here).
-            for j in cutlass.range_constexpr(self.ks):
-                _mbar_wait0u(rmb + j * 8)
-            cute.arch.cluster_arrive_relaxed()
         if cutlass.const_expr(self.stamp):
             if tidx == 0:
                 _stamp(st + 11 * 16)
