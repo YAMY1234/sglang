@@ -72,6 +72,9 @@ _ENV = __import__("os").environ
 WSMEM_ROWS = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_WSMEM_ROWS", "0"))  # rows <= this: w_path "smem"
 WCP_ROWS = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_WCP_ROWS", "0"))  # else rows <= this: "cp"; else "reg"
 CP_STAGES = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_CP_STAGES", "3"))
+# The TMA paths' CTAs padded to >= this many bytes of smem: unpadded, neighbour CTAs that land beside them double K2
+# in the chain (HC5 R1c-R1e). The register path is never padded (it must start beside K1).
+SMEM_MIN = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_SMEM_MIN", "0"))
 
 
 def _tptr(addr, loc, ip):
@@ -154,6 +157,12 @@ def _smid(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _dsmem(*, loc=None, ip=None):
+    return Int32(llvm.inline_asm(T.i32(), [], "mov.u32 $0, %dynamic_smem_size;", "=r", has_side_effects=True,
+                                 is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
 def _gtime(*, loc=None, ip=None):
     return Int64(llvm.inline_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", has_side_effects=True,
                                  is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
@@ -172,14 +181,14 @@ _SDESC = (1 << 16) | ((1024 >> 4) << 32) | (1 << 46) | (2 << 61)
 class HcUpGateSwapKernel:
     def __init__(self, n: int, hc: int, hidden: int, rank: int, ss: bool = False, release_early: bool = False,
                  mode: str = "full", ref_m: int = 64, stamp: bool = False, w_path: str = "reg",
-                 cp_stages: int = 3):
+                 cp_stages: int = 3, smem_min: int = 0):
         assert hc == 4 and hidden % _BH == 0 and rank % 64 == 0 and rank // 2 <= 160
         assert n % 16 == 0 and 16 <= n <= (128 if mode == "ref" else MAX_ROWS)
         assert mode in ("full", "dump", "ref") and ref_m in (64, 128)
         assert mode != "ref" or n == ref_m, "ref: the low tile is the unswapped MMA's M tile"
         self.n, self.hc, self.hidden, self.rank = n, hc, hidden, rank
         self.ss, self.release_early, self.mode, self.ref_m = bool(ss), bool(release_early), mode, ref_m
-        # HC5 bench: globaltimer stamps of each CTA's phases into stamp_ptr [H / 32, 16] (full mode; slot 8 = %smid)
+        # HC5 bench: globaltimer stamps of each CTA's phases into stamp_ptr [H / 32, 16] (full mode; slot 8 = %smid, 9 = dynamic smem bytes)
         self.stamp = bool(stamp) and mode == "full"
         assert w_path in ("reg", "smem", "cp") and 1 <= cp_stages <= rank // 64
         self.w_smem = w_path == "smem" and mode != "ref"
@@ -187,6 +196,8 @@ class HcUpGateSwapKernel:
         self.w_reg = not (self.w_smem or self.w_cp)
         self.cp_stages = cp_stages
         self.w_warp = 9  # "cp": TMA + tcgen05.cp of the weights
+        used = n * 128 * (rank // 64) + (0 if self.w_reg else 16384 * (cp_stages if self.w_cp else rank // 64)) + 2048
+        self.pad = max(0, smem_min - used) // 1024 * 1024
         self.kb = rank // 64  # 64-wide K blocks (one TMA box / smem stage each)
         self.half = rank // 2  # bf16 of a weight row per epilogue thread (two threads a row)
         self.tm_d = 0  # accumulator columns [0, n) (ref: [0, 128))
@@ -269,6 +280,8 @@ class HcUpGateSwapKernel:
         st = smem.allocate(Storage)
         sB = smem.allocate_tensor(element_type=BFloat16, layout=b_staged.outer, byte_alignment=1024,
                                   swizzle=b_staged.inner)
+        if cutlass.const_expr(self.pad > 0):
+            sPad = smem.allocate_tensor(element_type=Int32, layout=cute.make_layout((self.pad // 4,)), byte_alignment=16)
         if cutlass.const_expr(not self.w_reg):
             sA = smem.allocate_tensor(element_type=BFloat16, layout=a_staged.outer, byte_alignment=1024,
                                       swizzle=a_staged.inner)
@@ -292,6 +305,7 @@ class HcUpGateSwapKernel:
             if tidx == 32 * self.ctl_warp:
                 mS[bid * 16 + 0] = _gtime()
                 mS[bid * 16 + 8] = Int64(_smid())
+                mS[bid * 16 + 9] = Int64(_dsmem())
         if cutlass.const_expr(self.w_reg):
             if warp < 8:
                 wrow = (lane // 8) * hid + h0 + 8 * q + lane % 8
@@ -554,12 +568,14 @@ class HcUpGateSwapKernel:
 _COMPILED: dict = {}
 
 
-def _launcher(n, hc, hidden, rank, ss, release_early, mode="full", ref_m=64, stamp=False, w_path="reg", cp_stages=3):
-    key = (n, hc, hidden, rank, bool(ss), bool(release_early), mode, ref_m, bool(stamp), _LDALL, w_path, cp_stages)
+def _launcher(n, hc, hidden, rank, ss, release_early, mode="full", ref_m=64, stamp=False, w_path="reg", cp_stages=3,
+              smem_min=0):
+    key = (n, hc, hidden, rank, bool(ss), bool(release_early), mode, ref_m, bool(stamp), _LDALL, w_path, cp_stages,
+           smem_min)
     fn = _COMPILED.get(key)
     if fn is None:
         kern = HcUpGateSwapKernel(n, hc, hidden, rank, ss=ss, release_early=release_early, mode=mode, ref_m=ref_m,
-                                  stamp=stamp, w_path=w_path, cp_stages=cp_stages)
+                                  stamp=stamp, w_path=w_path, cp_stages=cp_stages, smem_min=smem_min)
         g = cute.AddressSpace.gmem
         fake = 1 << 20
         ptrs = [make_ptr(BFloat16, fake, g, assumed_align=16) for _ in range(4)]
@@ -602,7 +618,7 @@ def hc_up_gate_swap(low: torch.Tensor, up: torch.Tensor, normed: torch.Tensor, h
         if w_path is None:
             w_path = "smem" if rows <= WSMEM_ROWS else "cp" if rows <= WCP_ROWS else "reg"
         _launcher(n_for(rows), hc_count, hidden, rank, rstd is not None, release_early, stamp=stamp is not None,
-                  w_path=w_path, cp_stages=CP_STAGES)(
+                  w_path=w_path, cp_stages=CP_STAGES, smem_min=0 if w_path == "reg" else SMEM_MIN)(
             rows, low.data_ptr(), up.data_ptr(), normed.data_ptr(), mixed.data_ptr(), rp, rp,
             mixed.data_ptr() if stamp is None else stamp.data_ptr(),
             _anchor(low.device))
