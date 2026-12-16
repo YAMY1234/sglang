@@ -3744,33 +3744,35 @@ class Scheduler(
         return getattr(self.tree_cache, "dtier", None) if _DTIER_ON else None
 
     def _dtier_read_at_pick(
-        self, req: Req, dtier, can_read: bool, landed: bool
+        self, req: Req, dtier, can_read: bool
     ) -> Optional[int]:
         """Read at pick: when the tier holds more of req's prefix than device and
         host do, start that read and skip req this pass; the first pick after it
-        lands admits req. Returns the read budget spent (0: deferred, no read),
-        or None to admit req now (nothing to read, or its read failed once)."""
+        finishes admits req. Returns the read budget spent (0: deferred, no read),
+        or None to admit req now (nothing to read, or its read has finished)."""
         tree_cache = self.tree_cache
         if req.rid in dtier.failed_rids:
+            return None
+        matched_len = req.prefix_len + req.host_hit_length
+        prev = self._dtier_pick_cost.get(req.rid)
+        if prev is not None:
+            # Its read is no longer in flight (landed, failed or revoked): one read
+            # per pick. A read that did not grow the match failed; req recomputes.
+            if matched_len <= prev[1]:
+                dtier.failed_rids.add(req.rid)
+                dtier.st["read_unused"] += 1
             return None
         node = req.last_host_node
         last_hash = tree_cache.get_last_hash_value(node)
         if last_hash is None and not tree_cache.is_root(node):
             return None
         fill_ids = req.full_untruncated_fill_ids
-        matched_len = req.prefix_len + req.host_hit_length
         new_input_tokens = fill_ids[matched_len : req._compute_max_prefix_len(len(fill_ids))]
         # Without read budget left, one page decides deferral (no full hash).
         hit = tree_cache.dtier_probe(
             new_input_tokens, last_hash, req.extra_key, req.cache_salt, full=can_read
         )
         if hit == 0:
-            return None
-        prev = self._dtier_pick_cost.get(req.rid)
-        if landed and prev is not None and matched_len <= prev[1]:
-            # Its read landed but is gone before use: recompute, as a failed read.
-            dtier.failed_rids.add(req.rid)
-            dtier.st["read_unused"] += 1
             return None
         if not can_read:
             dtier.st["pick_budget_defer"] += 1
@@ -4667,7 +4669,7 @@ class Scheduler(
                 self._s17_plan_seen += 1
             if dtier is not None:
                 spent = self._dtier_read_at_pick(
-                    req, dtier, read_budget > 0 and read_slots > 0, loaded_tokens > 0
+                    req, dtier, read_budget > 0 and read_slots > 0
                 )
                 if spent is not None:
                     read_budget -= spent
