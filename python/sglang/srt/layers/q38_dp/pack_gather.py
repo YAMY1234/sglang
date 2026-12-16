@@ -99,7 +99,7 @@ PF = os.environ.get("SGLANG_Q38_D3_L2PF", "0") == "1"
 PF_BOOT = PF
 PF_K = int(os.environ.get("SGLANG_Q38_D3_L2PF_K", "8"))
 PF_LATE_NS = int(os.environ.get("SGLANG_Q38_D3_L2PF_LATE_NS", "2500"))
-#: state: two 32-byte slots (mask [0, 4), arrived 4, last-arrival time 5 = globaltimer_lo | 1, 0 = not yet); PF pack
+#: state: two 32-byte slots (mask [0, 4), arrived 4, CTA 0's publish time 5 = globaltimer_lo | 1); PF pack
 #: calls alternate slots (host parity, fixed in captured graphs) and CTA 0 zeroes the other slot, which the previous
 #: layer's D3 read and which has completed by then. Word 16: D3 CTAs that issued (engagement only, never reset).
 PF_WORDS = 32
@@ -184,21 +184,22 @@ def _redux_or(x, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _pf_publish(pf: Int64, m0, m1, m2, m3, rows, zero, *, loc=None, ip=None) -> None:
-    """L2PF, one thread a CTA: (`zero` != 0: zero the other 32-byte slot, pf ^ 32) OR the CTA's mask words into the
-    slot, count the arrival (acq_rel), and the arrival that completes `rows` stores the globaltimer (release): a
-    reader that sees it nonzero sees every CTA's mask."""
+def _pf_publish(pf: Int64, m0, m1, m2, m3, zero, *, loc=None, ip=None) -> None:
+    """L2PF, one thread a CTA, fire-and-forget (no fence, no returned atomic: MOED7 r3 measured +1.3 us/layer on the
+    pack's tail from an acq_rel count after the routing warp's peer stores): `zero` != 0 (CTA 0) zeroes the other
+    32-byte slot (pf ^ 32) and stamps the slot's word 5 (globaltimer_lo | 1); every CTA ORs its mask words in and
+    adds its arrival (word 4). Relaxed: a reader may see a partial mask, which only weakens the prefetch hint."""
     _mdf._asm(
         None,
-        [_mdf._i64(pf, loc, ip)] + [_mdf._i32(v, loc, ip) for v in (m0, m1, m2, m3, rows, zero)],
-        "{\n\t.reg .pred p;\n\t.reg .b32 o, t, z;\n\t.reg .b64 q;\n\t"
-        "setp.ne.b32 p, $6, 0;\n\txor.b64 q, $0, 32;\n\tmov.b32 z, 0;\n\t"
+        [_mdf._i64(pf, loc, ip)] + [_mdf._i32(v, loc, ip) for v in (m0, m1, m2, m3, zero)],
+        "{\n\t.reg .pred p;\n\t.reg .b32 t, z;\n\t.reg .b64 q;\n\t"
+        "setp.ne.b32 p, $5, 0;\n\txor.b64 q, $0, 32;\n\tmov.b32 z, 0;\n\t"
         "@p st.relaxed.gpu.global.v4.b32 [q], {z, z, z, z};\n\t@p st.relaxed.gpu.global.v4.b32 [q+16], {z, z, z, z};\n\t"
+        "mov.u32 t, %globaltimer_lo;\n\tor.b32 t, t, 1;\n\t@p st.relaxed.gpu.global.b32 [$0+20], t;\n\t"
         + "".join(f"setp.ne.b32 p, ${i + 1}, 0;\n\t@p red.relaxed.gpu.global.or.b32 [$0+{4 * i}], ${i + 1};\n\t"
                   for i in range(4))
-        + "atom.acq_rel.gpu.global.add.u32 o, [$0+16], 1;\n\tsub.u32 t, $5, 1;\n\tsetp.eq.u32 p, o, t;\n\t"
-        "mov.u32 t, %globaltimer_lo;\n\tor.b32 t, t, 1;\n\t@p st.release.gpu.global.b32 [$0+20], t;\n\t}",
-        "l,r,r,r,r,r,r,~{memory}",
+        + "red.relaxed.gpu.global.add.u32 [$0+16], 1;\n\t}",
+        "l,r,r,r,r,r,~{memory}",
         loc=loc,
         ip=ip,
     )
@@ -844,7 +845,7 @@ def _pack_kernel(
             r2 = _redux_or(m2)
             r3 = _redux_or(m3)
             if lane_id == Int32(0):
-                _pf_publish(pf_ptr, r0, r1, r2, r3, rows, _mdf._sel_lt(bidx, Int32(1), Int32(1), Int32(0)))
+                _pf_publish(pf_ptr, r0, r1, r2, r3, _mdf._sel_lt(bidx, Int32(1), Int32(1), Int32(0)))
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
     if bidx + tidx == 0:
         slot_count_ptr = (
@@ -966,12 +967,12 @@ def pf_state(trip) -> torch.Tensor:
 
 def pf_take():
     """L2PF: (state, D3 argument word) of the last PF pack launch, once, or None. The word packs k experts a die
-    half (bits 0..7), the slot (bit 8) and LATE in 100 ns (bits 20..30)."""
+    half (bits 0..7), the slot (bit 8), the pack's rows = arrivals (bits 9..19) and LATE in 100 ns (bits 20..30)."""
     p, PF_PENDING[0] = PF_PENDING[0], None
     if p is None:
         return None
-    st, slot, k = p
-    return st, min(int(k), 16) | (int(slot) << 8) | (min(PF_LATE_NS // 100, 2047) << 20)
+    st, slot, k, rows = p
+    return st, min(int(k), 16) | (int(slot) << 8) | (int(rows) << 9) | (min(PF_LATE_NS // 100, 2047) << 20)
 
 
 def vectors_a_row(hidden: int, experts: int, ownk: bool = False) -> int:
@@ -1122,7 +1123,8 @@ class PackGather:
             slot = _PF_PAR[dev_] = 1 - _PF_PAR.get(dev_, 1)
             assert self.pf_state.data_ptr() % 64 == 0
             pf = self.pf_state.data_ptr() + 32 * slot
-            PF_PENDING[0] = (self.pf_state, slot, PF_K)
+            assert rows < 2048, rows
+            PF_PENDING[0] = (self.pf_state, slot, PF_K, rows)
         stream = _raw_stream(dev.index)
         index = trip.steps.next(trip, stream)
         self.fn(

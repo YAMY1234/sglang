@@ -365,7 +365,7 @@ def as_f32(x, *, loc=None, ip=None):
 
 # L2PF (MOED7): the routed experts' FC1 codes into L2 before griddepcontrol.wait, from the pack's device list
 # (pack_gather `pf`: two 32-byte slots, the pack alternates them and zeroes the other one; a slot is mask [0, 4),
-# arrived 4, last-arrival globaltimer_lo 5; word 16 counts the CTAs that issued)
+# arrived 4, CTA 0's publish globaltimer_lo 5; word 16 counts the CTAs that issued)
 PF_WARPS = 4                  # epilogue warps 0-3 (idle until the tables)
 PF_EXP = FC1_N * H // 2       # FC1 code bytes an expert
 PF_CPE = PF_EXP // 4096       # 4 KiB chunks (one warp prefetch: 32 lines) an expert
@@ -379,18 +379,20 @@ def _shfl_idx(x, src, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _pf_wait(pfs, late, *, loc=None, ip=None):
-    """L2PF: (t, mask words) once the pack's last arrival is published (bounded by PF_BOUND_NS); t = 0 if it is not,
-    or if it is more than `late` ns old (the front is past: no prefetch). Signed age: the stamp is globaltimer | 1."""
-    out = _asm(llvm.StructType.get_literal([T.i32()] * 5), [_i64(pfs, loc, ip), _i32(late, loc, ip)],
-               "{ .reg .pred p; .reg .b32 t0, t1, d;\n"
-               "mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; mov.b32 $4, 0; mov.u32 t0, %globaltimer_lo;\n"
-               "PF_POLL:\nld.acquire.gpu.global.b32 $0, [$5+20]; setp.ne.b32 p, $0, 0; @p bra PF_GOT;\n"
+def _pf_wait(slot, rows, late, *, loc=None, ip=None):
+    """L2PF: (t, mask words) once the slot counts `rows` pack arrivals (bounded by PF_BOUND_NS), t = CTA 0's publish
+    stamp (or this read's time if not yet visible); t = 0 if the count never completes or t is more than `late` ns
+    old (the front is past: no prefetch). Signed age: stamps are globaltimer_lo | 1."""
+    out = _asm(llvm.StructType.get_literal([T.i32()] * 5), [_i64(slot, loc, ip), _i32(rows, loc, ip), _i32(late, loc, ip)],
+               "{ .reg .pred p; .reg .b32 t0, t1, d, c;\n"
+               "mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; mov.b32 $4, 0; mov.u32 t0, %globaltimer_lo;\n"
+               "PF_POLL:\nld.relaxed.gpu.global.b32 c, [$5+16]; setp.ge.u32 p, c, $6; @p bra PF_GOT;\n"
                f"mov.u32 t1, %globaltimer_lo; sub.u32 d, t1, t0; setp.lt.u32 p, d, {PF_BOUND_NS}; @p bra PF_POLL;\n"
                "bra PF_END;\nPF_GOT:\nld.relaxed.gpu.global.b32 $1, [$5]; ld.relaxed.gpu.global.b32 $2, [$5+4];\n"
                "ld.relaxed.gpu.global.b32 $3, [$5+8]; ld.relaxed.gpu.global.b32 $4, [$5+12];\n"
-               "mov.u32 t1, %globaltimer_lo; sub.u32 d, t1, $0; setp.gt.s32 p, d, $6; @p mov.b32 $0, 0;\n"
-               "PF_END:\n}", "=&r,=&r,=&r,=&r,=&r,l,r,~{memory}", loc, ip)
+               "ld.relaxed.gpu.global.b32 $0, [$5+20]; mov.u32 t1, %globaltimer_lo; setp.eq.b32 p, $0, 0;\n"
+               "@p or.b32 $0, t1, 1; sub.u32 d, t1, $0; setp.gt.s32 p, d, $7; @p mov.b32 $0, 0;\n"
+               "PF_END:\n}", "=&r,=&r,=&r,=&r,=&r,l,r,r,~{memory}", loc, ip)
     return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(5))
 
 
@@ -669,13 +671,15 @@ class TcgMoE:
         through warp 0's transpose buffer (idle until the epilogue); each warp then prefetches its share of the list's
         FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS), until the list is `bud` ns old (pfa bits
         20..30, 100 ns). No exit count: the pack zeroes the other slot. MOED7 r1/r2: per-warp polls and 848
-        same-address acq_rel exit atomics cost +1.5 us/layer even with nothing issued."""
+        same-address acq_rel exit atomics cost +1.5 us/layer even with nothing issued; r3: so did the pack's acq_rel
+        arrival count (now fire-and-forget reds; the list is complete when the count reaches the pack's rows)."""
         lane = cute.arch.lane_idx()
         bud = ((pfa >> Int32(20)) & Int32(2047)) * Int32(100)
         sc = _smem(base + self.L.tbuf, 8)
         if warp == Int32(0):
             if lane == Int32(0):
-                t0, v0, v1, v2, v3 = _pf_wait(pfs + Int64((pfa >> Int32(8)) & Int32(1)) * Int64(32), bud)
+                t0, v0, v1, v2, v3 = _pf_wait(pfs + Int64((pfa >> Int32(8)) & Int32(1)) * Int64(32),
+                                              (pfa >> Int32(9)) & Int32(2047), bud)
                 sc[0] = t0
                 sc[1] = v0
                 sc[2] = v1
