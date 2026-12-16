@@ -69,6 +69,16 @@ UP_W64 = os.environ.get("SGLANG_Q38_HC_UP_W64", "0") == "1"
 K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
 
 
+# R1C (STEPJ R1 fix c; default off; acts where TM64X2 runs, 65..128 rows): SGLANG_Q38_HC_R1C_K1=1 runs TC first as
+# mid_rows hc_r1c's 48x16 tm128 push (TM64's 16-way K split and 112 CTAs, K-rank slices sized to the real rows);
+# SGLANG_Q38_HC_R1C_K2=1 runs the up/mean as the 128-row `wide` kernel with its epilogue spread over all eight warps.
+# K1: bitwise the 128-row default plan, so Q2 against TM64X2's 8-way split; K2: bitwise the `wide` kernel.
+# K1 value: `t128` (or 1) = the 16-way plan; `x2` = K3's TM64X2 plan (bitwise K3) with row-sized slices + interleaved reduce.
+R1C_K1 = {"0": "", "1": "t128"}.get(os.environ.get("SGLANG_Q38_HC_R1C_K1", "0"), os.environ.get("SGLANG_Q38_HC_R1C_K1"))
+# SGLANG_Q38_HC_R1C_K2=cap: the same `wide` kernel with its ring cut to its 5 K tiles (320 -> ~224 KB smem; bitwise).
+R1C_K2 = {"0": ""}.get(os.environ.get("SGLANG_Q38_HC_R1C_K2", "0"), os.environ.get("SGLANG_Q38_HC_R1C_K2"))
+
+
 def takes_midw(rows: int) -> bool:
     return MIDW and MIDW_LO <= rows <= MIDW_HI
 
@@ -100,6 +110,15 @@ def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, t
 def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_tc_first's contract on the 64-row tile: normed [T, K] bf16 (5 <= T <= 64), w_cat [rank + hc, K]."""
     rows, k = normed.shape
+    if x2 and R1C_K1 and stamp is None:
+        from sglang.kernels.ops.gemm.mid_rows import hc_r1c as _r1c
+
+        low, inject = _r1c.tc_first(normed, w_cat, rank, hc_count, inject_logit=inject_logit, plan=R1C_K1)
+        if rows not in _logged:
+            _logged.add(rows)
+            __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+                f"R1C_HC_ENGAGED rows={rows} tc={R1C_K1} up={'r1c' if R1C_K2 else ('bh32w_t128' if K3 else 'x2')}")
+        return low, inject
     low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     first = w_cat.t()
@@ -134,6 +153,12 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
 
 def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
+    if R1C_K2 and stamp is None and low.shape[0] > HI:  # R1C: the `wide` kernel, epilogue on all eight warps
+        from sglang.kernels.ops.gemm.mid_rows import hc_r1c as _r1c
+
+        if R1C_K2 == "cap":
+            return _r1c.up_gate_mean_cap(low, w_up, normed, hc_count, release_early=release_early)
+        return _r1c.up_gate_mean(low, w_up, normed, hc_count, release_early=release_early)
     if K3 and stamp is None and low.shape[0] > HI:  # HCK3: TM64X2 rows on the 128-row `wide` kernel (80 CTAs a tile)
         return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=128)
     if UP_W64 and stamp is None:  # HC2: the 64-row tile on the eight-warp `wide` epilogue (bitwise)
