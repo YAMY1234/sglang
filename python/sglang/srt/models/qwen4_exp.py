@@ -154,6 +154,10 @@ _QSA_TOPK_BRIDGE_LOGGED = [False]
 # SGLANG_PLE_PREFILL_FUSED_GATE: the prefill PLE gate after its reduction (scale, signed sqrt,
 # sigmoid, broadcast multiply by value) as one kernel (kernels/ops/elementwise/qwen4_gate.py).
 _PLE_PREFILL_FUSED_GATE = get_bool_env_var("SGLANG_PLE_PREFILL_FUSED_GATE", "False")
+# Threads for the load-time PLE row copy between host tensors of one dtype (same bytes; 1 = one copy_).
+# _VERIFY: each thread also compares its rows after the copy (validation runs).
+_PLE_COPY_THREADS = int(os.environ.get("SGLANG_PLE_COPY_THREADS", "1"))
+_PLE_COPY_VERIFY = os.environ.get("SGLANG_PLE_COPY_VERIFY", "0") == "1"
 # SGLANG_K46_PLE_TAIL: the breakable prefill PLE tail -- `gated_value + conv_output`, torch.where(valid),
 # _pad_token_rows and the caller's torch.add(hidden, ., out=) -- as one pass with every BF16 rounding kept (bitwise).
 _K46_PLE_TAIL = get_bool_env_var("SGLANG_K46_PLE_TAIL", "False")
@@ -3651,6 +3655,29 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 local_start = ov_start - tp_start
                 src_start = ov_start - row_start
                 n_rows = ov_end - ov_start
+                dst = emb.weight.data[local_start : local_start + n_rows]
+                src = loaded_weight[src_start : src_start + n_rows]
+                if (
+                    _PLE_COPY_THREADS > 1
+                    and not dst.is_cuda
+                    and not src.is_cuda
+                    and src.dtype == dst.dtype
+                ):
+                    # torch.set_num_threads(1) during load leaves one copy_ on one core.
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    def _copy(i: int, step=-(-n_rows // _PLE_COPY_THREADS)) -> bool:
+                        d, s = dst[i : i + step], src[i : i + step]
+                        d.copy_(s)
+                        return not _PLE_COPY_VERIFY or torch.equal(d, s)
+
+                    with ThreadPoolExecutor(_PLE_COPY_THREADS) as pool:
+                        ok = list(pool.map(_copy, range(0, n_rows, -(-n_rows // _PLE_COPY_THREADS))))
+                    if not all(ok):
+                        raise RuntimeError(f"PLE row copy mismatch in rows {ov_start}..{ov_end}")
+                    if _PLE_COPY_VERIFY:
+                        logger.info("PLE row copy verified: rows %d..%d, %d threads", ov_start, ov_end, len(ok))
+                    return
                 emb.weight.data[local_start : local_start + n_rows].copy_(
                     loaded_weight[src_start : src_start + n_rows].to(
                         device=emb.weight.device, dtype=emb.weight.dtype

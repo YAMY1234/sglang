@@ -101,9 +101,14 @@ def _hc_boundary_ks_ready() -> bool:
     failure keeps the separate kernels."""
     if not _KS_BOUNDARY_BUILT:
         try:
-            from sglang.kernels.ops.gemm.hc_boundary_ks import warmup
+            from sglang.kernels.ops.gemm import hc_boundary_ks
+            from sglang.srt.model_loader import jit_prebuild
 
-            warmup()
+            if jit_prebuild.defer("hc_boundary_ks"):
+                # Being built in the background (jit_prebuild.finish() checks it before any forward); scratch now.
+                hc_boundary_ks._workspace(torch.device("cuda", torch.cuda.current_device()))
+            else:
+                hc_boundary_ks.warmup()
             _KS_BOUNDARY_BUILT.append(True)
         except Exception as e:  # keep the separate kernels
             logger.warning("hc_boundary_ks unavailable (%s); separate HC kernels", e)
@@ -146,8 +151,10 @@ def _hc_ext_ready(hc_count: int, hidden_size: int, dtype: torch.dtype) -> bool:
     if ready is None:
         try:
             from sglang.kernels.ops.elementwise.hc_combine_extend import warmup
+            from sglang.srt.model_loader import jit_prebuild
 
-            warmup(hc_count, hidden_size, dtype)
+            if not jit_prebuild.defer(("hc_combine_extend",) + key):
+                warmup(hc_count, hidden_size, dtype)
             ready = True
         except Exception as e:  # keep the stock boundary
             logger.warning("hc_combine_extend unavailable (%s); stock HC", e)

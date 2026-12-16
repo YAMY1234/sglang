@@ -1318,6 +1318,10 @@ class ModelRunner:
             maybe_downgrade_dtype_for_legacy_gpu(model_config=self.model_config)
 
         set_cuda_arch()
+        if not self.is_draft_worker:
+            from sglang.srt.model_loader import jit_prebuild
+
+            jit_prebuild.start(self.model_config.hf_text_config, self.gpu_id)
 
         draft_load_format = self.draft_load_format
         self.load_config = build_load_config(
@@ -1367,6 +1371,10 @@ class ModelRunner:
             get_offloader().post_init()
 
         self.maybe_precompile_model_kernels_after_loading()
+        if not self.is_draft_worker:
+            from sglang.srt.model_loader import jit_prebuild
+
+            jit_prebuild.finish()
         install_monokernel_forward(
             model=self.model,
             hf_config=self.model_config.hf_config,
