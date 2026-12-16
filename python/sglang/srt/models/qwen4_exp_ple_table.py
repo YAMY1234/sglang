@@ -112,6 +112,14 @@ _PINNED_HUGEPAGE = os.environ.get("SGLANG_PLE_PINNED_HUGEPAGE", "0").strip().low
     "yes",
     "on",
 )
+# SGLANG_Q38_PLE_TABLE_NUMA (PKERN6, default "0", read at allocation): "1" puts the pinned huge-page table on the
+# GPU's host NUMA node (mbind MPOL_PREFERRED before cudaHostRegister faults it in), "log" only reports where it is.
+# Otherwise the pages land on the socket the registering thread happens to run on, and a far-socket table caps the
+# GPU's random row gather near 35 GB/s vs 112-322 GB/s local (PKERN6 mb2, VR200).
+_TABLE_NUMA = os.environ.get("SGLANG_Q38_PLE_TABLE_NUMA", "0")
+_AARCH64 = os.uname().machine in ("aarch64", "arm64")
+_SYS_MBIND, _SYS_MOVE_PAGES = (235, 239) if _AARCH64 else (237, 279)
+_MPOL_PREFERRED = 1
 # A PMD huge page with 64 KiB base pages; mapping starts are aligned to it.
 _HUGEPAGE_ALIGN = 512 << 20
 _MADV_DONTNEED = 4
@@ -1004,6 +1012,7 @@ def _pinned_hugepage_table(
         offset = -base % _HUGEPAGE_ALIGN
         if not _madvise(base + offset, nbytes, _MADV_HUGEPAGE):
             raise OSError("madvise(MADV_HUGEPAGE) failed")
+        node = _prefer_gpu_node(base + offset, nbytes) if _TABLE_NUMA == "1" else None
         storage = torch.frombuffer(raw, dtype=torch.uint8, count=nbytes, offset=offset)
         rc = int(torch.cuda.cudart().cudaHostRegister(base + offset, nbytes, 0))
         if rc != 0:
@@ -1024,7 +1033,56 @@ def _pinned_hugepage_table(
         dtype,
         _anon_huge_pages(),
     )
+    if _TABLE_NUMA in ("1", "log"):
+        logger.info(
+            "SGLANG_Q38_PLE_TABLE_NUMA=%s: GPU host node %s, preferred %s, sampled pages per node %s",
+            _TABLE_NUMA, _gpu_host_numa_node(), node, _page_nodes(base + offset, nbytes),
+        )
     return table
+
+
+def _gpu_host_numa_node() -> Optional[int]:
+    """The current GPU's host NUMA node: cudaDevAttrHostNumaId (134), else sysfs."""
+    try:
+        with open("/proc/self/maps") as f:
+            paths = sorted({ln.split()[-1] for ln in f if "libcudart.so" in ln})
+        value = ctypes.c_int(-1)
+        if paths and ctypes.CDLL(paths[0]).cudaDeviceGetAttribute(
+            ctypes.byref(value), 134, torch.cuda.current_device()
+        ) == 0 and value.value >= 0:
+            return value.value
+    except (OSError, AttributeError):
+        pass
+    return _gpu_numa_node()
+
+
+def _prefer_gpu_node(ptr: int, nbytes: int) -> Optional[int]:
+    """mbind(MPOL_PREFERRED) the range to the GPU's host node before its first touch."""
+    node, libc = _gpu_host_numa_node(), _libc()
+    if node is None or libc is None:
+        logger.warning("SGLANG_Q38_PLE_TABLE_NUMA: no GPU host node (%s) or libc; table left unplaced", node)
+        return None
+    mask = ctypes.c_ulong(1 << node)
+    if libc.syscall(_SYS_MBIND, ctypes.c_void_p(ptr), ctypes.c_ulong(nbytes), _MPOL_PREFERRED,
+                    ctypes.byref(mask), ctypes.c_ulong(65), 0):
+        logger.warning("SGLANG_Q38_PLE_TABLE_NUMA: mbind to node %d failed (errno %d)", node, ctypes.get_errno())
+        return None
+    return node
+
+
+def _page_nodes(ptr: int, nbytes: int, samples: int = 4096) -> dict:
+    """{node: pages} over `samples` pages spread across the range (move_pages query)."""
+    libc = _libc()
+    if libc is None:
+        return {}
+    step = max(mmap.PAGESIZE, (nbytes // samples) // mmap.PAGESIZE * mmap.PAGESIZE)
+    pages = (ctypes.c_void_p * samples)(*[ptr + i * step for i in range(samples)])
+    status = (ctypes.c_int * samples)()
+    libc.syscall(_SYS_MOVE_PAGES, 0, ctypes.c_ulong(samples), pages, None, status, 0)
+    out: dict = {}
+    for v in status:
+        out[v] = out.get(v, 0) + 1
+    return out
 
 
 def _clear_cuda_last_error() -> None:

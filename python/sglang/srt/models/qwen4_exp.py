@@ -178,6 +178,18 @@ def _k46_ple_tail_kernel(h_ptr, gv_ptr, conv_ptr, valid_ptr, out_ptr, live_rows,
     tl.store(out_ptr + row * N + cols, (h + s).to(tl.bfloat16), mask=m)
 
 
+def _k46_contract(full_hidden, gated_value, valid, out, batch) -> bool:
+    """_k46_ple_tail's contract with conv_output shaped like gated_value (SGLANG_Q38_PLE_CONV_TAIL)."""
+    return (
+        full_hidden.dim() == 2 and out.shape == full_hidden.shape
+        and gated_value.dim() == 2 and gated_value.shape[1] == full_hidden.shape[1]
+        and gated_value.shape[0] <= full_hidden.shape[0] and batch.physical_tokens == full_hidden.shape[0]
+        and all(t.dtype == torch.bfloat16 and t.is_cuda and t.is_contiguous() for t in (full_hidden, gated_value, out))
+        and (valid is None or (valid.dtype == torch.bool and valid.shape == (gated_value.shape[0],)
+                               and valid.is_contiguous()))
+    )
+
+
 def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> bool:
     """out = full_hidden + pad(where(valid, gated_value + conv_output, 0)); False (nothing launched) off-contract."""
     total = full_hidden.shape[0]
@@ -1446,12 +1458,48 @@ class Qwen4ExpPLELayer(nn.Module):
         y = norm(x.flatten(-2, -1))
         return y.unflatten(-1, (self.hc_count, self.hidden_size))
 
+    def _fused_gate_chain(self, key, query, value, batch):
+        """SGLANG_Q38_PLE_GATE_CHAIN=1 (PKERN6): (gated_value, norm_conv(gated_value)) as [T, HC * H] from one kernel
+        on the stock JIT-norm + fused-gate-post prefill path, else None."""
+        if not _ple_fused.gate_chain_on() or batch.use_decode_fast_path or not _PLE_PREFILL_FUSED_GATE:
+            return None
+        if self.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
+            return None
+        from sglang.kernels.ops.elementwise import qwen4_gate as qg
+
+        norms = (self.norm_key, self.norm_query, self.norm_conv)
+        if not (
+            key.is_cuda
+            and key.dtype == torch.bfloat16
+            and query.dtype == key.dtype
+            and value.dtype == key.dtype
+            and self.hidden_size == 2560
+            and key.shape == query.shape
+            and key.shape[1] == self.hc_count * self.hidden_size
+            and key.stride(1) == 1
+            and query.stride(1) == 1
+            and value.is_contiguous()
+            and value.shape == (key.shape[0], self.hidden_size)
+            and all(n._jit_group_size == 2560 and n.weight.dtype == key.dtype for n in norms)
+            and len({n.eps for n in norms}) == 1
+            and qg.qwen4_gate_post_ready(key.device)
+        ):
+            return None
+        divide = qg._POST_STATE["divide"]
+        return _ple_fused.fused_gate_chain(
+            key, query, value, self.norm_key.weight, self.norm_query.weight, self.norm_conv.weight,
+            self.norm_key.eps, divide, *qg._post_consts(divide),
+        )
+
     def _short_conv(
         self,
         x: torch.Tensor,
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
-    ) -> torch.Tensor:
+        tail: Optional[tuple] = None,
+    ) -> Optional[torch.Tensor]:
+        """``tail`` = (hidden, gated_value, valid, out): SGLANG_Q38_PLE_CONV_TAIL may write the K46 tail into
+        ``out`` from the conv pass and return None."""
         if x.shape[0] == 0:
             return x
         short_conv = get_token_to_kv_pool().layer_router.read(
@@ -1510,6 +1558,16 @@ class Qwen4ExpPLELayer(nn.Module):
             state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
             track = _ple_track_targets(forward_batch, batch)
             offsets = (batch.lengths,) if track is None else (batch.lengths, track[1])
+            if tail is not None and _ple_fused.conv_tail_on():
+                states = _ple_fused.fused_short_conv_extend_tail(
+                    x, state, weight, batch, dilation=self.short_conv_dilation, state_offsets=offsets,
+                    hidden=tail[0], gated=tail[1], valid=tail[2], out=tail[3],
+                )
+                del state
+                conv_state[batch.state_indices] = states[0].to(dtype=conv_state.dtype)
+                if track is not None:
+                    conv_state[track[0]] = states[1].to(dtype=conv_state.dtype)
+                return None
             conv_tokens, states = _ple_fused.fused_short_conv_extend(
                 x,
                 state,
@@ -1752,58 +1810,62 @@ class Qwen4ExpPLELayer(nn.Module):
                 "PLE hidden size does not match its hyper-connection layout: "
                 f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
             )
-        key = key.reshape(token_count, hc_count, hidden_size)
-        query = hidden_states.reshape(token_count, hc_count, hidden_size)
-        key_normed = self._apply_ple_norm(self.norm_key, key)
-        query_normed = self._apply_ple_norm(self.norm_query, query)
-        from sglang.kernels.ops.elementwise.qwen4_gate import (
-            can_fuse_qwen4_gate_reduce,
-            fused_qwen4_gate_reduce,
-        )
-
-        fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-            and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
-        )
-        fused_gate_post = False
-        if fused_gate_reduce:
-            gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
+        chain = self._fused_gate_chain(key, hidden_states, value, batch)
+        if chain is not None:
+            gated_value, gated_value_normed = chain
         else:
-            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
-            if _PLE_PREFILL_FUSED_GATE and not batch.use_decode_fast_path:
-                from sglang.kernels.ops.elementwise.qwen4_gate import (
-                    can_fuse_qwen4_gate_post,
-                    fused_qwen4_gate_post,
-                    qwen4_gate_post_ready,
-                )
+            key = key.reshape(token_count, hc_count, hidden_size)
+            query = hidden_states.reshape(token_count, hc_count, hidden_size)
+            key_normed = self._apply_ple_norm(self.norm_key, key)
+            query_normed = self._apply_ple_norm(self.norm_query, query)
+            from sglang.kernels.ops.elementwise.qwen4_gate import (
+                can_fuse_qwen4_gate_reduce,
+                fused_qwen4_gate_reduce,
+            )
 
-                # The reduction above stays torch's; the rest of the chain is one
-                # kernel, bitwise to it (self-tested over every BF16 gate input).
-                fused_gate_post = can_fuse_qwen4_gate_post(
-                    gate, value
-                ) and qwen4_gate_post_ready(gate.device)
-        if fused_gate_post:
-            gated_value = fused_qwen4_gate_post(gate, value)
-        elif not fused_gate_reduce:
-            gate = gate / math.sqrt(hidden_size)
-            fused_gate_value = False
-            if batch.use_decode_fast_path:
-                from sglang.kernels.ops.elementwise.qwen4_gate import (
-                    can_fuse_qwen4_gate_value,
-                    fused_qwen4_gate_value,
-                )
-
-                fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
-            if fused_gate_value:
-                gated_value = fused_qwen4_gate_value(gate, value)
+            fused_gate_reduce = (
+                self.ple_embedding.enable_ple_fusion
+                and batch.mode.is_target_verify()
+                and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
+            )
+            fused_gate_post = False
+            if fused_gate_reduce:
+                gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
             else:
-                gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-                gate = torch.sigmoid(gate)
-                gated_value = gate * value.unsqueeze(-2)
-        gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
-        gated_value = gated_value.flatten(-2)
-        gated_value_normed = gated_value_normed.flatten(-2)
+                gate = (key_normed * query_normed).sum(dim=-1, keepdim=True)
+                if _PLE_PREFILL_FUSED_GATE and not batch.use_decode_fast_path:
+                    from sglang.kernels.ops.elementwise.qwen4_gate import (
+                        can_fuse_qwen4_gate_post,
+                        fused_qwen4_gate_post,
+                        qwen4_gate_post_ready,
+                    )
+
+                    # The reduction above stays torch's; the rest of the chain is one
+                    # kernel, bitwise to it (self-tested over every BF16 gate input).
+                    fused_gate_post = can_fuse_qwen4_gate_post(
+                        gate, value
+                    ) and qwen4_gate_post_ready(gate.device)
+            if fused_gate_post:
+                gated_value = fused_qwen4_gate_post(gate, value)
+            elif not fused_gate_reduce:
+                gate = gate / math.sqrt(hidden_size)
+                fused_gate_value = False
+                if batch.use_decode_fast_path:
+                    from sglang.kernels.ops.elementwise.qwen4_gate import (
+                        can_fuse_qwen4_gate_value,
+                        fused_qwen4_gate_value,
+                    )
+
+                    fused_gate_value = can_fuse_qwen4_gate_value(gate, value)
+                if fused_gate_value:
+                    gated_value = fused_qwen4_gate_value(gate, value)
+                else:
+                    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+                    gate = torch.sigmoid(gate)
+                    gated_value = gate * value.unsqueeze(-2)
+            gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
+            gated_value = gated_value.flatten(-2)
+            gated_value_normed = gated_value_normed.flatten(-2)
         if self.ple_embedding.enable_ple_fusion and batch.mode.is_target_verify():
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
@@ -1827,11 +1889,17 @@ class Qwen4ExpPLELayer(nn.Module):
             if can_fuse_qwen4_verify_conv(*conv_args):
                 output = fused_qwen4_verify_conv(*conv_args)
                 return _pad_token_rows(output, batch.physical_tokens)
+        valid = None if batch.use_decode_fast_path else batch.valid_tokens
         conv_output = self._short_conv(
             gated_value_normed,
             forward_batch,
             batch,
+            tail=(full_hidden, gated_value, valid, k46_residual_out)
+            if k46_residual_out is not None and _k46_contract(full_hidden, gated_value, valid, k46_residual_out, batch)
+            else None,
         )
+        if conv_output is None:
+            return None
         if k46_residual_out is not None and _k46_ple_tail(
             full_hidden,
             gated_value,

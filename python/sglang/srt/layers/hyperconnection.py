@@ -71,6 +71,41 @@ _HC_RSTD_MIN_ROWS = (
 _HC_RSTD_BUILT: list = []
 _HC_RSTD_LOGGED: list = []
 _HC_RSTD_READ_LOGGED: list = []
+# PKERN6 debug (SGLANG_Q38_HC_RSTD_READ_CHECK=1, eager only): each K18 site also runs the stock chain and logs the
+# differences ("K18CHK"); outputs stay the K18 ones.
+_K18_SITES: dict = {}
+_K18_LINES: list = [0]
+
+
+def _k18_chk_on() -> bool:
+    return (
+        os.environ.get("SGLANG_Q38_HC_RSTD_READ_CHECK", "0") == "1"
+        and not torch.cuda.is_current_stream_capturing()
+        and _K18_LINES[0] < 2000
+    )
+
+
+def _k18_diff(got: torch.Tensor, ref: torch.Tensor, chunk: int = 2048) -> str:
+    got = got.reshape(got.shape[0], -1)
+    ref = ref.reshape(ref.shape[0], -1)
+    if got.shape != ref.shape:
+        return f"shape {tuple(got.shape)} vs {tuple(ref.shape)}"
+    mx = dn = rn = 0.0
+    neq = 0
+    for i in range(0, got.shape[0], chunk):
+        g, r = got[i : i + chunk], ref[i : i + chunk]
+        d = g.float() - r.float()
+        mx = max(mx, d.abs().max().item())
+        dn += d.square().sum().item()
+        rn += r.float().square().sum().item()
+        neq += (g != r).sum().item()
+    return f"maxabs={mx:.4g} rel={(dn / max(rn, 1e-30)) ** 0.5:.4g} neq={neq}/{got.numel()}"
+
+
+def _k18_log(kind: str, module, rows: int, **parts: str) -> None:
+    _K18_LINES[0] += 1
+    site = _K18_SITES.setdefault(id(module), len(_K18_SITES))
+    logger.info("K18CHK %s site=%d rows=%d %s", kind, site, rows, " | ".join(f"{k}: {v}" for k, v in parts.items()))
 
 _HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
 
@@ -1013,6 +1048,31 @@ class GatedResidual(HyperConnectionBase):
         next_mix._premixed = (normalized, mixed)
         return combined, normalized, next_partials
 
+    def _edge_read_fp32(self, hyper_input: torch.Tensor, chunk: int = 4096):
+        """(mixed bf16 [rows, hs], gate totals fp32 [rows, hc]) of this read computed in fp32 (debug control)."""
+        hc, hs = self.hc_count, self.hidden_size
+        w1 = 1.0 + self.hc_norm.weight.float().view(hc, hs)
+        w_down = self.input_mix_weight_down.weight.float()
+        w_up = self.input_mix_weight_up.weight.float()
+        w_inj = self.block_inject_weight.weight.float()
+        eps = self.hc_norm.variance_epsilon
+        mixed = hyper_input.new_empty((hyper_input.shape[0], hs))
+        tot = torch.empty((hyper_input.shape[0], hc), dtype=torch.float32, device=hyper_input.device)
+        tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            for i in range(0, hyper_input.shape[0], chunk):
+                x = hyper_input[i : i + chunk].float().view(-1, hc, hs)
+                n = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * w1
+                n2 = n.view(-1, hc * hs)
+                low = F.silu((n2 @ w_down.t()) / hc)
+                gate = torch.sigmoid(low @ w_up.t()).view(-1, hc, hs)
+                mixed[i : i + chunk] = (gate * n).mean(1).to(mixed.dtype)
+                tot[i : i + chunk] = n2 @ w_inj.t()
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = tf32
+        return mixed, tot
+
     def _rstd_admits(
         self,
         block_output: torch.Tensor,
@@ -1064,6 +1124,27 @@ class GatedResidual(HyperConnectionBase):
         combined, next_partials, mixed = prefill_boundary(
             block_output, hyper_input, partials, next_mix._rstd_site, next_norm.variance_epsilon
         )
+        if _k18_chk_on():
+            from sglang.kernels.ops.elementwise.hc_combine_extend import hc_combine_extend
+
+            chk = getattr(self, "_k18_chk", None)
+            self._k18_chk = None
+            after_read = chk is not None and chk[0] is hyper_input
+            ref_comb, ref_nn, ref_np = hc_combine_extend(
+                block_output, hyper_input, self.hc_count, self.hidden_size,
+                partials=None if after_read else partials,
+                normed_residual=chk[1] if after_read else None,
+                inject_weight=self.block_inject_weight.weight if after_read else None,
+                norm_weight=next_norm.weight, eps=next_norm.variance_epsilon,
+                next_inject_weight=next_mix.block_inject_weight.weight,
+            )
+            keep = next_mix._premixed
+            next_mix._premixed = None
+            ref_mixed = next_mix.mix(ref_comb, ref_nn, ref_np)[0]
+            next_mix._premixed = keep
+            _k18_log("wb_after_read" if after_read else "wb", self, block_output.shape[0],
+                     combined=_k18_diff(combined, ref_comb), next_totals=_k18_diff(next_partials, ref_np),
+                     next_mixed=_k18_diff(mixed, ref_mixed))
         if not _HC_RSTD_LOGGED:
             _HC_RSTD_LOGGED.append(True)
             logger.info(
@@ -1122,11 +1203,55 @@ class GatedResidual(HyperConnectionBase):
                     self.hc_norm.weight.data,
                 )
             read = prefill_read(hyper_input, self._rstd_site, self.hc_norm.variance_epsilon)
+            if read is not None and _k18_chk_on():
+                side = (self._premixed is not None, getattr(self, "_fold_entry", None) is not None,
+                        self._mtp_prenorm is not None)
+                ref_mixed, (_, ref_normed, ref_part) = self.mix(hyper_input, release=release)
+                ref_tot = torch.cat([
+                    F.linear(ref_normed[i : i + 2048].float(), self.block_inject_weight.weight.float())
+                    for i in range(0, ref_normed.shape[0], 2048)
+                ])
+                self._k18_chk = (hyper_input, ref_normed)
+                _k18_log("read", self, hyper_input.shape[0], side=str(side),
+                         ref_part=str(None if ref_part is None else tuple(ref_part.shape)),
+                         mixed=_k18_diff(read[1], ref_mixed), totals=_k18_diff(read[0], ref_tot))
             if read is not None:
                 if not _HC_RSTD_READ_LOGGED:
                     _HC_RSTD_READ_LOGGED.append(True)
                     logger.info("HC K18 read on (SGLANG_Q38_HC_RSTD_READ): first rows=%d", hyper_input.shape[0])
                 return read[1], (hyper_input, hyper_input.new_empty((0,)), read[0])
+        if (
+            rstd_read
+            and normalized_input is None
+            and partials is None
+            and os.environ.get("SGLANG_Q38_HC_EDGE_FP32", "0") == "1"
+            and _HC_RSTD_MIN_ROWS
+            and self._rstd_ok
+            and hyper_input.shape[0] >= _HC_RSTD_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # PKERN6 numerics control (debug): this read in fp32 (norm, both mix GEMMs without TF32, gate totals);
+            # the write-back then takes the K18 boundary from these totals, as after a K18 read.
+            mixed, tot = self._edge_read_fp32(hyper_input)
+            if _k18_chk_on():
+                from sglang.kernels.ops.gemm.hc_rstd import prefill_read, prepare_site
+
+                if self._rstd_site is None:
+                    self._rstd_site = prepare_site(
+                        self.input_mix_weight_down.weight.data, self.block_inject_weight.weight.data,
+                        self.input_mix_weight_up.weight.data, self.hc_norm.weight.data,
+                    )
+                k18 = prefill_read(hyper_input, self._rstd_site, self.hc_norm.variance_epsilon)
+                ref_mixed, (_, ref_normed, _) = self.mix(hyper_input, release=release)
+                ref_tot = torch.cat([
+                    F.linear(ref_normed[i : i + 2048].float(), self.block_inject_weight.weight.float())
+                    for i in range(0, ref_normed.shape[0], 2048)
+                ])
+                parts = dict(stock_mixed=_k18_diff(ref_mixed, mixed), stock_totals=_k18_diff(ref_tot, tot))
+                if k18 is not None:
+                    parts.update(k18_mixed=_k18_diff(k18[1], mixed), k18_totals=_k18_diff(k18[0], tot))
+                _k18_log("fp32ref", self, hyper_input.shape[0], **parts)
+            return mixed, (hyper_input, hyper_input.new_empty((0,)), tot)
         premixed = self._premixed
         if premixed is not None:
             self._premixed = None
