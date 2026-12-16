@@ -29,6 +29,7 @@ u-cache tracks no decode-time state (gdn_ucache_track_snapshots).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Callable, Optional
 
 import msgspec
@@ -75,6 +76,11 @@ class GdnUcacheBuffers(msgspec.Struct, frozen=True, kw_only=True):
     flush_min: int
     # The "slots" dimension above is the request table's rows (row 0 = padding), not Mamba slots.
     by_request_row: bool = False
+    # FCAD (SGLANG_GDN_UCACHE_FOLD_CADENCE = K > 0): every K-th step every live row with a
+    # non-empty window folds. cad_flag int32 [2]: [0] the next verify's decision (set before it),
+    # [1] the decision the last gather used (read by its commit).
+    cad_k: int = 0
+    cad_flag: Optional[torch.Tensor] = None
 
 
 class GdnUcacheRows(msgspec.Struct, frozen=True, kw_only=True):
@@ -120,6 +126,44 @@ def gdn_ucache_flush_options(device: torch.device) -> GdnUcacheFlushOptions:
             f"kernel, got SM{capability[0]}{capability[1]}"
         )
     return opts
+
+
+def gdn_ucache_fold_cadence(max_num_draft_tokens: int) -> int:
+    # FCAD: K steps between forced folds. K <= (flush_min - 1) // T + 1 (4 at T = 4) keeps every
+    # fold on a cadence step for any acceptance (K - 1 steps of <= T accepted tokens after a fold
+    # stay below flush_min); a larger K is still correct, only less aligned. os.environ: a
+    # measurement key, not in envs.
+    k = int(os.environ.get("SGLANG_GDN_UCACHE_FOLD_CADENCE", "0") or 0)
+    if k < 0:
+        raise ValueError(f"SGLANG_GDN_UCACHE_FOLD_CADENCE={k}")
+    return k
+
+
+def set_gdn_ucache_fold_cadence(*, buffers: GdnUcacheBuffers, forward_iter: Optional[int]) -> None:
+    """FCAD: this step's forced-fold flag (stream-ordered, before the verify that reads it)."""
+    global _cad_logged
+    if buffers.cad_k <= 0:
+        if _CAD_ARM > 0 and not _cad_logged:
+            _cad_logged = 2
+            logger.warning("SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM=%d without a boot cadence: no-op", _CAD_ARM)
+        return
+    k = buffers.cad_k if _CAD_ARM < 0 else _CAD_ARM
+    if torch.cuda.is_current_stream_capturing():
+        # graph capture (decode graphs, or a metadata glue graph, which would freeze the flag):
+        # leave the cell alone; gather and commit read the same cell, so any value is correct.
+        return
+    if _cad_logged < 2:
+        _cad_logged += 1
+        (logger.info if forward_iter is not None else logger.warning)(
+            "GDN u-cache FCAD: fold cadence %d, forward_iter %s", k, forward_iter
+        )
+    buffers.cad_flag[:1].fill_(int(k > 0 and forward_iter is not None and forward_iter % k == 0))
+
+
+_cad_logged = 0
+# q38_ab arm toggle (SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM, read per step; -1 = the boot cadence, 0 = no forced
+# folds): the gather / commit kernels and the replay build stay the boot's (FCAD on), only the flag changes.
+_CAD_ARM = int(os.environ.get("SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM") or -1)
 
 
 def gdn_ucache_flush_min(max_num_draft_tokens: int) -> int:
@@ -190,6 +234,8 @@ def allocate_gdn_ucache(
         cache_base=zeros((num_slots,), torch.int32),
         flush_min=gdn_ucache_flush_min(max_num_draft_tokens),
         by_request_row=by_request_row,
+        cad_k=gdn_ucache_fold_cadence(max_num_draft_tokens),
+        cad_flag=zeros((2,), torch.int32),
     )
 
 
@@ -204,7 +250,9 @@ def _gather_rows_kernel(
     hist_out_ptr,
     base_out_ptr,
     num_rows,
+    cad_ptr,
     BLOCK: tl.constexpr,
+    CAD: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = offs < num_rows
@@ -212,6 +260,11 @@ def _gather_rows_kernel(
     live = in_range & (slot > 0)
     hist = tl.load(hist_pool_ptr + slot, mask=live, other=0)
     base = tl.load(base_pool_ptr + slot, mask=live, other=0)
+    if CAD:  # FCAD: bit 8 forces this row's fold (the replay kernel decodes it)
+        flag = tl.load(cad_ptr)
+        hist = tl.where(live & (flag != 0) & (hist > 0), hist | 256, hist)
+        # the decision this verify used, for its commit (the next step's flag may land before it)
+        tl.store(cad_ptr + 1 + offs * 0, tl.zeros_like(offs) + flag, mask=offs == 0)
     tl.store(slots_out_ptr + offs, tl.where(live, slot, -1).to(tl.int32), in_range)
     tl.store(hist_out_ptr + offs, hist, in_range)
     tl.store(base_out_ptr + offs, base, in_range)
@@ -225,8 +278,10 @@ def _commit_cursors_kernel(
     base_pool_ptr,
     num_rows,
     flush_min,
+    cad_ptr,
     RING_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAD: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = offs < num_rows
@@ -236,6 +291,8 @@ def _commit_cursors_kernel(
     base = tl.load(base_pool_ptr + slot, mask=live, other=0)
     num_accept = tl.load(num_accept_tokens_ptr + offs, mask=live, other=0).to(tl.int32)
     folded = hist >= flush_min
+    if CAD:  # FCAD: the rows the gather forced folded too
+        folded = folded | ((tl.load(cad_ptr + 1) != 0) & (hist > 0))
     new_base = tl.where(folded, (base + hist) & RING_MASK, base)
     new_hist = tl.where(folded, num_accept, hist + num_accept)
     tl.store(base_pool_ptr + slot, new_base, live)
@@ -255,7 +312,9 @@ def _gather_request_rows_kernel(
     base_out_ptr,
     ring_out_ptr,
     num_rows,
+    cad_ptr,
     BLOCK: tl.constexpr,
+    CAD: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = offs < num_rows
@@ -264,6 +323,11 @@ def _gather_request_rows_kernel(
     row = tl.load(rows_ptr + offs, mask=live, other=0).to(tl.int64)
     hist = tl.load(hist_pool_ptr + row, mask=live, other=0)
     base = tl.load(base_pool_ptr + row, mask=live, other=0)
+    if CAD:  # FCAD: bit 8 forces this row's fold (the replay kernel decodes it)
+        flag = tl.load(cad_ptr)
+        hist = tl.where(live & (flag != 0) & (hist > 0), hist | 256, hist)
+        # the decision this verify used, for its commit (the next step's flag may land before it)
+        tl.store(cad_ptr + 1 + offs * 0, tl.zeros_like(offs) + flag, mask=offs == 0)
     tl.store(slots_out_ptr + offs, tl.where(live, slot, -1).to(tl.int32), in_range)
     tl.store(hist_out_ptr + offs, hist, in_range)
     tl.store(base_out_ptr + offs, base, in_range)
@@ -279,8 +343,10 @@ def _commit_request_cursors_kernel(
     base_pool_ptr,
     num_rows,
     flush_min,
+    cad_ptr,
     RING_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAD: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_range = offs < num_rows
@@ -291,6 +357,8 @@ def _commit_request_cursors_kernel(
     base = tl.load(base_pool_ptr + row, mask=live, other=0)
     num_accept = tl.load(num_accept_tokens_ptr + offs, mask=live, other=0).to(tl.int32)
     folded = hist >= flush_min
+    if CAD:  # FCAD: the rows the gather forced folded too
+        folded = folded | ((tl.load(cad_ptr + 1) != 0) & (hist > 0))
     new_base = tl.where(folded, (base + hist) & RING_MASK, base)
     new_hist = tl.where(folded, num_accept, hist + num_accept)
     tl.store(base_pool_ptr + row, new_base, live)
@@ -458,6 +526,15 @@ def _refresh_gate_params_kernel(
     tl.store(dst + offs, tl.load(src + offs, mask=mask).to(tl.float32), mask=mask)
 
 
+def _cad_on(buffers: GdnUcacheBuffers, num_rows: int) -> bool:
+    return buffers.cad_k > 0 and buffers.cad_flag is not None
+
+
+def _cad_ptr(buffers: GdnUcacheBuffers) -> torch.Tensor:
+    # a dummy pointer when FCAD is off (CAD=False never reads it)
+    return buffers.cad_flag if buffers.cad_flag is not None else buffers.hist_len
+
+
 def gather_gdn_ucache_rows(
     *,
     slots: torch.Tensor,
@@ -483,7 +560,9 @@ def gather_gdn_ucache_rows(
             rows.hist_len,
             rows.cache_base,
             num_rows,
+            _cad_ptr(buffers),
             BLOCK=_CURSOR_BLOCK,
+            CAD=_cad_on(buffers, num_rows),
         )
     return rows
 
@@ -517,7 +596,9 @@ def _gather_gdn_ucache_request_rows(
             rows.cache_base,
             rows.ring_rows,
             num_rows,
+            _cad_ptr(buffers),
             BLOCK=_CURSOR_BLOCK,
+            CAD=_cad_on(buffers, num_rows),
         )
     return rows
 
@@ -548,8 +629,10 @@ def commit_gdn_ucache_cursors(
             buffers.cache_base,
             num_rows,
             buffers.flush_min,
+            _cad_ptr(buffers),
             RING_MASK=_RING_MASK,
             BLOCK=_CURSOR_BLOCK,
+            CAD=_cad_on(buffers, num_rows),
         )
         return
     _commit_cursors_kernel[(triton.cdiv(num_rows, _CURSOR_BLOCK),)](
@@ -559,8 +642,10 @@ def commit_gdn_ucache_cursors(
         buffers.cache_base,
         num_rows,
         buffers.flush_min,
+        _cad_ptr(buffers),
         RING_MASK=_RING_MASK,
         BLOCK=_CURSOR_BLOCK,
+        CAD=_cad_on(buffers, num_rows),
     )
 
 
