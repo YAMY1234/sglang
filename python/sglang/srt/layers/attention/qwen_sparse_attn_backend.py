@@ -492,6 +492,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
         self._prefill_host_path = envs.SGLANG_ENABLE_QSA_PREFILL_HOST_PATH.get()
+        # PHOR reads end at any prompt end, so an extend may start inside a compress group.
+        self._mid_group_extend = envs.SGLANG_PHOR.get()
         # (indexer metadata, host extend lens, host pool ids) of the last extend
         # metadata built here; capture_mtp_sparse_indices uses it only for that
         # same metadata object.
@@ -764,8 +766,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         group_end_positions = blocks * compress_ratio + (compress_ratio - 1)
         member_rows = None
         if row_token_starts is not None:
-            # member_rows index this forward's packed token rows;
-            # the chunk is group-aligned, so a group starts at block * ratio - prefix.
+            # member_rows index this forward's packed token rows; every planned group
+            # lies wholly in the chunk, so it starts at block * ratio - prefix.
             member_rows = torch.where(
                 valid,
                 row_token_starts[rows] + blocks * compress_ratio - prefix_lens[rows],
@@ -780,6 +782,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         speculative_paged: bool,
         token_slot_table,
         sequence_lengths,
+        mid_group: bool = False,
     ):
         ratio = self.token_to_kv_pool.qsa_compress_ratio
         lengths = sequence_lengths.long()
@@ -800,22 +803,89 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError("QSA extend write plan requires extend_seq_lens")
         extend_lens = extend_lens.long()[: lengths.numel()]
         prefix_lens = (lengths - extend_lens).clamp_min(0)
-        # Prefix sharing is page-granular and the page is a ratio
-        # multiple, so a matched prefix always covers whole groups. A
-        # misaligned prefix would leave a shared group half-written.
-        torch._assert_async((prefix_lens % ratio == 0).all())
+        if mid_group:
+            # A group straddling a prefix end is compressed from the head plan
+            # (_qsa_head_plan); member rows start at the first whole group.
+            start_blocks = (prefix_lens + (ratio - 1)) // ratio
+        else:
+            # Prefix sharing is page-granular and the page is a ratio
+            # multiple, so a matched prefix always covers whole groups. A
+            # misaligned prefix would leave a shared group half-written.
+            torch._assert_async((prefix_lens % ratio == 0).all())
+            start_blocks = prefix_lens // ratio
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
         row_token_starts = torch.cumsum(extend_lens, 0) - extend_lens
         return self._qsa_write_plan(
             token_slot_table=token_slot_table,
-            start_blocks=prefix_lens // ratio,
+            start_blocks=start_blocks,
             end_blocks=end_blocks,
             capacity=capacity,
             compress_ratio=ratio,
             row_token_starts=row_token_starts,
             prefix_lens=prefix_lens,
+        )
+
+    def _qsa_mid_group_rows(self, forward_batch, batch_size: int):
+        """(row, prefix, extend, first token row) of each extend row whose prefix ends
+        inside a compress group, from the host lengths; None when all are aligned."""
+        prefix = forward_batch.extend_prefix_lens_cpu
+        ratio = self.token_to_kv_pool.qsa_compress_ratio
+        if not any(p % ratio for p in prefix[:batch_size]):
+            return None
+        extend = forward_batch.extend_seq_lens_cpu
+        rows, start = [], 0
+        for i in range(batch_size):
+            p, e = int(prefix[i]), int(extend[i])
+            if p % ratio:
+                rows.append((i, p, e, start))
+            start += e
+        return rows
+
+    def _qsa_head_plan(self, mid_rows, row_req_pool_indices, token_slot_table) -> dict:
+        """Groups that straddle a prefix end and complete in this forward: members before
+        the prefix end are in the request's pending ring (the native ring rule put them
+        there, or a PHOR read did), the rest are this forward's first rows. Ring members
+        and the group's RoPE coordinate are captured now, before any layer of this
+        forward writes the ring (its later rows may reuse those slots)."""
+        pool = self.token_to_kv_pool
+        ratio = pool.qsa_compress_ratio
+        ring = pool.qsa_pending_ring_rows
+        rows, starts, ring_pos, dst, src = [], [], [], [], []
+        for i, p, e, first in mid_rows:
+            g0 = p - p % ratio
+            if p + e < g0 + ratio:
+                continue  # ends inside the group: it stays pending (native ring rule)
+            h = len(rows)
+            rows.append(i)
+            starts.append(g0)
+            ring_pos += [(g0 + j) % ring for j in range(ratio)]
+            dst += [h * ratio + j for j in range(p - g0, ratio)]
+            src += [first + g0 + j - p for j in range(p - g0, ratio)]
+        if not rows:
+            return {}
+        n, m = len(rows), len(dst)
+        host = async_h2d(
+            rows + starts + ring_pos + dst + src,
+            dtype=torch.long,
+            device=token_slot_table.device,
+        )
+        rows_t, starts_t, pos_t, dst_t, src_t = host.split(
+            [n, n, n * ratio, m, m]
+        )
+        slots = row_req_pool_indices.long()[rows_t].repeat_interleave(ratio) * ring + pos_t
+        return dict(
+            head_keys=tuple(buf[slots] for buf in pool.qsa_key_state_buffer_pool),
+            head_rope=pool.qsa_rope_position_buffer[slots],
+            head_dst=dst_t,
+            head_src=src_t,
+            head_write_locs=(
+                token_slot_table[rows_t, starts_t].long() // ratio
+            ).to(torch.int32),
+            head_group_locs=torch.arange(
+                n * ratio, dtype=torch.int32, device=token_slot_table.device
+            ).view(n, ratio),
         )
 
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
@@ -928,15 +998,31 @@ class QwenSparseAttnBackend(AttentionBackend):
         pending_ring_slots = None
         compress_group_ring_locs = None
         extend_rope_matrix = None
+        decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
+        mid_rows = None
+        if (
+            self._mid_group_extend
+            and not decode_like
+            and forward_batch.extend_prefix_lens_cpu is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+        ):
+            mid_rows = self._qsa_mid_group_rows(
+                forward_batch, int(sequence_lengths.numel())
+            )
         write_locs, group_positions, group_sequence_ids, group_member_rows = (
             self._qsa_build_write_plan(
                 forward_batch=forward_batch,
                 speculative_paged=speculative_paged,
                 token_slot_table=token_slot_table,
                 sequence_lengths=sequence_lengths,
+                mid_group=mid_rows is not None,
             )
         )
-        decode_like = speculative_paged or forward_batch.forward_mode.is_decode()
+        head_plan = (
+            {}
+            if mid_rows is None
+            else self._qsa_head_plan(mid_rows, row_req_pool_indices, token_slot_table)
+        )
         if decode_like:
             decode_logical_positions = (
                 logical_positions.to(torch.int32)
@@ -1009,6 +1095,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and decode_logical_positions is not None
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
+            **head_plan,
         )
         if self._prefill_host_path and self._mtp_shared_sparse_indices is not None:
             self._mtp_anchor_host_src = (

@@ -101,6 +101,16 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    # Extend whose prefix ends inside a group (a PHOR read, a chunk cut off a group): one entry per
+    # group that straddles the prefix end and completes in this forward. head_keys[i] holds its
+    # members from the pool's i-th pending ring, captured before this forward writes the ring;
+    # rows head_dst take this forward's token rows head_src. None on group-aligned extends.
+    head_keys: Optional[Tuple[torch.Tensor, ...]] = None
+    head_rope: Optional[torch.Tensor] = None
+    head_dst: Optional[torch.Tensor] = None
+    head_src: Optional[torch.Tensor] = None
+    head_write_locs: Optional[torch.Tensor] = None
+    head_group_locs: Optional[torch.Tensor] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
