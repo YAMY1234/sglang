@@ -14,6 +14,10 @@ _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)),
 _OUT = ((17, 28, 32, Plan(12, 2, 8, 2)), (29, 32, 32, Plan(6, 4, 10, 1)), (33, 36, 48, Plan(6, 4, 10, 1)), (37, 40, 48, Plan(6, 4, 8, 2)),
         (41, 48, 48, Plan(6, 4, 10, 1)), (49, 64, 64, Plan(6, 4, 8, 2)), (65, 80, 80, Plan(6, 4, 4, 2)), (81, 96, 96, Plan(6, 4, 8, 2)),
         (97, 112, 112, Plan(6, 4, 8, 2)), (113, 128, 128, Plan(6, 4, 6, 2)), (129, 144, 144, Plan(6, 4, 6, 2)))
+# SGLANG_Q38_MID_ROWS_OUT_KS8=1: 8-way split-K (160 CTAs) at 17-28 and 49-96 rows, -0.2..-0.4 us/call in the late
+# chain (dense/README.md D1b; split-K sum order changes, deterministic).
+if os.environ.get("SGLANG_Q38_MID_ROWS_OUT_KS8", "0") == "1":
+    _OUT = tuple((lo, hi, mp, Plan(8, 4, 9, 2) if (hi <= 28 or 49 <= lo <= 96) else p) for lo, hi, mp, p in _OUT)
 # SGLANG_Q38_MID_ROWS_INPROJ_DEEP=1: at <= 64 rows a deeper ring of half-size stages (kpb 4; same k order, bitwise).
 # The post-wait stream is bound by ring bytes in flight, not by the MMAs (dres/A2-README.md).
 if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_DEEP", "0") == "1":
@@ -27,11 +31,13 @@ _OUT_LO = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_MIN_ROWS", "17"))
 # every row count; cuBLAS split-K otherwise.
 _MID_ROUTER = os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER", "0") == "1"
 MID_ROUTER_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_MAX_ROWS", "256"))
+# N values the router key covers: 512 = MoE router, 640 = QSA index_qk_proj (side stream).
+_MID_ROUTER_NS = tuple(int(v) for v in os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_NS", "512,640").split(","))
 
 
 def mid_plan(m: int, n: int, k: int):
     """(mpad, plan) for an [m, k] x [n, k]^T bf16 GEMM, or None where TRT's DEP8 run does not use mid_rows_mm."""
-    if _MID_ROUTER and k == 2560 and n in (512, 640) and m <= MID_ROUTER_MAX_ROWS:
+    if _MID_ROUTER and k == 2560 and n in _MID_ROUTER_NS and m <= MID_ROUTER_MAX_ROWS:
         return mma_rows(m), (Plan(10, 4, 4, 0) if n == 512 else default_plan(n, k, m, False))
     if n == 2560 and k == 6144 and _OUT_LO <= m < 17:
         return 32, Plan(6, 4, 10, 1)
