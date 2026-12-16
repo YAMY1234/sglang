@@ -772,6 +772,18 @@ class ModelRunner:
         self.maybe_init_lora_manager()
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        if not self.is_draft_worker:
+            from sglang.srt.layers import q38_lmhead_die_local
+
+            if q38_lmhead_die_local.ENABLED:
+                q38_lmhead_die_local.place_model(self.model)
+            if q38_lmhead_die_local.SHARD_ENABLED:
+                from sglang.srt.runtime_context import get_parallel
+
+                group = get_parallel().tp_group
+                q38_lmhead_die_local.place_shard(
+                    getattr(getattr(self.model, "lm_head", None), "weight", None), group.rank_in_group, group.world_size
+                )
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,
@@ -1318,6 +1330,10 @@ class ModelRunner:
             maybe_downgrade_dtype_for_legacy_gpu(model_config=self.model_config)
 
         set_cuda_arch()
+        if not self.is_draft_worker:
+            from sglang.srt.model_loader import jit_prebuild
+
+            jit_prebuild.start(self.model_config, self.server_args, self.gpu_id)
 
         draft_load_format = self.draft_load_format
         self.load_config = build_load_config(
@@ -1367,6 +1383,12 @@ class ModelRunner:
             get_offloader().post_init()
 
         self.maybe_precompile_model_kernels_after_loading()
+        if not self.is_draft_worker:
+            from sglang.srt.model_loader import jit_prebuild
+
+            jit_prebuild.finish()
+            if jit_prebuild.DIGEST:
+                jit_prebuild.log_weight_digest(self.model)
         install_monokernel_forward(
             model=self.model,
             hf_config=self.model_config.hf_config,

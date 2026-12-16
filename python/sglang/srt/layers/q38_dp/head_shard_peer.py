@@ -206,6 +206,7 @@ def _argmax_push_kernel(
 # Senders write -0.0 as +0.0 (equal value). A buffer is rewritten only by the next call, which a peer starts after its
 # own previous call polled data this rank sent after resetting, so single buffers suffice.
 _LAMPORT = os.environ.get("SGLANG_Q38_HEAD_SHARD_LAMPORT", "1") == "1"
+_DIE_LOCAL = os.environ.get("SGLANG_Q38_HEAD_SHARD_DIE_LOCAL", "0") == "1"
 LAM_ROWS_NP = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_LAM_ROWS_NP", "64"))
 LAM_NP = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_LAM_NP", "256"))  # argmax: CTAs
 LAM_IPC = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_LAM_IPC", "1"))  # argmax: (row, chunk) items a CTA loads at once
@@ -455,7 +456,7 @@ class PeerHeadShard:
             ME=me, G=G, D=D, BLOCK=1024, NPROG=NPROG_ROWS, num_warps=4,
         )
         gathered = self.own(self.hid_off, G * rows * D, torch.bfloat16).view(G * rows, D)
-        logits = torch.mm(gathered, weight[me * shard : (me + 1) * shard].T)
+        logits = _shard_mm(gathered, weight, me, G, shard)
         if k == 1:
             out_val = torch.empty((rows, 1), dtype=torch.float32, device=hidden.device)
             out_idx = torch.empty((rows, 1), dtype=torch.int64, device=hidden.device)
@@ -514,7 +515,7 @@ class PeerHeadShard:
             hidden, self.stage.view(torch.int64), rows, self.base, self.stride, self.lam_hid_off,
             ME=me, G=G, D=D, BD=triton.next_power_of_2(D), NPROG=np_, num_warps=4,
         )
-        return torch.mm(self.stage[: G * rows], weight[me * shard : (me + 1) * shard].T)
+        return _shard_mm(self.stage[: G * rows], weight, me, G, shard)
 
     def can_logits(self, rows: int) -> bool:
         return _LAMPORT and 0 < rows <= self.lg_rows
@@ -535,6 +536,17 @@ class PeerHeadShard:
             ME=me, G=G, CW=LAM_LG_CW, NP=np_, num_warps=8,
         )
         return out
+
+
+def _shard_mm(x: torch.Tensor, weight: torch.Tensor, me: int, G: int, shard: int) -> torch.Tensor:
+    """x @ weight[me*shard:(me+1)*shard].T; from the die-split copy under SGLANG_Q38_HEAD_SHARD_DIE_LOCAL."""
+    if _DIE_LOCAL:
+        from sglang.srt.layers import q38_lmhead_die_local
+
+        out = q38_lmhead_die_local.shard_matmul(x, weight, me, G)
+        if out is not None:
+            return out
+    return torch.mm(x, weight[me * shard : (me + 1) * shard].T)
 
 
 def cpu_group_barrier(cpu_group):

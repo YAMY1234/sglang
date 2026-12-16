@@ -2290,7 +2290,7 @@ _TRT_VERIFY = _env_flag("SGLANG_Q38_QSA_TRT_VERIFY")
 
 
 def _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions,
-                    width, scale, ratio, out, kv_written=False):
+                    width, scale, ratio, out, kv_written=False, gate=None):
     from sglang.kernels.ops.gemm.mid_rows import archs
     from sglang.srt.layers.attention.qsa import pool_union_ws_sm103 as ws103
 
@@ -2298,7 +2298,7 @@ def _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indi
     if cap not in archs.FAST_PATHS["qsa_fp8_verify"]:
         archs.FAST_PATHS["qsa_fp8_verify"] = frozenset(archs.FAST_PATHS["qsa_fp8_verify"] | {cap})
     return ws103._trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
-                             query_positions, width, scale, ratio, out, kv_written=kv_written)
+                             query_positions, width, scale, ratio, out, kv_written=kv_written, gate=gate)
 
 
 def qsa_pool_union_decode_ws(
@@ -2319,19 +2319,24 @@ def qsa_pool_union_decode_ws(
     out=None,
     pdl=True,
     write_new_kv=True,
+    gate=None,
     **launch,
 ):
     """union.qsa_pool_union_decode with kernel 2 warp-specialized; the same arguments and result.
+
+    ``gate`` (bf16 [rows, heads * dim], QSAD1 Q3): the TRT grouped verify applies the output gate and the call
+    returns (out, True); every other path returns (out, False) and leaves the gate to the caller.
 
     Shapes the kernel does not serve (see supported) take union.qsa_pool_union_decode unchanged, with
     ``launch`` (union.LAUNCH) as its launch config."""
     served = supported(q, k_cache, width)
     _log_engaged(block_indices.shape[0], width, k_cache.shape[1], q.device, served)
     if not served:
-        return union.qsa_pool_union_decode(
+        res = union.qsa_pool_union_decode(
             q, k_cache, v_cache, k_new, v_new, loc, req_to_token, row_requests, block_indices, sequence_lens,
             query_positions, width, scale, ratio=ratio, out=out, pdl=pdl, write_new_kv=write_new_kv, **launch,
         )
+        return res if gate is None else (res, False)
     rows, ib = block_indices.shape
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
     q3 = q.view(rows, -1, dim)
@@ -2346,7 +2351,7 @@ def qsa_pool_union_decode_ws(
     if out is None:
         out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
     if rows == 0:
-        return out
+        return out if gate is None else (out, False)
     requests = rows // width
     nb, tb, nt = union.union_buffers(rows, width, ib, ratio)
     dev = q.device
@@ -2370,9 +2375,10 @@ def qsa_pool_union_decode_ws(
 
         res = _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
                               query_positions, width, scale, ratio,
-                              out if (out_given or not ws103._L51_GLUE) else None, kv_written=write_new_kv)
+                              out if (out_given or not ws103._L51_GLUE) else None, kv_written=write_new_kv,
+                              gate=gate)
         if res is not None:
-            return res
+            return res if gate is None else (res, True)
     if UNION_BM and width <= 4:  # the nibble map holds 4 rows per block
         union_tokens_bm(block_indices, sequence_lens, query_positions, loc, req_to_token, row_requests, tok_slots,
                         tok_masks, ntok, ninv, requests, width, ratio, nb, nt, tb, pdl)
@@ -2403,9 +2409,11 @@ def qsa_pool_union_decode_ws(
             **pdl_kw,
         )
     if PERSIST:
-        return union_ps_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
-                               pdl=pdl and PDL)
-    return union_ws_attend(
-        q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
-        splits=_splits_for(requests), pdl=pdl and PDL,
-    )
+        res = union_ps_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
+                              pdl=pdl and PDL)
+    else:
+        res = union_ws_attend(
+            q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out, requests, width, scale, nt,
+            splits=_splits_for(requests), pdl=pdl and PDL,
+        )
+    return res if gate is None else (res, False)

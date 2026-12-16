@@ -43,6 +43,7 @@ def _rows(v):
 _PX = "sglang.kernels.ops.attention.q38_gdn_front.promote_x"
 _MR = "sglang.kernels.ops.gemm.mid_rows"
 _HC = "sglang.srt.layers.q38_dp.hc_tm64"
+_SW = "sglang.kernels.ops.gemm.mid_rows.hc_up_gate_swap"
 _S1 = "sglang.srt.layers.attention.qsa.qsaf_stage1"
 _QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
 _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
@@ -65,6 +66,23 @@ def _fold_rows(v):
 
 
 KEYS = {
+    # HC5 (hc5/pkg/tree2 e3fe32c8): K2 swap-AB, read per call; R5 weight paths at <= WCP / WSMEM rows
+    "SGLANG_Q38_HC_UP_SWAP": [(_HC, "UP_SWAP", _b())],
+    "SGLANG_Q38_HC_UP_SWAP_WCP_ROWS": [(_SW, "WCP_ROWS", lambda v: int("0" if v is None else v))],
+    "SGLANG_Q38_HC_UP_SWAP_WSMEM_ROWS": [(_SW, "WSMEM_ROWS", lambda v: int("0" if v is None else v))],
+    "SGLANG_Q38_HC_UP_SWAP_MIN_ROWS": [(_HC, "UP_SWAP_MIN_ROWS", lambda v: int("0" if v is None else v))],
+    "SGLANG_Q38_HC_UP_SWAP_SMEM_MIN": [(_SW, "SMEM_MIN", lambda v: int("0" if v is None else v))],
+    "SGLANG_Q38_HC_UP_SWAP_CP_STAGES": [(_SW, "CP_STAGES", lambda v: int("3" if v is None else v))],
+    # DRAFT1 F2 / F8 (draft1/ovl6 1b3f680d): read per call
+    "SGLANG_Q38_DRAFT_ENTRY_GATHER": [("sglang.srt.models.qwen4_exp_mtp", "_ENTRY_GATHER", _b())],
+    "SGLANG_Q38_DRAFT_STEP_FOLD": [("sglang.srt.speculative.eagle_worker_v2", "_DRAFT_STEP_FOLD", _b())],
+    # DPOVH F3b (b10c8b68120): qwen4_exp._ple_ids_gather reads lamport.IDS per call (needs SGLANG_Q38_DP_LAMPORT=1 at boot)
+    "SGLANG_Q38_DP_LAMPORT_IDS": [("sglang.srt.layers.q38_dp.lamport", "IDS", _b())],
+    # DPGATE1 (dpgate/README.md §4): TP1 agg recipe Q1 keys, module constants read per call (eagle_utils: ds7 overlay
+    # 3b4e6c1e; overlap_utils: V6f image)
+    "SGLANG_Q35MF_FUSED_ACCEPT": [("sglang.srt.speculative.eagle_utils", "_FUSED_ACCEPT", _b())],
+    "SGLANG_PERFLL_HOST_INDEX_OPS": [("sglang.srt.managers.overlap_utils", "_INDEX_OPS", _b())],
+    "SGLANG_PERFLL_HOST_DECODE_ALLOC": [("sglang.srt.speculative.eagle_utils", "_DECODE_ALLOC", _b())],
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.linear.gdn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b())],
@@ -74,13 +92,42 @@ KEYS = {
     # GDND1 epib: mid_mm_conv_bf16 reads CONV_EPI_BAL per call; _compiled_mm_conv is cached on (fast, bal)
     "SGLANG_Q38_GDN_CONV_EPI_BAL": [(f"{_MR}.mid_rows_mm", "CONV_EPI_BAL", _b())],
     "SGLANG_Q38_HC_UP_W64": [(_HC, "UP_W64", _b())],
-    # QSAV5 _ABX 4 probe (d4a3989c611): the served union phases run twice; in the verify compile key, boot value 0
-    "SGLANG_Q38_QSAV5_ABX": [("sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_fp8_verify", "_ABX",
-                              lambda v: int(("0" if v is None else v) or 0))],
+    # QSAD1: the index prologue fold (q_prep + k_compress in one launch, bit-identical; qsa_indexer reads QPF_ENABLED per
+    # call) and the K21 verify scorer's ring depth / CTAs per SM (verify_score_k21.score reads both per call; stages are in
+    # its compile key, PERSIST only sizes the grid). QPF needs SGLANG_QSA_QPF_SRC_DIR in the boot env.
+    "SGLANG_QSA_QPF": [("sglang.srt.layers.attention.qsa.prologue_fold", "QPF_ENABLED",
+                        lambda v: ("0" if v is None else v) != "0")],
+    "SGLANG_QSA_K21_VSCORE_STAGES": [("sglang.srt.layers.attention.qsa.verify_score_k21", "K_STAGES",
+                                      lambda v: int(("4" if v is None else v) or 4))],
+    "SGLANG_QSA_K21_VSCORE_PERSIST": [("sglang.srt.layers.attention.qsa.verify_score_k21", "PERSIST",
+                                       lambda v: int(("0" if v is None else v) or 0))],
+    # QSAD1 Q3: the output gate inside the TRT grouped verify / its merge (backend reads _QSAD_TRT_GATE per call; the
+    # model passes the gate only while SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1, also a per-call key below).
+    "SGLANG_QSAD_TRT_VERIFY_GATE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_TRT_GATE",
+                                     lambda v: ("0" if v is None else v) == "1")],
+    # Model passes the verify gate to the backend; the backend's pool merge applies it (both read per call).
+    "SGLANG_ENABLE_QSA_POOL_MERGE_GATE": [("sglang.srt.models.qwen4_exp", "_QSA_POOL_MERGE_GATE",
+                                           lambda v: ("0" if v is None else v) == "1"),
+                                          ("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA_POOL_MERGE_GATE",
+                                           lambda v: ("0" if v is None else v) == "1")],
+    # QSAD1 / AUDIT17 F2: the verify row floor of the union / TRT grouped verify path (pool_union_decode.admits reads
+    # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
+    "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
+                                             lambda v: int(("64" if v is None else v) or 64))],
+    # QSAD2 Q8b: K14 MTP pool decode (draft decode straight from the FP8 pool) on attention-DP ranks of attention TP 1.
+    "SGLANG_QSAD_K14_DEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_K14_DEP",
+                             lambda v: ("0" if v is None else v) == "1")],
+    # QSAD2 Q6: target-verify K/V written by the q/k norm-rope launch on Rubin DEP ranks (kv_prestored downstream).
+    "SGLANG_QSAD_KV_FOLD_DEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_KV_FOLD_DEP",
+                                 lambda v: ("0" if v is None else v) == "1")],
     "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
     "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
     "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],
     "SGLANG_Q38_HC_INJ2": [("sglang.kernels.ops.gemm.hc_mix_splitk", "_INJ2", _b())],
+    # QSAV6 compact front (q38fn-rubin-qsav6): verify_topk reads _QSAV6_BM per call; the verify keys on _BM_FLAGS
+    "SGLANG_Q38_QSAV6_BM": [("sglang.srt.layers.attention.qsa.verify_topk", "_QSAV6_BM", _b())],
+    "SGLANG_Q38_QSAV6_BM_FLAGS": [("sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_fp8_verify", "_BM_FLAGS",
+                                   lambda v: int(("3" if v is None else v) or 3) | 1)],
     "SGLANG_Q38_QSAF_TRT_BLKSEL": [("sglang.srt.layers.attention.qsa.pool_union_ws_sm103", "_BLKSEL",
                                     lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
@@ -110,9 +157,6 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     # QSAD1 / AUDIT17 F2: the verify row floor of the union / TRT grouped verify path (pool_union_decode.admits reads
-    # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
-    "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
-                                             lambda v: int(("64" if v is None else v) or 64))],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
     # DENSE4 R107 (q38fn-rubin-dense4 369f979f1d2): the KS = 1 ring cap (compiled kernels key on the ring it gives) and
     # the in_proj table (_inproj() below rebuilds it from both R107 and CTA2)
@@ -144,6 +188,10 @@ KEYS = {
     "SGLANG_Q38_DP_RS_FIN_HOIST": [("sglang.srt.layers.q38_dp.lamport_rs_inject", "_HOIST", _b())],
     # DRAFT1 F6: the MTP forward runs in one LamportSteps region per call (qwen4_exp_mtp reads it per call)
     "SGLANG_Q38_MTP_LAMPORT_REGION": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_REGION", _b())],
+    # DPSYNC1: today's PLE DP chain (id gather, shard lookup, TP all-reduce, scatter) on an attn-TP n-gram boot
+    "SGLANG_Q38_PLE_EMU_GATHER": [("sglang.srt.models.qwen4_exp", "_PLE_EMU_GATHER", _b())],
+    # DPSYNC2 RF: packed_moe captures the routed child of the shared-expert fork first (read per call)
+    "SGLANG_Q38_SHARED_ROUTED_FIRST": [("sglang.srt.layers.q38_dp.packed_moe", "ROUTED_FIRST", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

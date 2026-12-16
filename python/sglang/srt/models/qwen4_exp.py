@@ -127,6 +127,15 @@ _Q38_QSA_EARLY_INDEXER = get_bool_env_var("Q38_QSA_EARLY_INDEXER", "False")
 _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
+
+
+def _qsad_kv_fold_dep() -> bool:
+    """QSAD2 Q6 gate (SGLANG_QSAD_KV_FOLD_DEP, read per call from the QSA backend module: a q38_ab key)."""
+    from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsab_mod
+
+    return qsab_mod._QSAD_KV_FOLD_DEP
+
+
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
 # L41: index_qk_proj rows appended to qkv_proj's weight (TRT layout [qkv | index]); graph decode
 # runs one GEMM and the indexer reads the index plane strided off the fused rows.
@@ -776,8 +785,31 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
     return out
 
 
+def _ple_ids_gather():
+    """F3b (SGLANG_Q38_DP_LAMPORT_IDS with SGLANG_Q38_DP_LAMPORT): the n-gram id all-gather on the
+    Lamport workspace (ids are table rows: 0 <= id < 2**60)."""
+    if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":
+        from sglang.srt.layers.q38_dp import lamport
+
+        if lamport.IDS:
+            return lamport.ids_gather()
+    return nullcontext()
+
+
 def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
+
+
+# DPSYNC1 one-boot A/B of the PLE DP chain (q38_ab key SGLANG_Q38_PLE_EMU_GATHER), on a boot with
+# SGLANG_USE_ATTN_TP_NGRAM=1 (full table per node, shared): emu=1 re-runs today's chain on it (DP id
+# gather, own-TP-shard masked lookup, TP all-reduce, DP scatter); each id is nonzero on one rank only.
+_PLE_EMU_GATHER = os.environ.get("SGLANG_Q38_PLE_EMU_GATHER") == "1"
+_PLE_SHARED_DP_ROLE = os.environ.get("SGLANG_Q38_PLE_SHARED_DP_ROLE") == "1"
+_PLE_AB_SYMM = os.environ.get("SGLANG_Q38_PLE_AB_SYMM") == "1"
+
+
+def _ple_emu() -> bool:
+    return _PLE_EMU_GATHER and _use_attn_tp_ngram() and get_parallel().attn_dp_size > 1
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -891,7 +923,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             // self.make_ngram_vocab_size_divisible_by
         ) * self.make_ngram_vocab_size_divisible_by
         self.use_attn_tp_ngram = _use_attn_tp_ngram()
-        self.gather_dp_tokens = (
+        self._gather_dp = (
             is_dp_attention_enabled()
             and get_parallel().attn_dp_size > 1
             and not self.use_attn_tp_ngram
@@ -925,6 +957,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 shared_role=getattr(config, "ple_offload_shared_role", "auto"),
             )
         self.ngram_embedding = ngram_embedding
+
+    @property
+    def gather_dp_tokens(self) -> bool:
+        return self._gather_dp or (self.use_attn_tp_ngram and _ple_emu())
 
     @classmethod
     def _splitmix64(cls, x: int) -> int:
@@ -1002,9 +1038,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             )
 
         global_ngram_ids = ngram_ids.new_empty((global_tokens, *ngram_ids.shape[1:]))
-        dp_gather_replicate(
-            global_ngram_ids, padded_ngram_ids.contiguous(), forward_batch
-        )
+        with _ple_ids_gather():
+            dp_gather_replicate(
+                global_ngram_ids, padded_ngram_ids.contiguous(), forward_batch
+            )
         return global_ngram_ids, semantic_tokens
 
     def _finish_embedding_lookup(
@@ -1232,6 +1269,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # table so the generic loader does not stage it back to GPU unnecessarily.
         self.quant_method = None
 
+        if _PLE_SHARED_DP_ROLE and backend == "shared" and self.use_attn_tp_group and is_dp_attention_enabled():
+            # One DEP server holds the node's table: TP rank 0 creates it, the other ranks attach.
+            shared_role = "creator" if get_parallel().tp_rank == 0 else "attacher"
         source_weight = embedding.weight
         tag = (
             f"rows{self.shard_indices.org_vocab_start_index}"
@@ -1283,7 +1323,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self, shape: Tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
         allocation_context = nullcontext()
-        if self.tp_size > 1:
+        if self.tp_size > 1 or (_PLE_AB_SYMM and self.use_attn_tp_group):
             allocation_context = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
@@ -1310,6 +1350,13 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output = out
 
         flat_ids = input_ids.reshape(-1).long()
+        if flat_ids.numel() and self.use_attn_tp_group and _ple_emu():
+            # Today's TP shard of this rank; other ids map past the table end and read as zero rows.
+            tp, end = get_parallel().tp_size, self.shard_indices.org_vocab_end_index
+            shard = -(-end // tp)
+            lo = get_parallel().tp_rank * shard
+            own = (flat_ids >= lo) & (flat_ids < min(lo + shard, end))
+            flat_ids = torch.where(own, flat_ids, flat_ids.new_full((), end))
         if flat_ids.numel():
             if self._ple_codec is not None:
                 self._ple_codec.gather(
@@ -1354,6 +1401,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return output
 
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
+        if self.use_attn_tp_group and _ple_emu() and not get_attn_tp_context().input_scattered:
+            return tensor_model_parallel_all_reduce(output)
         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
             if self.use_attn_tp_group:
                 return attn_tp_all_reduce(output)
@@ -2868,8 +2917,8 @@ class Qwen4ExpAttentionDecoderLayer(
                     )
 
         kv_fold = None
-        if l38_pro is None and self.is_qsa and self.attn_output_gate and is_sm103_tep():
-            # GB300 TEP verify: the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
+        if l38_pro is None and self.is_qsa and self.attn_output_gate and (is_sm103_tep() or _qsad_kv_fold_dep()):
+            # GB300 TEP verify (and Rubin DEP, QSAD2 Q6): the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
             from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
 
             kv_fold = resolve_qsa_sparse_backend(get_attn_backend()).rope_kv_write_target(

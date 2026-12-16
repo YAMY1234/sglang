@@ -153,6 +153,37 @@ def _sanitize(values):
 
 
 @cute.jit
+def _ids15_encode(values):
+    """Two int64 ids (the 8 lanes' 16-bit halves, little-endian) as eight 15-bit chunks, so no lane is
+    the marker; exact for 0 <= id < 2**60."""
+    out = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
+    for half in cutlass.range_constexpr(2):
+        id64 = cutlass.Int64(0)
+        for k in cutlass.range_constexpr(4):
+            h = cutlass.Int64(values[half * 4 + k].bitcast(cutlass.Int16)) & cutlass.Int64(0xFFFF)
+            id64 = id64 | (h << cutlass.Int64(16 * k))
+        for k in cutlass.range_constexpr(4):
+            c = (id64 >> cutlass.Int64(15 * k)) & cutlass.Int64(0x7FFF)
+            out[half * 4 + k] = cutlass.Int16(c).bitcast(cutlass.BFloat16)
+    return out
+
+
+@cute.jit
+def _ids15_decode(values):
+    """The inverse of `_ids15_encode`."""
+    out = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
+    for half in cutlass.range_constexpr(2):
+        id64 = cutlass.Int64(0)
+        for k in cutlass.range_constexpr(4):
+            c = cutlass.Int64(values[half * 4 + k].bitcast(cutlass.Int16)) & cutlass.Int64(0x7FFF)
+            id64 = id64 | (c << cutlass.Int64(15 * k))
+        for k in cutlass.range_constexpr(4):
+            h = (id64 >> cutlass.Int64(16 * k)) & cutlass.Int64(0xFFFF)
+            out[half * 4 + k] = cutlass.Int16(h).bitcast(cutlass.BFloat16)
+    return out
+
+
+@cute.jit
 def _poll(local_buffer, offset):
     """The vector at `offset` of this rank's slot, once no lane holds the marker."""
     values = local_buffer.load(offset, _VEC, alignment=_ALIGN, is_volatile=True)
@@ -226,6 +257,7 @@ def _round_trip_kernel(
     STEP: cutlass.Constexpr[bool],
     RELEASE: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    IDS15: cutlass.Constexpr[bool] = False,
 ):
     if cutlass.const_expr(RELEASE and not REDUCE):
         # The releasing gather: its programmatic dependents (the router behind it, which reads
@@ -376,7 +408,15 @@ def _round_trip_kernel(
             )
         else:
             values = input_array.load(base_idx_i64, _VEC, alignment=_ALIGN)
-            clean = _sanitize(values)
+            if cutlass.const_expr(IDS15):
+                # int64 ids as bf16 lanes: published as 15-bit chunks, stored here as they are.
+                clean = _ids15_encode(values)
+                own = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
+                for lane in cutlass.range_constexpr(_VEC):
+                    own[lane] = values[lane]
+            else:
+                clean = _sanitize(values)
+                own = clean
             for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
                 target_rank = PEER_ORDER[peer_ordinal]
                 if target_rank != LOCAL_RANK:
@@ -388,7 +428,7 @@ def _round_trip_kernel(
                         is_volatile=True,
                     )
             output_array.store(
-                clean[0:_VEC, cutlass.align(_ALIGN)],
+                own[0:_VEC, cutlass.align(_ALIGN)],
                 cutlass.Int64(LOCAL_RANK) * active_numel_i64 + base_idx_i64,
                 _VEC,
                 alignment=_ALIGN,
@@ -413,6 +453,8 @@ def _round_trip_kernel(
                         neg_zero_vec,
                         STEP,
                     )
+                    if cutlass.const_expr(IDS15):
+                        got = _ids15_decode(got)
                     output_array.store(
                         got[0:_VEC, cutlass.align(_ALIGN)],
                         cutlass.Int64(source_rank) * active_numel_i64 + base_idx_i64,
@@ -461,6 +503,7 @@ def _round_trip(
     STEP: cutlass.Constexpr[bool],
     RELEASE: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    IDS15: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(REDUCE):
         rows = output_tensor.shape[0]
@@ -482,6 +525,7 @@ def _round_trip(
         STEP,
         RELEASE,
         PDL,
+        IDS15,
     ).launch(grid=(num_blocks, 1, 1), block=(_THREADS, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -500,9 +544,12 @@ def _compile(
     sum_order,
     step: bool = False,
     release: bool = False,
+    ids15: bool = False,
 ):
-    pdl = _HC_PDL_CHAIN and not reduce
+    pdl = _HC_PDL_CHAIN and not reduce and not ids15
     key = (rank, world, device_id, hidden, reduce, tuple(sum_order), bool(step), bool(release), pdl)
+    if ids15:
+        key += (True,)
     if key not in _COMPILED:
         _COMPILED[key] = _compile_new(*key)
     return _COMPILED[key]
@@ -518,6 +565,7 @@ def _compile_new(
     step: bool,
     release: bool,
     pdl: bool = False,
+    ids15: bool = False,
 ):
     cutlass.cuda.initialize_cuda_context(device_id)
     rows_in, rows_out = cute.sym_int32(), cute.sym_int32()
@@ -557,6 +605,7 @@ def _compile_new(
         step,
         release,
         pdl,
+        ids15,
         options="--enable-tvm-ffi",
     )
 
@@ -709,6 +758,15 @@ class DepRoundTrip:
         out = torch.empty((self.world * x.shape[0], self.hidden), dtype=x.dtype, device=x.device)
         self._launch(self.releasing_gather_fn() if release else self.gather_fn, x, out)
         return out
+
+    def gather_ids(self, x: torch.Tensor, out: torch.Tensor) -> None:
+        """int64 `[R, K]` ids, 0 <= id < 2**60, on every rank -> `out` `[world * R, K]`, rank-major,
+        bit-exact: each id travels as four 15-bit chunks, so no 16-bit half is the marker. The
+        caller checks `R * K` is even and `R * 4 K <= max_rows * hidden`."""
+        n = 4 * x.shape[1]
+        fn = _compile(self.rank, self.world, self.buffer.device.index, n, False, self.order,
+                      self.steps is not None, False, ids15=True)
+        self._launch(fn, x.view(torch.bfloat16), out.view(torch.bfloat16).view(-1, n))
 
     def reduce_scatter(self, y: torch.Tensor) -> torch.Tensor:
         """`[world * R, H]` partials on every rank -> this rank's `[R, H]` summed slice."""

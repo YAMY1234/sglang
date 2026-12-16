@@ -12,12 +12,14 @@ from cutlass.cute.runtime import from_dlpack
 from sglang.srt.layers.q38_dp.cute_ptr import make_ptr
 from sglang.kernels.ops.gemm.mid_rows import hc_decode_tc_first as _tc
 from sglang.kernels.ops.gemm.mid_rows import hc_up_gate_mean as _ug
+from sglang.kernels.ops.gemm.mid_rows import hc_up_gate_swap as _swap
 
 ENABLED = os.environ.get("SGLANG_Q38_HC_TM64", "0") == "1"
 # Below 5 rows the 128-row plan splits K 10 ways and the 64-row one 16: not bitwise, keep the 128-row kernel.
 LO, HI = 5, _tc.TILE64_MAX_ROWS
 _COMPILED: dict = {}
 _logged: set = set()
+_logged_swap: set = set()
 
 
 def takes(rows: int) -> bool:
@@ -67,6 +69,12 @@ K3 = os.environ.get("SGLANG_Q38_HC_K3", "0") == "1"
 # w + 4 split each stream's 32 columns; 4 warps carried the MUFU-bound epilogue). Same statements per element: bitwise.
 UP_W64 = os.environ.get("SGLANG_Q38_HC_UP_W64", "0") == "1"
 K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
+# HC5 (SGLANG_Q38_HC_UP_SWAP=1, default off): the up/mean at 1..UP_SWAP_MAX_ROWS (<= 96) rows with the up GEMM's
+# operands swapped (weights the M = 128 A operand in TMEM, rows N): mid_rows/hc_up_gate_swap.py, bitwise W64 / K3.
+UP_SWAP = os.environ.get("SGLANG_Q38_HC_UP_SWAP", "0") == "1"
+UP_SWAP_MAX_ROWS = min(96, int(os.environ.get("SGLANG_Q38_HC_UP_SWAP_MAX_ROWS", "96")))
+# hc5-ab1: in-server the swap wins at 80 rows (-0.106 ms/step @20 req) but loses at 48-64 rows (+0.06..+0.12)
+UP_SWAP_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_UP_SWAP_MIN_ROWS", "0"))
 
 
 # R1C (STEPJ R1 fix c; default off; acts where TM64X2 runs, 65..128 rows): SGLANG_Q38_HC_R1C_K1=1 runs TC first as
@@ -153,6 +161,12 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
 
 def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
+    if UP_SWAP and stamp is None and UP_SWAP_MIN_ROWS <= low.shape[0] <= UP_SWAP_MAX_ROWS:
+        if low.shape[0] not in _logged_swap:
+            _logged_swap.add(low.shape[0])
+            __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+                f"HC5_UPSWAP_ENGAGED rows={low.shape[0]} n={_swap.n_for(low.shape[0])}")
+        return _swap.hc_up_gate_swap(low, w_up, normed, hc_count, release_early=release_early)
     if R1C_K2 and stamp is None and low.shape[0] > HI:  # R1C: the `wide` kernel, epilogue on all eight warps
         from sglang.kernels.ops.gemm.mid_rows import hc_r1c as _r1c
 

@@ -120,6 +120,10 @@ _K14_EXTEND_SELECT = (
 _QSA_MTP_CAPTURE_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_CAPTURE_BATCHED", "0") == "1"
 # Verify pool decode: the attention output gate rides the split-K merge (bit-identical).
 _QSA_POOL_MERGE_GATE = os.environ.get("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "0") == "1"
+# QSAD1 Q3: the TRT grouped e4m3 verify applies the output gate (whole units in the verify, split units in its
+# merge) instead of a separate sigmoid_mul. Read per call (q38_ab key); needs the model to pass the gate
+# (SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1).
+_QSAD_TRT_GATE = os.environ.get("SGLANG_QSAD_TRT_VERIFY_GATE", "0") == "1"
 _QSA_MTP_BATCHED_LOGGED = set()
 
 
@@ -176,6 +180,22 @@ def _qsa_attn_tp1() -> bool:
     """TP1 attention: whole-model TP 1, or attention-DP ranks with attention TP 1 (SGLANG_Q38_QSA_GROUP_ATTN_TP)."""
     p = get_parallel()
     return (p.attn_tp_size if _QSA_GROUP_ATTN_TP else p.tp_size) == 1
+
+
+_QSAD_K14_DEP = os.environ.get("SGLANG_QSAD_K14_DEP", "0") == "1"
+
+
+def _k14_tp_ok() -> bool:
+    """K14 MTP pool decode needs TP1 attention: whole-model TP 1, or with SGLANG_QSAD_K14_DEP attention-DP ranks of
+    attention TP 1 (QSAD2 Q8b; read per call, a q38_ab key)."""
+    return get_parallel().tp_size == 1 or (_QSAD_K14_DEP and _qsa_attn_tp1())
+
+
+# QSAD2 Q6: the target verify's q/k norm-rope launch also writes the new K/V into the E4M3 pool on Rubin DEP ranks of
+# attention TP 1 (any row count: below MIN_ROWS the trtllm path rewrites the same slots). Read per call, a q38_ab key.
+_QSAD_KV_FOLD_DEP = os.environ.get("SGLANG_QSAD_KV_FOLD_DEP", "0") == "1"
+
+
 _L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
 _l57_check_done = []
 _l57_trts_logged = set()
@@ -1911,10 +1931,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         """(k_cache, v_cache, loc) when the q/k norm-rope launch should also write the new K/V into
         the E4M3 pool (GB300 TEP target verify); None keeps the normal write."""
         if not (
-            is_sm103_tep()
+            ((is_sm103_tep() and rows <= _QSA_POOL_E4M3_MAX_ROWS)
+             or (_QSAD_KV_FOLD_DEP and is_sm107() and _qsa_attn_tp1()))
             and forward_batch.forward_mode.is_target_verify()
             and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
-            and rows <= _QSA_POOL_E4M3_MAX_ROWS
         ):
             return None
         loc = forward_batch.out_cache_loc
@@ -2074,7 +2094,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 (_L44_ELFOLD or _DRAFT_KV_DEFER)
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
-                and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
+                and not (_K14_MTP_POOL_DECODE and _k14_tp_ok())
             ),
         )
         if prefix is None:
@@ -2263,11 +2283,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             if union.admits(rows, kc.dtype, q.dtype):
                 return self._qsa_fp8_pool_verify(
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
-                    indices, width, kv_prestored,
+                    indices, width, kv_prestored, output_gate=output_gate if _QSAD_TRT_GATE else None,
                 )
         if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
             _L44_KV_CAST_IN_PREPARE
-            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and get_parallel().tp_size == 1)
+            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and _k14_tp_ok())
             and k.stride(-1) == v.stride(-1) == 1
             and (k.dim() == 2 or k.stride(-2) == v.stride(-2) == kc.shape[-1])
         ):
@@ -2282,7 +2302,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
             and isinstance(indices, DeferredMtpSparseIndices)
-            and get_parallel().tp_size == 1
+            and _k14_tp_ok()
             and is_sm100_supported()
             and not kv_prestored
             and qsa_pool_decode.k14_admits(rows, kc, q, width)
@@ -2375,7 +2395,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _qsa_fp8_pool_verify(
         self, union, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, width,
-        kv_prestored,
+        kv_prestored, output_gate=None,
     ):
         """SGLANG_QSA_FP8_POOL_VERIFY: a topk-1 verify's sparse attention read from an FP8
         pool, each request's union of rows once. k/v are already cast to the pool dtype; E4M3
@@ -2397,7 +2417,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                 from sglang.srt.layers.attention.qsa import pool_union_ws
 
             verify = pool_union_ws.qsa_pool_union_decode_ws
-        return verify(
+        gate_kw = {}
+        if (
+            output_gate is not None
+            and _QSA_FP8_POOL_VERIFY_WS
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.dim() == 2
+            and output_gate.shape == (rows, layer.tp_q_head_num * layer.head_dim)
+            and output_gate.stride(1) == 1
+        ):
+            gate_kw["gate"] = output_gate
+        res = verify(
             q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
             kc,
             vc,
@@ -2413,8 +2443,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer.scaling,
             ratio=self.compress_ratio,
             write_new_kv=not kv_prestored,
+            **gate_kw,
             **union.LAUNCH,
         )
+        if gate_kw:
+            out, applied = res
+            if applied:
+                _log_qsa_mtp_batched_once("QSAD1 TRT verify gate", rows)
+                return out, True
+            return out
+        return res
 
     def forward_extend(
         self,

@@ -34,6 +34,18 @@ _zeros: dict = {}
 # SGLANG_Q38_QSAV4_TOPK=1 (default off): rows <= #SMs with <= 65536 fp32 columns run tk_rs.topk512 (CuTe DSL, same
 # output as fast_topk: same ids in the same slots) instead of qsa_prefill_topk.
 _QSAV4 = os.environ.get("SGLANG_Q38_QSAV4_TOPK", "0").strip() == "1"
+# SGLANG_Q38_QSAV6_BM=1 (default off; q38_ab key): tk_rs also writes the chosen ids as a per-row bitmap, which the TRT
+# grouped verify's compact front reads in place of the ids (`bitmap_for`).
+_QSAV6_BM = os.environ.get("SGLANG_Q38_QSAV6_BM", "0").strip() == "1"
+_bm_last: list = [None]  # (indices data_ptr, bitmap) of the last tk_rs call with a bitmap
+
+
+def bitmap_for(indices: torch.Tensor):
+    """The bitmap tk_rs wrote with `indices` (the same tensor, or a row prefix of it), else None."""
+    ent = _bm_last[0]
+    if ent is None or ent[0] != indices.data_ptr() or indices.shape[0] > ent[1].shape[0]:
+        return None
+    return ent[1]
 
 
 def _row_starts(rows: int, device: torch.device) -> torch.Tensor:
@@ -107,7 +119,12 @@ def select(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa import tk_rs
 
         _log_once(rows, "tk_rs")
-        tk_rs.topk512(logits, lengths, indices)
+        if _QSAV6_BM:
+            bm = logits.new_empty((rows, tk_rs.BM_STRIDE), dtype=torch.int32)
+            tk_rs.topk512(logits, lengths, indices, bm_out=bm)
+            _bm_last[0] = (indices.data_ptr(), bm)
+        else:
+            tk_rs.topk512(logits, lengths, indices)
         if _CHECK_CALLS:
             _check(logits, lengths, indices)
         return indices

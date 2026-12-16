@@ -58,11 +58,15 @@ def _draft_topk1_finalize_kernel(
     mrope,
     mrope_axis_stride,
     mrope_row_stride,
+    first_ids,
+    first_ids_stride,
     num_splits: tl.constexpr,
     WRITE_DRAFT_TOKEN: tl.constexpr,
     WRITE_MROPE: tl.constexpr,
     BLOCK: tl.constexpr,
     PDL_SMALL: tl.constexpr = False,
+    WRITE_FIRST: tl.constexpr = False,
+    POS_STEP: tl.constexpr = 1,
 ):
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
     if PDL_SMALL:
@@ -82,9 +86,11 @@ def _draft_topk1_finalize_kernel(
     tl.store(topk_p + row, 1.0)
     if WRITE_DRAFT_TOKEN:
         tl.store(draft_tokens + row * draft_tokens_stride + draft_token_column, index)
+    if WRITE_FIRST:  # DRAFT1 F8: the chain's column 0 (the step's input token), instead of a separate copy_
+        tl.store(draft_tokens + row * draft_tokens_stride, tl.load(first_ids + row * first_ids_stride))
 
     position = tl.load(positions + row)
-    tl.store(positions + row, position + 1)
+    tl.store(positions + row, position + POS_STEP)
     if WRITE_MROPE:
         for axis in tl.static_range(3):
             ptr = mrope + axis * mrope_axis_stride + row * mrope_row_stride
@@ -170,6 +176,8 @@ def draft_topk1_postprocess(
         mrope_positions,
         mrope_positions.stride(0) if mrope_positions is not None else 0,
         mrope_positions.stride(1) if mrope_positions is not None else 0,
+        None,
+        0,
         num_splits,
         WRITE_DRAFT_TOKEN=write_draft_token,
         WRITE_MROPE=mrope_positions is not None,
@@ -188,11 +196,15 @@ def draft_topk1_from_ids(
     draft_tokens: torch.Tensor | None = None,
     draft_token_column: int = 0,
     mrope_positions: torch.Tensor | None = None,
+    first_ids: torch.Tensor | None = None,
+    position_step: int = 1,
 ):
     """draft_topk1_postprocess for an argmax already reduced to token ids [bs, 1]
-    (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split."""
+    (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split.
+    DRAFT1 F8: first_ids [bs, 1] also goes to draft_tokens[:, 0]; positions advance by position_step."""
     bs = topk_ids.shape[0]
     write_draft_token = draft_tokens is not None
+    assert first_ids is None or write_draft_token
     topk_vals = topk_vals[:bs, :1].contiguous()
     topk_ids = topk_ids[:bs, :1].contiguous()
     topk_p = torch.empty((bs, 1), dtype=torch.float32, device=topk_ids.device)
@@ -211,6 +223,8 @@ def draft_topk1_from_ids(
         mrope_positions,
         mrope_positions.stride(0) if mrope_positions is not None else 0,
         mrope_positions.stride(1) if mrope_positions is not None else 0,
+        first_ids,
+        first_ids.stride(0) if first_ids is not None else 0,
         1,
         WRITE_DRAFT_TOKEN=write_draft_token,
         WRITE_MROPE=mrope_positions is not None,
@@ -218,6 +232,8 @@ def draft_topk1_from_ids(
         num_warps=1,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
+        WRITE_FIRST=first_ids is not None,
+        POS_STEP=position_step,
     )
     return topk_p, topk_index
 

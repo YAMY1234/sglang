@@ -31,6 +31,9 @@ _BINS = 2048
 _MAXW = 2048  # bitmap words for n <= 65536
 _NINF_KEY = -2139095041  # skey(-inf) = 0xff800000 ^ 0x7fffffff
 _NS = 16  # stamp slots per row
+#: QSAV6 (`bm`): each row's chosen ids also as a bitmap, [rows, BM_STRIDE] int32: bit b of word w = id 32 w + b
+#: chosen (words from ceil(n / 32) to _MAXW zero), word _MAXW = the row's length n.
+BM_STRIDE = _MAXW + 4
 
 
 def _asm(ret, args, text, cons, side=False, loc=None, ip=None):
@@ -355,7 +358,8 @@ class TopK512RS:
     """Kernel object; `stamps` adds %globaltimer phase stamps (slots 0-9) and diagnostics (10-15) per row."""
 
     def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True, v3: bool = False, split: bool = False,
-                 stash: bool = False, gb: bool = False):
+                 stash: bool = False, gb: bool = False, bm: bool = False):
+        self.bm = bm and not split
         self.gb = gb and not split  # TK6: ballot only the 1024-id chunks below n (uniform branch per 4 chunks)
         if self.gb:
             v3 = True
@@ -372,13 +376,13 @@ class TopK512RS:
 
     @cute.jit
     def __call__(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
-                 stride: cutlass.Int32, rows: cutlass.Int32, stream: cuda.CUstream):
+                 bmo: cute.Tensor, stride: cutlass.Int32, rows: cutlass.Int32, stream: cuda.CUstream):
         if cutlass.const_expr(self.split):
-            self.kernel(logits, lengths, out, stamps, stride).launch(
+            self.kernel(logits, lengths, out, stamps, bmo, stride).launch(
                 grid=(rows * 2, 1, 1), block=(_T, 1, 1), cluster=[2, 1, 1], stream=stream, min_blocks_per_mp=1,
                 use_pdl=self.pdl)
         else:
-            self.kernel(logits, lengths, out, stamps, stride).launch(
+            self.kernel(logits, lengths, out, stamps, bmo, stride).launch(
                 grid=(rows, 1, 1), block=(_T, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.pdl)
 
     # ------------------------------------------------------------------------------------------------- helpers
@@ -403,7 +407,7 @@ class TopK512RS:
     # -------------------------------------------------------------------------------------------------- kernel
     @cute.kernel
     def kernel(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
-               stride: cutlass.Int32):
+               bmo: cute.Tensor, stride: cutlass.Int32):
         t, _, _ = cute.arch.thread_idx()
         if cutlass.const_expr(self.split):
             row = _sreg("clusterid.x")
@@ -445,6 +449,15 @@ class TopK512RS:
 
         base = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(stride) * cutlass.Int64(4)
         obase = out.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(_TOPK * 4)
+        bmb = bmo.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(BM_STRIDE * 4)
+        if cutlass.const_expr(self.bm):
+            if t == 0:
+                _stg(bmb, cutlass.Int32(_MAXW), n)
+            # words past the row's own are zeros, so a reader may load the whole row
+            wds = (_imax(n, cutlass.Int32(0)) + 31) // 32
+            for k in cutlass.range_constexpr(2):
+                if k * _T + t >= wds:
+                    _stg(bmb, k * _T + t, cutlass.Int32(0))
 
         if n <= _TOPK:
             if tst < _TOPK:
@@ -452,6 +465,11 @@ class TopK512RS:
                 if t < n:
                     v = t
                 _stg(obase, t, v)
+                if cutlass.const_expr(self.bm):
+                    bal = _ball(cutlass.Int32(t < n))
+                    if lane == 0:
+                        if warp * 32 < n:
+                            _stg(bmb, warp, bal)
         else:
             nb = (n + 32767) // 32768
             # ---- A: thread max over registers
@@ -764,6 +782,12 @@ class TopK512RS:
                             prior1 = _wscan(c1e) - c1e
                             a1 = a1 | _lowest_bits(e1, need - (eq_before + prior1))
                         cute.arch.sync_threads()  # scratch row reuse
+                    if cutlass.const_expr(self.bm):
+                        if W0 < words:
+                            _stg(bmb, W0, a0)
+                        if R == 2:
+                            if W1 < words:
+                                _stg(bmb, W1, a1)
                     chosen = _popc(a0) + _popc(a1)
                     slot, _tot2 = self._block_excl(chosen, aW + cutlass.Int64(224 * 4), lane, warp)
                     bits = a0
@@ -799,6 +823,12 @@ class TopK512RS:
                                 if ((ewd >> bt) & 1) != 0:
                                     if sC[wd] + _bit_below(ewd, bt) < need:
                                         chosen = chosen | (1 << i)
+                    if cutlass.const_expr(self.bm):
+                        for i in cutlass.range_constexpr(4):
+                            bal = _ball((chosen >> i) & 1)
+                            if lane == 0:
+                                if i * 32 + warp < words:
+                                    _stg(bmb, i * 32 + warp, bal)
                     slot, _tot3 = self._block_excl(_popc(chosen), aW + cutlass.Int64(0), lane, warp)
                     for i in cutlass.range_constexpr(4):
                         if ((chosen >> i) & 1) != 0:
@@ -832,9 +862,10 @@ def _meta(tensor, leading_dim: int):
 
 
 def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True, v3: bool = True, split=False,
-            stash: bool = False, gb: bool = True):
+            stash: bool = False, gb: bool = True, bm_out=None):
     """out[r, :] <- fast_topk(logits[r, :lengths[r]], 512) for decode rows (row start 0). logits fp32 [rows, width]
-    with unit column stride and width <= 65536; lengths int32 [rows]; out int32 [rows, 512]."""
+    with unit column stride and width <= 65536; lengths int32 [rows]; out int32 [rows, 512]. bm_out (int32
+    [rows, BM_STRIDE], contiguous): the chosen ids as a bitmap too (BM_STRIDE)."""
     import torch
 
     rows = logits.shape[0]
@@ -848,15 +879,21 @@ def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True
     split = bool(split) and v3
     stash = bool(stash) and not split
     gb = bool(gb) and not split
-    key = (logits.device.index, st, pdl, v2, v3, split, stash, gb)
+    bm = bm_out is not None
+    if bm:
+        assert not split and bm_out.dtype == torch.int32 and bm_out.is_contiguous()
+        assert bm_out.shape[0] >= rows and bm_out.shape[1] == BM_STRIDE
+    else:
+        bm_out = _dummy_bm(logits.device)
+    key = (logits.device.index, st, pdl, v2, v3, split, stash, gb, bm)
     fn = _COMPILED.get(key)
     if fn is None:
-        op = TopK512RS(stamps=st, pdl=pdl, v2=v2, v3=v3, split=split, stash=stash, gb=gb)
-        fn = cute.compile(op, _meta(logits, 1), _meta(lengths, 0), _meta(out, 1), _meta(stamps, 1), 1, 1,
-                          cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        op = TopK512RS(stamps=st, pdl=pdl, v2=v2, v3=v3, split=split, stash=stash, gb=gb, bm=bm)
+        fn = cute.compile(op, _meta(logits, 1), _meta(lengths, 0), _meta(out, 1), _meta(stamps, 1),
+                          _meta(bm_out, 1), 1, 1, cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                           options="--enable-tvm-ffi --opt-level 3")
         _COMPILED[key] = fn
-    fn(logits, lengths, out, stamps, int(logits.stride(0)), int(rows))
+    fn(logits, lengths, out, stamps, bm_out, int(logits.stride(0)), int(rows))
     return out
 
 
@@ -871,6 +908,16 @@ def _nsm(device):
     if d not in _NSM:
         _NSM[d] = torch.cuda.get_device_properties(d).multi_processor_count
     return _NSM[d]
+
+
+def _dummy_bm(device):
+    import torch
+
+    d = _DUMMY.get(("bm", device))
+    if d is None:
+        d = torch.zeros(1, BM_STRIDE, dtype=torch.int32, device=device)
+        _DUMMY[("bm", device)] = d
+    return d
 
 
 def _dummy_stamps(device):
