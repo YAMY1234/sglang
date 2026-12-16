@@ -1784,6 +1784,7 @@ class HybridCacheController(BaseHiCacheController):
         return host_indices, device_indices, resolved_pool_transfers
 
     def _page_transfer(self, operation: PrefetchOperation) -> bool:
+        t0 = time.monotonic()
         if self.dtier_wb_seq_kv is not None:
             # Device-ordered write-back (dtier): a row freed while its copy was in
             # flight may be this read's target; let that copy land first.
@@ -1796,8 +1797,11 @@ class HybridCacheController(BaseHiCacheController):
                 operation.host_indices[:: self.page_size],
                 torch.cat(m_rows) if m_rows else None,
             )
+        t1 = time.monotonic()
         with self.mem_pool_host.layout_lease():
-            return self._page_transfer_with_stable_layout(operation)
+            out = self._page_transfer_with_stable_layout(operation)
+        operation.dtier_io_t = (t0, t1, time.monotonic())
+        return out
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
         # KV pools and KV-derived pools first — determines actual completed page count

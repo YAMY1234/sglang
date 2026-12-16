@@ -552,6 +552,9 @@ class Scheduler(
         self.enable_lmcache = get_memory().enable_lmcache
         self.enable_session_radix_cache = get_memory().enable_session_radix_cache
         self.enable_hicache_storage = get_memory().hicache_storage_backend is not None
+        # dtier read at pick: rid -> (read budget its read spends, match length
+        # the read started from)
+        self._dtier_pick_cost: dict[str, tuple[int, int]] = {}
         self.enable_unified_cache_external_linker = (
             get_memory().enable_unified_cache_external_linker
         )
@@ -3737,6 +3740,79 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def _dtier(self):
+        return getattr(self.tree_cache, "dtier", None) if _DTIER_ON else None
+
+    def _dtier_read_at_pick(
+        self, req: Req, dtier, can_read: bool, landed: bool
+    ) -> Optional[int]:
+        """Read at pick: when the tier holds more of req's prefix than device and
+        host do, start that read and skip req this pass; the first pick after it
+        lands admits req. Returns the read budget spent (0: deferred, no read),
+        or None to admit req now (nothing to read, or its read failed once)."""
+        tree_cache = self.tree_cache
+        if req.rid in dtier.failed_rids:
+            return None
+        node = req.last_host_node
+        last_hash = tree_cache.get_last_hash_value(node)
+        if last_hash is None and not tree_cache.is_root(node):
+            return None
+        fill_ids = req.full_untruncated_fill_ids
+        matched_len = req.prefix_len + req.host_hit_length
+        new_input_tokens = fill_ids[matched_len : req._compute_max_prefix_len(len(fill_ids))]
+        # Without read budget left, one page decides deferral (no full hash).
+        hit = tree_cache.dtier_probe(
+            new_input_tokens, last_hash, req.extra_key, req.cache_salt, full=can_read
+        )
+        if hit == 0:
+            return None
+        prev = self._dtier_pick_cost.get(req.rid)
+        if landed and prev is not None and matched_len <= prev[1]:
+            # Its read landed but is gone before use: recompute, as a failed read.
+            dtier.failed_rids.add(req.rid)
+            dtier.st["read_unused"] += 1
+            return None
+        if not can_read:
+            dtier.st["pick_budget_defer"] += 1
+            return 0
+        tree_cache.prefetch_from_storage(
+            req.cache_request_handle,
+            node,
+            new_input_tokens,
+            last_hash,
+            (
+                tree_cache.get_prefix_hash_values(node)
+                if tree_cache.hicache_storage_pass_prefix_keys
+                else None
+            ),
+            matched_prefix_tokens=fill_ids[:matched_len],
+            extra_key=req.extra_key,
+            cache_salt=req.cache_salt,
+        )
+        if tree_cache.has_ongoing_prefetch(req.cache_request_handle):
+            cost = max(1, len(fill_ids) - matched_len - hit)
+            self._dtier_pick_cost[req.rid] = (cost, matched_len)
+            dtier.st["pick_reads"] += 1
+            dtier.st["pick_read_tok"] += hit
+            return cost
+        if tree_cache.cache_controller.prefetch_rate_limited():
+            # Host rows for reads are full; they free as reads land.
+            dtier.st["pick_limited_defer"] += 1
+            return 0
+        dtier.st["pick_noread"] += 1
+        return None
+
+    def _release_unadmitted_state(self, req: Req) -> None:
+        # init_next_round_input() may stage deferred Mamba COW/clear metadata
+        # and take a state slot; a request not admitted this pass holds neither.
+        # Session-held slots have their own lifecycle (freeing them double-frees).
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        if req.kv.holds_mamba and not getattr(req, "session", None):
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
+
     def retire_unadmitted_request(self, req: Req) -> None:
         """Finish a request the disaggregation queues rejected at their door."""
         # `create_req` marks a streaming session in-flight, and the pre-abort
@@ -3774,12 +3850,15 @@ class Scheduler(
             if self._abort_on_queued_limit(req):
                 self._release_aborted_request(req)
                 return
-            self._prefetch_kvcache(req)
+            if self._dtier() is None:
+                self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self._prefetch_kvcache(req)
+            if self._dtier() is None:
+                # dtier reads at pick (_dtier_read_at_pick), not at arrival.
+                self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
             )
@@ -3830,6 +3909,10 @@ class Scheduler(
     def _release_aborted_request(self, req: Req) -> None:
         """Drop the cache-side state an aborted request left behind."""
         req.release_mm_inputs_on_abort()
+        dtier = self._dtier()
+        if dtier is not None:
+            self._dtier_pick_cost.pop(req.rid, None)
+            dtier.failed_rids.discard(req.rid)
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         if req.session is not None and req.session.streaming:
             req.session.abort_req()
@@ -4172,7 +4255,11 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
-            if self.enable_hicache_storage and should_retry_storage_prefetch:
+            if (
+                self.enable_hicache_storage
+                and should_retry_storage_prefetch
+                and self._dtier() is None
+            ):
                 self._process_storage_prefetch_retries()
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
@@ -4502,6 +4589,12 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        dtier = self._dtier() if self.enable_hicache_storage else None
+        # Reads started at pick, plus those in flight, stay within one pass of
+        # prefill work (tokens and requests), so what they bring is admitted
+        # before it ages out.
+        read_budget = adder.rem_input_tokens
+        read_slots = adder.prefill_max_requests or len(self.waiting_queue)
         s17_rematch = s17_add = 0
         if s17_t:
             s17_t = self._s17_plan_mark(stage=1, since=s17_t)
@@ -4549,6 +4642,10 @@ class Scheduler(
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
+                    if dtier is not None and req.rid in self._dtier_pick_cost:
+                        dtier.st["pick_inflight_skip"] += 1
+                        read_budget -= self._dtier_pick_cost[req.rid][0]
+                        read_slots -= 1
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail eviction.
@@ -4568,7 +4665,16 @@ class Scheduler(
             if s17_t:
                 s17_rematch += time.perf_counter_ns() - s17_a
                 self._s17_plan_seen += 1
-            if self.enable_hicache_storage and (
+            if dtier is not None:
+                spent = self._dtier_read_at_pick(
+                    req, dtier, read_budget > 0 and read_slots > 0, loaded_tokens > 0
+                )
+                if spent is not None:
+                    read_budget -= spent
+                    read_slots -= spent > 0
+                    self._release_unadmitted_state(req)
+                    continue
+            elif self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
                 continue
@@ -4602,14 +4708,7 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    # init_next_round_input() may stage deferred Mamba COW/clear
-                    # metadata before add_one_req() rejects the request.
-                    req.kv.mamba_cow_src_index = None
-                    req.kv.mamba_needs_clear = False
-                    if req.kv.holds_mamba and not getattr(req, "session", None):
-                        kv_storage_of(
-                            self.req_to_token_pool, self.token_to_kv_pool_allocator
-                        ).release_state_slot(req)
+                    self._release_unadmitted_state(req)
                 break
 
         if mamba_allocator is not None:
@@ -4635,6 +4734,10 @@ class Scheduler(
         if self.enable_hicache_storage and retries is not None:
             for req in can_run_list:
                 retries.cancel(req.rid)
+        if dtier is not None:
+            for req in can_run_list:
+                self._dtier_pick_cost.pop(req.rid, None)
+                dtier.failed_rids.discard(req.rid)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
         if adder.preempt_list:
             for req in adder.preempt_list:

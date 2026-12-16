@@ -180,10 +180,6 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 _L42_L3_LOG = os.environ.get("SGLANG_L42_L3_LOG", "0") == "1"
-# dtier: a request holds at pick only for an index verdict on its way or a tier read in flight, at most
-# SGLANG_DTIER_HOLD_S; SGLANG_DTIER_READ_AT_PICK=1 restores v7 (terminate at the first pick, use what landed).
-_DTIER_READ_AT_PICK = os.environ.get("SGLANG_DTIER_READ_AT_PICK", "0") == "1"
-_DTIER_HOLD_S = float(os.environ.get("SGLANG_DTIER_HOLD_S", "1.0"))
 device_module = get_device_module()
 _HC_PIGGYBACK = envs.SGLANG_PERFLL_HOST_HC_PIGGYBACK.get()
 # SGLANG_HICACHE_GROUPED_DEVICE_FREES (default off): a tree step's, or a write-back batch's,
@@ -2745,6 +2741,25 @@ class UnifiedRadixCache(BasePrefixCache):
             # grants occupancy later at hit-alloc time, sized to the hit.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
 
+    def dtier_probe(
+        self,
+        new_input_tokens,
+        last_hash: Optional[str],
+        extra_key: Optional[str],
+        cache_salt: Optional[str],
+        full: bool = True,
+    ) -> int:
+        """Tokens of new_input_tokens a tier read would restore (0 below the
+        prefetch threshold); the key is the one prefetch_from_storage builds.
+        full=False checks the first page only (nonzero: the tier holds it)."""
+        key = RadixKey(
+            new_input_tokens,
+            extra_key=extra_key,
+            is_bigram=self.tree_core.is_eagle,
+            cache_salt=cache_salt,
+        ).page_aligned(self.page_size)
+        return self.dtier.probe(key, last_hash, self.prefetch_threshold, full)
+
     def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
         if (
             self.prefetch_stop_policy == "timeout"
@@ -2891,17 +2906,14 @@ class UnifiedRadixCache(BasePrefixCache):
         operation = self.ongoing_prefetch[request].operation
 
         if not operation.is_terminated():
-            # A tier miss leaves ongoing_prefetch at its verdict, so dtier holds only for a lookup on its way or
-            # a read in flight (agg picks in the arrival pass: terminating there never lets a read land).
-            hold = self.dtier is None or not _DTIER_READ_AT_PICK
-            if hold and not self._can_terminate_prefetch(operation):
-                self._start_storage_prefetch_wait(operation)
-                if self.dtier is not None:
-                    wait = self._storage_prefetch_wait.get(operation.handle)
-                    if wait is not None and wait.timeout_s > _DTIER_HOLD_S:
-                        wait.timeout_s = _DTIER_HOLD_S
+            if self.dtier is not None:
+                # Read at pick: the read finishes (or fails) on its own; the
+                # request is skipped this pass, with no deadline and no wait.
                 return False
-            if hold and self.prefetch_stop_policy == "timeout":
+            if not self._can_terminate_prefetch(operation):
+                self._start_storage_prefetch_wait(operation)
+                return False
+            if self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
@@ -2947,9 +2959,17 @@ class UnifiedRadixCache(BasePrefixCache):
         allocated_tokens = len(host_indices)
         if _L42_L3_LOG and completed_tokens > 0:
             # L42 12-09: per-request L3 load-back size and wait (prefetch start -> result handled)
+            # q: submit -> IO start, wb: dtier write-back wait, io: store read
+            t0 = getattr(operation, "dtier_io_t", None)
             logger.info(
                 f"L42_L3_PREFETCH tok={completed_tokens} alloc={allocated_tokens} "
                 f"ms={(time.monotonic() - operation.start_time) * 1000:.1f}"
+                + (
+                    f" q_ms={(t0[0] - operation.start_time) * 1000:.1f}"
+                    f" wb_ms={(t0[1] - t0[0]) * 1000:.1f} io_ms={(t0[2] - t0[1]) * 1000:.1f}"
+                    if t0 is not None
+                    else ""
+                )
             )
         if completed_tokens < allocated_tokens:
             self._resolve_storage_prefetch_tokens(
@@ -3087,6 +3107,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 for transfer, count in zip(pool_transfers, pool_hit_pages)
             )
         )
+        if self.dtier is not None and not all_succeeded:
+            # Read at pick: this request recomputes what the read did not bring
+            # and is not looked up again; pages the store did not serve leave the index.
+            self.dtier.failed_rids.add(request.rid)
+            self.dtier.st["read_failed"] += 1
+            if not read_suspect:
+                done = completed_tokens // self.page_size
+                if done < len(hash_value):
+                    self.dtier.forget(hash_value[done:])
+                elif hash_value:
+                    self.dtier.forget((), hash_value[-1])
         if (pool_transfers or read_suspect) and not all_succeeded:
             # Drop each pool's beliefs beyond what it served (KV and its
             # sidecars beyond the completed span); the next insert re-writes

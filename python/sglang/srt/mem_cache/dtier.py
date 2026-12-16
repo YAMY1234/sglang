@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
     ComponentType,
@@ -157,6 +158,8 @@ class DTier:
         # hash -> monotonic time a copy of it was found torn (slots freed mid-copy)
         self.dead_at: dict[str, float] = {}
         self.st: Counter = Counter()
+        # rids whose tier read failed: they recompute and are not probed again
+        self.failed_rids: set = set()
         self.t_log = time.monotonic()
         # Diagnostics: the last walks' candidate node ids, and node ids the
         # sub-agent tracker marked host evict-first (they jump the host order).
@@ -232,6 +235,62 @@ class DTier:
                 hit_count[t.name] = max(ok)
             restorable = [p for p in restorable if p in ok]
         return PoolTransferResult(restorable[-1] if restorable else 0, hit_count, restorable)
+
+    # ---- scheduler thread: read at pick ----
+
+    def probe(
+        self, key, last_hash: Optional[str], min_tokens: int, full: bool = True
+    ) -> int:
+        """Tokens a read of this page-aligned key restores, by query's rule. A
+        miss hashes one page; only a full probe of a hit hashes the rest."""
+        ps, idx = self.ps, self.index
+        n = len(key) // ps
+        if n == 0 or n * ps < min_tokens:
+            return 0
+        self.st["pick_probe"] += 1
+        hashes = get_storage_hash_str(key[:ps], last_hash, page_size=ps)
+        if not idx.get(hashes[0], 0) & KV:
+            return 0
+        if not full:
+            return ps
+        if n > 1:
+            hashes += get_storage_hash_str(key[ps : n * ps], hashes[0], page_size=ps)
+        kv = 0
+        for h in hashes:
+            if not idx.get(h, 0) & KV:
+                break
+            kv += 1
+        if self.mamba is not None:
+            while kv and not idx.get(hashes[kv - 1], 0) & STATE:
+                kv -= 1
+        if kv * ps < min_tokens:
+            return 0
+        self.st["pick_probe_hit"] += 1
+        return kv * ps
+
+    def forget(self, kv_hashes, state_hash: Optional[str] = None) -> None:
+        """A read the store did not serve: these pages (or this state) leave the
+        index and the store, so later probes and queries stop counting them."""
+        idx = self.index
+        for h in kv_hashes:
+            flags = idx.pop(h, 0)
+            if flags & KV:
+                self.used -= self.kv_page_bytes
+                self.samp.discard(h)
+            if flags & STATE:
+                self.used -= self.state_bytes
+            if flags:
+                self.st["read_forgot_pages"] += 1
+                self._drop([h] if flags & KV else [], [h] if flags & STATE else [])
+        flags = idx.get(state_hash, 0) if state_hash is not None else 0
+        if flags & STATE:
+            if flags & ~STATE:
+                idx[state_hash] = flags & ~STATE
+            else:
+                del idx[state_hash]
+            self.used -= self.state_bytes
+            self.st["read_forgot_states"] += 1
+            self._drop([], [state_hash])
 
     # ---- scheduler thread: eviction hooks ----
 
@@ -747,7 +806,10 @@ class DTier:
                     "pend_ef_age_1s", "pend_ef_age_gt1s", "pend_ef_age_na",
                     "lost_inflight_ef_tok", "saved_inflight_ef_tok", "lost_jump_dem_tok",
                     "copy_us", "ack_us", "removed_gone", "states_deeper",
-                    "state_skip_deeper",
+                    "state_skip_deeper", "pick_probe", "pick_probe_hit", "pick_reads",
+                    "pick_read_tok", "pick_inflight_skip", "pick_budget_defer",
+                    "pick_limited_defer", "pick_noread", "read_failed",
+                    "read_forgot_pages", "read_forgot_states", "read_unused",
                 )
             )
             + "".join(f",{k}:{v}" for k, v in sorted(st.items()) if k.startswith("remove_rc")),
