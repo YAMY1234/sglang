@@ -418,7 +418,7 @@ def _ple_conv_tail_kernel(
     tl.store(out_ptr + off, (h + s).to(tl.bfloat16), mask=om)
 
 
-_CONV_TAIL_TILE = tuple(int(v) for v in (os.environ.get(CONV_TAIL_ENV + "_TILE", "") or "16,256,4").split(","))
+_CONV_TAIL_TILE = tuple(int(v) for v in (os.environ.get(CONV_TAIL_ENV + "_TILE", "") or "16,128,4").split(","))
 
 
 def conv_tail_on() -> bool:
