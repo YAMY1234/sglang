@@ -42,10 +42,52 @@ MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
 _BF16_COMBINE: list = []
 
 
-def bf16_combine_wanted(num_tokens: int) -> bool:
-    return os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE", "0") == "1" and num_tokens >= int(
-        os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE_MIN", "16384")
+def bf16_combine_wanted(num_tokens: int) -> str:
+    """"" (off), "1" (separate init pass) or "2" (the gate folded into the shared expert's SwiGLU, no init pass)."""
+    v = os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE", "0")
+    if v not in ("1", "2") or num_tokens < int(os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE_MIN", "16384")):
+        return ""
+    return v
+
+
+@functools.lru_cache(maxsize=1)
+def _gated_silu_mul_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _q38_gated_silu_mul(gu, x, wg, out, T, H: tl.constexpr, I: tl.constexpr, BH: tl.constexpr,
+                            BI: tl.constexpr, R: tl.constexpr):
+        rows = tl.program_id(0) * R + tl.arange(0, R)
+        mr = rows < T
+        r64 = rows.to(tl.int64)
+        acc = tl.zeros((R,), tl.float32)
+        for h0 in tl.static_range(0, H, BH):
+            oh = h0 + tl.arange(0, BH)
+            xv = tl.load(x + r64[:, None] * H + oh[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            acc += tl.sum(xv * tl.load(wg + oh).to(tl.float32)[None, :], 1)
+        g = tl.sigmoid(acc)
+        for i0 in tl.static_range(0, I, BI):
+            oi = i0 + tl.arange(0, BI)
+            a = tl.load(gu + r64[:, None] * (2 * I) + oi[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            u = tl.load(gu + r64[:, None] * (2 * I) + I + oi[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            tl.store(out + r64[:, None] * I + oi[None, :], (a * tl.sigmoid(a) * u * g[:, None]).to(tl.bfloat16),
+                     mask=mr[:, None])
+
+    return _q38_gated_silu_mul
+
+
+def gated_silu_mul(gate_up: torch.Tensor, x: torch.Tensor, gate_w: torch.Tensor) -> torch.Tensor:
+    """bf16(silu(gate) * up * sigmoid(x . gate_w)) per row, FP32 math, one rounding. Row scaling commutes with the
+    down projection, so down(this) is the gated shared-expert output (BF16_COMBINE=2's reduce target).
+    H must be a multiple of 512 and I of 128 (Qwen3.8-FN: 2560, 640)."""
+    t, i2 = gate_up.shape
+    rows = 8
+    out = torch.empty(t, i2 // 2, dtype=torch.bfloat16, device=gate_up.device)
+    _gated_silu_mul_kernel()[((t + rows - 1) // rows,)](
+        gate_up, x, gate_w, out, t, H=x.shape[1], I=i2 // 2, BH=512, BI=128, R=rows, num_warps=4
     )
+    return out
 
 
 def arm_bf16_combine(out: torch.Tensor, ready: torch.cuda.Event) -> None:
