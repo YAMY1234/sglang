@@ -182,7 +182,8 @@ def _nth_bit(x, k):
 
 #: QSAV6 compact front (`bm` bit 0, compile time): the verify reads the TK's per-row key bitmaps
 #: ([rows, BM_STRIDE] int32: bit b of word w = key 32 w + b chosen; word BM_NWORD = the row's key count) in place of
-#: the block ids. Bit 1: the request's block-table row is staged in shared memory for the resolve.
+#: the block ids. Bit 1: the request's block-table row is staged in shared memory for the resolve. Bit 2: the key
+#: words, the scalars and the table row load in one round (every word below BM_NWORD; the TK zero-fills its rows).
 BM_NWORD = 2048
 BM_STRIDE = BM_NWORD + 4
 #: bm flags the routed entry uses when a caller passes `block_bitmap` (SGLANG_Q38_QSAV6_BM_FLAGS; bit 0 is implied).
@@ -903,6 +904,21 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         cute.arch.sync_threads()
 
     @cute.jit
+    def _bt_stage(self, s_btc, mBT, lead, npg, tidx):
+        """cp.async of block-table row `lead`'s first `npg` pages into `s_btc` (8-byte chunks when the row width is even)."""
+        bt_row = mBT.iterator.toint() + cutlass.Int64(lead) * (self.bt_width * 4)
+        if const_expr(self.bt_width % 2 == 0):
+            for i in cutlass.range_constexpr(-(-(self.bt_width // 2) // THREADS)):
+                c = tidx + i * THREADS
+                if c * 2 < npg:
+                    _cp_async(s_btc + c * 8, bt_row + cutlass.Int64(c * 8), 8)
+        else:
+            for i in cutlass.range_constexpr(-(-self.bt_width // THREADS)):
+                c = tidx + i * THREADS
+                if c < npg:
+                    _cp_async(s_btc + c * 4, bt_row + cutlass.Int64(c * 4), 4)
+
+    @cute.jit
     def _front_bm(
         self, act, lead, kvh, r0, rows, bm_base, split, nsplit, tidx, warp, lane, s_scan, s_tab, mBT, s_k16, s_v16,
         pos_base, len_base,
@@ -922,6 +938,10 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         s_pre = s_v16 + 4 * BM_NWORD
         s_btc = s_v16 + 8 * BM_NWORD
         ks0, ks1, ks2 = self.ks
+        one: cutlass.Constexpr = (self.bm & 4) != 0
+        w0 = tidx * wpt
+        if const_expr(one and (self.bm & 2)):
+            self._bt_stage(s_btc, mBT, lead, cutlass.Int32(self.bt_width), tidx)
         rbs = []
         lens = []
         poss = []
@@ -932,6 +952,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             lens.append(_ldg1(len_base + rr * 4))
             poss.append(_ldg1(pos_base + rr * 4))
             nks.append(_ldg1cg(bm_base + rr * (BM_STRIDE * 4) + BM_NWORD * 4))
+        raw = []
+        if const_expr(one):
+            # bit 2: every word below BM_NWORD in the same round as the scalars (the TK zero-fills its rows)
+            for t in cutlass.range_constexpr(rpr):
+                for j in cutlass.range_constexpr(wpt // 4):
+                    raw.extend(
+                        _ldg4p(rbs[t] + cutlass.Int64((w0 + 4 * j) * 4), cutlass.Int32(w0 + 4 * j < BM_NWORD))
+                    )
         kmaxs = []
         tgs = []
         mts = []
@@ -960,29 +988,18 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             mts.append(mt)
             wt = cutlass.Int32(cutlass.select_(mt != 0, (tg >> 5) + 1, cutlass.Int32(0)))
             wmax = cutlass.max(wmax, cutlass.max((km + 31) >> 5, wt))
-        if const_expr(self.bm & 2):
-            # the request's block-table row (the pages the union can reach) into shared memory, under the key loads
-            bt_row = mBT.iterator.toint() + cutlass.Int64(lead) * (self.bt_width * 4)
-            npg = cutlass.min(cutlass.Int32(self.bt_width), (wmax * 128 + self.tpb - 1) // self.tpb)
-            if const_expr(self.bt_width % 2 == 0):
-                for i in cutlass.range_constexpr(-(-(self.bt_width // 2) // THREADS)):
-                    c = tidx + i * THREADS
-                    if c * 2 < npg:
-                        _cp_async(s_btc + c * 8, bt_row + cutlass.Int64(c * 8), 8)
-            else:
-                for i in cutlass.range_constexpr(-(-self.bt_width // THREADS)):
-                    c = tidx + i * THREADS
-                    if c < npg:
-                        _cp_async(s_btc + c * 4, bt_row + cutlass.Int64(c * 4), 4)
-        # key words 8 tidx .. 8 tidx + 7 of every row, masked
-        w0 = tidx * wpt
-        raw = []
-        for t in cutlass.range_constexpr(rpr):
-            wl = (kmaxs[t] + 31) >> 5
-            for j in cutlass.range_constexpr(wpt // 4):
-                raw.extend(
-                    _ldg4p(rbs[t] + cutlass.Int64((w0 + 4 * j) * 4), cutlass.Int32(w0 + 4 * j < wl))
-                )
+        if const_expr(not one):
+            if const_expr(self.bm & 2):
+                # the pages the union can reach, under the key loads
+                npg = cutlass.min(cutlass.Int32(self.bt_width), (wmax * 128 + self.tpb - 1) // self.tpb)
+                self._bt_stage(s_btc, mBT, lead, npg, tidx)
+            # key words 8 tidx .. 8 tidx + 7 of every row, below the row's limit
+            for t in cutlass.range_constexpr(rpr):
+                wl = (kmaxs[t] + 31) >> 5
+                for j in cutlass.range_constexpr(wpt // 4):
+                    raw.extend(
+                        _ldg4p(rbs[t] + cutlass.Int64((w0 + 4 * j) * 4), cutlass.Int32(w0 + 4 * j < wl))
+                    )
         gws = []
         for k in cutlass.range_constexpr(wpt):
             w = w0 + k

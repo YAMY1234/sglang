@@ -32,7 +32,7 @@ _MAXW = 2048  # bitmap words for n <= 65536
 _NINF_KEY = -2139095041  # skey(-inf) = 0xff800000 ^ 0x7fffffff
 _NS = 16  # stamp slots per row
 #: QSAV6 (`bm`): each row's chosen ids also as a bitmap, [rows, BM_STRIDE] int32: bit b of word w = id 32 w + b
-#: chosen (words below ceil(n / 32) written), word _MAXW = the row's length n.
+#: chosen (words from ceil(n / 32) to _MAXW zero), word _MAXW = the row's length n.
 BM_STRIDE = _MAXW + 4
 
 
@@ -453,6 +453,11 @@ class TopK512RS:
         if cutlass.const_expr(self.bm):
             if t == 0:
                 _stg(bmb, cutlass.Int32(_MAXW), n)
+            # words past the row's own are zeros, so a reader may load the whole row
+            wds = (_imax(n, cutlass.Int32(0)) + 31) // 32
+            for k in cutlass.range_constexpr(2):
+                if k * _T + t >= wds:
+                    _stg(bmb, k * _T + t, cutlass.Int32(0))
 
         if n <= _TOPK:
             if tst < _TOPK:
