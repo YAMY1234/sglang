@@ -5,7 +5,8 @@ FC1 + FC2 in one persistent CuTe-DSL launch (kernels/ops/moe/q38_tcg_moe.py: one
 K39 die-placed weights, FC1 -> FC2 through per-tile flags) instead of K39's two trtllm-gen bodies. Routing metadata
 comes from q38_fused_routing at tile 32 and the finalize is unchanged. FC1 accumulates in a different order from
 trtllm-gen's FC1 (about 3 FP4 codes in 14.7 M one rounding step apart): nearly equivalent, not bitwise.
-SGLANG_Q38_D3_OPTS passes kernel options (grp=1, split=N, prew=1).
+SGLANG_Q38_D3_OPTS passes kernel options (grp=1, split=N, prew=1, nb=8|16|32: routing tile tokens = B columns per
+stage; nb 8 / 16 fit a 4th weight stage, bitwise to nb 32, and bound the engaged rows by the NVMAX tile table).
 """
 
 from __future__ import annotations
@@ -108,7 +109,8 @@ def _get_runner(quant_info, dev):
         prew = _OPTS.get("prew", "0") == "1"
         _runner = tk.TcgRunner(dev, _die_table(dev), quant_info.g1_alphas, quant_info.g2_alphas,
                                quant_info.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
-                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1)
+                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1,
+                               nb=int(_OPTS.get("nb", 32)))
         logger.info("D3 MoE: runner %s rows %d-%d (SGLANG_Q38_D3_MOE)", _runner.info(), MIN_ROWS, MAX_ROWS)
     return _runner
 
@@ -157,6 +159,11 @@ def run(*, hidden_states, router_logits, quant_info, moe_kwargs: dict, ids, weig
         _log_once("D3 MoE not taken: runner / layer descriptors not built before graph capture")
         return None
     r = _get_runner(quant_info, hidden_states.device)
+    # tiles <= pairs / nb + D (1 - 1 / nb) with D <= 512 must fit NVMAX virtual experts
+    pairs = hidden_states.shape[0] * ids.shape[1]
+    if pairs // r.tt + min(512, pairs) * (r.tt - 1) // r.tt > tk.NVMAX:
+        _log_once(f"D3 MoE not taken: rows={hidden_states.shape[0]} exceed the tile table at nb {r.tt}")
+        return None
     slot = 0
     if r.nslot > 1:
         slot = _slots.setdefault(key, len(_slots))
@@ -171,7 +178,7 @@ def run(*, hidden_states, router_logits, quant_info, moe_kwargs: dict, ids, weig
         x_sf=moe_kwargs["hidden_states_scale"],
         ids=ids,
         weights=weights,
-        tile_tokens=tk.TT,
+        tile_tokens=r.tt,
     )
     md = routed.metadata
     g2 = r(w13, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,

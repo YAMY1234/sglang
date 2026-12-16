@@ -9,7 +9,8 @@
 """Per CTA (one per SM, 256 threads): warps 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage the B
 operands of alternate stages, 7 claims jobs and issues the weight copies.
 
-Jobs of a die (virtual experts v of the die's routing tiles, experts 0-255 on die 0, 256-511 on die 1):
+Jobs of a die (virtual experts v of the die's routing tiles, experts 0-255 on die 0, 256-511 on die 1; with
+`n_exp` local experts, e.g. 128 on a DEP4 rank, local experts [0, n_exp / 2) on die 0 and the rest on die 1):
   FC1 job (v, jb < 10): w13 rows [128 jb, +128) of expert e over K 2560 in 4 stages of 640 -> SwiGLU -> NVFP4 into
                         H[pos, 64 jb .. +64) and its scales; then flag[v, jb] = tag
   FC2 job (v, p < 10):  waits flag[v, 0..9] == tag; w2 rows [256 p, +256) (two 128-row stages, one B operand) ->
@@ -332,7 +333,9 @@ class _Layout:
     """Smem byte offsets: the weight ring (as many 128 x 640 stages as smem and TMEM hold), the FC1 epilogue's
     transpose buffers, the virtual experts, the job queue, mbarriers, misc words."""
 
-    def __init__(self, nb: int, smem_cap: int):
+    def __init__(self, nb: int, smem_cap: int, grp: bool = True):
+        self.grp = grp
+        self.tb_warp = 32 * (nb + 1) * 4  # FC1 epilogue transpose: 32 W13 rows x nb tokens (+1 pad), f32
         self.sfb_off = B_OFF + nb * SLICE
         self.sfb_pitch = 16 * nb
         self.stage = _round_up(self.sfb_off + (CHUNKS - 1) * self.sfb_pitch + SF_ATOM, 1024)
@@ -346,9 +349,9 @@ class _Layout:
 
     def _place(self, ns: int) -> int:
         self.tbuf = ns * self.stage
-        self.vinfo = self.tbuf + EPI_WARPS * TB_WARP
+        self.vinfo = self.tbuf + EPI_WARPS * self.tb_warp
         self.vgrp = self.vinfo + NVMAX * 4
-        self.queue = self.vgrp + NVMAX * 4
+        self.queue = self.vgrp + (NVMAX * 4 if self.grp else 0)
         self.bar = _round_up(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * ns + 2 * NACC
         self.misc = self.bar + self.nbar * 8
@@ -366,8 +369,17 @@ class TcgMoE:
       jobs, 12 epilogue done, 13 exit, 14 / 15 FC1 / FC2 jobs this CTA ran."""
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
-                 ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False):
+                 ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
+                 n_exp: int = E, nb: int = NB):
         self.G = grid
+        # B operand columns per stage = routing tile tokens (one tile = one virtual expert); NB 32 = K-MOED3's kernel.
+        # Smaller nb frees smem for a 4th weight stage (nb 8 / 16) at the cost of more tiles for experts with > nb rows
+        assert nb in (8, 16, 32)
+        self.tt = nb
+        # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
+        assert 2 <= n_exp <= E and n_exp % 2 == 0
+        self.ne = n_exp
+        self.half = n_exp // 2
         # v2 (K-MOED4) options, all off = the K-MOED3 kernel:
         #   grp   the tiles of one expert take turns job by job (FC1 (v, jb), (v + 1, jb), ...), so a multi-tile expert's
         #         weights are re-read from L2 right after the first read instead of from DRAM ~10 jobs later
@@ -383,9 +395,9 @@ class TcgMoE:
         self.epi = epi
         self.steal = steal
         self.ef = evict_first
-        self.nb = NB
-        self.L = _Layout(NB, smem_cap)
-        self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
+        self.nb = nb
+        self.L = _Layout(nb, smem_cap, grp)
+        self.text = _stage_ptx(nb, self.L.sfb_off, self.L.sfb_pitch)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -517,13 +529,13 @@ class TcgMoE:
         t = tidx
         while t < nt:
             e = _ldg(t_e + Int64(t) * 4)
-            c = cutlass.min(_ldg(t_lim + Int64(t) * 4) - t * TT, TT)
-            vinfo[t] = e | ((t * TT) << 9) | (c << 25)
-            if e < HALF:
-                en = Int32(E)
+            c = cutlass.min(_ldg(t_lim + Int64(t) * 4) - t * self.tt, self.tt)
+            vinfo[t] = e | ((t * self.tt) << 9) | (c << 25)
+            if e < self.half:
+                en = Int32(self.ne)
                 if t + 1 < nt:
                     en = _ldg(t_e + Int64(t + 1) * 4)
-                if en >= HALF:
+                if en >= self.half:
                     misc[_M_NU0] = t + 1
             t += THREADS
         if tidx == 0:
@@ -923,7 +935,7 @@ class TcgMoE:
         tag = misc[_M_TAG]
         nc = _ldg(norm, Float32)
         tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
-        tb = base + L.tbuf + warp * TB_WARP
+        tb = base + L.tbuf + warp * L.tb_warp
         k = Int32(0)
         ka = Int32(0)
         f2 = Int32(1)
@@ -948,7 +960,7 @@ class TcgMoE:
                         al = _ldg(a1 + Int64(e) * 4, Float32)
                         cl = al
                         if cutlass.const_expr(self.fv >= 0 and fv_bits(self.fv)[0] >= 1):
-                            cl = _ldg(a1 + Int64(E + e) * 4, Float32)  # g1_scale_c (a1 = [gate alpha, scale_c])
+                            cl = _ldg(a1 + Int64(self.ne + e) * 4, Float32)  # g1_scale_c (a1 = [gate alpha, scale_c])
                         self._fc1_out(ta, cnt, start, jb * 4 + warp, al, cl, nc, hq, hs, tb, dbg)
                     self._acc_free(base, ka)
                     cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
@@ -987,27 +999,28 @@ class TcgMoE:
         gate of output 2m + hf) x the tile's tokens through smem, then lane = token: SwiGLU, NVFP4 (the K45 A1
         recipe) into H[start + lane, 16 blk ..]."""
         lane = cute.arch.lane_idx()
-        tbw = _smem(tb, 32 * 33, Float32)
+        tp = self.nb + 1
+        tbw = _smem(tb, 32 * tp, Float32)
         g = Int32(0)
         while 8 * g < cnt:
             v = ld_acc(ta + 8 * g, 8)
             for i in cutlass.range_constexpr(8):
-                tbw[lane * 33 + 8 * g + i] = as_f32(v[i])
+                tbw[lane * tp + 8 * g + i] = as_f32(v[i])
             g += 1
         cute.arch.sync_warp()
         if cutlass.const_expr(self.epi == 2):
             if lane < cnt:
                 pd = Int64(start + lane) * FC1_N + blk * 32
                 for r in cutlass.range_constexpr(32):
-                    cute.arch.store(gptr(dbg + (pd + r) * 4, Float32), tbw[r * 33 + lane])
+                    cute.arch.store(gptr(dbg + (pd + r) * 4, Float32), tbw[r * tp + lane])
         if lane < cnt:
             hv = []
             am = Float32(0.0)
             if cutlass.const_expr(self.fv < 0):
                 for m in cutlass.range_constexpr(8):
                     for hf in cutlass.range_constexpr(2):
-                        u = tbw[(16 * hf + m) * 33 + lane]
-                        gq = tbw[(16 * hf + 8 + m) * 33 + lane]
+                        u = tbw[(16 * hf + m) * tp + lane]
+                        gq = tbw[(16 * hf + 8 + m) * tp + lane]
                         ua = mul_f32(u, al)
                         ga = mul_f32(gq, al)
                         tl_ = mul_f32(ga, Float32(-LOG2E))
@@ -1020,7 +1033,7 @@ class TcgMoE:
                 sf8 = cvt_e4m3_byte(sfv)
                 sc = fmin_nan(mul_f32(cute.arch.rcp_approx(e4m3_byte_to_f32(sf8)), nc), Float32(FLT_MAX))
             else:
-                hv, sf8, sc = self._fc1_recipe(tbw, lane, al, cl, nc)
+                hv, sf8, sc = self._fc1_recipe(tbw, lane, al, cl, nc, tp)
             wlo = Int32(0)
             whi = Int32(0)
             for m in cutlass.range_constexpr(4):
@@ -1034,7 +1047,7 @@ class TcgMoE:
             cute.arch.store(gptr(hs + pos * IS_ROW + blk, Uint8, 1), Uint8(sf8))
         cute.arch.sync_warp()
 
-    def _fc1_recipe(self, tbw, lane, al, cl, nc):
+    def _fc1_recipe(self, tbw, lane, al, cl, nc, tp=33):
         """SwiGLU + NVFP4 block scale of recipe self.fv (fc1_emul.py), every op explicit PTX. Plain Python traced
         inline (not preprocessed): Python loops / ifs only, all on trace-time constants."""
         vs, vx, vr, vo, vq, vqs = fv_bits(self.fv)
@@ -1042,8 +1055,8 @@ class TcgMoE:
         am = Float32(0.0)
         for m in range(8):
             for hf in range(2):
-                u = tbw[(16 * hf + m) * 33 + lane]
-                gq = tbw[(16 * hf + 8 + m) * 33 + lane]
+                u = tbw[(16 * hf + m) * tp + lane]
+                gq = tbw[(16 * hf + 8 + m) * tp + lane]
                 ga = mul_f32(gq, al)
                 ua = u if vs == 2 else mul_f32(u, cl if vs == 1 else al)
                 ex = Float32(0.0)
@@ -1111,7 +1124,11 @@ class TcgMoE:
 
 
 # ------------------------------------------------------------------------------------------------- host
-def tensor_map(w: torch.Tensor, rows_box: int, chunks_box: int) -> torch.Tensor:
+_L2P = {0: "CU_TENSOR_MAP_L2_PROMOTION_NONE", 64: "CU_TENSOR_MAP_L2_PROMOTION_L2_64B",
+        128: "CU_TENSOR_MAP_L2_PROMOTION_L2_128B", 256: "CU_TENSOR_MAP_L2_PROMOTION_L2_256B"}
+
+
+def tensor_map(w: torch.Tensor, rows_box: int, chunks_box: int, l2p: int = 256) -> torch.Tensor:
     """Device copy of a 3D TMA descriptor of K-major NVFP4 rows (`[rows, K / 2]` bytes): boxes of `chunks_box` 64 B
     K chunks x `rows_box` rows, chunk-major with the 64 B swizzle (UMMA SW64 K-major)."""
     kb = w.shape[-1]
@@ -1123,7 +1140,7 @@ def tensor_map(w: torch.Tensor, rows_box: int, chunks_box: int) -> torch.Tensor:
         [cuda.cuuint32_t(64), cuda.cuuint32_t(rows_box), cuda.cuuint32_t(chunks_box)],
         [cuda.cuuint32_t(1)] * 3, cuda.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE,
         cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B,
-        cuda.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        getattr(cuda.CUtensorMapL2promotion, _L2P[l2p]),
         cuda.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE)
     if err != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuTensorMapEncodeTiled failed: {err}")
@@ -1136,10 +1153,14 @@ class TcgRunner:
     CTA parity). `a1` / `a2`: per-expert FC1 / FC2 alphas, `norm`: 1 / FC2 input global scale (fp32 [1])."""
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
-                 c1=None, grp=False, split=0, prew=False, nslot=1):
+                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E, nb=NB, l2p=256, l2p2=256):
         props = torch.cuda.get_device_properties(dev)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
-                        evict_first, ts, fv, grp=grp, split=split, prew=prew)
+                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, nb=nb)
+        self.tt = self.k.tt  # routing tile tokens the metadata must be built with
+        # L2 promotion of the W13 / W2 weight maps. An FC1 stage reads 320 B of every 1280 B W13 row, so 256 B
+        # promotion fetches 512 B per row segment; the neighbouring stage reuses the other half only if L2 keeps it
+        self.l2p, self.l2p2 = l2p, l2p2
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
             a1 = torch.cat([a1.reshape(-1).float(), c1.reshape(-1).float().to(a1.device)])
@@ -1159,16 +1180,16 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "nb": self.k.nb, "tt": self.k.tt, "l2p": self.l2p, "l2p2": self.l2p2}
 
     def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None):
-        """w1 [512, 1280, 1280 B], w2 [512, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
+        """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
         x_sf: the layer input rows (NVFP4, linear scales); md: the tile-32 routing metadata; a1 / a2 / norm: this
         layer's fp32 alphas and FC2 input scale (default: the runner's). Writes self.g2 rows at the permuted positions."""
         key = w1.data_ptr()
         if key not in self.tmaps:
-            self.tmaps[key] = (tensor_map(w1.view(torch.uint8).reshape(-1, H // 2), ROWS, KC // 128),
-                               tensor_map(w2.view(torch.uint8).reshape(-1, I // 2), ROWS, I // 128))
+            self.tmaps[key] = (tensor_map(w1.view(torch.uint8).reshape(-1, H // 2), ROWS, KC // 128, self.l2p),
+                               tensor_map(w2.view(torch.uint8).reshape(-1, I // 2), ROWS, I // 128, self.l2p2))
         t13, t2 = self.tmaps[key]
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         a1, a2, norm = (self.a1 if a1 is None else a1), (self.a2 if a2 is None else a2), (self.norm if norm is None else norm)
