@@ -4681,28 +4681,32 @@ class Scheduler(
             if s17_t:
                 s17_rematch += time.perf_counter_ns() - s17_a
                 self._s17_plan_seen += 1
-            if dtier is not None:
-                spent = self._dtier_read_at_pick(
-                    req, dtier, read_budget > 0 and read_slots > 0, loaded_tokens > 0
-                )
-                if spent is not None:
-                    read_budget -= spent
-                    read_slots -= spent > 0
-                    self._release_unadmitted_state(req)
-                    continue
-            elif self.enable_hicache_storage and (
-                self._prefetch_after_device_hit_loss(req)
-            ):
-                continue
-            if self.enable_hicache_storage and buffer_pipeline is not None:
-                staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
-                req.time_stats.observe_storage_staging_ready(staging_ready)
-                if not staging_ready:
-                    continue
-            if s17_t:
-                s17_a = time.perf_counter_ns()
+            # Read at pick, one path, sources in order: Atrium (D HBM / D host over the fabric; the forward waits for
+            # it on the GPU, so req is admitted this pass), then dtier (req waits for its read to land). A request
+            # whose read failed recomputes and no source reads it again (failed_rids).
             if self.phor_p is not None:
                 self.phor_p.before_add(req, adder)
+            if req.phor_read is None:
+                if dtier is not None:
+                    spent = self._dtier_read_at_pick(
+                        req, dtier, read_budget > 0 and read_slots > 0, loaded_tokens > 0
+                    )
+                    if spent is not None:
+                        read_budget -= spent
+                        read_slots -= spent > 0
+                        self._release_unadmitted_state(req)
+                        continue
+                elif self.enable_hicache_storage and (
+                    self._prefetch_after_device_hit_loss(req)
+                ):
+                    continue
+                if self.enable_hicache_storage and buffer_pipeline is not None:
+                    staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
+                    req.time_stats.observe_storage_staging_ready(staging_ready)
+                    if not staging_ready:
+                        continue
+            if s17_t:
+                s17_a = time.perf_counter_ns()
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),

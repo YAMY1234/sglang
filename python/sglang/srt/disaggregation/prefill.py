@@ -1894,6 +1894,9 @@ class SchedulerDisaggregationPrefillMixin:
         req.output_dsa_topk_indices = None
         req.phor_failed = False
         req.phor_noread = True
+        dtier = self._dtier()
+        if dtier is not None:  # one read-at-pick path: a failed read recomputes, no source reads it again
+            dtier.failed_rids.add(req.rid)
         req.advance_cache_request_handle()
         logger.info("PHOR: req %s recomputes (prefix entry changed during the read)", req.rid)
         req.time_stats.set_wait_queue_entry_time()

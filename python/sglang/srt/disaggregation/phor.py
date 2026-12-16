@@ -1471,7 +1471,12 @@ class PhorP:
         req.phor_failed = False
         # Every request whose prompt extends an entry reads, whatever its sampling params; both adder paths
         # (add_one_req and its ignore_eos branch) budget only the suffix past req.prefix_len.
-        if req.kv.holds_kv or req.prefix_len:
+        # P reads [0, L1) whole: only for a request nothing local matched; not for one whose read from any source
+        # failed (the scheduler's one read-at-pick path: dtier.failed_rids)
+        if req.kv.holds_kv or req.prefix_len or req.host_hit_length:
+            return
+        dtier = self.s._dtier()
+        if dtier is not None and req.rid in dtier.failed_rids:
             return
         hit = self._hit(req)
         self.stats["pick"] += 1
