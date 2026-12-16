@@ -241,7 +241,8 @@ class HcUpGateMeanKernel:
         self.ss = bool(ss)
         assert not (self.ss and fp4), "ss: the bf16 kernel"
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
-        assert tm in (64, 128) and not (tm == 64 and (wide or fp4)), "64-row tiles: bf16, 4 warps"
+        # 64-row tiles: bf16; `wide` (HC2 UP_W64) splits each warp's 16 TMEM lanes' columns over two warps.
+        assert tm in (64, 128) and not (tm == 64 and fp4), "64-row tiles: bf16"
         self.tm = tm
         self.release_early = bool(release_early)
         self.bh, self.hc, self.hidden, self.rank = block_h, hc, hidden, rank
