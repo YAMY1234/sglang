@@ -1465,6 +1465,12 @@ class Req(ReqDllmMixin):
         self.phor_blen: int = 0
         # ATR3: P's read-partition page runs, returned at release (copy-engine read)
         self.phor_part = None
+        # ATR4 (P directs D): P's pin awaiting D's answer (pages), the prefix pages D maps instead of receiving, and
+        # the entry key from P's aux data (D never reads the prompt ids), and P's future of it
+        self.phor_pin = None
+        self.phor_mapped: int = 0
+        self.phor_key = None
+        self.phor_keyf = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should

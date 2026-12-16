@@ -10,8 +10,12 @@ become an entry {slab slot, gen, pages}; pages are refcounted (entries + request
 LRU, lazy: only when free KV < LOW_WM of the pool, up to HIGH_WM. Evicting bumps the entry's generation
 counter (D HBM, fabric-exported) on a side stream; its pages and slot are reused only after that bump has run
 (quarantine, polled, never waited on). Entries are published to every P over the bootstrap ZMQ channel
-(NOBLOCK). A new request whose prompt extends an entry maps the entry's full pages (zero copy) and asks P for
-the suffix only (decode_prefix_len).
+(NOBLOCK). D never reads a request's prompt ids (decode prompt-id elision stays on): P directs it. P sends the
+entry key with the transfer's aux data, and D retains the prompt under it. D preallocates every request at full length,
+as native PD does; at pick P asks the destination D to pin the longest HBM entry the prompt extends (slot, generation,
+pages), D pins it if the generation still matches and answers, and if the answer is there by P's first send P sends only
+the suffix and says so in the aux data. At transfer D maps the pinned pages into the row (zero copy) and frees the
+preallocated span they replace; otherwise it drops the pin. Nothing waits for the answer.
 ATR c1 (SGLANG_PHOR_HOST_GB > 0): a D-host tier in HOST_NUMA fabric memory on D's own node. Below LOW_WM the
 LRU unused entries move there instead of being dropped: one capped gather on the bump stream copies pages + slab
 slot; the entry stays readable in HBM until the copy has landed, then D publishes the move, bumps the HBM
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import concurrent.futures
 import ctypes
 import hashlib
 import logging
@@ -114,7 +119,7 @@ def boundary_plan(L1: int, pre: int, end: int, page: int, chunk: int) -> Tuple[i
 
 
 def digest(tok: np.ndarray) -> bytes:
-    return hashlib.blake2b(tok.tobytes(), digest_size=16).digest()
+    return hashlib.blake2b(np.ascontiguousarray(tok, dtype=np.int64), digest_size=16).digest()
 
 
 class Key:
@@ -681,9 +686,10 @@ class _Entry:
 
 class _DReq:
     """Per-request D state: the slab slot holding its page-boundary state and that length, the entry pages it maps,
-    the Mamba slot P's page-boundary state lands in, and the KV tokens its preallocation took."""
+    the Mamba slot P's page-boundary state lands in, the KV tokens its preallocation took, and the entry P asked D to
+    pin for it ((entry, pages) until the transfer lands)."""
 
-    __slots__ = ("slot", "blen", "mapped", "entry", "bslot", "prealloc")
+    __slots__ = ("slot", "blen", "mapped", "entry", "bslot", "prealloc", "pin")
 
     def __init__(self):
         self.slot = None
@@ -692,6 +698,14 @@ class _DReq:
         self.entry = None
         self.bslot = None
         self.prealloc = 0
+        self.pin = None
+
+
+def _key_of(L1: int, page: int, hk: int, dig: bytes) -> Key:
+    """An entry key from P's aux data: entries end on a page boundary, so the tail is empty."""
+    key = Key.__new__(Key)
+    key.L1, key.k, key.hk, key.tail, key.dig = L1, L1 // page, hk, b"", dig
+    return key
 
 
 class PhorD:
@@ -707,7 +721,6 @@ class PhorD:
         self.lay = layout_of(self.kv_mgr.kv_args)
         self.total_tokens = scheduler.max_total_num_tokens
         self.ref = np.zeros(self.alloc.size // self.page + 2, dtype=np.int32)
-        self.index = Index(self.page)
         self.lru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
@@ -769,6 +782,8 @@ class PhorD:
         )
         self.kv_mgr._phor_fab_msg = [MSG, b"fab", pickle.dumps(msg)]
         self.kv_mgr._phor_peers = {}
+        self.inbox: collections.deque = collections.deque()  # P's pin requests (the KV manager's decode thread)
+        self.kv_mgr._phor_inbox = self.inbox
         from sglang.srt.mem_cache import common as mc
 
         mc._PHOR_RELEASE_HOOK = self.on_release
@@ -855,7 +870,6 @@ class PhorD:
     def admit_prealloc(self, req, need: int, budget: int, first: bool) -> bool:
         """Admit unless the cap is spent; with nothing in flight one request always goes (no stall)."""
         if need > budget and not (first and budget >= self.cap):
-            self.unmatch(req, 0)
             self.stats["prealloc_capped"] += 1
             return False
         info = req.phor_d or _DReq()
@@ -871,7 +885,7 @@ class PhorD:
                 self.bfree.append((ev, info.bslot))
             info.bslot = None
 
-    # -- admission: P's page-boundary state into a slab slot
+    # -- admission: map the pinned prefix P relied on; P's page-boundary state into a slab slot
     def on_transferred(self, reqs) -> None:
         copied = False
         for req in reqs:
@@ -879,8 +893,19 @@ class PhorD:
             if info is None:
                 continue
             info.prealloc = 0
+            if info.pin is not None:
+                e, pages = info.pin
+                info.pin = None
+                if req.phor_mapped == len(pages):  # P sent only the suffix: the pinned pages become the row's prefix
+                    self._map(req, info, e, pages)
+                    copied = True
+                else:
+                    self._unpin(e, pages)
+                    self.stats["pin_unused"] += 1
+            assert not req.phor_mapped or info.mapped is not None, f"PHOR: P skipped {req.phor_mapped} pages D never pinned"
             blen = req.phor_blen
-            if info.bslot is None or blen < max(MIN_PREFIX, self.page) or blen % self.page:
+            if (info.bslot is None or blen < max(MIN_PREFIX, self.page) or blen % self.page
+                    or req.phor_key is None):
                 if info.bslot is not None:
                     self.stats["no_boundary"] += 1
                 self._free_bslot(info)
@@ -905,34 +930,80 @@ class PhorD:
                 if req.phor_d is not None and req.phor_d.bslot is not None:
                     self._free_bslot(req.phor_d, ev)
 
-    # -- prealloc: map the longest retained prefix's full pages (zero copy)
-    def match(self, req) -> Tuple[Optional[torch.Tensor], int]:
-        hit = self.index.probe(tokens_np(req.origin_input_ids), accept=lambda e: e.slot in self.lru)
-        if hit is None:
-            return None, 0
-        key, e = hit
-        pages = e.pages[: key.k]
-        if len(pages) == 0:
-            return None, 0
-        self.ref[pages] += 1
-        e.uses += 1
-        self.stats["d_map_superseded"] += e.superseded
-        self.lru.move_to_end(e.slot)
-        info = req.phor_d or _DReq()
-        info.mapped, info.entry = pages, e
-        req.phor_d = info
-        tok = (pages.astype(np.int64)[:, None] * self.page + np.arange(self.page)).reshape(-1)
-        self.stats["d_map"] += 1
-        self.stats["d_map_tokens"] += len(tok)
-        return _h2d(tok, self.dev), len(tok)
+    # -- P directs the prefix map (D never reads prompt ids)
+    @staticmethod
+    def read_aux(req, row: torch.Tensor) -> None:
+        """The transfer's aux row (PhorP.write_aux): P's tracked boundary length (0: none), the prefix pages P left to
+        D's pin (0: whole context sent), and the entry key D retains the prompt under."""
+        v = row[7:16].tolist()
+        req.phor_blen, req.phor_mapped = int(v[8]), int(v[0])
+        if req.phor_blen:
+            b = np.array(v[2:8], dtype=np.int32).tobytes()
+            req.phor_key = (int.from_bytes(b[:8], "little"), b[8:])
 
-    def unmatch(self, req, deficit: int) -> None:
-        """Admission did not fit: drop the mapping, and evict (LRU) what the request was short of."""
-        info = req.phor_d
-        if info is not None and info.mapped is not None:
-            self._drop_refs(info.mapped)
-            info.entry.uses -= 1
-            info.mapped = info.entry = None
+    def _pins(self) -> None:
+        """P's pin requests: pin the named HBM entry for a request still waiting for its KV if the entry's generation
+        still matches, and answer each P once per call (NOBLOCK). O(1) per request plus one pass over the transfer
+        queue per call; a request that is gone, an evicted or moved entry, or a second request for a room is refused."""
+        rooms = {dr.req.bootstrap_room: dr.req for dr in self.s.disagg_decode_transfer_queue.queue}
+        out = collections.defaultdict(list)
+        while self.inbox:
+            kind, body = self.inbox.popleft()
+            if kind != b"pin":
+                continue
+            room, slot, gen, k, ip, port = pickle.loads(body)
+            req = rooms.get(room)
+            e = self.lru.get(slot)
+            info = None if req is None else req.phor_d
+            ok = (req is not None and e is not None and e.gen == gen and 0 < k <= len(e.pages)
+                  and (info is None or (info.pin is None and info.mapped is None)))
+            if ok:
+                pages = e.pages[:k]
+                self.ref[pages] += 1
+                e.uses += 1
+                self.lru.move_to_end(slot)
+                if info is None:
+                    info = req.phor_d = _DReq()
+                info.pin = (e, pages)
+            self.stats["pin" if ok else "pin_refused"] += 1
+            out[(ip, port)].append((room, ok))
+        for (ip, port), lst in out.items():
+            self._reply(ip, port, lst)
+
+    def _reply(self, ip: str, port: int, lst) -> None:
+        import zmq
+
+        from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+
+        try:
+            sock, lock = CommonKVReceiver._connect_to_bootstrap_server(dict(rank_ip=ip, rank_port=port))
+            with lock:
+                sock.send_multipart([MSG, b"pinr", pickle.dumps(lst)], flags=zmq.NOBLOCK)
+        except zmq.ZMQError:  # P sends the whole context; the pins drop when their transfers land
+            self.stats["pinr_drop"] += 1
+
+    def _unpin(self, e: _Entry, pages: np.ndarray) -> None:
+        self._drop_refs(pages)
+        e.uses -= 1
+
+    def _map(self, req, info, e: _Entry, pages: np.ndarray) -> None:
+        """The pinned entry pages replace the row's preallocated span [0, len(pages) * page), which P did not write;
+        that span goes back to the allocator (device ids, no host sync)."""
+        n = len(pages) * self.page
+        row = int(req.kv.req_pool_idx)
+        r2t = self.table.req_to_token
+        old = (r2t[row, :n:self.page] // self.page).to(torch.int64)
+        tok = (pages.astype(np.int64)[:, None] * self.page + np.arange(self.page)).reshape(-1)
+        r2t[row, :n] = _h2d(tok, self.dev).to(r2t.dtype)
+        self.alloc.free_page_ids(old)
+        req.kv.cache_protected_len = max(req.kv.cache_protected_len, n)
+        info.mapped, info.entry = pages, e
+        self.stats["d_map"] += 1
+        self.stats["d_map_tokens"] += n
+        self.stats["d_map_superseded"] += e.superseded
+
+    def on_no_fit(self, req, deficit: int) -> None:
+        """Admission did not fit: evict (LRU) what the request was short of."""
         if deficit > 0 and self.lru:
             self.evict_until(self.alloc.available_size() + self.quarantined_tokens + deficit)
 
@@ -943,6 +1014,9 @@ class PhorD:
         from sglang.srt.managers.schedule_batch import FINISH_ABORT
 
         self._free_bslot(info)  # released before its transfer finished (abort)
+        if info.pin is not None:  # ... with a pin P asked for
+            self._unpin(*info.pin)
+            info.pin = None
         keep = info.slot is not None and req.finished() and not isinstance(req.finished_reason, FINISH_ABORT)
         if keep:
             L1 = info.blen  # PHOR5: the entry ends at the page boundary P tracked, before the prompt's last token
@@ -965,7 +1039,7 @@ class PhorD:
         host.copy_(row, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
-        key = Key(tokens_np(req.origin_input_ids)[:L1].copy(), self.page)
+        key = _key_of(L1, self.page, *req.phor_key)  # P's key: D never reads the prompt ids
         # pages of row[:keep_end] (the last one may be partial) that no entry refcounts yet
         own = -(-keep_end // self.page) - (0 if info.mapped is None else len(info.mapped))
         self.pending_pages += own
@@ -995,6 +1069,8 @@ class PhorD:
 
     # -- every scheduler iteration: finalize entries, release quarantine, lazy watermark eviction
     def maintain(self) -> None:
+        if self.inbox:
+            self._pins()
         while self.pending and self.pending[0][3].query():
             info, key, host, _, own = self.pending.popleft()
             self.pending_pages -= own
@@ -1006,7 +1082,6 @@ class PhorD:
             self.ref[pages] += 1
             e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
             self.lru[e.slot] = e
-            self.index.add(key, e)
             self.stats["retain"] += 1
             self._publish(b"pub", (self.sid, e.slot, e.gen, key.L1, key.k, key.hk, key.tail, key.dig,
                                    pages.astype(np.int32).tobytes()))
@@ -1115,7 +1190,6 @@ class PhorD:
         self.h_rev[hp[sh]] = e.pages[sh]
         self.hpref[hp] += 1
         del self.lru[e.slot]
-        self.index.remove(e.key, e)
         tok = int(np.count_nonzero(self.ref[e.pages] == 1)) * self.page
         with torch.cuda.stream(self.bump_stream):
             sp, dp = _h2d(e.pages[new], self.dev), _h2d(hp[new], self.dev)
@@ -1211,7 +1285,6 @@ class PhorD:
 
     def _evict(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
         del self.lru[e.slot]
-        self.index.remove(e.key, e)
         self.stats["evict"] += 1
         return self._bump_free(e, keep_slot)
 
@@ -1305,6 +1378,14 @@ class PhorP:
         self.by_slot: Dict[Tuple[str, int], tuple] = {}
         self.inbox: collections.deque = collections.deque()
         self.kv_mgr._phor_inbox = self.inbox
+        # P directs D's prefix map: D answers each pin (room -> ok) to this P's bootstrap socket. Off with the staging
+        # transfer (positional grid from decode_prefix_len); the prefix-dependent state lists are the page states.
+        self.pin_on = not scheduler.enable_staging
+        self.pin_sliced = [i for i, t in enumerate(self.kv_mgr.kv_args.state_types) if t.value in PAGE_STATES]
+        self.reply_to = (self.kv_mgr.local_ip, self.kv_mgr.rank_port)
+        self.verdicts: "collections.OrderedDict[int, bool]" = collections.OrderedDict()
+        # entry keys are hashed here, during the forward, not on the scheduler thread (hashlib drops the GIL)
+        self.keyer = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="phor-key")
         self.stream = torch.cuda.Stream()
         self.events: List[torch.cuda.Event] = []
         self.batch_reads: List[_Read] = []
@@ -1443,6 +1524,10 @@ class PhorP:
                     if old is not None and old[1][2] == gen:
                         del self.by_slot[(sid, slot)]
                         self.index.remove(old[0], old[1])
+            elif kind == b"pinr":  # D's answers to this P's pins; one a send never took ages out
+                self.verdicts.update(msg)
+                while len(self.verdicts) > 8192:
+                    self.verdicts.popitem(last=False)
 
     def _valid(self, kv) -> bool:
         cur = self.by_slot.get((kv[1][0], kv[1][1]))
@@ -1512,6 +1597,7 @@ class PhorP:
         key, (sid, slot, gen, dpages), need, part = plan
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
+        self._pin(req, key, plan[1])
         if part:
             self._read_ce(req, key, sid, slot, gen, dpages, need)
             return
@@ -1575,6 +1661,84 @@ class PhorP:
             self.stats["read_host"] += 1
         if key.L1 % self.group:
             self.stats["read_mid_group"] += 1
+
+    # -- P directs D's zero-copy prefix map (D never reads prompt ids)
+    def _pin(self, req, key, val) -> None:
+        """Ask the request's destination D to pin its longest HBM entry this prompt extends (the read's own entry when
+        it is there). One NOBLOCK message at pick, sent only for a request that reads; settle() uses the answer at
+        the first send if it has arrived, else P sends the whole context as native PD does."""
+        infos = self.kv_mgr.transfer_infos.get(req.bootstrap_room) if self.pin_on else None
+        if not infos or len(infos) != 1:
+            return
+        (dsid, info), = infos.items()
+        peer = self.peers.get(dsid)
+        if info.is_dummy or peer is None:
+            return
+        if not (val[0] == dsid and val[1] < peer.nslab):
+            st = req.phor_probe
+            hit = self.index.probe(st.tok, lambda v: v[0] == dsid and v[1] < peer.nslab, st.H)
+            if hit is None:
+                return
+            key, val = hit
+        import zmq
+
+        from sglang.srt.utils.network import NetworkAddress
+
+        na = NetworkAddress(info.endpoint, info.dst_port)
+        ep = na.to_tcp()
+        try:
+            sock = self.kv_mgr._connect(ep, is_ipv6=na.is_ipv6)
+            with self.kv_mgr._socket_send_locks[ep]:
+                sock.send_multipart([MSG, b"pin", pickle.dumps((req.bootstrap_room, val[1], val[2], key.k,
+                                                                 *self.reply_to))], flags=zmq.NOBLOCK)
+        except zmq.ZMQError:
+            self.stats["pin_drop"] += 1
+            return
+        req.phor_pin = key.k
+        self.stats["pin_sent"] += 1
+
+    def settle(self, req) -> None:
+        """First send of a request that asked for a pin: if D's yes is here and nothing was sent, send only the suffix
+        (P's view of D's destination drops the pinned pages, as if D had preallocated after the prefix)."""
+        k, req.phor_pin = req.phor_pin, None
+        if self.inbox:
+            self.drain()
+        ok = self.verdicts.pop(req.bootstrap_room, None)
+        sender = req.disagg_kv_sender
+        if not ok or req.start_send_idx or sender.curr_idx:
+            self.stats["pin_late" if ok is None else ("pin_no" if not ok else "pin_after_send")] += 1
+            return
+        (info,) = self.kv_mgr.transfer_infos[req.bootstrap_room].values()
+        info.dst_kv_indices = info.dst_kv_indices[k:]
+        for i in self.pin_sliced:
+            info.dst_state_indices[i] = info.dst_state_indices[i][k:]
+        sender.num_kv_indices -= k
+        req.start_send_idx = req.disagg_decode_prefix_len = k * self.page
+        req.phor_mapped = k
+        self.stats["pin_used"] += 1
+
+    def set_boundary(self, req, L: int) -> None:
+        """D retains this prompt at L: its key is computed on the key thread while the forward runs; write_aux takes
+        it after the forward."""
+        req.phor_blen = L
+        req.phor_keyf = self.keyer.submit(self.entry_key, req.phor_probe, req.origin_input_ids, L)
+
+    def entry_key(self, st, ids, L: int) -> Tuple[int, bytes]:
+        """(page hash at L, digest of the prompt's first L ids): the key D retains this prompt under. The hash is the
+        probe's own when the request was probed."""
+        k = L // self.page
+        tok = st.tok if st is not None else tokens_np(ids)
+        H = st.H if st is not None and len(st.H) > k else page_hashes(tok, self.page, k)
+        return int(H[k]), digest(tok[:L])
+
+    def write_aux(self, req, row: torch.Tensor) -> None:
+        """Last send: the tracked boundary length (0: D keeps no entry), the prefix pages D maps instead of receiving
+        (0: whole context sent), and the entry key."""
+        row[15] = req.phor_blen
+        row[7] = req.phor_mapped
+        if req.phor_blen:
+            hk, dig = req.phor_keyf.result()
+            row[9:15] = torch.from_numpy(np.frombuffer(hk.to_bytes(8, "little") + dig, dtype=np.int32).copy())
 
     def _read_ce(self, req, key, sid, slot, gen, dpages, need) -> None:
         """ATR3: the read into partition pages, issued by the copy-engine helper. The page copies wait for nothing:
@@ -1683,7 +1847,7 @@ class PhorP:
                 if req.phor_tslot is None:
                     self.stats["no_tslot"] += 1
                 else:
-                    req.phor_blen = Lp
+                    self.set_boundary(req, Lp)
                     self.stats["track_" + mode] += 1
                     if mode == "copy":
                         row = int(req.kv.req_pool_idx)
@@ -1712,7 +1876,7 @@ class PhorP:
             self.part.release(req.phor_part)
             req.phor_part = None
         slot, req.phor_tslot = req.phor_tslot, None
-        req.phor_blen = 0
+        req.phor_blen, req.phor_keyf = 0, None
         if slot is not None:
             self.storage.free_state_slots(self.sub, slot)
 

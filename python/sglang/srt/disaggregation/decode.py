@@ -1650,12 +1650,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_indices = None
                 prefix_len = 0
                 total_prefix_len = 0
-                if self.scheduler.phor_d is not None and not decode_req.is_rebootstrap:
-                    # A retained prompt this one extends: map its full pages, ask P for the rest.
-                    prefix_indices, prefix_len = self.scheduler.phor_d.match(
-                        decode_req.req
-                    )
-                    total_prefix_len = prefix_len
                 required_alloc_tokens = self._required_alloc_tokens(
                     fill_len=self._pre_alloc_fill_len(decode_req.req),
                     prefix_len=prefix_len,
@@ -1702,7 +1696,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 elif self.scheduler.phor_d is not None:
-                    self.scheduler.phor_d.unmatch(
+                    self.scheduler.phor_d.on_no_fit(
                         decode_req.req,
                         full_required_for_admission - full_allocatable_tokens,
                     )
@@ -3062,8 +3056,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.mm_image_tokens = cached_tokens[4].item()
         decode_req.req.mm_audio_tokens = cached_tokens[5].item()
         decode_req.req.mm_video_tokens = cached_tokens[6].item()
-        if self.scheduler.phor_d is not None:  # PHOR5: the page-boundary length P tracked (0: none)
-            decode_req.req.phor_blen = int(cached_tokens[15].item())
+        if self.scheduler.phor_d is not None:  # PHOR: P's boundary length, mapped prefix pages and entry key
+            self.scheduler.phor_d.read_aux(decode_req.req, cached_tokens)
         decode_req.req.mm_token_counts_ready = True
         if not self.spec_algorithm.is_none():
             decode_req.req.output_topk_p = output_topk_p

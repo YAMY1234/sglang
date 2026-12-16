@@ -1565,6 +1565,8 @@ class SchedulerDisaggregationPrefillMixin:
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
     ) -> None:
+        if req.phor_pin is not None:  # PHOR: D's answer to this request's pin decides the first send's start
+            self.phor_p.settle(req)
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
             if is_health_check_req(req):
@@ -1627,8 +1629,8 @@ class SchedulerDisaggregationPrefillMixin:
         state_indices: Optional[List] = None
         if last_chunk:
             self.disagg_metadata_buffers.set_buf(req)
-            if self.phor_p is not None:  # PHOR5: the tracked page-boundary length, 0 when none (D keeps no entry)
-                self.disagg_metadata_buffers.cached_tokens[req.metadata_buffer_index][15] = req.phor_blen
+            if self.phor_p is not None:  # PHOR: boundary length, pages D maps instead of receiving, entry key
+                self.phor_p.write_aux(req, self.disagg_metadata_buffers.cached_tokens[req.metadata_buffer_index])
 
             # Most state payloads read token-pool rows and should match the KV
             # range actually materialized on prefill. C128 state is request
@@ -1880,8 +1882,8 @@ class SchedulerDisaggregationPrefillMixin:
     def phor_release_and_recompute(self: Scheduler, req: Req) -> None:
         """A PHOR prefix read whose entry changed under it: drop everything this
         attempt computed and prefill the request again without a read. Nothing
-        was sent (sends wait for the verdict); decode's mapped prefix and
-        decode_prefix_len stand."""
+        was sent (sends wait for the verdict), so a pin D granted is still
+        settled at the first send."""
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         release_kv_cache(req, self.tree_cache, checkpoint=False)
         req.reset_for_retract()

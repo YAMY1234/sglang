@@ -3085,6 +3085,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
                     self._handle_aux_data(msg)
                     continue
+                if msg[0] == b"PHOR":  # disaggregation/phor.py: P's pin requests for PhorD
+                    if self._phor_inbox is not None:
+                        self._phor_inbox.append((msg[1], msg[2]))
+                    continue
 
                 # Staging: prefill notifies a chunk written to staging buffer
                 if l12_trace.ENABLED and self.attn_tp_rank == 0 and msg[0] == b"CHUNK_READY":
