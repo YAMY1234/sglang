@@ -333,6 +333,7 @@ def _hc_inject_norm_kernel(
     hid_ptr, sgw_ptr, shared_ptr,
     HC_COUNT: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr,
     PDL_TRIGGER: tl.constexpr = False, HAS_SHARED: tl.constexpr = False, PDL_WAIT: tl.constexpr = False,
+    W_EARLY: tl.constexpr = False,
 ):
     # Adapted from TensorRT-LLM qwen4_exp_hc_inject_norm._hc_inject_norm_kernel (Apache-2.0): one program per
     # (row, stream); g = 2 * sigmoid(gate logit); hc_out = bf16(x + b * g); normed = Gemma RMSNorm of hc_out.
@@ -340,13 +341,17 @@ def _hc_inject_norm_kernel(
     # HAS_SHARED forms b = bf16(routed + sigmoid(hid . sgw) * shared), fused_gate_sigmoid_mul_add's arithmetic.
     if PDL_TRIGGER:
         tl.extra.cuda.gdc_launch_dependents()
-    if PDL_WAIT:  # launched with PDL; nothing is read before the predecessor completes
-        tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0).to(tl.int64)
     row = pid // HC_COUNT
     stream = (pid % HC_COUNT).to(tl.int32)
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
+    # HC1 INJ2 (W_EARLY): the static norm weight is read before the wait; served, it is read after the reduce's
+    # bar.sync, a second L2 round trip on the critical path. Same values, same statements: bitwise.
+    if W_EARLY:
+        w = tl.load(weight_ptr + stream * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+    if PDL_WAIT:  # launched with PDL; nothing else is read before the predecessor completes
+        tl.extra.cuda.gdc_wait()
     b = tl.load(block_ptr + row * stride_block + cols, mask=mask, other=0.0).to(tl.float32)
     if HAS_SHARED:
         h = tl.load(hid_ptr + row * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
@@ -360,12 +365,14 @@ def _hc_inject_norm_kernel(
     tl.store(hc_out_ptr + row * stride_out + offs, xr, mask=mask)
     x = xr.to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
-    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if not W_EARLY:
+        w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     tl.store(normed_ptr + row * stride_normed + offs, (x * rstd * (1.0 + w)).to(normed_ptr.dtype.element_ty), mask=mask)
 
 
 _INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+_INJ2 = os.environ.get("SGLANG_Q38_HC_INJ2", "0") == "1"  # HC1: norm weight before the wait (bitwise)
 
 
 def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
@@ -381,6 +388,7 @@ def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4,
         hid, sgw, sh,
         HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
         PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
+        W_EARLY=_INJ2,
         num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}))
     return hc_out, normed
 
