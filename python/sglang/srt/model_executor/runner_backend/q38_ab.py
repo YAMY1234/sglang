@@ -121,6 +121,7 @@ KEYS = {
     "SGLANG_Q35MF_BK_VEC_COPY": [("sglang.kernels.ops.memory.small_field_copy", "_VEC", _b())],
     "SGLANG_Q38_LOGIT_TOPK_V2": [("sglang.kernels.ops.sampling.logits_topk", "_V2", _b())],
     "SGLANG_Q38_DRAFT_ENTRY_CAT": [("sglang.srt.models.qwen4_exp_mtp", "_ENTRY_CAT", lambda v: "0" if v is None else v)],
+    "SGLANG_Q38_DRAFT_KV_DEFER": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_DRAFT_KV_DEFER", _b())],
     "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
     "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_MID_ROWS_OUT_80_STAGES": [],  # _OUT table: _o80() below (pdrun/o80 mid_rows/__init__.py)

@@ -92,6 +92,10 @@ _L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0
 # SGLANG_Q38_QSA_KV_CAST_IN_PREPARE); draft extend writes them with one E4M3 cast write instead of 2 casts + store.
 _L44_ELFOLD = os.environ.get("SGLANG_L44_ELFOLD", "0") == "1"
 _L44_ELFOLD_LOGGED = set()
+# SGLANG_Q38_DRAFT_KV_DEFER (default off; read per call, q38_ab toggles it): ELFOLD's draft-decode half alone
+# (BF16 k/v into _qsa_fused_kv_prepare), for renders whose DRAFT_ENTRY_CAT refuses ELFOLD's entry fold.
+_DRAFT_KV_DEFER = os.environ.get("SGLANG_Q38_DRAFT_KV_DEFER", "0") == "1"
+_DRAFT_KV_DEFER_LOGGED = set()
 
 
 def _l44_elfold_once(part, rows):
@@ -2067,7 +2071,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and forward_batch.forward_mode.is_target_verify()
             )
             or (
-                _L44_ELFOLD
+                (_L44_ELFOLD or _DRAFT_KV_DEFER)
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
                 and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
@@ -2271,6 +2275,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
             _l44_elfold_once("cast", rows)
+        elif _DRAFT_KV_DEFER and k.dtype != kc.dtype and mode.is_decode() and rows not in _DRAFT_KV_DEFER_LOGGED:
+            _DRAFT_KV_DEFER_LOGGED.add(rows)  # once per row count, at graph capture
+            logger.info("DRAFT_KV_DEFER_ENGAGED rows=%d", rows)
         if (
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
