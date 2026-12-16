@@ -200,6 +200,51 @@ def _stg_v4(addr, a, b, c, d, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _stg_v4f(addr, a, b, c, d, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr)] + [cutlass.Float32(v) for v in (a, b, c, d)],
+        "{ st.global.v4.f32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0; }",
+        "=r,l,f,f,f,f",
+        loc,
+        ip,
+        True,
+    )
+
+
+@dsl_user_op
+def _ldg_v4f_cg(addr, *, loc=None, ip=None):
+    """16 bytes from global at L2 (`.cg`: not cached in L1), four fp32."""
+    res = _asm(
+        llvm.StructType.get_literal([T.f32()] * 4),
+        [cutlass.Int64(addr)],
+        "ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        loc,
+        ip,
+        side=True,
+    )
+    return _unpack(res, 4, cutlass.Float32, loc, ip)
+
+
+@dsl_user_op
+def _cluster_arrive_release(*, loc=None, ip=None):
+    """Cluster barrier arrive with release semantics: this thread's earlier global stores are
+    visible to every cluster thread past its `_cluster_wait_acquire`."""
+    _asm(T.i32(), [], "{ barrier.cluster.arrive.release; mov.u32 $0, 0; }", "=r", loc, ip, True)
+
+
+@dsl_user_op
+def _cluster_wait_acquire(*, loc=None, ip=None):
+    _asm(T.i32(), [], "{ barrier.cluster.wait.acquire; mov.u32 $0, 0; }", "=r", loc, ip, True)
+
+
+@dsl_user_op
+def _cluster_arrive_relaxed_na(*, loc=None, ip=None):
+    _asm(T.i32(), [], "{ barrier.cluster.arrive.relaxed; mov.u32 $0, 0; }", "=r", loc, ip, True)
+
+
+@dsl_user_op
 def _bf16x2(lo, hi, *, loc=None, ip=None):
     """Two fp32 rounded to bf16, `lo` in the low half."""
     return cutlass.Int32(
@@ -653,13 +698,20 @@ BM = 128
 class Plan:
     """`ks` K split (cluster size); `kpb` MMA k-blocks a ring stage (4: 128 bytes of K a row);
     `stages` ring depth; `l2` 1 to prefetch the CTA's weight slice past the ring into L2 at
-    the start. A CTA computes `BM` weight rows for every activation row."""
+    the start. A CTA computes `BM` weight rows for every activation row. `red` 1 (KS > 1, plain
+    mode): the split-K partials go through L2 (`st.global` to a workspace, a release/acquire
+    cluster barrier, the owner reads them in rank order: the mailbox's sum order, same bits)
+    instead of the DSMEM mailbox. `cta2` 1 (KS = 1, plain bf16): a CTA pair (cluster 2) runs one
+    M = 256 MMA (cta_group::2), each CTA loading its 128 weight rows and half of the activation
+    rows, so the activation L2->SM bytes halve; same k order, same accumulator bits."""
 
     ks: int = 1
     kpb: int = 4
     stages: int = 4
     l2: int = 1
     epi: int = 16
+    red: int = 0
+    cta2: int = 0
 
 
 def mma_rows(m: int) -> int:
@@ -709,8 +761,15 @@ class _MidMm:
         self.io_dtype = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
         self.acc_dtype = cutlass.Float32
         self.epi_cols = epi_cols
-        self.cta_group = tcgen05.CtaGroup.ONE
-        self.cluster_shape_mn = (1, 1)
+        self.cta2 = plan.cta2 == 1
+        if self.cta2:
+            assert plan.ks == 1 and not self.inj and conv is None and not fp8, "cta2: plain bf16 KS = 1"
+            # each CTA holds mpad / 2 activation rows; 72 (mpad 144) aborts in the 2-CTA smem layout (MLIR)
+            assert mpad % 32 == 0, "cta2: mpad must be a multiple of 32"
+        self.cta_group = tcgen05.CtaGroup.TWO if self.cta2 else tcgen05.CtaGroup.ONE
+        self.cluster_shape_mn = (2, 1) if self.cta2 else (1, 1)
+        # activation rows a CTA's ring stage holds
+        self.bn_cta = mpad // 2 if self.cta2 else mpad
         # Two warps a TMEM lane quadrant: warpgroup h reads the column tiles `sub % 2 == h`.
         self.epilogue_warp_id = tuple(range(8))
         self.mma_warp_id = 8
@@ -725,6 +784,12 @@ class _MidMm:
         # a large one reuses the drained ring (after a cluster barrier: every peer's mainloop is
         # done before any partial lands).
         mbox = -(-mpad // plan.ks) * plan.ks * 512 if plan.ks > 1 else 0
+        # L2 reduce: no mailbox; the workspace holds [tile][unit (mpad a tile)][sender][32][4] fp32.
+        self.l2red = plan.red == 1 and plan.ks > 1
+        if self.l2red:
+            assert not self.inj and conv is None, "L2 reduce: plain mode only"
+            mbox = 0
+        self.ws_bytes = self.n_tiles * plan.ks * mpad * BM * 4 if self.l2red else 0
         self.alias_mbox = mbox > (64 << 10)
         self.mbox_bytes = 0 if self.alias_mbox else mbox
         self.mbox_need = mbox
@@ -738,11 +803,11 @@ class _MidMm:
             k_major,
             self.acc_dtype,
             self.cta_group,
-            (BM, self.mpad),
+            (2 * BM if self.cta2 else BM, self.mpad),
         )
         inst_k = cute.size(tiled_mma.shape_mnk, mode=[2])
-        self.mma_tiler = (BM, self.mpad, inst_k * self.plan.kpb)
-        self.cta_tile_shape_mnk = self.mma_tiler
+        self.mma_tiler = (2 * BM if self.cta2 else BM, self.mpad, inst_k * self.plan.kpb)
+        self.cta_tile_shape_mnk = (BM, self.mpad, inst_k * self.plan.kpb)
         self.cluster_layout_vmnk = cute.tiled_divide(
             cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
         )
@@ -768,14 +833,14 @@ class _MidMm:
         inst_k = 32 if self.fp8 else 16
         kb = inst_k * self.plan.kpb * bpe
         k_tiles = self.k // (inst_k * self.plan.kpb) // self.ks
-        fit = (_SMEM_CAP - self.mbox_bytes - 4096) // ((BM + self.mpad) * kb)
+        fit = (_SMEM_CAP - self.mbox_bytes - 4096) // ((BM + self.bn_cta) * kb)
         return max(1, min(self.plan.stages, k_tiles, fit))
 
     def smem_bytes(self) -> int:
         """Host-side estimate of the dynamic shared memory (ring or staged tile, mailbox)."""
         bpe = 1 if self.fp8 else 2
         inst_k = 32 if self.fp8 else 16
-        ring = self._stages() * (BM + self.mpad) * inst_k * self.plan.kpb * bpe
+        ring = self._stages() * (BM + self.bn_cta) * inst_k * self.plan.kpb * bpe
         return max(ring, self.stage_bytes, self.mbox_need if self.alias_mbox else 0) + (
             self.mbox_bytes + 1024 + 2048
         )
@@ -820,6 +885,8 @@ class _MidMm:
         self.num_tma_load_bytes = cute.size_in_bytes(self.io_dtype, a_smem) + cute.size_in_bytes(
             self.io_dtype, b_smem
         )
+        if const_expr(self.cta2):
+            self.num_tma_load_bytes = self.num_tma_load_bytes * 2
         kern = self.kernel(
             tiled_mma,
             tma_atom_a,
@@ -855,6 +922,15 @@ class _MidMm:
                 grid=[self.ks, self.n_tiles, 1],
                 block=[self.threads, 1, 1],
                 cluster=[self.ks, 1, 1],
+                stream=stream,
+                use_pdl=self.pdl,
+                preferred_smem_carveout=100,
+            )
+        elif const_expr(self.cta2):
+            kern.launch(
+                grid=[2, -(-self.n_tiles // 2), 1],
+                block=[self.threads, 1, 1],
+                cluster=[2, 1, 1],
                 stream=stream,
                 use_pdl=self.pdl,
                 preferred_smem_carveout=100,
@@ -908,6 +984,11 @@ class _MidMm:
         bidx, bidy, _ = cute.arch.block_idx()
         kr = bidx  # K slice == rank in the (KS, 1, 1) cluster
         nt = bidy  # weight-row tile
+        mma_v = 0  # this CTA's half of a cta2 pair (0: the leader, which issues the MMAs)
+        if const_expr(self.cta2):
+            kr = bidx * 0
+            mma_v = bidx
+            nt = bidy * 2 + bidx
         ks: cutlass.Constexpr = self.ks
         mpad: cutlass.Constexpr = self.mpad
         n0 = nt * BM
@@ -935,7 +1016,7 @@ class _MidMm:
             num_stages=1,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, len(self.epilogue_warp_id)
+                pipeline.Agent.Thread, len(self.epilogue_warp_id) * (2 if self.cta2 else 1)
             ),
             cta_layout_vmnk=cluster_layout_vmnk,
         )
@@ -947,10 +1028,10 @@ class _MidMm:
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],
-            is_two_cta=False,
+            is_two_cta=self.cta2,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
-        pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+        pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk if self.cta2 else self.cluster_shape_mn, is_relaxed=True)
 
         sA = smem.allocate_tensor(
             element_type=self.io_dtype,
@@ -964,7 +1045,7 @@ class _MidMm:
             byte_alignment=1024,
             swizzle=b_smem_layout_staged.inner,
         )
-        ring_bytes = self.stages * (BM + mpad) * self.mma_tiler[2] * (1 if self.fp8 else 2)
+        ring_bytes = self.stages * (BM + self.bn_cta) * self.mma_tiler[2] * (1 if self.fp8 else 2)
         if const_expr(self.stage_bytes > ring_bytes):
             smem.allocate_tensor(
                 element_type=cutlass.Float32,
@@ -981,7 +1062,9 @@ class _MidMm:
         if const_expr(ks > 1):
             # The split-K mailbox: units of 32 weight rows x 4 activation rows (fp32, 512
             # bytes), unit u owned by rank u % KS; slot (u // KS, sender) of the owner.
-            if const_expr(self.alias_mbox):
+            if const_expr(self.l2red):
+                pass
+            elif const_expr(self.alias_mbox):
                 ring_b = self.stages * (BM + mpad) * self.mma_tiler[2] * (1 if self.fp8 else 2)
                 if const_expr(self.mbox_need > ring_b):
                     smem.allocate_tensor(
@@ -1014,7 +1097,7 @@ class _MidMm:
         )
         k0 = kr * self.k_tiles
 
-        thr_mma = tiled_mma.get_slice(0)
+        thr_mma = tiled_mma.get_slice(mma_v)
         tCgA = thr_mma.partition_A(gA_mkl)
         tCgB = thr_mma.partition_B(gB_nkl)
         tAsA, tAgA = cpasync.tma_partition(
@@ -1036,12 +1119,12 @@ class _MidMm:
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
 
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk if self.cta2 else self.cluster_shape_mn)
         if const_expr(ks > 1):
             cute.arch.cluster_wait()
 
         if warp_idx == self.tma_warp_id:
-            tAgA_slice = tAgA[(None, nt, None, 0)]
+            tAgA_slice = tAgA[(None, bidy if const_expr(self.cta2) else nt, None, 0)]
             tBgB_slice = tBgB[(None, 0, None, 0)]
             ab_producer.reset()
             # The weight does not depend on the previous kernel: the ring's stages of it
@@ -1090,44 +1173,45 @@ class _MidMm:
                     tma_bar_ptr=handle.barrier,
                 )
             ab_producer.tail()
-            if const_expr(ks > 1 and self.alias_mbox):
+            if const_expr(ks > 1 and (self.alias_mbox or self.l2red)):
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
         if warp_idx == self.mma_warp_id:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
-            tCtAcc = tCtAcc_base[(None, None, None, 0)]
-            acc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
-            ab_consumer.reset()
-            peek = ab_consumer.try_wait()
-            acc_pipeline.producer_acquire(acc_producer_state)
-            num_kblocks = cute.size(tCrA, mode=[2])
-            for k_tile in cutlass.range(0, self.k_tiles, 1, unroll=1):
-                handle = ab_consumer.wait_and_advance(peek)
-                for kb in cutlass.range_constexpr(num_kblocks):
-                    if const_expr(kb == 0):
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
-                    else:
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                    cute.gemm(
-                        tiled_mma,
-                        tCtAcc,
-                        tCrA[(None, None, kb, handle.index)],
-                        tCrB[(None, None, kb, handle.index)],
-                        tCtAcc,
-                    )
-                handle.release()
-                peek = cutlass.Boolean(1)
-                if handle.count + 1 < self.k_tiles:
-                    peek = ab_consumer.try_wait()
-            acc_pipeline.producer_commit(acc_producer_state)
-            acc_producer_state.advance()
-            if const_expr(ks > 1 and self.alias_mbox):
-                cute.arch.cluster_arrive_relaxed()
-            acc_pipeline.producer_tail(acc_producer_state)
-            if const_expr(ks > 1 and self.alias_mbox):
-                cute.arch.cluster_wait()
+            if mma_v == 0:
+                tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+                tCtAcc = tCtAcc_base[(None, None, None, 0)]
+                acc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
+                ab_consumer.reset()
+                peek = ab_consumer.try_wait()
+                acc_pipeline.producer_acquire(acc_producer_state)
+                num_kblocks = cute.size(tCrA, mode=[2])
+                for k_tile in cutlass.range(0, self.k_tiles, 1, unroll=1):
+                    handle = ab_consumer.wait_and_advance(peek)
+                    for kb in cutlass.range_constexpr(num_kblocks):
+                        if const_expr(kb == 0):
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                        else:
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        cute.gemm(
+                            tiled_mma,
+                            tCtAcc,
+                            tCrA[(None, None, kb, handle.index)],
+                            tCrB[(None, None, kb, handle.index)],
+                            tCtAcc,
+                        )
+                    handle.release()
+                    peek = cutlass.Boolean(1)
+                    if handle.count + 1 < self.k_tiles:
+                        peek = ab_consumer.try_wait()
+                acc_pipeline.producer_commit(acc_producer_state)
+                acc_producer_state.advance()
+                if const_expr(ks > 1 and (self.alias_mbox or self.l2red)):
+                    cute.arch.cluster_arrive_relaxed()
+                acc_pipeline.producer_tail(acc_producer_state)
+                if const_expr(ks > 1 and (self.alias_mbox or self.l2red)):
+                    cute.arch.cluster_wait()
 
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
@@ -1203,7 +1287,7 @@ class _MidMm:
                 self.acc_dtype,
                 self.acc_dtype,
                 epi_tile,
-                False,
+                self.cta2,
             )
             tAcc_epi = cute.flat_divide(tCtAcc_base[((None, None), 0, 0, None)], epi_tile)
             tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)])
@@ -1214,7 +1298,7 @@ class _MidMm:
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
             # This thread's accumulator row (a weight row) and first column (an activation
             # row): the 32dp32b load gives a thread one row's `epi_cols` consecutive columns.
-            tCcC = thr_mma.partition_C(cute.make_identity_tensor((BM, mpad)))
+            tCcC = thr_mma.partition_C(cute.make_identity_tensor((2 * BM if self.cta2 else BM, mpad)))
             tTR_cC = thr_copy_t2r.partition_D(
                 cute.flat_divide(tCcC[((None, None), 0, 0)], epi_tile)
             )
@@ -1222,6 +1306,11 @@ class _MidMm:
             crd0 = frag_c[0]
             r_loc = crd0[0]
             c_loc = crd0[1]
+            if const_expr(self.cta2):
+                # 32dp32b: thread t reads its CTA's TMEM lane t % 128 (one weight row), a whole
+                # epilogue tile of columns.
+                r_loc = tidx % BM
+                c_loc = tidx * 0
             tTR_rAcc = cute.make_rmem_tensor(frag_c.shape, self.acc_dtype)
             nfrag: cutlass.Constexpr = self.epi_cols
             n = n0 + r_loc
@@ -1238,9 +1327,11 @@ class _MidMm:
             )
             vc = (m + 3) // 4  # 4-row chunks of activation rows that hold real rows
             n_own = (4 * vc - kr + ks - 1) // ks  # units this rank owns
-            if const_expr(ks > 1):
+            if const_expr(ks > 1 and not self.l2red):
                 if tidx == 0:
                     _mbar_expect_tx(red_bar, n_own * (ks - 1) * 512)
+            # L2 reduce: this CTA's partial of unit u goes to ws[nt][u][kr] (512 bytes).
+            ws_base = ss_base
             acc_pipeline.consumer_wait(acc_consumer_state)
             if const_expr(ks > 1 and self.alias_mbox):
                 cute.arch.cluster_arrive_relaxed()
@@ -1267,23 +1358,37 @@ class _MidMm:
                                 u = (r_loc // 32) * vc + cq
                                 owner = u % ks
                                 slot = mbox + (((u // ks) * ks + kr) * 32 + r_loc % 32) * 16
-                                if owner == kr:
-                                    _sts_v4f(
-                                        slot,
+                                if const_expr(self.l2red):
+                                    _stg_v4f(
+                                        ws_base
+                                        + (
+                                            cutlass.Int64((nt * mpad + u) * ks + kr) * 32
+                                            + cutlass.Int64(r_loc % 32)
+                                        )
+                                        * 16,
                                         tTR_rAcc[4 * q],
                                         tTR_rAcc[4 * q + 1],
                                         tTR_rAcc[4 * q + 2],
                                         tTR_rAcc[4 * q + 3],
                                     )
                                 else:
-                                    _st_async_v4f(
-                                        _mapa(slot, owner),
-                                        _mapa(red_bar, owner),
-                                        tTR_rAcc[4 * q],
-                                        tTR_rAcc[4 * q + 1],
-                                        tTR_rAcc[4 * q + 2],
-                                        tTR_rAcc[4 * q + 3],
-                                    )
+                                    if owner == kr:
+                                        _sts_v4f(
+                                            slot,
+                                            tTR_rAcc[4 * q],
+                                            tTR_rAcc[4 * q + 1],
+                                            tTR_rAcc[4 * q + 2],
+                                            tTR_rAcc[4 * q + 3],
+                                        )
+                                    else:
+                                        _st_async_v4f(
+                                            _mapa(slot, owner),
+                                            _mapa(red_bar, owner),
+                                            tTR_rAcc[4 * q],
+                                            tTR_rAcc[4 * q + 1],
+                                            tTR_rAcc[4 * q + 2],
+                                            tTR_rAcc[4 * q + 3],
+                                        )
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()
@@ -1380,7 +1485,70 @@ class _MidMm:
             # The owner sums its units' KS partials (its own and the peers', which arrive on
             # the mailbox barrier) in rank order and stores them: an item is one unit's weight
             # row (lane) and its 4 activation rows; consecutive threads take consecutive rows.
-            if warp_idx < self.mma_warp_id:
+            if const_expr(self.l2red):
+                if warp_idx < self.mma_warp_id:
+                    # Every rank's partials are in L2 once the cluster barrier completes (the
+                    # stores precede each thread's release arrive). The owner then reads its
+                    # units' KS partials, all items' loads issued before any sum, and sums in
+                    # rank order: the mailbox path's order, so the same bits.
+                    _cluster_arrive_release()
+                    _cluster_wait_acquire()
+                    if const_expr(self.stamp_addr != 0):
+                        if tidx == 0:
+                            _stamp(st0 + 160)
+                    sw3 = cutlass.Float32(1.0)
+                    if const_expr(self.w_mode == 1):
+                        sw3 = _ldg_f32(sw_base)
+                    vc3 = (m + 3) // 4
+                    n_it = ((4 * vc3 - kr + ks - 1) // ks) * 32
+                    per = 32 * len(self.epilogue_warp_id)
+                    iters = -(-(-(-mpad // ks)) * 32 // per)
+                    pend = []
+                    for it in cutlass.range_constexpr(iters):
+                        fl = cutlass.max(cutlass.min(tidx + it * per, n_it - 1), cutlass.Int32(0))
+                        jl = fl // 32
+                        ul = kr + jl * ks
+                        bl = ss_base + (
+                            cutlass.Int64((nt * mpad + ul) * ks) * 32 + cutlass.Int64(fl - jl * 32)
+                        ) * 16
+                        pend.append([_ldg_v4f_cg(bl + s_ * 512) for s_ in range(ks)])
+                    for it in cutlass.range_constexpr(iters):
+                        f = tidx + it * per
+                        j = f // 32
+                        ln = f - j * 32
+                        u = kr + j * ks
+                        w_ = u // vc3
+                        cq = u - w_ * vc3
+                        n2 = n0 + w_ * 32 + ln
+                        if (f < n_it) & (n2 < self.n):
+                            parts = pend[it]
+                            acc = parts[0]
+                            for s_ in cutlass.range_constexpr(1, ks):
+                                acc = [acc[e] + parts[s_][e] for e in range(4)]
+                            sc = sw3
+                            if const_expr(self.w_mode == 2):
+                                sc = _ldg_f32(sw_base + cutlass.Int64(n2) * 4)
+                            if const_expr(self.fp8):
+                                s4 = _lds_v4f(sx_s + cq * 16)
+                            for e in cutlass.range_constexpr(4):
+                                v = acc[e] * sc
+                                if const_expr(self.fp8):
+                                    v = v * s4[e]
+                                if cq * 4 + e < m:
+                                    _stg_bf16(
+                                        out_base
+                                        + (cutlass.Int64(cq * 4 + e) * self.n + cutlass.Int64(n2))
+                                        * 2,
+                                        v,
+                                    )
+                    if const_expr(self.stamp_addr != 0):
+                        cute.arch.barrier(
+                            barrier_id=self.epilog_sync_bar_id,
+                            number_of_threads=32 * len(self.epilogue_warp_id),
+                        )
+                        if tidx == 0:
+                            _stamp(st0 + 176)
+            elif warp_idx < self.mma_warp_id:
                 # The peers' partials arrive by st.async, whose complete-tx releases at cluster
                 # scope: a relaxed cluster-scope wait followed by an acquire fence restricted to
                 # shared::cluster is the ISA's acquire pattern for it. Unlike .acquire.cluster on
@@ -1710,6 +1878,9 @@ def mid_mm_raw(
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     fn = _compiled_mm(n, k, plan, mpad, fp8, w_mode, bool(pdl and _env_pdl()))
     dummy = out.data_ptr()
+    ws = dummy
+    if plan.red == 1 and plan.ks > 1:
+        ws = l2red_workspace(x.device, -(-n // BM) * plan.ks * mpad * BM * 4)
     fn(
         m,
         x.data_ptr(),
@@ -1721,10 +1892,29 @@ def mid_mm_raw(
         dummy,
         dummy,
         dummy,
-        dummy,
+        ws,
         *_NO_CONV,
     )
     return out
+
+
+#: The L2 split-K reduce's workspace, one a device (never freed or moved: CUDA graphs hold the
+#: address). Launches on one stream reuse it safely: a launch writes it only behind its
+#: grid-dependency wait, i.e. after the previous launch completed. Not for concurrent streams.
+_L2RED_WS: dict = {}
+
+
+def l2red_workspace(device, nbytes: int) -> int:
+    key = torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device()
+    buf = _L2RED_WS.get(key)
+    if buf is None or buf.numel() < nbytes:
+        assert not torch.cuda.is_current_stream_capturing(), "allocate the L2-reduce workspace before capture"
+        old = buf
+        buf = torch.zeros(max(nbytes, 32 << 20), dtype=torch.uint8, device=device)
+        _L2RED_WS[key] = buf
+        if old is not None:
+            _L2RED_WS.setdefault("retired", []).append(old)  # a captured graph may still use it
+    return buf.data_ptr()
 
 
 # ------------------------------------------------------------------------------------------
