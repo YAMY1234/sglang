@@ -114,7 +114,7 @@ _K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
 _TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
 # SGLANG_Q38_UNION_BLOCKS=1 (PKERN7, default off): a fast select keeps its top-512 block ids, query positions and
 # sequence lengths beside the expanded output; the next union prefill build on that output reads the block ids
-# (K57 build, bitwise to K53 on the expansion). One use; every select clears it first.
+# (K57 build, bitwise to K53 on the expansion), K31's row slices included. Every select clears it first.
 _UNION_BLOCKS = os.environ.get("SGLANG_Q38_UNION_BLOCKS", "0").strip() == "1"
 _UNION_BLOCKS_AB = bool(os.environ.get("SGLANG_PK3_AB_CTL", ""))  # same-server A/B (layers/pk3_ab.py): read per call
 _BLOCKS: list = [None]
@@ -129,7 +129,7 @@ _I32: list = [None, None]  # (source, int32 copy) of the last two cast inputs: a
 
 def _keep_blocks(output, block_indices, query_positions, sequence_lengths, compress_ratio, token_topk):
     if (union_blocks_on() and compress_ratio == 4 and token_topk == 2048 and block_indices.shape[1] == 512
-            and block_indices.dtype == torch.int32 and block_indices.stride(1) == 1):
+            and block_indices.dtype == torch.int32 and block_indices.stride(1) == 1 and output.stride(1) == 1):
         _BLOCKS[0] = (output, block_indices, query_positions, sequence_lengths)
 
 
@@ -145,22 +145,26 @@ def _int32(t, slot):
 
 
 def take_blocks(indices):
-    """(blocks [rows, 512] int32, qpos [rows] int32, seqlen [rows] int32) of the select that wrote ``indices``,
-    or None. Clears the record either way."""
-    rec, _BLOCKS[0] = _BLOCKS[0], None
-    if rec is None or rec[0].data_ptr() != indices.data_ptr() or rec[0].shape != indices.shape:
+    """(blocks, qpos, seqlen) int32 rows of the select that wrote ``indices`` (its output or a row slice of it, as
+    K31's request groups pass), or None. The record is dropped on a miss and once its last row is taken."""
+    rec = _BLOCKS[0]
+    if rec is None:
         return None
+    out = rec[0]
+    row_bytes = out.stride(0) * out.element_size()
+    off = indices.data_ptr() - out.data_ptr()
+    n = indices.shape[0]
+    if (indices.dtype != out.dtype or indices.dim() != 2 or indices.shape[1] != out.shape[1]
+            or indices.stride() != out.stride() or off < 0 or off % row_bytes or off // row_bytes + n > out.shape[0]):
+        _BLOCKS[0] = None
+        return None
+    r0 = off // row_bytes
+    if r0 + n == out.shape[0]:
+        _BLOCKS[0] = None
     _, blocks, qpos, seqlen = rec
     if qpos.device != blocks.device or seqlen.device != blocks.device:
         return None
-    return blocks, _int32(qpos, 0), _int32(seqlen, 1)
-
-# GB300 / Rubin prefill: a forward's layers pass the same cached row ranges, so their lengths,
-# zero starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
-_ROW_RANGE_INPUTS: list = [None]
-
-_STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
-_BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
+    return blocks[r0:r0 + n], _int32(qpos, 0)[r0:r0 + n], _int32(seqlen, 1)[r0:r0 + n]
 
 
 def _parse_config(text: str):
