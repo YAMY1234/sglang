@@ -35,6 +35,78 @@ ENABLED = get_bool_env_var(ENV, "false")
 MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
 
 
+# SGLANG_Q38_MOE_PREFILL_BF16_COMBINE (default off, read per call; ROOFP M1, Q11 BF16 combine): the model writes
+# bf16(sigmoid(x . w_gate) * shared) into the layer output on its stream and hands (output, event) over through
+# arm_bf16_combine; GEMM2 then BF16-reduces each routed row times its router weight into that output (no expanded
+# rows, no finalize kernel). Lossy vs the FP32 finalize: BF16 rounding at each add, in atomic order.
+_BF16_COMBINE: list = []
+
+
+def bf16_combine_wanted(num_tokens: int) -> str:
+    """"" (off), "1" (separate init pass) or "2" (the gate folded into the shared expert's SwiGLU, no init pass)."""
+    v = os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE", "0")
+    if v not in ("1", "2") or num_tokens < int(os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE_MIN", "16384")):
+        return ""
+    return v
+
+
+@functools.lru_cache(maxsize=1)
+def _gated_silu_mul_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _q38_gated_silu_mul(gu, x, wg, out, T, H: tl.constexpr, I: tl.constexpr, BH: tl.constexpr,
+                            BI: tl.constexpr, R: tl.constexpr):
+        rows = tl.program_id(0) * R + tl.arange(0, R)
+        mr = rows < T
+        r64 = rows.to(tl.int64)
+        acc = tl.zeros((R,), tl.float32)
+        for h0 in tl.static_range(0, H, BH):
+            oh = h0 + tl.arange(0, BH)
+            xv = tl.load(x + r64[:, None] * H + oh[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            acc += tl.sum(xv * tl.load(wg + oh).to(tl.float32)[None, :], 1)
+        g = tl.sigmoid(acc)
+        for i0 in tl.static_range(0, I, BI):
+            oi = i0 + tl.arange(0, BI)
+            a = tl.load(gu + r64[:, None] * (2 * I) + oi[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            u = tl.load(gu + r64[:, None] * (2 * I) + I + oi[None, :], mask=mr[:, None], other=0.0).to(tl.float32)
+            tl.store(out + r64[:, None] * I + oi[None, :], (a * tl.sigmoid(a) * u * g[:, None]).to(tl.bfloat16),
+                     mask=mr[:, None])
+
+    return _q38_gated_silu_mul
+
+
+def gated_silu_mul(gate_up: torch.Tensor, x: torch.Tensor, gate_w: torch.Tensor) -> torch.Tensor:
+    """bf16(silu(gate) * up * sigmoid(x . gate_w)) per row, FP32 math, one rounding. Row scaling commutes with the
+    down projection, so down(this) is the gated shared-expert output (BF16_COMBINE=2's reduce target).
+    H must be a multiple of 512 and I of 128 (Qwen3.8-FN: 2560, 640)."""
+    t, i2 = gate_up.shape
+    rows = 8
+    out = torch.empty(t, i2 // 2, dtype=torch.bfloat16, device=gate_up.device)
+    _gated_silu_mul_kernel()[((t + rows - 1) // rows,)](
+        gate_up, x, gate_w, out, t, H=x.shape[1], I=i2 // 2, BH=512, BI=128, R=rows, num_warps=4
+    )
+    return out
+
+
+def _fc2_store_warps(nb: bool) -> int:
+    v = int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_SW", "0"))
+    on = nb and all(os.environ.get(f"SGLANG_Q38_MOE_PREFILL_FC2_{k}", "0") == "1" for k in ("EIDX", "C2"))
+    return v if on and v in (1, 2, 4) else 0
+
+
+def arm_bf16_combine(out: torch.Tensor, ready: torch.cuda.Event) -> None:
+    _BF16_COMBINE[:] = [out, ready]
+
+
+def disarm_bf16_combine() -> bool:
+    """True if run_routed_experts consumed the armed output (the caller then skips its finalize)."""
+    used = not _BF16_COMBINE
+    _BF16_COMBINE.clear()
+    return used
+
+
 class TrtllmLayoutPrefillWeights(NamedTuple):
     w13: torch.Tensor  # [E, 2I, H/2] uint8, trtllm-gen layout (the served tensor)
     w13_sf: torch.Tensor  # trtllm-gen GEMM1 block scales (128x4 swizzle)
@@ -307,6 +379,10 @@ def fc2(
     tile256_meta: bool = False,
     early_idx: bool = False,
     c_stages: int = 1,
+    store_warp: int = 0,
+    lsu_red_rows: int = 0,
+    n_split: int = 1,
+    early_scale: bool = False,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -349,11 +425,12 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages,
+           store_warp, lsu_red_rows, n_split, early_scale)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
-        if n % mma_tiler[1] or not Fc2Kernel.can_implement(
+        if n % mma_tiler[1] or (n // mma_tiler[1]) % n_split or not Fc2Kernel.can_implement(
             a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=16, c_dtype=bf16,
             mma_inst_shape=mma_inst, mma_tiler=mma_tiler, cluster_shape_mn=cluster,
             m=permuted_m, n=n, k=k, l=num_experts, a_major="k", b_major="k", c_major="n",
@@ -372,6 +449,10 @@ def fc2(
             tile256_meta=tile256_meta,
             early_idx=early_idx,
             c_stages=c_stages,
+            store_warp=store_warp,
+            lsu_red_rows=lsu_red_rows,
+            n_split=n_split,
+            early_scale=early_scale,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -450,6 +531,47 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         enable_pdl=pdl,
         **fc1_tactic,
     )
+    if _BF16_COMBINE:
+        combined, ready = _BF16_COMBINE
+        _BF16_COMBINE.clear()
+        torch.cuda.current_stream().wait_event(ready)
+        fc2(
+            a=inter,
+            a_scale=inter_sf,
+            weights=weights,
+            tile_idx_to_expert_idx=tile_to_expert,
+            num_non_exiting_tiles=num_tiles,
+            tile_idx_to_mn_limit=tile_to_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            token_final_scales=scales_f32,
+            out=combined,
+            fused_finalize=True,
+            tile256_meta=t256 in ("1", "2"),
+            # SGLANG_Q38_MOE_PREFILL_BF16_SW (default off, read per call; PKERN5): the BF16 reduce takes the unfused
+            # store's row-local / early-index / 2-stage path (same FC2_NB/EIDX/C2 keys); 1 = with the FC2_SW store
+            # warps, 2 = without (faster for the reduce: 326.8 vs 337.5 us/call at 32K, pk5b microbench).
+            **(dict(row_local_sync=nb, early_idx=(eidx := os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1"),
+                    c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
+                    store_warp=_fc2_store_warps(nb) if bsw == "1" else 0,
+                    # SGLANG_Q38_MOE_PREFILL_FC2_LSU (default 0, read per call; PMOE1, BF16_SW=2 + FC2_NB + FC2_EIDX
+                    # only): rows r % 8 < this value reduce through the LSU while the rest take the bulk unit.
+                    lsu_red_rows=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0")) if bsw == "2" and nb
+                    and eidx else 0,
+                    # SGLANG_Q38_MOE_PREFILL_FC2_NSPLIT (default 1, read per call; PMOE1): N-group-major tile order
+                    # for the reduce (2 = all M tiles for N tiles 0-4, then 5-9).
+                    n_split=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NSPLIT", "1")),
+                    # SGLANG_Q38_MOE_PREFILL_FC2_ESCALE (default 0, read per call; PMOE2, BF16_SW=2 + FC2_NB +
+                    # FC2_EIDX): the next tile's index / router scale load during this tile's reduce issue.
+                    # Only for calls of >= SGLANG_Q38_MOE_PREFILL_FC2_ESCALE_MIN rows (default 0; PKERN10 f64:
+                    # +4.4 us/call at 32K, -4.5 at 40K, -29.5 at 64K).
+                    early_scale=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_ESCALE", "0") == "1" and bsw == "2"
+                    and nb and eidx and os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0") == "0"
+                    and m >= int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_ESCALE_MIN", "0")))
+               if (bsw := os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_SW", "0")) in ("1", "2") else {}),
+            **tactic,
+        )
+        ncp._log_once("trtllm-bf16-combine", logging.INFO, "%s BF16 combine engaged: first call rows=%d", ENV, m)
+        return combined
     fc2(
         a=inter,
         a_scale=inter_sf,
@@ -467,6 +589,9 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
         # SGLANG_Q38_MOE_PREFILL_FC2_C2 (default off, read per call; needs FC2_NB=1): two C staging buffers.
         c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
+        # SGLANG_Q38_MOE_PREFILL_FC2_SW (default 0, read per call): number of store warps (4) that issue the row copies
+        # while the epilogue fills the other C stage; needs FC2_NB=1 FC2_EIDX=1 FC2_C2=1 (same values and copies).
+        store_warp=_fc2_store_warps(nb),
         **(T256_TACTIC if t256 == "2" else tactic),
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)
