@@ -172,6 +172,11 @@ _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1
 # SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS (default off): the BF16 draft top-1 above at every batch size
 # without fold slots (draft_topk1_postprocess widens BF16 to FP32 in registers: same ids, no cast pass)
 _DRAFT_BF16_TOP1_ANYBS = os.environ.get("SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS", "0") == "1"
+# SGLANG_Q38_DRAFT_STEP_FOLD (default off; read per call, q38_ab toggles it; DRAFT1 F8): the topk-1 draft chain moves its
+# per-step glue into the finalize kernels: the mrope advance (WRITE_MROPE), column 0 of the draft tokens (from_ids), and,
+# when the draft graph runner asks (_q38_pos_restore), its trailing positions.sub_ (the last finalize steps back).
+_DRAFT_STEP_FOLD = os.environ.get("SGLANG_Q38_DRAFT_STEP_FOLD", "0") == "1"
+_DRAFT_STEP_FOLD_LOGGED = set()
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
 _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
@@ -890,6 +895,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
+        first_ids = None
         if (
             topk1_chain_fits
             and (_is_cuda or _is_hip)
@@ -906,7 +912,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     dtype=topk_index.dtype,
                     device=topk_index.device,
                 )
-                draft_tokens_topk1[:, :1].copy_(topk_index)
+                if _DRAFT_STEP_FOLD and self.speculative_num_steps > 1:
+                    first_ids = topk_index  # step 0's finalize writes column 0 (from_ids), else it is copied there
+                else:
+                    draft_tokens_topk1[:, :1].copy_(topk_index)
 
         fold_slots = getattr(forward_batch, "_q38_step_fold_slots", None)
         if draft_tokens_topk1 is None or forward_batch.mm_input_embeds is not None:
@@ -934,9 +943,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if bf16_top1 and not getattr(self, "_stack8_bf16_top1_logged", False):
             logger.info("STACK8_D11_BF16_TOP1_ACTIVE model=%s bs=%d", type(self.draft_runner.model).__name__, topk_index.shape[0])
             self._stack8_bf16_top1_logged = True
+        step_fold = _DRAFT_STEP_FOLD and draft_tokens_topk1 is not None
         mrope = (
             forward_batch.mrope_positions
-            if native_top1 and self.draft_runner.model_config.model_is_mrope
+            if (native_top1 or step_fold) and self.draft_runner.model_config.model_is_mrope
             else None
         )
         if mrope is not None and (
@@ -1042,6 +1052,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch._q38_step_fold_embedding = slot.embedding
                 elif self.topk == 1 and logits_output.next_token_topk_ids is not None:
                     # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
+                    restore = getattr(forward_batch, "_q38_pos_restore", 0) if step_fold else 0
+                    last = i == self.speculative_num_steps - 2
                     topk_p, topk_index = draft_topk1_from_ids(
                         logits_output.next_token_logits,
                         logits_output.next_token_topk_ids,
@@ -1049,7 +1061,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         draft_tokens_topk1,
                         i + 1,
                         mrope_positions=mrope,
+                        first_ids=first_ids if i == 0 else None,
+                        position_step=1 - restore if last and restore else 1,
                     )
+                    if i == 0:
+                        first_ids = None
+                    if last and restore:
+                        forward_batch._q38_pos_restore = 0  # the draft graph runner skips its positions.sub_
+                    if step_fold and (i, last and bool(restore)) not in _DRAFT_STEP_FOLD_LOGGED:
+                        _DRAFT_STEP_FOLD_LOGGED.add((i, last and bool(restore)))
+                        logger.info("DRAFT_STEP_FOLD_ENGAGED step=%d mrope=%d restore=%d", i, mrope is not None,
+                                    last and bool(restore))
                 elif self.topk == 1:
                     if _is_cuda or _is_hip:
                         if fold_slots is not None and i < len(fold_slots):
@@ -1089,6 +1111,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
                     forward_batch.positions.add_(1)
+                if first_ids is not None:  # step 0 took another finalize: column 0 as the stock path writes it
+                    draft_tokens_topk1[:, :1].copy_(first_ids)
+                    first_ids = None
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 if logits_output.next_token_topk_ids is None:
