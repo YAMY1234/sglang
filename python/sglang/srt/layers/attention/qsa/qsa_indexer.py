@@ -956,6 +956,7 @@ class QSAIndexer(MultiPlatformOp):
             if _PREFILL_TOPK_OUT[0] is not None
             else None
         )
+        bridged = output is not None
         if output is None:
             output = torch.empty(
                 (rows, self.token_topk + self.compress_ratio - 1),
@@ -968,7 +969,13 @@ class QSAIndexer(MultiPlatformOp):
             from sglang.srt.layers.attention.qsa.prefill_select import (
                 select_prefill_fast,
             )
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                is_in_breakable_cuda_graph,
+            )
 
+            # PKERN8 (SGLANG_Q38_UNION_DEFER_EXPAND): the output reaches the attention unread when it is the
+            # graph bridge's rows or the prefill is eager (a breakable graph copies a new tensor into its bridge).
+            defer_ok = bridged or not is_in_breakable_cuda_graph()
             # Bit-identical to the code below; False when its shape is not covered.
             if select_prefill_fast(
                 self,
@@ -980,6 +987,7 @@ class QSAIndexer(MultiPlatformOp):
                 sequence_lengths_for_rows,
                 max_row_keys,
                 output,
+                defer_ok=defer_ok,
             ):
                 return output
 
