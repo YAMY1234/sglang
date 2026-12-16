@@ -273,6 +273,23 @@ def _sel(pred: cutlass.Int32, a: cutlass.Int32, b: cutlass.Int32, *, loc=None, i
 
 
 @dsl_user_op
+def _ldj(rb: cutlass.Int64, jn: cutlass.Int32, j: int, *, loc=None, ip=None):
+    """fp32 at rb + j*4096 if j < jn, else -inf (chunk j of a 32-chunk batch; rb = row base + (batch id0 + t)*4)."""
+    return cutlass.Float32(_asm(
+        cutlass.Float32.mlir_type, [rb, jn],
+        f"{{ .reg .pred p; setp.gt.s32 p, $2, {j}; mov.f32 $0, 0fFF800000; @p ld.global.f32 $0, [$1+{j * 4096}]; }}",
+        "=f,l,r", side=True, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _dball(v: cutlass.Float32, f: cutlass.Float32, aw: cutlass.Int32, l0: cutlass.Int32, j: int, *, loc=None, ip=None):
+    """ballot(v >= f) stored by lane 0 at shared [aw + j*128] (word of chunk j)."""
+    _asm(None, [v, f, aw, l0],
+         "{ .reg .pred p, q; .reg .b32 r; setp.ge.f32 p, $0, $1; vote.sync.ballot.b32 r, p, 0xffffffff; "
+         f"setp.ne.s32 q, $3, 0; @q st.shared.b32 [$2+{j * 128}], r; }}", "f,f,r,r", side=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _bit_below(x: cutlass.Int32, b: cutlass.Int32, *, loc=None, ip=None):
     """popc(x & ((1 << b) - 1))."""
     return cutlass.Int32(_asm(cutlass.Int32.mlir_type, [x, b],
@@ -283,9 +300,10 @@ def _bit_below(x: cutlass.Int32, b: cutlass.Int32, *, loc=None, ip=None):
 class TopK512RS:
     """Kernel object; `stamps` adds %globaltimer phase stamps (slots 0-9) and diagnostics (10-15) per row."""
 
-    def __init__(self, stamps: bool = False, pdl: bool = True):
+    def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True):
         self.stamps = stamps
         self.pdl = pdl
+        self.v2 = v2  # TK2: immediate-offset predicated loads, one-asm ballot+store, no tie prefix without ties
 
     @cute.jit
     def __call__(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
@@ -358,10 +376,18 @@ class TopK512RS:
             nb = (n + 32767) // 32768
             # ---- A: thread max over registers
             m = cutlass.Float32(float("-inf"))
-            for b in cutlass.range(nb, unroll=1):
-                vals = [_ldf(base, (b * 32 + j) * _T + t, n) for j in range(32)]
-                for j in cutlass.range_constexpr(32):
-                    m = _fmaxn(m, vals[j])
+            if cutlass.const_expr(self.v2):
+                for b in cutlass.range(nb, unroll=1):
+                    rb = base + cutlass.Int64((b * 32768 + t) * 4)
+                    jn = (n - b * 32768 - t + 1023) >> 10
+                    vals = [_ldj(rb, jn, j) for j in range(32)]
+                    for j in cutlass.range_constexpr(32):
+                        m = _fmaxn(m, vals[j])
+            else:
+                for b in cutlass.range(nb, unroll=1):
+                    vals = [_ldf(base, (b * 32 + j) * _T + t, n) for j in range(32)]
+                    for j in cutlass.range_constexpr(32):
+                        m = _fmaxn(m, vals[j])
             # ---- B: floor
             nanb = _isnan_ballot(m)
             x = m
@@ -392,11 +418,20 @@ class TopK512RS:
             C = cutlass.Int32(0)
             if generic == 0:
                 # ---- D: candidate bitmap, one ballot per 32 ids
-                for b in cutlass.range(nb, unroll=1):
-                    for j in cutlass.range_constexpr(32):
-                        v = _ldf(base, (b * 32 + j) * _T + t, n)
-                        bal = _ball_ge(v, F)
-                        _sts_if(aC + cutlass.Int64(((b * 32 + j) * 32 + warp) * 4), bal, cutlass.Int32(lane == 0))
+                if cutlass.const_expr(self.v2):
+                    l0 = cutlass.Int32(lane == 0)
+                    for b in cutlass.range(nb, unroll=1):
+                        rb = base + cutlass.Int64((b * 32768 + t) * 4)
+                        jn = (n - b * 32768 - t + 1023) >> 10
+                        aw = cutlass.Int32(aC + cutlass.Int64((b * 1024 + warp) * 4))
+                        for j in cutlass.range_constexpr(32):
+                            _dball(_ldj(rb, jn, j), F, aw, l0, j)
+                else:
+                    for b in cutlass.range(nb, unroll=1):
+                        for j in cutlass.range_constexpr(32):
+                            v = _ldf(base, (b * 32 + j) * _T + t, n)
+                            bal = _ball_ge(v, F)
+                            _sts_if(aC + cutlass.Int64(((b * 32 + j) * 32 + warp) * 4), bal, cutlass.Int32(lane == 0))
                 cute.arch.sync_threads()
                 self._stamp(stamps, row, t, 3)
                 # ---- E: compaction (thread owns fast_topk's words W0, W1)
@@ -454,6 +489,7 @@ class TopK512RS:
                 ci.append(cid)
                 ck.append(_skey(_ldf(base, cid, _sel(cutlass.Int32(i < Ce), n, cutlass.Int32(0)))))
             need = cutlass.Int32(_TOPK)
+            ties = cutlass.Int32(1)
             done = cutlass.Int32(0)
             it = cutlass.Int32(0)
             if hi == lo:
@@ -495,6 +531,7 @@ class TopK512RS:
                 bn = sM[0]
                 bc = sM[1]
                 need = sM[2]
+                ties = _sel(cutlass.Int32(bc == need), cutlass.Int32(0), cutlass.Int32(1))
                 nlo = lo + (bn << s)
                 top = cutlass.Int64(nlo) + cutlass.Int64((cutlass.Int32(1) << s) - 1)
                 if top < cutlass.Int64(hi):
@@ -550,22 +587,28 @@ class TopK512RS:
                     if W1 < words:
                         a1 = sA[W1]
                         e1 = sE[W1]
-                eqc = _popc(e0) + _popc(e1)
-                eq_before, _eqt = self._block_excl(_wsum(eqc) * cutlass.Int32(lane == 0), aW + cutlass.Int64(224 * 4),
-                                                   lane, warp)
-                eq_before = _shfl_i(eq_before, cutlass.Int32(0))
-                # round 0
-                c = _popc(e0)
-                prior = _wscan(c) - c
-                a0 = a0 | _lowest_bits(e0, need - (eq_before + prior))
-                eq_before = eq_before + _shfl_i(prior + c, cutlass.Int32(31))
-                chosen = _popc(a0)
-                if R == 2:
-                    c = _popc(e1)
+                tie_path = cutlass.Int32(1)
+                if cutlass.const_expr(self.v2):
+                    tie_path = ties
+                if tie_path == 0:
+                    a0 = a0 | e0
+                    a1 = a1 | e1
+                else:
+                    eqc = _popc(e0) + _popc(e1)
+                    eq_before, _eqt = self._block_excl(_wsum(eqc) * cutlass.Int32(lane == 0), aW + cutlass.Int64(224 * 4),
+                                                       lane, warp)
+                    eq_before = _shfl_i(eq_before, cutlass.Int32(0))
+                    # round 0
+                    c = _popc(e0)
                     prior = _wscan(c) - c
-                    a1 = a1 | _lowest_bits(e1, need - (eq_before + prior))
-                    chosen = chosen + _popc(a1)
-                cute.arch.sync_threads()  # scratch row reuse
+                    a0 = a0 | _lowest_bits(e0, need - (eq_before + prior))
+                    eq_before = eq_before + _shfl_i(prior + c, cutlass.Int32(31))
+                    if R == 2:
+                        c1e = _popc(e1)
+                        prior1 = _wscan(c1e) - c1e
+                        a1 = a1 | _lowest_bits(e1, need - (eq_before + prior1))
+                    cute.arch.sync_threads()  # scratch row reuse
+                chosen = _popc(a0) + _popc(a1)
                 slot, _tot2 = self._block_excl(chosen, aW + cutlass.Int64(224 * 4), lane, warp)
                 bits = a0
                 while bits != 0:
@@ -632,7 +675,7 @@ def _meta(tensor, leading_dim: int):
     return from_dlpack(tensor, assumed_align=4).mark_layout_dynamic(leading_dim=leading_dim)
 
 
-def topk512(logits, lengths, out, stamps=None, pdl: bool = True):
+def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True):
     """out[r, :] <- fast_topk(logits[r, :lengths[r]], 512) for decode rows (row start 0). logits fp32 [rows, width]
     with unit column stride and width <= 65536; lengths int32 [rows]; out int32 [rows, 512]."""
     import torch
@@ -643,10 +686,10 @@ def topk512(logits, lengths, out, stamps=None, pdl: bool = True):
     st = stamps is not None
     if stamps is None:
         stamps = _dummy_stamps(logits.device)
-    key = (logits.device.index, st, pdl)
+    key = (logits.device.index, st, pdl, v2)
     fn = _COMPILED.get(key)
     if fn is None:
-        op = TopK512RS(stamps=st, pdl=pdl)
+        op = TopK512RS(stamps=st, pdl=pdl, v2=v2)
         fn = cute.compile(op, _meta(logits, 1), _meta(lengths, 0), _meta(out, 1), _meta(stamps, 1), 1, 1,
                           cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                           options="--enable-tvm-ffi --opt-level 3")
