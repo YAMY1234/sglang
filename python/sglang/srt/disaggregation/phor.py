@@ -830,8 +830,13 @@ class PhorP:
         if req.kv.holds_kv or req.prefix_len:
             return
         hit = self._hit(req)
+        self.stats["pick"] += 1
+        if time.monotonic() - self._last_log > 30:
+            self._last_log = time.monotonic()
+            logger.info("PHOR P: index %d entries, %s", len(self.by_slot), dict(self.stats))
         if hit is None:
             return
+        self.stats["pick_hit"] += 1
         key, val = hit
         req.num_matched_prefix_tokens = key.L1
         need = -(-key.L1 // self.page) * self.page
