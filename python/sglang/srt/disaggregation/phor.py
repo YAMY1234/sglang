@@ -1268,10 +1268,18 @@ class PhorP:
             stream.wait_event(ev)
         self.events.clear()
         if self.pre_copies:
+            # track() made these indices on the scheduler stream, and the forward stream joins it only after this
+            # call: order the copy behind it, and keep the inputs alive until the forward stream has read them.
+            cur = torch.cuda.current_stream()
+            if cur != stream:
+                stream.wait_stream(cur)
             with torch.cuda.stream(stream):
                 src = torch.cat([a for a, _ in self.pre_copies])
                 dst = torch.cat([b for _, b in self.pre_copies])
                 self.storage.copy_state(self.sub, src, dst)
+            for a, b in self.pre_copies:
+                a.record_stream(stream)
+                b.record_stream(stream)
             self.pre_copies.clear()
 
     # -- PHOR5: the page-boundary state of each prompt this batch finishes
