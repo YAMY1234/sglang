@@ -43,6 +43,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
+import os
+
 import torch
 from cutlass import const_expr
 from cutlass.cute.nvgpu import OperandMajorMode
@@ -141,6 +143,12 @@ _KO = 0
 #: work and a row's two lanes split its 64 columns (two threads a row); same S, P and O bits as the served kernel.
 #: Bit 1: the tile max as a pairwise tree (exact). Bit 0 implies the tree.
 _QSAV = 0
+#: QSAV fast union scan (wide plan; compile time, in the compile key; 0 = served). One pass over the units up to the
+#: highest selected token: lane-interleaved units (warp w, lane l, k-th: w * 32 * U + 32 k + l), 128-bit bitmap loads,
+#: warp scans and a single block combine; the same ascending group list, so Q1.
+_USCAN = int(os.environ.get("SGLANG_Q38_QSAV_USCAN", "0") or 0)
+#: QSAV bench probe (compile key): each CTA spins (bidx % 16) x _STAGGER clocks before its loop (lock-step test).
+_STAGGER = 0
 
 
 @dsl_user_op
@@ -155,6 +163,13 @@ def _gstamp(gaddr, clk, *, loc=None, ip=None):
         ip,
         side=True,
     )
+
+
+@dsl_user_op
+def _clk32(*, loc=None, ip=None):
+    """Low 32 bits of %clock64 (bench stagger only)."""
+    return cutlass.Int32(_asm(T.i32(), [], "{ .reg .u64 t; mov.u64 t, %clock64; cvt.u32.u64 $0, t; }", "=r", loc, ip,
+                              side=True))
 
 
 HEAD_DIM = 256
@@ -332,6 +347,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.tab_mode, self.tab_addr, self.tab_stride, self.stamp = _TAB_MODE, _TAB_ADDR, _TAB_STRIDE, _STAMP_ADDR
         self.ko = _KO
         self.qsav = _QSAV
+        self.uscan = _USCAN
+        self.stagger = _STAGGER
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -503,6 +520,70 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return s_bm2 + (t - self.rows_k) * self.nw * 4
 
     @cute.jit
+    def _union_wide_scan_v(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
+        """`_union_wide_scan`'s list in one pass (`_USCAN`): U = ceil(units / THREADS) units a thread, unit
+        w * 32 * U + 32 k + l for warp w, lane l, k < U, so a warp's units are consecutive (k-major) and dense
+        runs spread over lanes; warp scans per k, one block combine, then each thread writes its units' groups."""
+        rpr: cutlass.Constexpr = self.T
+        ngw: cutlass.Constexpr = self.ngw
+        R: cutlass.Constexpr = self.rounds
+        hi_tok = _lds1(s_scan + 124)
+        n_units = cutlass.min(cutlass.Int32(ngw), (hi_tok >> 7) + 1)
+        U = (n_units + THREADS - 1) // THREADS
+        ubase = warp * 32 * U + lane
+        gms = []
+        incls = []
+        cnts = []
+        wofs = []
+        wtot = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            gmv = cutlass.Int32(0)
+            if (k < U) & (unit < n_units):
+                xs = [cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)]
+                for t in cutlass.range_constexpr(rpr):
+                    w4 = _lds4(self._bm_row(s_bm, s_bm2, t) + unit * 16)
+                    for q in cutlass.range_constexpr(4):
+                        xs[q] = xs[q] | w4[q]
+                for q in cutlass.range_constexpr(4):
+                    gmv = gmv | (groups8(xs[q]) << (8 * q))
+            cnt = popc(gmv)
+            incl = cnt
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            gms.append(gmv)
+            cnts.append(cnt)
+            incls.append(incl)
+            wofs.append(wtot)
+            wtot = wtot + cute.arch.shuffle_sync(incl, 31)
+        if lane == 31:
+            _sts1(s_scan + warp * 4, wtot)
+        cute.arch.sync_threads()
+        self._ustamp(tidx, 96)
+        wsum = cutlass.Int32(0)
+        tot = cutlass.Int32(0)
+        if lane < THREADS // 32:
+            wv = _lds1(s_scan + lane * 4)
+            tot = wv
+            if lane < warp:
+                wsum = wv
+        before = cute.arch.warp_reduction_sum(wsum)
+        n_ug = cute.arch.warp_reduction_sum(tot)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            excl = before + wofs[k] + incls[k] - cnts[k]
+            xm = gms[k]
+            for j in cutlass.range(cnts[k]):
+                b = ctz(xm)
+                if excl + j < self.ug_max:
+                    _sts1(s_ug + (excl + j) * 4, 32 * unit + b)
+                xm = xm & (xm - 1)
+        cute.arch.sync_threads()
+        return cutlass.min(n_ug, self.ug_max)
+
+    @cute.jit
     def _union_wide_scan(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
         """The union's group list from the rows' bitmaps where the table has more 128-token
         units than the CTA has threads: `rounds` rounds of the one-round scan, ascending."""
@@ -531,6 +612,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             if lane == 31:
                 _sts1(s_scan + warp * 4, incl)
             cute.arch.sync_threads()
+            if r == 0:
+                self._ustamp(tidx, 104)
             wsum = cutlass.Int32(0)
             tot = cutlass.Int32(0)
             if lane < THREADS // 32:
@@ -551,6 +634,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             base = base + n_r
             # the next round's warp totals overwrite `s_scan`
             cute.arch.sync_threads()
+            if r == 0:
+                self._ustamp(tidx, 112)
         return cutlass.min(base, self.ug_max)
 
     @cute.jit
@@ -612,7 +697,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
         self._ustamp(tidx, 72)
-        if const_expr(self.wide):
+        if const_expr(self.wide and self.uscan):
+            n_ug = self._union_wide_scan_v(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
+        elif const_expr(self.wide):
             n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
         else:
             n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
@@ -1202,6 +1289,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     pos_base,
                     len_base,
                 )
+        self._ustamp(tidx, 88)
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
         if const_expr(self.stamp):
@@ -1270,6 +1358,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         )
                         if const_expr(self.tab_mode == 1):
                             self._tab_store(tidx, bidx, s_tab, n_loc)
+                if const_expr(self.stagger):
+                    if n_done_pw == 0:
+                        t_go = _clk32() + (bidx % 16) * self.stagger
+                        while (_clk32() - t_go) < 0:
+                            pass
                 if const_expr(self.stamp):
                     if tidx == 0:
                         if n_done_pw == 0:
@@ -1438,7 +1531,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
     @cute.jit
     def _tab_load(self, tidx, bidx, s_tab):
         base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
-        n_loc = _ldg1(base)
+        # warp-uniform: a per-thread n_loc makes the MMA warp wrap every UTCHMMA in an R2UR waterfall loop (+0.25 us/tile)
+        n_loc = cute.arch.make_warp_uniform(_ldg1(base))
         for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
             w = tidx + i * THREADS
             if w < self.tab_words:
@@ -2072,6 +2166,8 @@ def fp8_sparse_gqa_verify_grouped(
         _STAMP_ADDR,
         _KO,
         _QSAV,
+        _USCAN,
+        _STAGGER,
     )
     if merged > 0:
         part = torch.empty(
