@@ -401,10 +401,11 @@ def _check_identity_translation(allocator) -> None:
 
 # ----------------------------------------------------------------------------------------------- decode side
 class _Entry:
-    __slots__ = ("slot", "gen", "key", "pages", "uses")
+    __slots__ = ("slot", "gen", "key", "pages", "uses", "superseded")
 
     def __init__(self, slot, gen, key, pages):
         self.slot, self.gen, self.key, self.pages, self.uses = slot, gen, key, pages, 0
+        self.superseded = False  # a newer retained prompt extends it (stats only: how often old turns still hit)
 
 
 class _DReq:
@@ -535,6 +536,7 @@ class PhorD:
             return None, 0
         self.ref[pages] += 1
         e.uses += 1
+        self.stats["d_map_superseded"] += e.superseded
         self.lru.move_to_end(e.slot)
         info = req.phor_d or _DReq()
         info.mapped, info.entry = pages, e
@@ -615,10 +617,7 @@ class PhorD:
             if info.mapped is not None:
                 self.ref[info.mapped] -= 1
                 info.entry.uses -= 1
-                if self.lru.get(info.entry.slot) is info.entry:
-                    # Superseded: the new entry holds its pages; only a prompt ending exactly at its end still
-                    # needs its slab slot, so it is the lowest-value entry.
-                    self.lru.move_to_end(info.entry.slot, last=False)
+                info.entry.superseded = True
             self.ref[pages] += 1
             e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
             self.lru[e.slot] = e
