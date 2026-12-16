@@ -109,7 +109,8 @@ def _get_runner(kw, nl, dev):
         layer = _layers[kw["gemm1_weights"].data_ptr()]
         _runner = tk.TcgRunner(dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
                                layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
-                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl)
+                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl,
+                               ts=os.environ.get("DRESB_TS") == "1")
         logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", _runner.info(), MIN_ROWS, MAX_ROWS)
     if _runner.k.ne != nl:
         raise RuntimeError(f"D3 DEP: runner built for {_runner.k.ne} local experts, layer has {nl}")
@@ -132,7 +133,7 @@ def run_routed(kw, ids, rows: int, nl: int, off: int):
         layer = _layers[key]
         _route_runner = tk.TcgRunner(w13.device, _die_table(w13.device), kw["output1_scale_gate_scalar"],
                                      kw["output2_scale_scalar"], layer.w2_input_scale_quant.reshape(1), n_exp=nl,
-                                     route=True)
+                                     route=True, ts=os.environ.get("DRESB_TS") == "1")
         logger.info("D3 DEP routed: runner %s", _route_runner.info())
     r = _route_runner
     if r.k.ne != nl:

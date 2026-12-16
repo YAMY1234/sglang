@@ -65,7 +65,7 @@ QUEUE = 32
 DONE = 0x7FFFFFFF
 DIE_SHIFT = 24
 C_TAG, C_CLAIM, C_EXIT = 0, 32, 96     # ctrl words; die d's claim counter at C_CLAIM + 32 d
-C_ROUTE = 112                          # route mode: CTA 0 stores the launch tag once p2t / e2p are written
+ROUTE_TILES = 384                      # route mode: smem p2t (int16) tiles (24 KB, the ring's leftover smem)
 C_WORDS = 128
 _M_TMEM, _M_TAG, _M_NV, _M_NU0, _M_QLEN, _M_DIE = range(6)
 MISC_WORDS = 8
@@ -152,11 +152,6 @@ TS_SLOTS = 16  # per CTA: globaltimer_lo [0, 16), %clock [16, 32) (9, 10, 14, 15
 
 
 @dsl_user_op
-def _match_any(x, *, loc=None, ip=None):
-    return Int32(_asm(T.i32(), [_i32(x, loc, ip)], "match.any.sync.b32 $0, $1, 0xffffffff;", "=r,r", loc, ip))
-
-
-@dsl_user_op
 def _lanemask_lt(*, loc=None, ip=None):
     return Int32(_asm(T.i32(), [], "mov.u32 $0, %lanemask_lt;", "=r", loc, ip))
 
@@ -172,13 +167,9 @@ def _shfl_up(x, d: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _smem_inc(addr, *, loc=None, ip=None):
-    _asm(T.i32(), [_i32(addr, loc, ip)], "atom.shared.add.u32 $0, [$1], 1;", "=r,r", loc, ip)
+def _smem_or(addr, v, *, loc=None, ip=None):
+    _asm(T.i32(), [_i32(addr, loc, ip), _i32(v, loc, ip)], "atom.shared.or.b32 $0, [$1], $2;", "=r,r,r", loc, ip)
 
-
-@dsl_user_op
-def _fence_gpu(*, loc=None, ip=None):
-    _asm(None, [], "fence.acq_rel.gpu;", "", loc, ip)
 
 
 @dsl_user_op
@@ -364,7 +355,8 @@ class _Layout:
     """Smem byte offsets: the weight ring (as many 128 x 640 stages as smem and TMEM hold), the FC1 epilogue's
     transpose buffers, the virtual experts, the job queue, mbarriers, misc words."""
 
-    def __init__(self, nb: int, smem_cap: int):
+    def __init__(self, nb: int, smem_cap: int, route: bool = False):
+        self.route_bytes = ROUTE_TILES * TT * 2 if route else 0
         self.sfb_off = B_OFF + nb * SLICE
         self.sfb_pitch = 16 * nb
         self.stage = _round_up(self.sfb_off + (CHUNKS - 1) * self.sfb_pitch + SF_ATOM, 1024)
@@ -384,7 +376,8 @@ class _Layout:
         self.bar = _round_up(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * ns + 2 * NACC
         self.misc = self.bar + self.nbar * 8
-        self.smem = self.misc + MISC_WORDS * 4
+        self.p2s = self.misc + MISC_WORDS * 4
+        self.smem = self.p2s + self.route_bytes
         return self.smem
 
 
@@ -401,12 +394,15 @@ class TcgMoE:
                  ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
                  n_exp: int = E, route: bool = False):
         self.G = grid
-        # route (DRESB proxy): no front kernel. Every CTA builds its tile table from the packed routing ids
-        # (`t_e` = int32 [rows, 10] expert << 16 | bf16 weight bits, `ntiles` = rows | local offset << 32); CTA 0
-        # also writes p2t and e2p (`t_lim`, int32 [rows * 10], -1 = not local) and stores the launch tag at
-        # ctrl[C_ROUTE]; the staging warps acquire it before their first p2t read.
+        # route (DRESB proxy): no front kernel. Every CTA builds its tile table and its permuted -> token map (smem,
+        # int16) from the packed routing ids (`t_e` = int32 [rows, 10] expert << 16 | bf16 weight bits, `ntiles` =
+        # rows | local offset << 32), in the same order in every CTA; CTA 0 also writes e2p (`t_lim`, int32
+        # [rows * 10], -1 = not local) for the finalize. No CTA waits for another.
         self.route = route
         assert not route or (n_exp % 32 == 0 and n_exp <= THREADS), n_exp
+        # _route's masks / prefixes for `rch` 32-row chunks a warp (rows <= 256 rch), tb, cnt: in tbuf
+        self.rch = (EPI_WARPS * TB_WARP - 2 * n_exp * 4) // (WARPS * n_exp * 6) if route else 0
+        assert not route or self.rch >= 1, n_exp
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
         self.ne = n_exp
@@ -427,7 +423,8 @@ class TcgMoE:
         self.steal = steal
         self.ef = evict_first
         self.nb = NB
-        self.L = _Layout(NB, smem_cap)
+        self.L = _Layout(NB, smem_cap, route)
+        assert not route or self.L.nstages == _Layout(NB, smem_cap).nstages, "route p2t costs a ring stage"
         self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
 
     @cute.jit
@@ -510,6 +507,13 @@ class TcgMoE:
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + _M_TMEM)
             cute.arch.relinquish_tmem_alloc_permit()
+        if cutlass.const_expr(self.route):  # _route's masks, before the dependency wait
+            nmask = self.rch * WARPS * self.ne
+            mk = _smem(base + L.tbuf, nmask)
+            i = tidx
+            while i < nmask:
+                mk[i] = Int32(0)
+                i += THREADS
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -553,48 +557,69 @@ class TcgMoE:
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM), TMEM_COLS)
 
     @cute.jit
+    def _local(self, x, off, r, r1):
+        """Local expert of packed id `x` of row `r`, or -1 (not local, or `r` past the warp's rows)."""
+        e = (x >> 16) - off
+        if e >= self.ne:
+            e = Int32(-1)
+        if e < 0:
+            e = Int32(-1)
+        if r >= r1:
+            e = Int32(-1)
+        return e
+
+    @cute.jit
     def _route(self, ids, e2p, p2t, rc, ctrl, base):
-        """All threads (route mode): the tile table from the packed ids. Warp w owns rows [w rw, (w + 1) rw): pass 1
-        counts its local picks per expert (smem, in the epilogue transpose buffers, free until the first
-        accumulator); the per-warp prefix gives each warp's first rank in an expert, warp 0 scans the tiles. CTA 0
-        then ranks its warp's picks chunk by chunk (match.any, the same order in every CTA), writes p2t / e2p and
-        publishes the tag. Tiles: expert-sorted, tile t = permuted rows [32 t, 32 t + c)."""
+        """All threads (route mode): the tile table and the smem permuted -> token map from the packed ids, the same
+        in every CTA (token order inside an expert, as the route front). Warp w owns rows [w rw, (w + 1) rw), in
+        32-row chunks (lane = row). Pass 1 sets the row's bit in mask[chunk, w, e] for each local pick (masks zeroed
+        before the dependency wait); thread e then prefixes popc(mask) over (w, chunk) in row order; warp 0 scans
+        the tiles; pass 2 places each pick at 32 tb[e] + pre + popc(mask & lanes below). CTA 0 also writes e2p.
+        Smem: the epilogue transpose buffers, free until the first accumulator."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp = tidx // 32
         lane = cute.arch.lane_idx()
         ne = self.ne
+        nm: cutlass.Constexpr = self.rch * WARPS * ne
         misc = self._misc(base)
         vinfo = _smem(base + self.L.vinfo, NVMAX)
         hb = base + self.L.tbuf
-        hist = _smem(hb, WARPS * ne)
-        tb = _smem(hb + WARPS * ne * 4, ne)
-        cnt = _smem(hb + (WARPS + 1) * ne * 4, ne)
+        mask = _smem(hb, nm)
+        pre = _smem(hb + nm * 4, nm, Int16, 2)
+        tb = _smem(hb + nm * 6, ne)
+        cnt = _smem(hb + nm * 6 + ne * 4, ne)
+        p2s = _smem(base + self.L.p2s, ROUTE_TILES * TT, Int16, 2)
         rows = Int32(rc & Int64(0xFFFFFFFF))
         off = Int32(rc >> Int64(32))
-        i = tidx
-        while i < WARPS * ne:
-            hist[i] = Int32(0)
-            i += THREADS
-        cute.arch.barrier()
         rw = (rows + WARPS - 1) // WARPS
+        nch = (rw + 31) // 32
         r0 = cutlass.min(warp * rw, rows)
         r1 = cutlass.min(r0 + rw, rows)
-        j = r0 * TOPK + lane
-        while j < r1 * TOPK:
-            e = (_ldg(ids + Int64(j) * 4) >> 16) - off
-            if e >= 0:
-                if e < ne:
-                    _smem_inc(hb + (warp * ne + e) * 4)
-            j += 32
+        lt = _lanemask_lt()
+        cb = r0
+        c = Int32(0)
+        while cb < r1:  # pass 1; a chunk's 10 loads go out before any use (one L2 round a chunk)
+            r = cb + lane
+            rr = Int64(cutlass.min(r, rows - 1)) * TOPK
+            xs = [_ldg(ids + (rr + k) * 4) for k in range(TOPK)]
+            for k in cutlass.range_constexpr(TOPK):
+                e = self._local(xs[k], off, r, r1)
+                if e >= 0:
+                    _smem_or(hb + ((c * WARPS + warp) * ne + e) * 4, Int32(1) << lane)
+            cb += 32
+            c += 1
         cute.arch.barrier()
         if tidx < ne:
-            acc = Int32(0)
+            run = Int32(0)
             for w in cutlass.range_constexpr(WARPS):
-                h = hist[w * ne + tidx]
-                hist[w * ne + tidx] = acc
-                acc += h
-            cnt[tidx] = acc
+                q = Int32(0)
+                while q < nch:
+                    m_ = (q * WARPS + w) * ne + tidx
+                    pre[m_] = Int16(run)
+                    run += _popc(mask[m_])
+                    q += 1
+            cnt[tidx] = run
         cute.arch.barrier()
         if warp == 0:
             per: cutlass.Constexpr = ne // 32
@@ -606,55 +631,42 @@ class TcgMoE:
                 y = _shfl_up(incl, 1 << d)
                 if lane >= (1 << d):
                     incl += y
-            run = incl - loc
+            run2 = incl - loc
             for q in cutlass.range_constexpr(per):
-                tb[lane * per + q] = run
-                run += (cnt[lane * per + q] + TT - 1) // TT
+                tb[lane * per + q] = run2
+                run2 += (cnt[lane * per + q] + TT - 1) // TT
             if lane == 31:
                 misc[_M_NV] = incl
         cute.arch.barrier()
         if tidx < ne:
-            c = cnt[tidx]
+            cn = cnt[tidx]
             t = tb[tidx]
             q = Int32(0)
-            while q < c:
-                vinfo[t] = tidx | ((t * TT) << 9) | (cutlass.min(c - q, TT) << 25)
+            while q < cn:
+                vinfo[t] = tidx | ((t * TT) << 9) | (cutlass.min(cn - q, TT) << 25)
                 t += 1
                 q += TT
         if tidx == 0:
             misc[_M_NU0] = tb[self.half]
-        if bidx == 0:
-            lt = _lanemask_lt()
-            cb = r0
-            while cb < r1:
-                r = cb + lane
-                for k in cutlass.range_constexpr(TOPK):
-                    e = Int32(-1)
-                    if r < r1:
-                        e = (_ldg(ids + Int64(r * TOPK + k) * 4) >> 16) - off
-                        if e >= ne:
-                            e = Int32(-1)
-                        if e < 0:
-                            e = Int32(-1)
-                    m = _match_any(e)
-                    rank = _popc(m & lt)
-                    pos = Int32(-1)
-                    if e >= 0:
-                        pos = tb[e] * TT + hist[warp * ne + e] + rank
-                        cute.arch.store(gptr(p2t + Int64(pos) * 4), r)
+        cb = r0
+        c = Int32(0)
+        while cb < r1:  # pass 2 (the ids again, from L1)
+            r = cb + lane
+            rr = Int64(cutlass.min(r, rows - 1)) * TOPK
+            xs = [_ldg(ids + (rr + k) * 4) for k in range(TOPK)]
+            for k in cutlass.range_constexpr(TOPK):
+                e = self._local(xs[k], off, r, r1)
+                pos = Int32(-1)
+                if e >= 0:
+                    m_ = (c * WARPS + warp) * ne + e
+                    pos = tb[e] * TT + Int32(pre[m_]) + _popc(mask[m_] & lt)
+                    p2s[pos] = Int16(r)
+                if bidx == 0:
                     if r < r1:
                         cute.arch.store(gptr(e2p + Int64(r * TOPK + k) * 4), pos)
-                    cute.arch.sync_warp()
-                    if e >= 0:
-                        if rank == 0:
-                            hist[warp * ne + e] = hist[warp * ne + e] + _popc(m)
-                    cute.arch.sync_warp()
-                cb += 32
+            cb += 32
+            c += 1
         cute.arch.barrier()
-        if bidx == 0:
-            if tidx == 0:
-                _fence_gpu()
-                cute.arch.store(gptr(ctrl + C_ROUTE * 4), misc[_M_TAG], sem="release", scope="gpu")
 
     @cute.jit
     def _tables(self, t_e, t_lim, ntiles, base):
@@ -970,9 +982,6 @@ class TcgMoE:
         kw = warp - STG_WARP
         ns = self.L.nstages
         tag = self._misc(base)[_M_TAG]
-        if cutlass.const_expr(self.route):
-            while cute.arch.load(gptr(ctrl + C_ROUTE * 4), Int32, sem="acquire", scope="gpu") != tag:
-                pass
         s = Int32(0)
         k = Int32(0)
         wt = Int32(0)
@@ -991,7 +1000,11 @@ class TcgMoE:
                 if c < nud * FC1_JOBS:
                     v, _ = self._fc1_dec(base, voff, c)
                     _, start, cnt = self._info(base, v)
-                    row = Int64(_ldg(p2t + Int64(start + cutlass.min(lane, cnt - 1)) * 4))
+                    row = Int64(0)
+                    if cutlass.const_expr(self.route):
+                        row = Int64(_smem(base + self.L.p2s, ROUTE_TILES * TT, Int16, 2)[start + cutlass.min(lane, cnt - 1)])
+                    else:
+                        row = Int64(_ldg(p2t + Int64(start + cutlass.min(lane, cnt - 1)) * 4))
                     q = kw
                     while q < FC1_STAGES:
                         sq = s + q
@@ -1294,7 +1307,7 @@ class TcgRunner:
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
                         evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, route=route)
         if route:
-            self.p2t = torch.zeros(NVMAX * TT, dtype=torch.int32, device=dev)
+            self.p2t = torch.zeros(1, dtype=torch.int32, device=dev)  # unused (p2t lives in smem)
             self.e2p = torch.zeros(NVMAX * TT, dtype=torch.int32, device=dev)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
@@ -1330,6 +1343,9 @@ class TcgRunner:
         a1, a2, norm = (self.a1 if a1 is None else a1), (self.a2 if a2 is None else a2), (self.norm if norm is None else norm)
         if self.k.route:  # md unused: tables from the packed ids `ids` (int32 [rows, 10]); local offset `off`
             assert ids is not None and ids.dtype == torch.int32 and ids.is_contiguous() and ids.shape[1] == TOPK
+            rem = ids.shape[0] * TOPK
+            assert min(self.k.ne, rem) + (rem - min(self.k.ne, rem)) // TT <= ROUTE_TILES, ids.shape
+            assert ((ids.shape[0] + WARPS - 1) // WARPS + 31) // 32 <= self.k.rch, ids.shape  # 32-row chunks a warp
             tabs = [P(self.p2t), P(ids), P(self.e2p), Int64(ids.shape[0] | (int(off) << 32))]
         else:
             tabs = [P(md.permuted_idx_to_token_idx), P(md.cta_idx_xy_to_batch_idx), P(md.cta_idx_xy_to_mn_limit),
