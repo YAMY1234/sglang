@@ -129,8 +129,9 @@ _head_shard_peer = None
 _VERIFY_BF16_TOPK = os.environ.get("SGLANG_Q38_VERIFY_BF16_TOPK", "0") == "1"
 # SGLANG_Q38_VERIFY_HEAD_SHARD (default off; needs SGLANG_Q38_HEAD_SHARD_DRAFT + _PEER): inside the decode CUDA
 # graphs the target verify head runs vocab-sharded over the attention-DP group and returns logits_topk's top-K
-# (head_shard_peer.topk_canon). A batch that needs anything else votes its step off the graphs
-# (eagle_utils.verify_head_shard_compact), and eager steps keep the full head.
+# (head_shard_peer.topk_canon). A rank whose batch needs anything else (eagle_utils.verify_head_shard_compact) flags
+# it before the forward and gets the full FP32 logits from the same sharded GEMM (vhs_full_logits); eager steps keep
+# the full head.
 _VERIFY_HEAD_SHARD = os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD", "0") == "1"
 
 
@@ -147,9 +148,16 @@ def _get_head_shard_peer(dim: int, vocab: int):
             max_rows=_HEAD_SHARD_PEER_ROWS, dim=dim, max_k=max(_HEAD_SHARD_K, 1),
             device=torch.device("cuda", torch.cuda.current_device()),
             vocab=vocab if _HEAD_SHARD_DRAFT and _HEAD_SHARD_LOGITS else 0,
+            verify_vocab=vocab if _VERIFY_HEAD_SHARD else 0,
         )
         logger.info("HEAD_SHARD_PEER buffers: world=%d rows=%d dim=%d", group.world_size, _HEAD_SHARD_PEER_ROWS, dim)
     return _head_shard_peer
+
+
+def verify_head_shard_set_need(need: bool) -> None:
+    """SGLANG_Q38_VERIFY_HEAD_SHARD: flag, before the verify forward, that this rank's batch needs the full logits."""
+    if _head_shard_peer is not None:
+        _head_shard_peer.set_need_logits(need)
 
 
 def head_shard_topk(
@@ -329,6 +337,8 @@ class LogitsProcessorOutput:
     # SGLANG_Q38_HEAD_SHARD: next_token_logits is then the exact merged top-K values
     # [#seq, K] (descending) and this holds their token ids [#seq, K].
     next_token_topk_ids: Optional[torch.Tensor] = None
+    # SGLANG_Q38_VERIFY_HEAD_SHARD: this rank's fp32 [#seq, vocab] verify logits, valid on flagged steps only
+    vhs_full_logits: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -778,13 +788,21 @@ class LogitsProcessor(nn.Module):
                         head_shard_k,
                         pruned_states.shape[0],
                     )
+                vhs_full_logits = None
                 if (
                     _VERIFY_HEAD_SHARD
                     and not _HEAD_SHARD
                     and logits_metadata.forward_mode.is_target_verify()
                 ):
-                    values, ids = self.head_shard_peer.topk_canon(
-                        pruned_states.contiguous(), lm_head.weight, head_shard_k
+                    buf = logits_metadata.next_token_logits_buffer
+                    if buf is not None and not (
+                        buf.dtype == torch.float32
+                        and buf.shape == (pruned_states.shape[0], lm_head.weight.shape[0])
+                        and buf.is_contiguous()
+                    ):
+                        buf = None
+                    values, ids, vhs_full_logits = self.head_shard_peer.topk_canon(
+                        pruned_states.contiguous(), lm_head.weight, head_shard_k, logits_out=buf
                     )
                 elif self.head_shard_peer is not None:
                     values, ids = self.head_shard_peer.topk(
@@ -800,6 +818,7 @@ class LogitsProcessor(nn.Module):
                 return LogitsProcessorOutput(
                     next_token_logits=values,
                     next_token_topk_ids=ids,
+                    vhs_full_logits=vhs_full_logits,
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,

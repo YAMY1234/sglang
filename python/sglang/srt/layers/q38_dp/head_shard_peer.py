@@ -341,8 +341,9 @@ def _lam_argmax_kernel(
 @triton.jit
 def _lam_cand_kernel(
     cv_ptr, ci_ptr, rows, base, stride, vc_off, id_base, out_val, out_idx,
+    fl_off, ep_ptr, need_ptr,
     ME: tl.constexpr, G: tl.constexpr, K: tl.constexpr, KP: tl.constexpr, GKP: tl.constexpr, NP: tl.constexpr,
-    NCH: tl.constexpr,
+    NCH: tl.constexpr, FLAG: tl.constexpr,
 ):
     """SGLANG_Q38_VERIFY_HEAD_SHARD: gathered row j's local top-K (cv in the shard logits' dtype, shard-local ids ci,
     from logits_topk) goes packed (global id << 32 | fp32 bits) to owner j // rows at slots [ME, j % rows, 0:K]; each
@@ -351,6 +352,15 @@ def _lam_cand_kernel(
     pid = tl.program_id(0)
     base = tl.cast(base, tl.int64)
     stride = tl.cast(stride, tl.int64)
+    if FLAG:
+        if pid == 0:
+            # this call's epoch e; every member's slot [ME] gets (e << 1 | this rank needs full logits)
+            e = tl.load(ep_ptr) + 1
+            tl.debug_barrier()
+            fw = (e << 1) | (tl.load(need_ptr) & 1)
+            for d in tl.static_range(G):
+                tl.store((base + d * stride + fl_off).to(tl.pointer_type(tl.int64)) + ME, fw)
+            tl.store(ep_ptr, e)
     kk = tl.arange(0, KP)
     km = kk < K
     for j in range(pid, G * rows, NP):
@@ -386,6 +396,66 @@ def _lam_cand_kernel(
         # the ranking may re-read slots in another thread layout: all reads finish before any reset
         tl.debug_barrier()
         tl.store(own + o, tl.full((GKP,), -1, tl.int64), mask=qm)
+
+
+@triton.jit
+def _lam_vlg_kernel(
+    lg_ptr, out_ptr, rows, S, V, base, stride, lg_off, fl_off, ep_ptr,
+    ME: tl.constexpr, G: tl.constexpr, CW: tl.constexpr, NP: tl.constexpr,
+):
+    """SGLANG_Q38_VERIFY_HEAD_SHARD fallback: owners whose batch needs the full verify logits (flag bit set in
+    _lam_cand_kernel) get every gathered row's [S] slice at [j % rows, ME*S:(ME+1)*S] of their [rows, V] region,
+    widened to fp32 into out (bitwise the unsharded BF16 GEMM, cast); with no flag set the kernel only reads G flags."""
+    pid = tl.program_id(0)
+    base = tl.cast(base, tl.int64)
+    stride = tl.cast(stride, tl.int64)
+    e = tl.load(ep_ptr)
+    # 128 lanes on 128 threads (num_warps=4): one copy per thread, so the poll exits only once every lane is current
+    lane = tl.arange(0, 128)
+    fa = base + ME * stride + fl_off
+    sl = (lane % G).to(tl.int64)
+    w = _ld_sys(fa + sl * 8)
+    pend = tl.sum(((w >> 1) != e).to(tl.int32), axis=0)
+    while pend > 0:
+        w = _ld_sys(fa + sl * 8)
+        pend = tl.sum(((w >> 1) != e).to(tl.int32), axis=0)
+    bits = tl.sum(tl.where(lane < G, (w & 1) << lane, 0), axis=0)
+    if bits != 0:
+        col = tl.arange(0, CW)
+        neg = tl.full((CW,), _NEG0, tl.int16)
+        ns = tl.cdiv(S, CW)
+        for t in range(pid, G * rows * ns, NP):
+            j = t // ns
+            ow = j // rows
+            if ((bits >> ow) & 1) != 0:
+                cols = (t % ns) * CW + col
+                m = cols < S
+                v = tl.load(lg_ptr + j.to(tl.int64) * S + cols, mask=m, other=0.0).to(tl.int16, bitcast=True)
+                v = tl.where(v == neg, tl.zeros_like(v), v)
+                dst = (base + ow.to(tl.int64) * stride + lg_off).to(tl.pointer_type(tl.int16))
+                tl.store(dst + (j % rows).to(tl.int64) * V + ME * S + cols, v, mask=m)
+        if ((bits >> ME) & 1) != 0:
+            own_a = base + ME * stride + lg_off
+            own = own_a.to(tl.pointer_type(tl.int64))
+            V4 = V // 4
+            colw = tl.arange(0, CW // 4)
+            neg4 = tl.full((CW // 4,), _NEG4, tl.int64)
+            nv = tl.cdiv(V4, CW // 4)
+            for t in range(pid, rows * nv, NP):
+                r = t // nv
+                cw = (t % nv) * (CW // 4) + colw
+                m = cw < V4
+                o = r.to(tl.int64) * V4 + tl.where(m, cw, 0)
+                w4 = _ld_sys(own_a + o * 8)
+                bad = tl.sum((m & _has_neg0(w4)).to(tl.int32), axis=0)
+                while bad > 0:
+                    w4 = _ld_sys(own_a + o * 8)
+                    bad = tl.sum((m & _has_neg0(w4)).to(tl.int32), axis=0)
+                for q in tl.static_range(4):
+                    h = ((w4 >> (16 * q)) & 0xFFFF).to(tl.int32) << 16
+                    tl.store(out_ptr + o * 4 + q, h.to(tl.float32, bitcast=True), mask=m)
+                tl.debug_barrier()
+                tl.store(own + o, neg4, mask=m)
 
 
 @triton.jit
@@ -435,7 +505,8 @@ class PeerHeadShard:
     """Symmetric MNNVL buffers for one group. Collective: construct on every rank of the
     group in the same order, outside CUDA-graph capture."""
 
-    def __init__(self, cpu_group, rank: int, world: int, max_rows: int, dim: int, max_k: int, device, vocab: int = 0):
+    def __init__(self, cpu_group, rank: int, world: int, max_rows: int, dim: int, max_k: int, device, vocab: int = 0,
+                 verify_vocab: int = 0):
         from flashinfer.comm.mnnvl import SymmDeviceMemory
 
         from sglang.srt.layers.moe.token_dispatcher.flashinfer_utils import (
@@ -456,7 +527,11 @@ class PeerHeadShard:
         lam_cand = world * max_rows * LAM_MAXNCH * 8
         # verify top-K candidates (SGLANG_Q38_VERIFY_HEAD_SHARD): their own slots, apart from the draft's
         self.lam_vc_off = self.lam_cand_off + (lam_cand + 1023) // 1024 * 1024
-        self.lam_lg_off = self.lam_vc_off + (lam_cand + 1023) // 1024 * 1024
+        # verify fallback: G epoch-tagged flags, then [max_rows, V] BF16 full-logits rows (only with verify_vocab)
+        self.lam_fl_off = self.lam_vc_off + (lam_cand + 1023) // 1024 * 1024
+        self.verify_vocab = verify_vocab
+        self.lam_vlg_off = self.lam_fl_off + 1024
+        self.lam_lg_off = self.lam_vlg_off + (max_rows * verify_vocab * 2 + 1023) // 1024 * 1024
         self.vocab = vocab
         self.lg_rows = LAM_LG_ROWS if vocab else 0
         size = self.lam_lg_off + self.lg_rows * vocab * 2
@@ -477,6 +552,10 @@ class PeerHeadShard:
         self.own(self.lam_hid_off, world * max_rows * dim, torch.int16).fill_(NEG0)
         self.own(self.lam_cand_off, world * max_rows * LAM_MAXNCH, torch.int64).fill_(-1)
         self.own(self.lam_vc_off, world * max_rows * LAM_MAXNCH, torch.int64).fill_(-1)
+        self.own(self.lam_vlg_off, max_rows * verify_vocab, torch.int16).fill_(NEG0)
+        self.vep = torch.zeros(1, dtype=torch.int64, device=device)
+        self.vneed = torch.zeros(1, dtype=torch.int64, device=device)
+        self._vneed_host = False
         self.own(self.lam_lg_off, self.lg_rows * vocab, torch.int16).fill_(NEG0)
         self.stage = torch.empty((world * max_rows, dim), dtype=torch.bfloat16, device=device)
         torch.cuda.synchronize()
@@ -561,9 +640,17 @@ class PeerHeadShard:
         v, pos = torch.topk(cand_val, k, dim=-1)
         return v, cand_id.gather(1, pos).to(torch.int64)
 
-    def topk_canon(self, hidden: torch.Tensor, weight: torch.Tensor, k: int):
+    def set_need_logits(self, need: bool) -> None:
+        """Host, before the verify forward: whether this rank's batch needs the full logits (topk_canon's fallback)."""
+        if need != self._vneed_host:
+            self.vneed.fill_(int(need))
+            self._vneed_host = need
+
+    def topk_canon(self, hidden: torch.Tensor, weight: torch.Tensor, k: int, logits_out=None):
         """SGLANG_Q38_VERIFY_HEAD_SHARD: logits_topk(hidden @ weight.T, k) for this rank's rows (fp32 values, int64
-        ids; same ids and value bits as on the unsharded BF16 logits), each rank reading 1/G of the head."""
+        ids; same ids and value bits as on the unsharded BF16 logits), each rank reading 1/G of the head. With
+        verify_vocab set, also the fp32 [rows, V] logits in logits_out, written only on calls where this rank set
+        set_need_logits(True) (else left as they were); returns (values, ids, logits_out)."""
         G, me = self.world, self.rank
         rows = hidden.shape[0]
         assert rows <= self.max_rows and k <= LAM_MAXNCH and hidden.is_contiguous()
@@ -575,11 +662,26 @@ class PeerHeadShard:
         np_ = min(LAM_NP, _sms())
         # no more threads than slots: a replicated layout lets a warp leave the poll on another warp's copy
         gkp = max(triton.next_power_of_2(G * k), 32)
+        fb = self.verify_vocab > 0
         _lam_cand_kernel[(np_,)](
             cv, ci, rows, self.base, self.stride, self.lam_vc_off, me * shard, out_val, out_idx,
-            ME=me, G=G, K=k, KP=triton.next_power_of_2(k), GKP=gkp, NP=np_, NCH=LAM_MAXNCH, num_warps=max(1, min(4, gkp // 32)),
+            self.lam_fl_off, self.vep, self.vneed,
+            ME=me, G=G, K=k, KP=triton.next_power_of_2(k), GKP=gkp, NP=np_, NCH=LAM_MAXNCH, FLAG=fb,
+            num_warps=max(1, min(4, gkp // 32)),
         )
-        return out_val, out_idx
+        if not fb:
+            return out_val, out_idx, None
+        V = weight.shape[0]
+        assert V == self.verify_vocab and V % 4 == 0
+        if logits_out is None:
+            logits_out = torch.empty((rows, V), dtype=torch.float32, device=hidden.device)
+        assert logits_out.dtype == torch.float32 and logits_out.shape == (rows, V) and logits_out.is_contiguous()
+        np2 = min(LAM_LG_NP or _sms(), _sms())
+        _lam_vlg_kernel[(np2,)](
+            lg, logits_out, rows, shard, V, self.base, self.stride, self.lam_vlg_off, self.lam_fl_off, self.vep,
+            ME=me, G=G, CW=LAM_LG_CW, NP=np2, num_warps=4,
+        )
+        return out_val, out_idx, logits_out
 
     def _lam_gemm(self, hidden: torch.Tensor, weight: torch.Tensor, rows: int, shard: int) -> torch.Tensor:
         """Lamport row exchange, then this rank's vocab slice for all G*rows gathered rows: [G*rows, shard]."""
