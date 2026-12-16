@@ -97,8 +97,8 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
-    # DENSE4 R107: the ring cap (compiled kernels key on it) and the in_proj table (_ring107() below)
-    "SGLANG_Q38_MID_ROWS_RING107": [(f"{_MR}.mid_rows_mm", "_SMEM_CAP",
+    # DENSE4 R107: the KS = 1 / <= 64-row ring cap (compiled kernels key on the ring it gives) and the in_proj table
+    "SGLANG_Q38_MID_ROWS_RING107": [(f"{_MR}.mid_rows_mm", "RING107_CAP",
                                      lambda v: (334848 if v == "1" else 232448) - 1024)],
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],

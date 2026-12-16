@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TensorRT-LLM's mid-rows bf16 GEMM (vendored from the qwen4_exp modeling_v2 ops) at TRT's DEP8 dispatch plans,
 for the 17..256-row decode GEMMs whose weight streams before griddepcontrol.wait. SGLANG_Q38_MID_ROWS_GEMM=1."""
+import dataclasses
 import os
 
 import torch
@@ -22,13 +23,14 @@ if os.environ.get("SGLANG_Q38_MID_ROWS_OUT_KS8", "0") == "1":
 # The post-wait stream is bound by ring bytes in flight, not by the MMAs (dres/A2-README.md).
 if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_DEEP", "0") == "1":
     _INPROJ = ((32, "op", Plan(1, 4, 11, 2, 16)), (64, "op", Plan(1, 4, 9, 2, 16))) + _INPROJ[1:]
-# SGLANG_Q38_MID_ROWS_RING107=1 (DENSE4 R107): mid_rows_mm sizes rings to sm_107's 327 KB instead of B200's 227 KB, and
-# the in_proj plans up to 96 rows ask for 16 stages (they get what fits: 13 at MMA rows 64, 11 at 96); same k order.
+# SGLANG_Q38_MID_ROWS_RING107=1 (DENSE4 R107): KS = 1 rings at MMA rows <= 64 may use sm_107's 327 KB (mid_rows_mm
+# RING107_CAP), and the in_proj plans up to 64 rows ask for 16 stages (they get what fits: 16 at MMA rows 32, 13 at
+# 64); same k order, bitwise. Chain bench (DENSE4.md §2): GDN -0.61 / -0.73 us/layer at 64 / 48 rows, ~0 at 96.
 RING107 = os.environ.get("SGLANG_Q38_MID_ROWS_RING107", "0") == "1"
 
 
 def ring107_inproj(table):
-    return tuple((hi, rule, Plan(p.ks, p.kpb, 16, p.l2, p.epi) if hi <= 96 and p.ks == 1 else p) for hi, rule, p in table)
+    return tuple((hi, rule, dataclasses.replace(p, stages=16) if hi <= 64 and p.ks == 1 else p) for hi, rule, p in table)
 
 
 if RING107:
