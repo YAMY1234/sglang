@@ -411,9 +411,10 @@ def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=N
     from sglang.srt.layers.q38_dp import hc_tm64 as tm64
 
     # TRT-LLM's 64-row M tile at 5..64 rows (SGLANG_Q38_HC_TM64), bitwise the 128-row kernels.
-    t64 = tm64.takes(rows) and not _tc_tiles
+    t64x2 = tm64.takes_x2(rows) and not _tc_tiles
+    t64 = (tm64.takes(rows) or t64x2) and not _tc_tiles
     if t64:
-        low, gate = tm64.tc_first(x, w_cat, lowrank, hc_count, inject_logit=True)
+        low, gate = tm64.tc_first(x, w_cat, lowrank, hc_count, inject_logit=True, x2=t64x2)
     else:
         low, gate = tc_first(x, w_cat, lowrank, hc_count, inject_logit=True, tile=_tc_tiles or None)
     if w_up is not None and _UP_GATE_MEAN_TRT:
