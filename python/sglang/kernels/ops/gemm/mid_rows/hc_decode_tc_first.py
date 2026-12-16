@@ -337,8 +337,10 @@ class HcDecodeTcFirstKernel:
         # rank); CTA j waits on one mbarrier for all KS slices and sums them from its own shared memory
         # in K-rank order, the order the pull form uses: outputs bitwise the pull form's. Replaces the
         # cluster barrier + remote loads + exit barrier with one early cluster sync and one late one.
+        # HC3 (L49R): push with the deferred-rstd form: CTA j forms the rstd of its R rows x C streams from `ss`
+        # while the MMAs run, and scales each stream's slice sum by it in the pull form's order (bitwise the pull
+        # ss form at the same K split).
         self.push = bool(push)
-        assert not (self.push and ss is not None), "push: the plain form"
         self.inject_logit = inject_logit  # L49: write the injection as its logit z
         assert tm in (64, 128)
         self.tm = tm
@@ -394,7 +396,7 @@ class HcDecodeTcFirstKernel:
             # 16-byte rows (bulk copies; conflict-free 16-byte row stores) and a receive buffer as large.
             assert self.tm % self.ks == 0
             self.p_stride = self.bn + 4
-            p_bytes = 2 * self.tm * self.p_stride * 4 + 256
+            p_bytes = 2 * self.tm * self.p_stride * 4 + 256 + (1024 if self.ss is not None else 0)
         self.num_ab_stage = max(2, min(self.k_tiles, (smem_capacity - 2048 - p_bytes) // ab_bytes))
         self.n_pre = min(self.num_ab_stage, self.k_tiles)
         self.a_smem_layout_staged = utils.sm100.make_smem_layout_a(
@@ -728,7 +730,28 @@ class HcDecodeTcFirstKernel:
             tTR_rAcc = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-            if cutlass.const_expr(self.ss is not None):
+            if cutlass.const_expr(self.ss is not None and self.push):
+                # HC3 push ss: this CTA reduces rows [kr R, (kr + 1) R) of the tile; thread p < R C forms
+                # rstd[row kr R + p // C, stream p % C] in the pull form's order and keeps it in shared memory.
+                cute.arch.griddepcontrol_wait()
+                units, _, eps, hidden_hex = self.ss
+                r_rows: cutlass.Constexpr = self.tm // self.ks
+                rr = tidx // self.hc
+                sidx = tidx - rr * self.hc
+                arow = mt * self.tm + kr * r_rows + rr
+                rv = cutlass.Float32(0.0)
+                if (arow < m) & (tidx < r_rows * self.hc):
+                    sb = ss_base + (cutlass.Int64(arow) * self.hc + cutlass.Int64(sidx)) * (units * 4)
+                    tot = cutlass.Float32(0.0)
+                    for t4 in cutlass.range_constexpr(units // 4):
+                        v4 = _ldg_v4f(sb + t4 * 16)
+                        tot = _add_rn(tot, _add_rn(_add_rn(v4[0], v4[1]), _add_rn(v4[2], v4[3])))
+                    rv = _rstd(tot, cutlass.Float32(eps), hidden_hex)
+                    if nt == 0:
+                        _stg_f32(rstd_base + (cutlass.Int64(arow) * self.hc + cutlass.Int64(sidx)) * 4, rv)
+                if tidx < r_rows * self.hc:
+                    _sts_f32(r_base + tidx * 4, rv)
+            if cutlass.const_expr(self.ss is not None and not self.push):
                 # Deferred rstd: this CTA's K slice lies in one stream; its epilogue threads
                 # form that stream's rstd of the tile's rows from the producer's partial sums
                 # of squares (read after the grid-dependency wait: the producer wrote them),
@@ -781,7 +804,7 @@ class HcDecodeTcFirstKernel:
             tmem.free(tmem_ptr)
 
         if cutlass.const_expr(self.push):
-            self._push_reduce(tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, cutlass.Int32(sP.iterator.toint()), st)
+            self._push_reduce(tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, cutlass.Int32(sP.iterator.toint()), st, r_base)
         else:
             # Release / acquire at cluster scope, every thread of every CTA: after it, each
             # CTA reads all `KS` partials of its column tile out of its peers' shared memory.
@@ -877,7 +900,7 @@ class HcDecodeTcFirstKernel:
                     _stamp(st + 12 * 16)
 
     @cute.jit
-    def _push_reduce(self, tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, pb, st):
+    def _push_reduce(self, tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, pb, st, r_base):
         R: cutlass.Constexpr = self.tm // self.ks
         row_b: cutlass.Constexpr = self.p_stride * 4
         chunk: cutlass.Constexpr = R * self.p_stride * 4
@@ -894,6 +917,9 @@ class HcDecodeTcFirstKernel:
         # Phase 2 arrive: every slice this CTA receives has landed. The wait at exit then also covers the
         # bulk copies that read this CTA's partial (each lands in a peer that arrived after it).
         cute.arch.cluster_arrive_relaxed()
+        if cutlass.const_expr(self.ss is not None):
+            # The epilogue threads' rstd stores are visible to every thread of the CTA.
+            cute.arch.barrier(barrier_id=3, number_of_threads=self.threads_per_cta)
         if cutlass.const_expr(self.stamp):
             if tidx == 0:
                 _stamp(st + 10 * 16)
@@ -910,8 +936,21 @@ class HcDecodeTcFirstKernel:
                 off = rcv + rr * row_b + col * 4
                 vals = [_lds_f32(off + j * chunk) for j in range(self.ks)]
                 acc = vals[0]
-                for j in cutlass.range_constexpr(1, self.ks):
-                    acc = acc + vals[j]
+                if cutlass.const_expr(self.ss is None):
+                    for j in cutlass.range_constexpr(1, self.ks):
+                        acc = acc + vals[j]
+                else:
+                    # The pull ss form's order: a stream's slices in slice order, times its rstd, streams in order.
+                    qs: cutlass.Constexpr = self.ks // self.hc
+                    for s in cutlass.range_constexpr(self.hc):
+                        part = vals[s * qs]
+                        for j in cutlass.range_constexpr(1, qs):
+                            part = _add_rn(part, vals[s * qs + j])
+                        term = _mul_rn(part, _lds_f32(r_base + (rr * self.hc + s) * 4))
+                        if cutlass.const_expr(s == 0):
+                            acc = term
+                        else:
+                            acc = _add_rn(acc, term)
                 z = acc * inv_hc
                 sg = cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-z))
                 if n < self.rank:
@@ -1877,6 +1916,55 @@ def hc_first_ss(y, ss, first, rank, hc_count, eps, plan, compile_only=False, inj
     ptrs = (y.data_ptr(), first.data_ptr(), low, inject.data_ptr(), ss.data_ptr(), rstd.data_ptr())
     key = (int(ss.shape[2]), hidden, float(eps))
     fn = _launcher_ss(kind, bn, ks, hc_count, rank, k, tm, key, ptrs, inject_logit)
+    if not compile_only and rows > 0:
+        fn(rows, *ptrs)
+    return low, inject, rstd
+
+
+def ss_push_plan(rows: int) -> tuple:
+    """HC3 (L49R): `(bn, ks, kmul)` of the push plan the plain form serves at `rows` (HCK3 / HCF, 64-row M tiles):
+    `_TILE64` to 64 rows, `_TILE64X2` with 128-wide k-tiles at 65..128, MIDW_T64's 48x8 / 80x8 above."""
+    if rows <= TILE64_MAX_ROWS:
+        return (*_TILE64, 4)
+    if rows <= 128:
+        return (*_TILE64X2, 8)
+    return (48 if rows <= 192 else 80, 8, 4)
+
+
+def _launcher_ss_push(bn, ks, kmul, hc, rank, k, ss, ptrs, inject_logit=False):
+    key = ("push", bn, ks, kmul, hc, rank, k, ss, inject_logit)
+    fn = _COMPILED_SS.get(key)
+    if fn is None:
+        kern = HcDecodeTcFirstKernel(bn, ks, hc, rank, rank + hc, k, True, tm=64, ss=ss, inject_logit=inject_logit,
+                                     push=True, kmul=kmul)
+        gmem = cute.AddressSpace.gmem
+        cptrs = [
+            make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, ptrs[1], gmem, assumed_align=16),
+            from_dlpack(ptrs[2], assumed_align=16).mark_layout_dynamic(leading_dim=1),
+            make_ptr(cutlass.BFloat16, ptrs[3], gmem, assumed_align=2),
+            make_ptr(cutlass.Float32, ptrs[4], gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, ptrs[5], gmem, assumed_align=16),
+        ]
+        fn = cute.compile(kern, MAX_ROWS, *cptrs,
+                          stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                          options="--opt-level 2 --enable-tvm-ffi")
+        _COMPILED_SS[key] = fn
+    return fn
+
+
+def hc_first_ss_push(y, ss, first, rank, hc_count, eps, inject_logit=False, compile_only=False):
+    """`hc_first_ss` on the push plans (`ss_push_plan`): same contract and outputs; bitwise `hc_first_ss` where the
+    K split matches (`_TILE64`, to 64 rows)."""
+    rows, k = y.shape
+    bn, ks, kmul = ss_push_plan(rows)
+    hidden = k // hc_count
+    dev, dt = y.device, y.dtype
+    low = torch.empty((rows, rank), dtype=dt, device=dev)
+    inject = torch.empty((rows, hc_count), dtype=dt, device=dev)
+    rstd = torch.empty((-(-rows // 128) * 128, hc_count), dtype=torch.float32, device=dev)
+    ptrs = (y.data_ptr(), first.data_ptr(), low, inject.data_ptr(), ss.data_ptr(), rstd.data_ptr())
+    fn = _launcher_ss_push(bn, ks, kmul, hc_count, rank, k, (int(ss.shape[2]), hidden, float(eps)), ptrs, inject_logit)
     if not compile_only and rows > 0:
         fn(rows, *ptrs)
     return low, inject, rstd
