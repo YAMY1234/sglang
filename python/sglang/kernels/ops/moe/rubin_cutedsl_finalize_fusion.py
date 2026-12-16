@@ -187,6 +187,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         b_rows_shuffled_blk32: bool = False,
         row_local_sync: bool = False,
+        tile256_meta: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -204,6 +205,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # wait_group.read(0) already orders the next tile's write of that row; the 4-warp barrier is dropped.
         self.row_local_sync = row_local_sync
         assert not (row_local_sync and use_fused_finalize)
+        # tile256_meta: 128-row tiles over moe_sort(tile_tokens_dim=256) metadata. Tile v reads unit v // 2's
+        # expert and row limit and is skipped when it starts at or past that limit (the empty half of a unit).
+        self.tile256_meta = tile256_meta
+        assert not tile256_meta or (mma_tiler[0] == 128 and not raster_along_m)
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
         self.b_rows_shuffled_blk32 = b_rows_shuffled_blk32
@@ -1154,6 +1159,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             )
 
             num_valid_tiles = num_non_exiting_tiles[0]
+            if cutlass.const_expr(self.tile256_meta):
+                num_valid_tiles = num_valid_tiles * 2
 
             if cutlass.const_expr(self.raster_along_m):
                 while work_tile.is_valid_tile:
@@ -1192,22 +1199,29 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     tile_idx = mma_tile_coord_m
 
                     if tile_idx < num_valid_tiles:
-                        expert_idx = tile_idx_to_group_idx[tile_idx]
-                        mn_limit = tile_idx_to_mn_limit[tile_idx]
-                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
-                        with cute.arch.elect_one():
-                            sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
-                            sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
-                            sInfo[(2, tile_info_producer_state.index)] = expert_idx
-                            sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
-                                work_tile.is_valid_tile
-                            )
-                            sInfo[(4, tile_info_producer_state.index)] = mn_limit
-                        cute.arch.fence_proxy("async.shared", space="cta")
+                        meta_idx = tile_idx
+                        if cutlass.const_expr(self.tile256_meta):
+                            meta_idx = tile_idx // 2
+                        expert_idx = tile_idx_to_group_idx[meta_idx]
+                        mn_limit = tile_idx_to_mn_limit[meta_idx]
+                        if cutlass.const_expr(self.tile256_meta):
+                            if tile_idx * 128 >= mn_limit:
+                                expert_idx = cutlass.Int32(-1)
+                        if expert_idx >= 0:
+                            tile_info_pipeline.producer_acquire(tile_info_producer_state)
+                            with cute.arch.elect_one():
+                                sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
+                                sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
+                                sInfo[(2, tile_info_producer_state.index)] = expert_idx
+                                sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
+                                    work_tile.is_valid_tile
+                                )
+                                sInfo[(4, tile_info_producer_state.index)] = mn_limit
+                            cute.arch.fence_proxy("async.shared", space="cta")
 
-                        self.sched_sync_barrier.arrive_and_wait()
-                        tile_info_pipeline.producer_commit(tile_info_producer_state)
-                        tile_info_producer_state.advance()
+                            self.sched_sync_barrier.arrive_and_wait()
+                            tile_info_pipeline.producer_commit(tile_info_producer_state)
+                            tile_info_producer_state.advance()
                     else:
                         is_continue = cutlass.Boolean(0)
 
