@@ -40,6 +40,8 @@ class TransferKVChunk:
     send_record: Optional[object] = None
     # Retries must not overwrite a freed slot or forget an earlier aux failure.
     destination_results: dict[str, bool] = dataclasses.field(default_factory=dict)
+    # Held sends merged into this one (Mooncake direct store), in order.
+    parts: Optional[List["TransferKVChunk"]] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

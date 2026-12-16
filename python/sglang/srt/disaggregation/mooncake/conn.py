@@ -2434,12 +2434,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
         info: KVArgsRegisterInfo,
     ) -> Optional[int]:
-        """Direct store: copy this chunk's head slice of every staging slot
-        straight into decode's KV pages through the fabric mapping (the bytes
-        staging gather + decode scatter would land). Returns None when direct
-        store does not apply (the caller takes the existing path), else 0 / -1.
+        """Direct store: queue this chunk's head slice of every staging slot for
+        a copy straight into decode's KV pages through the fabric mapping (the
+        bytes staging gather + decode scatter would land); the worker's
+        ``_flush_direct_store`` copies all queued sends with one launch. Returns
+        None when direct store does not apply (the caller takes the existing
+        path), else 0.
         """
-        from sglang.srt.disaggregation.common.direct_store import build_page_plan
+        from sglang.srt.disaggregation.common.direct_store import (
+            build_segment_plan,
+            localize_segments,
+        )
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
             resolve_total_kv_heads,
@@ -2480,7 +2485,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
             self.attn_tp_size, dst_tp, local_tp_rank, info.dst_tp_rank, total_kv_heads
         )
-        plan = build_page_plan(
+        plan = build_segment_plan(
             src_ptrs=[t.data_ptr() for t in src_bufs],
             src_item_lens=[
                 page_size * t.stride(0) * t.element_size() for t in src_bufs
@@ -2502,23 +2507,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "[direct-store] KV slot layout not page-plannable; existing path used"
             )
             return None
-        timed = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get() > 0
-        t0 = time.perf_counter() if timed else 0.0
-        try:
-            ok = writer.store(pool, plan)
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[direct-store] copy to {mooncake_session_id} failed: {e}")
-            return -1
-        if not ok:
+        local_segs = localize_segments(plan, pool.translator)
+        if local_segs is None:
             logger.warning_once(
                 "[direct-store] a page is outside the mapped pool or misaligned; "
                 "existing path used"
             )
             return None
+        writer.add(plan, local_segs)
+        return 0
+
+    def _flush_direct_store(self, room: int) -> bool:
+        """Copy the sends this worker queued with ``send_kvcache_direct``: one
+        launch, one wait. A failed room drops them, since decode may free its
+        pages once told. False when the copy failed."""
+        writer = self._direct_store_writer
+        if writer is None or not writer.has_pending():
+            return True
+        if self.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
+            writer.drop_pending()
+            return True
+        timed = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get() > 0
+        t0 = time.perf_counter() if timed else 0.0
+        try:
+            nbytes = writer.flush()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[direct-store] copy of room {room} failed: {e}")
+            return False
         if timed:
             _xfer_tls_add("direct_s", time.perf_counter() - t0)
-            _xfer_tls_add("bytes", plan.total_bytes())
-        return 0
+            _xfer_tls_add("bytes", nbytes)
+        return True
 
     def send_state_direct(
         self,
@@ -3889,6 +3908,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                if kv_chunk.parts is not None:
+                    self._join_held_parts(kv_chunk)
                 if stats is not None:
                     t_ready = time.perf_counter()
                     stats.wait_fwd += t_ready - t_got
@@ -4258,7 +4279,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
-                                status = KVPoll.Success if all(polls) else KVPoll.Failed
+                                # Decode reads the pages once told: land them first.
+                                stored = self._flush_direct_store(kv_chunk.room)
+                                if not stored:
+                                    self._poison_unsettled_send(kv_chunk.room)
+                                status = (
+                                    KVPoll.Success
+                                    if stored and all(polls)
+                                    else KVPoll.Failed
+                                )
                                 if detail:
                                     t_ph = time.perf_counter()
                                 self.conclude_transfer(
@@ -4268,6 +4297,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     failure_reason=(
                                         None
                                         if status == KVPoll.Success
+                                        else f"Failed to send kv of {req.room} (direct store)"
+                                        if not stored
                                         else f"Failed to send aux data of {req.room}"
                                     ),
                                 )
@@ -4287,6 +4318,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND_SESSION,
                             start_ts,
                         )
+
+                if not self._flush_direct_store(kv_chunk.room):
+                    self._poison_unsettled_send(kv_chunk.room)
+                    self.conclude_failure(
+                        bootstrap_room=kv_chunk.room,
+                        failure_reason=f"Failed to send kv chunk of {kv_chunk.room} (direct store)",
+                    )
 
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
@@ -4312,7 +4350,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
                 self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
-                self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
+                for _ in kv_chunk.parts or (kv_chunk,):
+                    self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
                     # the pages are idle -> release the held ack.
@@ -5041,8 +5080,58 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
-            for kv_chunk in held:
+            for kv_chunk in self._merge_held(held):
                 self._queue_transfer_chunk(kv_chunk)
+
+    def _merge_held(self, held: List[TransferKVChunk]) -> List[TransferKVChunk]:
+        """Under direct store, a room's held sends become one send, so the
+        worker copies them with one launch. Only consecutive sends merge; the
+        worker joins their page lists after their events (_join_held_parts)."""
+        if (
+            len(held) < 2
+            or self._direct_store_writer is None
+            or self.enable_staging
+            or self._dcp_pack_max_tokens is not None
+            or any(c.is_last_chunk for c in held[:-1])
+            or any(c.send_record is not held[0].send_record for c in held)
+            or any(
+                a.index_slice.stop != b.index_slice.start or a.index_slice.step
+                for a, b in zip(held, held[1:])
+            )
+        ):
+            return held
+        last = held[-1]
+        return [
+            TransferKVChunk(
+                room=last.room,
+                prefill_kv_indices=None,
+                index_slice=slice(held[0].index_slice.start, last.index_slice.stop),
+                is_last_chunk=last.is_last_chunk,
+                prefill_aux_index=last.prefill_aux_index,
+                state_indices=last.state_indices,
+                trace_ctx=last.trace_ctx,
+                send_record=last.send_record,
+                parts=held,
+            )
+        ]
+
+    def _join_held_parts(self, kv_chunk: TransferKVChunk) -> None:
+        """Wait each merged send's events as the worker does for one send, then
+        concatenate their page lists."""
+        alive = (
+            kv_chunk.room in self.request_status
+            and self.check_status(kv_chunk.room) != KVPoll.Failed
+        )
+        indices = []
+        for part in kv_chunk.parts:
+            if part.wait_event is not None and alive:
+                part.wait_event.synchronize()
+            if part.indices_event is not None:
+                part.indices_event.synchronize()
+            part.wait_event = part.indices_event = None
+            idx = part.prefill_kv_indices
+            indices.append(idx.numpy() if isinstance(idx, torch.Tensor) else idx)
+        kv_chunk.prefill_kv_indices = np.concatenate(indices)
 
     def get_session_id(self):
         return self.transport.session_id
