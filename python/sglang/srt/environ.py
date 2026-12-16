@@ -1359,6 +1359,8 @@ class Envs:
     # Re-enable PDL for FlashInfer trtllm-gen MoE ops on SM107, where FlashInfer
     # forces it off: off | all | comma list of fp4, fp8_block, fp8_tensor, bf16, mxint4.
     SGLANG_TRTLLM_MOE_SM107_PDL = EnvStr("all")
+    # Also open that gate when the MoE runs whole per rank (DP attention + EP: attn TP 1, MoE TP 1, e.g. DEP4).
+    SGLANG_TRTLLM_MOE_SM107_PDL_DEP = EnvBool(False)
     # Qwen3.8 NVFP4 decode MoE (512 experts, top-10, TP1): one kernel computes the routing,
     # the trtllm-gen routing metadata and the activation quant; FlashInfer's routing kernel is skipped.
     SGLANG_ENABLE_Q38_FUSED_ROUTING = EnvBool(False)
