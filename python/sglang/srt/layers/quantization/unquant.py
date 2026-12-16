@@ -445,6 +445,12 @@ def _bf16_splitk_gemm_out(
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        peers = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
+        if peers is not None:
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
+
+            run_splitk_dense_pub(x_2d, weight.T, out, True, tactic, peers)
+            return out
         _run_splitk_dense(
             x_2d,
             weight.T,
@@ -454,6 +460,28 @@ def _bf16_splitk_gemm_out(
             tactic,
         )
     return out
+
+
+_TEP_PUB_READY: set = set()
+
+
+def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
+    """AR1 PUB1 (SGLANG_Q38_TEP_PUB, per call): the peer TP-sum slot views when this captured split-K GEMM is armed
+    to publish (tep_tp_sum.arm_publish); eager calls with the key on compile the publish variant."""
+    if bias is not None or key[1] != 2560 or key[0] > 16 or os.environ.get("SGLANG_Q38_TEP_PUB", "0") != "1":
+        return None
+    if not torch.cuda.is_current_stream_capturing():
+        if key not in _TEP_PUB_READY:
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
+
+            compile_pub(x_2d, weight.T, out, True, tactic)
+            _TEP_PUB_READY.add(key)
+        return None
+    if key not in _TEP_PUB_READY:
+        return None
+    from sglang.srt.distributed.device_communicators import tep_tp_sum
+
+    return tep_tp_sum.take_publish(out)
 
 
 def _bf16_splitk_gemm(

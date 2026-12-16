@@ -14,20 +14,69 @@ import torch
 # SGLANG_Q38_TEP_WIDE_ROWS above 16 widens to the kernel's TP_SUM_MAX_ROWS (32, the slot size build_tp_sum allocates).
 _MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 32)
 _WIDE_LOGGED: set = set()
-_STATE = {"op": None, "calls": 0}
+_PUB_LOGGED: set = set()
+_STATE = {"op": None, "calls": 0, "arm": None, "pending": None}
 
 
-def all_reduce(group, x):
-    """The summed tensor, or None when the stock all-reduce should run."""
+def pub_on() -> bool:
+    """AR1 PUB1 (SGLANG_Q38_TEP_PUB, read per call: q38_ab key): the split-K GEMM before a TP sum publishes its
+    output to the peers' slot and the TP sum runs reduce-only. Off = the served path."""
+    return os.environ.get("SGLANG_Q38_TEP_PUB", "0") == "1"
+
+
+def arm_publish(group) -> bool:
+    """RowParallelLinear, before a GEMM whose output `group` TP-sums next: let that GEMM publish."""
+    if _STATE["op"] is None or _STATE["op"].fn_pub is None or not torch.cuda.is_current_stream_capturing():
+        return False
+    _STATE["arm"] = group
+    return True
+
+
+def disarm() -> None:
+    _STATE["arm"] = None
+
+
+def take_publish(out):
+    """The split-K GEMM runner: the three peer slot views to publish `out` into (the slot the next TP sum takes), or
+    None. A taken publish must be consumed by the next TP sum on the same tensor (all_reduce raises otherwise)."""
+    group, _STATE["arm"] = _STATE["arm"], None
+    if group is None or _STATE["pending"] is not None or not _eligible(group, out) or not out.is_contiguous():
+        return None
+    from sglang.kernels.ops.trtllm_cute import tep_allreduce
+
+    if not tep_allreduce.TepTpSum.takes(out):
+        return None
+    slot = _STATE["calls"] % tep_allreduce.SLOTS
+    _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot)
+    if out.shape[0] not in _PUB_LOGGED:
+        _PUB_LOGGED.add(out.shape[0])
+        logging.getLogger(__name__).info("Q38_TEP_PUB_ENGAGED rank=%d rows=%d", group.rank_in_group, out.shape[0])
+    return _STATE["op"].pub_views(slot, out.shape[0])
+
+
+def _eligible(group, x) -> bool:
     if not (group.world_size == 4 and x.dtype is torch.bfloat16 and x.dim() == 2
             and x.shape[1] == 2560 and 1 <= x.shape[0] <= _MAX_ROWS):
-        return None
+        return False
     import torch.distributed as dist
 
     from sglang.srt.layers.dp_attention import is_sm103_tep
 
-    if not is_sm103_tep() or dist.get_world_size() != 4 or group.rank_in_group != dist.get_rank():
+    return is_sm103_tep() and dist.get_world_size() == 4 and group.rank_in_group == dist.get_rank()
+
+
+def all_reduce(group, x):
+    """The summed tensor, or None when the stock all-reduce should run."""
+    pending, _STATE["pending"] = _STATE["pending"], None
+    if pending is not None and (pending[0] != x.data_ptr() or pending[1] != tuple(x.shape)):
+        raise RuntimeError(f"tep tp_sum PUB1: a published GEMM output {pending} was not TP-summed next "
+                           f"(got {x.data_ptr()} {tuple(x.shape)})")
+    if not _eligible(group, x):
+        if pending is not None:
+            raise RuntimeError("tep tp_sum PUB1: the published output's TP sum left the TEP path")
         return None
+    import torch.distributed as dist
+
     from sglang.kernels.ops.trtllm_cute import tep_allreduce
 
     capturing = torch.cuda.is_current_stream_capturing()
@@ -36,6 +85,8 @@ def all_reduce(group, x):
             return None
         _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
     if not capturing:
+        if pub_on():
+            _STATE["op"].compile_pub()
         return None
     x = x.contiguous()
     if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
@@ -43,4 +94,7 @@ def all_reduce(group, x):
         logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
+    if pending is not None:
+        assert pending[2] == slot, (pending, slot)
+        return _STATE["op"](x, slot, pub=True)
     return _STATE["op"](x, slot)
