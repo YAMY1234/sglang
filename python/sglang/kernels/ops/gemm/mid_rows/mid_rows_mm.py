@@ -387,33 +387,59 @@ def _add_rn(a, b, *, loc=None, ip=None):
     )
 
 
+#: HC3: the packed inject store's form (`_inj_pair`): 1 = the gate fma on fma.rn.f32x2.bf16x2 (b as bf16x2), the
+#: widenings by bit ops; 2 = plain f32x2 only. (Widening by fma(bf16x2, 1, -0) hit an illegal instruction on
+#: cc 10.7, hc3 9a147e0b335.)
+INJ_PACKV = int(os.environ.get("SGLANG_Q38_HC_FOLD_EPI_PACKV", "1"))
+
+
+def _inj_pair_text(widened: bool) -> str:
+    """PTX of `_inj_pair`: $0 hc' word, $1 y word, $2 sq; $3 b word, then hc (one word, or two fp32 when `widened`),
+    g, 1 + w (two fp32), sq."""
+    o = 6 if widened else 5  # the operand index of g
+    t = ("mov.b64 t, {$4, $5}; " if widened else
+         "shl.b32 u0, $4, 16; and.b32 u1, $4, 0xFFFF0000; mov.b64 t, {u0, u1}; ")
+    gate = (f"fma.rn.f32x2.bf16x2.f32x2.f32x2 x, $3, gg, t; " if INJ_PACKV == 1 else
+            "shl.b32 u0, $3, 16; and.b32 u1, $3, 0xFFFF0000; mov.b64 bb, {u0, u1}; fma.rn.f32x2 x, bb, gg, t; ")
+    if INJ_PACKV == 3:  # diagnostic: the scalar path's instructions in one block
+        return ("{ .reg .f32 t0, t1, b0, b1, x0, x1, f0, f1, y0, y1, s; .reg .b32 h, v, u0, u1; "
+                + ("mov.b32 t0, $4; mov.b32 t1, $5; " if widened else
+                   "shl.b32 u0, $4, 16; and.b32 u1, $4, 0xFFFF0000; mov.b32 t0, u0; mov.b32 t1, u1; ")
+                + "shl.b32 u0, $3, 16; and.b32 u1, $3, 0xFFFF0000; mov.b32 b0, u0; mov.b32 b1, u1; "
+                f"fma.rn.f32 x0, ${o}, b0, t0; fma.rn.f32 x1, ${o}, b1, t1; cvt.rn.bf16x2.f32 h, x1, x0; "
+                "shl.b32 u0, h, 16; and.b32 u1, h, 0xFFFF0000; mov.b32 f0, u0; mov.b32 f1, u1; "
+                f"mul.rn.f32 y0, f0, ${o + 1}; mul.rn.f32 y1, f1, ${o + 2}; cvt.rn.bf16x2.f32 v, y1, y0; "
+                f"fma.rn.f32 s, f0, f0, ${o + 3}; fma.rn.f32 $2, f1, f1, s; mov.b32 $0, h; mov.b32 $1, v; }}")
+    return ("{ .reg .b64 gg, t, bb, x, f, w, y; .reg .f32 x0, x1, f0, f1, y0, y1, s; .reg .b32 h, v, u0, u1; "
+            + t + f"mov.b64 gg, {{${o}, ${o}}}; mov.b64 w, {{${o + 1}, ${o + 2}}}; " + gate +
+            "mov.b64 {x0, x1}, x; cvt.rn.bf16x2.f32 h, x1, x0; "
+            "shl.b32 u0, h, 16; and.b32 u1, h, 0xFFFF0000; mov.b64 f, {u0, u1}; "
+            "mul.rn.f32x2 y, f, w; mov.b64 {y0, y1}, y; cvt.rn.bf16x2.f32 v, y1, y0; "
+            f"mov.b32 f0, u0; mov.b32 f1, u1; fma.rn.f32 s, f0, f0, ${o + 3}; fma.rn.f32 $2, f1, f1, s; "
+            "mov.b32 $0, h; mov.b32 $1, v; }")
+
+
+def _inj_pair_ret(res, loc, ip):
+    return (cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+            cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+            cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)))
+
+
 @dsl_user_op
 def _inj_pair(bw, xw, g, w1a, w1b, sq, *, loc=None, ip=None):
     """HC3 (EPI_PRE pack bit 4): one column pair of the inject store with the scalar path's values:
-    hc' = bf16(fma(g, b, hc)), y = bf16(hc' * (1 + w)), sq += hc'^2 (low column first). The bf16x2
-    operands are widened by fma(bf16x2, 1, -0) (exact), the fma and the multiply run packed f32x2.
-    Returns (hc' word, y word, sq)."""
+    hc' = bf16(fma(g, b, hc)), y = bf16(hc' * (1 + w)), sq += hc'^2 (low column first); the fma and the
+    multiply packed f32x2 (`INJ_PACKV`). Returns (hc' word, y word, sq)."""
     res = _asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.f32()]),
         [cutlass.Int32(bw), cutlass.Int32(xw), cutlass.Float32(g), cutlass.Float32(w1a), cutlass.Float32(w1b),
          cutlass.Float32(sq)],
-        "{ .reg .b64 one, nz, gg, t, x, f, w, y; .reg .f32 x0, x1, f0, f1, y0, y1, s; .reg .b32 h, v; "
-        "mov.b64 one, {0f3F800000, 0f3F800000}; mov.b64 nz, {0f80000000, 0f80000000}; "
-        "mov.b64 gg, {$5, $5}; mov.b64 w, {$6, $7}; "
-        "fma.rn.f32x2.bf16x2.f32x2.f32x2 t, $4, one, nz; "
-        "fma.rn.f32x2.bf16x2.f32x2.f32x2 x, $3, gg, t; "
-        "mov.b64 {x0, x1}, x; cvt.rn.bf16x2.f32 h, x1, x0; "
-        "fma.rn.f32x2.bf16x2.f32x2.f32x2 f, h, one, nz; "
-        "mul.rn.f32x2 y, f, w; mov.b64 {y0, y1}, y; cvt.rn.bf16x2.f32 v, y1, y0; "
-        "mov.b64 {f0, f1}, f; fma.rn.f32 s, f0, f0, $8; fma.rn.f32 $2, f1, f1, s; "
-        "mov.b32 $0, h; mov.b32 $1, v; }",
+        _inj_pair_text(False),
         "=r,=r,=f,r,r,f,f,f,f",
         loc,
         ip,
     )
-    return (cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-            cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-            cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)))
+    return _inj_pair_ret(res, loc, ip)
 
 
 @dsl_user_op
@@ -423,22 +449,12 @@ def _inj_pair_w(bw, t0, t1, g, w1a, w1b, sq, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.i32(), T.i32(), T.f32()]),
         [cutlass.Int32(bw), cutlass.Float32(t0), cutlass.Float32(t1), cutlass.Float32(g), cutlass.Float32(w1a),
          cutlass.Float32(w1b), cutlass.Float32(sq)],
-        "{ .reg .b64 one, nz, gg, t, x, f, w, y; .reg .f32 x0, x1, f0, f1, y0, y1, s; .reg .b32 h, v; "
-        "mov.b64 one, {0f3F800000, 0f3F800000}; mov.b64 nz, {0f80000000, 0f80000000}; "
-        "mov.b64 gg, {$6, $6}; mov.b64 w, {$7, $8}; mov.b64 t, {$4, $5}; "
-        "fma.rn.f32x2.bf16x2.f32x2.f32x2 x, $3, gg, t; "
-        "mov.b64 {x0, x1}, x; cvt.rn.bf16x2.f32 h, x1, x0; "
-        "fma.rn.f32x2.bf16x2.f32x2.f32x2 f, h, one, nz; "
-        "mul.rn.f32x2 y, f, w; mov.b64 {y0, y1}, y; cvt.rn.bf16x2.f32 v, y1, y0; "
-        "mov.b64 {f0, f1}, f; fma.rn.f32 s, f0, f0, $9; fma.rn.f32 $2, f1, f1, s; "
-        "mov.b32 $0, h; mov.b32 $1, v; }",
+        _inj_pair_text(True),
         "=r,=r,=f,r,f,f,f,f,f,f",
         loc,
         ip,
     )
-    return (cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-            cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-            cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)))
+    return _inj_pair_ret(res, loc, ip)
 
 
 @dsl_user_op
