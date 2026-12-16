@@ -1321,7 +1321,7 @@ class ModelRunner:
         if not self.is_draft_worker:
             from sglang.srt.model_loader import jit_prebuild
 
-            jit_prebuild.start(self.model_config.hf_text_config, self.gpu_id)
+            jit_prebuild.start(self.model_config, self.server_args, self.gpu_id)
 
         draft_load_format = self.draft_load_format
         self.load_config = build_load_config(

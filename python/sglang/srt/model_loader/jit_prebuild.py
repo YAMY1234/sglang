@@ -1,7 +1,9 @@
 """Background JIT builds during weight load (SGLANG_JIT_PREBUILD=1, default off).
 
 Model construction and post-load processing build several source-only JIT modules one after another on the main
-thread (HC extend boundary, HC boundary-ks, per-token FP8 quant, K39 die-local placement, PLE codec). With this on,
+thread (HC extend boundary, HC boundary-ks, per-token FP8 quant, K39 die-local placement, PLE codec), and the HiCache
+host pools and the first warmup step build more after graph capture (compressed-KV encoder and decoder, Mamba state
+copies, speculative tree), just before the server registers. With this on,
 load_model starts them all in worker threads right away, so they overlap each other and the weight placement. Each
 build is the same compile into the same per-boot cache as before; nothing persists across boots. A main-path call that
 arrives while its build is still running waits on the builder's file lock and loads the result. The HC readiness
@@ -32,9 +34,10 @@ def _name(key: Hashable) -> str:
     return key[0] if isinstance(key, tuple) else str(key)
 
 
-def _jobs(cfg) -> Dict[Hashable, Callable[[], object]]:
+def _jobs(model_config, server_args) -> Dict[Hashable, Callable[[], object]]:
     """The builds this configuration's main path would run, keyed as defer() callers name them."""
     jobs: Dict[Hashable, Callable[[], object]] = {}
+    cfg = model_config.hf_text_config
     hc, hidden = getattr(cfg, "hc_count", None), getattr(cfg, "hidden_size", None)
     if hc and hidden:
         from sglang.srt.layers import hyperconnection as hcm
@@ -71,6 +74,29 @@ def _jobs(cfg) -> Dict[Hashable, Callable[[], object]]:
         from sglang.kernels.ops.embeddings import qwen4_ple_codec
 
         jobs["qwen4_ple_codec"] = qwen4_ple_codec._module
+    if server_args.enable_hierarchical_cache:
+        from sglang.srt.mem_cache import hicache_compress
+
+        if hicache_compress.KV_ENABLED:  # CompressedMHATokenToKVPoolHost._warm_up
+            from sglang.kernels.ops.kvcache import hicache_compress_encode, hicache_compress_load
+
+            jobs["hicache_compress_encode"] = hicache_compress_encode._jit_module
+            jobs["hicache_compress_load"] = hicache_compress_load._module
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+
+        if mambaish_config(model_config) and server_args.hicache_mem_layout == "page_first":
+            from sglang.kernels.ops.mamba import transfer_mamba
+
+            # MambaPoolHost._warm_up_split_copies, then the stock kernel for a direction without a quota
+            quotas = transfer_mamba.mamba_split_block_quotas()
+            if any(q is not None for q in quotas):
+                jobs["transfer_mamba_split"] = transfer_mamba._jit_transfer_mamba_split_module
+            if any(q is None for q in quotas):
+                jobs["transfer_mamba"] = transfer_mamba._jit_transfer_mamba_module
+    if server_args.speculative_algorithm is not None and server_args.disaggregation_mode != "prefill":
+        from sglang.kernels.ops.speculative import tree
+
+        jobs["speculative_tree"] = tree._jit_tree_module  # the first verify step
     return jobs
 
 
@@ -80,13 +106,13 @@ def _run(fn: Callable[[], object], device_index: int) -> float:
     return time.perf_counter() - _t0
 
 
-def start(hf_text_config, device_index: int) -> None:
+def start(model_config, server_args, device_index: int) -> None:
     """Start the builds (target model only, once per process)."""
     global _t0
     if not ENABLED or _t0:
         return
     _t0 = time.perf_counter()
-    jobs = _jobs(hf_text_config)
+    jobs = _jobs(model_config, server_args)
     if not jobs:
         return
     pool = ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="jit-prebuild")
