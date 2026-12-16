@@ -31,6 +31,8 @@ _L57_TRT_TOPK = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK", "0") == "1
 _L57_TRT_TOPK_MAX_ROWS = int(_l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK_MAX_ROWS", "37") or 37)
 # SGLANG_Q38_QSAF_STAGE1=1: target verify scores and selects the sampled top-512 in one launch (qsaf_stage1.py).
 _QSAF_STAGE1 = _l38_os.environ.get("SGLANG_Q38_QSAF_STAGE1", "0") == "1"
+# DEPSTACK3 row gate: stage 1 only at LO..HI requests (verify rows / 4) per rank, e.g. "17-28" (it lost at 16, won at 24).
+_QSAF_STAGE1_REQ = tuple(int(x) for x in (_l38_os.environ.get("SGLANG_Q38_QSAF_STAGE1_REQ", "") or "0-1048576").split("-"))
 # SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE: select_decode_tokens returns that expansion instead of expanding again (draft_extend_glue).
 _L57_DEXT_GLUE = _l38_os.environ.get("SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE", "0") == "1"
 _l57_topk_logged = set()
@@ -1111,6 +1113,7 @@ class QSAIndexer(MultiPlatformOp):
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
         if (
             _QSAF_STAGE1
+            and _QSAF_STAGE1_REQ[0] <= q.shape[0] // rows_per_group <= _QSAF_STAGE1_REQ[1]
             and sampled_verify_topk
             and use_fast_topk
             and score_q4_requests is None
