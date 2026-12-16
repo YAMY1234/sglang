@@ -28,6 +28,10 @@ SHARED_AFTER_ROUTER = SHARED_FIRST and os.environ.get("SGLANG_Q38_SHARED_EXPERT_
 # SF' row gate: fork after the router only above this many local rows; at or below it keep the SHARED_FIRST order
 # (bench F4a - F4: +0.55 us/layer at 64 rows = 16 req x (1 + 3 draft), -1.0 at 96). 0 = no gate.
 SAR_MIN_ROWS = int(os.environ.get("SGLANG_Q38_SHARED_AFTER_ROUTER_MIN_ROWS", "0"))
+# DPSYNC2 RF: capture the routed child of the shared-expert fork before the shared expert (same edges, event-ordered).
+# The driver gives a fork's stream to its first-created child, so the PDL-chained routed path keeps it whatever
+# branches sit upstream (F3a's removed PLE gather flipped it to the shared expert: moemap 0/48). Read per call.
+ROUTED_FIRST = os.environ.get("SGLANG_Q38_SHARED_ROUTED_FIRST", "0") == "1"
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
 _S = {"pack": None, "pack_px": None, "pack_rk": None, "armed": None, "stash": None, "shared": None, "full": {},
       "logged": set()}
@@ -100,13 +104,23 @@ def _sar(rows):
     return SHARED_AFTER_ROUTER and rows > SAR_MIN_ROWS
 
 
-def _fork_shared(mlp, input, rows):
+def _mark():
+    ev = torch.cuda.Event()
+    ev.record()
+    return ev
+
+
+def _fork_shared(mlp, input, rows, ev=None):
     cur, alt = torch.cuda.current_stream(), mlp.alt_stream
-    alt.wait_stream(cur)
+    if ev is None:
+        alt.wait_stream(cur)
+    else:
+        alt.wait_event(ev)
     with torch.cuda.stream(alt):
         gu, dn = _S["full"][id(mlp)]
         _S["sh_pre"] = F.linear(mlp.shared_expert.act_fn(F.linear(input, gu)), dn)
-    _once(("sf", rows), f"L41_SHARED_FIRST_PACK_ENGAGED rows={rows} after_router={_sar(rows)}")
+    _once(("sf", rows, ROUTED_FIRST), f"L41_SHARED_FIRST_PACK_ENGAGED rows={rows} after_router={_sar(rows)} "
+                                      f"routed_first={ROUTED_FIRST}")
 
 
 def install():
@@ -124,16 +138,19 @@ def install():
                 and (pack := _ready(self, mlp, rows)) is not None and pack.takes(rows, input)):
             _l42.flush()
             _l42.materialize()
-            if SHARED_FIRST and not _sar(rows):
-                _fork_shared(mlp, input, rows)
+            sar, ev = _sar(rows), None
+            if SHARED_FIRST and not sar:
+                ev = _mark() if ROUTED_FIRST else _fork_shared(mlp, input, rows)
             px = _S["pack_px"]
             if px is not None:
                 from sglang.kernels.ops.gemm import mid_rows as _mr
 
                 _mr.LATE_OUT = None
             logits = mlp.gate(input)[0].contiguous()
-            if _sar(rows):
-                _fork_shared(mlp, input, rows)
+            if ev is not None:  # SF, routed first: the router is captured, now the shared expert (fork point ev)
+                ev = _fork_shared(mlp, input, rows, ev)
+            elif sar:
+                ev = _mark() if ROUTED_FIRST else _fork_shared(mlp, input, rows)
             if px is not None:
                 # PX only behind a late-release router that read `input` itself (no temporary the pack could
                 # be allocated over while the router still reads it).
@@ -150,6 +167,8 @@ def install():
                     pack = rk
                 _once(("rk", rows, _dd.ROUTE), f"PFRONT_PACK_RANKS rows={rows} gathered={g} ranks={pack is rk}")
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
+            if ev is not None:  # SF', routed first: the pack is captured, now the shared expert (after the router)
+                _fork_shared(mlp, input, rows, ev)
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")
             return

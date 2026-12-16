@@ -138,6 +138,8 @@ KEYS = {
     # DPSYNC1: today's PLE DP chain (id gather, shard lookup, TP all-reduce, scatter) on an attn-TP n-gram boot
     "SGLANG_Q38_PLE_EMU_GATHER": [("sglang.srt.models.qwen4_exp", "_PLE_EMU_GATHER", _b())],
     "SGLANG_Q38_DP_RS_FIN_HOIST": [("sglang.srt.layers.q38_dp.lamport_rs_inject", "_HOIST", _b())],
+    # DPSYNC2 RF: packed_moe captures the routed child of the shared-expert fork first (read per call)
+    "SGLANG_Q38_SHARED_ROUTED_FIRST": [("sglang.srt.layers.q38_dp.packed_moe", "ROUTED_FIRST", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
