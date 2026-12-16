@@ -1463,6 +1463,8 @@ class Req(ReqDllmMixin):
         # PHOR5: P's slot for the state at floor_page(L1 - 1) and that length (0: not tracked); D reads the length.
         self.phor_tslot = None
         self.phor_blen: int = 0
+        # ATR3: P's read-partition page runs, returned at release (copy-engine read)
+        self.phor_part = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should
