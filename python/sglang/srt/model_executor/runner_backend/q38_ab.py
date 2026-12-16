@@ -192,6 +192,12 @@ KEYS = {
     "SGLANG_Q38_PLE_EMU_GATHER": [("sglang.srt.models.qwen4_exp", "_PLE_EMU_GATHER", _b())],
     # DPSYNC2 RF: packed_moe captures the routed child of the shared-expert fork first (read per call)
     "SGLANG_Q38_SHARED_ROUTED_FIRST": [("sglang.srt.layers.q38_dp.packed_moe", "ROUTED_FIRST", _b())],
+    # EAGER1 (eager/README.md): eager-region stalls, module constants read per call. EH: verify hidden states into the
+    # draft extend input buffer on a side stream after the verify forward; H2D: decode KV lengths off the WAR-chained
+    # schedule stream; N3B: the verify replay's input re-copy skip, made per call
+    "SGLANG_Q38_EAGER_EH": [("sglang.srt.speculative.eagle_worker_v2", "_EAGER_EH", _b())],
+    "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
+    "SGLANG_Q35MF_MKH_N3B": [("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "_N3B", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
