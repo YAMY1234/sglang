@@ -152,6 +152,8 @@ class StorageOperation(BaseStorageOperation):
     dtier_done_gen = None
     dtier_wb_rows = None  # (KV page-head host rows, Mamba host rows) the copy reads
     dtier_wb_wait_s = 0.0
+    dtier_started = False  # set by the backup thread when it takes the op
+    dtier_cancelled = False  # its hold went for room before it started: no put
 
 
 class PrefetchOperation(StorageOperation):
@@ -1549,11 +1551,13 @@ class HybridCacheController(BaseHiCacheController):
         """Backup thread: removes first (a re-put of a removed key then lands),
         then put-only writes; per-page KV results and one state result."""
         t0 = time.perf_counter()
+        operation.dtier_started = True
         n_pages = len(operation.hash_value)
         operation.dtier_remove_rc = []
         operation.dtier_kv_ok = [False] * n_pages
         operation.dtier_state_ok = False
-        if operation.dtier_wb_rows is not None and self.dtier_wb_seq_kv is not None:
+        cancelled = operation.dtier_cancelled
+        if not cancelled and operation.dtier_wb_rows is not None and self.dtier_wb_seq_kv is not None:
             waited = self._dtier_wait_rows(*operation.dtier_wb_rows)
             if waited is None:  # rows not written yet: no copy, pages count as failed
                 operation.dtier_io_s = time.perf_counter() - t0
@@ -1564,6 +1568,9 @@ class HybridCacheController(BaseHiCacheController):
                 operation.dtier_remove_rc = list(
                     self.storage_backend.dtier_remove(operation.dtier_remove_keys)
                 )
+            if cancelled:  # pages count as dropped (no generation probe)
+                operation.dtier_io_s = time.perf_counter() - t0
+                return
             info = HiCacheStorageExtraInfo(extra_info={"dtier_put_only": True})
             with self.mem_pool_host.layout_lease():
                 kv_ok = (

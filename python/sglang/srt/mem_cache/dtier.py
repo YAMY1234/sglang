@@ -14,12 +14,12 @@ TRTGAP serving/dtier DESIGN §1/§4 with BOE-SHORTFALL §3 fixes 1-5:
    scheduler's is_backuped gate is off.
 5. Hold pages only while they transfer: a copied node is host-locked from issue
    until its put lands (the backup thread's ``dtier_landed``), so eviction
-   takes the next victim instead. Eviction never waits and never comes up
-   short: if the holds leave it short, the oldest holds are released and those
-   copies are dropped. The window counts the held tokens, so the holds stay
-   inside it. A copy whose host slots were freed before its put ended is
-   dropped; a victim evicted without a finished copy is counted lost
-   (``dtier_lost``).
+   takes the next victim instead. Every copy counts against the window, so
+   the holds stay inside it. Eviction never waits and never comes up short:
+   if the holds leave it short, holds are released, not-started copies first
+   (newest first; the backup thread skips them), then started ones. A copy
+   whose host slots were freed before its put ended is dropped; a victim
+   evicted without a finished copy is counted lost (``dtier_lost``).
 6. A node the tier's LRU tore (dropped one of its pages while the node is still
    on the host) is copied again at the next walk that reaches it.
 
@@ -77,6 +77,7 @@ class _Op:
     nid: object = None
     lock: object = None  # host-lock receipt while the copy runs, None once released
     tok: int = 0  # tokens this copy writes (counted against the window while held)
+    ref: object = None  # the StorageOperation (dtier_started / dtier_cancelled)
 
 
 def _unit_bytes(pool, page_size: int) -> int:
@@ -431,6 +432,9 @@ class DTier:
         self.st["walk_us"] += int((time.perf_counter() - t0) * 1e6)
 
     def _copy(self, nid, with_state: bool, urgent: bool = False) -> None:
+        if self.held_tok >= self.ahead_tokens:  # the window is all in flight
+            self.st["copy_skip_held"] += 1
+            return
         t0 = time.perf_counter()
         self._copy_body(nid, with_state, urgent)
         self.st["copy_us"] += int((time.perf_counter() - t0) * 1e6)
@@ -514,7 +518,7 @@ class DTier:
         rec = _Op(
             kv_hashes, kv_slots, kv_gen, state_hash, state_slots, state_gen, removes,
             time.perf_counter(), nbytes, nid,
-            self.cache.inc_host_lock_ref(nid).to_dec_params(), len(kv_hashes) * ps,
+            self.cache.inc_host_lock_ref(nid).to_dec_params(), len(kv_hashes) * ps, op,
         )
         self.ops[op.id] = rec
         self.holds[op.id] = rec
@@ -668,13 +672,22 @@ class DTier:
         self.st["hold_landed_rel"] += n
 
     def release_for_room(self, need: int) -> bool:
-        """An eviction came up short by ``need``: release the oldest holds
-        (their copies are dropped if the eviction takes them). False if none."""
-        if not self.holds:
+        """An eviction came up short by ``need``: release holds, newest copies
+        not yet started first (the backup thread then skips them, so no write
+        is wasted), then started ones (dropped if the eviction takes them).
+        False if none."""
+        holds = self.holds
+        if not holds:
             return False
+        order = [x for x in reversed(holds.items()) if not x[1].ref.dtier_started]
+        order += [x for x in holds.items() if x[1].ref.dtier_started]
         freed = 0
-        while self.holds and freed < need:
-            i, op = next(iter(self.holds.items()))
+        for i, op in order:
+            if freed >= need:
+                break
+            if not op.ref.dtier_started:
+                op.ref.dtier_cancelled = True
+                self.st["forced_cancel_ops"] += 1
             freed += max(op.tok, 1)
             self.st["forced_rel_tok"] += op.tok
             self.st["forced_rel_ops"] += 1
@@ -830,7 +843,8 @@ class DTier:
                     "lost_inflight_ef_tok", "saved_inflight_ef_tok", "lost_jump_dem_tok",
                     "copy_us", "ack_us", "removed_gone", "states_deeper",
                     "state_skip_deeper", "hold_landed_rel", "forced_rel_ops",
-                    "forced_rel_tok", "walk_skip_held", "recopy_torn",
+                    "forced_rel_tok", "walk_skip_held", "recopy_torn", "forced_cancel_ops",
+                    "copy_skip_held",
                 )
             )
             + f",held_ops:{len(self.holds)},held_tok:{self.held_tok},torn:{len(self.torn)}"
