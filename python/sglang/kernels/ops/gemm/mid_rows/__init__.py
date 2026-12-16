@@ -6,7 +6,7 @@ import os
 
 import torch
 
-from .mid_rows_mm import Plan, default_plan, mid_mm_raw, mma_rows
+from .mid_rows_mm import Plan, default_plan, mid_mm_raw, mid_mm_rt, mma_rows
 
 # (rows hi, mpad rule, plan): modeling.py _INPROJ_RELEASE_PLANS (GDN / attention in_proj, K=2560)
 _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)), (128, "op", Plan(1, 4, 6, 4, 16)), (256, "fine", Plan(1, 4, 5, 1, 16)))
@@ -33,10 +33,15 @@ _MID_ROUTER = os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER", "0") == "1"
 MID_ROUTER_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_MAX_ROWS", "256"))
 # N values the router key covers: 512 = MoE router, 640 = QSA index_qk_proj (side stream).
 _MID_ROUTER_NS = tuple(int(v) for v in os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_NS", "512,640").split(","))
+# SGLANG_Q38_MID_ROWS_ROUTER_RT=R (ROUTER1): the MoE router (N 512) at R+1..256 rows on 32-row tiles (`mid_mm_rt`,
+# Plan(8,4,5,0): cuBLAS's 8 x 320 K cut), so a CTA's split-K partial stays 16 KB at any M. 0: off.
+_MID_ROUTER_RT = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_RT", "0"))
 
 
 def mid_plan(m: int, n: int, k: int):
     """(mpad, plan) for an [m, k] x [n, k]^T bf16 GEMM, or None where TRT's DEP8 run does not use mid_rows_mm."""
+    if _MID_ROUTER_RT and n == 512 and k == 2560 and _MID_ROUTER_RT < m <= 256:
+        return 32, Plan(8, 4, 5, 0), "rt"  # (row tile, plan, row-tiled): only mid_gemm takes this form
     if _MID_ROUTER and k == 2560 and n in _MID_ROUTER_NS and m <= MID_ROUTER_MAX_ROWS:
         return mma_rows(m), (Plan(10, 4, 4, 0) if n == 512 else default_plan(n, k, m, False))
     if n == 2560 and k == 6144 and _OUT_LO <= m < 17:
@@ -55,4 +60,6 @@ def mid_plan(m: int, n: int, k: int):
 
 
 def mid_gemm(x: torch.Tensor, w: torch.Tensor, mp_plan) -> torch.Tensor:
+    if len(mp_plan) == 3:
+        return mid_mm_rt(x, w, mp_plan[1], mtile=mp_plan[0], pdl=True)
     return mid_mm_raw(x, w, mp_plan[1], mpad=mp_plan[0], pdl=True)

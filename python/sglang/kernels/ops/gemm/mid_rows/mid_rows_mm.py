@@ -724,7 +724,11 @@ class _MidMm:
     the weight-scale mode (0 none / 1 one fp32 / 2 one a weight row). Runtime: the row count
     (<= mpad) and the pointers."""
 
-    def __init__(self, *, n, k, plan: Plan, mpad, fp8, w_mode, pdl, inj=0, conv=None, inj_logit=False):
+    def __init__(self, *, n, k, plan: Plan, mpad, fp8, w_mode, pdl, inj=0, conv=None, inj_logit=False, rtile=False):
+        # ROUTER1 row tiles (`mid_mm_rt`): grid z walks `mpad`-row tiles of the activation, so a CTA's
+        # split-K partial stays BM x mpad whatever M is; plain GEMM only.
+        self.rtile = bool(rtile)
+        assert not (self.rtile and (inj or conv is not None)), "row tiles: the plain GEMM only"
         self.inj_logit = bool(inj_logit)  # L49: the injection operand is a logit z, g = 2 * sigmoid(z)
         # `inj`: the stream count C of the folded injection (`mid_mm_inject`); 0: the plain GEMM.
         self.inj = int(inj)
@@ -900,9 +904,12 @@ class _MidMm:
         )
         # All of the SM's L1 as shared memory: a CTA of the next launch then fits beside this
         # one (programmatic dependent launch) and streams its weight stages early.
+        gz = 1
+        if const_expr(self.rtile):
+            gz = (m + self.mpad - 1) // self.mpad
         if const_expr(self.ks > 1):
             kern.launch(
-                grid=[self.ks, self.n_tiles, 1],
+                grid=[self.ks, self.n_tiles, gz],
                 block=[self.threads, 1, 1],
                 cluster=[self.ks, 1, 1],
                 stream=stream,
@@ -911,7 +918,7 @@ class _MidMm:
             )
         else:
             kern.launch(
-                grid=[1, self.n_tiles, 1],
+                grid=[1, self.n_tiles, gz],
                 block=[self.threads, 1, 1],
                 stream=stream,
                 use_pdl=self.pdl,
@@ -955,12 +962,21 @@ class _MidMm:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, bidy, _ = cute.arch.block_idx()
+        bidx, bidy, bidz = cute.arch.block_idx()
         kr = bidx  # K slice == rank in the (KS, 1, 1) cluster
         nt = bidy  # weight-row tile
         ks: cutlass.Constexpr = self.ks
         mpad: cutlass.Constexpr = self.mpad
         n0 = nt * BM
+        rt = 0
+        if const_expr(self.rtile):
+            # Row tile `bidz`: activation rows [bidz * mpad, + mpad); every row-indexed address below is
+            # relative to the tile, and `m` is the tile's real rows.
+            rt = bidz
+            row0 = bidz * mpad
+            m = cutlass.min(m - row0, mpad)
+            out_base = out_base + cutlass.Int64(row0) * self.n * 2
+            sx_base = sx_base + cutlass.Int64(row0) * 4
 
         @cute.struct
         class SharedStorage:
@@ -1092,7 +1108,7 @@ class _MidMm:
 
         if warp_idx == self.tma_warp_id:
             tAgA_slice = tAgA[(None, nt, None, 0)]
-            tBgB_slice = tBgB[(None, 0, None, 0)]
+            tBgB_slice = tBgB[(None, rt, None, 0)]
             ab_producer.reset()
             # The weight does not depend on the previous kernel: the ring's stages of it
             # stream before the grid-dependency wait, the activation rows after it.
@@ -1631,8 +1647,8 @@ def _compiled_quant(k: int, pdl: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool):
-    kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl)
+def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool = False):
+    kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl, rtile=rtile)
     assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
     dev = "cuda"
     dt = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
@@ -1794,6 +1810,22 @@ def mid_mm_raw(
         dummy,
         *_NO_CONV,
     )
+    return out
+
+
+def mid_mm_rt(x: torch.Tensor, w: torch.Tensor, plan: Plan, mtile: int = 64, pdl: bool = True) -> torch.Tensor:
+    """ROUTER1: `mid_mm_raw` (bf16) over `mtile`-row tiles of `x` in one launch (grid z = row tiles).
+    Each tile is the untiled kernel on its rows (a row's output depends on that row alone), so the
+    bits equal `mid_mm_raw(x, w, plan)`; the split-K partial a CTA pushes stays BM x `mtile` fp32
+    (32 KB at 64), where the untiled kernel's grows with M (96 KB at 192 rows)."""
+    m, k = x.shape
+    n = w.shape[0]
+    assert x.dtype == w.dtype == torch.bfloat16 and w.shape[1] == k and x.is_contiguous() and w.is_contiguous()
+    assert m >= 1 and n % 16 == 0 and mtile in (32, 64, 128)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    fn = _compiled_mm(n, k, plan, mtile, False, 0, bool(pdl and _env_pdl()), True)
+    dummy = out.data_ptr()
+    fn(m, x.data_ptr(), w.data_ptr(), out, dummy, dummy, dummy, dummy, dummy, dummy, dummy, *_NO_CONV)
     return out
 
 
