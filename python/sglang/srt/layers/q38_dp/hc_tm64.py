@@ -24,8 +24,18 @@ def takes(rows: int) -> bool:
     return ENABLED and LO <= rows <= HI
 
 
-def _launcher(hc, rank, n_cols, k, inject_logit, ptrs):
-    bn, ks = _tc._TILE64
+# HCDEP (SGLANG_Q38_HC_TM64X2=1): two 64-row M tiles on the 8-way K split at 65..128 rows (`_tc._TILE64X2`).
+# Another K split than the 128-row tile's 16-way: Q2 (accumulation order), not bitwise.
+ENABLED_X2 = os.environ.get("SGLANG_Q38_HC_TM64X2", "0") == "1"
+LO_X2, HI_X2 = _tc.TILE64X2_ROWS
+
+
+def takes_x2(rows: int) -> bool:
+    return ENABLED_X2 and LO_X2 <= rows <= HI_X2
+
+
+def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None):
+    bn, ks = tile or _tc._TILE64
     key = (bn, ks, hc, rank, n_cols, k, inject_logit)
     fn = _COMPILED.get(key)
     if fn is None:
@@ -46,17 +56,17 @@ def _launcher(hc, rank, n_cols, k, inject_logit, ptrs):
     return fn
 
 
-def tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
+def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False):
     """sglang.srt.layers.q38_dp.hc_tc_first's contract on the 64-row tile: normed [T, K] bf16 (5 <= T <= 64), w_cat [rank + hc, K]."""
     rows, k = normed.shape
     low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     first = w_cat.t()
     ptrs = (normed.data_ptr(), first.data_ptr(), low, inject.data_ptr())
-    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs)(rows, *ptrs, ptrs[1], ptrs[1])
+    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _tc._TILE64X2 if x2 else None)(rows, *ptrs, ptrs[1], ptrs[1])
     if rows not in _logged:
         _logged.add(rows)
-        __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(f"L42_HC_TM64_ENGAGED rows={rows}")  # L69: logger adds the DP rank tag the per-rank gate counts
+        __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(f"L42_HC_TM64{'X2' if x2 else ''}_ENGAGED rows={rows}")  # L69: logger adds the DP rank tag the per-rank gate counts
     return low, inject
 
 
