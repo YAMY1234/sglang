@@ -82,9 +82,6 @@ def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
 # DEP4) is placed half on LD 0 and half on LD 1, and the GEMM is split there on the two green streams. The verify key
 # above would put each rank's whole slice on one die, which halves its bandwidth, so the draft reads the copy instead.
 SHARD_ENABLED = os.environ.get("SGLANG_Q38_HEAD_SHARD_DIE_LOCAL", "0") == "1"
-# Gathered rows (G x rows) up to which the split copy is used; above it the stock GEMM on W runs (MOED1 lmh_dep:
-# -2.4..-7.2 us/call at 64-128 rows, +0.9 alone / -3.2 in chain at 192).
-SHARD_MAX_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_DIE_LOCAL_MAX_ROWS", "128"))
 _shards: dict[tuple, tuple] = {}  # (data_ptr of W, me, G) -> (slice copy, split row)
 _shard_logged = False
 
@@ -118,7 +115,7 @@ def place_shard(weight: torch.Tensor, me: int, world: int) -> bool:
 def shard_matmul(x: torch.Tensor, weight: torch.Tensor, me: int, world: int) -> Optional[torch.Tensor]:
     """x @ weight[me*S:(me+1)*S].T from the die-split copy, or None (not placed)."""
     hit = _shards.get((weight.data_ptr(), me, world))
-    if hit is None or x.dim() != 2 or x.shape[0] == 0 or x.shape[0] > SHARD_MAX_ROWS:
+    if hit is None or x.dim() != 2 or x.shape[0] == 0:
         return None
     dst, split = hit
     from sglang.srt.layers.moe.moe_runner import k39_die_local as K
