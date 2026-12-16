@@ -54,6 +54,13 @@ class Params(ctypes.Structure):
         ("y_stride", ctypes.c_int64),
         ("o_out", ctypes.c_void_p),
         ("prof", ctypes.c_void_p),
+        ("wout", ctypes.c_void_p),
+        ("wout_stride", ctypes.c_int64),
+        ("yo", ctypes.c_void_p),
+        ("yo_stride", ctypes.c_int64),
+        ("pub0", ctypes.c_void_p),
+        ("pub1", ctypes.c_void_p),
+        ("pub2", ctypes.c_void_p),
     ]
 
 
@@ -64,13 +71,16 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1,
+            fo_g=0, pub=0, fo_nrm=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+    if fo_g:
+        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -92,13 +102,36 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
         nvrtc.nvrtcDestroyProgram(prog)
     module = _check(cu.cuModuleLoadData(cubin), "module")
     fn = _check(cu.cuModuleGetFunction(module, b"q38_mkgdn_core"), "function")
+    if fo_g:
+        _check(cu.cuFuncSetAttribute(
+            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _fo_smem(hv, fo_g)), "smem")
+        _check(cu.cuFuncSetAttribute(
+            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1), "cluster")
     return module, fn
+
+
+def _fo_smem(hv, g, out_n=2560):
+    """FUSE_OUT dynamic smem: W slice + normalized rows + the owner's partials + its mbarrier."""
+    nsl = out_n // g
+    own = -(-(nsl // 16) // hv)
+    return nsl * 128 * 2 + 8 * 136 * 2 + own * hv * 64 * 4 + 16
+
+
+def fuse_out_groups():
+    """SGLANG_Q38_MK_GDN_FUSE_OUT (GDN2 R1, read per call): 0 = off, else the channel groups G (1 -> 16)."""
+    v = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT", "0") or 0)
+    if not v:
+        return 0
+    g = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT_G", "16") or 16)
+    if g not in (8, 10, 16, 20):
+        raise ValueError(f"SGLANG_Q38_MK_GDN_FUSE_OUT_G={g}: 8, 10, 16 or 20")
+    return g
 
 
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128):
+         normalized=None, eps=1e-6, vrows=128, out_weight=None, y_out=None, pub=None, fo_g=0):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
@@ -133,6 +166,13 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused RMS requires a full-head owner")
     if fused and (z is None or norm_weight is None):
         raise ValueError("fused norm needs z and norm_weight")
+    if out_weight is not None:
+        # GDN2 R1: out_proj in this launch; returns y_out [rows, OUT_N] instead of the normalized rows
+        if not fused or rows != 4 * (rows // 4) or y_out is None or fo_g not in (8, 10, 16, 20):
+            raise ValueError("MK_GDN FUSE_OUT needs the fused norm, y_out and G in 8/10/16/20")
+        if (out_weight.dtype != torch.bfloat16 or out_weight.shape != (2560, hv * 128) or out_weight.stride(1) != 1
+                or y_out.shape != (rows, 2560) or y_out.stride(1) != 1 or y_out.dtype != torch.bfloat16):
+            raise ValueError("MK_GDN FUSE_OUT: BF16 W_out [2560, HV*128] and y_out [rows, 2560]")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -147,22 +187,54 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
         o_out=ptr(out), prof=0)
+    fo_nrm = 0
+    if out_weight is not None:
+        fo_nrm = int(normalized is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_NRM", "0") == "1")
+        p.wout, p.wout_stride, p.yo, p.yo_stride = out_weight.data_ptr(), out_weight.stride(0), y_out.data_ptr(), y_out.stride(0)
+        if pub is not None:
+            p.pub0, p.pub1, p.pub2 = (v.data_ptr() for v in pub)
     # GDN1 (read per call, in the compile key; same bits): EARLY_HIST loads the committed ring history before the PDL
     # wait; NO_O drops the raw o_out store, which nothing reads when the norm is fused.
     early_hist = int(os.environ.get("SGLANG_Q38_MK_GDN_EARLY_HIST", "0") == "1")
     store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
+                    early_hist, store_o, fo_g if out_weight is not None else 0, int(pub is not None), fo_nrm)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
     cfg.sharedMemBytes = 0
+    if out_weight is not None:
+        cfg.gridDimX = rows // 4 * hv * fo_g
+        cfg.sharedMemBytes = _fo_smem(hv, fo_g)
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
     attr = cu.CUlaunchAttribute()
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
     cfg.attrs, cfg.numAttrs = [attr], 1
+    if out_weight is not None:
+        cl = cu.CUlaunchAttribute()
+        cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv, 1, 1
+        cfg.attrs, cfg.numAttrs = [attr, cl], 2
     args = (ctypes.c_void_p*1)(ctypes.addressof(p))
     _check(cu.cuLaunchKernelEx(cfg, fn, ctypes.addressof(args), 0), "launch")
+    if out_weight is not None:
+        return y_out
     return out if not fused else normalized
+
+
+def max_active_clusters(device, hk, hv, fo_g):
+    """Clusters of the FUSE_OUT build that fit at once on an idle GPU (cuOccupancyMaxActiveClusters)."""
+    from cuda.bindings import driver as cu
+    _, fn = _kernel(device, hk, hv, True, True, False, 128, 0, 1, 0, fo_g, 0, 0)
+    cfg = cu.CUlaunchConfig()
+    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = hv * fo_g, 1, 1
+    cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
+    cfg.sharedMemBytes = _fo_smem(hv, fo_g)
+    cl = cu.CUlaunchAttribute()
+    cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+    cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv, 1, 1
+    cfg.attrs, cfg.numAttrs = [cl], 1
+    return _check(cu.cuOccupancyMaxActiveClusters(fn, cfg), "occupancy")
