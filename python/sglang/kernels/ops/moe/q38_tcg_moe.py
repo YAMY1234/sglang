@@ -397,6 +397,8 @@ class TcgMoE:
         # only): a pseudo-random quarter of the FC2 jobs sleep up to `jit` ns before their G2 stores
         self.flags = flags
         self.jit = jit
+        # tests: MMOE2_D3_EARLY=0 keeps the flags but drops the early PDL release (rs_inject then starts at the tail)
+        self.early = os.environ.get("MMOE2_D3_EARLY", "1") == "1"
         assert not (flags and split), "FC2 done flags need whole 256-column FC2 jobs (split=0)"
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
@@ -526,8 +528,9 @@ class TcgMoE:
                 cute.arch.store(gptr(sync + SYNC_SEEN * 4), misc[_M_TAG] - 1, sem="relaxed", scope="gpu")
                 cute.arch.store(gptr(sync + SYNC_GO * 4), misc[_M_TAG], sem="release", scope="gpu")
                 _fence_gpu()
-            cute.arch.barrier()
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.early):
+                cute.arch.barrier()
+                cute.arch.griddepcontrol_launch_dependents()
         self._tables(t_e, t_lim, ntiles, base)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
