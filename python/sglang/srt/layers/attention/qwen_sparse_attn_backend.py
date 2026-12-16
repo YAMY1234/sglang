@@ -68,6 +68,9 @@ logger = logging.getLogger(__name__)
 
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+# LLK3 I2 (q38_ab key, read per call): trtllm-gen sizes the KV split from max_seq_len (2 KV steps per CTA) while
+# each CTA range follows the real seq_len, so a multiple of the stride widens the split of the draft sparse decode.
+_FMHA_KV_MULT = int(os.environ.get("SGLANG_LLK3_FMHA_KV_MULT", "1") or 1)
 _Q38_ATTN_CORE_V1 = os.environ.get("Q38_ATTN_CORE_V1", "0") == "1"
 _Q38C_ATTN_CORE_TP4 = os.environ.get("SGLANG_Q38C_ATTN_CORE_TP4", "0") == "1"
 _Q38C_GLUE_MERGE = os.environ.get("SGLANG_Q38C_GLUE_MERGE", "0") == "1"
@@ -3571,7 +3574,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             workspace_buffer=self._trtllm_workspace,
             block_tables=block_tables,
             seq_lens=valid_counts,
-            max_seq_len=stride,
+            max_seq_len=stride * _FMHA_KV_MULT,
             bmm1_scale=layer.scaling,
             bmm2_scale=1.0,
             multi_ctas_kv_counter_buffer=self._trtllm_counters[key],

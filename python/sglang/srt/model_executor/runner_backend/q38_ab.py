@@ -143,6 +143,9 @@ KEYS = {
     "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS],
     "SGLANG_LLK3_PDL_EARLY": [(m, "_PDL_EARLY", _b()) for m in _PDL_EARLY_MODS],
     "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
+    # LLK3 I2: draft sparse fmha KV split (max_seq_len = stride x MULT)
+    "SGLANG_LLK3_FMHA_KV_MULT": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_FMHA_KV_MULT",
+                                  lambda v: int(v or 1))],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
