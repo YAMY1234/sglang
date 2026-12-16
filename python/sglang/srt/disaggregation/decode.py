@@ -182,7 +182,9 @@ def _deferred_state_indices(state_layout, host) -> list:
     state_indices = []
     for state_type, src in state_layout:
         if state_type == StateType.MAMBA:
-            state_indices.append([host[src].numpy()])  # as _mamba_payload
+            ids = host[src].numpy()
+            # as _mamba_payload; PHOR5: a 2-vector = working slot + page-boundary slot
+            state_indices.append([ids] if ids.ndim == 0 else list(ids))
         elif state_type == StateType.QSA_COMPRESSED:
             state_indices.append(host[src].numpy())  # as _full_kv_pages_payload
         else:
@@ -1443,6 +1445,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         preallocated_reqs = []
         num_device_preallocated = 0
         indices_to_remove = set()
+        # PHOR5: KV tokens D may still preallocate for requests P has not sent (None: not computed yet)
+        phor_budget = None
 
         # We need to make sure that the sum of inflight tokens and allocatable tokens is greater than maximum input+output length of each inflight request
         # Otherwise it is possible for one request running decode out of memory, while all other requests are in the transfer queue that cannot be retracted.
@@ -1649,6 +1653,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=self._pre_alloc_fill_len(decode_req.req),
                     prefix_len=prefix_len,
                 )
+                if self.scheduler.phor_d is not None:
+                    # PHOR5: a capped preallocation, so a backlog P has not reached cannot take the retained pool
+                    if phor_budget is None:
+                        phor_budget = self.scheduler.phor_d.prealloc_budget(
+                            self.scheduler.disagg_decode_transfer_queue.queue
+                        )
+                    if not self.scheduler.phor_d.admit_prealloc(
+                        decode_req.req, required_alloc_tokens, phor_budget,
+                        first=num_device_preallocated == 0,
+                    ):
+                        break
+                    phor_budget -= required_alloc_tokens
 
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
@@ -1772,15 +1788,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            decode_req.req.kv.req_pool_idx
-                        ]
-                    )
-                    .cpu()
-                    .numpy()
-                ]
+                ids = state_ids.ids(
+                    self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                        decode_req.req.kv.req_pool_idx
+                    ]
+                )
+                if self.scheduler.phor_d is not None:  # PHOR5: + a slot for P's page-boundary state
+                    return list(self.scheduler.phor_d.mamba_dst(decode_req.req, ids).cpu().numpy())
+                return [ids.cpu().numpy()]
 
             def _swa_payload():
                 window_size = self.scheduler.sliding_window_size
@@ -2007,6 +2022,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         req_pool_idx
                     ]
                 )
+                if self.scheduler.phor_d is not None:  # PHOR5: + a slot for P's page-boundary state
+                    src = self.scheduler.phor_d.mamba_dst(decode_req.req, src)
             elif state_type == StateType.QSA_COMPRESSED:
                 # _full_kv_pages_payload (kv_to_page_indices) without its .cpu();
                 # with PHOR, the suffix after the mapped prefix (as _dsa_pages_payload)
@@ -3038,6 +3055,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.mm_image_tokens = cached_tokens[4].item()
         decode_req.req.mm_audio_tokens = cached_tokens[5].item()
         decode_req.req.mm_video_tokens = cached_tokens[6].item()
+        if self.scheduler.phor_d is not None:  # PHOR5: the page-boundary length P tracked (0: none)
+            decode_req.req.phor_blen = int(cached_tokens[15].item())
         decode_req.req.mm_token_counts_ready = True
         if not self.spec_algorithm.is_none():
             decode_req.req.output_topk_p = output_topk_p

@@ -1460,6 +1460,9 @@ class Req(ReqDllmMixin):
         self.phor_noread: bool = False
         self.phor_probe = None
         self.phor_d = None
+        # PHOR5: P's slot for the state at floor_page(L1 - 1) and that length (0: not tracked); D reads the length.
+        self.phor_tslot = None
+        self.phor_blen: int = 0
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should
@@ -2318,6 +2321,10 @@ class Req(ReqDllmMixin):
         )
 
 
+# PHOR5 (P): phor.PhorP.track, set when PHOR runs on a cache-less prefill server.
+_PHOR_TRACK_HOOK = None
+
+
 class _MambaRadixCacheV2TrackEntry(NamedTuple):
     track_mask: bool
     track_position: int
@@ -3150,6 +3157,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_seqlens = torch.tensor(
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
+
+        elif _PHOR_TRACK_HOOK is not None:  # PHOR5: a cache-less P tracks one page-boundary state per prompt
+            _PHOR_TRACK_HOOK(self, reqs)
 
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):

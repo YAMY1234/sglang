@@ -24,6 +24,7 @@ import torch
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.utils import phor_p_tracks
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_model_inputs,
@@ -135,7 +136,7 @@ class EagerRunner(BaseRunner):
             max_num_token=max_num_token,
             cache_loc_dtype=torch.int64,
             enable_mamba_track=(
-                get_exec().mamba.enable_mamba_extra_buffer
+                (get_exec().mamba.enable_mamba_extra_buffer or phor_p_tracks())
                 and mr.spec_algorithm.is_none()
             ),
             is_encoder_decoder=is_encoder_decoder,

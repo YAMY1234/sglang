@@ -56,6 +56,7 @@ from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     build_verify_intermediate_state_indices,
     gdn_ucache_track_snapshots,
+    phor_p_tracks,
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
@@ -1149,8 +1150,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             num_tokens=forward_batch.positions.shape[0],
             max_seqs_cap=self.prefill_graph_max_seqs,
             # Any replay of this bucket may carry prefix-cache snapshots (the
-            # extra buffer is only on with the radix cache).
-            track=get_exec().mamba.enable_mamba_extra_buffer,
+            # extra buffer is only on with the radix cache; PHOR5: or a PHOR P).
+            track=get_exec().mamba.enable_mamba_extra_buffer or phor_p_tracks(),
             cache_index_dtype=cache_indices.dtype,
             device=self.device,
             flashinfer=self.prefill_graph_flashinfer,

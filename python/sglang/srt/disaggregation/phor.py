@@ -40,6 +40,9 @@ SLAB_RESERVE_PCT = float(os.environ.get("SGLANG_PHOR_SLAB_RESERVE_PCT", "3"))
 LOW_WM = float(os.environ.get("SGLANG_PHOR_LOW_WM", "0.10"))
 HIGH_WM = float(os.environ.get("SGLANG_PHOR_HIGH_WM", "0.15"))
 MIN_PREFIX = int(os.environ.get("SGLANG_PHOR_MIN_PREFIX", "64"))
+# D's preallocations for requests P has not sent yet stay under this share of the pool (0: no cap). Length-blind:
+# it counts prompt KV tokens only.
+PREALLOC_CAP = float(os.environ.get("SGLANG_PHOR_PREALLOC_CAP", "0.10"))
 # Test only: pretend every Nth read failed its generation check (exercises the recompute path).
 TEST_FAIL_EVERY = int(os.environ.get("SGLANG_PHOR_TEST_FAIL_EVERY", "0"))
 MSG = b"PHOR"
@@ -70,6 +73,20 @@ def page_hashes(tok: np.ndarray, page: int, n_pages: int) -> np.ndarray:
             per = (t * _weights(n_pages * page)).reshape(n_pages, page).sum(axis=1, dtype=np.uint64)
             np.cumsum(per, dtype=np.uint64, out=h[1:])
     return h
+
+
+def boundary_plan(L1: int, pre: int, end: int, page: int, chunk: int) -> Tuple[int, str, int]:
+    """PHOR5, P: how a prefill chunk [pre, end) of an L1-token prompt yields the state at Lp = floor_page(L1 - 1).
+    Returns (Lp, mode, seqlen): mode "none" (not the prompt's last chunk, Lp too short, or pre off the kernel chunk
+    grid), "copy" (Lp == pre: the state before this forward), or "h" (a kernel-chunk state of this forward; seqlen is
+    the track length to pass: the backend takes the chunk state at pre + floor((seqlen - pre) / chunk) * chunk, and
+    an on-grid length would select the final state instead, so L1 on the grid passes Lp + 1)."""
+    Lp = (L1 - 1) // page * page
+    if end != L1 or Lp < max(MIN_PREFIX, page) or Lp < pre or (Lp - pre) % chunk:
+        return 0, "none", end
+    if Lp == pre:
+        return Lp, "copy", end
+    return Lp, "h", (L1 if (L1 - pre) % chunk else Lp + 1)
 
 
 def digest(tok: np.ndarray) -> bytes:
@@ -409,14 +426,18 @@ class _Entry:
 
 
 class _DReq:
-    """Per-request D state: the slab slot holding its prompt-end state, and the entry pages it maps."""
+    """Per-request D state: the slab slot holding its page-boundary state and that length, the entry pages it maps,
+    the Mamba slot P's page-boundary state lands in, and the KV tokens its preallocation took."""
 
-    __slots__ = ("slot", "mapped", "entry")
+    __slots__ = ("slot", "blen", "mapped", "entry", "bslot", "prealloc")
 
     def __init__(self):
         self.slot = None
+        self.blen = 0
         self.mapped = None
         self.entry = None
+        self.bslot = None
+        self.prealloc = 0
 
 
 class PhorD:
@@ -443,6 +464,12 @@ class PhorD:
         self.bump_stream = torch.cuda.Stream(priority=-1)
         self.stats = collections.Counter()
         self._last_log = time.monotonic()
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        self.storage = kv_storage_of(self.table, self.alloc)
+        self.sub = self.table.state_sub_pool
+        self.bfree: collections.deque = collections.deque()  # (event, boundary slot): free once its slab copy ran
+        self.cap = int(PREALLOC_CAP * self.total_tokens)
 
         # Slab (retained item state) and generation counters, in fabric memory P can map.
         item = self.lay["item"]
@@ -501,21 +528,72 @@ class PhorD:
             except zmq.ZMQError:
                 self.stats["pub_drop"] += 1
 
-    # -- admission: prompt-end item state into a slab slot
+    # -- prealloc: a second Mamba slot for P's page-boundary state (PD transfer, Mamba index pair 2)
+    def mamba_dst(self, req, ids: torch.Tensor) -> torch.Tensor:
+        """The request's Mamba destination ids: its working slot, plus a boundary slot when its prompt can become
+        an entry (P then sends the state at floor_page(L1 - 1) there and says so in the metadata)."""
+        ids = ids.reshape(1).to(torch.int64)
+        L1 = len(req.origin_input_ids)
+        if (L1 - 1) // self.page * self.page < max(MIN_PREFIX, self.page):
+            return ids
+        info = req.phor_d or _DReq()
+        req.phor_d = info
+        if info.bslot is None:
+            info.bslot = self.storage.take_state_slots(self.sub, 1)
+            if info.bslot is None:
+                self.stats["no_bslot"] += 1
+                return ids
+        b = self.alloc.state_ids(self.sub).ids(info.bslot).reshape(1).to(torch.int64)
+        return torch.cat([ids, b])
+
+    def prealloc_budget(self, transfer_queue) -> int:
+        """KV tokens D may still preallocate: the cap minus what requests not yet transferred hold."""
+        if not self.cap:
+            return 1 << 62
+        held = sum(dr.req.phor_d.prealloc for dr in transfer_queue if dr.req.phor_d is not None)
+        return self.cap - held
+
+    def admit_prealloc(self, req, need: int, budget: int, first: bool) -> bool:
+        """Admit unless the cap is spent; with nothing in flight one request always goes (no stall)."""
+        if need > budget and not (first and budget >= self.cap):
+            self.unmatch(req, 0)
+            self.stats["prealloc_capped"] += 1
+            return False
+        info = req.phor_d or _DReq()
+        req.phor_d = info
+        info.prealloc = need
+        return True
+
+    def _free_bslot(self, info, ev=None) -> None:
+        if info.bslot is not None:
+            if ev is None:
+                self.storage.free_state_slots(self.sub, info.bslot)
+            else:
+                self.bfree.append((ev, info.bslot))
+            info.bslot = None
+
+    # -- admission: P's page-boundary state into a slab slot
     def on_transferred(self, reqs) -> None:
         copied = False
         for req in reqs:
-            if len(req.origin_input_ids) < MIN_PREFIX:  # P never reads a prompt this short
+            info = req.phor_d
+            if info is None:
+                continue
+            info.prealloc = 0
+            blen = req.phor_blen
+            if info.bslot is None or blen < max(MIN_PREFIX, self.page) or blen % self.page:
+                if info.bslot is not None:
+                    self.stats["no_boundary"] += 1
+                self._free_bslot(info)
                 continue
             slot = self.free_slots.pop() if self.free_slots else self._slot_now()
             if slot is None:  # every slab entry is mapped by a running request
                 self.stats["no_slot"] += 1
+                self._free_bslot(info)
                 continue
-            info = req.phor_d or _DReq()
-            info.slot = slot
-            req.phor_d = info
+            info.slot, info.blen = slot, blen
             row = int(req.kv.req_pool_idx)
-            ids = _state_slot(self.alloc, self.table, slice(row, row + 1))
+            ids = self.alloc.state_ids(self.sub).ids(info.bslot).reshape(1).to(torch.int64)
             launch_items(self.c_src, self.c_dst, self.c_words, self.c_kind, -1, row, ids, info.slot, 0, self.zero,
                          ctas=32)
             copied = True
@@ -524,6 +602,9 @@ class PhorD:
             ev = torch.cuda.Event()
             ev.record()
             self.s.forward_stream.wait_event(ev)
+            for req in reqs:  # boundary slots go back once their copy ran (a later transfer may write them)
+                if req.phor_d is not None and req.phor_d.bslot is not None:
+                    self._free_bslot(req.phor_d, ev)
 
     # -- prealloc: map the longest retained prefix's full pages (zero copy)
     def match(self, req) -> Tuple[Optional[torch.Tensor], int]:
@@ -562,11 +643,12 @@ class PhorD:
         req.phor_d = None
         from sglang.srt.managers.schedule_batch import FINISH_ABORT
 
+        self._free_bslot(info)  # released before its transfer finished (abort)
         keep = info.slot is not None and req.finished() and not isinstance(req.finished_reason, FINISH_ABORT)
         if keep:
-            L1 = len(req.origin_input_ids)
-            keep_end = min(-(-L1 // self.page) * self.page, req.owned_kv_len())
-            if keep_end < L1:
+            L1 = info.blen  # PHOR5: the entry ends at the page boundary P tracked, before the prompt's last token
+            keep_end = L1
+            if req.owned_kv_len() < keep_end:
                 keep = False
         if not keep:
             if info.mapped is not None:
@@ -625,6 +707,8 @@ class PhorD:
             self.stats["retain"] += 1
             self._publish(b"pub", (self.sid, e.slot, e.gen, key.L1, key.k, key.hk, key.tail, key.dig,
                                    pages.astype(np.int32).tobytes()))
+        while self.bfree and self.bfree[0][0].query():
+            self.storage.free_state_slots(self.sub, self.bfree.popleft()[1])
         while self.quarantine and self.quarantine[0][0].query():
             _, pages, slot = self.quarantine.popleft()
             self.quarantined_tokens -= len(pages) * self.page
@@ -765,9 +849,27 @@ class PhorP:
         # straddling group from the pending ring it reads plus its own rows (QSA backend _qsa_head_plan).
         prof = parse_qsa_profile(scheduler.model_config.hf_config)
         self.group = prof.compress_ratio if prof is not None else 1
+        # PHOR5: D keeps the state at Lp = floor_page(L1 - 1): the next turn of a chat re-tokenizes the generation
+        # prompt's last token, so an entry at L1 would never match. P snapshots that state in the same forward
+        # (the radix extra buffer's kernel-chunk track, without a radix) into a slot of its own sent to D.
+        from sglang.srt.managers import schedule_batch as sb, schedule_policy as sp
+        from sglang.srt.mem_cache import common as mc
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.runtime_context import get_exec, mamba_cache_chunk_size
+
+        self.chunk = mamba_cache_chunk_size()
+        assert self.page % self.chunk == 0, f"PHOR: page {self.page} is not a multiple of the state chunk {self.chunk}"
+        self.storage = kv_storage_of(self.table, self.alloc)
+        self.sub = self.table.state_sub_pool
+        self.pre_copies: List[Tuple[torch.Tensor, torch.Tensor]] = []  # (working slot, boundary slot), next join
+        self.zero_slot = torch.zeros(1, dtype=torch.int64, device=self.dev)
+        if not get_exec().mamba.enable_mamba_extra_buffer:
+            sb._PHOR_TRACK_HOOK = self.track
+            sp._PHOR_CHUNK_GRID = self.chunk
+            mc._PHOR_P_RELEASE_HOOK = self.on_release
         warmup(self.dev)
-        logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d", len(self.mine["page"]),
-                    len(self.mine["item"]), READ_CTAS)
+        logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d, boundary chunk %d", len(self.mine["page"]),
+                    len(self.mine["item"]), READ_CTAS, self.chunk)
 
     def drain(self) -> None:
         while self.inbox:
@@ -894,10 +996,61 @@ class PhorP:
             self.stats["read_mid_group"] += 1
 
     def join(self, stream) -> None:
-        """Forward stream waits on this batch's reads (no host sync)."""
+        """Forward stream waits on this batch's reads (no host sync), then snapshots the boundary states that
+        equal a request's state before this forward (Lp == its extend start)."""
         for ev in self.events:
             stream.wait_event(ev)
         self.events.clear()
+        if self.pre_copies:
+            with torch.cuda.stream(stream):
+                src = torch.cat([a for a, _ in self.pre_copies])
+                dst = torch.cat([b for _, b in self.pre_copies])
+                self.storage.copy_state(self.sub, src, dst)
+            self.pre_copies.clear()
+
+    # -- PHOR5: the page-boundary state of each prompt this batch finishes
+    def track(self, batch, reqs) -> None:
+        """prepare_for_extend: rows finishing their prompt (extend_end == L1) snapshot the state at
+        Lp = floor_page(L1 - 1) into req.phor_tslot. Lp > extend start: from the forward's kernel-chunk states
+        (the radix extra buffer's track); Lp == extend start: copied before the forward (join)."""
+        mask, lens, slots = [], [], []
+        for req in reqs:
+            L1, end = len(req.origin_input_ids), req.extend_end
+            Lp, mode, seqlen = boundary_plan(L1, req.prefix_len, end, self.page, self.chunk)
+            on = False
+            if mode != "none":
+                if req.phor_tslot is None:
+                    req.phor_tslot = self.storage.take_state_slots(self.sub, 1)
+                if req.phor_tslot is None:
+                    self.stats["no_tslot"] += 1
+                else:
+                    req.phor_blen = Lp
+                    self.stats["track_" + mode] += 1
+                    if mode == "copy":
+                        row = int(req.kv.req_pool_idx)
+                        self.pre_copies.append((self.table.req_index_to_mamba_index_mapping[row : row + 1].to(
+                            torch.int64), req.phor_tslot.reshape(1).to(torch.int64)))
+                    else:
+                        on = True
+            elif end == L1:
+                req.phor_blen = 0
+                self.stats["track_none"] += 1
+            mask.append(on)
+            lens.append(seqlen)
+            slots.append(req.phor_tslot.reshape(1).to(torch.int64) if on else self.zero_slot)
+        pin = torch.cuda.is_available()
+        batch.mamba_prefill_track_mask_cpu = mask
+        batch.mamba_track_seqlens_cpu = lens
+        batch.mamba_track_indices = torch.cat(slots)
+        batch.mamba_track_mask = torch.tensor(mask, dtype=torch.bool, pin_memory=pin).to(self.dev, non_blocking=True)
+        batch.mamba_track_seqlens = torch.tensor(lens, dtype=torch.int64, pin_memory=pin).to(self.dev,
+                                                                                             non_blocking=True)
+
+    def on_release(self, req) -> None:
+        """release_kv_cache (transfer done or failed, abort, recompute): the boundary slot goes back."""
+        slot, req.phor_tslot = req.phor_tslot, None
+        req.phor_blen = 0
+        self.storage.free_state_slots(self.sub, slot)
 
     def check(self, req) -> bool:
         """At result time (the forward waited on the read, so the event is done): True = read is valid."""
