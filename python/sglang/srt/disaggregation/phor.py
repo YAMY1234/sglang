@@ -4,20 +4,22 @@ recurrent state) as cache; P reads a session prefix from D at pick and keeps no 
 Off unless SGLANG_PHOR=1 on both roles (P and D must agree: QSA compressed pages go suffix-only on both);
 off, nothing here is imported and every hook is a None check.
 
-D (PhorD): at transfer success the prompt-end item state (Mamba slot + QSA pending ring) is copied into a
-slab slot (one stream-ordered kernel). At finish the prompt pages stay (cache_protected_len covers them) and
-become an entry {slab slot, gen, pages}; pages are refcounted (entries + requests that map them). Eviction is
-LRU, lazy: only when free KV < LOW_WM of the pool, up to HIGH_WM. Evicting bumps the entry's generation
-counter (D HBM, fabric-exported) on a side stream; its pages and slot are reused only after that bump has run
-(quarantine, polled, never waited on). Entries are published to every P over the bootstrap ZMQ channel
-(NOBLOCK). A new request whose prompt extends an entry maps the entry's full pages (zero copy) and asks P for
-the suffix only (decode_prefix_len).
-ATR c1 (SGLANG_PHOR_HOST_GB > 0): a D-host tier in HOST_NUMA fabric memory on D's own node. Below LOW_WM the
-LRU unused entries move there instead of being dropped: one capped gather on the bump stream copies pages + slab
-slot; the entry stays readable in HBM until the copy has landed, then D publishes the move, bumps the HBM
-generation and quarantines the HBM pages. The host keeps a HOST_BUF_LO..HI free buffer by dropping its own LRU
-(generation bump, quarantine). Host generations live in the same fabric array (ids SLAB_SLOTS + host slot), so
-P's post-read check is the same for both tiers.
+D (PhorD): at transfer success the prompt-end item state (Mamba slot + QSA pending ring) is copied into the
+entry's state pages: spp pages of the KV pool, taken from the same token allocator as prompt pages (ATR8 single
+pool; one stream-ordered kernel). At finish the prompt pages stay (cache_protected_len covers them) and become
+an entry {id, gen, pages, state pages}; prompt pages are refcounted (entries + requests that map them), state
+pages belong to their entry alone. Pages are the only currency: eviction is LRU, lazy, only when free KV <
+LOW_WM of the pool, up to HIGH_WM. An entry id only names a generation counter (D HBM, fabric-exported); ids
+outnumber the entries the pool can hold, so they never bind. Evicting bumps the entry's generation on a side
+stream; its pages and id are reused only after that bump has run (quarantine, polled, never waited on). Entries
+are published to every P over the bootstrap ZMQ channel (NOBLOCK). A new request whose prompt extends an entry
+maps the entry's full pages (zero copy) and asks P for the suffix only (decode_prefix_len).
+ATR c1 (SGLANG_PHOR_HOST_GB > 0): a D-host tier in HOST_NUMA fabric memory on D's own node, laid out as host
+pages only (state pages included). Below LOW_WM the LRU unused entries move there instead of being dropped: one
+capped gather on the bump stream copies the pages not on host yet; the entry stays readable in HBM until the
+copy has landed, then D publishes the move, bumps the HBM generation and quarantines the HBM pages. The host
+keeps a HOST_BUF_LO..HI free buffer of pages by dropping its own LRU (generation bump, quarantine). Host
+generations live in the same fabric array (ids NH + host id), so P's post-read check is the same for both tiers.
 P (PhorP): an index of D entries (metadata only). At pick, the longest indexed prefix is read with one capped
 gather kernel per index space on a side stream from D's mapped pages into the request's own pages, then the
 entry's generation is read back; the forward waits on the read's CUDA event. At result time a changed
@@ -41,19 +43,15 @@ import torch
 logger = logging.getLogger(__name__)
 
 READ_CTAS = int(os.environ.get("SGLANG_PHOR_READ_CTAS", "64"))
-SLAB_SLOTS = int(os.environ.get("SGLANG_PHOR_SLAB", "64"))
-# Lazy slab buffer: maintain() keeps this share of slab slots free (or on their way back), evicting LRU entries.
-SLAB_RESERVE_PCT = float(os.environ.get("SGLANG_PHOR_SLAB_RESERVE_PCT", "3"))
 LOW_WM = float(os.environ.get("SGLANG_PHOR_LOW_WM", "0.10"))
 HIGH_WM = float(os.environ.get("SGLANG_PHOR_HIGH_WM", "0.15"))
 MIN_PREFIX = int(os.environ.get("SGLANG_PHOR_MIN_PREFIX", "64"))
 # D's preallocations for requests P has not sent yet stay under this share of the pool (0: no cap). Length-blind:
 # it counts prompt KV tokens only.
 PREALLOC_CAP = float(os.environ.get("SGLANG_PHOR_PREALLOC_CAP", "0.10"))
-# ATR c1: D-host tier per D rank (GiB of HOST_NUMA fabric memory; 0 = off), its slab slots (0 = 4x the HBM slab),
-# its free buffer (drop host LRU below LO, up to HI) and the CTA cap of an HBM -> host move (D decode shares SMs).
+# ATR c1: D-host tier per D rank (GiB of HOST_NUMA fabric memory, all pages; 0 = off), its free buffer (drop host
+# LRU below LO, up to HI) and the CTA cap of an HBM -> host move (D decode shares SMs).
 HOST_GB = float(os.environ.get("SGLANG_PHOR_HOST_GB", "0"))
-HOST_SLOTS = int(os.environ.get("SGLANG_PHOR_HOST_SLOTS", "0"))
 HOST_BUF_LO = float(os.environ.get("SGLANG_PHOR_HOST_BUF_LO", "0.02"))
 HOST_BUF_HI = float(os.environ.get("SGLANG_PHOR_HOST_BUF_HI", "0.04"))
 MOVE_CTAS = int(os.environ.get("SGLANG_PHOR_MOVE_CTAS", "16"))
@@ -352,7 +350,33 @@ def kernels():
         g = tl.load(gen_tab).to(tl.pointer_type(tl.int64))
         tl.store(out, tl.load(g + slot, volatile=True))
 
-    _K.update(pages=_pages, items=_items, gen=_gen)
+    # ATR8: item state <-> an entry's state pages. Segment s = (item j, item word offset, page buffer k, state page
+    # index i, cell word offset, words) from state_segments(); item index = device scalar (kind 0) or row (kind 1).
+    @triton.jit(do_not_specialize=["i_row", "i_dev", "pages", "nseg"])
+    def _segs(seg, i_tab, i_words, i_kind, i_row, i_dev, p_tab, p_words, pages, nseg,
+              TO_PAGES: tl.constexpr, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        offs = tl.arange(0, BLOCK)
+        dv = tl.load(i_dev)
+        for s in range(pid, nseg, nprog):
+            j = tl.load(seg + s * 6)
+            io = tl.load(seg + s * 6 + 1)
+            k = tl.load(seg + s * 6 + 2)
+            i = tl.load(seg + s * 6 + 3)
+            po = tl.load(seg + s * 6 + 4)
+            nw = tl.load(seg + s * 6 + 5)
+            idx = tl.where(tl.load(i_kind + j) == 0, dv, i_row)
+            a = tl.load(i_tab + j).to(tl.pointer_type(tl.int64)) + idx * tl.load(i_words + j) + io
+            b = tl.load(p_tab + k).to(tl.pointer_type(tl.int64)) + tl.load(pages + i) * tl.load(p_words + k) + po
+            for o in range(0, nw, BLOCK):
+                m = o + offs < nw
+                if TO_PAGES:
+                    tl.store(b + o + offs, tl.load(a + o + offs, mask=m), mask=m)
+                else:
+                    tl.store(a + o + offs, tl.load(b + o + offs, mask=m), mask=m)
+
+    _K.update(pages=_pages, items=_items, gen=_gen, segs=_segs)
     return _K
 
 
@@ -369,6 +393,36 @@ def launch_items(src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_f
     if nbuf:
         kernels()["items"][(max(1, min(ctas or READ_CTAS, nbuf * 4)),)](
             src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, nbuf, NCH=4, BLOCK=1024)
+
+
+def launch_segs(seg, nseg, i_tab, i_words, i_kind, i_row, i_dev, p_tab, p_words, pages, to_pages, ctas=None):
+    """ATR8: copy one request's item state into an entry's state pages (to_pages) or back into a request's slot."""
+    if nseg:
+        kernels()["segs"][(max(1, min(ctas or READ_CTAS, nseg)),)](
+            seg, i_tab, i_words, i_kind, i_row, i_dev, p_tab, p_words, pages, nseg, TO_PAGES=to_pages, BLOCK=1024)
+
+
+def state_segments(page_lens, item_lens) -> Tuple[int, np.ndarray]:
+    """ATR8: where an entry's item state lives in its state pages. The item states (89 buffers, ~59 MB) are packed
+    back to back into page cells, cell (state page i, page buffer k) = page_lens[k] bytes at page id pages[i] of
+    buffer k, in (i, k) order. Returns (spp = state pages per entry, segments int64 [n, 6]: item j, item word
+    offset, buffer k, state page index i, cell word offset, words). D and P compute it from D's layout alike."""
+    cells = [n // 8 for n in page_lens]
+    spp = -(-sum(n // 8 for n in item_lens) // sum(cells))
+    segs, i, k, used = [], 0, 0, 0
+    for j, n in enumerate(item_lens):
+        w, off = n // 8, 0
+        while off < w:
+            if used == cells[k]:
+                used, k = 0, k + 1
+                if k == len(cells):
+                    k, i = 0, i + 1
+                continue
+            take = min(w - off, cells[k] - used)
+            segs.append((j, off, k, i, used, take))
+            off, used = off + take, used + take
+    assert i < spp, (i, spp)
+    return spp, np.array(segs, dtype=np.int64).reshape(-1, 6)
 
 
 # ----------------------------------------------------------------------------------------------- layout
@@ -434,13 +488,16 @@ def _h2d(arr: np.ndarray, device) -> torch.Tensor:
 
 
 def warmup(dev) -> None:
-    """Compile the three kernels at startup (a first-pick JIT costs ~0.7 s)."""
+    """Compile the kernels at startup (a first-pick JIT costs ~0.7 s)."""
     buf = torch.zeros(64, dtype=torch.int64, device=dev)
     tab = _i64([buf.data_ptr()], dev)
     one = _i64([1], dev)
     zero = torch.zeros(1, dtype=torch.int64, device=dev)
     launch_pages(tab, tab, one, zero, zero)
     launch_items(tab, tab, one, zero, -1, 0, zero, -1, 0, zero)
+    seg = _i64([0, 0, 0, 0, 0, 1], dev)
+    for to_pages in (True, False):
+        launch_segs(seg, 1, tab, one, zero, 0, zero, tab, one, zero, to_pages)
     kernels()["gen"][(1,)](tab, 0, buf[1:2])
     torch.cuda.synchronize(dev)
 
@@ -466,10 +523,11 @@ def _check_identity_translation(allocator) -> None:
 
 # ----------------------------------------------------------------------------------------------- decode side
 class _Entry:
-    __slots__ = ("slot", "gen", "key", "pages", "uses", "superseded")
+    __slots__ = ("slot", "gen", "key", "pages", "spages", "uses", "superseded")
 
-    def __init__(self, slot, gen, key, pages):
-        self.slot, self.gen, self.key, self.pages, self.uses = slot, gen, key, pages, 0
+    def __init__(self, slot, gen, key, pages, spages):
+        # slot: the entry's id (its generation counter); spages: its own state pages (ATR8)
+        self.slot, self.gen, self.key, self.pages, self.spages, self.uses = slot, gen, key, pages, spages, 0
         # ATR6: a newer retained entry extends it (all its pages are that entry's too). Lowest value: it lives in
         # PhorD.sup / hsup, is dropped first when its tier needs room and never moves down a tier (moving it would
         # copy pages another entry already holds).
@@ -477,14 +535,15 @@ class _Entry:
 
 
 class _DReq:
-    """Per-request D state: the slab slot holding its page-boundary state and that length, the entry pages it maps,
-    the Mamba slot P's page-boundary state lands in, and the KV tokens its preallocation took."""
+    """Per-request D state: its entry id, the state pages holding its page-boundary state (device ids and their
+    pinned host copy) and that length, the entry pages it maps, the Mamba slot P's page-boundary state lands in,
+    and the KV tokens its preallocation took."""
 
-    __slots__ = ("slot", "blen", "mapped", "entry", "bslot", "prealloc", "hsrc")
+    __slots__ = ("slot", "sdev", "shost", "blen", "mapped", "entry", "bslot", "prealloc", "hsrc")
 
     def __init__(self):
         self.hsrc = None  # ATR6: the longest D-host entry this prompt extends (found by match's probe)
-        self.slot = None
+        self.slot = self.sdev = self.shost = None
         self.blen = 0
         self.mapped = None
         self.entry = None
@@ -511,9 +570,9 @@ class PhorD:
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
         self.quarantined_tokens = 0
-        self.quarantined_slots = 0
-        self.slab_reserve = max(1, int(round(SLAB_SLOTS * SLAB_RESERVE_PCT / 100)))
         self.pending_pages = 0  # pages of finished prompts kept but not yet refcounted (maintain() adds them)
+        self.state_pages = 0  # state pages of requests that are not entries yet (running, or freed after their copy)
+        self.sdrop: collections.deque = collections.deque()  # (event, device page ids, id): unkept requests' state
         self.bump_stream = torch.cuda.Stream(priority=-1)
         self.stats = collections.Counter()
         self._last_log = time.monotonic()
@@ -521,50 +580,46 @@ class PhorD:
 
         self.storage = kv_storage_of(self.table, self.alloc)
         self.sub = self.table.state_sub_pool
-        self.bfree: collections.deque = collections.deque()  # (event, boundary slot): free once its slab copy ran
+        self.bfree: collections.deque = collections.deque()  # (event, boundary slot): free once its state copy ran
         self.cap = int(PREALLOC_CAP * self.total_tokens)
 
-        # Slab (retained item state) and generation counters, in fabric memory P can map.
+        # ATR8 single pool: an entry's item state lives in spp pages of the KV pool (state_segments). Ids only name
+        # generation counters: every live or quarantined id holds spp pages of its own, so nid ids never run out.
         item = self.lay["item"]
-        self.slab_off, off = [], 0
-        for _, n, _ in item:
-            self.slab_off.append(off)
-            off += (SLAB_SLOTS * n + 255) // 256 * 256
-        # ATR c1 sizing: host slab slots first, the rest of HOST_GB in host pages (all of D's page buffers).
-        self.hslots = self.hpages = 0
-        self.moving: collections.deque = collections.deque()  # c1: (event, HBM entry, host slot, host pages, tok, keep)
-        self.moving_tokens = self.moving_slots = 0
+        self.spp, segs = state_segments([n for _, n in self.lay["page"]], [n for _, n, _ in item])
+        self.seg, self.nseg = _i64(segs.reshape(-1).tolist(), self.dev), len(segs)
+        self.nid = self.alloc.size // self.page // self.spp + 1
+        self.hslots = self.hpages = 0  # c1: host ids, host pages
+        self.moving: collections.deque = collections.deque()  # c1: (event, HBM entry, host id, host pages, tok, ...)
+        self.moving_tokens = 0
         if HOST_GB > 0:
-            self.hslots = HOST_SLOTS or 4 * SLAB_SLOTS
-            page_b = sum(n for _, n in self.lay["page"])
-            self.hpages = (int(HOST_GB * 2**30) - self.hslots * sum(n for _, n, _ in item)) // page_b
-            assert self.hpages > 0, f"PHOR host tier: {HOST_GB} GiB holds no page beside {self.hslots} slab slots"
+            self.hpages = int(HOST_GB * 2**30) // sum(n for _, n in self.lay["page"])
+            assert self.hpages >= self.spp, f"PHOR host tier: {HOST_GB} GiB holds no entry"
+            self.hslots = self.hpages // self.spp + 1
         pool = fabric_mempool(self.dev)
         with torch.cuda.use_mem_pool(pool):
-            self.slab = torch.zeros(max(off, 8), dtype=torch.uint8, device=self.dev)
-            self.gen = torch.zeros(SLAB_SLOTS + self.hslots, dtype=torch.int64, device=self.dev)
+            self.gen = torch.zeros(self.nid + self.hslots, dtype=torch.int64, device=self.dev)
         self._pool = pool
-        self.gen_cpu = np.zeros(SLAB_SLOTS + self.hslots, dtype=np.int64)
-        self.free_slots = list(range(SLAB_SLOTS - 1, -1, -1))
-        base = self.slab.data_ptr()
-        # Admission copy: working item state -> slab slot.
+        self.gen_cpu = np.zeros(self.nid + self.hslots, dtype=np.int64)
+        self.free_slots = list(range(self.nid - 1, -1, -1))  # free entry ids
+        # Admission copy: working item state -> the entry's state pages (all of D's page buffers).
         self.c_src = _i64([p for p, _, _ in item], self.dev)
-        self.c_dst = _i64([base + o for o in self.slab_off], self.dev)
         self.c_words = _i64([n // 8 for _, n, _ in item], self.dev)
         self.c_kind = _i64([k for _, _, k in item], self.dev)
+        self.pg_ptr = _i64([p for p, _ in self.lay["page"]], self.dev)
+        self.pg_words = _i64([n // 8 for _, n in self.lay["page"]], self.dev)
         self.zero = torch.zeros(1, dtype=torch.int64, device=self.dev)
 
-        ptrs = [p for p, _ in self.lay["page"]] + [p for p, _, _ in item] + [base, self.gen.data_ptr()]
+        ptrs = [p for p, _ in self.lay["page"]] + [p for p, _, _ in item] + [self.gen.data_ptr()]
         fab = {}
         for p in ptrs:
             e = fab_export(p)
             fab[e["base"]] = e
-        host = self._host_init(item, fab) if self.hslots else None
+        host = self._host_init(fab) if self.hslots else None
         self.sid = self.kv_mgr.get_session_id()
         msg = dict(
             sid=self.sid, page=self.lay["page"], item=self.lay["item"], group=self.lay["group"], fab=list(fab.values()),
-            slab=[base + o for o in self.slab_off], gen=self.gen.data_ptr(), page_size=self.page,
-            nslab=SLAB_SLOTS, host=host,
+            gen=self.gen.data_ptr(), page_size=self.page, nslab=self.nid, spp=self.spp, host=host,
         )
         self.kv_mgr._phor_fab_msg = [MSG, b"fab", pickle.dumps(msg)]
         self.kv_mgr._phor_peers = {}
@@ -573,32 +628,28 @@ class PhorD:
         mc._PHOR_RELEASE_HOOK = self.on_release
         warmup(self.dev)
         logger.info(
-            "PHOR D: %d page buffers, %d item buffers (%.1f MB/slot), slab %d slots, %d fabric segments, wm %.2f/%.2f, "
-            "host tier %d pages (%d tok) + %d slots", len(self.lay["page"]), len(item), sum(n for _, n, _ in item) / 1e6,
-            SLAB_SLOTS, len(fab), LOW_WM, HIGH_WM, self.hpages, self.hpages * self.page, self.hslots,
+            "PHOR D: %d page buffers, %d item buffers (%.1f MB/entry = %d state pages, %d segments), %d ids, "
+            "%d fabric segments, wm %.2f/%.2f, host tier %d pages (%d tok), %d host ids", len(self.lay["page"]),
+            len(item), sum(n for _, n, _ in item) / 1e6, self.spp, self.nseg, self.nid, len(fab), LOW_WM, HIGH_WM,
+            self.hpages, self.hpages * self.page, self.hslots,
         )
 
-    def _host_init(self, item, fab) -> dict:
-        """ATR c1: the D-host tier, laid out as the HBM pool (one host page array per page buffer + a host slab)."""
+    def _host_init(self, fab) -> dict:
+        """ATR c1: the D-host tier, laid out as the HBM pool (one host page array per page buffer; state pages too)."""
         offs, o = [], 0
         for _, n in self.lay["page"]:
             offs.append(o)
             o += (self.hpages * n + 255) // 256 * 256
-        ioffs = []
-        for _, n, _ in item:
-            ioffs.append(o)
-            o += (self.hslots * n + 255) // 256 * 256
         t0 = time.monotonic()
         va, size, numa, exp = host_fabric_alloc(o, self.dev.index)
         fab[exp["base"]] = exp
-        hp, hi = [va + x for x in offs], [va + x for x in ioffs]
-        self.m_src = _i64([p for p, _ in self.lay["page"]], self.dev)  # HBM -> host move tables
+        hp = [va + x for x in offs]
+        self.m_src = self.pg_ptr  # HBM -> host move tables
         self.m_dst = _i64(hp, self.dev)
-        self.m_words = _i64([n // 8 for _, n in self.lay["page"]], self.dev)
-        self.mi_dst = _i64(hi, self.dev)
+        self.m_words = self.pg_words
         self.hfree = np.arange(self.hpages, dtype=np.int64)[::-1].copy()  # stack of free host page ids
         self.nhfree = self.hpages
-        self.hfree_slots = list(range(self.hslots - 1, -1, -1))
+        self.hfree_slots = list(range(self.hslots - 1, -1, -1))  # free host ids
         self.hlru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # gid -> entry (host pages)
         self.hsup: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR6: superseded host entries
         # Host pages are shared like HBM pages: a session's entries form a chain whose prefixes share pages, so a
@@ -606,11 +657,11 @@ class PhorD:
         self.hpref = np.zeros(self.hpages, dtype=np.int32)
         self.h_of = np.full(self.ref.shape, -1, dtype=np.int64)
         self.h_rev = np.full(self.hpages, -1, dtype=np.int64)
-        self.hquar: collections.deque = collections.deque()  # (event, host pages, host slot)
+        self.hquar: collections.deque = collections.deque()  # (event, host pages, host id)
         self.hquar_pages = 0
         logger.info("PHOR D host tier: %.1f GiB HOST_NUMA %d (fabric) in %.1f s", size / 2**30, numa,
                     time.monotonic() - t0)
-        return dict(page=hp, item=hi)
+        return dict(page=hp)
 
     # -- D -> P publication (NOBLOCK; P keeps it as an index)
     def _publish(self, kind: bytes, payload) -> None:
@@ -671,7 +722,20 @@ class PhorD:
                 self.bfree.append((ev, info.bslot))
             info.bslot = None
 
-    # -- admission: P's page-boundary state into a slab slot
+    # -- admission: P's page-boundary state into the entry's state pages (ATR8: pages of the KV pool)
+    def _take_state(self):
+        """An id and spp state pages for a transferred request, or None when the pool has no spp free pages (the
+        lazy watermark keeps LOW_WM free, so only a burst gets here; that request is then not retained)."""
+        loc = self.alloc.alloc(self.spp * self.page)
+        if loc is None:
+            self.stats["no_state_room"] += 1
+            return None
+        sdev = (loc[:: self.page] // self.page).to(torch.int64)
+        shost = torch.empty(self.spp, dtype=torch.int64, pin_memory=True)
+        shost.copy_(sdev, non_blocking=True)  # read at finish (maintain), behind that event on the same stream
+        self.state_pages += self.spp
+        return self.free_slots.pop(), sdev, shost
+
     def on_transferred(self, reqs) -> None:
         copied = False
         for req in reqs:
@@ -685,18 +749,18 @@ class PhorD:
                     self.stats["no_boundary"] += 1
                 self._free_bslot(info)
                 continue
-            slot = self.free_slots.pop() if self.free_slots else self._slot_now()
-            if slot is None:  # every slab entry is mapped by a running request
-                self.stats["no_slot"] += 1
+            st = self._take_state()
+            if st is None:
                 self._free_bslot(info)
                 continue
-            info.slot, info.blen = slot, blen
+            info.slot, info.sdev, info.shost = st
+            info.blen = blen
             row = int(req.kv.req_pool_idx)
             ids = self.alloc.state_ids(self.sub).ids(info.bslot).reshape(1).to(torch.int64)
-            launch_items(self.c_src, self.c_dst, self.c_words, self.c_kind, -1, row, ids, info.slot, 0, self.zero,
-                         ctas=32)
+            launch_segs(self.seg, self.nseg, self.c_src, self.c_words, self.c_kind, row, ids, self.pg_ptr,
+                        self.pg_words, info.sdev, True, ctas=32)
             copied = True
-            self.stats["slab_copy"] += 1
+            self.stats["state_copy"] += 1
         if copied:  # the request's first decode step runs after the copy (GPU-side order only)
             ev = torch.cuda.Event()
             ev.record()
@@ -712,7 +776,7 @@ class PhorD:
         def accept(e):  # HBM entries map; the longest D-host entry it extends is kept as hsrc (no digest needed:
             if e.slot in self.lru or e.slot in self.sup:  # a page-aligned entry's hash covers its whole prompt, and
                 return True  # a collision would only reorder host drops)
-            if e.slot >= SLAB_SLOTS and not src:
+            if e.slot >= self.nid and not src:
                 src.append(e)
             return False
 
@@ -769,8 +833,10 @@ class PhorD:
                 req.kv.cache_protected_len = max(req.kv.cache_protected_len, len(info.mapped) * self.page)
                 self._drop_refs(info.mapped)
                 info.entry.uses -= 1
-            if info.slot is not None:
-                self.free_slots.append(info.slot)
+            if info.slot is not None:  # its state pages and id go back once the state copy has run
+                ev = torch.cuda.Event()
+                ev.record()
+                self.sdrop.append((ev, info.sdev, info.slot))
             return
         req.kv.cache_protected_len = max(req.kv.cache_protected_len, keep_end)
         row = self.table.req_to_token[req.kv.req_pool_idx, :keep_end:self.page]
@@ -785,13 +851,15 @@ class PhorD:
         self.pending.append((info, key, host, ev, own))
 
     def held_state_slots(self) -> int:
-        """Mamba state slots held outside request rows: boundary slots whose slab copy has not run yet."""
+        """Mamba state slots held outside request rows: boundary slots whose state copy has not run yet."""
         return len(self.bfree)
 
     def held_tokens(self) -> int:
         """Pool tokens held as cache outside the tree and request rows: refcounted entry pages (incl. those a
-        running request maps), finished prompts not yet refcounted, and quarantined pages (pool leak check)."""
-        return (int(np.count_nonzero(self.ref)) + self.pending_pages) * self.page + self.quarantined_tokens
+        running request maps and entries' state pages), finished prompts not yet refcounted, state pages of
+        requests that are not entries yet, and quarantined pages (pool leak check)."""
+        return ((int(np.count_nonzero(self.ref)) + self.pending_pages + self.state_pages) * self.page
+                + self.quarantined_tokens)
 
     def _drop_refs(self, pages: np.ndarray) -> None:
         self.ref[pages] -= 1
@@ -808,7 +876,6 @@ class PhorD:
             self.h_of[pages] = -1
         self.quarantine.append((ev, pages, slot))
         self.quarantined_tokens += len(pages) * self.page
-        self.quarantined_slots += slot is not None
 
     # -- every scheduler iteration: finalize entries, release quarantine, lazy watermark eviction
     def maintain(self) -> None:
@@ -831,15 +898,23 @@ class PhorD:
                 self.hsup[he.slot] = he
                 he.superseded = True
                 self.stats["hsup"] += 1
+            spages = info.shost.numpy().copy()  # its D2H ran before this entry's event (same stream)
+            self.state_pages -= self.spp
             self.ref[pages] += 1
-            e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
+            self.ref[spages] += 1
+            e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages, spages)
             self.lru[e.slot] = e
             self.index.add(key, e)
             self.stats["retain"] += 1
             self._publish(b"pub", (self.sid, e.slot, e.gen, key.L1, key.k, key.hk, key.tail, key.dig,
-                                   pages.astype(np.int32).tobytes()))
+                                   pages.astype(np.int32).tobytes(), spages.astype(np.int32).tobytes()))
         while self.bfree and self.bfree[0][0].query():
             self.storage.free_state_slots(self.sub, self.bfree.popleft()[1])
+        while self.sdrop and self.sdrop[0][0].query():
+            _, sdev, slot = self.sdrop.popleft()
+            self.alloc.free_page_ids(sdev)
+            self.free_slots.append(slot)
+            self.state_pages -= self.spp
         while self.quarantine and self.quarantine[0][0].query():
             _, pages, slot = self.quarantine.popleft()
             self.quarantined_tokens -= len(pages) * self.page
@@ -847,12 +922,8 @@ class PhorD:
                 self.alloc.free_page_ids(_h2d(pages, self.dev))
             if slot is not None:
                 self.free_slots.append(slot)
-                self.quarantined_slots -= 1
         if self.hslots:
             self._host_maintain()
-        short = self.slab_reserve - len(self.free_slots) - self.quarantined_slots - self.moving_slots
-        if short > 0:
-            self._evict_lru(short)
         free = self.alloc.available_size() + self.quarantined_tokens + self.moving_tokens
         if free < LOW_WM * self.total_tokens:
             if self.hslots:
@@ -871,6 +942,9 @@ class PhorD:
                         len(self.lru) + len(self.sup),
                         int(np.count_nonzero(self.ref)) * self.page, self.alloc.available_size() / self.total_tokens,
                         self.quarantined_tokens, host, dict(self.stats))
+            logger.info("PHOR D pool: state %d tok in entries (%d each) + %d tok of running requests, ids free %d",
+                        (len(self.lru) + len(self.sup)) * self.spp * self.page, self.spp * self.page,
+                        self.state_pages * self.page, len(self.free_slots))
 
     def _victims(self):
         """Eviction order (ATR6): superseded entries first (lowest value, never moved), then the LRU."""
@@ -889,25 +963,6 @@ class PhorD:
         if evicted:
             self.stats["evict_urgent" if self.hslots else "evict_wm"] += len(evicted)
             self._publish(b"evict", (self.sid, evicted))
-
-    def _evict_lru(self, n: int) -> None:
-        """Evict the n least recently used entries no running request maps (the slab's lazy buffer); with the host
-        tier they move there instead."""
-        victims = []
-        for e in itertools.chain(self.sup.values(), self.lru.values()):
-            if len(victims) == n:
-                break
-            if not e.uses:
-                victims.append(e)
-        dropped = []
-        for e in victims:
-            if self.hslots and not e.superseded and self._move(e):
-                continue
-            self._evict(e)
-            dropped.append((e.slot, e.gen))
-        self.stats["evict_reserve"] += len(victims)
-        if dropped:
-            self._publish(b"evict", (self.sid, dropped))
 
     # -- ATR c1: HBM -> D-host tier
     def offload_until(self, target_free: float) -> None:
@@ -930,46 +985,43 @@ class PhorD:
         if dropped:
             self._publish(b"evict", (self.sid, dropped))
 
-    def _move(self, e: _Entry, steal: bool = False) -> Optional[torch.cuda.Event]:
-        """Copy an unused HBM entry to the host tier (pages not on host yet + its slab slot), one capped gather on the
-        bump stream. It stays readable in HBM until the copy has landed (_host_maintain publishes the move then).
-        steal: the caller takes the HBM slab slot now, so the HBM generation is bumped right after the copy and the
-        caller's stream waits on the returned event before rewriting the slot. Returns None if the host has no room."""
+    def _move(self, e: _Entry) -> Optional[torch.cuda.Event]:
+        """Copy an unused HBM entry to the host tier (prompt pages not on host yet + its state pages), one capped
+        gather on the bump stream. It stays readable in HBM until the copy has landed (_host_maintain publishes the
+        move then). Returns None if the host has no room."""
         hh = self.h_of[e.pages]
         new = hh < 0
         n = int(np.count_nonzero(new))
-        if not self.hfree_slots or self.nhfree < n:
+        if not self.hfree_slots or self.nhfree < n + self.spp:
             self.stats["move_noroom"] += 1
             return None
         hs = self.hfree_slots.pop()
+        top = self.nhfree
         hp = hh.copy()
-        hp[new] = self.hfree[self.nhfree - n : self.nhfree]
-        self.nhfree -= n
+        hp[new] = self.hfree[top - n : top]
+        hsp = self.hfree[top - n - self.spp : top - n].copy()
+        self.nhfree -= n + self.spp
         sh = new & (self.ref[e.pages] > 1)  # stays in HBM under another entry: later moves reuse this copy
         self.h_of[e.pages[sh]] = hp[sh]
         self.h_rev[hp[sh]] = e.pages[sh]
         self.hpref[hp] += 1
+        self.hpref[hsp] += 1
         del self.lru[e.slot]
         self.index.remove(e.key, e)
-        tok = int(np.count_nonzero(self.ref[e.pages] == 1)) * self.page
+        tok = (int(np.count_nonzero(self.ref[e.pages] == 1)) + self.spp) * self.page
         with torch.cuda.stream(self.bump_stream):
-            sp, dp = _h2d(e.pages[new], self.dev), _h2d(hp[new], self.dev)
+            sp = _h2d(np.concatenate([e.pages[new], e.spages]), self.dev)
+            dp = _h2d(np.concatenate([hp[new], hsp]), self.dev)
             launch_pages(self.m_src, self.m_dst, self.m_words, sp, dp, ctas=MOVE_CTAS)
-            launch_items(self.c_dst, self.mi_dst, self.c_words, self.c_kind, e.slot, 0, self.zero, hs, 0, self.zero,
-                         ctas=MOVE_CTAS)
-            if steal:
-                self.gen_cpu[e.slot] += 1
-                self.gen[e.slot : e.slot + 1].fill_(int(self.gen_cpu[e.slot]))
             ev = torch.cuda.Event()
             ev.record(self.bump_stream)
-        self.moving.append((ev, e, hs, hp, tok, steal, (sp, dp)))
+        self.moving.append((ev, e, hs, hp, hsp, tok, (sp, dp)))
         self.moving_tokens += tok
-        self.moving_slots += not steal
-        self.stats["move_copy_tok"] += n * self.page
+        self.stats["move_copy_tok"] += (n + self.spp) * self.page
         return ev
 
     def _hdrop(self, he: _Entry) -> Tuple[int, int]:
-        """Drop a host entry (host LRU buffer): bump its generation; its pages and slot are reused after the bump."""
+        """Drop a host entry (host LRU buffer): bump its generation; its pages and id are reused after the bump."""
         if self.hsup.get(he.slot) is he:
             del self.hsup[he.slot]
             self.stats["hdrop_sup"] += 1
@@ -982,11 +1034,12 @@ class PhorD:
             ev = torch.cuda.Event()
             ev.record(self.bump_stream)
         self.hpref[he.pages] -= 1
-        dead = he.pages[self.hpref[he.pages] == 0]
+        self.hpref[he.spages] -= 1
+        dead = np.concatenate([he.pages[self.hpref[he.pages] == 0], he.spages])
         hb = self.h_rev[dead]
         self.h_of[hb[hb >= 0]] = -1
         self.h_rev[dead] = -1
-        self.hquar.append((ev, dead, he.slot - SLAB_SLOTS))
+        self.hquar.append((ev, dead, he.slot - self.nid))
         self.hquar_pages += len(dead)
         self.stats["hdrop"] += 1
         return he.slot, he.gen
@@ -995,21 +1048,16 @@ class PhorD:
         """Land finished moves (publish, then invalidate and free the HBM copy), return dropped host pages, and keep
         the host's free buffer by dropping its LRU entries."""
         while self.moving and self.moving[0][0].query():
-            ev, e, hs, hp, tok, steal, _ = self.moving.popleft()
+            ev, e, hs, hp, hsp, tok, _ = self.moving.popleft()
             self.moving_tokens -= tok
-            self.moving_slots -= not steal
-            g = SLAB_SLOTS + hs
-            he = _Entry(g, int(self.gen_cpu[g]), e.key, hp)
+            g = self.nid + hs
+            he = _Entry(g, int(self.gen_cpu[g]), e.key, hp, hsp)
             self.hlru[g] = he
             self.index.add(e.key, he)  # D's own probe names it as a prompt's hsrc (never maps it)
             k = e.key
             self._publish(b"move", (self.sid, e.slot, e.gen, g, he.gen, k.L1, k.k, k.hk, k.tail, k.dig,
-                                    hp.astype(np.int32).tobytes()))
-            if steal:  # generation already bumped and the slot already reused: only the pages it alone held go
-                self.ref[e.pages] -= 1
-                self._quarantine(ev, e.pages[self.ref[e.pages] == 0], None)
-            else:
-                self._bump_free(e)
+                                    hp.astype(np.int32).tobytes(), hsp.astype(np.int32).tobytes()))
+            self._bump_free(e)
             self.stats["move"] += 1
             self.stats["move_tok"] += len(hp) * self.page
         while self.hquar and self.hquar[0][0].query():
@@ -1020,8 +1068,7 @@ class PhorD:
             self.hfree_slots.append(hs)
 
         def room(frac):
-            return (self.nhfree + self.hquar_pages >= frac * self.hpages
-                    and len(self.hfree_slots) + len(self.hquar) >= frac * self.hslots)
+            return self.nhfree + self.hquar_pages >= frac * self.hpages
 
         if not room(HOST_BUF_LO):
             dropped = []
@@ -1032,24 +1079,7 @@ class PhorD:
             if dropped:
                 self._publish(b"evict", (self.sid, dropped))
 
-    def _slot_now(self) -> Optional[int]:
-        """A slot for an admission arriving past the reserve (a burst): the LRU unused entry's. Its slab copy
-        runs after the generation bump on the GPU (stream order); the host does not wait."""
-        e = next((e for e in itertools.chain(self.sup.values(), self.lru.values()) if not e.uses), None)
-        if e is None:
-            return None
-        if self.hslots and not e.superseded:  # c1: the victim moves to host; its slot is rewritten after the copy
-            ev = self._move(e, steal=True)
-            if ev is not None:
-                torch.cuda.current_stream().wait_event(ev)
-                self.stats["move_burst"] += 1
-                return e.slot
-        torch.cuda.current_stream().wait_event(self._evict(e, keep_slot=True))
-        self._publish(b"evict", (self.sid, [(e.slot, e.gen)]))
-        self.stats["evict_burst"] += 1
-        return e.slot
-
-    def _evict(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
+    def _evict(self, e: _Entry) -> torch.cuda.Event:
         if self.sup.get(e.slot) is e:
             del self.sup[e.slot]
             self.stats["evict_sup"] += 1
@@ -1057,18 +1087,20 @@ class PhorD:
             del self.lru[e.slot]
         self.index.remove(e.key, e)
         self.stats["evict"] += 1
-        return self._bump_free(e, keep_slot)
+        return self._bump_free(e)
 
-    def _bump_free(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
-        """Invalidate an HBM entry (generation bump on the side stream) and quarantine what it alone held."""
+    def _bump_free(self, e: _Entry) -> torch.cuda.Event:
+        """Invalidate an HBM entry (generation bump on the side stream) and quarantine what it alone held (its
+        state pages and the prompt pages no other entry or request refcounts) with its id."""
         self.gen_cpu[e.slot] += 1
         with torch.cuda.stream(self.bump_stream):
             self.gen[e.slot : e.slot + 1].fill_(int(self.gen_cpu[e.slot]))
             ev = torch.cuda.Event()
             ev.record(self.bump_stream)
         self.ref[e.pages] -= 1
-        dead = e.pages[self.ref[e.pages] == 0]
-        self._quarantine(ev, dead, None if keep_slot else e.slot)
+        self.ref[e.spages] -= 1
+        dead = np.concatenate([e.pages[self.ref[e.pages] == 0], e.spages])
+        self._quarantine(ev, dead, e.slot)
         return ev
 
 
@@ -1100,24 +1132,34 @@ class _DPeer:
         self.p_src = _i64([va(msg["page"][j][0]) for _, j in pp], dev)
         self.p_dst = _i64([mine["page"][i][0] for i, _ in pp], dev)
         self.p_words = _i64([mine["page"][i][1] // 8 for i, _ in pp], dev)
-        self.i_src = _i64([va(msg["slab"][j]) for _, j in ip], dev)
         self.i_dst = _i64([mine["item"][i][0] for i, _ in ip], dev)
         self.i_words = _i64([mine["item"][i][1] // 8 for i, _ in ip], dev)
         self.i_kind = _i64([mine["item"][i][2] for i, _ in ip], dev)
+        # ATR8: an entry's item state lives in its state pages across all of D's page buffers (state_segments of
+        # D's layout); P reads the segments of the items it pairs, into its own items.
+        spp, segs = state_segments([n for _, n in msg["page"]], [n for _, n, _ in msg["item"]])
+        if spp != msg["spp"]:
+            raise RuntimeError(f"PHOR: D {self.sid} state pages {msg['spp']} != {spp} from its layout")
+        mine_of = {j: i for i, j in ip}
+        segs = segs[np.isin(segs[:, 0], list(mine_of))]
+        segs[:, 0] = [mine_of[int(j)] for j in segs[:, 0]]
+        self.seg, self.nseg = _i64(segs.reshape(-1).tolist(), dev), len(segs)
+        self.s_src = _i64([va(p) for p, _ in msg["page"]], dev)
+        self.s_words = _i64([n // 8 for _, n in msg["page"]], dev)
         self.gen_tab = _i64([va(msg["gen"])], dev)
         # ATR c1: D's host tier, same buffer order as its HBM pool; generation ids >= nslab are host entries.
-        self.nslab = msg.get("nslab", 1 << 62)
+        self.nslab = msg["nslab"]
         host = msg.get("host")
-        self.h_src = self.hi_src = None
+        self.h_src = self.hs_src = None
         if host:
             self.h_src = _i64([va(host["page"][j]) for _, j in pp], dev)
-            self.hi_src = _i64([va(host["item"][j]) for _, j in ip], dev)
+            self.hs_src = _i64([va(x) for x in host["page"]], dev)
 
     def tables(self, slot: int):
-        """(page src, item src, item index) of the tier that holds generation id slot."""
+        """(page src, state page src) of the tier that holds generation id slot."""
         if slot < self.nslab:
-            return self.p_src, self.i_src, slot
-        return self.h_src, self.hi_src, slot - self.nslab
+            return self.p_src, self.s_src
+        return self.h_src, self.hs_src
 
 
 class _Read:
@@ -1227,17 +1269,17 @@ class PhorP:
                     except Exception as e:  # a D this P cannot read stays a plain PD peer
                         logger.error("PHOR P: D %s not mapped: %r", msg["sid"], e)
             elif kind == b"pub":
-                sid, slot, gen, L1, k, hk, tail, dig, pages = msg
+                sid, slot, gen, L1, k, hk, tail, dig, pages, spages = msg
                 key = Key.__new__(Key)
                 key.L1, key.k, key.hk, key.tail, key.dig = L1, k, hk, tail, dig
                 old = self.by_slot.pop((sid, slot), None)
                 if old is not None:
                     self.index.remove(old[0], old[1])
-                val = (sid, slot, gen, np.frombuffer(pages, dtype=np.int32))
+                val = (sid, slot, gen, np.frombuffer(pages, dtype=np.int32), np.frombuffer(spages, dtype=np.int32))
                 self.index.add(key, val)
                 self.by_slot[(sid, slot)] = (key, val)
             elif kind == b"move":  # ATR c1: an entry left D HBM for D's host tier (same key, new location)
-                sid, oslot, ogen, slot, gen, L1, k, hk, tail, dig, pages = msg
+                sid, oslot, ogen, slot, gen, L1, k, hk, tail, dig, pages, spages = msg
                 old = self.by_slot.get((sid, oslot))
                 if old is not None and old[1][2] == ogen:
                     del self.by_slot[(sid, oslot)]
@@ -1247,7 +1289,7 @@ class PhorP:
                 stale = self.by_slot.pop((sid, slot), None)
                 if stale is not None:
                     self.index.remove(stale[0], stale[1])
-                val = (sid, slot, gen, np.frombuffer(pages, dtype=np.int32))
+                val = (sid, slot, gen, np.frombuffer(pages, dtype=np.int32), np.frombuffer(spages, dtype=np.int32))
                 self.index.add(key, val)
                 self.by_slot[(sid, slot)] = (key, val)
                 self.stats["moved_in"] += 1
@@ -1313,7 +1355,7 @@ class PhorP:
             req.prefix_len = 0
             req.phor_read = None
             return
-        key, (sid, slot, gen, dpages), need = plan
+        key, (sid, slot, gen, dpages, spages), need = plan
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         n = need // self.page
@@ -1341,31 +1383,33 @@ class PhorP:
         r.out = torch.empty(1, dtype=torch.int64, device=self.dev)
         r.host = torch.empty(1, dtype=torch.int64, pin_memory=True)
         r.t0, r.t1, r.ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), torch.cuda.Event()
-        p_src, i_src, islot = peer.tables(slot)
+        p_src, s_src = peer.tables(slot)
         if fast:
             # Race-free by construction: the pages and the slot were free at pick, so no forward in flight reads or
             # writes them, and P frees pages and slots only after the forward and the transfer that used them are
             # done. The read waits only for its ids (mark event), not for the forward in flight.
             self.stream.wait_event(self.mark_ev)
             with torch.cuda.stream(self.stream):
-                sp = _h2d(dpages[:n], self.dev)
+                both = _h2d(np.concatenate([dpages[:n], spages]), self.dev)  # prompt pages, then state pages
             dp = fp[:n]
             mslot = ms.reshape(1)
             self.stats["read_under_fwd"] += 1
         else:
-            sp = _h2d(dpages[:n], self.dev)
+            both = _h2d(np.concatenate([dpages[:n], spages]), self.dev)
             dp = (loc[:: self.page] // self.page).to(torch.int64)
             mslot = _state_slot(self.alloc, self.table, slice(row, row + 1))
             self.stream.wait_stream(torch.cuda.current_stream())  # the row/slot writes above, and the H2D
+        sp, ssp = both[:n], both[n:]
         with torch.cuda.stream(self.stream):
             r.t0.record()
             launch_pages(p_src, peer.p_dst, peer.p_words, sp, dp)
-            launch_items(i_src, peer.i_dst, peer.i_words, peer.i_kind, islot, 0, self.zero, -1, row, mslot)
+            launch_segs(peer.seg, peer.nseg, peer.i_dst, peer.i_words, peer.i_kind, row, mslot, s_src, peer.s_words,
+                        ssp, False)
             kernels()["gen"][(1,)](peer.gen_tab, slot, r.out)
             r.host.copy_(r.out, non_blocking=True)
             r.t1.record()
             r.ev.record()
-        r.keep = (sp, dp, mslot, loc)
+        r.keep = (both, dp, mslot, loc)
         req.phor_read = r
         self.events.append(r.ev)
         self.batch_reads.append(r)
