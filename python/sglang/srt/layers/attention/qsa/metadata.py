@@ -260,11 +260,36 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         )
 
 
+_PENDING_RING_ROWS: dict = {}
+
+
+def _max_paged_rows() -> int:
+    """Rows per request of the widest paged forward (target verify / draft extend = draft tokens);
+    0 until the spec config is published."""
+    try:
+        from sglang.srt.runtime_context import max_speculative_num_draft_tokens
+
+        return int(max_speculative_num_draft_tokens() or 0)
+    except (ValueError, AttributeError):
+        return -1
+
+
 def pending_ring_rows(compress_ratio: int) -> int:
     """Pending-ring rows per request slot. A paged forward of T rows that completes a group at
     row j writes T - 1 - j later rows; a ring of ratio * groups >= T + ratio - 1 rows keeps them off
-    the group's older members. SM107 keeps two groups (MTP verify, T = 4); other devices one."""
-    return compress_ratio * (2 if is_sm107() else 1)
+    the group's older members. SM107 keeps two groups (MTP verify, T = 4); other devices one.
+    DRAFTK1: T > ratio (MTP k >= 4) takes ceil((T + ratio - 1) / ratio) groups (k4 2, k5/k6 3)."""
+    rows = _PENDING_RING_ROWS.get(compress_ratio)
+    if rows is not None:
+        return rows
+    groups = 2 if is_sm107() else 1
+    t = _max_paged_rows()
+    if t > compress_ratio:
+        groups = max(groups, -(-(t + compress_ratio - 1) // compress_ratio))
+    rows = compress_ratio * groups
+    if t >= 0:
+        _PENDING_RING_ROWS[compress_ratio] = rows
+    return rows
 
 
 def build_pending_ring_slots(
