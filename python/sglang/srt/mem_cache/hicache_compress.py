@@ -46,6 +46,7 @@ TAIL_PAGES_ENV = "SGLANG_HICACHE_COMPRESS_TAIL_PAGES"
 ENC_CTAS_ENV = "SGLANG_HICACHE_COMPRESS_ENC_CTAS"
 VERIFY_ENV = "SGLANG_HICACHE_COMPRESS_VERIFY"
 RUNTIME_PAGES_ENV = "SGLANG_HICACHE_COMPRESS_RUNTIME_PAGES"
+GEN_CHECK_ENV = "SGLANG_HICACHE_COMPRESS_GEN_CHECK"
 RUNTIME_TABLES = "runtime"  # SGLANG_HICACHE_COMPRESS_TABLES=runtime: build the tables from the first write-backs
 
 
@@ -70,6 +71,11 @@ ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next p
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
 RUNTIME = os.environ.get(TABLES_ENV, "") == RUNTIME_TABLES
 RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 2048)  # fewer pages give a worse indexer table
+# Debug (default off): "count" / "raise" on a load-back of a host page with no encode submitted since its last
+# alloc or free (pool_host/compressed.py, gen_check_load).
+GEN_CHECK = os.environ.get(GEN_CHECK_ENV, "").strip().lower()
+if GEN_CHECK not in ("", "count", "raise"):
+    raise ValueError(f"{GEN_CHECK_ENV}={GEN_CHECK!r}: expected 'count' or 'raise'")
 for _name, _v in ((SLOT_KV_ENV, SLOT_KV), (SLOT_IDX_ENV, SLOT_IDX)):
     if not 0.1 < _v <= 1.0:
         raise ValueError(f"{_name}={_v}: expected a slot fraction in (0.1, 1]")
