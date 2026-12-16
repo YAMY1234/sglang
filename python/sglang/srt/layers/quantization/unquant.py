@@ -482,7 +482,9 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
 
-            compile_pub(x_2d, weight.T, out, True, tactic, mode == "2", _tep_rank())
+            compile_pub(x_2d, weight.T, out, True, tactic, False, _tep_rank())
+            if mode == "2":  # F; a fold site (LLHC2) takes SR, so mode 2 compiles both
+                compile_pub(x_2d, weight.T, out, True, tactic, True, _tep_rank())
             _TEP_PUB_READY.add(rkey)
         return None
     if rkey not in _TEP_PUB_READY:

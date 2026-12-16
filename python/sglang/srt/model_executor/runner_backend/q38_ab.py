@@ -51,6 +51,10 @@ _TF = f"{_MR}.hc_decode_tc_first"
 _FD = "sglang.srt.layers.quantization.q38_fp8d"
 
 
+def _pfold(v):
+    return sys.modules.get("sglang.srt.layers.q38_hcpf") if v == "1" else None
+
+
 def _fold(v):
     return sys.modules.get(_HF) if v == "1" else None
 
@@ -130,6 +134,10 @@ KEYS = {
     # SKEW1 split-K PDL trigger before the weight TMA loop (dense_bf16_gemm_sm100_splitk{,_epilogue}.py,
     # sm107_bf16_smallm._cluster_out): read per call, part of every compile-cache key on those paths
     "SGLANG_Q38_SPLITK_EARLY_TRIGGER": [],
+    # LLHC2 form c (llhc2/ovl): the qwen4_exp read / write-back sites test their module-level _HCPF handle per call
+    "SGLANG_Q38_HC_PFOLD": [("sglang.srt.models.qwen4_exp", "_HCPF", _pfold)],
+    # HCK1 UPF (hck1/ovl/fupf1): hcpf_splitk's gate epilogue prefetches mX / rstd after the grid wait; read per call
+    "SGLANG_Q38_HC_UPF": [],
     # AR1 finalize-AR early PDL trigger (all_reduce_fusion.moe_finalize_shared_gate_all_reduce reads it per call;
     # its own JIT instantiation, same arithmetic and transport)
     "SGLANG_Q38_FIN_EARLY_TRIGGER": [],
@@ -170,6 +178,7 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
+            "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on"}
 
 _cur = 0

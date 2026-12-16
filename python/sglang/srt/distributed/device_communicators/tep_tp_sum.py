@@ -8,6 +8,7 @@ rank makes.
 """
 import logging
 import os
+import sys
 
 import torch
 
@@ -16,6 +17,20 @@ _MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 
 _WIDE_LOGGED: set = set()
 _PUB_LOGGED: set = set()
 _STATE = {"op": None, "calls": 0, "arm": None, "pending": None}
+_HCPF_MOD = "sglang.srt.layers.q38_hcpf"
+
+
+def _fold_npins():
+    from sglang.kernels.ops.gemm import hcpf_kern
+
+    return {hcpf_kern.NPIN, sys.modules[_HCPF_MOD].SLOTS}
+
+
+def _fold_pub_ready(rank) -> bool:
+    """AR1 x LLHC2: the reduce-only folded TP sum is compiled for every partial-slot count (outside capture)."""
+    from sglang.kernels.ops.gemm import hcpf_kern
+
+    return all((int(rank), int(n), True) in hcpf_kern._TP_FOLD for n in _fold_npins())
 
 
 def pub_mode() -> int:
@@ -53,6 +68,12 @@ def take_publish(out, fused: bool = False):
 
     if not tep_allreduce.TepTpSum.takes(out):
         return None
+    hcpf = sys.modules.get(_HCPF_MOD)
+    if hcpf is not None and hcpf.wants("attn", out.shape[0]):
+        # LLHC2 fold site: the folded TP sum runs reduce-only (SR); F would skip the fold launch, so it is SR here
+        if not _fold_pub_ready(_STATE["op"].rank):
+            return None
+        fused = False
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot, bool(fused))
     if (out.shape[0], bool(fused)) not in _PUB_LOGGED:
@@ -93,9 +114,19 @@ def all_reduce(group, x):
         if capturing:
             return None
         _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
+        if _HCPF_MOD in sys.modules:  # LLHC2: compile the folded launch outside any capture
+            from sglang.kernels.ops.gemm import hcpf_kern
+
+            for npin in _fold_npins():
+                hcpf_kern._tp_fold_fn(dist.get_rank(), npin)
     if not capturing:
         if pub_on():
             _STATE["op"].compile_pub()
+            if _HCPF_MOD in sys.modules:  # AR1 x LLHC2: the reduce-only folded launch
+                from sglang.kernels.ops.gemm import hcpf_kern
+
+                for npin in _fold_npins():
+                    hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True)
         return None
     x = x.contiguous()
     if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
@@ -103,6 +134,11 @@ def all_reduce(group, x):
         logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
+    hcpf = sys.modules.get(_HCPF_MOD)
+    if hcpf is not None and hcpf.wants("attn", x.shape[0]):  # LLHC2: the attention write-back folded in
+        if pending is not None:
+            assert pending[2] == slot and not pending[3], (pending, slot)
+        return hcpf.tp_sum(_STATE["op"], x, slot, pub=pending is not None)
     if pending is not None:
         assert pending[2] == slot, (pending, slot)
         if pending[3]:  # F: the GEMM already wrote the sum into x
