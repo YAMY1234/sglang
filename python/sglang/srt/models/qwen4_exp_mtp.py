@@ -32,6 +32,16 @@ assert not (_L44_ELFOLD and __import__("os").environ.get("SGLANG_Q38_HEAD_GEMM_F
 
 _HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42: see hyperconnection.py
 _l42_zero_gate = None
+# SGLANG_Q38_DRAFT_ENTRY_CAT (default 0): the input fusion as entry_prep + one GEMM on [W_e | W_h] (MOED2 2b);
+# 1 = cuBLAS, mm = mid_rows MidMm KS 8 up to 96 GEMM rows (cuBLAS above; moed2-ecat1: MidMm -8.3 / -6.7 us vs stock
+# at 64 / 96 rows, cuBLAS better from 192). Q2: one bf16 rounding instead of three.
+_ENTRY_CAT = os.environ.get("SGLANG_Q38_DRAFT_ENTRY_CAT", "0")
+assert _ENTRY_CAT == "0" or not (_L44_ELFOLD or _HEAD_GEMM_FOLD), "SGLANG_Q38_DRAFT_ENTRY_CAT replaces the folded add"
+_ENTRY_KS = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_KS", "8"))  # MidMm K split; 0 = default_plan
+_ENTRY_MM_MAX = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_MM_MAX_ROWS", "96"))
+
+
+_ENTRY_LOGGED = set()
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -120,9 +130,56 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._init_pre_fc_norms(config)
         return self._fuse_residual_linear_shared
 
+    def _entry_cat(self, input_embeds: torch.Tensor, hidden_states: torch.Tensor):
+        """[R, G*H] = fc_embedding(norm_e(e)) + fc_hidden(norm_h(h)) per stream, or None to take the stock path."""
+        rows = input_embeds.shape[0]
+        if not (
+            input_embeds.dim() == 2
+            and hidden_states.dim() == 2
+            and hidden_states.shape == (rows, self.hc_count * self.hidden_size)
+            and input_embeds.dtype == hidden_states.dtype == torch.bfloat16
+            and input_embeds.stride(1) == 1
+            and hidden_states.stride(1) == 1
+        ):
+            return None
+        from sglang.kernels.ops.layernorm import q38_draft_entry as qde
+
+        w = getattr(self, "_entry_w", None)
+        if w is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            w = self._entry_w = qde.cat_weight(self.fc_embedding.weight.data, self.fc_hidden.weight.data)
+        a = qde.entry_prep(
+            input_embeds, hidden_states,
+            self.pre_fc_norm_embedding.weight.data, self.pre_fc_norm_embedding.variance_epsilon,
+            self.pre_fc_norm_hidden.weight.data, self.pre_fc_norm_hidden.variance_epsilon,
+            self.hc_count,
+        )
+        m = a.shape[0]
+        mm = _ENTRY_CAT == "mm" and 0 < m <= min(_ENTRY_MM_MAX, 256)
+        if mm:
+            from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import Plan, default_plan, mid_mm_raw, mma_rows
+
+            if _ENTRY_KS:
+                st = max(2, min(10, (200 << 10) // ((128 + mma_rows(m)) * 128)))
+                plan = Plan(_ENTRY_KS, 4, st, 1)
+            else:
+                plan = default_plan(w.shape[0], w.shape[1], m, False)
+            out = mid_mm_raw(a, w, plan, pdl=True)
+        else:
+            out = torch.mm(a, w.T)
+        if (m, mm) not in _ENTRY_LOGGED:
+            _ENTRY_LOGGED.add((m, mm))
+            logger.info("Q38_DRAFT_ENTRY_CAT_ENGAGED rows=%d gemm_rows=%d gemm=%s", rows, m, "midmm" if mm else "cublas")
+        return out.view(rows, self.hc_count * self.hidden_size)
+
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
+        if _ENTRY_CAT != "0":
+            fused = self._entry_cat(input_embeds, hidden_states)
+            if fused is not None:
+                return fused
         input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
