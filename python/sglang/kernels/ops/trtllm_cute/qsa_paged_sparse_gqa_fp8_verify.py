@@ -160,6 +160,9 @@ _STAGGER = 0
 #: CTA without tiles zeroes O before its epilogue, and the request-row / scale loads go first (as bit 1). Bit 4 (16)
 #: = group union bitmap (wide plan, block-id mode): the bits phase also sets one bit a four-token group in raw slot 0
 #: after the group list, and the scan reads one word a 128-token unit (lane-interleaved units, one block combine).
+#: Bit 5 (32) = coalesced q copy: softmax warp w copies rows w, w + 4, .. one 16-byte chunk a lane (was 32 copies a
+#: row's thread, 32 lines an instruction), then a 128-thread barrier before the rows are read. Bit 6 (64, with 16) =
+#: dense unit words (> 6 groups) of the group-bitmap scan extracted by the whole warp (one bit a lane).
 _PWS = 0
 
 
@@ -438,7 +441,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.u_ug = lay.u_ug
         self.u_bt = lay.u_bt
         self.wide, self.rows_k, self.rounds = lay.wide, lay.rows_k, lay.rounds
-        assert not (self.pws & 8) or (self.qsav == 0 and not (self.ko & 16)), "QSAV2 B on the served loop only"
+        assert not (self.pws & (8 | 32)) or (self.qsav == 0 and not (self.ko & 16)), "QSAV2 B on the served loop only"
         # QSAV2 C: the group union bitmap (`ngw` words) in raw slot 0 after the group list (wide plan: u_ug = 0)
         self.u_gb = -(-(lay.ug_max * 4) // 16) * 16
         self.ugb = bool(self.pws & 16) and lay.wide and blk_ib > 0 and self.u_gb + lay.ngw * 4 <= RAW_BUF
@@ -689,11 +692,27 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 wsum = wv
         before = cute.arch.warp_reduction_sum(wsum)
         n_ug = cute.arch.warp_reduction_sum(tot)
+        below = (cutlass.Int32(1) << lane) - 1
         for k in cutlass.range_constexpr(R):
             unit = ubase + 32 * k
             excl = before + wofs[k] + incls[k] - cnts[k]
             xm = gms[k]
-            for j in cutlass.range(cnts[k]):
+            n_ser = cnts[k]
+            if const_expr(self.pws & 64):
+                dense = cnts[k] > 6
+                n_ser = cutlass.Int32(cutlass.select_(dense, cutlass.Int32(0), cnts[k]))
+                dm = cutlass.Int32(cute.arch.vote_ballot_sync(dense))
+                for _d in cutlass.range(popc(dm)):
+                    src = ctz(dm)
+                    w = cute.arch.shuffle_sync(xm, src)
+                    e = cute.arch.shuffle_sync(excl, src)
+                    u = cute.arch.shuffle_sync(unit, src)
+                    pos = e + popc(w & below)
+                    if ((w >> lane) & 1) != 0:
+                        if pos < self.ug_max:
+                            _sts1(s_ug + pos * 4, 32 * u + lane)
+                    dm = dm & (dm - 1)
+            for j in cutlass.range(n_ser):
                 b = ctz(xm)
                 if excl + j < self.ug_max:
                     _sts1(s_ug + (excl + j) * 4, 32 * unit + b)
@@ -1366,10 +1385,23 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
                     )
                 cute.arch.fence_view_async_tmem_store()
-            if (m < self.rows_m) & (upper == 0):
-                qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
-                for i in cutlass.range_constexpr(HEAD_DIM // 8):
-                    _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
+            if const_expr(self.pws & 32):
+                # warp w: rows w, w + 4, ..; lane l: the row's 16-byte chunk l (one row an instruction)
+                for i_q in cutlass.range_constexpr(-(-self.rows_m // SOFT_WARPS)):
+                    mr = warp + SOFT_WARPS * i_q
+                    if mr < self.rows_m:
+                        tr = mr // group
+                        safe_r = cutlass.min(r0 + tr, rows - 1)
+                        src_q = q_base + (
+                            cutlass.Int64(safe_r) * qs0 + cutlass.Int64(kvh * group + mr % group) * qs1
+                        ) * 2
+                        qn_r = cutlass.Int32(cutlass.select_(r0 + tr < rows, cutlass.Int32(16), cutlass.Int32(0)))
+                        _cp16z(s_raw + self.u_q + mr * Q_LD + 16 * lane, src_q + cutlass.Int64(16 * lane), qn_r)
+            else:
+                if (m < self.rows_m) & (upper == 0):
+                    qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
+                    for i in cutlass.range_constexpr(HEAD_DIM // 8):
+                        _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
             cute.arch.cp_async_commit_group()
 
         if const_expr(self.pws & 1):
@@ -1598,6 +1630,10 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         )
                 else:
                     if q_pending != 0:
+                        if const_expr(self.pws & 32):
+                            # other lanes / warps copied this row: their copies complete, then one barrier
+                            cute.arch.cp_async_wait_group(0)
+                            cute.arch.barrier(barrier_id=2, number_of_threads=32 * SOFT_WARPS)
                         if const_expr(self.qsav & 1):
                             # the upper lane reads the q row its lower lane copied
                             cute.arch.cp_async_wait_group(0)
