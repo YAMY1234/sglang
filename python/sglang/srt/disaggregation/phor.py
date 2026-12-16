@@ -641,8 +641,9 @@ class PhorD:
             self.evict_until(HIGH_WM * self.total_tokens)
         if time.monotonic() - self._last_log > 30:
             self._last_log = time.monotonic()
-            logger.info("PHOR D: entries %d, free %.3f, quarantined %d tok, %s", len(self.lru),
-                        self.alloc.available_size() / self.total_tokens, self.quarantined_tokens, dict(self.stats))
+            logger.info("PHOR D: entries %d, retained %d tok, free %.3f, quarantined %d tok, %s", len(self.lru),
+                        int(np.count_nonzero(self.ref)) * self.page, self.alloc.available_size() / self.total_tokens,
+                        self.quarantined_tokens, dict(self.stats))
 
     def evict_until(self, target_free: float) -> None:
         evicted = []
