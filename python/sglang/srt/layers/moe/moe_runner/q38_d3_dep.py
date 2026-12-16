@@ -148,6 +148,11 @@ def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
     return True
 
 
+def wrote(g2) -> bool:
+    """Whether `g2` is D3's output (D3 releases its PDL dependents only after its own griddepcontrol.wait)."""
+    return _runner is not None and g2.data_ptr() == _runner.g2.data_ptr()
+
+
 def run(kw, md, rows: int, nl: int) -> torch.Tensor:
     """FC1 + FC2 of the rank's local experts from the front's tile-32 tables `md`; the bf16 FC2 rows (all D3 rows)."""
     w13 = kw["gemm1_weights"]
