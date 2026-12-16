@@ -180,6 +180,10 @@ KEYS = {
     "SGLANG_Q38_DRAFT_FP8_DFIN": [("sglang.srt.models.qwen4_exp", "_DRAFT_DFIN", _b())],
     "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
     "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
+    # GDND2 FCAD: per-step host cadence (boot SGLANG_GDN_UCACHE_FOLD_CADENCE=4 builds the mechanism for every arm;
+    # -1 = the boot cadence, 0 = no forced folds = the served fold rule, bitwise)
+    "SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM": [
+        ("sglang.srt.layers.attention.linear.gdn_replayssm_ucache", "_CAD_ARM", lambda v: int(v or -1))],
     "SGLANG_Q38_MID_ROWS_OUT_80_STAGES": [],  # _OUT table: _o80() below (pdrun/o80 mid_rows/__init__.py)
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
