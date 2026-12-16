@@ -201,6 +201,8 @@ class SchedulePolicy:
     ):
         self.policy = self._validate_and_adjust_policy(policy, tree_cache)
         self.tree_cache = tree_cache
+        # PHOR prefill (no P cache): req -> prefix tokens it would read from decode at pick.
+        self.prefix_probe: Optional[Callable[[Req], int]] = None
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
@@ -377,6 +379,12 @@ class SchedulePolicy:
             policy_enum = CacheAwarePolicy(policy)
             if getattr(tree_cache, "disable", True):
                 if policy_enum == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                    if (
+                        envs.SGLANG_PHOR.get()
+                        and get_disagg().disaggregation_mode == "prefill"
+                    ):
+                        # The prefix source is decode's retained prompts (PhorP.matched_len).
+                        return policy_enum
                     raise ValueError(
                         "Experimental shortest-prefill-first requires prefix caching"
                     )
@@ -456,7 +464,13 @@ class SchedulePolicy:
             else:
                 prefix_ids = r.origin_input_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if self.prefix_probe is not None:
+                r.num_matched_prefix_tokens = self.prefix_probe(r)
+            # In-batch grouping pays off only when this tree keeps the first one's prefix.
+            if (
+                self.tree_cache.supports_prefix_sharing()
+                and r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+            ):
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
                 key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
                 candidates.append((r, key_ids))
