@@ -141,6 +141,9 @@ _FLAGS = __import__("os").environ.get("SGLANG_Q38_D3_COMBINE_FLAGS", "0") == "1"
 _GO_B, _SEEN_B = 0, 128
 #: Tests: ns of nanosleep between unready polls (0 = none).
 _SPIN_NS = int(__import__("os").environ.get("MMOE2_SPIN_NS", "0"))
+#: 1: a FLAGS CTA spins on the picks of every partial it forms before its first publish (one fence, none after a
+#: remote store); 0: per partial, right before its rows are read.
+_ALLSPIN = int(__import__("os").environ.get("MMOE2_ALLSPIN", "1"))
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -487,7 +490,21 @@ def _rs_inject_kernel(
         clear_vector_idx = clear_vector_idx + clear_stride
     if cutlass.const_expr(FIN and PUBF and FLAGS):
         # Design D: the re-arm pass ran while D3 works; now the first peer's FC2 rows, once flagged.
-        if cutlass.const_expr(FLAGS != 2):
+        if cutlass.const_expr(FLAGS != 2 and _ALLSPIN):
+            # Every partial this CTA forms (its peers', then its own row) is flagged before the first publish:
+            # the fence of the spin then never waits behind a store to a peer.
+            own_g = cutlass.Int64(LOCAL_RANK) * cutlass.Int64(rows) + cutlass.Int64(row)
+            own_slots = [_ld_s32(e2p_base + (own_g * TOPK + k) * 4) for k in range(TOPK)]
+            for c in cutlass.range_constexpr(HC // SPP):
+                if cta == c:
+                    more = []
+                    for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+                        if cutlass.const_expr((peer_ordinal - 1) % (HC // SPP) == c and peer_ordinal != c + 1):
+                            g_ = cutlass.Int64(PEER_ORDER[peer_ordinal]) * cutlass.Int64(rows) + cutlass.Int64(row)
+                            more += [_ld_s32(e2p_base + (g_ * TOPK + k) * 4) for k in range(TOPK)]
+                    _spin_picks(*fl, *p_slots, *more, *own_slots)
+            fl = None
+        elif cutlass.const_expr(FLAGS != 2):
             _spin_picks(*fl, *p_slots)
         p_rows = [
             _hn._ldg_v4(g2_base + (cutlass.Int64(p_slots[k]) * N + p_col) * 2, _valid(p_slots[k]))
