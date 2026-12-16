@@ -75,6 +75,20 @@ _PDL = os.environ.get("SGLANG_Q38_DP_PACK_PDL", "0") == "1"
 #: (and the launch re-arms its clear slot) while the router runs. Needs a router that releases its dependents after
 #: its own wait (`mid_rows.mid_gemm` under the same key), so the rows' producer has completed when this grid starts.
 PX = os.environ.get("SGLANG_Q38_DP_PACK_PX", "0") == "1"
+#: FX (MOED5): the routing-only front polls this pack's packed ids instead of waiting for the grid. The FX pack writes them
+#: (relaxed gpu-scope stores) into a persistent buffer armed with the marker; the FX front re-arms every word it took.
+#: Every poll of an FX pack is bounded: past FX_SPIN_NS it traps (no unbounded spin). Read per call (q38_ab key);
+#: the FX packs are built at boot only when FX_BOOT.
+FX = os.environ.get("SGLANG_Q38_FRONT_FX", "0") == "1"
+FX_BOOT = FX
+FX_SPIN_NS = int(float(os.environ.get("SGLANG_Q38_FX_SPIN_S", "120")) * 1e9)
+#: data_ptr of every armed FX routing buffer: the routed MoE call runs the FX front on these, else re-arms them
+FX_PTRS: set = set()
+#: the FX ids of the last FX pack launch until a routed MoE call takes them (the FX front, or stock routing + re-arm);
+#: still set at the next FX launch = a stash nobody consumed: that launch re-arms them first
+FX_PENDING: list = [None]
+_FX_LG: dict = {}
+_FX_WARNED: list = []
 
 
 @dsl_user_op
@@ -90,6 +104,37 @@ def _ld_x(addr: Int64, rlx: bool, *, loc=None, ip=None):
         ip=ip,
     )
     return _mdf._unpack(out, 4, loc, ip)
+
+
+@dsl_user_op
+def _gtimer(*, loc=None, ip=None) -> Int64:
+    return Int64(_mdf._asm(_mdf.T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", True, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _bound(t0: Int64, spin_ns: int, *, loc=None, ip=None) -> None:
+    """FX: trap once `spin_ns` (trace-time int) has passed since `t0` (globaltimer)."""
+    _mdf._asm(
+        None,
+        [_mdf._i64(t0, loc, ip)],
+        "{\n\t.reg .b64 t;\n\t.reg .pred q;\n\tmov.u64 t, %globaltimer;\n\tsub.u64 t, t, $0;\n\t"
+        f"setp.gt.u64 q, t, {int(spin_ns)};\n\t@q trap;\n\t}}",
+        "l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_v2_rlx(addr: Int64, w0: Int32, w1: Int32, *, loc=None, ip=None) -> None:
+    _mdf._asm(
+        None,
+        [_mdf._i64(addr, loc, ip), _mdf._i32(w0, loc, ip), _mdf._i32(w1, loc, ip)],
+        "st.relaxed.gpu.global.v2.b32 [$0], {$1, $2};",
+        "l,r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -224,10 +269,14 @@ def _routing_words(sel, w, lane, PACKED: cutlass.Constexpr = False):
 
 
 @cute.jit
-def _st_row(addr, kk, w0, w1, w2, w3, IDS40: cutlass.Constexpr):
+def _st_row(addr, kk, w0, w1, w2, w3, IDS40: cutlass.Constexpr, RLX: cutlass.Constexpr = False):
     """One 16-byte vector at `addr`; `IDS40`: vector `kk` of a 40-byte packed-ids row (8-byte stores, the
-    third vector's zero words dropped)."""
-    if const_expr(IDS40):
+    third vector's zero words dropped); `RLX` (FX): those stores relaxed at gpu scope (the FX front polls them)."""
+    if const_expr(IDS40 and RLX):
+        _st_v2_rlx(addr, w0, w1)
+        if kk < Int32(2):
+            _st_v2_rlx(addr + Int64(8), w2, w3)
+    elif const_expr(IDS40):
         _mdf._st_v2(addr, w0, w1)
         if kk < Int32(2):
             _mdf._st_v2(addr + Int64(8), w2, w3)
@@ -236,12 +285,18 @@ def _st_row(addr, kk, w0, w1, w2, w3, IDS40: cutlass.Constexpr):
 
 
 @cute.jit
-def _poll_from(local, offset, first):
+def _poll_from(local, offset, first, SPIN_NS: cutlass.Constexpr = 0):
     """The vector at `offset` (int32 lanes) of this rank's slot once no 16-bit lane holds the
-    marker, from the already-issued load `first`."""
+    marker, from the already-issued load `first`. `SPIN_NS` > 0 (FX): trap after that many ns of polling."""
     values = first
-    while _marker(values[0], values[1], values[2], values[3]) != Int32(0):
-        values = local.load(offset, 4, alignment=_ALIGN, is_volatile=True)
+    if const_expr(SPIN_NS > 0):
+        t0 = _gtimer()
+        while _marker(values[0], values[1], values[2], values[3]) != Int32(0):
+            values = local.load(offset, 4, alignment=_ALIGN, is_volatile=True)
+            _bound(t0, SPIN_NS)
+    else:
+        while _marker(values[0], values[1], values[2], values[3]) != Int32(0):
+            values = local.load(offset, 4, alignment=_ALIGN, is_volatile=True)
     copy = cutlass.Array(cutlass.Int32, 4, alignment=_ALIGN)
     for lane in cutlass.range_constexpr(4):
         copy[lane] = values[lane]
@@ -264,9 +319,11 @@ def _receive(
     PEER_ORDER: cutlass.Constexpr,
     kk=0,
     IDS40: cutlass.Constexpr = False,
+    SPIN_NS: cutlass.Constexpr = 0,
 ):
     """Vector `off` of every peer's region: every first load issued before any wait, each taken,
-    re-armed and stored at byte `out_col` of that peer's row of `out_ptr`."""
+    re-armed and stored at byte `out_col` of that peer's row of `out_ptr`. `SPIN_NS` > 0 (FX): bounded polls,
+    and a packed-ids row (`IDS40`) is stored with relaxed gpu-scope stores."""
     first = []
     for k in cutlass.range_constexpr(1, WORLD_SIZE):
         first.append(
@@ -276,10 +333,11 @@ def _receive(
         )
     for k in cutlass.range_constexpr(1, WORLD_SIZE):
         o = ping_base + Int64(PEER_ORDER[k]) * ws + off
-        got = _poll_from(local, o, first[k - 1])
+        got = _poll_from(local, o, first[k - 1], SPIN_NS)
         local.store(nz_vec[0:4, cutlass.align(_ALIGN)], o, 4, alignment=_ALIGN, is_volatile=True)
         orow = Int64(PEER_ORDER[k]) * Int64(rows) + Int64(row)
-        _st_row(out_ptr + orow * Int64(out_row_bytes) + out_col, kk, got[0], got[1], got[2], got[3], IDS40)
+        _st_row(out_ptr + orow * Int64(out_row_bytes) + out_col, kk, got[0], got[1], got[2], got[3], IDS40,
+                SPIN_NS > 0)
 
 
 @cute.jit
@@ -361,6 +419,7 @@ def _pack_kernel(
     PX: cutlass.Constexpr[bool] = False,
     NL: cutlass.Constexpr[int] = 0,
     ROFF: cutlass.Constexpr[int] = 0,
+    FXNS: cutlass.Constexpr[int] = 0,
 ):
     """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
     then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
@@ -545,6 +604,9 @@ def _pack_kernel(
             row,
             WORLD_SIZE,
             PEER_ORDER,
+            0,
+            False,
+            FXNS,
         )
     elif (u >= Int32(s0)) & (u < Int32(s0 + sv)):
         j = u - Int32(s0)
@@ -561,6 +623,9 @@ def _pack_kernel(
             row,
             WORLD_SIZE,
             PEER_ORDER,
+            0,
+            False,
+            FXNS,
         )
     elif (u >= Int32(l0)) & (u < Int32(l0 + lv)):
         kk = u - Int32(l0)
@@ -578,7 +643,7 @@ def _pack_kernel(
         out_lanes: cutlass.Constexpr = (20 if PACKED else _mrf.IDS_ROW_SLOTS) if OWNK else EXPERTS
         _st_row(
             lgo_ptr + (own_row * Int64(out_lanes) + Int64(kk) * Int64(8)) * Int64(2),
-            kk, c0, c1, c2, c3, OWNK and PACKED,
+            kk, c0, c1, c2, c3, OWNK and PACKED, FXNS > 0,
         )
         if const_expr(NL > 0):
             _receive_rk(
@@ -620,6 +685,7 @@ def _pack_kernel(
                 PEER_ORDER,
                 kk,
                 OWNK and PACKED,
+                FXNS,
             )
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
     if bidx + tidx == 0:
@@ -666,6 +732,7 @@ def _pack_launch(
     PX: cutlass.Constexpr[bool] = False,
     NL: cutlass.Constexpr[int] = 0,
     ROFF: cutlass.Constexpr[int] = 0,
+    FXNS: cutlass.Constexpr[int] = 0,
 ) -> None:
     _pack_kernel(
         x_ptr,
@@ -693,6 +760,7 @@ def _pack_launch(
         PX,
         NL,
         ROFF,
+        FXNS,
     ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -710,6 +778,18 @@ def transported_codes(codes: torch.Tensor) -> torch.Tensor:
     return clean.view(torch.uint8).view(codes.shape)
 
 
+def fx_buffer(trip) -> torch.Tensor:
+    """FX: the group's persistent packed-ids buffer int32 [W max_rows, 10], every word the marker (one per workspace;
+    every FX pack of it writes here, and each layer's FX front re-arms what it took before the next pack runs)."""
+    key = (trip.buffer.device.index, trip.world * trip.max_rows)
+    buf = _FX_LG.get(key)
+    if buf is None:
+        buf = torch.full((trip.world * trip.max_rows, 10), _NZ_WORD, dtype=torch.int32, device=trip.buffer.device)
+        _FX_LG[key] = buf
+        FX_PTRS.add(buf.data_ptr())
+    return buf
+
+
 def vectors_a_row(hidden: int, experts: int, ownk: bool = False) -> int:
     """16-byte vectors a row travels as."""
     return hidden // 32 + hidden // 256 + (3 if ownk else experts // 8)
@@ -721,7 +801,7 @@ class PackGather:
     build; outside graph capture."""
 
     def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
-                 pdl: bool = _PDL, px: bool = False, ranks: tuple | None = None) -> None:
+                 pdl: bool = _PDL, px: bool = False, ranks: tuple | None = None, fx: int = 0) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
@@ -736,8 +816,12 @@ class PackGather:
         # the expert from an atomic count; D3's route mode builds its tables from these ranks (no route front).
         self.nl, self.roff = ranks if ranks is not None else (0, 0)
         assert not self.nl or (self.packed and 0 < self.nl <= 256 and self.roff % self.nl == 0), ranks
+        # FX (`fx` = the poll bound in ns): packed ids into the armed persistent buffer, read only by the FX front
+        self.fx = int(fx)
+        assert not self.fx or (self.packed and not self.nl), "FX takes the packed (unranked) owner routing"
         key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed) + ((True,) if self.pdl else ()) + (
-            ("px",) if self.px else ()) + ((("rk", self.nl, self.roff),) if self.nl else ())
+            ("px",) if self.px else ()) + ((("rk", self.nl, self.roff),) if self.nl else ()) + (
+            (("fx", self.fx),) if self.fx else ())
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -784,6 +868,7 @@ class PackGather:
                 self.px,
                 self.nl,
                 self.roff,
+                self.fx,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn
@@ -792,6 +877,7 @@ class PackGather:
         # P': [3 slots, nl] int32 counts + the launch's slot word (read by D3), zeroed once here; each launch re-arms
         # the slot it clears ahead, and D3 zeroes the slot it read
         self.cnt = torch.zeros(3 * self.nl + 4, dtype=torch.int32, device=trip.buffer.device) if self.nl else None
+        self.lg_fx = fx_buffer(trip) if self.fx else None
 
     def takes(self, rows: int, x: torch.Tensor) -> bool:
         """Every rank answers the same for the group's rows: in the workspace, bf16 `[R, H]` rows."""
@@ -811,7 +897,17 @@ class PackGather:
         rows, w, dev = x.shape[0], trip.world, x.device
         xq = torch.empty((w * rows, self.hidden // 2), dtype=torch.uint8, device=dev)
         xsf = torch.empty((w * rows, self.hidden // 16), dtype=torch.uint8, device=dev)
-        if self.packed:
+        if self.fx:
+            if FX_PENDING[0] is not None:
+                FX_PENDING[0].fill_(_NZ_WORD)
+                if not _FX_WARNED:
+                    _FX_WARNED.append(1)
+                    import logging
+
+                    logging.getLogger(__name__).warning("FX ids of an earlier pack were not consumed: re-armed")
+            lg = self.lg_fx[: w * rows]
+            FX_PENDING[0] = lg
+        elif self.packed:
             lg = torch.empty((w * rows, 10), dtype=torch.int32, device=dev)
         elif self.ownk:
             lg = torch.empty((w * rows, _mrf.IDS_ROW_SLOTS), dtype=torch.int16, device=dev)

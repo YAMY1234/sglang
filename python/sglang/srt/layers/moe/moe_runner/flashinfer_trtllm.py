@@ -2227,8 +2227,8 @@ _D3_DEP = os.environ.get("SGLANG_Q38_D3_DEP", "0") == "1"  # q38_d3_dep: D3 FC1 
 _L44_PIN: list = []
 
 
-def _l44_route_logits_front(rows, tile, num_local, packed=False):
-    key = ("rlog", rows, tile, num_local, packed)
+def _l44_route_logits_front(rows, tile, num_local, packed=False, fx=0):
+    key = ("rlog", rows, tile, num_local, packed) + ((("fx", fx),) if fx else ())
     if key in _L44_STATE:
         return _L44_STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -2246,13 +2246,18 @@ def _l44_route_logits_front(rows, tile, num_local, packed=False):
                    threads=ROUTE_THREADS, lean=lean)
         if MoeRouteFrontKernel.supports(ids_in=packed, fast2=fast2, **cfg):
             extra = dict(packed32=True) if packed else {}
+            if fx:  # MOED5 FX: polls the FX pack's armed packed ids (no entry wait); non-lean only (ids_in)
+                if lean:
+                    continue
+                extra["fx"] = fx
             kern = MoeRouteFrontKernel(use_pdl=True, fast2=fast2, route_only=True, ids_in=packed, early=not lean,
                                        lean_wait=False, **extra, **cfg)
             z = cutlass.Int64(0)
             fn = cute.compile(kern, z, z, z, z, z, z, z, z, cutlass.Int32(0), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
             break
     if fn is None:
-        logger.info("L44 front: shape not supported rows=%d tile=%d local=%d packed=%s", rows, tile, num_local, packed)
+        logger.info("L44 front: shape not supported rows=%d tile=%d local=%d packed=%s fx=%d", rows, tile, num_local,
+                    packed, fx)
     _L44_STATE[key] = fn
     return fn
 
@@ -2399,9 +2404,16 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
     rows = src.shape[0]
     nl, off = kw.get("local_num_experts"), kw.get("local_expert_offset", 0)
     fin = kw.get("do_finalize", True)
+    fx = 0
+    if packed:
+        from sglang.srt.layers.q38_dp import pack_gather as _pgx
+
+        fx = _pgx.FX_SPIN_NS if src.data_ptr() in _pgx.FX_PTRS else 0
     why = None
     if rows not in rows_set or rows not in tac:
         why = "rows"
+    elif fx and _L44_D2_CHECK:
+        why = "fx with the D2 check (it re-reads the routed ids)"
     elif not ((src.dtype == torch.int32 and tuple(src.shape) == (rows, 10)) if packed else
               (src.dtype == torch.bfloat16 and tuple(src.shape) == (rows, 512))):
         why = "input %s %s" % (src.dtype, tuple(src.shape))
@@ -2429,7 +2441,7 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
         rem = rows * 10
         d3 = q38_d3_dep.ready(kw, rows, nl, min(nl, rem) + (rem - min(nl, rem)) // 32)
     if why is None and torch.cuda.is_current_stream_capturing() and (
-            "rlog", rows, 32 if d3 else tac[rows][0], nl, packed) not in _L44_STATE:
+            ("rlog", rows, 32 if d3 else tac[rows][0], nl, packed) + ((("fx", fx),) if fx else ())) not in _L44_STATE:
         why = "first use in capture"
     if why is not None:
         if why != "rows":
@@ -2441,7 +2453,7 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
     from sglang.srt.layers.moe.moe_runner.q38_fused_routing import _stock_runner
 
     tile, config = (32, -1) if d3 else tac[rows]  # D3 reads tile-32 tables (one tile = one virtual expert)
-    fn = _l44_route_logits_front(rows, tile, nl, packed)
+    fn = _l44_route_logits_front(rows, tile, nl, packed, fx)
     if fn is None:
         return None
     dev = src.device
@@ -2716,6 +2728,15 @@ def _l44_d2_install():
             rk = _pg.RANKED.pop(ids.data_ptr(), None)
             if rk is not None:
                 _l44_ranked_drop(rk, ids.shape[0], "not offered to the route front")
+            if ids.data_ptr() in _pg.FX_PTRS:
+                _pg.FX_PENDING[0] = None  # consumed: by the FX front (re-arms) or below
+            if res is None and ids.data_ptr() in _pg.FX_PTRS:
+                # MOED5 FX: no FX front took these ids; stock routing reads them, then they are re-armed for the next
+                # FX pack (an armed word left real would be read as the next layer's routing)
+                out = orig_r(*args, **kw)
+                ids.fill_(_pg._NZ_WORD)
+                _l44_not_taken(ids.shape[0], "FX ids re-armed after stock routing", "routed front")
+                return out
         return orig_r(*args, **kw) if res is None else res
 
     ffm.trtllm_fp4_block_scale_moe = trtllm_fp4_block_scale_moe

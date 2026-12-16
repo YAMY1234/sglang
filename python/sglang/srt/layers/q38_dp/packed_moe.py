@@ -29,7 +29,7 @@ SHARED_AFTER_ROUTER = SHARED_FIRST and os.environ.get("SGLANG_Q38_SHARED_EXPERT_
 # (bench F4a - F4: +0.55 us/layer at 64 rows = 16 req x (1 + 3 draft), -1.0 at 96). 0 = no gate.
 SAR_MIN_ROWS = int(os.environ.get("SGLANG_Q38_SHARED_AFTER_ROUTER_MIN_ROWS", "0"))
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
-_S = {"pack": None, "pack_px": None, "pack_rk": None, "armed": None, "stash": None, "shared": None, "full": {},
+_S = {"pack": None, "pack_px": None, "pack_rk": None, "pack_fx": None, "pack_pxfx": None, "armed": None, "stash": None, "shared": None, "full": {},
       "logged": set()}
 
 
@@ -81,6 +81,13 @@ def _ready(group, mlp, rows):
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
         if _pg.PX and _S["pack"].pdl:
             _S["pack_px"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pdl=True, px=True)
+        if _pg.FX_BOOT and OWNK:
+            # FX (MOED5): the same packs writing the armed packed-ids buffer the FX front polls (pack_gather.FX per call)
+            _S["pack_fx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=_S["pack"].pdl,
+                                           fx=_pg.FX_SPIN_NS)
+            if _S["pack_px"] is not None:
+                _S["pack_pxfx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=True, px=True,
+                                                 fx=_pg.FX_SPIN_NS)
         from sglang.srt.layers.moe.moe_runner import q38_d3_dep
 
         ex = mlp.experts
@@ -89,7 +96,8 @@ def _ready(group, mlp, rows):
             _S["pack_rk"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True,
                                            ranks=(ex.num_local_experts, ex.moe_ep_rank * ex.num_local_experts))
         logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
-                       f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None} ranks={_S['pack_rk'] is not None}")
+                       f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None} ranks={_S['pack_rk'] is not None} "
+                       f"fx={_S['pack_fx'] is not None}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -149,6 +157,10 @@ def install():
                 if _dd.ROUTE and _tk.route_tiles(g, rk.nl) <= _tk.P2S_TILES:
                     pack = rk
                 _once(("rk", rows, _dd.ROUTE), f"PFRONT_PACK_RANKS rows={rows} gathered={g} ranks={pack is rk}")
+            if _pg.FX and _S["pack_fx"] is not None and pack is not rk:
+                # FX: read per call (q38_ab key); the routed MoE call takes the FX front on these ids or re-arms them
+                pack = _S["pack_pxfx"] if pack is _S["pack_px"] else _S["pack_fx"]
+                _once(("fx", rows), f"FX_PACK_ENGAGED rows={rows} px={pack is _S['pack_pxfx']}")
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")
