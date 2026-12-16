@@ -127,6 +127,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_s
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
+from sglang.srt.layers.attention.linear.utils import phor_p_tracks
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
     get_exec,
@@ -704,9 +705,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.raw_bs = 0
 
     def _is_mamba_track_enabled(self) -> bool:
-        return get_exec().mamba.enable_mamba_extra_buffer and (
-            not get_memory().disable_radix_cache
-        )
+        return (
+            get_exec().mamba.enable_mamba_extra_buffer
+            and (not get_memory().disable_radix_cache)
+        ) or phor_p_tracks()
 
     def _cache_loc_dtype(self):
         return torch.int64 if not is_npu() else torch.int32

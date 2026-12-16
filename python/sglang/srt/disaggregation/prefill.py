@@ -1627,6 +1627,8 @@ class SchedulerDisaggregationPrefillMixin:
         state_indices: Optional[List] = None
         if last_chunk:
             self.disagg_metadata_buffers.set_buf(req)
+            if self.phor_p is not None:  # PHOR5: the tracked page-boundary length, 0 when none (D keeps no entry)
+                self.disagg_metadata_buffers.cached_tokens[req.metadata_buffer_index][15] = req.phor_blen
 
             # Most state payloads read token-pool rows and should match the KV
             # range actually materialized on prefill. C128 state is request
@@ -1639,7 +1641,7 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
+                out = [
                     state_ids.ids(
                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
                             req.kv.req_pool_idx
@@ -1648,6 +1650,9 @@ class SchedulerDisaggregationPrefillMixin:
                     .cpu()
                     .numpy()
                 ]
+                if req.phor_blen:  # PHOR5: then the page-boundary state, into D's second slot
+                    out.append(state_ids.ids(req.phor_tslot).reshape(()).cpu().numpy())
+                return out
 
             def _swa_payload():
                 allocator = self.token_to_kv_pool_allocator

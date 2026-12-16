@@ -2319,7 +2319,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_layer_ids: Optional[List[int]] = None,
         dst_state_item_lens: Optional[list[int]] = None,
     ):
-        assert len(prefill_mamba_index) == 1, "Mamba should have single state index"
+        assert len(prefill_mamba_index) >= 1, "Mamba needs a state index"
+        # PHOR5: a second index pair carries P's page-boundary state when D asked for it.
+        n_slots = min(len(prefill_mamba_index), len(dst_mamba_index))
 
         transfer_blocks = []
         pairs = build_transfer_entry_pairs(
@@ -2338,9 +2340,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"(src={length}, dst={dst_state_item_lens[j]}). "
                     "Configure matching persistent state layouts on both peers."
                 )
-            src_addr = src_state_data_ptrs[i] + length * int(prefill_mamba_index[0])
-            dst_addr = dst_state_ptr + length * int(dst_mamba_index[0])
-            transfer_blocks.append((src_addr, dst_addr, length))
+            for k in range(n_slots):
+                src_addr = src_state_data_ptrs[i] + length * int(prefill_mamba_index[k])
+                dst_addr = dst_state_ptr + length * int(dst_mamba_index[k])
+                transfer_blocks.append((src_addr, dst_addr, length))
 
         return self._transfer_data(req.mooncake_session_id, transfer_blocks)
 
