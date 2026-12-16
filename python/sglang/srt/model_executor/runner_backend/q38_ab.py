@@ -198,6 +198,10 @@ KEYS = {
     "SGLANG_Q38_EAGER_EH": [("sglang.srt.speculative.eagle_worker_v2", "_EAGER_EH", _b())],
     "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
     "SGLANG_Q35MF_MKH_N3B": [("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "_N3B", _b())],
+    # EAGER2 (eager/README.md stage 2): one launch per eager region (R1 draft extend, R2 draft, R3 verify prep)
+    "SGLANG_Q38_EAGER2_R1": [("sglang.kernels.ops.speculative.eager2_prep", "R1", _b())],
+    "SGLANG_Q38_EAGER2_R2": [("sglang.kernels.ops.speculative.eager2_prep", "R2", _b())],
+    "SGLANG_Q38_EAGER2_R3": [("sglang.kernels.ops.speculative.eager2_prep", "R3", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
