@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from sglang.srt.configs.draft_parallel import (
@@ -55,6 +56,14 @@ def resolve_draft_parallel_layout(
 ) -> DraftParallelLayout:
     """Resolve once in target scope; CP-only execution is a worker policy."""
     parallel = get_parallel()
+    if model_spec.tp_execution is DraftTPExecution.REPLICATED:
+        if replicated_draft_applies():
+            from sglang.srt.distributed.parallel_state import get_draft_solo_group
+
+            return DraftParallelLayout(
+                tp_group=get_draft_solo_group(), attn_tp_size=1, replicated=True
+            )
+        model_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
     independent = model_spec.tp_execution is DraftTPExecution.SINGLE_GROUP and (
         parallel.attn_dp_enabled or (collapse_cp and parallel.attn_cp_size > 1)
     )
@@ -68,9 +77,26 @@ def resolve_draft_parallel_layout(
     )
 
 
+def replicated_draft_applies() -> bool:
+    """DRTP1 (SGLANG_Q38_DRAFT_REPLICATE=1, boot): the target is a TEP layout (attention TP over the whole TP group,
+    no attention DP / CP / PP), so a draft that declares REPLICATED runs whole on every TP rank."""
+    if os.environ.get("SGLANG_Q38_DRAFT_REPLICATE", "0") != "1":
+        return False
+    parallel = get_parallel()
+    return (
+        parallel.tp_size > 1
+        and parallel.attn_dp_size == 1
+        and parallel.attn_cp_size == 1
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.pp_size == 1
+    )
+
+
 def legacy_draft_attn_tp_size(spec_algorithm: SpeculativeAlgorithm) -> int:
     """Geometry for direct runner callers without a resolved draft worker."""
     parallel = get_parallel()
+    if spec_algorithm.is_eagle() and not spec_algorithm.is_eagle3() and replicated_draft_applies():
+        return 1
     if spec_algorithm.is_dflash():
         return getattr(parallel, f"{draft_attn_parallel_group()}_size")
     return parallel.attn_tp_size

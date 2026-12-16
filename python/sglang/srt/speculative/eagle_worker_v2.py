@@ -168,6 +168,9 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
+_DRTP1_TOKCHECK = os.environ.get("SGLANG_DRTP1_TOKCHECK", "0") == "1"
+if _DRTP1_TOKCHECK:
+    from sglang.srt.speculative import drtp1_check
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
@@ -308,11 +311,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
-            memory_pool_config=memory_pool_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-        )
+        # DRTP1: a replicated draft sizes its KV heads at its own (size-1) attention TP.
+        with (
+            draft_tp_context(self.parallel_layout)
+            if self.parallel_layout.replicated
+            else contextlib.nullcontext()
+        ):
+            self.draft_worker.alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
         self.init_token_map()
         self.init_lm_head()
 
@@ -398,6 +407,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         from sglang.srt.lora.layers import unwrap_lora_layer
 
         embed, head = self._resolve_shared_embed_and_head()
+        if self.parallel_layout.replicated:
+            # DRTP1: keep the draft's own full (TP1) embedding, loaded from the checkpoint; share only the head.
+            embed = None
         target_lm_head = unwrap_lora_layer(
             getattr(self.target_worker.model_runner.model, "lm_head", None)
         )
@@ -2002,6 +2014,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self._post_verify_graphs.join()
             if _Q38_DRAFT_GLUE:
                 join_side_mamba_commit()
+            if _DRTP1_TOKCHECK and not batch.forward_mode.is_idle():
+                drtp1_check.after_round(verify_input, batch_output)
 
             if (
                 get_parallel().pp_size > 1

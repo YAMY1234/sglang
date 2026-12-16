@@ -3,13 +3,15 @@
 import copy
 import logging
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from typing import Optional
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.distributed.parallel_state import draft_replicated_active, target_tp_scope
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -49,7 +51,16 @@ def _mtp_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     return linear(x)
 
 
+# DRTP1 SGLANG_Q38_DRAFT_REPLICATE=1 (boot): under a TEP target the MTP layer and its embedding run whole on every
+# TP rank (TP1 / EP1, no draft all-reduce); the LM head stays the target's TP-sharded head on the target TP group.
+_DRAFT_REPLICATE = os.environ.get("SGLANG_Q38_DRAFT_REPLICATE", "0") == "1"
+
+
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    draft_parallel_spec = (
+        DraftParallelSpec(tp_execution=DraftTPExecution.REPLICATED) if _DRAFT_REPLICATE else None
+    )
+
     def checkpoint_key_filter(self, name: str) -> bool:
         return "mtp" in name or name in (
             "model.embed_tokens.weight",
@@ -93,15 +104,24 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
-        )
-        self.logits_processor = LogitsProcessor(config)
+        # DRTP1: a replicated draft builds its head and logits processor at the target's TP (the worker binds the
+        # target's head; the gather / sharded top-1 then runs on the target TP group, see forward).
+        self._replicated = draft_replicated_active()
+        with target_tp_scope() if self._replicated else nullcontext():
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("model.shared_head.head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
+            self.logits_processor = LogitsProcessor(config)
         self.logits_processor._q38_is_draft_lm_head = True
+        if self._replicated:
+            logger.info(
+                "DRTP1 replicated draft: MTP layer + embedding at TP1/EP1 on every rank; LM head at target TP %d",
+                self.lm_head.tp_size,
+            )
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
@@ -337,9 +357,10 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             # The layer already kept the select_index rows (SGLANG_K14_DRAFT_EXTEND_PRUNE).
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
             logits_metadata.draft_extend_select_index = None
-        logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, logits_metadata
-        )
+        with target_tp_scope() if self._replicated else nullcontext():
+            logits_output = self.logits_processor(
+                input_ids, hidden_states, self.lm_head, logits_metadata
+            )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch
         )

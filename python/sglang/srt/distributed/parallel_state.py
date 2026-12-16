@@ -3206,13 +3206,62 @@ def patch_tensor_parallel_group(tp_group: GroupCoordinator, *, owns_attention: b
             moe_tp_rank=tp_group.rank_in_group,
         )
     dp_flags.scoped_gather_slot = scoped_gather_slot
+    # DRTP1: the values target_tp_scope() restores (a replicated draft's LM head stays TP-sharded).
+    parallel = get_parallel()
+    _TP_PATCH_TARGET.append((old_tp_group, {k: getattr(parallel, k) for k in narrowed}))
     try:
-        with get_parallel().override(**narrowed):
+        with parallel.override(**narrowed):
             yield
     finally:
+        _TP_PATCH_TARGET.pop()
         dp_flags.scoped_gather_slot = saved_gather_slot
         _TP_STATE_PATCHED = False
         _TP = old_tp_group
+
+
+_TP_PATCH_TARGET: list = []
+_DRAFT_SOLO: Optional[GroupCoordinator] = None
+
+
+@contextmanager
+def target_tp_scope():
+    """DRTP1: inside a draft TP patch, run with the target's TP state (group, sizes, ranks); a no-op outside one."""
+    global _TP
+    if not _TP_PATCH_TARGET:
+        yield
+        return
+    target_group, values = _TP_PATCH_TARGET[-1]
+    patched_group = _TP
+    _TP = target_group
+    try:
+        with get_parallel().override(**values):
+            yield
+    finally:
+        _TP = patched_group
+
+
+def draft_replicated_active() -> bool:
+    """DRTP1: True inside the TP patch of a replicated draft (the size-1 draft_solo group)."""
+    return bool(_TP_PATCH_TARGET) and _DRAFT_SOLO is not None and _TP is _DRAFT_SOLO
+
+
+def get_draft_solo_group() -> GroupCoordinator:
+    """DRTP1: a size-1 group per rank for a draft replicated on every TP rank (SGLANG_Q38_DRAFT_REPLICATE).
+    Collective on first call: every rank creates every size-1 subgroup in the same order."""
+    global _DRAFT_SOLO
+    if _DRAFT_SOLO is None:
+        world = torch.distributed.get_world_size()
+        _DRAFT_SOLO = init_model_parallel_group(
+            [[r] for r in range(world)],
+            get_world_group().local_rank,
+            torch.distributed.get_backend(get_world_group().device_group),
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="draft_solo",
+        )
+    return _DRAFT_SOLO
 
 
 def get_world_size():

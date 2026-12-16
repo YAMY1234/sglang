@@ -511,9 +511,14 @@ def is_tep_layout() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
-def is_sm103_tep() -> bool:
-    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths."""
+def _is_sm103_tep_target() -> bool:
     return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout()
+
+
+def is_sm103_tep() -> bool:
+    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths.
+    DRTP1: False inside a replicated draft's size-1 TP scope, which runs the TP1 paths."""
+    return _is_sm103_tep_target() and get_parallel().tp_size > 1
 
 
 def get_dp_tp_group() -> GroupCoordinator:

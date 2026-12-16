@@ -311,6 +311,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_kv_size = int(
                         self._cell_size * draft_num_layers / int(num_layers)
                     )
+                    from sglang.srt.speculative.draft_parallel import (
+                        replicated_draft_applies,
+                    )
+
+                    if replicated_draft_applies():
+                        # DRTP1: a replicated draft holds all its KV heads (TP1) on every rank.
+                        mc = kvc.model_config
+                        draft_kv_size = int(
+                            draft_kv_size
+                            * mc.get_num_kv_heads(1)
+                            / mc.get_num_kv_heads(get_parallel().attn_tp_size)
+                        )
                     self._cell_size += draft_kv_size * draft_loc_space_scale
 
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
