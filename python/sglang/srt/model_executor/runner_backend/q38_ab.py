@@ -147,6 +147,9 @@ KEYS = {
     # LLK3 I2: draft sparse fmha KV split (max_seq_len = stride x MULT)
     "SGLANG_LLK3_FMHA_KV_MULT": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_FMHA_KV_MULT",
                                   lambda v: int(v or 1))],
+    # LLK3 I2b: MTP draft decode straight from the FP8 pool (K14 split-K + merge) instead of pack + trtllm fmha
+    "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE",
+                                    _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
