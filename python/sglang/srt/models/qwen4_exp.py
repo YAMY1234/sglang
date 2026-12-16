@@ -2137,6 +2137,8 @@ class Qwen4ExpLayerExtensionMixin:
             partials=self._hc_norms.attn_partials if prepared else None,
             # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
             release=_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS,
+            # PKERN5: an unprepared read whose write-back is _attn_combine's combine_and_normalize (hc_norms set).
+            **({"rstd_read": True} if self._hc_norms is not None else {}),
         )
         # L49: the FFN write-back must take the L1B route (next_norm carried), as the fold's read state is (hc', None, gate).
         qsa_fold = _L42_QSA_FOLD and "o_proj" in self._modules and not getattr(self, "_q38_mtp_is_nextn", False)
