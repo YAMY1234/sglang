@@ -26,7 +26,8 @@ SHARED_FIRST = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FIRST", "0") == "1"  # L
 # overlap the shared expert. Same kernels and math (bitwise).
 SHARED_AFTER_ROUTER = SHARED_FIRST and os.environ.get("SGLANG_Q38_SHARED_EXPERT_AFTER_ROUTER", "0") == "1"
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
-_S = {"pack": None, "pack_px": None, "armed": None, "stash": None, "shared": None, "full": {}, "logged": set()}
+_S = {"pack": None, "pack_px": None, "pack_rk": None, "armed": None, "stash": None, "shared": None, "full": {},
+      "logged": set()}
 
 
 def _once(tag, msg):
@@ -77,8 +78,15 @@ def _ready(group, mlp, rows):
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
         if _pg.PX and _S["pack"].pdl:
             _S["pack_px"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pdl=True, px=True)
+        from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+        ex = mlp.experts
+        if q38_d3_dep.ROUTE and OWNK and ex.num_local_experts in (64, 128):
+            # P': a second pack that ranks this rank's picks for D3's route mode
+            _S["pack_rk"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True,
+                                           ranks=(ex.num_local_experts, ex.moe_ep_rank * ex.num_local_experts))
         logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
-                       f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None}")
+                       f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None} ranks={_S['pack_rk'] is not None}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -125,6 +133,14 @@ def install():
                 ok = input.is_contiguous() and _mr.LATE_OUT == (logits.data_ptr(), tuple(logits.shape))
                 _once(("px", rows, ok), f"PX_PACK_ENGAGED rows={rows} px={ok}")
                 pack = px if ok else pack
+            rk = _S["pack_rk"]
+            if rk is not None and pack is _S["pack"]:
+                from sglang.kernels.ops.moe import q38_tcg_moe as _tk
+
+                g = rows * self.world_size
+                if _tk.route_tiles(g, rk.nl) <= _tk.P2S_TILES:
+                    pack = rk
+                _once(("rk", rows), f"PFRONT_PACK_RANKS rows={rows} gathered={g} ranks={pack is rk}")
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")

@@ -2411,6 +2411,18 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
               and (not fin or kw.get("output") is not None)):
         why = "config"
     d3 = False
+    if packed and _D3_DEP and not fin:
+        from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+        rk = _pg.RANKED.pop(src.data_ptr(), None)
+        if rk is not None:  # P': the pack ranked the picks; D3 builds its tables (no route front)
+            from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+            if why is None and q38_d3_dep.ready_routed(kw, rows, nl):
+                gemm2, e2p = q38_d3_dep.run_routed(kw, rk[0], rk[2], rows, nl)
+                _l44_d2_count(rows, nl, off, 32, -1, form + " d3 route")
+                return [gemm2, rk[1], e2p]
+            _l44_ranked_drop(rk, rows, f"route not ready ({why})")
     if why is None and _D3_DEP and not fin:
         from sglang.srt.layers.moe.moe_runner import q38_d3_dep
 
@@ -2698,12 +2710,24 @@ def _l44_d2_install():
         res = None
         if not args and isinstance(ids, torch.Tensor) and _L44_R_ROWS:
             res = _l44_front_moe("routed front", _L44_R_ROWS, _L44_R_TAC, kw, ids, orig_r)
+        if isinstance(ids, torch.Tensor):
+            from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+            rk = _pg.RANKED.pop(ids.data_ptr(), None)
+            if rk is not None:
+                _l44_ranked_drop(rk, ids.shape[0], "not offered to the route front")
         return orig_r(*args, **kw) if res is None else res
 
     ffm.trtllm_fp4_block_scale_moe = trtllm_fp4_block_scale_moe
     ffm.trtllm_fp4_block_scale_routed_moe = trtllm_fp4_block_scale_routed_moe
     if _L44_D2_CHECK:
         _l44_pin_install()
+
+
+def _l44_ranked_drop(rk, rows, why):
+    """P': a ranked pack launch whose counts no D3 route call consumed; zero them for the next launch on that slot."""
+    rk[2].zero_()
+    _l44_not_taken(rows, "P' counts zeroed: " + why, "routed front")
 
 
 def _l44_not_taken(rows, why, form="route front"):
