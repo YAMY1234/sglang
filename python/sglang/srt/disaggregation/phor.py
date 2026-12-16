@@ -724,6 +724,12 @@ class PhorP:
         self.n_reads = 0
         self._last_log = time.monotonic()
         scheduler.policy.prefix_probe = self.matched_len  # shortest-prefill-first sorts on the readable prefix
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        # The suffix extend must start on a QSA group boundary (its write plan asserts it): a prompt end inside a
+        # group is not readable until the extend can compress a group whose head sits in the pending ring.
+        prof = parse_qsa_profile(scheduler.model_config.hf_config)
+        self.group = prof.compress_ratio if prof is not None else 1
         warmup(self.dev)
         logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d", len(self.mine["page"]),
                     len(self.mine["item"]), READ_CTAS)
@@ -775,10 +781,13 @@ class PhorP:
         hit = req.phor_probe.best
         return hit if hit is not None and hit[0].L1 >= MIN_PREFIX else None
 
+    def _readable(self, hit) -> bool:
+        return hit is not None and hit[0].L1 % self.group == 0
+
     def matched_len(self, req) -> int:
         """Tokens a pick would read instead of computing: the prefix shortest-prefill-first sorts on."""
         hit = self._hit(req)
-        return 0 if hit is None else hit[0].L1
+        return hit[0].L1 if self._readable(hit) else 0
 
     # -- pick: tentative prefix before the adder sees the request; the read starts once it is admitted
     def before_add(self, req, adder) -> None:
@@ -789,7 +798,9 @@ class PhorP:
         if req.kv.holds_kv or req.prefix_len:
             return
         hit = self._hit(req)
-        if hit is None:
+        if not self._readable(hit):
+            if hit is not None:
+                self.stats["mid_group"] += 1
             return
         key, val = hit
         req.num_matched_prefix_tokens = key.L1
