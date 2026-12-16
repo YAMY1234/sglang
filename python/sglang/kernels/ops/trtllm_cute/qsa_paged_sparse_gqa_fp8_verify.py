@@ -149,6 +149,10 @@ _QSAV = 0
 _USCAN = int(os.environ.get("SGLANG_Q38_QSAV_USCAN", "0") or 0)
 #: QSAV bench probe (compile key): each CTA spins (bidx % 16) x _STAGGER clocks before its loop (lock-step test).
 _STAGGER = 0
+#: QSAV prologue probe (compile key): bit 0 = prewait sub-stamps (words 12-14, instead of the scan's); bit 1 = the
+#: request-row and scale loads issued first and consumed after the bitmap clear (same values: Q1); bit 2 = the
+#: CTA-uniform pass state (handled, lead, act) and the MMA warp's g / n_loc made warp-uniform (kb waterfall test).
+_PWS = 0
 
 
 @dsl_user_op
@@ -349,6 +353,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.qsav = _QSAV
         self.uscan = _USCAN
         self.stagger = _STAGGER
+        self.pws = _PWS
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -613,7 +618,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 _sts1(s_scan + warp * 4, incl)
             cute.arch.sync_threads()
             if r == 0:
-                self._ustamp(tidx, 104)
+                if const_expr(not (self.pws & 1)):
+                    self._ustamp(tidx, 104)
             wsum = cutlass.Int32(0)
             tot = cutlass.Int32(0)
             if lane < THREADS // 32:
@@ -635,7 +641,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             # the next round's warp totals overwrite `s_scan`
             cute.arch.sync_threads()
             if r == 0:
-                self._ustamp(tidx, 112)
+                if const_expr(not (self.pws & 1)):
+                    self._ustamp(tidx, 112)
         return cutlass.min(base, self.ug_max)
 
     @cute.jit
@@ -1093,6 +1100,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         kvh = unit % kvh_n
         r0 = gi * rpr
 
+        xr_early = [cutlass.Int64(0)] * rpr
+        gs_early = Float32(0.0)
+        if const_expr(self.pws & 2):
+            for t in cutlass.range_constexpr(rpr):
+                xr_early[t] = cutlass.Int64(mReq[cutlass.min(r0 + t, rows - 1)])
+            gs_early = mGs[1]
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         q_full = storage.q_full.data_ptr()
@@ -1130,6 +1143,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             cute.arch.alloc_tmem(TMEM_COLS, storage.tmem_holding.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
         cute.arch.sync_threads()
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 96)
         tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, storage.tmem_holding.ptr)
 
         qk_thr = qk_mma.get_slice(0)
@@ -1230,18 +1245,24 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
             cute.arch.cp_async_commit_group()
 
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 104)
         rq = cute.make_rmem_tensor(cute.make_layout((rpr,), stride=(1,)), cutlass.Int32)
         handled = cutlass.Int32(0)
-        for t in cutlass.range_constexpr(rpr):
-            row = r0 + t
-            xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
-            rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
-            handled = handled | cutlass.Int32(
-                cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
-            )
         full = (1 << rpr) - 1
-        scale_log2 = Float32(self.scale_log2) * mGs[1]
+        scale_log2 = Float32(0.0)
+        if const_expr(not (self.pws & 2)):
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
+                rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
+                handled = handled | cutlass.Int32(
+                    cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
+                )
+            scale_log2 = Float32(self.scale_log2) * mGs[1]
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 112)
         # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
         if const_expr(self.tab_mode == 2):
             pass
@@ -1263,6 +1284,16 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         # QSAF3 pre: the first pass's union + resolve before the PDL wait. The caller asks for it only when the launch
         # in front is the new-K/V write, which releases this launch after its own wait: the block ids, positions,
         # lengths, block table and request rows read here were all written before it.
+        if const_expr(self.pws & 2):
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = xr_early[t]
+                okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
+                rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
+                handled = handled | cutlass.Int32(
+                    cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
+                )
+            scale_log2 = Float32(self.scale_log2) * gs_early
         n_loc_pre = cutlass.Int32(0)
         if const_expr(self.pre):
             if handled != full:
@@ -1295,6 +1326,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if const_expr(self.stamp):
             if tidx == 0:
                 _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 16, 1)
+        if const_expr(self.pws & 4):
+            handled = cute.arch.make_warp_uniform(handled)
         n_done_pw = cutlass.Int32(0)
         neg_inf = -Float32.inf
         row_max = neg_inf
@@ -1305,6 +1338,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for _pass in cutlass.range(rpr):
             if handled != full:
                 lead, act = self._pass_rows(rq, handled)
+                if const_expr(self.pws & 4):
+                    lead = cute.arch.make_warp_uniform(lead)
+                    act = cute.arch.make_warp_uniform(act)
                 if const_expr(self.pre):
                     n_loc = n_loc_pre
                     if n_done_pw != 0:
@@ -1402,9 +1438,13 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     if const_expr(self.ko & 16):
                         self._mma_ko(g, n_loc, q_full, k_full, k_empty, v_full, v_empty, s_full, p_full, o_full)
                     else:
+                        g_m, n_m = g, n_loc
+                        if const_expr(self.pws & 4):
+                            g_m = cute.arch.make_warp_uniform(g)
+                            n_m = cute.arch.make_warp_uniform(n_loc)
                         self.mma_tiles(
-                            g,
-                            n_loc,
+                            g_m,
+                            n_m,
                             qk_mma,
                             pv_mma_acc,
                             qk_thr,
@@ -2168,6 +2208,7 @@ def fp8_sparse_gqa_verify_grouped(
         _QSAV,
         _USCAN,
         _STAGGER,
+        _PWS,
     )
     if merged > 0:
         part = torch.empty(
