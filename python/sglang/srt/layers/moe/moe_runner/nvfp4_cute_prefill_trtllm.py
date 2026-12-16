@@ -381,6 +381,7 @@ def fc2(
     c_stages: int = 1,
     store_warp: int = 0,
     lsu_red_rows: int = 0,
+    n_split: int = 1,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -424,11 +425,11 @@ def fc2(
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages,
-           store_warp, lsu_red_rows)
+           store_warp, lsu_red_rows, n_split)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
-        if n % mma_tiler[1] or not Fc2Kernel.can_implement(
+        if n % mma_tiler[1] or (n // mma_tiler[1]) % n_split or not Fc2Kernel.can_implement(
             a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=16, c_dtype=bf16,
             mma_inst_shape=mma_inst, mma_tiler=mma_tiler, cluster_shape_mn=cluster,
             m=permuted_m, n=n, k=k, l=num_experts, a_major="k", b_major="k", c_major="n",
@@ -449,6 +450,7 @@ def fc2(
             c_stages=c_stages,
             store_warp=store_warp,
             lsu_red_rows=lsu_red_rows,
+            n_split=n_split,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -552,7 +554,10 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
                     # SGLANG_Q38_MOE_PREFILL_FC2_LSU (default 0, read per call; PMOE1, BF16_SW=2 + FC2_NB + FC2_EIDX
                     # only): rows r % 8 < this value reduce through the LSU while the rest take the bulk unit.
                     lsu_red_rows=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0")) if bsw == "2" and nb
-                    and eidx else 0)
+                    and eidx else 0,
+                    # SGLANG_Q38_MOE_PREFILL_FC2_NSPLIT (default 1, read per call; PMOE1): N-group-major tile order
+                    # for the reduce (2 = all M tiles for N tiles 0-4, then 5-9).
+                    n_split=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NSPLIT", "1")))
                if (bsw := os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_SW", "0")) in ("1", "2") else {}),
             **tactic,
         )

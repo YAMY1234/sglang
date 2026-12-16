@@ -210,6 +210,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         c_stages: int = 1,
         store_warp: int = 0,
         lsu_red_rows: int = 0,
+        n_split: int = 1,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -253,6 +254,11 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.lsu_red_rows = int(lsu_red_rows)
         assert 0 <= self.lsu_red_rows <= 8
         assert not self.lsu_red_rows or (use_fused_finalize and row_local_sync and early_idx and not store_warp)
+        # n_split (PMOE1, not raster_along_m): the scheduler walks every valid M tile for the first 1/n_split of the N
+        # tiles, then the next, so the reduce target's working set is 1/n_split of the output (fits L2 at 2).
+        # The N tile count must be a multiple of n_split (checked by the caller). Same tiles, other order.
+        self.n_split = int(n_split)
+        assert self.n_split >= 1 and (self.n_split == 1 or not raster_along_m)
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
@@ -1259,6 +1265,22 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     mma_tile_coord_m = cur_tile_coord[0] // cute.size(tiled_mma.thr_id.shape)
 
                     tile_idx = mma_tile_coord_m
+                    tile_m_cta = cur_tile_coord[0]
+                    tile_n = cur_tile_coord[1]
+                    if cutlass.const_expr(self.n_split > 1):
+                        # Linear index m * ntn + n (N fastest) remapped to N-group-major over the valid M tiles.
+                        csz = cute.size(tiled_mma.thr_id.shape)
+                        ntn = cute.size(c.shape[1]) // self.cta_tile_shape_mnk[1]
+                        nh = ntn // self.n_split
+                        lin = mma_tile_coord_m * ntn + cur_tile_coord[1]
+                        span = num_valid_tiles * nh
+                        grp = lin // span
+                        rr = lin - grp * span
+                        tile_idx = rr // nh
+                        tile_n = grp * nh + rr - tile_idx * nh
+                        tile_m_cta = tile_idx * csz + cur_tile_coord[0] % csz
+                        if grp >= self.n_split:
+                            tile_idx = num_valid_tiles
 
                     if tile_idx < num_valid_tiles:
                         meta_idx = tile_idx
@@ -1272,8 +1294,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         if expert_idx >= 0:
                             tile_info_pipeline.producer_acquire(tile_info_producer_state)
                             with cute.arch.elect_one():
-                                sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
-                                sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
+                                sInfo[(0, tile_info_producer_state.index)] = tile_m_cta
+                                sInfo[(1, tile_info_producer_state.index)] = tile_n
                                 sInfo[(2, tile_info_producer_state.index)] = expert_idx
                                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
                                     work_tile.is_valid_tile
