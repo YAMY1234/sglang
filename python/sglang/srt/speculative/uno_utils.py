@@ -572,13 +572,49 @@ def sample_uno_tree_target_tokens(
     coins: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one target token per verify node from compact top-k support."""
-    support_ids, support_probs = _build_sparse_target_support(
-        next_token_logits=next_token_logits,
-        sampling_info=sampling_info,
-        batch_size=batch_size,
-        forward_width=verify_width,
-        max_top_k=max_top_k,
+    from sglang.kernels.ops.speculative import q38_sample_fused as _sf
+
+    rows = batch_size * verify_width
+    topk = _sf.topk_applies(next_token_logits, max_top_k)
+    fused = _sf.fused_applies(coins)
+    if topk or fused:
+        _sf.note(rows, max_top_k, topk, fused)
+    _sf.maybe_dump(next_token_logits, sampling_info, batch_size, verify_width, max_top_k)
+    # LLSA1 T2: the draw is issued first (a side stream beside the top-k); nothing between draws from the RNG
+    q, side = (
+        _sf.draw_exponential(rows, max_top_k, next_token_logits.device)
+        if fused
+        else (None, None)
     )
+    if topk:
+        from sglang.kernels.ops.sampling.logits_topk import logits_topk
+
+        topk_logits, topk_ids = logits_topk(next_token_logits, max_top_k, v2=True)
+        if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+            top_ps = sampling_info.top_ps
+        else:
+            top_ps = torch.ones(
+                (batch_size,), dtype=torch.float32, device=next_token_logits.device
+            )
+        support_ids, support_probs = _sparse_support_from_topk_tensors(
+            topk_logits,
+            topk_ids,
+            sampling_info.temperatures,
+            sampling_info.top_ks,
+            top_ps,
+            batch_size,
+            verify_width,
+        )
+    else:
+        support_ids, support_probs = _build_sparse_target_support(
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            batch_size=batch_size,
+            forward_width=verify_width,
+            max_top_k=max_top_k,
+        )
+    if fused:
+        return _sf.sample(support_ids, support_probs, q, side)
     return _sample_from_support(support_ids, support_probs, coins)
 
 

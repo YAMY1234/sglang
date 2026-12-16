@@ -59,6 +59,14 @@ def _fold_rows(v):
     return tuple(int(x) for x in ("17:96" if v is None else v).split(":"))
 
 
+_K, _A = "sglang.kernels.ops.", "sglang.srt.layers.attention.qsa."
+_PDL_EARLY_MODS = [_K + "speculative.topk1", _K + "speculative.mtp_capture_metadata", _A + "kernel", _A + "sparse_attn",
+                   _A + "fused_kv"]
+_PDL_MODS = _PDL_EARLY_MODS + [
+    _K + m for m in ("mamba.qwen4_short_conv", "attention.q38c_attn_core_tp4", "elementwise.elementwise",
+                     "embeddings.qwen4_ngram", "attention.fused_qk_rmsnorm_rope_gate", "elementwise.qwen4_gate",
+                     "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
+
 KEYS = {
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
@@ -114,6 +122,10 @@ KEYS = {
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
+    # LLQSA1 QK1: route_for reads _QKV_T32 per call (TP1 attn_qkv warp route, output tile 16 -> 32, same bits)
+    "SGLANG_Q38_QKV_T32": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "_QKV_T32", _b())],
+    # LLQSA1 SP1: qsa_indexer reads _QSA_SCORE_PDL per call; boot SGLANG_QSA_QPF_EARLY_TRIGGER=1 in both arms
+    "SGLANG_QSA_SCORE_PDL": [("sglang.srt.layers.attention.qsa.qsa_indexer", "_QSA_SCORE_PDL", _b())],
     # LLHC1 HC island (q38fn-rubin-llhc1-mk): the combine sites test _LLHC1_ISLAND per call
     "SGLANG_LLHC1_ISLAND": [("sglang.srt.layers.hyperconnection", "_LLHC1_ISLAND", _b())],
     # TP1 b>=2 GDN verify: qwen3_5._fused_verify_glue_eligible reads os.environ per call; "0" hands rows 8/12 to the
@@ -126,6 +138,21 @@ KEYS = {
     "SGLANG_Q38_FP8DD": [(_FD, "DD", _b())],
     "SGLANG_Q38_FP8DD_OPS": [(_FD, "DD_OPS", lambda v: frozenset(("gdn_in,qsa_in" if v is None else v).split(",")))],
     "Q38_GDN_INPROJ_CONV": [],
+    # LLK3 I1a fused MTP input kernel: _fuse_residual_linear_shared reads _I1A per call
+    "SGLANG_Q38_MTP_I1A": [("sglang.srt.models.qwen4_exp_mtp", "_I1A", _b())],
+    # LLK3 I1b extend-boundary fold: run_once reads _EXTEND_FOLD at each capture (0 native argmax, 1 fold, 2 + BF16 logits)
+    "SGLANG_Q38_EXTEND_FOLD": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner", "_EXTEND_FOLD",
+                                lambda v: int(v or 0))],
+    # LLK3 PDL glue: every module that copies pdl_small.ENABLED / EARLY at import reads it again per launch
+    "SGLANG_Q38C_PDL_SMALL": [(m, "_PDL_SMALL", _b()) for m in _PDL_MODS],
+    "SGLANG_LLK3_PDL_EARLY": [(m, "_PDL_EARLY", _b()) for m in _PDL_EARLY_MODS],
+    "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
+    # LLSA1 T1 / T2 verify target sampling (compact branch) and T3 capped commit grid, read per call; the post-verify
+    # graphs key on them (q38_sample_fused.graph_key)
+    "SGLANG_Q38_SAMPLE_TOPK": [("sglang.kernels.ops.speculative.q38_sample_fused", "TOPK", _b())],
+    "SGLANG_Q38_SAMPLE_FUSED": [("sglang.kernels.ops.speculative.q38_sample_fused", "FUSED", lambda v: int(v or 0))],
+    "SGLANG_Q38_COMMIT_CTAS": [("sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode", "_COMMIT_CTAS",
+                               lambda v: int(v or 0))],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

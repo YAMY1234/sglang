@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import torch
 
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
+from sglang.kernels.ops.speculative import q38_sample_fused
 from sglang.srt.environ import envs
 from sglang.srt.speculative import perfll_step2, post_verify_late_join
 from sglang.srt.utils import host_trace
@@ -232,6 +233,8 @@ class EaglePostVerifyGraphs:
                 if self._rs_d1 is not None and logits_output.hidden_states is not None
                 else 0
             ),
+            # LLSA1 sampling / commit keys (q38_ab arms switch them per round)
+            q38_sample_fused.graph_key(),
         )
 
     def _make_slot(

@@ -60,6 +60,10 @@ _TILED_COMMIT_WARPS = 1
 # Warps of the tiled commit while tiled_commit_warps is active; None keeps _TILED_COMMIT_WARPS. Each element's fold
 # order does not depend on the warp count.
 _TILED_COMMIT_WARPS_OVERRIDE = None
+# LLSA1 T3 (SGLANG_Q38_COMMIT_CTAS=N, read per launch): the tiled commit as min(tiles, N x SMs) programs that loop over
+# its tiles (same per-tile math), so the side-stream commit leaves SMs to the main stream instead of filling all of them.
+_COMMIT_CTAS = int(os.environ.get("SGLANG_Q38_COMMIT_CTAS", "0") or 0)
+_NUM_SMS: dict = {}
 
 
 @contextlib.contextmanager
@@ -1044,6 +1048,155 @@ def gdn_replayssm_compact_commit_tiled_kernel(
 
 
 @triton.jit
+def gdn_replayssm_compact_commit_tiled_persistent_kernel(
+    h0,
+    d_cache,
+    k_cache,
+    g_cache,
+    d_residual_cache,
+    k_residual_cache,
+    ssm_state_indices,
+    replay_indices,
+    write_pos,
+    cache_base,
+    is_flush_flags,
+    accept_lens,
+    mamba_track_indices,
+    mamba_steps_to_track,
+    stride_state_slot: tl.constexpr,
+    stride_d_slot: tl.constexpr,
+    stride_k_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_d_residual_slot: tl.constexpr,
+    stride_k_residual_slot: tl.constexpr,
+    stride_state_layer: tl.constexpr,
+    stride_d_layer: tl.constexpr,
+    stride_k_layer: tl.constexpr,
+    stride_g_layer: tl.constexpr,
+    stride_d_residual_layer: tl.constexpr,
+    stride_k_residual_layer: tl.constexpr,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    stride_accept: tl.constexpr,
+    stride_track: tl.constexpr,
+    stride_steps: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    HEADS_PER_PROGRAM: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    HAS_TRACK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    num_tiles,
+    grid_n,
+):
+    """gdn_replayssm_compact_commit_tiled_kernel with a capped grid: program p runs tiles p, p + P, ... of the
+    tiled grid (V tile fastest, then request, then layer x head group), each with the tiled kernel's code (its early
+    returns as conditions), so every tile's result is the same."""
+    for t in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        i_v = t % (V // BV)
+        i_n = (t // (V // BV)) % grid_n
+        i_g = t // ((V // BV) * grid_n)
+        i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
+        hv0 = (i_g % (HV // HEADS_PER_PROGRAM)) * HEADS_PER_PROGRAM
+
+        state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
+        replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
+        if state_idx > NULL_BLOCK_ID:
+            n_history = tl.load(write_pos + replay_idx).to(tl.int32)
+            fold_active = tl.load(is_flush_flags + replay_idx) != 0
+            if HAS_TRACK:
+                track_idx = tl.load(mamba_track_indices + i_n * stride_track).to(tl.int64)
+                track_step = tl.load(mamba_steps_to_track + i_n * stride_steps).to(tl.int32)
+                has_track = (track_idx > NULL_BLOCK_ID) & (track_step >= 0)
+                n_accepted = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
+                track_len = n_history - n_accepted + track_step + 1
+            else:
+                track_idx = NULL_BLOCK_ID
+                has_track = False
+                track_len = 0
+            h0_l = h0 + i_layer * stride_state_layer
+            state_base = h0_l + state_idx * stride_state_slot
+            d_l = d_cache + i_layer * stride_d_layer + replay_idx * stride_d_slot
+            k_l = k_cache + i_layer * stride_k_layer + replay_idx * stride_k_slot
+            g_l = g_cache + i_layer * stride_g_layer + replay_idx * stride_g_slot
+            dr_l = d_residual_cache + (
+                i_layer * stride_d_residual_layer + replay_idx * stride_d_residual_slot
+            )
+            kr_l = k_residual_cache + (
+                i_layer * stride_k_residual_layer + replay_idx * stride_k_residual_slot
+            )
+            base = tl.load(cache_base + replay_idx).to(tl.int32)
+            o_t = tl.arange(0, MAX_CACHE_LEN)
+            phys = (base + o_t) & (MAX_CACHE_LEN - 1)
+            o_k = tl.arange(0, K)
+            o_v = i_v * BV + tl.arange(0, BV)
+            mask_v = o_v < V
+            tile = o_v[:, None] * K + o_k[None, :]
+
+            if HAS_TRACK:
+                if has_track:
+                    track_base = h0_l + track_idx * stride_state_slot
+                    for j in range(HEADS_PER_PROGRAM):
+                        i_hv = hv0 + j
+                        i_h = i_hv // (HV // H)
+                        gates = tl.load(g_l + i_hv * MAX_CACHE_LEN + phys).to(tl.float32)
+                        old_state = tl.load(
+                            state_base + i_hv * V * K + tile, mask=mask_v[:, None], other=0.0
+                        )
+                        _compact_commit_tile(
+                            old_state,
+                            track_base + i_hv * V * K + tile,
+                            gates,
+                            o_t,
+                            track_len,
+                            phys,
+                            k_l + i_h * MAX_CACHE_LEN * K,
+                            kr_l + i_h * MAX_CACHE_LEN * K,
+                            d_l + i_hv * MAX_CACHE_LEN * V,
+                            dr_l + i_hv * MAX_CACHE_LEN * V,
+                            o_k,
+                            o_v,
+                            mask_v,
+                            K,
+                            V,
+                            HAS_RESIDUAL,
+                            True,
+                        )
+            if fold_active:
+                for j in tl.range(0, HEADS_PER_PROGRAM, num_stages=NUM_STAGES):
+                    i_hv = hv0 + j
+                    i_h = i_hv // (HV // H)
+                    gates = tl.load(g_l + i_hv * MAX_CACHE_LEN + phys).to(tl.float32)
+                    old_state = tl.load(
+                        state_base + i_hv * V * K + tile, mask=mask_v[:, None], other=0.0
+                    )
+                    _compact_commit_tile(
+                        old_state,
+                        state_base + i_hv * V * K + tile,
+                        gates,
+                        o_t,
+                        n_history,
+                        phys,
+                        k_l + i_h * MAX_CACHE_LEN * K,
+                        kr_l + i_h * MAX_CACHE_LEN * K,
+                        d_l + i_hv * MAX_CACHE_LEN * V,
+                        dr_l + i_hv * MAX_CACHE_LEN * V,
+                        o_k,
+                        o_v,
+                        mask_v,
+                        K,
+                        V,
+                        HAS_RESIDUAL,
+                        HAS_TRACK,
+                    )
+
+
+@triton.jit
 def _finish_gdn_replayssm_circular_fold_kernel(
     write_pos,
     cache_base,
@@ -1619,6 +1772,14 @@ def commit_gdn_replayssm_circular(
         grid = (V // _TILED_COMMIT_BV, B, HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM)
         kernel = gdn_replayssm_compact_commit_tiled_kernel
         extra = dict(HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM, NUM_STAGES=_TILED_COMMIT_STAGES)
+        if _COMMIT_CTAS > 0:
+            dev = checkpoint_state.device.index
+            if dev not in _NUM_SMS:
+                _NUM_SMS[dev] = torch.cuda.get_device_properties(checkpoint_state.device).multi_processor_count
+            num_tiles = grid[0] * grid[1] * grid[2]
+            grid = (max(1, min(num_tiles, _COMMIT_CTAS * _NUM_SMS[dev])),)
+            kernel = gdn_replayssm_compact_commit_tiled_persistent_kernel
+            extra = dict(extra, num_tiles=num_tiles, grid_n=B)
     else:
         grid = (triton.cdiv(V, BV), B, HV * num_layers)
         kernel = gdn_replayssm_compact_commit_kernel
