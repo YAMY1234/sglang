@@ -118,10 +118,13 @@ _head_shard_seen = set()
 # into MNNVL peer buffers (q38_dp/head_shard_peer.py). Off by default.
 _HEAD_SHARD_PEER = os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER", "0") == "1"
 _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "384"))
+# SGLANG_Q38_HEAD_SHARD_LOGITS (default on with the draft peer shard): under rejection sampling the draft head still
+# runs vocab-sharded and returns each rank's full [rows, V] logits (head_shard_peer.logits), so q is unchanged.
+_HEAD_SHARD_LOGITS = os.environ.get("SGLANG_Q38_HEAD_SHARD_LOGITS", "1") == "1"
 _head_shard_peer = None
 
 
-def _get_head_shard_peer(dim: int):
+def _get_head_shard_peer(dim: int, vocab: int):
     """One peer buffer set per process (target and draft heads share it; calls are serial).
     Collective over the tp group: built at LogitsProcessor init on every rank."""
     global _head_shard_peer
@@ -133,6 +136,7 @@ def _get_head_shard_peer(dim: int):
             group.cpu_group, group.rank_in_group, group.world_size,
             max_rows=_HEAD_SHARD_PEER_ROWS, dim=dim, max_k=max(_HEAD_SHARD_K, 1),
             device=torch.device("cuda", torch.cuda.current_device()),
+            vocab=vocab if _HEAD_SHARD_DRAFT and _HEAD_SHARD_LOGITS else 0,
         )
         logger.info("HEAD_SHARD_PEER buffers: world=%d rows=%d dim=%d", group.world_size, _HEAD_SHARD_PEER_ROWS, dim)
     return _head_shard_peer
@@ -612,7 +616,7 @@ class LogitsProcessor(nn.Module):
             and (not _BF16_GEMM_PINS or _HEAD_SHARD_OVER_PINS)
         )
         self.head_shard_peer = (
-            _get_head_shard_peer(config.hidden_size) if self.head_shard and _HEAD_SHARD_PEER else None
+            _get_head_shard_peer(config.hidden_size, config.vocab_size) if self.head_shard and _HEAD_SHARD_PEER else None
         )
 
         self.return_full_logits = return_full_logits
@@ -755,7 +759,7 @@ class LogitsProcessor(nn.Module):
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
             head_shard_k = self._head_shard_k(pruned_states, lm_head, logits_metadata)
-            if head_shard_k:
+            if head_shard_k > 0:
                 if (logits_metadata.forward_mode, head_shard_k) not in _head_shard_seen:
                     _head_shard_seen.add((logits_metadata.forward_mode, head_shard_k))
                     logger.info(
@@ -782,8 +786,15 @@ class LogitsProcessor(nn.Module):
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            if head_shard_k < 0 and (logits_metadata.forward_mode, -1) not in _head_shard_seen:
+                _head_shard_seen.add((logits_metadata.forward_mode, -1))
+                logger.info(
+                    "HEAD_SHARD path: mode=%s logits rows=%d", logits_metadata.forward_mode, pruned_states.shape[0]
+                )
             # Compute logits for both input and sampled tokens.
-            logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+            logits = self._get_logits(
+                pruned_states, lm_head, logits_metadata, head_shard_logits=head_shard_k < 0
+            )
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
@@ -830,10 +841,19 @@ class LogitsProcessor(nn.Module):
         if getattr(self, "_q38_is_draft_lm_head", False):
             if not (mode.is_decode() or mode.is_draft_extend_v2()):
                 return 0
-            # Rejection sampling reads the full draft distribution, which the top-1 path does not keep.
-            if _HEAD_SHARD_DRAFT and not _HEAD_SHARD and get_spec().speculative_use_rejection_sampling:
-                return 0
+            # Rejection sampling reads the full draft distribution, which the top-1 path does not keep: -1 asks for
+            # the sharded full logits instead (head_shard_peer.logits).
             k = 1
+            if _HEAD_SHARD_DRAFT and not _HEAD_SHARD and get_spec().speculative_use_rejection_sampling:
+                if not (
+                    _HEAD_SHARD_LOGITS
+                    and self.head_shard_peer is not None
+                    and self.head_shard_peer.can_logits(pruned_states.shape[0])
+                    and not self.do_tensor_parallel_all_gather
+                    and not self.do_tensor_parallel_all_gather_dp_attn
+                ):
+                    return 0
+                k = -1
         elif mode.is_target_verify() and _HEAD_SHARD:
             k = _HEAD_SHARD_K
         else:
@@ -1183,6 +1203,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
+        head_shard_logits: bool = False,
     ) -> torch.Tensor:
         """Get logits from hidden_states.
 
@@ -1221,10 +1242,13 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        with get_forward().scoped(lora_batch_layout=lora_batch_layout):
-            logits = self._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=logits_buffer
-            )
+        if head_shard_logits:
+            logits = self.head_shard_peer.logits(hidden_states.contiguous(), lm_head.weight)
+        else:
+            with get_forward().scoped(lora_batch_layout=lora_batch_layout):
+                logits = self._compute_lm_head(
+                    hidden_states, lm_head, embedding_bias, out=logits_buffer
+                )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
             _trace_e2e_logits("post_lm_head_sync_enter")
