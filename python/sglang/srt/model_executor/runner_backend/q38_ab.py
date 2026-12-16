@@ -107,6 +107,10 @@ KEYS = {
     "SGLANG_Q38_HC_FOLD_EPI_PRE": [(f"{_MR}.mid_rows_mm", "INJ_PRE", lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
+    # QSAD1 / AUDIT17 F2: the verify row floor of the union / TRT grouped verify path (pool_union_decode.admits reads
+    # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
+    "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
+                                             lambda v: int(("64" if v is None else v) or 64))],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
     # DENSE4 R107 (q38fn-rubin-dense4 369f979f1d2): the KS = 1 ring cap (compiled kernels key on the ring it gives) and
     # the in_proj table (_inproj() below rebuilds it from both R107 and CTA2)
