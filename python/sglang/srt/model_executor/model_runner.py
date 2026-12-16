@@ -1375,6 +1375,8 @@ class ModelRunner:
             from sglang.srt.model_loader import jit_prebuild
 
             jit_prebuild.finish()
+            if jit_prebuild.DIGEST:
+                jit_prebuild.log_weight_digest(self.model)
         install_monokernel_forward(
             model=self.model,
             hf_config=self.model_config.hf_config,

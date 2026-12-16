@@ -21,6 +21,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_JIT_PREBUILD", "0") == "1"
+DIGEST = os.environ.get("SGLANG_BOOT_WEIGHT_DIGEST", "0") == "1"
 
 _futures: Dict[Hashable, Future] = {}
 _deferred: set = set()
@@ -125,3 +126,46 @@ def finish() -> None:
     )
     _futures.clear()
     _deferred.clear()
+
+
+def log_weight_digest(model: torch.nn.Module) -> None:
+    """SGLANG_BOOT_WEIGHT_DIGEST=1 (validation boots): a position-weighted int32 checksum of every GPU parameter and
+    buffer, folded per group (routed experts / the rest), so two boots can be compared for bit-identical weights."""
+    import hashlib
+
+    t = time.perf_counter()
+    chunk = 1 << 24
+    groups = {"experts": hashlib.sha256(), "other": hashlib.sha256()}
+    count = nbytes = 0
+    weights = None
+    named = list(model.named_parameters()) + list(model.named_buffers())
+    for name, x in named:
+        if not x.is_cuda or x.numel() == 0:
+            continue
+        b = x.detach().contiguous().view(-1).view(torch.uint8)
+        if weights is None:
+            weights = torch.arange(1, chunk + 1, device=b.device, dtype=torch.int64) % 1000003
+        total = _checksum(b, weights)
+        groups["experts" if ".experts." in name else "other"].update(f"{name}:{total};".encode())
+        count += 1
+        nbytes += b.numel()
+    del weights
+    torch.cuda.empty_cache()
+    logger.info(
+        "WEIGHT_DIGEST experts=%s other=%s tensors=%d bytes=%.2f GB in %.1f s",
+        groups["experts"].hexdigest()[:16], groups["other"].hexdigest()[:16], count, nbytes / 1e9,
+        time.perf_counter() - t,
+    )
+
+
+def _checksum(b: torch.Tensor, weights: torch.Tensor) -> int:
+    """Position-weighted sum of the int32 words of a flat uint8 tensor (wraps in int64), plus its tail bytes."""
+    if b.storage_offset() % 4:
+        b = b.clone()
+    words = b[: b.numel() // 4 * 4].view(torch.int32)
+    total = int(b[words.numel() * 4 :].to(torch.int64).sum())
+    for i in range(0, words.numel(), weights.numel()):
+        c = words[i : i + weights.numel()]
+        total += int((c.to(torch.int64) * weights[: c.numel()]).sum())
+    return total
+
