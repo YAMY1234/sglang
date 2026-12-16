@@ -2776,6 +2776,9 @@ class Scheduler(
             get_running_batch=lambda: self.running_batch,
             get_chunked_req=lambda: self.chunked_req,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            get_external_held_mamba_slots=(
+                self.phor_d.held_state_slots if self.phor_d is not None else (lambda: 0)
+            ),
             get_external_held_tokens=(
                 self.phor_d.held_tokens
                 if self.phor_d is not None
