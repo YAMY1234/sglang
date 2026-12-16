@@ -362,6 +362,10 @@ class GdnReplayMtpUmmaRubin:
         self.early_split = self.split and self.hpc == HPK and not self.pro_reorder
         # persistent: kernel_persist, see call_persist
         self.persistent = persistent
+        # FCAD: only kernel() decodes the forced-fold bit
+        self.fcad = _FCAD
+        assert not (self.fcad and (persistent or self.early_split)), (
+            "SGLANG_GDN_UCACHE_FOLD_CADENCE needs the non-persistent kernel() build")
         # CTAs per SM the non-persistent launch bound promises (registers per thread = 64K /
         # (threads x this)): _MIN_BLOCKS_PER_SM, or _SMALL_GRID_CTAS_PER_SM for small grids
         # (_launch). Not in the register-split builds, whose setmaxnreg counts assume 64.
@@ -577,6 +581,13 @@ class GdnReplayMtpUmmaRubin:
             use_pdl=self.pdl,
         )
 
+    def _cursor_p(self, hist_len, brow, flush_min):
+        """(P, fold threshold) of row brow: under FCAD bit 8 of hist_len forces the fold."""
+        Pe = Int32(hist_len[brow])
+        if self.fcad:
+            return Pe & 255, _sel(Pe > 255, Int32(0), flush_min, Int32)
+        return Pe, flush_min
+
     @cute.kernel
     def kernel(
         self,
@@ -767,7 +778,7 @@ class GdnReplayMtpUmmaRubin:
                 cpasync.prefetch_descriptor(tma_ld.atom)
         else:
             sidx = Int32(state_idx_t[brow])
-            P = Int32(hist_len[brow])
+            P, fmin_ = self._cursor_p(hist_len, brow, flush_min)
             base = Int32(cache_base[brow])
             if cutlass.const_expr(self.ring_rows):
                 ridx = Int32(ring_idx_t[brow])
@@ -856,7 +867,7 @@ class GdnReplayMtpUmmaRubin:
                 + Int64(cute.crd2idx((hv0 + ghc,), dt_bias.layout)) * 4,
             )
             sidx = Int32(state_idx_t[brow])
-            P = Int32(hist_len[brow])
+            P, fmin_ = self._cursor_p(hist_len, brow, flush_min)
             base = Int32(cache_base[brow])
             if cutlass.const_expr(self.ring_rows):
                 ridx = Int32(ring_idx_t[brow])
@@ -870,7 +881,7 @@ class GdnReplayMtpUmmaRubin:
                 U.tmem_dealloc(tmem_addr[0], _TMEM_COLS)
         U.exit_if_negative(sidx)
         if cutlass.const_expr(not self.pro_reorder):
-            is_flush = flush_min <= P
+            is_flush = fmin_ <= P
             # Cursors known: the Gram's ring rows (ring-row warps; row grp goes into the
             # registers that hold the other X half in the X-tile warps) and the gate values, so
             # their round trips overlap the entry loads and warp 0's window / state issue.
@@ -986,7 +997,7 @@ class GdnReplayMtpUmmaRubin:
                     )
 
         if cutlass.const_expr(self.pro_reorder):
-            is_flush = flush_min <= P
+            is_flush = fmin_ <= P
             # Cursors known: the ring-row warps' ring rows (row grp goes into the registers that
             # hold the other X half in the X-tile warps) and own X rows, so their round trip
             # overlaps the X-tile warps' prologue and warp 0's state / window issue.
@@ -4722,6 +4733,9 @@ class GdnReplayMtpUmmaRubin:
 
 
 _KERNELS: dict = {}
+# FCAD (SGLANG_GDN_UCACHE_FOLD_CADENCE > 0): the u-cache gather may set bit 8 of a row's hist_len to
+# force its fold this step (a fold cadence shared by every DP rank); kernel() decodes it.
+_FCAD = os.environ.get("SGLANG_GDN_UCACHE_FOLD_CADENCE", "0") not in ("", "0")
 
 
 def _get_kernel(
@@ -4779,6 +4793,7 @@ def _get_kernel(
         bool(ring_rows),
         bool(fused_conv),
         bool(fused_norm),
+        bool(_FCAD),
     )
     fn = _KERNELS.get(key)
     if fn is None:

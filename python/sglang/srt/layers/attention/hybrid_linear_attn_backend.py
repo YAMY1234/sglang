@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.linear.gdn_replayssm_ucache import (
     commit_gdn_ucache_cursors,
+    set_gdn_ucache_fold_cadence,
 )
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
@@ -1309,6 +1310,18 @@ class HybridLinearAttnBackend(AttentionBackend):
             attn_backend.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
             )
+        self._fold_cadence(forward_batch)
+
+    def _fold_cadence(self, forward_batch: ForwardBatch):
+        # FCAD (SGLANG_GDN_UCACHE_FOLD_CADENCE): this verify's forced-fold flag
+        if not forward_batch.forward_mode.is_target_verify():
+            return
+        pool = getattr(self.linear_attn_backend, "state_pool", None)
+        buffers = None if pool is None else getattr(pool, "gdn_ucache", None)
+        if buffers is not None and buffers.cad_k > 0:
+            set_gdn_ucache_fold_cadence(
+                buffers=buffers, forward_iter=forward_batch.forward_iter
+            )
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         return SharedReadEnds.max_of(
@@ -1391,6 +1404,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             return
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
+        self._fold_cadence(forward_batch)
 
     def init_mha_chunk_metadata(
         self, forward_batch: ForwardBatch, disable_flashinfer_ragged: bool = False

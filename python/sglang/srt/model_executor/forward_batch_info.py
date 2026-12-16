@@ -853,6 +853,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    # The scheduler's step count (ScheduleBatch.forward_iter); FCAD's cadence clock.
+    forward_iter: Optional[int] = None
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
@@ -1076,6 +1078,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             else None
         )
         ret = cls(
+            forward_iter=getattr(batch, "forward_iter", None),
             # Required core inputs
             forward_mode=batch.forward_mode,
             batch_size=len(batch.seq_lens),
