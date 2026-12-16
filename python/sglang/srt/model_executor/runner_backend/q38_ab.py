@@ -153,6 +153,10 @@ KEYS = {
     "SGLANG_Q38_SAMPLE_FUSED": [("sglang.kernels.ops.speculative.q38_sample_fused", "FUSED", lambda v: int(v or 0))],
     "SGLANG_Q38_COMMIT_CTAS": [("sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode", "_COMMIT_CTAS",
                                lambda v: int(v or 0))],
+    "SGLANG_Q38_COMMIT_BW": [("sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode", "_COMMIT_BW",
+                             lambda v: int(v or 0))],
+    "SGLANG_Q38_COMMIT_BW_CFG": [("sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode", "_BW_CFG",
+                                 lambda v: tuple(int(x) for x in (v or "64,4,12,3").split(",")))],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

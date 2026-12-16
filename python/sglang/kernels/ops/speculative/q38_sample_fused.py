@@ -43,7 +43,7 @@ def graph_key() -> tuple:
         from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
 
         _gdn = gdn_replayssm_spec_decode
-    return TOPK, FUSED, _gdn._COMMIT_CTAS
+    return TOPK, FUSED, _gdn._COMMIT_CTAS, _gdn._COMMIT_BW, _gdn._BW_CFG
 
 
 def topk_applies(logits: torch.Tensor, k: int) -> bool:

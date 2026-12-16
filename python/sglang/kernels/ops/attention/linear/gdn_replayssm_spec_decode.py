@@ -64,6 +64,11 @@ _TILED_COMMIT_WARPS_OVERRIDE = None
 # its tiles (same per-tile math), so the side-stream commit leaves SMs to the main stream instead of filling all of them.
 _COMMIT_CTAS = int(os.environ.get("SGLANG_Q38_COMMIT_CTAS", "0") or 0)
 _NUM_SMS: dict = {}
+# LLSA1 C1b (SGLANG_Q38_COMMIT_BW=N, read per launch): the same persistent tile loop on N programs total (about one per
+# SM, so the other SMs stay whole for the main stream's GEMMs), each wider and pipelined across heads to move more bytes;
+# SGLANG_Q38_COMMIT_BW_CFG = "BV,warps,heads per program,stages". Wins over _COMMIT_CTAS.
+_COMMIT_BW = int(os.environ.get("SGLANG_Q38_COMMIT_BW", "0") or 0)
+_BW_CFG = tuple(int(x) for x in (os.environ.get("SGLANG_Q38_COMMIT_BW_CFG") or "64,4,12,3").split(","))
 
 
 @contextlib.contextmanager
@@ -1768,7 +1773,15 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     # Unsupported/disabled opt-in tiles retain FN CUDA/BV32 fallback.
-    if tiled:
+    tiled_bv = _TILED_COMMIT_BV
+    tiled_warps = _TILED_COMMIT_WARPS_OVERRIDE or _TILED_COMMIT_WARPS
+    if tiled and _COMMIT_BW > 0 and V % _BW_CFG[0] == 0 and HV % _BW_CFG[2] == 0:
+        tiled_bv, tiled_warps, hpp, stages = _BW_CFG
+        num_tiles = (V // tiled_bv) * B * (HV * num_layers // hpp)
+        grid = (max(1, min(num_tiles, _COMMIT_BW)),)
+        kernel = gdn_replayssm_compact_commit_tiled_persistent_kernel
+        extra = dict(HEADS_PER_PROGRAM=hpp, NUM_STAGES=stages, num_tiles=num_tiles, grid_n=B)
+    elif tiled:
         grid = (V // _TILED_COMMIT_BV, B, HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM)
         kernel = gdn_replayssm_compact_commit_tiled_kernel
         extra = dict(HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM, NUM_STAGES=_TILED_COMMIT_STAGES)
@@ -1820,12 +1833,12 @@ def commit_gdn_replayssm_circular(
         HV=HV,
         K=K,
         V=V,
-        BV=_TILED_COMMIT_BV if tiled else BV,
+        BV=tiled_bv if tiled else BV,
         MAX_CACHE_LEN=max_cache_len,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
-        num_warps=(_TILED_COMMIT_WARPS_OVERRIDE or _TILED_COMMIT_WARPS) if tiled else 4,
+        num_warps=tiled_warps if tiled else 4,
         num_stages=1 if tiled else 2,
         **extra,
     )
