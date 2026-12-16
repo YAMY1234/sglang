@@ -133,7 +133,8 @@ _STAMP_ADDR = 0
 #: bit 2 = loaders issue zero-byte copies (no global K/V reads). QSAV: bit 3 (8) = softmax does no per-tile work
 #: (barriers only); bit 4 (16) = the MMA warp issues no MMAs (waits and commits kept); bit 5 (32) = softmax keeps the
 #: S load and P store, skips mask/max/exp2/sum/convert; bit 6 (64) = softmax skips only the exp2; bit 8 (256) =
-#: softmax runs exp2/sum on half of the tile's columns (proxy for two threads a row).
+#: softmax runs exp2/sum on half of the tile's columns (proxy for two threads a row); bit 1 (2) = loaders issue no
+#: copies (arrive only); bit 7 (128) = dequant does no shared-memory loads or stores (waits and arrives only).
 _KO = 0
 #: QSAV verify-loop rewrite (compile time, in the compile key; 0 = the served code). Bit 0: the MMA rows spread over the
 #: four TMEM lane quarters (ceil(rows / 4) a quarter) and each row duplicated at lane + 16, so all four softmax warps
@@ -610,10 +611,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if hi_tok != 0:
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
+        self._ustamp(tidx, 72)
         if const_expr(self.wide):
             n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
         else:
             n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
+        self._ustamp(tidx, 80)
         return n_ug
 
     @cute.jit
@@ -679,6 +682,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return hi_tok
 
     @cute.jit
+    def _ustamp(self, tidx, off: int):
+        """QSAV union sub-phase stamp (bench only; `_STAMP_ADDR`): word `off // 8` of the CTA's 16."""
+        if const_expr(self.stamp):
+            if tidx == 0:
+                bx, _, _ = cute.arch.block_idx()
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bx) * 128 + off, 1)
+
+    @cute.jit
     def _union_blk_bits(
         self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base
     ):
@@ -715,6 +726,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 if cnt != 0:
                     _red_add_shared(s_scan + 96 + 4 * t, cnt)
         cute.arch.sync_threads()
+        self._ustamp(tidx, 64)
         hi_tok = cutlass.Int32(0)
         for t in cutlass.range_constexpr(rpr):
             live_t = ((act >> t) & 1) != 0
@@ -1485,8 +1497,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     if const_expr(self.ko & 4):
                         nb = cutlass.Int32(0)
                     off = off0 + cutlass.Int64(tk * tok16 * 16)
-                    _cp16z(rk + n * RAW_LD + 16 * q16, k_base + off, nb)
-                    _cp16z(rv + n * RAW_LD + 16 * q16, v_base + off, nb)
+                    if const_expr(not (self.ko & 2)):
+                        _cp16z(rk + n * RAW_LD + 16 * q16, k_base + off, nb)
+                        _cp16z(rv + n * RAW_LD + 16 * q16, v_base + off, nb)
             cute.arch.cp_async_mbarrier_arrive_noinc(raw_full + r)
 
     # ------------------------------------------------------------------ dequant (warps 7-10)
@@ -1523,18 +1536,29 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 + cutlass.Int32(cutlass.select_(is_v, cutlass.Int32(self.raw_k), cutlass.Int32(0)))
                 + n * RAW_LD
             )
-            w = [_lds4(row_off + 16 * c) for c in range(16)]
-            cute.arch.mbarrier_arrive(raw_empty + r)
-            if is_v:
-                cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
-                self._decode_row(w, s_v16 + b * (BN * HEAD_DIM * 2), n)
-                cute.arch.fence_view_async_shared()
-                cute.arch.mbarrier_arrive(v_full + b)
+            if const_expr(self.ko & 128):
+                cute.arch.mbarrier_arrive(raw_empty + r)
+                if is_v:
+                    cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(v_full + b)
+                else:
+                    cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(k_full + b)
             else:
-                cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
-                self._decode_row(w, s_k16 + b * (BN * HEAD_DIM * 2), n)
-                cute.arch.fence_view_async_shared()
-                cute.arch.mbarrier_arrive(k_full + b)
+                w = [_lds4(row_off + 16 * c) for c in range(16)]
+                cute.arch.mbarrier_arrive(raw_empty + r)
+                if is_v:
+                    cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
+                    self._decode_row(w, s_v16 + b * (BN * HEAD_DIM * 2), n)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(v_full + b)
+                else:
+                    cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
+                    self._decode_row(w, s_k16 + b * (BN * HEAD_DIM * 2), n)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(k_full + b)
 
     @cute.jit
     def _decode_row(self, w, dst, n):
@@ -2047,6 +2071,7 @@ def fp8_sparse_gqa_verify_grouped(
         _TAB_ADDR,
         _STAMP_ADDR,
         _KO,
+        _QSAV,
     )
     if merged > 0:
         part = torch.empty(
