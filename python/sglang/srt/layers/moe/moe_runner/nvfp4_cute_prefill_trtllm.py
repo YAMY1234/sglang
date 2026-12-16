@@ -541,6 +541,12 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
             out=combined,
             fused_finalize=True,
             tile256_meta=t256 in ("1", "2"),
+            # SGLANG_Q38_MOE_PREFILL_BF16_SW (default off, read per call; PKERN5): the BF16 reduce takes the unfused
+            # store's row-local / early-index / 2-stage / store-warp path (same FC2_NB/EIDX/C2/SW keys).
+            **(dict(row_local_sync=nb, early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
+                    c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
+                    store_warp=_fc2_store_warps(nb))
+               if os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_SW", "0") == "1" else {}),
             **tactic,
         )
         ncp._log_once("trtllm-bf16-combine", logging.INFO, "%s BF16 combine engaged: first call rows=%d", ENV, m)
