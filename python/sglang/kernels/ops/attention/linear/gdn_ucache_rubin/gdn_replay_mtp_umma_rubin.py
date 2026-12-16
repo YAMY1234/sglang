@@ -249,6 +249,7 @@ class GdnReplayMtpUmmaRubin:
         fused_norm: bool = False,
         state_l2pf: int = 0,
         stamps: bool = False,
+        rmw_fast: int = 0,
     ):
         assert 1 <= T <= 8
         assert hv % h == 0 and 1 <= hv // h <= HPK, (h, hv)
@@ -429,6 +430,23 @@ class GdnReplayMtpUmmaRubin:
         # stamps (diagnostics, SGLANG_GDN_UCACHE_STAMPS): per-CTA event clocks written to the
         # buffer passed as conv_x (only without fused_conv, where conv_x is otherwise unused)
         self.stamps = bool(stamps) and not fused_conv
+        # rmw_fast (SGLANG_GDN_UCACHE_RMW_FAST bits, flush rows of the unrolled round-to-nearest
+        # kernel): 1 issue a TMEM group's state loads under the TMEM load (lds/sts asm is ordered),
+        # 2 RMW stores to global directly (no TMA store + wait.read before the stage reloads),
+        # 4 head h >= 2's u window as soon as head h - 2 frees it. Same arithmetic, same bits.
+        self.rmw_fast = (
+            int(rmw_fast)
+            if (
+                self.parts == 1
+                and self.sr == ""
+                and not self.rmw_loop
+                and not persistent
+                and not self.early_split
+            )
+            else 0
+        )
+        self.rmw_direct = (self.rmw_fast & 2) != 0
+        self.rmw_early_u = (self.rmw_fast & 4) != 0
         if self.fused_norm:
             assert (
                 self.pro_reorder and not persistent and not self.split and self.parts == 1
@@ -1057,19 +1075,23 @@ class GdnReplayMtpUmmaRubin:
             if warp == 0:
                 # ============================================================ producer
                 if is_flush:
-                    cpasync.prefetch_descriptor(tma_st.atom)
+                    direct = self.rmw_direct
+                    early_u = self.rmw_early_u
+                    if cutlass.const_expr(not direct):
+                        cpasync.prefetch_descriptor(tma_st.atom)
                     for slot in cutlass.range_constexpr(2, 2 * HPC):
                         prev = slot - 2
                         cute.arch.mbarrier_wait(f_gdone[prev], 0)
-                        U.simple_tma_copy(
-                            tma_st.atom,
-                            s_state[None, (None, prev % 2)],
-                            tma_st.tma_tensor[
-                                sidx, hv0 + prev // 2, None, (None, prev % 2)
-                            ],
-                        )
-                        cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        if cutlass.const_expr(not direct):
+                            U.simple_tma_copy(
+                                tma_st.atom,
+                                s_state[None, (None, prev % 2)],
+                                tma_st.tma_tensor[
+                                    sidx, hv0 + prev // 2, None, (None, prev % 2)
+                                ],
+                            )
+                            cute.arch.cp_async_bulk_commit_group()
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive_and_expect_tx(
                                 st_full[slot], 16384
@@ -1082,31 +1104,36 @@ class GdnReplayMtpUmmaRubin:
                             s_state[None, (None, slot % 2)],
                             st_full[slot],
                         )
-                        if cutlass.const_expr(slot % 2 == 0 and slot // 2 >= 2):
-                            hh = slot // 2
-                            cute.arch.mbarrier_wait(u_free[hh - 2], 0)
+                        # u window of head uh (>= 2) once head uh - 2 freed its buffer
+                        uh = slot // 2 + 1 if early_u else slot // 2
+                        if cutlass.const_expr(
+                            slot % 2 == (1 if early_u else 0) and 2 <= uh < HPC
+                        ):
+                            cute.arch.mbarrier_wait(u_free[uh - 2], 0)
                             with cute.arch.elect_one():
                                 self._u_window_copy(
                                     u_cache,
                                     u_g,
                                     uw_addr,
-                                    u_full[hh],
+                                    u_full[uh],
                                     ridx,
-                                    hv0 + hh,
+                                    hv0 + uh,
                                     base,
-                                    hh % 2,
+                                    uh % 2,
                                 )
                     for prev in cutlass.range_constexpr(2 * HPC - 2, 2 * HPC):
                         cute.arch.mbarrier_wait(f_gdone[prev], 0)
-                        U.simple_tma_copy(
-                            tma_st.atom,
-                            s_state[None, (None, prev % 2)],
-                            tma_st.tma_tensor[
-                                sidx, hv0 + prev // 2, None, (None, prev % 2)
-                            ],
-                        )
-                        cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0)
+                        if cutlass.const_expr(not direct):
+                            U.simple_tma_copy(
+                                tma_st.atom,
+                                s_state[None, (None, prev % 2)],
+                                tma_st.tma_tensor[
+                                    sidx, hv0 + prev // 2, None, (None, prev % 2)
+                                ],
+                            )
+                            cute.arch.cp_async_bulk_commit_group()
+                    if cutlass.const_expr(not direct):
+                        cute.arch.cp_async_bulk_wait_group(0)
                 else:
                     for slot in cutlass.range_constexpr(2, 2 * HPC):
                         cute.arch.mbarrier_wait(mma_slot[slot - 2], 0)
@@ -1565,6 +1592,7 @@ class GdnReplayMtpUmmaRubin:
             ctx = dict(
                 stp=stp,
                 stamp=Int32(tid == 32 * CW0),
+                state=state,
                 sidx=sidx,
                 ridx=ridx,
                 base=base,
@@ -4571,8 +4599,25 @@ class GdnReplayMtpUmmaRubin:
             lx = [x0]
             for _ in range(3):
                 lx.append(lx[-1] * Uint32(U.LCG_A) + Uint32(U.LCG_C))
+        batch = (self.rmw_fast & 1) != 0
+        direct = (self.rmw_fast & 2) != 0
+        if direct:
+            stt = ctx["state"]
+            grow = (
+                stt.iterator.toint()
+                + Int64(
+                    cute.crd2idx((ctx["sidx"], ctx["hv0"] + hh, row, g * 64), stt.layout)
+                )
+                * 2
+            )
         for grp in range(64 // ldn):
             fv = U.tmem_ld(ct, tbase + 64 + grp * ldn, ldn)
+            ows = None
+            if batch:
+                ows = [
+                    U.lds_v4(srow + (((grp * nch + cc) ^ (row % 8)) * 16))
+                    for cc in range(nch)
+                ]
             if self.sr_rounds > 0:
                 # one Philox draw per 8-element chunk (word i -> pair i), all of the load's
                 # chunks in one call, issued under the TMEM load. off_row is a multiple of 64, so
@@ -4594,7 +4639,7 @@ class GdnReplayMtpUmmaRubin:
             for cc in range(nch):
                 chunk = grp * nch + cc
                 sa = srow + ((chunk ^ (row % 8)) * 16)
-                ow = U.lds_v4(sa)
+                ow = ows[cc] if batch else U.lds_v4(sa)
                 if self.sr_lcg:
                     rw = [x ^ (x >> Uint32(16)) for x in lx]  # 16-bit fold
                     lx = [x * Uint32(U.LCG_A4) + Uint32(U.LCG_C4) for x in lx]
@@ -4608,7 +4653,10 @@ class GdnReplayMtpUmmaRubin:
                         nw.append(U.pack_f16x2_rs(lo, hi, rw[i]))
                     else:
                         nw.append(U.pack_f16x2(lo, hi))
-                U.sts_v4(sa, nw[0], nw[1], nw[2], nw[3])
+                if direct:
+                    U.stg_v4(grow + Int64(chunk * 16), nw[0], nw[1], nw[2], nw[3])
+                else:
+                    U.sts_v4(sa, nw[0], nw[1], nw[2], nw[3])
         cute.arch.fence_view_async_shared()
         cute.arch.mbarrier_arrive(self._mb(ctx, "f_gdone", 2 * hh + g))
 
@@ -4676,6 +4724,7 @@ class GdnReplayMtpUmmaRubin:
         fused_norm: bool = False,
         state_l2pf: int = 0,
         stamps: bool = False,
+        rmw_fast: int = 0,
     ):
         """Compile one specialisation for ``device``'s architecture (callers use ``_get_kernel``).
         ``h_io`` / ``hv_io``: head counts of the input / output tensors' token rows (see
@@ -4775,6 +4824,7 @@ class GdnReplayMtpUmmaRubin:
             fused_norm,
             state_l2pf,
             stamps,
+            rmw_fast,
         )
         opts = gdn_compile_options(device, cute.EnableTVMFFI(True))
         if persistent:
@@ -4827,6 +4877,12 @@ def _state_l2pf() -> int:
     ``state_l2pf``). Default 0 (off)."""
     v = os.environ.get("SGLANG_GDN_UCACHE_STATE_L2PF", "0")
     return int(v) if v in ("1", "2") else 0
+
+
+def _rmw_fast() -> int:
+    """SGLANG_GDN_UCACHE_RMW_FAST=<bits 1|2|4> (see ``rmw_fast``). Default 0 (off)."""
+    v = os.environ.get("SGLANG_GDN_UCACHE_RMW_FAST", "0")
+    return int(v) if v.isdigit() and 0 <= int(v) <= 7 else 0
 
 
 def _get_kernel(
@@ -4886,6 +4942,7 @@ def _get_kernel(
         bool(fused_norm),
         _state_l2pf(),
         os.environ.get("SGLANG_GDN_UCACHE_STAMPS", "0") == "1" and not fused_conv,
+        _rmw_fast(),
     )
     fn = _KERNELS.get(key)
     if fn is None:
@@ -4912,6 +4969,7 @@ def _get_kernel(
             bool(ring_rows),
             bool(fused_conv),
             bool(fused_norm),
+            key[-3],
             key[-2],
             key[-1],
         )
