@@ -121,6 +121,11 @@ _FIN_SP = __import__("os").environ.get("SGLANG_Q38_DP_RS_FINALIZE_SPLIT", "0") =
 #: own row. Same arithmetic per partial (bitwise); it shortens the dependent load chain in front of the
 #: publish. `build(pubf=...)` overrides it. Read once at import.
 _PUBFIRST = __import__("os").environ.get("SGLANG_Q38_DP_RS_FIN_PUBFIRST", "0") == "1"
+#: DPSYNC1 P2: under PUBFIRST, issue the first peer partial's index / weight loads above
+#: `griddepcontrol.wait`, inside the predecessor's tail. Taken only behind D3 (`q38_d3_dep.wrote`), which
+#: releases its dependents after its own wait, so the route front that wrote them has completed.
+#: Read per launch (q38_ab toggles it; forms compile on first eager use, like the variants).
+_HOIST = __import__("os").environ.get("SGLANG_Q38_DP_RS_FIN_HOIST", "0") == "1"
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -160,6 +165,24 @@ def _ld_bf16_f32(addr, *, loc=None, ip=None):
             ip,
             side_effects=True,
         )
+    )
+
+
+@dsl_user_op
+def _ld_s32_gpu(addr, *, loc=None, ip=None):
+    """`_ld_s32` at gpu scope (L2, never a stale L1 line): the hoisted loads above the wait."""
+    return cutlass.Int32(
+        _hn._asm(T.i32(), [cutlass.Int64(addr)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l", loc, ip,
+                 side_effects=True)
+    )
+
+
+@dsl_user_op
+def _ld_bf16_f32_gpu(addr, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _hn._asm(T.f32(), [cutlass.Int64(addr)],
+                 "{ .reg .b16 h; ld.relaxed.gpu.global.b16 h, [$1]; cvt.f32.bf16 $0, h; }", "=f,l", loc, ip,
+                 side_effects=True)
     )
 
 
@@ -297,10 +320,11 @@ def _rs_inject_kernel(
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
     PUBF: cutlass.Constexpr[bool] = False,
+    HOIST: cutlass.Constexpr[bool] = False,
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row."""
-    if cutlass.const_expr(PDL):
+    if cutlass.const_expr(PDL and not (HOIST and FIN and PUBF)):
         # A PDL launch waits for its predecessors before anything else: what it gains is its
         # launch and CTA ramp under the predecessor's tail. Keep it the first statement.
         cute.arch.griddepcontrol_wait()
@@ -317,8 +341,13 @@ def _rs_inject_kernel(
         p_col = cutlass.Int64(tidx * _VEC)
         p_t = (cta + cutlass.Int32(LOCAL_RANK + 1)) % cutlass.Int32(WORLD_SIZE)
         p_g = cutlass.Int64(p_t) * cutlass.Int64(rows) + cutlass.Int64(row)
-        p_slots = [_ld_s32(e2p_base + (p_g * TOPK + k) * 4) for k in range(TOPK)]
-        p_w = [_ld_bf16_f32(fw_base + (p_g * TOPK + k) * 2) for k in range(TOPK)]
+        if cutlass.const_expr(HOIST and PDL):
+            p_slots = [_ld_s32_gpu(e2p_base + (p_g * TOPK + k) * 4) for k in range(TOPK)]
+            p_w = [_ld_bf16_f32_gpu(fw_base + (p_g * TOPK + k) * 2) for k in range(TOPK)]
+            cute.arch.griddepcontrol_wait()
+        else:
+            p_slots = [_ld_s32(e2p_base + (p_g * TOPK + k) * 4) for k in range(TOPK)]
+            p_w = [_ld_bf16_f32(fw_base + (p_g * TOPK + k) * 2) for k in range(TOPK)]
         p_spv = None
         p_spg = None
         if cutlass.const_expr(SP):
@@ -725,6 +754,7 @@ def _rs_inject(
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
     PUBF: cutlass.Constexpr[bool] = False,
+    HOIST: cutlass.Constexpr[bool] = False,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -767,6 +797,7 @@ def _rs_inject(
         SP,
         SPG,
         PUBF,
+        HOIST,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
@@ -778,6 +809,7 @@ _COMPILED: dict = {}
 def _compile(key):
     rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key[:15]
     pubf = bool(key[15]) if len(key) > 15 else False
+    hoist = bool(key[16]) if len(key) > 16 else False
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -844,6 +876,7 @@ def _compile(key):
         bool(sp),
         bool(spg),
         pubf,
+        hoist,
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -922,15 +955,15 @@ class RsInject:
     fin: bool = False
     pubf: bool = False
 
-    def _fn(self, spp: int, fin: bool, var: tuple):
+    def _fn(self, spp: int, fin: bool, var: tuple, hoist: bool = False):
         """The launch for `(spp, fin, variant)`, compiled on first use (outside graph capture)."""
         cache = self.fin_fns if fin else self.fns
-        key = (spp, var)
+        key = (spp, var, hoist) if hoist else (spp, var)
         fn = cache.get(key)
         if fn is None:
-            assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
+            assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} hoist={hoist} not built before capture"
             fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var,
-                                        *((True,) if fin and self.pubf else ())))
+                                        *((True,) if fin and self.pubf else ()), *((True,) if hoist else ())))
         return fn
 
     def spp(self, rows: int) -> int:
@@ -1107,7 +1140,8 @@ class RsInject:
         var = (sh is not None, hid is not None, sp is not None, sp_gate is not None)
         if not _SMS:
             _SMS.append(torch.cuda.get_device_properties(self.trip.buffer.device).multi_processor_count)
-        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var)
+        hoist = _HOIST and self.pdl and self.pubf and _d3_wrote(g2)
+        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var, hoist)
         g_in = hid[:, 0] if hid is not None else gate
         return self._launch(fn, g2, hc, inject, norm_weight, eps, sh, g_in, e2p, w, sp,
                             hid=hid, sgw=sgw, spg=sp_gate)
@@ -1150,6 +1184,12 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
             for var in fin_variants or (_ENV_FIN_VARIANT,):
                 rs._fn(spp, True, tuple(bool(v) for v in var))
     return rs
+
+
+def _d3_wrote(g2) -> bool:
+    from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+    return q38_d3_dep.wrote(g2)
 
 
 def finalize_reference(g2, w, e2p) -> torch.Tensor:
