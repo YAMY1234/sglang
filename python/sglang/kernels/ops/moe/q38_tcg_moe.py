@@ -364,7 +364,8 @@ def as_f32(x, *, loc=None, ip=None):
 
 
 # L2PF (MOED7): the routed experts' FC1 codes into L2 before griddepcontrol.wait, from the pack's device list
-# (pack_gather `pf`: state words mask [0, 4), arrived 4, last-arrival globaltimer_lo 5, exit count 6, issued 7)
+# (pack_gather `pf`: two 32-byte slots, the pack alternates them and zeroes the other one; a slot is mask [0, 4),
+# arrived 4, last-arrival globaltimer_lo 5; word 16 counts the CTAs that issued)
 PF_WARPS = 4                  # epilogue warps 0-3 (idle until the tables)
 PF_EXP = FC1_N * H // 2       # FC1 code bytes an expert
 PF_CPE = PF_EXP // 4096       # 4 KiB chunks (one warp prefetch: 32 lines) an expert
@@ -441,15 +442,9 @@ def _pf_line(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _pf_done(pfs, last, issued, *, loc=None, ip=None):
-    """L2PF, one lane a warp: count an issuing warp (word 7), then the exit; the last of `last + 1` exits zeroes the
-    state words 0..6 (every reader has read the mask before its exit: acq_rel)."""
-    _asm(None, [_i64(pfs, loc, ip), _i32(last, loc, ip), _i32(issued, loc, ip)],
-         "{ .reg .pred p; .reg .b32 o, z; mov.b32 z, 0;\n"
-         "setp.ne.b32 p, $2, 0; @p red.relaxed.gpu.global.add.u32 [$0+28], 1;\n"
-         "atom.acq_rel.gpu.global.add.u32 o, [$0+24], 1; setp.eq.u32 p, o, $1;\n"
-         "@p st.relaxed.gpu.global.v4.b32 [$0], {z, z, z, z}; @p st.relaxed.gpu.global.v2.b32 [$0+16], {z, z};\n"
-         "@p st.relaxed.gpu.global.b32 [$0+24], z; }", "l,r,r,~{memory}", loc, ip)
+def _pf_cnt(pfs, *, loc=None, ip=None):
+    """L2PF: count an issuing CTA (state word 16; engagement only, never read by the kernels)."""
+    _asm(None, [_i64(pfs, loc, ip)], "red.relaxed.gpu.global.add.u32 [$0+64], 1;", "l,~{memory}", loc, ip)
 
 
 # ------------------------------------------------------------------------------------------------- kernel
@@ -633,7 +628,7 @@ class TcgMoE:
         if cutlass.const_expr(self.l2pf):
             if warp < PF_WARPS:
                 if (pfa & Int32(255)) != Int32(0):
-                    self._l2pf(pfs, pfw, pfa, bidx, warp)
+                    self._l2pf(pfs, pfw, pfa, bidx, warp, base)
         if cutlass.const_expr(not self.nowait):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.ts):
@@ -669,22 +664,28 @@ class TcgMoE:
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM), TMEM_COLS)
 
     @cute.jit
-    def _l2pf(self, pfs, pfw, pfa, bidx, warp):
-        """Warp `warp` < PF_WARPS (pre-wait): wait for the pack's list (bounded), count its exit (the last re-arms the
-        state), then prefetch its share of the list's FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS),
-        until the list is `bud` ns old (pfa bits 20..30, 100 ns). MOED7 r1: the exit count after the prefetches (its
-        acq_rel fence) and an unbounded issue (it backs up behind HBM) held D3's tables past the front (+1.3..+2.3 us)."""
+    def _l2pf(self, pfs, pfw, pfa, bidx, warp, base):
+        """Warps 0-3 (pre-wait): warp 0 lane 0 waits for the pack's list in slot pfa bit 8 (bounded) and shares it
+        through warp 0's transpose buffer (idle until the epilogue); each warp then prefetches its share of the list's
+        FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS), until the list is `bud` ns old (pfa bits
+        20..30, 100 ns). No exit count: the pack zeroes the other slot. MOED7 r1/r2: per-warp polls and 848
+        same-address acq_rel exit atomics cost +1.5 us/layer even with nothing issued."""
         lane = cute.arch.lane_idx()
         bud = ((pfa >> Int32(20)) & Int32(2047)) * Int32(100)
-        t, w0, w1, w2, w3 = _pf_wait(pfs, bud)
-        t = _shfl_idx(t, Int32(0))
-        w0 = _shfl_idx(w0, Int32(0))
-        w1 = _shfl_idx(w1, Int32(0))
-        w2 = _shfl_idx(w2, Int32(0))
-        w3 = _shfl_idx(w3, Int32(0))
-        e, n, a, hs = _pf_list(w0, w1, w2, w3, pfa & Int32(255), lane, t, self.ne)
-        if lane == Int32(0):
-            _pf_done(pfs, Int32(self.G * PF_WARPS - 1), n)
+        sc = _smem(base + self.L.tbuf, 8)
+        if warp == Int32(0):
+            if lane == Int32(0):
+                t0, v0, v1, v2, v3 = _pf_wait(pfs + Int64((pfa >> Int32(8)) & Int32(1)) * Int64(32), bud)
+                sc[0] = t0
+                sc[1] = v0
+                sc[2] = v1
+                sc[3] = v2
+                sc[4] = v3
+        cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=PF_WARPS * 32)
+        t = sc[0]
+        e, n, a, hs = _pf_list(sc[1], sc[2], sc[3], sc[4], pfa & Int32(255), lane, t, self.ne)
+        if (warp == Int32(0)) & (lane == Int32(0)) & (n != Int32(0)):
+            _pf_cnt(pfs)
         c = bidx * Int32(PF_WARPS) + warp
         lim = n * Int32(PF_CPE)
         go = Int32(1)
