@@ -1169,7 +1169,17 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 use_shuffled_weight=use_shuffled_weight,
                 tune_max_num_tokens=_l17_tune(a_q.shape[0], "site2"),
             )
+            d3 = None
             if defer_finalize:
+                # DMOE1: the MTP draft's routed MoE in FP8 D3 (SGLANG_Q38_DRAFT_FP8_D3, default off)
+                from sglang.srt.layers.moe.moe_runner import q38_fp8_draft
+
+                d3 = q38_fp8_draft.maybe_run(
+                    routing, a_q, a_sf_t, quant_info, runner_config, routed_top_k
+                )
+            if d3 is not None:
+                output = _make_deferred_finalize_output(d3, top_k=routed_top_k)
+            elif defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
 
                 deferred_kwargs = dict(

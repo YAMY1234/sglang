@@ -178,6 +178,10 @@ KEYS = {
     "SGLANG_Q38_DRAFT_KV_DEFER": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_DRAFT_KV_DEFER", _b())],
     # F7 (MOED4): the FP8 draft MoE stages its finalize into the fused RS; qwen4_exp reads _DRAFT_DFIN per call
     "SGLANG_Q38_DRAFT_FP8_DFIN": [("sglang.srt.models.qwen4_exp", "_DRAFT_DFIN", _b())],
+    # DMOE1 FP8 D3 draft MoE (riders/d3render): maybe_run reads ENABLED / MIN_ROWS / MAX_ROWS per call; needs F7 (DFIN)
+    "SGLANG_Q38_DRAFT_FP8_D3": [("sglang.srt.layers.moe.moe_runner.q38_fp8_draft", "ENABLED", _b())],
+    "SGLANG_Q38_DRAFT_FP8_D3_ROWS": [("sglang.srt.layers.moe.moe_runner.q38_fp8_draft", "MIN_ROWS", lambda v: int((v or "1-512").split("-")[0])),
+                                     ("sglang.srt.layers.moe.moe_runner.q38_fp8_draft", "MAX_ROWS", lambda v: int((v or "1-512").split("-")[1]))],
     "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
     "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
     # GDND2 FCAD: per-step host cadence (boot SGLANG_GDN_UCACHE_FOLD_CADENCE=4 builds the mechanism for every arm;
