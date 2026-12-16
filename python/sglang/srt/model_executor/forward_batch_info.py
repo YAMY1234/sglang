@@ -1859,6 +1859,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
         )
+        if (
+            not self.is_extend_in_batch
+            and min(global_num_tokens) == 0
+            and not dp_padding_mode.is_max_len()
+            and not model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_speculative()
+            and mambaish_config(model_runner.model_config) is not None
+        ):
+            # An idle rank's verify becomes a hybrid-SSM TARGET_VERIFY below and needs
+            # rows; SUM_LEN would give it none. Pad it as the decode graphs do.
+            dp_padding_mode = DpPaddingMode.MAX_LEN
         if _elastic_should_preserve_local_token_counts(
             model_runner=model_runner,
             dp_padding_mode=dp_padding_mode,
