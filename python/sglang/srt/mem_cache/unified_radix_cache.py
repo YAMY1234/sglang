@@ -1862,9 +1862,18 @@ class UnifiedRadixCache(BasePrefixCache):
             dtier.before_evict()
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        got = result.tracker.get(component_type, 0)
         if dtier is not None:
+            # dtier holds a node only while its copy runs; they never leave an
+            # eviction short: the oldest holds go first (their copies dropped).
+            while got < num_tokens and dtier.release_for_room(num_tokens - got):
+                result = self.tree_core.drive_host_eviction(
+                    component_type, num_tokens - got
+                )
+                self._apply_eviction_result(result)
+                got += result.tracker.get(component_type, 0)
             dtier.after_evict(component_type)
-        return result.tracker.get(component_type, 0)
+        return got
 
     # ---- Decode retraction ----
 

@@ -221,6 +221,9 @@ class HybridCacheController(BaseHiCacheController):
     # hit query instead of the store's existence RPC.
     dtier_index = None
     dtier_urgent = None  # dtier: deque of copies the backup thread takes first
+    # dtier: ids of copies that no longer read host rows; the scheduler then
+    # releases their node holds before the acks drain
+    dtier_landed = None
     # dtier under device-ordered write-back: the write-back that last wrote each
     # host page head / Mamba slot (stamped in write(), registered at submit), so
     # a CPU reader of host rows waits only for its own rows' copy to land.
@@ -1970,6 +1973,7 @@ class HybridCacheController(BaseHiCacheController):
                     continue
                 if operation.dtier:
                     self._dtier_backup(operation)
+                    self.dtier_landed.append(operation.id)
                 else:
                     self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
