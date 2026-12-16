@@ -72,6 +72,9 @@ KEYS = {
                                             (_PX, "_MAX_ROWS", lambda v: _rows(v)[1])],
     "SGLANG_Q38_GDN_CONV_EPI_FAST": [(f"{_MR}.mid_rows_mm", "CONV_EPI_FAST", _b())],
     "SGLANG_Q38_HC_UP_W64": [(_HC, "UP_W64", _b())],
+    # QSAV5 _ABX 4 probe (d4a3989c611): the served union phases run twice; in the verify compile key, boot value 0
+    "SGLANG_Q38_QSAV5_ABX": [("sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_fp8_verify", "_ABX",
+                              lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
     "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
     "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],
