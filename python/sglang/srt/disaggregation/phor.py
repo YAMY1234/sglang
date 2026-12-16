@@ -764,6 +764,10 @@ class PhorD:
         self.pending_pages += own
         self.pending.append((info, key, host, ev, own))
 
+    def held_state_slots(self) -> int:
+        """Mamba state slots held outside request rows: boundary slots whose slab copy has not run yet."""
+        return len(self.bfree)
+
     def held_tokens(self) -> int:
         """Pool tokens held as cache outside the tree and request rows: refcounted entry pages (incl. those a
         running request maps), finished prompts not yet refcounted, and quarantined pages (pool leak check)."""
