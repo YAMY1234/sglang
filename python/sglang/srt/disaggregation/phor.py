@@ -565,6 +565,9 @@ class PhorD:
                 keep = False
         if not keep:
             if info.mapped is not None:
+                # The mapped prefix is the entry's; the row only borrows it. init_next_round_input resets
+                # cache_protected_len at transfer, so protect it again before the row is freed.
+                req.kv.cache_protected_len = max(req.kv.cache_protected_len, len(info.mapped) * self.page)
                 self._drop_refs(info.mapped)
                 info.entry.uses -= 1
             if info.slot is not None:
