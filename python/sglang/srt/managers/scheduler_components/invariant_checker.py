@@ -66,6 +66,8 @@ class SchedulerInvariantChecker:
     get_chunked_req: Callable = field(default=lambda: None)
     # Full-pool tokens held outside the tree and request rows (PHOR D's retained prompts).
     get_external_held_tokens: Callable = field(default=lambda: 0)
+    # Mamba state slots held the same way (PHOR D's boundary slots until their slab copy has run).
+    get_external_held_mamba_slots: Callable = field(default=lambda: 0)
     count_req_pool_leak_warnings: int = 0
     count_memory_leak_warnings: int = 0
     recent_busy_msgs: Deque[str] = field(
@@ -194,7 +196,8 @@ class SchedulerInvariantChecker:
             ps.mamba_available_size,
             ps.mamba_evictable_size,
             self.tree_cache.mamba_protected_size(),
-            self.pool_stats_observer.session_held_mamba_slots(),
+            self.pool_stats_observer.session_held_mamba_slots()
+            + self.get_external_held_mamba_slots(),
             ps.mamba_capacity,
         )
         if leak:
@@ -250,7 +253,8 @@ class SchedulerInvariantChecker:
             ps.mamba_available_size,
             ps.mamba_evictable_size,  # 0 in int8 mode (radix owns no active slots)
             0,
-            self.pool_stats_observer.session_held_mamba_slots(),
+            self.pool_stats_observer.session_held_mamba_slots()
+            + self.get_external_held_mamba_slots(),
             ps.mamba_capacity,
         )
         int8_leak, int8_msg = self._check_pool_invariant(
