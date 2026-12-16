@@ -560,6 +560,12 @@ class KVCacheConfigurator:
             f"Memory pool end. "
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
+        if not self.is_draft_worker:
+            from sglang.srt.mem_cache.pool_host.prefault import (
+                maybe_start_host_prefault,
+            )
+
+            maybe_start_host_prefault()
 
         return KVCacheConfigResult(
             max_total_num_tokens=sizes.max_total_num_tokens,

@@ -35,7 +35,10 @@ class HostTensorAllocator:
         )
         self.dtype = dtype
         self.dims = dims
-        return alloc_mmap(dims, dtype)
+        from sglang.srt.mem_cache.pool_host.prefault import take_prefaulted
+
+        buffer = take_prefaulted(dims, dtype)
+        return alloc_mmap(dims, dtype) if buffer is None else buffer
 
 
 class ShmHostTensorAllocator(HostTensorAllocator):

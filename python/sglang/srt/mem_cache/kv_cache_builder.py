@@ -352,7 +352,16 @@ def validate_decode_radix_cache(
         )
 
 
-def build_kv_cache(
+def build_kv_cache(**kwargs) -> KVCacheBuildResult:
+    from sglang.srt.mem_cache.pool_host.prefault import finish_host_prefault
+
+    try:
+        return _build_kv_cache(**kwargs)
+    finally:
+        finish_host_prefault()
+
+
+def _build_kv_cache(
     *,
     server_args: ServerArgs,
     model_config: ModelConfig,

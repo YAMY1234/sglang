@@ -135,7 +135,11 @@ def _cgroup_memory_headroom(proc_root: Path = Path("/proc")) -> int | None:
 
 def available_host_memory_bytes(*, allow_cgroup_fallback: bool = False) -> int:
     """Allocatable RAM, counting reclaimable page cache as free."""
-    available = psutil.virtual_memory().available
+    from sglang.srt.mem_cache.pool_host.prefault import prefaulted_unconsumed_bytes
+
+    # Memory prefaulted for the host pools but not yet taken by one is theirs to book.
+    prefaulted = prefaulted_unconsumed_bytes()
+    available = psutil.virtual_memory().available + prefaulted
     try:
         cgroup_headroom = _cgroup_memory_headroom()
     except (OSError, RuntimeError) as exc:
@@ -154,9 +158,11 @@ def available_host_memory_bytes(*, allow_cgroup_fallback: bool = False) -> int:
         return available
     if cgroup_headroom is not None:
         logger.info(
-            "HiCache memory headroom: host %.1f GiB, cgroup %.1f GiB",
+            "HiCache memory headroom: host %.1f GiB, cgroup %.1f GiB "
+            "(both include %.1f GiB prefaulted for the pools)",
             available / 1024**3,
-            cgroup_headroom / 1024**3,
+            (cgroup_headroom + prefaulted) / 1024**3,
+            prefaulted / 1024**3,
         )
-        available = min(available, cgroup_headroom)
+        available = min(available, cgroup_headroom + prefaulted)
     return available
