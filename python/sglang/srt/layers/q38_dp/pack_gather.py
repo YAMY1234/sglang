@@ -93,7 +93,8 @@ _FX_WARNED: list = []
 #: pack's routing warp builds as each row's ids arrive: this rank's active local experts (a 128-bit mask), the
 #: arrival count, and the last arrival's globaltimer (q38_tcg_moe `l2pf`). Cache hints only: outputs are bitwise.
 #: PF on / PF_K experts a die half: both read per call (q38_ab keys); the PF packs and D3's l2pf runner are built at
-#: boot only when PF_BOOT. LATE: a D3 warp that reads the list more than LATE ns after the last arrival skips it.
+#: boot only when PF_BOOT. LATE: D3 warps prefetch only while the list is younger than LATE ns (since the last arrival;
+#: a warp that reads it later skips it), so the issue stays inside the front window.
 PF = os.environ.get("SGLANG_Q38_D3_L2PF", "0") == "1"
 PF_BOOT = PF
 PF_K = int(os.environ.get("SGLANG_Q38_D3_L2PF_K", "8"))

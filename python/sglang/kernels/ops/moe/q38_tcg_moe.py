@@ -428,6 +428,14 @@ def _pf_src(idx, a, hs, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _pf_young(t, bud, *, loc=None, ip=None):
+    """L2PF: 1 while the list (stamp t) is less than `bud` ns old (signed age), else 0."""
+    return Int32(_asm(T.i32(), [_i32(t, loc, ip), _i32(bud, loc, ip)],
+                      "{ .reg .pred p; .reg .b32 x; mov.u32 x, %globaltimer_lo; sub.u32 x, x, $1;"
+                      " setp.lt.s32 p, x, $2; selp.b32 $0, 1, 0, p; }", "=r,r,r", loc, ip))
+
+
+@dsl_user_op
 def _pf_line(addr, *, loc=None, ip=None):
     _asm(None, [_i64(addr, loc, ip)], "prefetch.global.L2 [$0];", "l,~{memory}", loc, ip)
 
@@ -662,24 +670,30 @@ class TcgMoE:
 
     @cute.jit
     def _l2pf(self, pfs, pfw, pfa, bidx, warp):
-        """Warp `warp` < PF_WARPS (pre-wait): wait for the pack's list (bounded), then prefetch its share of the list's
-        FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS); the last exiting warp re-arms the state."""
+        """Warp `warp` < PF_WARPS (pre-wait): wait for the pack's list (bounded), count its exit (the last re-arms the
+        state), then prefetch its share of the list's FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS),
+        until the list is `bud` ns old (pfa bits 20..30, 100 ns). MOED7 r1: the exit count after the prefetches (its
+        acq_rel fence) and an unbounded issue (it backs up behind HBM) held D3's tables past the front (+1.3..+2.3 us)."""
         lane = cute.arch.lane_idx()
-        t, w0, w1, w2, w3 = _pf_wait(pfs, ((pfa >> Int32(20)) & Int32(2047)) * Int32(100))
+        bud = ((pfa >> Int32(20)) & Int32(2047)) * Int32(100)
+        t, w0, w1, w2, w3 = _pf_wait(pfs, bud)
         t = _shfl_idx(t, Int32(0))
         w0 = _shfl_idx(w0, Int32(0))
         w1 = _shfl_idx(w1, Int32(0))
         w2 = _shfl_idx(w2, Int32(0))
         w3 = _shfl_idx(w3, Int32(0))
         e, n, a, hs = _pf_list(w0, w1, w2, w3, pfa & Int32(255), lane, t, self.ne)
+        if lane == Int32(0):
+            _pf_done(pfs, Int32(self.G * PF_WARPS - 1), n)
         c = bidx * Int32(PF_WARPS) + warp
-        while c < n * Int32(PF_CPE):
+        lim = n * Int32(PF_CPE)
+        go = Int32(1)
+        while (c < lim) & (go != Int32(0)):
             idx = c // Int32(PF_CPE)
             ee = _shfl_idx(e, _pf_src(idx, a, hs))
             _pf_line(pfw + Int64(ee) * Int64(PF_EXP) + Int64(c - idx * Int32(PF_CPE)) * Int64(4096) + Int64(lane) * Int64(128))
             c = c + Int32(self.G * PF_WARPS)
-        if lane == Int32(0):
-            _pf_done(pfs, Int32(self.G * PF_WARPS - 1), n)
+            go = _shfl_idx(_pf_young(t, bud), Int32(0))
 
     @cute.jit
     def _route_cnt(self, erk, e2p, cnt, rc, base):
