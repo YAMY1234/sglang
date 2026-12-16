@@ -255,7 +255,9 @@ def kernels():
                 v = tl.load(s + so + o + offs, mask=m)
                 tl.store(d + do + o + offs, v, mask=m)
 
-    @triton.jit(do_not_specialize=["s_fix", "s_row", "d_fix", "d_row", "nbuf"])
+    # pointer args whose alignment varies per call (a Mamba slot id view, a result scalar) are not specialized:
+    # a new specialization would compile inside the first read's timed window (B6: 19 ms vs 1.3 ms)
+    @triton.jit(do_not_specialize=["s_fix", "s_row", "s_dev", "d_fix", "d_row", "d_dev", "nbuf"])
     def _items(src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, nbuf,
                NCH: tl.constexpr, BLOCK: tl.constexpr):
         # one item per buffer; index = fixed, or (kind 0: device scalar, kind 1: row); split in NCH chunks.
@@ -281,7 +283,7 @@ def kernels():
                 v = tl.load(s + o + offs, mask=m)
                 tl.store(d + o + offs, v, mask=m)
 
-    @triton.jit(do_not_specialize=["slot"])
+    @triton.jit(do_not_specialize=["slot", "out"])
     def _gen(gen_tab, slot, out):
         # after the gather on the same stream: the entry's current generation, bypassing caches.
         g = tl.load(gen_tab).to(tl.pointer_type(tl.int64))
