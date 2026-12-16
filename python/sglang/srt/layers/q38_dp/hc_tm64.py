@@ -73,6 +73,8 @@ K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
 # operands swapped (weights the M = 128 A operand in TMEM, rows N): mid_rows/hc_up_gate_swap.py, bitwise W64 / K3.
 UP_SWAP = os.environ.get("SGLANG_Q38_HC_UP_SWAP", "0") == "1"
 UP_SWAP_MAX_ROWS = min(96, int(os.environ.get("SGLANG_Q38_HC_UP_SWAP_MAX_ROWS", "96")))
+# hc5-ab1: in-server the swap wins at 80 rows (-0.106 ms/step @20 req) but loses at 48-64 rows (+0.06..+0.12)
+UP_SWAP_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_UP_SWAP_MIN_ROWS", "0"))
 
 
 def takes_midw(rows: int) -> bool:
@@ -140,7 +142,7 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
 
 def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
-    if UP_SWAP and stamp is None and low.shape[0] <= UP_SWAP_MAX_ROWS:
+    if UP_SWAP and stamp is None and UP_SWAP_MIN_ROWS <= low.shape[0] <= UP_SWAP_MAX_ROWS:
         if low.shape[0] not in _logged_swap:
             _logged_swap.add(low.shape[0])
             __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
