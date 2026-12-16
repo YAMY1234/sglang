@@ -23,10 +23,25 @@ _OUT_LO = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_MIN_ROWS", "17"))
 # every row count; cuBLAS split-K otherwise.
 _MID_ROUTER = os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER", "0") == "1"
 MID_ROUTER_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_MAX_ROWS", "256"))
+# Rubin (212 SMs) plans for the verify in_proj / out_proj, same mpad: (rows hi, plan), measured HBM-cold with PDL at
+# 32/48/64/96 rows (MEGA2 bench/midplan.py). The split-K order differs from TRT's GB300 plans (not bitwise).
+_RUBIN = os.environ.get("SGLANG_Q38_MID_ROWS_RUBIN_PLANS", "0") == "1"
+_RUBIN_IN = {16480: ((64, Plan(4, 4, 3, 1, 16)),), 13312: ((32, Plan(5, 4, 4, 1, 16)), (96, Plan(2, 4, 6, 1, 16)))}
+_RUBIN_OUT = ((32, Plan(12, 4, 6, 1, 16)), (48, Plan(8, 8, 4, 1, 16)), (96, Plan(8, 4, 8, 2, 16)))
 
 
 def mid_plan(m: int, n: int, k: int):
     """(mpad, plan) for an [m, k] x [n, k]^T bf16 GEMM, or None where TRT's DEP8 run does not use mid_rows_mm."""
+    mp = _mid_plan(m, n, k)
+    if _RUBIN and mp is not None and m >= 17:
+        rules = _RUBIN_IN.get(n, ()) if k == 2560 else (_RUBIN_OUT if (n, k) == (2560, 6144) else ())
+        for hi, p in rules:
+            if m <= hi:
+                return mp[0], p
+    return mp
+
+
+def _mid_plan(m: int, n: int, k: int):
     if _MID_ROUTER and k == 2560 and n in (512, 640) and m <= MID_ROUTER_MAX_ROWS:
         return mma_rows(m), (Plan(10, 4, 4, 0) if n == 512 else default_plan(n, k, m, False))
     if n == 2560 and k == 6144 and _OUT_LO <= m < 17:
