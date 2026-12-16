@@ -62,6 +62,7 @@ SLICE_SF = KC // 16
 NB = 32
 NVMAX = 704                   # >= routing tiles at 512 rows (512 + 4608 / 32 = 656)
 QUEUE = 32
+P2S_TILES = 384               # p2s: int16 row ids of routing tiles [0, 384) in smem (24 KiB; tiles above read p2t)
 DONE = 0x7FFFFFFF
 DIE_SHIFT = 24
 C_TAG, C_CLAIM, C_EXIT = 0, 32, 96     # ctrl words; die d's claim counter at C_CLAIM + 32 d
@@ -333,7 +334,8 @@ class _Layout:
     """Smem byte offsets: the weight ring (as many 128 x 640 stages as smem and TMEM hold), the FC1 epilogue's
     transpose buffers, the virtual experts, the job queue, mbarriers, misc words."""
 
-    def __init__(self, nb: int, smem_cap: int):
+    def __init__(self, nb: int, smem_cap: int, p2s: bool = False):
+        self.p2s_bytes = P2S_TILES * TT * 2 if p2s else 0
         self.sfb_off = B_OFF + nb * SLICE
         self.sfb_pitch = 16 * nb
         self.stage = _round_up(self.sfb_off + (CHUNKS - 1) * self.sfb_pitch + SF_ATOM, 1024)
@@ -353,7 +355,8 @@ class _Layout:
         self.bar = _round_up(self.queue + QUEUE * 4, 8)
         self.nbar = 2 * ns + 2 * NACC
         self.misc = self.bar + self.nbar * 8
-        self.smem = self.misc + MISC_WORDS * 4
+        self.p2s = self.misc + MISC_WORDS * 4
+        self.smem = self.p2s + self.p2s_bytes
         return self.smem
 
 
@@ -368,7 +371,7 @@ class TcgMoE:
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
                  ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
-                 n_exp: int = E):
+                 n_exp: int = E, p2s: bool = False):
         self.G = grid
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
@@ -389,8 +392,13 @@ class TcgMoE:
         self.epi = epi
         self.steal = steal
         self.ef = evict_first
+        # p2s (MOED3, DRESB p7/p8): the tables load copies the tiles' row ids into smem, and staging reads them there
+        # instead of one global p2t round per FC1 job (same ids: bitwise). Must not cost a ring stage.
+        self.p2s = p2s
         self.nb = NB
-        self.L = _Layout(NB, smem_cap)
+        self.L = _Layout(NB, smem_cap, p2s)
+        if p2s:
+            assert self.L.nstages == _Layout(NB, smem_cap).nstages, "p2s map would cost a ring stage"
         self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
 
     @cute.jit
@@ -489,7 +497,7 @@ class TcgMoE:
         if cutlass.const_expr(not self.prew):
             if tidx == 0:
                 misc[_M_TAG] = _ldg(ctrl + C_TAG * 4, sem="relaxed", scope="gpu") + 1
-        self._tables(t_e, t_lim, ntiles, base)
+        self._tables(t_e, t_lim, ntiles, p2t, base)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 2)
@@ -513,7 +521,7 @@ class TcgMoE:
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM), TMEM_COLS)
 
     @cute.jit
-    def _tables(self, t_e, t_lim, ntiles, base):
+    def _tables(self, t_e, t_lim, ntiles, p2t, base):
         """All threads: virtual expert t = routing tile t (expert, first permuted row, tokens); the die-0 count is
         the index past the last tile of an expert < 256 (tiles are expert-sorted: checked on the host)."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -522,6 +530,11 @@ class TcgMoE:
         nt = _ldg(ntiles)
         t = tidx
         while t < nt:
+            if cutlass.const_expr(self.p2s):
+                if t < P2S_TILES:  # p2t holds (max tiles + 1) x 32 ids, so the whole tile is in bounds
+                    p2s = _smem(base + self.L.p2s, P2S_TILES * TT, Int16, 2)
+                    for i in cutlass.range_constexpr(TT):
+                        p2s[t * TT + i] = Int16(_ldg(p2t + Int64(t * TT + i) * 4))
             e = _ldg(t_e + Int64(t) * 4)
             c = cutlass.min(_ldg(t_lim + Int64(t) * 4) - t * TT, TT)
             vinfo[t] = e | ((t * TT) << 9) | (c << 25)
@@ -844,7 +857,15 @@ class TcgMoE:
                 if c < nud * FC1_JOBS:
                     v, _ = self._fc1_dec(base, voff, c)
                     _, start, cnt = self._info(base, v)
-                    row = Int64(_ldg(p2t + Int64(start + cutlass.min(lane, cnt - 1)) * 4))
+                    ri = start + cutlass.min(lane, cnt - 1)
+                    row = Int64(0)
+                    if cutlass.const_expr(self.p2s):
+                        if start < Int32(P2S_TILES * TT):
+                            row = Int64(_smem(base + self.L.p2s, P2S_TILES * TT, Int16, 2)[ri])
+                        else:
+                            row = Int64(_ldg(p2t + Int64(ri) * 4))
+                    else:
+                        row = Int64(_ldg(p2t + Int64(ri) * 4))
                     q = kw
                     while q < FC1_STAGES:
                         sq = s + q
@@ -1142,10 +1163,10 @@ class TcgRunner:
     CTA parity). `a1` / `a2`: per-expert FC1 / FC2 alphas, `norm`: 1 / FC2 input global scale (fp32 [1])."""
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
-                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E):
+                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E, p2s=False):
         props = torch.cuda.get_device_properties(dev)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
-                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp)
+                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, p2s=p2s)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
             a1 = torch.cat([a1.reshape(-1).float(), c1.reshape(-1).float().to(a1.device)])
@@ -1165,7 +1186,7 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "p2s": self.k.p2s}
 
     def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None):
         """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
