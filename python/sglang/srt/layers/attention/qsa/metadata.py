@@ -6,6 +6,7 @@ contains only fields and transforms consumed by the indexer.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import msgspec
@@ -286,6 +287,8 @@ def pending_ring_rows(compress_ratio: int) -> int:
     t = _max_paged_rows()
     if t > compress_ratio:
         groups = max(groups, -(-(t + compress_ratio - 1) // compress_ratio))
+    # Debug only (DRAFTK1 positive control): force the group count; the verify check then does not refuse.
+    groups = int(os.environ.get("SGLANG_QSA_RING_GROUPS_FORCE", "0") or 0) or groups
     rows = compress_ratio * groups
     if t >= 0:
         _PENDING_RING_ROWS[compress_ratio] = rows
