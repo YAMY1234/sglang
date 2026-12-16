@@ -8,6 +8,8 @@ allocator). D3 writes bf16 FC2 rows at the front's permuted positions, so the de
 unchanged. D3's FC1 accumulates in a different order from trtllm-gen (rare one-step FP4 code flips): nearly
 equivalent (Q2), not bitwise. SGLANG_Q38_D3_DEP_MIN_ROWS / _MAX_ROWS bound the gathered rows; SGLANG_Q38_D3_OPTS
 as for the TP1 D3 (grp=1, split=N, prew=1).
+P' (PFRONT1, `SGLANG_Q38_D3_OPTS=route=1`, default off): the packed gather ranks each local pick inside its expert
+(atomic counts) and D3 builds its tile tables from those ranks (`run_routed`), so the route front does not run.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ MAX_ROWS = int(os.environ.get("SGLANG_Q38_D3_DEP_MAX_ROWS", "1024"))
 _OPTS = dict(kv.split("=") for kv in os.environ.get("SGLANG_Q38_D3_OPTS", "").split(",") if kv)
 _NSLOT = 64  # prew: one ctrl / flag slot per MoE layer (48 layers)
 _TENSORS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+ROUTE = _OPTS.get("route", "0") == "1"
 
 _layers: dict = {}  # w13 data_ptr -> layer (placed at load)
 _ok: dict = {}
@@ -109,14 +112,50 @@ def _get_runner(kw, nl, dev):
         layer = _layers[kw["gemm1_weights"].data_ptr()]
         _runner = tk.TcgRunner(dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
                                layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
-                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl)
+                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl,
+                               p2s=_OPTS.get("p2s", "0") == "1")
         logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", _runner.info(), MIN_ROWS, MAX_ROWS)
     if _runner.k.ne != nl:
         raise RuntimeError(f"D3 DEP: runner built for {_runner.k.ne} local experts, layer has {nl}")
     return _runner
 
 
-def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
+_route_runner = None
+
+
+def run_routed(kw, erk, cnt, rows: int, nl: int):
+    """P': FC1 + FC2 with the tables built in D3 from the pack's ranks `erk` and counts `cnt` (no route front), PDL
+    behind the pack. Same weights / alphas as `run`. Returns (bf16 FC2 rows at the permuted positions, e2p int32
+    [rows * 10], -1 = not local)."""
+    global _route_runner
+    w13 = kw["gemm1_weights"]
+    key = w13.data_ptr()
+    if _route_runner is None:
+        from sglang.kernels.ops.moe import q38_tcg_moe as tk
+        from sglang.srt.layers.moe.moe_runner.q38_d3_moe import _die_table
+
+        _route_runner = tk.TcgRunner(w13.device, _die_table(w13.device), kw["output1_scale_gate_scalar"],
+                                     kw["output2_scale_scalar"], _layers[key].w2_input_scale_quant.reshape(1),
+                                     n_exp=nl, route=True, ts=os.environ.get("DRESB_TS") == "1")
+        logger.info("D3 DEP route (P'): runner %s", _route_runner.info())
+    r = _route_runner
+    if r.k.ne != nl:
+        raise RuntimeError(f"D3 DEP route: runner built for {r.k.ne} local experts, layer has {nl}")
+    g2 = r(w13, kw["gemm1_weights_scale"], kw["gemm2_weights"], kw["gemm2_weights_scale"], kw["hidden_states"],
+           kw["hidden_states_scale"], None, a1=kw["output1_scale_gate_scalar"], a2=kw["output2_scale_scalar"],
+           norm=_layers[key].w2_input_scale_quant, erk=erk, cnt=cnt, rows=rows)
+    _log_once(f"D3 DEP route engaged: rows={rows} local={nl}")
+    return g2, r.e2p[: rows * 10]
+
+
+def ready_routed(kw, rows: int, nl: int) -> bool:
+    """Whether this call can take the route mode (the pack ranked its picks; D3 builds the tables)."""
+    from sglang.kernels.ops.moe import q38_tcg_moe as tk
+
+    return tk.route_tiles(rows, nl) <= tk.P2S_TILES and ready(kw, rows, nl, tk.route_tiles(rows, nl), route=True)
+
+
+def ready(kw, rows: int, nl: int, max_tiles: int, route: bool = False) -> bool:
     """Whether this call can take D3 (the caller then builds tile-32 tables and calls run)."""
     from sglang.kernels.ops.moe import q38_tcg_moe as tk
 
@@ -140,10 +179,11 @@ def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
         _ok[key] = reason is None
     if not _ok[key]:
         return False
-    if capturing and (_runner is None or _runner.compiled is None or key not in _runner.tmaps):
-        _log_once("D3 DEP not taken: runner / layer descriptors not built before graph capture")
+    r = _route_runner if route else _runner
+    if capturing and (r is None or r.compiled is None or key not in r.tmaps):
+        _log_once(f"D3 DEP not taken (route={route}): runner / layer descriptors not built before graph capture")
         return False
-    if capturing and _OPTS.get("prew", "0") == "1" and key not in _slots:
+    if capturing and not route and _OPTS.get("prew", "0") == "1" and key not in _slots:
         return False
     return True
 
