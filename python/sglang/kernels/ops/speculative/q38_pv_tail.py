@@ -83,43 +83,60 @@ class PvTail:
         base = b * W
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
+        # every load is issued up front, independent of the others: the walk below runs on registers
+        rI = [Int32(ridx[b, k]) for k in range(W)]
+        rN = [Int32(rnext[b, k]) for k in range(W)]
+        rS = [Int32(rsib[b, k]) for k in range(W)]
+        cD = [Int32(cand[b, k]) for k in range(W)]
+        bT = [Int32(bonus_t[base + k]) for k in range(W)] if const_expr(self.sim and self.real) else None
+        L = Int32(0)
+        if const_expr(self.sim):
+            L = Int32(sim_len) if const_expr(self.sim_scalar) else Int32(sim_len[0])
         # 1. this node's target: support id of argmax_c probs / clamp_min(q, tiny); ties to the lowest c,
         #    a NaN beats any number and the first NaN wins (row_argmax's _argmax_pair order)
         r = base + j
         tiny = Float32(TINY)
         q0 = Float32(q[r, 0])
         best_v = _div_rn(Float32(probs[r, 0]), sel(q0 > tiny, q0, tiny))
-        best_i = Int32(0)
+        tgt = Int32(sup_ids[r, 0])
         for c in cutlass.range_constexpr(1, K):
             qc = Float32(q[r, c])
             v = _div_rn(Float32(probs[r, c]), sel(qc > tiny, qc, tiny))
             take = (best_v == best_v) & ((v != v) | (v > best_v))
             best_v = sel(take, v, best_v)
-            best_i = sel(take, Int32(c), best_i)
-        tgt = Int32(sup_ids[r, best_i])
+            tgt = sel(take, Int32(sup_ids[r, c]), tgt)
         lane = Int32(cute.arch.lane_idx())
         t = [Int32(cute.arch.shuffle_sync(tgt, lane - j + k)) for k in range(W)]
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_launch_dependents()
-        # 2. predict 0 / accept_index -1, then VerifyTreeGreedy (num_speculative_tokens = W), break-free
+        # 2. predict 0 / accept_index -1, then VerifyTreeGreedy (num_speculative_tokens = W), break-free;
+        #    node offsets (next / sibling) are in [0, W) or -1, retrieve_index[b, :] in [b*W, (b+1)*W)
         p = [Int32(0) for _ in range(W)]
         acc = [Int32(-1) for _ in range(W)]
-        last = Int32(ridx[b, 0])
+        last = rI[0]
         acc[0] = last
         nacc = Int32(0)
         cur = Int32(0)
         stop = Int32(0)
         for s in cutlass.range_constexpr(1, W):
             active = stop == 0
-            nxt = Int32(rnext[b, sel(cur >= 0, cur, Int32(0))])
+            cs0 = sel(cur >= 0, cur, Int32(0))
+            nxt = rN[0]
+            for k in cutlass.range_constexpr(1, W):
+                nxt = sel(cs0 == k, rN[k], nxt)
             cur = sel(active, nxt, cur)
             found = Int32(0)
             for _it in cutlass.range_constexpr(W):
                 live = active & (found == 0) & (cur != -1)
                 cs = sel(cur >= 0, cur, Int32(0))
-                di = Int32(ridx[b, cs])
-                dt = Int32(cand[b, cs])
-                sib = Int32(rsib[b, cs])
+                di = rI[0]
+                dt = cD[0]
+                sib = rS[0]
+                for k in cutlass.range_constexpr(1, W):
+                    hit = cs == k
+                    di = sel(hit, rI[k], di)
+                    dt = sel(hit, cD[k], dt)
+                    sib = sel(hit, rS[k], sib)
                 tt = t[0]
                 for k in cutlass.range_constexpr(1, W):
                     tt = sel(last - base == k, t[k], tt)
@@ -144,16 +161,16 @@ class PvTail:
         out_acc = acc
         if const_expr(self.sim):
             # 3. generate_simulated_accept_index_device (width = W)
-            L = Int32(sim_len) if const_expr(self.sim_scalar) else Int32(sim_len[0])
             out_acc = [sel(Int32(s) < L, acc[0] + s, Int32(-1)) for s in range(W)]
             ncorr = L - 1
             for s in cutlass.range_constexpr(W):
                 if const_expr(self.real):
-                    drafted = Int32(cand[b, s + 1]) if const_expr(s + 1 < W) else Int32(cand[b, W - 1])
-                    p[s] = sel(Int32(s) < L - 1, drafted, sel(Int32(s) == L - 1, Int32(bonus_t[base + s]), p[s]))
+                    drafted = cD[s + 1] if const_expr(s + 1 < W) else cD[W - 1]
+                    p[s] = sel(Int32(s) < L - 1, drafted, sel(Int32(s) == L - 1, bT[s], p[s]))
                 else:
                     p[s] = Int32(100)
-        # 4. accept_lens; 5. prepare_verify_commit_outputs
+        # 4. accept_lens; 5. prepare_verify_commit_outputs. idx = accept_index[b, alen - 1] >= 0 for every chain
+        #    (retrieve_index >= 0), so the eager kernel's negative-index wrap into predict never applies
         alen = ncorr + 1
         idx = out_acc[0]
         for k in cutlass.range_constexpr(1, W):
@@ -161,9 +178,6 @@ class PvTail:
         tok = p[0]
         for k in cutlass.range_constexpr(1, W):
             tok = sel(idx - base == k, p[k], tok)
-        # idx < 0 wraps to the end of predict (the eager kernel's rule; unreachable for a valid chain)
-        wrap = Int32(predict[sel(idx < 0, idx + nreq * W, Int32(0))])
-        tok = sel(idx < 0, wrap, tok)
         if ok & (j == 0):
             for s in cutlass.range_constexpr(W):
                 predict[base + s] = predict.element_type(p[s])
