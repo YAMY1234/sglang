@@ -28,6 +28,9 @@ MID_ROUTER_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_MAX_ROWS", 
 _RUBIN = os.environ.get("SGLANG_Q38_MID_ROWS_RUBIN_PLANS", "0") == "1"
 _RUBIN_IN = {16480: ((64, Plan(4, 4, 3, 1, 16)),), 13312: ((32, Plan(5, 4, 4, 1, 16)), (96, Plan(2, 4, 6, 1, 16)))}
 _RUBIN_OUT = ((32, Plan(12, 4, 6, 1, 16)), (48, Plan(8, 8, 4, 1, 16)), (96, Plan(8, 4, 8, 2, 16)))
+# "in" / "out": the in_proj / out_proj CTAs prefetch their whole weight slice past the ring into L2 before
+# griddepcontrol.wait, so it streams under the previous kernel. Prefetch only: bitwise the same output.
+_L2_FULL = set(filter(None, os.environ.get("SGLANG_Q38_MID_ROWS_L2_FULL", "").split(",")))
 
 
 def mid_plan(m: int, n: int, k: int):
@@ -37,7 +40,11 @@ def mid_plan(m: int, n: int, k: int):
         rules = _RUBIN_IN.get(n, ()) if k == 2560 else (_RUBIN_OUT if (n, k) == (2560, 6144) else ())
         for hi, p in rules:
             if m <= hi:
-                return mp[0], p
+                mp = mp[0], p
+                break
+    if _L2_FULL and mp is not None and ("in" if n in _INPROJ_N else "out" if (n, k) == (2560, 6144) else "") in _L2_FULL:
+        p = mp[1]
+        mp = mp[0], Plan(p.ks, p.kpb, p.stages, 64, p.epi)
     return mp
 
 
