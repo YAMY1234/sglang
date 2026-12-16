@@ -31,6 +31,9 @@ _state = {"logged": set(), "checked": 0}
 # zero buffer kept per device instead of a torch.zeros per call (one memset node per layer in the graph).
 _ZERO_STARTS = os.environ.get("SGLANG_QSA_K21_TOPK_ZERO_STARTS", "0").strip() == "1"
 _zeros: dict = {}
+# SGLANG_Q38_QSAV4_TOPK=1 (default off): rows <= #SMs with <= 65536 fp32 columns run tk_rs.topk512 (CuTe DSL, same
+# output as fast_topk: same ids in the same slots) instead of qsa_prefill_topk.
+_QSAV4 = os.environ.get("SGLANG_Q38_QSAV4_TOPK", "0").strip() == "1"
 
 
 def _row_starts(rows: int, device: torch.device) -> torch.Tensor:
@@ -93,8 +96,22 @@ def select(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
 
     rows = logits.shape[0]
     impl = _impl_for(rows, logits.device)
-    _log_once(rows, impl)
     indices = logits.new_empty((rows, _TOPK), dtype=torch.int32)
+    if (
+        _QSAV4
+        and impl == "sampled"
+        and logits.shape[1] <= 65536
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+    ):
+        from sglang.srt.layers.attention.qsa import tk_rs
+
+        _log_once(rows, "tk_rs")
+        tk_rs.topk512(logits, lengths, indices)
+        if _CHECK_CALLS:
+            _check(logits, lengths, indices)
+        return indices
+    _log_once(rows, impl)
     starts = _row_starts(rows, logits.device)
     _topk_launcher(impl)(logits, starts, indices, lengths)
     if _CHECK_CALLS:
