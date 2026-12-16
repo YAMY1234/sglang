@@ -29,6 +29,7 @@ The CUDA source ships in this module and is JIT-compiled for the running GPU.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import pathlib
 from typing import Optional
@@ -47,6 +48,8 @@ _SUPPORTED_K = (512,)
 _THREADS = 1024
 # LLQSA1 TK3: lower ranks' totals in one parallel DSMEM read, final barrier split (bitwise; read per call).
 _TOPK_PAR_PREFIX = os.environ.get("SGLANG_QSA_TOPK_PAR_PREFIX", "0") == "1"
+_PAR_PREFIX_LOGGED: set = set()
+logger = logging.getLogger(__name__)
 _MAX_ITERS = 8  # float4 loads per thread (32 keys in registers)
 _MAX_CLUSTER = 16  # non-portable cluster size, allowed on sm_90+
 
@@ -517,6 +520,9 @@ def split_fast_topk(
         return indices
     threads, cluster, iters = _config(rows, width)
     vec = score.data_ptr() % 16 == 0 and score.stride(0) % 4 == 0
+    if _TOPK_PAR_PREFIX and rows not in _PAR_PREFIX_LOGGED:
+        _PAR_PREFIX_LOGGED.add(rows)
+        logger.info("QSA split top-k: SGLANG_QSA_TOPK_PAR_PREFIX engaged, rows=%d cluster=%d", rows, cluster)
     _module(threads, cluster, iters, vec, _TOPK_PAR_PREFIX).cluster_topk(score, lengths, indices)
     return indices
 
