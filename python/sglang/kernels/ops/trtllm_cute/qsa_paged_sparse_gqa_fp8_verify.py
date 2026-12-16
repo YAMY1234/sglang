@@ -177,7 +177,10 @@ _TABLD = 0
 #: real and after the PDL wait, the union phases a pipelined in-launch union cannot hide, then loads the finished
 #: tables: 1 = block-id loads + valid counts (u_load); 2 = + the bits (u_bits); 3 = + the scan (u_scan). Every arm
 #: clears the bitmaps in the prewait as a0 does. Timing only; the output is the tables' (a0's) by construction.
-_ABX = 0
+#: 4 = d mode (served path): u_load + u_bits + u_scan run once more before the served union (same bits, so Q1); the
+#: step delta prices union1 in the server. SGLANG_Q38_QSAV5_ABX=4 sets it for a server A/B.
+_ABX = int(os.environ.get("SGLANG_Q38_QSAV5_ABX", "0") or 0)
+assert _ABX in (0, 4), f"SGLANG_Q38_QSAV5_ABX={_ABX}: only 4 (1-3 are bench-only kb arms)"
 
 
 def _gemm_ts_z(op, acc_tmem, a_tmem, tCrA, tCrB, sB, zero):
@@ -424,7 +427,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.pws = _PWS
         self.tabld = _TABLD
         self.abx = _ABX
-        assert not self.abx or (self.tab_mode == 2 and blk_ib > 0 and not (self.pws & 16) and not self.uscan)
+        assert not self.abx or (self.tab_mode == (0 if self.abx == 4 else 2) and blk_ib > 0 and not (self.pws & 16)
+                                and not self.uscan)
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -1187,7 +1191,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             if hi_tok != 0:
                 _red_max_shared(s_scan + 124, hi_tok)
             cute.arch.sync_threads()
-            if const_expr(self.abx == 3):
+            if const_expr(self.abx >= 3):
                 if const_expr(self.wide):
                     self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
                 else:
@@ -1612,6 +1616,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                                             s_k16, s_v16, n_done_pw, pos_base, len_base)
                         n_loc = self._tab_load(tidx, bidx, s_tab)
                     else:
+                        if const_expr(self.abx == 4):
+                            self._abx_union(act, lead, r0, rows, sel_base, tidx, warp, lane, s_raw, s_scan, mBT,
+                                            s_k16, s_v16, n_done_pw, pos_base, len_base)
                         n_loc = self._pass_tiles(
                             act,
                             lead,
