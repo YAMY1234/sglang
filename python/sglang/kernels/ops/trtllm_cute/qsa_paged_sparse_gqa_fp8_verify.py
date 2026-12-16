@@ -74,8 +74,16 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _sts4,
 )
 
-from .qsa_nvfp4_verify_ptx import ctz, groups8, popc, red_or_shared, spread4
-from .qsa_paged_sparse_gqa_nvfp4_verify import _compile_merge, _num_sms, _phase
+from .qsa_nvfp4_verify_ptx import (
+    ctz,
+    groups8,
+    popc,
+    red_or_shared,
+    spread4,
+    tcgen05_fence_after,
+    tcgen05_fence_before,
+)
+from .qsa_paged_sparse_gqa_nvfp4_verify import _compile_merge, _num_sms, _phase, _tree_fmax
 from .qsa_paged_sparse_gqa_nvfp4_verify import _VerifyKernel as _Nvfp4VerifyKernel
 
 try:
@@ -122,8 +130,16 @@ _TAB_ADDR = 0
 _TAB_STRIDE = 4096
 _STAMP_ADDR = 0
 #: QSAB knockouts (timing diagnosis only, wrong outputs): bit 0 = dequant stores the raw e4m3 words (no cvt);
-#: bit 2 = loaders issue zero-byte copies (no global K/V reads).
+#: bit 2 = loaders issue zero-byte copies (no global K/V reads). QSAV: bit 3 (8) = softmax does no per-tile work
+#: (barriers only); bit 4 (16) = the MMA warp issues no MMAs (waits and commits kept); bit 5 (32) = softmax keeps the
+#: S load and P store, skips mask/max/exp2/sum/convert; bit 6 (64) = softmax skips only the exp2; bit 8 (256) =
+#: softmax runs exp2/sum on half of the tile's columns (proxy for two threads a row).
 _KO = 0
+#: QSAV verify-loop rewrite (compile time, in the compile key; 0 = the served code). Bit 0: the MMA rows spread over the
+#: four TMEM lane quarters (ceil(rows / 4) a quarter) and each row duplicated at lane + 16, so all four softmax warps
+#: work and a row's two lanes split its 64 columns (two threads a row); same S, P and O bits as the served kernel.
+#: Bit 1: the tile max as a pairwise tree (exact). Bit 0 implies the tree.
+_QSAV = 0
 
 
 @dsl_user_op
@@ -314,6 +330,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
         self.tab_mode, self.tab_addr, self.tab_stride, self.stamp = _TAB_MODE, _TAB_ADDR, _TAB_STRIDE, _STAMP_ADDR
         self.ko = _KO
+        self.qsav = _QSAV
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -330,6 +347,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.rows_m = rpr * group
         #: softmax warps holding live MMA rows (the rest only keep the barriers' counts)
         self.live_warps = -(-self.rows_m // 32)
+        if self.qsav & 1:
+            #: rows a lane quarter (lanes 32 q + i and 32 q + 16 + i, i < rpq, hold row q * rpq + i)
+            self.rpq = -(-self.rows_m // 4)
+            assert self.rpq <= 16, "QSAV row spread needs at most 64 MMA rows"
+            self.live_warps = -(-self.rows_m // self.rpq)
         self.ngw, self.nw, self.ug_max, self.tmax = lay.ngw, lay.nw, lay.ug_max, lay.tmax
         self.raw_k = RAW_K
         self.raw_v = RAW_K
@@ -1074,6 +1096,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         tview = (load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO)
 
         m = tidx
+        upper = cutlass.Int32(0)
+        if const_expr(self.qsav & 1):
+            # lane 32 q + 16 u + i (i < rpq) holds row q * rpq + i; dead lanes get rows past rows_m
+            lq = tidx % 32
+            upper = cutlass.Int32(cutlass.select_(lq >= 16, cutlass.Int32(1), cutlass.Int32(0)))
+            m = cutlass.Int32(
+                cutlass.select_((lq % 16) < self.rpq, (tidx // 32) * self.rpq + lq % 16, self.rows_m + lq)
+            )
         t_row = m // group
         h = m % group
         live = (m < self.rows_m) & (r0 + t_row < rows)
@@ -1095,7 +1125,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
                 )
             cute.arch.fence_view_async_tmem_store()
-            if m < self.rows_m:
+            if (m < self.rows_m) & (upper == 0):
                 qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
                 for i in cutlass.range_constexpr(HEAD_DIM // 8):
                     _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
@@ -1264,46 +1294,64 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         q_full,
                     )
                 elif warp == MMA_WARP:
-                    self.mma_tiles(
-                        g,
-                        n_loc,
-                        qk_mma,
-                        pv_mma_acc,
-                        qk_thr,
-                        pv_thr,
-                        q_layout,
-                        p_layout,
-                        sK,
-                        sV,
-                        tmem_ptr,
-                        q_full,
-                        k_full,
-                        k_empty,
-                        v_full,
-                        v_empty,
-                        s_full,
-                        p_full,
-                        o_full,
-                    )
+                    if const_expr(self.ko & 16):
+                        self._mma_ko(g, n_loc, q_full, k_full, k_empty, v_full, v_empty, s_full, p_full, o_full)
+                    else:
+                        self.mma_tiles(
+                            g,
+                            n_loc,
+                            qk_mma,
+                            pv_mma_acc,
+                            qk_thr,
+                            pv_thr,
+                            q_layout,
+                            p_layout,
+                            sK,
+                            sV,
+                            tmem_ptr,
+                            q_full,
+                            k_full,
+                            k_empty,
+                            v_full,
+                            v_empty,
+                            s_full,
+                            p_full,
+                            o_full,
+                        )
                 else:
                     if q_pending != 0:
+                        if const_expr(self.qsav & 1):
+                            # the upper lane reads the q row its lower lane copied
+                            cute.arch.cp_async_wait_group(0)
+                            cute.arch.sync_warp()
                         self.stage_q(q_s, live, tview, q_full)
                         q_pending = cutlass.Int32(0)
-                    row_max, row_sum = self.softmax_tiles(
-                        g,
-                        n_loc,
-                        row_max,
-                        row_sum,
-                        live,
-                        t_row,
-                        warp,
-                        s_tab,
-                        scale_log2,
-                        tview,
-                        s_full,
-                        p_full,
-                        o_full,
-                    )
+                    if const_expr(self.qsav & 1):
+                        row_max, row_sum = self._softmax_v(
+                            g, n_loc, row_max, row_sum, live, upper, t_row, warp, s_tab, scale_log2, tview,
+                            s_full, p_full, o_full,
+                        )
+                    elif const_expr((self.ko & (8 | 32 | 64 | 256)) or (self.qsav & 2)):
+                        row_max, row_sum = self._softmax_ko(
+                            g, n_loc, row_max, row_sum, live, t_row, warp, s_tab, scale_log2, tview, s_full,
+                            p_full, o_full,
+                        )
+                    else:
+                        row_max, row_sum = self.softmax_tiles(
+                            g,
+                            n_loc,
+                            row_max,
+                            row_sum,
+                            live,
+                            t_row,
+                            warp,
+                            s_tab,
+                            scale_log2,
+                            tview,
+                            s_full,
+                            p_full,
+                            o_full,
+                        )
                 g = g + n_loc
                 if const_expr(self.wide):
                     # the next pass's bitmaps overwrite the K/V slots: every MMA of this pass
@@ -1324,12 +1372,18 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 tcgen05.commit(o_final)
         if warp < SOFT_WARPS:
             cute.arch.cp_async_wait_group(0)
+            m_epi = m
+            live_epi = live
+            if const_expr(self.qsav & 1):
+                # a row's lower lane writes it; the upper lane's O row is a dead duplicate
+                m_epi = cutlass.Int32(cutlass.select_(upper == 0, m, self.rows_m + tidx % 32))
+                live_epi = live & (upper == 0)
             self.epilogue(
                 row_max,
                 row_sum,
-                live,
+                live_epi,
                 warp,
-                m,
+                m_epi,
                 r0,
                 rows,
                 kvh,
@@ -1505,6 +1559,234 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
 
     # The MMAs (warp 4), softmax and epilogue (warps 0-3) are the base class's.
+
+    # ---- QSAV knockouts (timing only, wrong outputs; `_KO`) ------------------------------------
+    @cute.jit
+    def _mma_ko(self, g, n_loc, q_full, k_full, k_empty, v_full, v_empty, s_full, p_full, o_full):
+        """`mma_tiles` with the waits and commits but no MMA (`_KO & 16`)."""
+        if n_loc > 0:
+            cute.arch.mbarrier_wait(q_full, 0)
+            cute.arch.mbarrier_wait(k_full + g % 2, _phase(g, 2))
+            tcgen05_fence_after()
+            with cute.arch.elect_one():
+                tcgen05.commit(s_full + g % 2)
+                tcgen05.commit(k_empty + g % 2)
+            for j in cutlass.range(1, n_loc + 1, 1, unroll=1):
+                gj = g + j
+                if j < n_loc:
+                    cute.arch.mbarrier_wait(k_full + gj % 2, _phase(gj, 2))
+                    tcgen05_fence_after()
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_full + gj % 2)
+                        tcgen05.commit(k_empty + gj % 2)
+                gp = gj - 1
+                cute.arch.mbarrier_wait(v_full + gp % 2, _phase(gp, 2))
+                cute.arch.mbarrier_wait(p_full + gp % 2, _phase(gp, 2))
+                tcgen05_fence_after()
+                with cute.arch.elect_one():
+                    tcgen05.commit(v_empty + gp % 2)
+                    tcgen05.commit(o_full)
+
+    @cute.jit
+    def _softmax_ko(
+        self, g, n_loc, row_max, row_sum, live, t_row, warp, s_tab, scale_log2, tview, s_full, p_full, o_full
+    ):
+        """`softmax_tiles` with knockouts: `_KO & 8` no per-tile work; `& 32` the S load and P store only; `& 64` no
+        exp2; `& 256` exp2 / sum over half of the columns."""
+        load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO = tview
+        rpr: cutlass.Constexpr = self.T
+        s_bits = s_tab + self.t_bits * 4
+        tau = Float32(RESCALE_TH)
+        neg_inf = -Float32.inf
+        live_warp = warp < self.live_warps
+        n_ex: cutlass.Constexpr = BN // 2 if self.ko & 256 else BN
+        for kl in cutlass.range(n_loc, unroll=1):
+            gg = g + kl
+            buf = gg % 2
+            cute.arch.mbarrier_wait(s_full + buf, _phase(gg, 2))
+            tcgen05_fence_after()
+            if const_expr(self.ko & 8):
+                pass
+            elif const_expr(self.ko & 32):
+                if live_warp:
+                    rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+                    tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+                    for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                        cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+                    cute.arch.fence_view_async_tmem_load()
+                    rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+                    for i in cutlass.range_constexpr(BN // 2):
+                        rP[i] = rS[i] + rS[i + BN // 2]
+                    cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+                    cute.arch.fence_view_async_tmem_store()
+            else:
+                if live_warp:
+                    lo = cutlass.Int32(0)
+                    hi = cutlass.Int32(0)
+                    if live:
+                        lo = _lds1(s_bits + (kl * rpr + t_row) * 8)
+                        hi = _lds1(s_bits + (kl * rpr + t_row) * 8 + 4)
+                    rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+                    tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+                    for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                        cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+                    cute.arch.fence_view_async_tmem_load()
+                    tile_max = neg_inf
+                    for i in cutlass.range_constexpr(BN):
+                        word = lo if i < 32 else hi
+                        x = rS[i]
+                        x = x if (word & (1 << (i % 32))) != 0 else neg_inf
+                        rS[i] = x
+                        if const_expr(not (self.qsav & 2)):
+                            tile_max = cute.arch.fmax(tile_max, x)
+                    if const_expr(self.qsav & 2):
+                        # max is exact, so the tree gives the chain's value
+                        tile_max = _tree_fmax([rS[i] for i in range(BN)])
+                    new_max = cute.arch.fmax(row_max, tile_max)
+                    use_max = row_max
+                    factor = Float32(1.0)
+                    if row_max == neg_inf:
+                        use_max = new_max
+                    elif (new_max - row_max) * scale_log2 > tau:
+                        use_max = new_max
+                        factor = cute.math.exp2((row_max - new_max) * scale_log2, fastmath=True)
+                    need = factor != Float32(1.0)
+                    if cute.arch.vote_any_sync(need):
+                        cute.arch.mbarrier_wait(o_full, (gg - 1) % 2)
+                        tcgen05_fence_after()
+                        for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                            rO = cute.make_rmem_tensor(tLcO.shape, Float32)
+                            cute.copy(load_o, cute.make_tensor(tLtO.iterator + c * CHUNK_COLS, tLtO.layout), rO)
+                            for i in cutlass.range_constexpr(cute.size(rO)):
+                                rO[i] = rO[i] * factor
+                            cute.copy(store_o, rO, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout))
+                        cute.arch.fence_view_async_tmem_store()
+                    row_max = use_max
+                    safe = use_max
+                    if use_max == neg_inf:
+                        safe = Float32(0.0)
+                    neg = -safe * scale_log2
+                    rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+                    rP16 = cute.make_tensor(cute.recast_ptr(rP.iterator, dtype=F16), rS.layout)
+                    acc0 = (Float32(0.0), Float32(0.0))
+                    acc1 = (Float32(0.0), Float32(0.0))
+                    for i in cutlass.range_constexpr(0, n_ex, 4):
+                        e = cute.make_rmem_tensor((4,), Float32)
+                        e[0], e[1] = cute.arch.fma_packed_f32x2(
+                            (rS[i], rS[i + 1]), (scale_log2, scale_log2), (neg, neg)
+                        )
+                        e[2], e[3] = cute.arch.fma_packed_f32x2(
+                            (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
+                        )
+                        for u in cutlass.range_constexpr(4):
+                            if const_expr(self.ko & 64):
+                                rS[i + u] = e[u]
+                            else:
+                                rS[i + u] = cute.math.exp2(e[u], fastmath=True)
+                        acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
+                        acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
+                    row_sum = row_sum * factor + ((acc0[0] + acc0[1]) + (acc1[0] + acc1[1]))
+                    rP16.store(rS.load().to(F16))
+                    cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+                    cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before()
+            cute.arch.mbarrier_arrive(p_full + buf)
+        return row_max, row_sum
+
+    @cute.jit
+    def _softmax_v(
+        self, g, n_loc, row_max, row_sum, live, upper, t_row, warp, s_tab, scale_log2, tview, s_full, p_full, o_full
+    ):
+        """QSAV softmax (`_QSAV & 1`): a row's lower lane takes columns 0-31, its upper lane (+16) columns 32-63.
+        The tile max is the max of the pair's maxes; each of the four sum chains of the served kernel (columns
+        i % 4 == r, i ascending) runs over the lower half, then the upper lane continues it over its half; P is
+        packed as the served kernel packs it and the lower lane stores the whole row. Same bits as `softmax_tiles`."""
+        load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO = tview
+        rpr: cutlass.Constexpr = self.T
+        hb: cutlass.Constexpr = BN // 2
+        s_bits = s_tab + self.t_bits * 4
+        tau = Float32(RESCALE_TH)
+        neg_inf = -Float32.inf
+        up = upper != 0
+        for kl in cutlass.range(n_loc, unroll=1):
+            gg = g + kl
+            buf = gg % 2
+            cute.arch.mbarrier_wait(s_full + buf, _phase(gg, 2))
+            tcgen05_fence_after()
+            word = cutlass.Int32(0)
+            if live:
+                word = _lds1(s_bits + (kl * rpr + t_row) * 8 + 4 * upper)
+            rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+            tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+            for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+            cute.arch.fence_view_async_tmem_load()
+            xs = []
+            for j in cutlass.range_constexpr(hb):
+                x = Float32(cutlass.select_(up, rS[hb + j], rS[j]))
+                xs.append(Float32(cutlass.select_((word & (1 << j)) != 0, x, neg_inf)))
+            tile_max = _tree_fmax(xs)
+            tile_max = cute.arch.fmax(tile_max, cute.arch.shuffle_sync_bfly(tile_max, offset=16))
+            new_max = cute.arch.fmax(row_max, tile_max)
+            use_max = row_max
+            factor = Float32(1.0)
+            if row_max == neg_inf:
+                use_max = new_max
+            elif (new_max - row_max) * scale_log2 > tau:
+                use_max = new_max
+                factor = cute.math.exp2((row_max - new_max) * scale_log2, fastmath=True)
+            need = factor != Float32(1.0)
+            if cute.arch.vote_any_sync(need):
+                cute.arch.mbarrier_wait(o_full, (gg - 1) % 2)
+                tcgen05_fence_after()
+                for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                    rO = cute.make_rmem_tensor(tLcO.shape, Float32)
+                    cute.copy(load_o, cute.make_tensor(tLtO.iterator + c * CHUNK_COLS, tLtO.layout), rO)
+                    for i in cutlass.range_constexpr(cute.size(rO)):
+                        rO[i] = rO[i] * factor
+                    cute.copy(store_o, rO, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout))
+                cute.arch.fence_view_async_tmem_store()
+            row_max = use_max
+            safe = use_max
+            if use_max == neg_inf:
+                safe = Float32(0.0)
+            neg = -safe * scale_log2
+            rX = cute.make_rmem_tensor((hb,), Float32)
+            for i in cutlass.range_constexpr(0, hb, 4):
+                e = cute.make_rmem_tensor((4,), Float32)
+                e[0], e[1] = cute.arch.fma_packed_f32x2((xs[i], xs[i + 1]), (scale_log2, scale_log2), (neg, neg))
+                e[2], e[3] = cute.arch.fma_packed_f32x2((xs[i + 2], xs[i + 3]), (scale_log2, scale_log2), (neg, neg))
+                for u in cutlass.range_constexpr(4):
+                    rX[i + u] = cute.math.exp2(e[u], fastmath=True)
+            # the served chains: acc0 = (cols 4k, 4k + 1), acc1 = (4k + 2, 4k + 3), k ascending from 0. Pass 1 runs
+            # them over this lane's half from zero (the lower lane's result); the upper lane takes the lower's
+            # partials and pass 2 continues them over its own half.
+            acc0 = (Float32(0.0), Float32(0.0))
+            acc1 = (Float32(0.0), Float32(0.0))
+            for i in cutlass.range_constexpr(0, hb, 4):
+                acc0 = cute.arch.add_packed_f32x2(acc0, (rX[i], rX[i + 1]))
+                acc1 = cute.arch.add_packed_f32x2(acc1, (rX[i + 2], rX[i + 3]))
+            c0 = (cute.arch.shuffle_sync_bfly(acc0[0], offset=16), cute.arch.shuffle_sync_bfly(acc0[1], offset=16))
+            c1 = (cute.arch.shuffle_sync_bfly(acc1[0], offset=16), cute.arch.shuffle_sync_bfly(acc1[1], offset=16))
+            for i in cutlass.range_constexpr(0, hb, 4):
+                c0 = cute.arch.add_packed_f32x2(c0, (rX[i], rX[i + 1]))
+                c1 = cute.arch.add_packed_f32x2(c1, (rX[i + 2], rX[i + 3]))
+            tsum = (c0[0] + c0[1]) + (c1[0] + c1[1])
+            tsum = Float32(cutlass.select_(up, tsum, cute.arch.shuffle_sync_bfly(tsum, offset=16)))
+            row_sum = row_sum * factor + tsum
+            # P: this half's 16 words, the partner's 16 words; the lower lane's row is the live one
+            rH = cute.make_rmem_tensor((hb // 2,), Float32)
+            rH16 = cute.make_tensor(cute.recast_ptr(rH.iterator, dtype=F16), rX.layout)
+            rH16.store(rX.load().to(F16))
+            rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+            for k in cutlass.range_constexpr(hb // 2):
+                rP[k] = rH[k]
+                rP[hb // 2 + k] = cute.arch.shuffle_sync_bfly(rH[k], offset=16)
+            cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+            cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before()
+            cute.arch.mbarrier_arrive(p_full + buf)
+        return row_max, row_sum
 
 
 # ---------------------------------------------------------------------------------------
