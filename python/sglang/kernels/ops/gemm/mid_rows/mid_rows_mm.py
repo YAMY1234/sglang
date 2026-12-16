@@ -256,6 +256,26 @@ def _cluster_arrive_relaxed_na(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _stg_b32(addr, a, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr), cutlass.Int32(a)],
+        "{ st.global.b32 [$1], $2; mov.u32 $0, 0; }",
+        "=r,l,r",
+        loc,
+        ip,
+        True,
+    )
+
+
+@dsl_user_op
+def _lds_b32(saddr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(T.i32(), [cutlass.Int32(saddr)], "ld.shared.b32 $0, [$1];", "=r,r", loc, ip, True)
+    )
+
+
+@dsl_user_op
 def _bf16x2(lo, hi, *, loc=None, ip=None):
     """Two fp32 rounded to bf16, `lo` in the low half."""
     return cutlass.Int32(
@@ -938,12 +958,19 @@ class _MidMm:
         self.conv_items = 0
         # SGLANG_Q38_GDN_CONV_EPI_FAST: the conv on channel pairs (`_conv4_silu_bf16x2`), same values
         self.conv_fast = bool(conv is not None and len(conv) > 3 and conv[3])
+        # GDND1 SGLANG_Q38_GDN_CONV_EPI_BAL: (request, channel pair) units, mpad / 16 a thread for every
+        # thread (one 8-channel item is 4 units), so no thread runs a second item; same values as fast.
+        self.conv_bal = bool(self.conv_fast and len(conv) > 4 and conv[4])
         if conv is not None:
             cdim, ct = conv[0], conv[1]
             assert not self.inj and not fp8 and w_mode == 0, "conv mode: bf16, no injection"
             assert plan.ks == 1, "the conv epilogue is the KS = 1 kernel's"
             assert cdim % BM == 0 and 0 < cdim <= n and ct == 4 and mpad % ct == 0
             self.conv_items = -(-((mpad // ct) * (BM // 8)) // 256)
+            # one item a thread (mpad <= 64) measured faster as items (GDND1 run d, 16 req: 34.08 vs 34.44 us/layer)
+            self.conv_bal = self.conv_bal and self.conv_items > 1
+            if self.conv_bal:
+                self.conv_items = (mpad // ct) * (BM // 2) // 256
         epi_cols = min(plan.epi, mpad)
         assert mpad % 16 == 0 and 16 <= mpad <= 256 and mpad % epi_cols == 0
         self.n, self.k, self.plan, self.mpad, self.fp8, self.w_mode, self.pdl = (
@@ -1550,7 +1577,41 @@ class _MidMm:
                 # pad-slot request load nothing (predicated; addresses clamped besides).
                 nreq = m // self.conv[1]
                 n0c = cutlass.min(n0, cutlass.Int32(self.conv[0] - BM))
-                for it in cutlass.range_constexpr(self.conv_items):
+                # conv_bal: unit f = thread + 256 it: request f // 64, channels n0 + 2 (f % 64), + 1
+                for it in cutlass.range_constexpr(self.conv_items if self.conv_bal else 0):
+                    cf = tidx + it * 256
+                    cfb = cutlass.min(cf // 64, nreq - 1)
+                    cfg = cf - (cf // 64) * 64
+                    cpi = cutlass.Int32(
+                        cutlass.select_(
+                            (cf < nreq * 64) & (n0 < self.conv[0]),
+                            cutlass.Int32(1),
+                            cutlass.Int32(0),
+                        )
+                    )
+                    csl = _ldg_i32p(
+                        slot_base + cutlass.Int64(cfb) * 4, cpi, cutlass.Int32(self.conv[2])
+                    )
+                    clv = csl != self.conv[2]
+                    cpl = cutlass.Int32(cutlass.select_(clv, cutlass.Int32(1), cutlass.Int32(0)))
+                    cv_live.append(clv)
+                    cv_xr.append(
+                        _ldg_i32p(xrow_base + cutlass.Int64(cfb) * 4, cpl, cutlass.Int32(0))
+                    )
+                    cwa = (
+                        st_base
+                        + (
+                            cutlass.Int64(cutlass.max(csl, cutlass.Int32(0))) * st_stride
+                            + cutlass.Int64(n0c * 3 + cfg * 6)
+                        )
+                        * 2
+                    )
+                    cta = cw_base + cutlass.Int64(n0c + cfg * 2) * 8
+                    cv_win.append([_ldg_i32p(cwa + j_ * 4, cpl, cutlass.Int32(0)) for j_ in range(3)])
+                    cv_tap.append(_ldg_v4p(cta, cpl))
+                    cv_b.append(cfb)
+                    cv_g.append(cfg)
+                for it in cutlass.range_constexpr(0 if self.conv_bal else self.conv_items):
                     cf = tidx + it * 256
                     cfb = cutlass.min(cf // 16, nreq - 1)
                     cfg = cf - (cf // 16) * 16
@@ -1713,7 +1774,44 @@ class _MidMm:
                 # window halves 3e .. 3e + 2 of its 12 words, taps words 2e / 2e + 1, row t
                 # half e of the 4 staged words. Stores: the conv output row and the raw row,
                 # 16 bytes each.
-                for it in cutlass.range_constexpr(self.conv_items):
+                # conv_bal: every unit computed (clamped operands), its stores predicated: one straight-line
+                # block over the thread's units; per pair the fast path's statements.
+                if const_expr(self.conv_bal):
+                    if n0 < self.conv[0]:
+                        bal_x = []
+                        bal_r = []
+                        for it in cutlass.range_constexpr(self.conv_items):
+                            kb = cv_b[it]
+                            kg = cv_g[it]
+                            cxw = [
+                                _lds_b32(p_base + ((kb * self.conv[1] + t_) * BM + 2 * kg) * 2)
+                                for t_ in range(self.conv[1])
+                            ]
+                            cw_ = [_pair_half(cv_win[it], j_, 3 + j_) for j_ in range(3)]
+                            ct_ = [_pair_half(cv_tap[it], j_, 4 + j_) for j_ in range(4)]
+                            cres = []
+                            for t_ in cutlass.range_constexpr(self.conv[1]):
+                                cres.append(_conv4_silu_bf16x2(cw_[0], cw_[1], cw_[2], cxw[t_], *ct_))
+                                cw_ = [cw_[1], cw_[2], cxw[t_]]
+                            bal_x.append(cxw)
+                            bal_r.append(cres)
+                        for it in cutlass.range_constexpr(self.conv_items):
+                            if cv_live[it]:
+                                ccol = cutlass.Int64(n0 + 2 * cv_g[it])
+                                for t_ in cutlass.range_constexpr(self.conv[1]):
+                                    _stg_b32(
+                                        xs_base
+                                        + ((cutlass.Int64(cv_xr[it]) * self.conv[1] + t_) * self.conv[0] + ccol)
+                                        * 2,
+                                        bal_x[it][t_],
+                                    )
+                                for t_ in cutlass.range_constexpr(self.conv[1]):
+                                    _stg_b32(
+                                        o_base
+                                        + (cutlass.Int64(cv_b[it] * self.conv[1] + t_) * self.conv[0] + ccol) * 2,
+                                        bal_r[it][t_],
+                                    )
+                for it in cutlass.range_constexpr(0 if self.conv_bal else self.conv_items):
                     if cv_live[it]:
                         kb = cv_b[it]
                         kg = cv_g[it]
@@ -2477,17 +2575,21 @@ def l2red_workspace(device, nbytes: int) -> int:
 CONV_WIDTH, CONV_ROWS = 4, 4
 #: SGLANG_Q38_GDN_CONV_EPI_FAST=1: the epilogue conv on channel pairs (packed f32x2), the same values.
 CONV_EPI_FAST = os.environ.get("SGLANG_Q38_GDN_CONV_EPI_FAST", "0") == "1"
+#: GDND1 SGLANG_Q38_GDN_CONV_EPI_BAL=1 (with FAST): the epilogue conv as (request, channel pair) units spread evenly
+#: over the 256 epilogue threads (mpad / 16 a thread), no second 8-channel item on any thread; the same values.
+CONV_EPI_BAL = os.environ.get("SGLANG_Q38_GDN_CONV_EPI_BAL", "0") == "1"
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mm_conv(
-    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool = False, cap: int = 0
+    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool = False,
+    bal: bool = False, cap: int = 0
 ):
     """`_MidMm` in conv mode: the bf16 KS = 1 GEMM with the lean conv on the weight tiles below
     `cdim` (`fast`: on channel pairs)."""
     kern = _MidMm(
         n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl,
-        conv=(cdim, ct, pad, 1) if fast else (cdim, ct, pad),
+        conv=((cdim, ct, pad, 1, 1) if bal else (cdim, ct, pad, 1)) if fast else (cdim, ct, pad),
     )
     assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
     dev = "cuda"
@@ -2551,6 +2653,7 @@ def mid_mm_conv_bf16(
     pdl: bool = True,
     compile_only: bool = False,
     fast: bool | None = None,
+    bal: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The bf16 input projection of a GDN verify step with the lean conv as its epilogue.
 
@@ -2573,8 +2676,10 @@ def mid_mm_conv_bf16(
         mpad = mma_rows(m)
     if fast is None:
         fast = CONV_EPI_FAST
+    if bal is None:
+        bal = CONV_EPI_BAL
     fn = _compiled_mm_conv(n, k, plan, mpad, bool(pdl and _env_pdl()), c, seqlen, pad_slot_id, bool(fast),
-                           cap=_ring(n, k, plan, mpad, False, (RING107_CAP, RING107_ROWS)))
+                           bool(fast and bal), cap=_ring(n, k, plan, mpad, False, (RING107_CAP, RING107_ROWS)))
     if compile_only:
         return None
     assert x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and w.shape[1] == k

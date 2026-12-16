@@ -71,6 +71,8 @@ KEYS = {
     "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS": [(_PX, "_MIN_ROWS", lambda v: _rows(v)[0]),
                                             (_PX, "_MAX_ROWS", lambda v: _rows(v)[1])],
     "SGLANG_Q38_GDN_CONV_EPI_FAST": [(f"{_MR}.mid_rows_mm", "CONV_EPI_FAST", _b())],
+    # GDND1 epib: mid_mm_conv_bf16 reads CONV_EPI_BAL per call; _compiled_mm_conv is cached on (fast, bal)
+    "SGLANG_Q38_GDN_CONV_EPI_BAL": [(f"{_MR}.mid_rows_mm", "CONV_EPI_BAL", _b())],
     "SGLANG_Q38_HC_UP_W64": [(_HC, "UP_W64", _b())],
     # QSAV5 _ABX 4 probe (d4a3989c611): the served union phases run twice; in the verify compile key, boot value 0
     "SGLANG_Q38_QSAV5_ABX": [("sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_fp8_verify", "_ABX",
