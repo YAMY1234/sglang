@@ -2379,6 +2379,8 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
     if why is not None:
         if why != "rows":
             _l44_not_taken(rows, why, form)
+        elif rows_set and rows not in tac and torch.cuda.is_current_stream_capturing():
+            _l44_table_miss(rows, form, "rows not in the table")
         return None
     from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
     from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
@@ -2633,6 +2635,8 @@ def _l44_d2_install():
         res = None
         if not args and logits is not None and _L44_D2_ROWS:
             res = _l44_front_moe("route front", _L44_D2_ROWS, _L44_TAC, kw, logits, orig)
+        elif not args and logits is not None and _L44_R_ROWS and torch.cuda.is_current_stream_capturing():
+            _l44_table_miss(logits.shape[0], "routed front", "logits form: own rows above SGLANG_Q38_DP_PACKED_GATHER_MAX_ROWS?")
         return orig(*args, **kw) if res is None else res
 
     def trtllm_fp4_block_scale_routed_moe(*args, **kw):
@@ -2647,6 +2651,13 @@ def _l44_d2_install():
     ffm.trtllm_fp4_block_scale_routed_moe = trtllm_fp4_block_scale_routed_moe
     if _L44_D2_CHECK:
         _l44_pin_install()
+
+
+def _l44_table_miss(rows, form, why):
+    """Capture-time only: a decode graph size the front table does not cover runs stock routing at the default tactic."""
+    if (form, rows, "miss") not in _L44_LOGGED:
+        _L44_LOGGED.add((form, rows, "miss"))
+        logger.warning("L44 %s TABLE MISS: rows=%d %s; stock routing at the default tactic", form, rows, why)
 
 
 def _l44_not_taken(rows, why, form="route front"):
