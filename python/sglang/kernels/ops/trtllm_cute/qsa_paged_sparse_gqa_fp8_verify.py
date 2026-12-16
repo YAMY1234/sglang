@@ -173,6 +173,11 @@ assert not (_PWS & ~(2 | 4 | 8 | 16 | 32)), f"SGLANG_Q38_QSAV_PWS={_PWS}: only b
 #: every UTCHMMA of the MMA warp in an ELECT / R2UR / BRA.U.ANY loop (394 vs 152 instructions a tile, +0.2 us/tile).
 #: 2 = addresses hoisted out of the copy loop, guarded copy kept.
 _TABLD = 0
+#: QSAV5 option A(b) bound probe (kb mode only; compile key; 0 = off). The kb verify (`_TAB_MODE` 2) first runs, for
+#: real and after the PDL wait, the union phases a pipelined in-launch union cannot hide, then loads the finished
+#: tables: 1 = block-id loads + valid counts (u_load); 2 = + the bits (u_bits); 3 = + the scan (u_scan). Every arm
+#: clears the bitmaps in the prewait as a0 does. Timing only; the output is the tables' (a0's) by construction.
+_ABX = 0
 
 
 def _gemm_ts_z(op, acc_tmem, a_tmem, tCrA, tCrB, sB, zero):
@@ -418,6 +423,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.stagger = _STAGGER
         self.pws = _PWS
         self.tabld = _TABLD
+        self.abx = _ABX
+        assert not self.abx or (self.tab_mode == 2 and blk_ib > 0)
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -857,7 +864,10 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
         self._ustamp(tidx, 72)
-        if const_expr(self.ugb):
+        n_ug = cutlass.Int32(0)
+        if const_expr(self.abx == 1 or self.abx == 2):
+            pass
+        elif const_expr(self.ugb):
             n_ug = self._union_gb_scan(tidx, warp, lane, s_gb, s_scan, s_ug)
         elif const_expr(self.wide and self.uscan):
             n_ug = self._union_wide_scan_v(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
@@ -978,7 +988,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         cute.arch.sync_threads()
         self._ustamp(tidx, 64)
         hi_tok = cutlass.Int32(0)
-        for t in cutlass.range_constexpr(rpr):
+        for t in cutlass.range_constexpr(rpr if self.abx != 1 else 0):
             live_t = ((act >> t) & 1) != 0
             vbc = _lds1(s_scan + 96 + 4 * t)
             sl = lens[t]
@@ -1133,6 +1143,18 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 _sts1(s_bits + w * 8, lo)
                 _sts1(s_bits + w * 8 + 4, hi)
         cute.arch.sync_threads()
+
+    @cute.jit
+    def _abx_union(self, act, lead, r0, rows, sel_base, tidx, warp, lane, s_raw, s_scan, mBT, s_k16, s_v16, clr,
+                   pos_base, len_base):
+        """QSAV5 `_ABX`: `_pass_tiles`' union up to phase `abx` (no resolve); its result is dropped."""
+        s_bm = s_raw + self.u_bm
+        s_bm2 = s_bm
+        if const_expr(self.wide):
+            s_bm = s_k16
+            s_bm2 = s_v16
+        self._union(act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_raw + self.u_ug,
+                    s_raw + self.u_bt, mBT, clr, pos_base, len_base)
 
     @cute.jit
     def _pass_tiles(
@@ -1439,7 +1461,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if const_expr(self.pws & 1):
             self._ustamp(tidx, 112)
         # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
-        if const_expr(self.tab_mode == 2):
+        if const_expr(self.tab_mode == 2 and self.abx == 0):
             pass
         else:
             if const_expr(self.wide):
@@ -1548,6 +1570,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         )
                 else:
                     if const_expr(self.tab_mode == 2):
+                        if const_expr(self.abx):
+                            self._abx_union(act, lead, r0, rows, sel_base, tidx, warp, lane, s_raw, s_scan, mBT,
+                                            s_k16, s_v16, n_done_pw, pos_base, len_base)
                         n_loc = self._tab_load(tidx, bidx, s_tab)
                     else:
                         n_loc = self._pass_tiles(
@@ -2498,6 +2523,7 @@ def fp8_sparse_gqa_verify_grouped(
         _STAGGER,
         _PWS,
         _TABLD,
+        _ABX,
     )
     if merged > 0:
         part = torch.empty(
