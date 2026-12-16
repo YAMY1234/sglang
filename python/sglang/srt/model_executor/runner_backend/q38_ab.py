@@ -135,6 +135,8 @@ KEYS = {
     # PX (MOED2): the PX pack is built at first use only when on at boot; an arm with PX off keeps the router's early
     # release, so the call site's LATE_OUT check falls back to the plain (PDL) pack. PDL itself stays boot-only.
     "SGLANG_Q38_DP_PACK_PX": [(_MR, "PX", _b()), ("sglang.srt.layers.q38_dp.pack_gather", "PX", _b())],
+    # DPSYNC1: today's PLE DP chain (id gather, shard lookup, TP all-reduce, scatter) on an attn-TP n-gram boot
+    "SGLANG_Q38_PLE_EMU_GATHER": [("sglang.srt.models.qwen4_exp", "_PLE_EMU_GATHER", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
