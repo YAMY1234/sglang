@@ -88,6 +88,10 @@ KEYS = {
     # model passes the gate only with SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1 at boot).
     "SGLANG_QSAD_TRT_VERIFY_GATE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_TRT_GATE",
                                      lambda v: ("0" if v is None else v) == "1")],
+    # QSAD1 / AUDIT17 F2: the verify row floor of the union / TRT grouped verify path (pool_union_decode.admits reads
+    # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
+    "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
+                                             lambda v: int(("64" if v is None else v) or 64))],
     "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
     "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
     "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],
