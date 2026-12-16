@@ -370,6 +370,10 @@ class CommonKVManager(BaseKVManager):
     # Decode: the hit prefix prefill freed per room, from the room's first
     # readiness (SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE).
     released_prefix_lens: Optional[Dict[int, int]] = None
+    # Prefill: the hit prefix this stage freed per room, until decode's transfer
+    # info is checked against it (CommonKVSender.claim_released_prefix).
+    released_prefix_claims: Optional[Dict[int, int]] = None
+    refused_decode_prefixes = 0
     _staging_ctx = None
     _status_lock = threading.Lock()
 
@@ -552,6 +556,8 @@ class CommonKVManager(BaseKVManager):
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
                     + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
                 )
+                if envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
+                    self.released_prefix_claims = {}
             elif envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
                 self.released_prefix_lens = {}
 
@@ -827,8 +833,23 @@ class CommonKVManager(BaseKVManager):
             0,
         )
         self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
+        if self.released_prefix_claims is not None:
+            released = self.released_prefix_claims.pop(bootstrap_room, None)
+            if released is not None and released != decode_prefix_len:
+                self.refuse_decode_prefix(bootstrap_room, decode_prefix_len, released)
+                return decode_prefix_len
         self.update_status(bootstrap_room, KVPoll.WaitingForInput)
         return decode_prefix_len
+
+    def refuse_decode_prefix(self, bootstrap_room: int, asked: int, released: int):
+        """Prefill freed [0, released) for decode to land; a send for any
+        other decode prefix would miss pages or overwrite landed ones."""
+        self.refused_decode_prefixes += 1
+        self.record_failure(
+            bootstrap_room,
+            f"decode asked for prefix {asked}, prefill freed hit prefix {released}",
+        )
+        self.update_status(bootstrap_room, KVPoll.Failed)
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -2839,6 +2860,24 @@ class CommonKVSender(BaseKVSender):
                 ),
             )
 
+    def claim_released_prefix(self, released_prefix_len: int) -> bool:
+        """Record that this stage frees [0, released_prefix_len) for decode to
+        land. Decode's transfer info is checked against it when it arrives, or
+        here if it came first; False when the room failed on a mismatch."""
+        room = self.bootstrap_room
+        claims = self.kv_mgr.released_prefix_claims
+        # Written before reading decode's prefix, which the bootstrap thread
+        # writes before reading the claim: at least one side sees both.
+        claims[room] = released_prefix_len
+        asked = self.kv_mgr.req_to_decode_prefix_len.get(room)
+        if asked is None:
+            return True
+        claims.pop(room, None)
+        if asked == released_prefix_len:
+            return True
+        self.kv_mgr.refuse_decode_prefix(room, asked, released_prefix_len)
+        return False
+
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
             self.bootstrap_room, 0
@@ -3110,6 +3149,8 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
+        if self.kv_mgr.released_prefix_claims:
+            self.kv_mgr.released_prefix_claims.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         with self.kv_mgr.failure_lock:
             self.kv_mgr.failure_records.pop(self.bootstrap_room, None)

@@ -2,15 +2,20 @@
 
 import unittest
 from array import array
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from types import MethodType, SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVSender
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    HitPrefixReleaseStats,
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+    _hit_prefix_release_enabled,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -18,6 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
     MatchPrefixParams,
+    window_sub_pool_of,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
@@ -63,9 +69,16 @@ class _Sender:
     def __init__(self):
         self.in_flight = set()
         self.sends = []
+        self.aborted = False
 
     def get_max_transfer_tokens(self):
         return None
+
+    def abort(self):
+        self.aborted = True
+
+    def init(self, num_pages, metadata_buffer_index):
+        self.num_pages = num_pages
 
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
@@ -84,15 +97,14 @@ def _scheduler(cache, allocator, pool):
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
         kv_manager=SimpleNamespace(
             kv_args=SimpleNamespace(state_types=[], state_sub_pools=[])
-        )
+        ),
+        hit_prefix_stats=HitPrefixReleaseStats(),
     )
     scheduler.disagg_prefill_pending_chunk_rids = set()
     return scheduler
 
 
-def _drive(
-    backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
-):
+def _pools(backend, *, swa_size=128):
     pool = ReqToTokenPool(
         size=4, row_width=128, device="cpu", enable_memory_saver=False
     )
@@ -128,6 +140,13 @@ def _drive(
             tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
         )
     )
+    return pool, allocator, cache
+
+
+def _drive(
+    backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
+):
+    pool, allocator, cache = _pools(backend, swa_size=swa_size)
 
     def insert(tokens):
         # The cache frees the duplicate prefix of the inserted value itself.
@@ -218,6 +237,40 @@ def _drive(
     release_kv_cache(req, cache, checkpoint=False)
     cache.sanity_check()
     return steps
+
+
+def _hit_prefix_req(
+    pool, allocator, cache, *, prompt_len=16, hit_len=8, window_freed=12
+):
+    """A finished prefill whose first hit_len tokens were loaded from host and
+    whose window freed its pages of [0, window_freed), as retire_window does."""
+    req = Req("hit", None, array("q", range(prompt_len)), SamplingParams())
+    pool.alloc([req])
+    req.init_next_round_input(tree_cache=cache)
+    slots = allocator.alloc(prompt_len)
+    pool.write((req.kv.req_pool_idx, slice(0, prompt_len)), slots)
+    req.kv.set_row_len(prompt_len)
+    req.lock = cache.lock(req.last_node)
+    req.skip_radix_cache_insert = True
+    req.host_hit_length = req.host_loaded_length = hit_len
+    allocator.free_swa_segment(slots[:window_freed], start_pos=0)
+    req.kv.set_evicted_seqlen(window_sub_pool_of(allocator), window_freed)
+    req.disagg_kv_sender = MagicMock()
+    return req
+
+
+def _release_scheduler(backend="python"):
+    pool, allocator, cache = _pools(backend)
+    scheduler = _scheduler(cache, allocator, pool)
+    scheduler.disagg_release_hit_prefix = True
+    return scheduler, pool, allocator, cache
+
+
+def _complete(scheduler, req):
+    """A stage's work for a request at prefill complete, but its last send."""
+    scheduler._mark_prefill_complete(
+        req, scheduler._release_hit_prefix_if_enabled(req)
+    )
 
 
 class TestPrefillSendProtection(CustomTestCase):
@@ -368,6 +421,303 @@ class TestPrefillSendProtection(CustomTestCase):
                 )
                 scheduler.send_kv(req)
                 self.assertEqual(sender.sends, sends)
+
+    def test_released_hit_prefix_frees_full_pages_once(self):
+        """At prefill complete the stage frees only the full pages of the loaded
+        hit prefix and tells decode its length; the window keeps every unit it
+        holds, and the final release frees the rest of the row, nothing twice."""
+        for backend in ("python", "rust"):
+            with (
+                self.subTest(backend=backend),
+                get_context().override_server_args(page_size=1),
+            ):
+                scheduler, pool, allocator, cache = _release_scheduler(backend)
+                req = _hit_prefix_req(pool, allocator, cache)
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+                swa_free = allocator.swa_attn_allocator.available_size()
+                full_free = allocator.full_attn_allocator.available_size()
+
+                _complete(scheduler, req)
+                req.disagg_kv_sender.claim_released_prefix.assert_called_once_with(8)
+                req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with(
+                    released_prefix_len=8
+                )
+                self.assertEqual(allocator.freed, set(row[:8]))
+                self.assertEqual(req.kv.released_prefix_len, 8)
+                self.assertEqual(
+                    allocator.swa_attn_allocator.available_size(), swa_free
+                )
+                self.assertEqual(
+                    allocator.full_attn_allocator.available_size(), full_free + 8
+                )
+
+                allocator.freed.clear()
+                release_kv_cache(req, cache, checkpoint=False)
+                self.assertEqual(allocator.freed, set(row[8:]))
+                self.assertEqual(
+                    allocator.full_attn_allocator.available_size(), full_free + 16
+                )
+                self.assertEqual(
+                    allocator.swa_attn_allocator.available_size(), swa_free + 4
+                )
+
+    def test_released_hit_prefix_stops_at_a_live_window_page(self):
+        """A full page whose window peer is still held stays: the allocator
+        pairs the two by the full index, so the release stops at the window's
+        cursor; a window that never frees below a floor releases nothing."""
+        for window_freed, floor, released in ((6, 0, 6), (12, 4, 0)):
+            with (
+                self.subTest(window_freed=window_freed, floor=floor),
+                get_context().override_server_args(page_size=1),
+            ):
+                scheduler, pool, allocator, cache = _release_scheduler()
+                req = _hit_prefix_req(
+                    pool, allocator, cache, window_freed=window_freed
+                )
+                req.kv.shield_window_prefill(floor)
+                swa_free = allocator.swa_attn_allocator.available_size()
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+
+                self.assertEqual(scheduler._release_hit_prefix(req), released)
+                self.assertEqual(allocator.freed, set(row[:released]))
+                self.assertEqual(
+                    allocator.swa_attn_allocator.available_size(), swa_free
+                )
+
+    def test_released_hit_prefix_stops_where_decode_cannot_land_it(self):
+        """Hit pages past the landable length rest where decode cannot read
+        them: prefill frees and announces only the head before them and sends
+        the rest; with nothing landable it frees nothing."""
+        for landable, released in ((4, 4), (0, 0), (None, 8), (12, 8)):
+            with (
+                self.subTest(landable=landable),
+                get_context().override_server_args(page_size=1),
+            ):
+                scheduler, pool, allocator, cache = _release_scheduler()
+                req = _hit_prefix_req(pool, allocator, cache)
+                req.disagg_hit_prefix_landable_len = landable
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+
+                _complete(scheduler, req)
+                sent = req.disagg_kv_sender.mark_prefill_complete
+                if released:
+                    sent.assert_called_once_with(released_prefix_len=released)
+                else:
+                    sent.assert_called_once_with()
+                self.assertEqual(allocator.freed, set(row[:released]))
+                self.assertEqual(req.kv.released_prefix_len, released)
+                stats = scheduler.disagg_prefill_bootstrap_queue.hit_prefix_stats
+                self.assertEqual(stats.capped_reqs, int(0 < released < 8))
+
+    def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
+        """Prefill keeps the loaded prefix of a request that may still insert
+        it into its tree, shares it with the tree, cannot be recomputed from
+        token ids, is the recompute after a failed landing, or whose decode
+        already asked for another prefix (the room failed); and with the switch
+        off it never looks."""
+        cases = {
+            "tree insert": lambda req, s: setattr(
+                req, "skip_radix_cache_insert", False
+            ),
+            "tree owned": lambda req, s: req.kv.protect_prefix(4),
+            "multimodal": lambda req, s: setattr(req, "multimodal_inputs", object()),
+            "landing retry": lambda req, s: setattr(
+                req, "disagg_keep_hit_prefix", True
+            ),
+            "decode asked otherwise": lambda req, s: setattr(
+                req.disagg_kv_sender.claim_released_prefix, "return_value", False
+            ),
+            "switch off": lambda req, s: setattr(
+                s, "disagg_release_hit_prefix", False
+            ),
+        }
+        for name, apply in cases.items():
+            with (
+                self.subTest(case=name),
+                get_context().override_server_args(page_size=1),
+            ):
+                scheduler, pool, allocator, cache = _release_scheduler()
+                req = _hit_prefix_req(pool, allocator, cache)
+                apply(req, scheduler)
+                with patch.object(
+                    SchedulerDisaggregationPrefillMixin,
+                    "_release_hit_prefix",
+                    wraps=scheduler._release_hit_prefix,
+                ) as release:
+                    _complete(scheduler, req)
+                req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+                self.assertEqual(allocator.freed, set())
+                self.assertEqual(req.kv.released_prefix_len, 0)
+                self.assertEqual(release.called, name != "switch off")
+                stats = scheduler.disagg_prefill_bootstrap_queue.hit_prefix_stats
+                self.assertEqual(stats.kept_reqs, int(name == "landing retry"))
+
+    def test_pp_stages_free_the_same_hit_prefix(self):
+        """Every PP stage frees its own layers' full pages of the same [0, K)
+        from the request fields stage 0 relayed, and announces the same K."""
+        with get_context().override_server_args(page_size=1):
+            announced = []
+            for stage in range(4):
+                scheduler, pool, allocator, cache = _release_scheduler()
+                # Stages place their rows differently; the lengths are relayed.
+                allocator.alloc(stage)
+                req = _hit_prefix_req(pool, allocator, cache, hit_len=10)
+                req.disagg_hit_prefix_landable_len = 9
+                row = pool.req_to_token[req.kv.req_pool_idx, :16].tolist()
+                _complete(scheduler, req)
+                announced.append(
+                    req.disagg_kv_sender.mark_prefill_complete.call_args.kwargs
+                )
+                self.assertEqual(allocator.freed, set(row[:9]))
+            self.assertEqual(announced, [{"released_prefix_len": 9}] * 4)
+
+    def test_release_switch_takes_only_configurations_that_can_land(self):
+        """Off by default; on, it needs prefill_complete, no staging, no
+        write-through cache and at most one window."""
+        cache = SimpleNamespace(window_sub_pools=lambda: (("swa", 4),))
+        manager = SimpleNamespace(kv_args=SimpleNamespace(state_types=[StateType.SWA]))
+        disagg = SimpleNamespace(
+            disaggregation_decode_allocation_policy="prefill_complete"
+        )
+
+        def enabled(*, state_types=(StateType.SWA,), windows=1):
+            manager.kv_args.state_types = list(state_types)
+            cache.window_sub_pools = lambda: (("swa", 4),) * windows
+            with patch(
+                "sglang.srt.disaggregation.prefill.get_disagg", return_value=disagg
+            ):
+                return _hit_prefix_release_enabled(cache, manager)
+
+        self.assertFalse(enabled())
+        with envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.override(True):
+            self.assertTrue(enabled())
+            self.assertTrue(enabled(state_types=()))
+            self.assertFalse(enabled(windows=2))
+            self.assertFalse(enabled(state_types=(StateType.SWA, StateType.MAMBA)))
+            disagg.disaggregation_decode_allocation_policy = "early"
+            self.assertFalse(enabled())
+
+    def test_send_fails_when_decode_asks_below_the_released_prefix(self):
+        """Prefill never reads pages of a released prefix: a decode that asks
+        for less than it fails the request (counted), one that asks for the
+        rest gets it."""
+        for decode_prefix_len, expected_pages in ((4, None), (8, [2, 3, 4, 5])):
+            with (
+                self.subTest(decode_prefix_len=decode_prefix_len),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("released", None, array("q", range(24)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.kv.release_prefix(8)
+                req.skip_radix_cache_insert = True
+                req.extend_end = 24
+                req.start_send_idx = req.disagg_decode_prefix_len = decode_prefix_len
+                req.disagg_kv_sender = sender = _Sender()
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: True),
+                    SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=lambda x: x,
+                        storage=SimpleNamespace(
+                            record_network_transfer=lambda *args, **kwargs: None
+                        ),
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                scheduler.send_kv(req)
+                pages = [p for send in sender.sends for p in send]
+                stats = scheduler.disagg_prefill_bootstrap_queue.hit_prefix_stats
+                if expected_pages is None:
+                    self.assertEqual(pages, [])
+                    self.assertTrue(sender.aborted and req.finished())
+                    self.assertEqual(stats.send_refused, 1)
+                else:
+                    self.assertEqual(pages, expected_pages)
+                    self.assertFalse(sender.aborted or req.finished())
+                    self.assertEqual(stats.send_refused, 0)
+
+    def test_last_send_starts_past_the_released_prefix(self):
+        """A last send built before decode's transfer info, as every PP stage
+        may build one, starts at the released K like one built from decode's
+        prefix K; with nothing released it starts at decode's prefix."""
+        for released, eager in ((8, True), (8, False), (0, True), (0, False)):
+            with (
+                self.subTest(released=released, eager=eager),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("eager", None, array("q", range(24)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.kv.release_prefix(released)
+                req.skip_radix_cache_insert = True
+                req.extend_end = 24
+                req.disagg_kv_sender = sender = _Sender()
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: True),
+                    SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=lambda x: x,
+                        storage=SimpleNamespace(
+                            record_network_transfer=lambda *args, **kwargs: None
+                        ),
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                queue = scheduler.disagg_prefill_bootstrap_queue
+                queue.scheduler = scheduler
+                for name in ("init_sender", "_num_pages_to_send"):
+                    method = getattr(PrefillBootstrapQueue, name)
+                    setattr(queue, name, MethodType(method, queue))
+                if eager:
+                    scheduler.send_kv_on_transfer_info(req)
+                else:
+                    queue.init_sender(req, released)
+                    scheduler.send_kv(req)
+                pages = [p for send in sender.sends for p in send]
+                self.assertEqual(pages, list(range(released // 4, 6)))
+                self.assertEqual(sender.num_pages, 6 - released // 4)
+                self.assertFalse(sender.aborted)
+
+    def test_window_payload_keeps_the_whole_tail_below_a_released_prefix(self):
+        """Decode lands only the full pages of a released prefix and holds none
+        of its window, so the window payload starts where it would without a
+        prefix, even where the tail reaches below K."""
+        for released, decode_prefix_len, token_start in ((20, 20, 0), (0, 8, 8)):
+            with (
+                self.subTest(released=released),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("window", None, array("q", range(24)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.kv.release_prefix(released)
+                req.skip_radix_cache_insert = True
+                req.extend_end = 24
+                req.start_send_idx = req.disagg_decode_prefix_len = decode_prefix_len
+                req.disagg_kv_sender = sender = _Sender()
+                starts = []
+
+                def resume_units(sub_pool, req, *, token_start, token_boundary):
+                    starts.append(token_start)
+                    return SimpleNamespace(unit_ids=torch.arange(2))
+
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: True),
+                    SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=lambda x: x,
+                        target_window_pool=lambda: "swa",
+                        storage=SimpleNamespace(
+                            record_network_transfer=lambda *args, **kwargs: None,
+                            resume_units=resume_units,
+                        ),
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                scheduler.disagg_prefill_bootstrap_queue.kv_manager.kv_args = (
+                    SimpleNamespace(state_types=[StateType.SWA], state_sub_pools=["swa"])
+                )
+                scheduler.send_kv(req)
+                self.assertEqual(starts, [token_start])
+                self.assertFalse(sender.aborted)
 
     def test_unaligned_decode_prefix_fails_the_room(self):
         for prefix, fails in ((8, False), (6, True)):

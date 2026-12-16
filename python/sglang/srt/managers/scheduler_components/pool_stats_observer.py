@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 def kv_private_tokens(kv: ReqKvInfo, page_size: int) -> int:
-    return ceil_align(kv.kv_allocated_len, page_size) - kv.cache_protected_len
+    return ceil_align(kv.kv_allocated_len, page_size) - kv.owned_kv_start
 
 
 def kv_private_window_tokens(kv: ReqKvInfo, page_size: int, sub_pool: str) -> int:

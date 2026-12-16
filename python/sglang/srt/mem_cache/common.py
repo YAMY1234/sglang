@@ -434,8 +434,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
-    # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    # The protected prefix is not this req's to free, nor a released one.
+    tree_cache.free_kv_row(req.kv, [(req.kv.owned_kv_start, owned_kv_len)])
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(

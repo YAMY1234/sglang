@@ -1,5 +1,6 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import itertools
 import threading
 import time
 import unittest
@@ -13,7 +14,9 @@ import numpy as np
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
     CommonKVReceiver,
+    CommonKVSender,
     KVTransferError,
     PrefillServerInfo,
 )
@@ -1630,6 +1633,153 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(steps, ["aborted", "cleared"])
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
+
+
+class TestHitPrefixReadiness(CustomTestCase):
+    """The readiness of a request whose prefill freed its hit prefix [0, K)
+    carries a last frame b"hp=<K>"; decode keeps the first K of the room and
+    fails the room when another PP stage announces another K."""
+
+    ROOM = 7
+
+    def _manager(self, *, tag=None, reason=False, decode=True):
+        mgr = SimpleNamespace(
+            kv_status_msg_tag=tag,
+            kv_status_msg_carries_reason=reason,
+            released_prefix_lens={} if decode else None,
+            request_status={self.ROOM: KVPoll.Bootstrapping},
+            prefill_response_tracker={},
+            deferred_bootstrap=DeferredBootstrap(timeout=10),
+            sent=[],
+        )
+        mgr._prefill_unique_rank = lambda: 2
+        mgr._send_multipart_locked = lambda addr, parts, is_ipv6=False: (
+            mgr.sent.append(parts)
+        )
+        for name in (
+            "_encode_kv_status_message",
+            "send_kv_status_message",
+            "parse_kv_status_message",
+            "_notify_bootstrap",
+        ):
+            setattr(mgr, name, MethodType(getattr(CommonKVManager, name), mgr))
+        return mgr
+
+    def _readiness(self, released, **kwargs):
+        """The frames one prefill stage sends when its request completes."""
+        mgr = self._manager(decode=False, **kwargs)
+        owner = SimpleNamespace(
+            kv_mgr=mgr, bootstrap_room=self.ROOM, _prefill_complete_time=None
+        )
+        mgr.deferred_bootstrap.open(self.ROOM, owner)
+        mgr.deferred_bootstrap.register(self.ROOM, ("127.0.0.1", 5))
+        if released:
+            CommonKVSender.mark_prefill_complete(owner, released_prefix_len=released)
+        else:
+            CommonKVSender.mark_prefill_complete(owner)
+        (parts,) = mgr.sent
+        return parts
+
+    def test_readiness_carries_the_released_prefix_as_its_last_frame(self):
+        for tag, reason in ((None, False), (b"KV_STATUS", True)):
+            with self.subTest(tag=tag):
+                plain = self._readiness(0, tag=tag, reason=reason)
+                released = self._readiness(8, tag=tag, reason=reason)
+                self.assertFalse(any(f.startswith(b"hp=") for f in plain))
+                self.assertEqual(released, plain + [b"hp=8"])
+
+    def test_late_decode_registration_gets_the_same_readiness(self):
+        table = DeferredBootstrap(timeout=10)
+        owner = object()
+        table.open(1, owner)
+        self.assertIsNone(table.complete(1, owner, released_prefix_len=8))
+        self.assertEqual(table.register(1, ("decode", 1)), ([("decode", 1)], False, 8))
+
+    def test_decode_keeps_the_first_k_and_fails_a_mismatching_stage(self):
+        for tag, reason in ((None, False), (b"KV_STATUS", True)):
+            for first, later, failed in ((8, 8, False), (8, 4, True), (8, 0, True)):
+                with self.subTest(tag=tag, first=first, later=later):
+                    mgr = self._manager(tag=tag, reason=reason)
+                    parsed = mgr.parse_kv_status_message(
+                        self._readiness(first, tag=tag, reason=reason)
+                    )
+                    self.assertEqual(
+                        parsed, (self.ROOM, KVPoll.WaitingForInput, 2, None)
+                    )
+                    receiver = SimpleNamespace(kv_mgr=mgr, bootstrap_room=self.ROOM)
+                    self.assertEqual(CommonKVReceiver.released_prefix_len.fget(receiver), first)
+                    room, status, _, why = mgr.parse_kv_status_message(
+                        self._readiness(later, tag=tag, reason=reason)
+                    )
+                    self.assertEqual(
+                        status, KVPoll.Failed if failed else KVPoll.WaitingForInput
+                    )
+                    self.assertEqual(why is not None, failed)
+                    self.assertEqual(mgr.released_prefix_lens, {self.ROOM: first})
+
+    def test_decode_without_the_switch_and_window_keys_parse_as_before(self):
+        mgr = self._manager(decode=False)
+        parsed = mgr.parse_kv_status_message(self._readiness(0))
+        self.assertEqual(parsed, (self.ROOM, KVPoll.WaitingForInput, 2, None))
+        self.assertIsNone(mgr.released_prefix_lens)
+        mgr = self._manager()
+        window_key = [b"7", b"2", b"2", b"WINDOW_KEY", b"key"]
+        self.assertEqual(
+            mgr.parse_kv_status_message(window_key),
+            (self.ROOM, KVPoll.WaitingForInput, 2, None),
+        )
+        self.assertEqual(mgr.released_prefix_lens, {self.ROOM: 0})
+        # A cleared room records nothing.
+        mgr.request_status.clear()
+        mgr.released_prefix_lens.clear()
+        mgr.parse_kv_status_message(self._readiness(8))
+        self.assertEqual(mgr.released_prefix_lens, {})
+
+    def test_prefill_fails_a_room_whose_decode_asks_for_another_prefix(self):
+        """A stage that freed [0, K) fails the room when decode's transfer info
+        asks for another prefix, whether the info arrives before the stage frees
+        it or after, the latter before any held send is queued; the switch off
+        checks nothing."""
+        for asked, claims, info_first in itertools.product(
+            (8, 0, 4), ({}, None), (False, True)
+        ):
+            with self.subTest(asked=asked, on=claims is not None, info_first=info_first):
+                statuses = []
+                mgr = SimpleNamespace(
+                    released_prefix_claims=None if claims is None else {},
+                    refused_decode_prefixes=0,
+                    req_to_decode_prefix_len={},
+                    transfer_infos={
+                        self.ROOM: {"d": SimpleNamespace(decode_prefix_len=asked)}
+                    },
+                    failures={},
+                    resolve_kv_replica_factor=lambda infos: None,
+                    update_status=lambda room, status: statuses.append(status),
+                )
+                mgr.record_failure = mgr.failures.__setitem__
+                for name in ("_on_transfer_info_ready", "refuse_decode_prefix"):
+                    setattr(mgr, name, MethodType(getattr(CommonKVManager, name), mgr))
+                sender = SimpleNamespace(kv_mgr=mgr, bootstrap_room=self.ROOM)
+                ok = asked == 8 or claims is None
+                if claims is None:
+                    mgr._on_transfer_info_ready(self.ROOM)
+                elif info_first:
+                    mgr._on_transfer_info_ready(self.ROOM)
+                    self.assertEqual(
+                        CommonKVSender.claim_released_prefix(sender, 8), ok
+                    )
+                else:
+                    self.assertTrue(CommonKVSender.claim_released_prefix(sender, 8))
+                    mgr._on_transfer_info_ready(self.ROOM)
+                if ok:
+                    self.assertEqual(statuses, [KVPoll.WaitingForInput])
+                elif info_first:
+                    self.assertEqual(statuses, [KVPoll.WaitingForInput, KVPoll.Failed])
+                else:
+                    self.assertEqual(statuses, [KVPoll.Failed])
+                self.assertEqual(mgr.refused_decode_prefixes, int(not ok))
+                self.assertEqual(self.ROOM in mgr.failures, not ok)
+                self.assertFalse(mgr.released_prefix_claims)
 
 
 if __name__ == "__main__":
