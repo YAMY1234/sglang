@@ -116,6 +116,33 @@ def _get_runner(kw, nl, dev):
     return _runner
 
 
+_route_runner = None
+
+
+def run_routed(kw, ids, rows: int, nl: int, off: int):
+    """DRESB proxy: D3 builds its tile-32 tables from the packed ids itself (no route front); PDL behind the dispatch.
+    Same weights / alphas as `run`; returns (bf16 FC2 rows at the permuted positions, e2p int32 [rows * 10])."""
+    global _route_runner
+    w13 = kw["gemm1_weights"]
+    key = w13.data_ptr()
+    if _route_runner is None:
+        from sglang.kernels.ops.moe import q38_tcg_moe as tk
+        from sglang.srt.layers.moe.moe_runner.q38_d3_moe import _die_table
+
+        layer = _layers[key]
+        _route_runner = tk.TcgRunner(w13.device, _die_table(w13.device), kw["output1_scale_gate_scalar"],
+                                     kw["output2_scale_scalar"], layer.w2_input_scale_quant.reshape(1), n_exp=nl,
+                                     route=True)
+        logger.info("D3 DEP routed: runner %s", _route_runner.info())
+    r = _route_runner
+    if r.k.ne != nl:
+        raise RuntimeError(f"D3 DEP routed: runner built for {r.k.ne} local experts, layer has {nl}")
+    g2 = r(w13, kw["gemm1_weights_scale"], kw["gemm2_weights"], kw["gemm2_weights_scale"], kw["hidden_states"],
+           kw["hidden_states_scale"], None, a1=kw["output1_scale_gate_scalar"], a2=kw["output2_scale_scalar"],
+           norm=_layers[key].w2_input_scale_quant, ids=ids, off=off)
+    return g2, r.e2p[: rows * 10]
+
+
 def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
     """Whether this call can take D3 (the caller then builds tile-32 tables and calls run)."""
     from sglang.kernels.ops.moe import q38_tcg_moe as tk

@@ -65,6 +65,7 @@ QUEUE = 32
 DONE = 0x7FFFFFFF
 DIE_SHIFT = 24
 C_TAG, C_CLAIM, C_EXIT = 0, 32, 96     # ctrl words; die d's claim counter at C_CLAIM + 32 d
+C_ROUTE = 112                          # route mode: CTA 0 stores the launch tag once p2t / e2p are written
 C_WORDS = 128
 _M_TMEM, _M_TAG, _M_NV, _M_NU0, _M_QLEN, _M_DIE = range(6)
 MISC_WORDS = 8
@@ -148,6 +149,36 @@ def _clock(*, loc=None, ip=None):
 
 
 TS_SLOTS = 16  # per CTA: globaltimer_lo [0, 16), %clock [16, 32) (9, 10, 14, 15: sums / counts; 30: smid)
+
+
+@dsl_user_op
+def _match_any(x, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)], "match.any.sync.b32 $0, $1, 0xffffffff;", "=r,r", loc, ip))
+
+
+@dsl_user_op
+def _lanemask_lt(*, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [], "mov.u32 $0, %lanemask_lt;", "=r", loc, ip))
+
+
+@dsl_user_op
+def _popc(x, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)], "popc.b32 $0, $1;", "=r,r", loc, ip))
+
+
+@dsl_user_op
+def _shfl_up(x, d: int, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip)], f"shfl.sync.up.b32 $0, $1, {d}, 0, 0xffffffff;", "=r,r", loc, ip))
+
+
+@dsl_user_op
+def _smem_inc(addr, *, loc=None, ip=None):
+    _asm(T.i32(), [_i32(addr, loc, ip)], "atom.shared.add.u32 $0, [$1], 1;", "=r,r", loc, ip)
+
+
+@dsl_user_op
+def _fence_gpu(*, loc=None, ip=None):
+    _asm(None, [], "fence.acq_rel.gpu;", "", loc, ip)
 
 
 @dsl_user_op
@@ -368,8 +399,14 @@ class TcgMoE:
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
                  ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
-                 n_exp: int = E):
+                 n_exp: int = E, route: bool = False):
         self.G = grid
+        # route (DRESB proxy): no front kernel. Every CTA builds its tile table from the packed routing ids
+        # (`t_e` = int32 [rows, 10] expert << 16 | bf16 weight bits, `ntiles` = rows | local offset << 32); CTA 0
+        # also writes p2t and e2p (`t_lim`, int32 [rows * 10], -1 = not local) and stores the launch tag at
+        # ctrl[C_ROUTE]; the staging warps acquire it before their first p2t read.
+        self.route = route
+        assert not route or (n_exp % 32 == 0 and n_exp <= THREADS), n_exp
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
         self.ne = n_exp
@@ -489,7 +526,10 @@ class TcgMoE:
         if cutlass.const_expr(not self.prew):
             if tidx == 0:
                 misc[_M_TAG] = _ldg(ctrl + C_TAG * 4, sem="relaxed", scope="gpu") + 1
-        self._tables(t_e, t_lim, ntiles, base)
+        if cutlass.const_expr(self.route):
+            self._route(t_e, t_lim, p2t, ntiles, ctrl, base)
+        else:
+            self._tables(t_e, t_lim, ntiles, base)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 2)
@@ -500,7 +540,7 @@ class TcgMoE:
         if warp == MMA_WARP:
             self._mma(base, nu, nu0, tsb)
         if warp == STG_WARP or warp == STG_WARP + 1:
-            self._stage(x, xsf, p2t, hq, hs, wfl, base, nu, nu0, tsb)
+            self._stage(x, xsf, p2t, hq, hs, wfl, base, nu, nu0, tsb, ctrl)
         if warp == PROD_WARP:
             self._produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nu, nu0, tsb, first)
         _fence_before()
@@ -511,6 +551,110 @@ class TcgMoE:
         if warp == MMA_WARP:
             _fence_after()
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM), TMEM_COLS)
+
+    @cute.jit
+    def _route(self, ids, e2p, p2t, rc, ctrl, base):
+        """All threads (route mode): the tile table from the packed ids. Warp w owns rows [w rw, (w + 1) rw): pass 1
+        counts its local picks per expert (smem, in the epilogue transpose buffers, free until the first
+        accumulator); the per-warp prefix gives each warp's first rank in an expert, warp 0 scans the tiles. CTA 0
+        then ranks its warp's picks chunk by chunk (match.any, the same order in every CTA), writes p2t / e2p and
+        publishes the tag. Tiles: expert-sorted, tile t = permuted rows [32 t, 32 t + c)."""
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = tidx // 32
+        lane = cute.arch.lane_idx()
+        ne = self.ne
+        misc = self._misc(base)
+        vinfo = _smem(base + self.L.vinfo, NVMAX)
+        hb = base + self.L.tbuf
+        hist = _smem(hb, WARPS * ne)
+        tb = _smem(hb + WARPS * ne * 4, ne)
+        cnt = _smem(hb + (WARPS + 1) * ne * 4, ne)
+        rows = Int32(rc & Int64(0xFFFFFFFF))
+        off = Int32(rc >> Int64(32))
+        i = tidx
+        while i < WARPS * ne:
+            hist[i] = Int32(0)
+            i += THREADS
+        cute.arch.barrier()
+        rw = (rows + WARPS - 1) // WARPS
+        r0 = cutlass.min(warp * rw, rows)
+        r1 = cutlass.min(r0 + rw, rows)
+        j = r0 * TOPK + lane
+        while j < r1 * TOPK:
+            e = (_ldg(ids + Int64(j) * 4) >> 16) - off
+            if e >= 0:
+                if e < ne:
+                    _smem_inc(hb + (warp * ne + e) * 4)
+            j += 32
+        cute.arch.barrier()
+        if tidx < ne:
+            acc = Int32(0)
+            for w in cutlass.range_constexpr(WARPS):
+                h = hist[w * ne + tidx]
+                hist[w * ne + tidx] = acc
+                acc += h
+            cnt[tidx] = acc
+        cute.arch.barrier()
+        if warp == 0:
+            per: cutlass.Constexpr = ne // 32
+            loc = Int32(0)
+            for q in cutlass.range_constexpr(per):
+                loc += (cnt[lane * per + q] + TT - 1) // TT
+            incl = loc
+            for d in cutlass.range_constexpr(5):
+                y = _shfl_up(incl, 1 << d)
+                if lane >= (1 << d):
+                    incl += y
+            run = incl - loc
+            for q in cutlass.range_constexpr(per):
+                tb[lane * per + q] = run
+                run += (cnt[lane * per + q] + TT - 1) // TT
+            if lane == 31:
+                misc[_M_NV] = incl
+        cute.arch.barrier()
+        if tidx < ne:
+            c = cnt[tidx]
+            t = tb[tidx]
+            q = Int32(0)
+            while q < c:
+                vinfo[t] = tidx | ((t * TT) << 9) | (cutlass.min(c - q, TT) << 25)
+                t += 1
+                q += TT
+        if tidx == 0:
+            misc[_M_NU0] = tb[self.half]
+        if bidx == 0:
+            lt = _lanemask_lt()
+            cb = r0
+            while cb < r1:
+                r = cb + lane
+                for k in cutlass.range_constexpr(TOPK):
+                    e = Int32(-1)
+                    if r < r1:
+                        e = (_ldg(ids + Int64(r * TOPK + k) * 4) >> 16) - off
+                        if e >= ne:
+                            e = Int32(-1)
+                        if e < 0:
+                            e = Int32(-1)
+                    m = _match_any(e)
+                    rank = _popc(m & lt)
+                    pos = Int32(-1)
+                    if e >= 0:
+                        pos = tb[e] * TT + hist[warp * ne + e] + rank
+                        cute.arch.store(gptr(p2t + Int64(pos) * 4), r)
+                    if r < r1:
+                        cute.arch.store(gptr(e2p + Int64(r * TOPK + k) * 4), pos)
+                    cute.arch.sync_warp()
+                    if e >= 0:
+                        if rank == 0:
+                            hist[warp * ne + e] = hist[warp * ne + e] + _popc(m)
+                    cute.arch.sync_warp()
+                cb += 32
+        cute.arch.barrier()
+        if bidx == 0:
+            if tidx == 0:
+                _fence_gpu()
+                cute.arch.store(gptr(ctrl + C_ROUTE * 4), misc[_M_TAG], sem="release", scope="gpu")
 
     @cute.jit
     def _tables(self, t_e, t_lim, ntiles, base):
@@ -818,7 +962,7 @@ class TcgMoE:
             cute.autovec_copy(sf, sfd)
 
     @cute.jit
-    def _stage(self, x, xsf, p2t, hq, hs, wfl, base, nu, nu0, tsb):
+    def _stage(self, x, xsf, p2t, hq, hs, wfl, base, nu, nu0, tsb, ctrl):
         """Staging warp `kw`: FC1 stages `kw, kw + 2` of each FC1 job (the K slices of the tile's token rows), and
         every other FC2 job's intermediates (once its 10 FC1 flags carry this launch's tag)."""
         warp = cute.arch.thread_idx()[0] // 32
@@ -826,6 +970,9 @@ class TcgMoE:
         kw = warp - STG_WARP
         ns = self.L.nstages
         tag = self._misc(base)[_M_TAG]
+        if cutlass.const_expr(self.route):
+            while cute.arch.load(gptr(ctrl + C_ROUTE * 4), Int32, sem="acquire", scope="gpu") != tag:
+                pass
         s = Int32(0)
         k = Int32(0)
         wt = Int32(0)
@@ -1142,10 +1289,13 @@ class TcgRunner:
     CTA parity). `a1` / `a2`: per-expert FC1 / FC2 alphas, `norm`: 1 / FC2 input global scale (fp32 [1])."""
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
-                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E):
+                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E, route=False):
         props = torch.cuda.get_device_properties(dev)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
-                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp)
+                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, route=route)
+        if route:
+            self.p2t = torch.zeros(NVMAX * TT, dtype=torch.int32, device=dev)
+            self.e2p = torch.zeros(NVMAX * TT, dtype=torch.int32, device=dev)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
             a1 = torch.cat([a1.reshape(-1).float(), c1.reshape(-1).float().to(a1.device)])
@@ -1165,9 +1315,9 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "route": self.k.route}
 
-    def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None):
+    def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None, ids=None, off=0):
         """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
         x_sf: the layer input rows (NVFP4, linear scales); md: the tile-32 routing metadata; a1 / a2 / norm: this
         layer's fp32 alphas and FC2 input scale (default: the runner's). Writes self.g2 rows at the permuted positions."""
@@ -1178,9 +1328,14 @@ class TcgRunner:
         t13, t2 = self.tmaps[key]
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         a1, a2, norm = (self.a1 if a1 is None else a1), (self.a2 if a2 is None else a2), (self.norm if norm is None else norm)
-        args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x_fp4), P(x_sf),
-                P(md.permuted_idx_to_token_idx), P(md.cta_idx_xy_to_batch_idx), P(md.cta_idx_xy_to_mn_limit),
-                P(md.num_non_exiting_ctas), P(self.hq), P(self.hs), P(self.g2), P(self.wfl[slot]), P(self.ctrl[slot]),
+        if self.k.route:  # md unused: tables from the packed ids `ids` (int32 [rows, 10]); local offset `off`
+            assert ids is not None and ids.dtype == torch.int32 and ids.is_contiguous() and ids.shape[1] == TOPK
+            tabs = [P(self.p2t), P(ids), P(self.e2p), Int64(ids.shape[0] | (int(off) << 32))]
+        else:
+            tabs = [P(md.permuted_idx_to_token_idx), P(md.cta_idx_xy_to_batch_idx), P(md.cta_idx_xy_to_mn_limit),
+                    P(md.num_non_exiting_ctas)]
+        args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x_fp4), P(x_sf), *tabs,
+                P(self.hq), P(self.hs), P(self.g2), P(self.wfl[slot]), P(self.ctrl[slot]),
                 P(self.smid_die), P(self.dbg), P(self.tsb)]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:
