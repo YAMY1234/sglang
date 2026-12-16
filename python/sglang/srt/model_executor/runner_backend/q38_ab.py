@@ -105,6 +105,9 @@ KEYS = {
     "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
     "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_MID_ROWS_OUT_80_STAGES": [],  # _OUT table: _o80() below (pdrun/o80 mid_rows/__init__.py)
+    # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
+    "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
+    "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -157,6 +160,8 @@ def _set(key, value):
         sys.modules[_MR]._OUT = _ks8(_out0) if value == "1" else _out0
     if key == "SGLANG_Q38_MID_ROWS_OUT_80_STAGES" and _MR in sys.modules:
         sys.modules[_MR]._OUT = _o80(_out0, int(value)) if int(value or 0) else _out0
+    if key.startswith("SGLANG_Q38_HC_R1C_K") and _HC in sys.modules:
+        sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
 
