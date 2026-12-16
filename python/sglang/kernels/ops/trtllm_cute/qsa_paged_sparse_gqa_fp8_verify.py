@@ -69,6 +69,7 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _lds1,
     _lds4,
     _ptr,
+    _stg1,
     _sts1,
     _sts4,
 )
@@ -106,6 +107,30 @@ def _red_max_shared(saddr, v, *, loc=None, ip=None):
         [_ir(saddr, Int32, loc, ip), _ir(v, Int32, loc, ip)],
         "{ red.shared.max.s32 [$1], $2; mov.u32 $0, 0; }",
         "=r,r,r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+#: QSAB probe (bench only; module globals read at compile time and part of the compile key, so the served path
+#: compiles the same code with all three at 0). _TAB_MODE 1: every CTA writes its first pass's local tile count and
+#: resolved tables to `_TAB_ADDR + bidx * _TAB_STRIDE` int32 words; 2: it loads them from there in place of the
+#: union + resolve (a precomputed union). _STAMP_ADDR: 16 int64 phase stamps a CTA (0 = off).
+_TAB_MODE = 0
+_TAB_ADDR = 0
+_TAB_STRIDE = 4096
+_STAMP_ADDR = 0
+
+
+@dsl_user_op
+def _gstamp(gaddr, clk, *, loc=None, ip=None):
+    reg = "%clock64" if clk else "%globaltimer"
+    _asm(
+        T.i32(),
+        [_ir(gaddr, cutlass.Int64, loc, ip)],
+        "{ .reg .u64 t; mov.u64 t, " + reg + "; st.global.u64 [$1], t; mov.u32 $0, 0; }",
+        "=r,l",
         loc,
         ip,
         side=True,
@@ -284,6 +309,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         assert not pre or blk_ib
         self.blk_ib, self.blk_ratio, self.pre = blk_ib, blk_ratio, pre
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
+        self.tab_mode, self.tab_addr, self.tab_stride, self.stamp = _TAB_MODE, _TAB_ADDR, _TAB_STRIDE, _STAMP_ADDR
+        assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
         self.splits = splits
@@ -913,6 +940,10 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128, 0)
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 8, 1)
         qk_mma.set(tcgen05.Field.ACCUMULATE, False)
         qk_mma_acc.set(tcgen05.Field.ACCUMULATE, True)
         pv_mma_acc.set(tcgen05.Field.ACCUMULATE, True)
@@ -1079,20 +1110,23 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         full = (1 << rpr) - 1
         scale_log2 = Float32(self.scale_log2) * mGs[1]
         # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
-        if const_expr(self.wide):
-            for i_pw in cutlass.range(-(-self.nw // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < self.nw:
-                    for t_pw in cutlass.range_constexpr(rpr):
-                        _sts1(
-                            self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
-                            cutlass.Int32(0),
-                        )
+        if const_expr(self.tab_mode == 2):
+            pass
         else:
-            for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < rpr * self.nw:
-                    _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
+            if const_expr(self.wide):
+                for i_pw in cutlass.range(-(-self.nw // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < self.nw:
+                        for t_pw in cutlass.range_constexpr(rpr):
+                            _sts1(
+                                self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
+                                cutlass.Int32(0),
+                            )
+            else:
+                for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < rpr * self.nw:
+                        _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
         # QSAF3 pre: the first pass's union + resolve before the PDL wait. The caller asks for it only when the launch
         # in front is the new-K/V write, which releases this launch after its own wait: the block ids, positions,
         # lengths, block table and request rows read here were all written before it.
@@ -1124,6 +1158,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 )
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 16, 1)
         n_done_pw = cutlass.Int32(0)
         neg_inf = -Float32.inf
         row_max = neg_inf
@@ -1160,28 +1197,37 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                             len_base,
                         )
                 else:
-                    n_loc = self._pass_tiles(
-                        act,
-                        lead,
-                        kvh,
-                        r0,
-                        rows,
-                        sel_base,
-                        split,
-                        nsplit,
-                        tidx,
-                        warp,
-                        lane,
-                        s_raw,
-                        s_scan,
-                        s_tab,
-                        mBT,
-                        s_k16,
-                        s_v16,
-                        n_done_pw,
-                        pos_base,
-                        len_base,
-                    )
+                    if const_expr(self.tab_mode == 2):
+                        n_loc = self._tab_load(tidx, bidx, s_tab)
+                    else:
+                        n_loc = self._pass_tiles(
+                            act,
+                            lead,
+                            kvh,
+                            r0,
+                            rows,
+                            sel_base,
+                            split,
+                            nsplit,
+                            tidx,
+                            warp,
+                            lane,
+                            s_raw,
+                            s_scan,
+                            s_tab,
+                            mBT,
+                            s_k16,
+                            s_v16,
+                            n_done_pw,
+                            pos_base,
+                            len_base,
+                        )
+                        if const_expr(self.tab_mode == 1):
+                            self._tab_store(tidx, bidx, s_tab, n_loc)
+                if const_expr(self.stamp):
+                    if tidx == 0:
+                        if n_done_pw == 0:
+                            _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 24, 1)
                 n_done_pw = n_done_pw + 1
                 if warp >= DQ_WARP0:
                     self.dequant_tiles(
@@ -1264,6 +1310,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     cute.arch.mbarrier_wait(pass_done, n_pass & 1)
                     n_pass = n_pass + 1
                 cute.arch.sync_threads()  # [P] end of the pass
+                if const_expr(self.stamp):
+                    if tidx == 0:
+                        _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 32, 1)
                 handled = handled | act
 
         if warp == MMA_WARP:
@@ -1297,8 +1346,35 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             )
         # every role done with tensor memory (the softmax warps read O last)
         cute.arch.sync_threads()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 40, 1)
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 48, 0)
+                _stg1(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 56, g)
         if warp == MMA_WARP:
             cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+
+    # ---- QSAB probe: a pass's tables to / from global memory (single-pass launches only) --------
+    @cute.jit
+    def _tab_store(self, tidx, bidx, s_tab, n_loc):
+        base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
+        if tidx == 0:
+            _stg1(base, n_loc)
+        for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+            w = tidx + i * THREADS
+            if w < self.tab_words:
+                _stg1(base + 4 + cutlass.Int64(w) * 4, _lds1(s_tab + w * 4))
+
+    @cute.jit
+    def _tab_load(self, tidx, bidx, s_tab):
+        base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
+        n_loc = _ldg1(base)
+        for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+            w = tidx + i * THREADS
+            if w < self.tab_words:
+                _sts1(s_tab + w * 4, _ldg1(base + 4 + cutlass.Int64(w) * 4))
+        cute.arch.sync_threads()
+        return n_loc
 
     # ------------------------------------------------------------------ loaders (warps 5-6)
     @cute.jit
@@ -1676,6 +1752,9 @@ def fp8_sparse_gqa_verify_grouped(
         use_pdl,
         blk_ib,
         bool(pre_wait),
+        _TAB_MODE,
+        _TAB_ADDR,
+        _STAMP_ADDR,
     )
     if merged > 0:
         part = torch.empty(
