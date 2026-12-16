@@ -1223,3 +1223,51 @@ def norm_gate_out(x: Float32, rstd: Float32, w: Float32, z: Float32, *, loc=None
         ip=ip,
     )
     return Uint32(r)
+
+
+@dsl_user_op
+def stamp_clk(addr: Int64, *, loc=None, ip=None) -> None:
+    """Diagnostics (SGLANG_GDN_UCACHE_STAMPS): st.global.u64 [addr], %clock64."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .u64 c;\n\tmov.u64 c, %clock64;\n\tst.global.u64 [$0], c;\n\t}",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stamp_gt(addr: Int64, *, loc=None, ip=None) -> None:
+    """Diagnostics: st.global.u64 [addr], %globaltimer; [addr + 8], %smid."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .u64 c;\n\t.reg .u32 s;\n\t.reg .u64 s64;\n\tmov.u64 c, %globaltimer;\n\t"
+        "st.global.u64 [$0], c;\n\tmov.u32 s, %smid;\n\tcvt.u64.u32 s64, s;\n\t"
+        "st.global.u64 [$0+8], s64;\n\t}",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stamp_clk_if(addr: Int64, pred: Int32, *, loc=None, ip=None) -> None:
+    """Diagnostics: st.global.u64 [addr], %clock64 where ``pred`` != 0."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .u64 c;\n\t.reg .pred p;\n\tsetp.ne.s32 p, $1, 0;\n\tmov.u64 c, %clock64;\n\t"
+        "@p st.global.u64 [$0], c;\n\t}",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )

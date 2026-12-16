@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -118,6 +119,11 @@ except (
     )
 
 RING_SLOTS = 32
+# stamps (diagnostics): u64 words per CTA. 0 globaltimer start, 1 smid, 2 clk start, 3 clk head-0
+# state issued, 4 clk x_ready (MMA warp), 5-7 clk head h state landed (MMA warp), 8-10 clk head h
+# mma_done (consumer), 11-13 clk head h epilogue done, 14 clk prologue done (consumer), 15 clk
+# end, 16 globaltimer end, 17 smid end, 18 flush flag, 20-22 clk head h D build done
+_NSTAMP = 24
 RING_MASK = RING_SLOTS - 1
 W_RING = 16
 K_DIM = 128
@@ -241,6 +247,8 @@ class GdnReplayMtpUmmaRubin:
         ring_rows: bool = False,
         fused_conv: bool = False,
         fused_norm: bool = False,
+        state_l2pf: int = 0,
+        stamps: bool = False,
     ):
         assert 1 <= T <= 8
         assert hv % h == 0 and 1 <= hv // h <= HPK, (h, hv)
@@ -413,6 +421,14 @@ class GdnReplayMtpUmmaRubin:
         # rmsnorm(y) * w * sigmoid(z) per (token, value head) instead of y, the gated norm the model
         # applies next (16-lane x 8-element partial sums over the 4 math warps' 128 V rows).
         self.fused_norm = bool(fused_norm)
+        # state_l2pf (local, SGLANG_GDN_UCACHE_STATE_L2PF): warp 0 prefetches heads 1..hpc-1's
+        # states (and their u rings) into L2 right behind head 0's state TMA, so the CTA's
+        # serial per-head state loads hit L2 instead of each waiting a DRAM round trip
+        # 1: every row; 2: flush rows only (their per-head chain waits a state store and reload)
+        self.state_l2pf = int(state_l2pf) if (self.parts == 1 and hpc > 1) else 0
+        # stamps (diagnostics, SGLANG_GDN_UCACHE_STAMPS): per-CTA event clocks written to the
+        # buffer passed as conv_x (only without fused_conv, where conv_x is otherwise unused)
+        self.stamps = bool(stamps) and not fused_conv
         if self.fused_norm:
             assert (
                 self.pro_reorder and not persistent and not self.split and self.parts == 1
@@ -568,6 +584,7 @@ class GdnReplayMtpUmmaRubin:
             norm_z_row,
             norm_w,
             norm_eps,
+            state,
         ).launch(
             grid=(self.h * self.nsub, q.shape[0], 1),
             block=(self.num_threads, 1, 1),
@@ -611,6 +628,7 @@ class GdnReplayMtpUmmaRubin:
         norm_z_row: Int32,
         norm_w: Int64,
         norm_eps: Float32,
+        state: cute.Tensor,
     ):
         """One (key head, row) CTA: the builds without ``early_split`` (T <= 4, and the T >= 5
         builds with fewer heads per CTA or without the register split)."""
@@ -628,6 +646,12 @@ class GdnReplayMtpUmmaRubin:
             sub = bx % self.nsub  # which hpc-head slice of it
         warp = cute.arch.make_warp_uniform(tid // 32)
         lane = tid % 32
+        stp = Int64(0)
+        if cutlass.const_expr(self.stamps):
+            stp = conv_x + Int64((blk_row * (self.h * self.nsub) + bx) * (_NSTAMP * 8))
+            if tid == 0:
+                U.stamp_gt(stp)
+                U.stamp_clk(stp + 16)
         if cutlass.const_expr(self.use_row_order):
             brow = Int32(row_order[blk_row])
         else:
@@ -943,6 +967,29 @@ class GdnReplayMtpUmmaRubin:
                     s_state[None, (None, g)],
                     st_full[g],
                 )
+            if cutlass.const_expr(self.stamps):
+                if lane == 0:
+                    U.stamp_clk(stp + 24)
+            if cutlass.const_expr(self.state_l2pf > 0):
+                st_g = state.iterator.toint()
+                pf_on = Int32(1)
+                if cutlass.const_expr(self.state_l2pf == 2):
+                    pf_on = Int32(flush_min <= P)
+                with cute.arch.elect_one():
+                    for hh in cutlass.range_constexpr(1, HPC):
+                        U.bulk_prefetch_l2_n(
+                            st_g
+                            + Int64(cute.crd2idx((sidx, hv0 + hh, 0, 0), state.layout)) * 2,
+                            Int32(V_DIM * K_DIM * 2),
+                            pf_on,
+                        )
+                    for hh in cutlass.range_constexpr(2, HPC):
+                        U.bulk_prefetch_l2_n(
+                            u_g
+                            + Int64(cute.crd2idx((ridx, hv0 + hh, 0, 0), u_cache.layout)) * 2,
+                            Int32(RING_SLOTS * V_DIM * 2),
+                            pf_on,
+                        )
             if cutlass.const_expr(self.vsmem):
                 # verify rows: heads 0 / 1's v rows into their windows' free slots (their
                 # u_full expect-tx above already counts them)
@@ -1125,6 +1172,9 @@ class GdnReplayMtpUmmaRubin:
                 U.bar_sync_ua(2, 128)  # warp 0's inits
                 cute.arch.mbarrier_wait(x_ready, 0)
                 U.fence_after_sync()
+                if cutlass.const_expr(self.stamps):
+                    if lane == 0:
+                        U.stamp_clk(stp + 32)
                 if is_flush:
                     # per head: fold half 0 (needs only D, Kt) -> readout half 0 (rd0: the
                     # consumers' RMW of stage 0 may start) -> readout half 1 + history
@@ -1173,6 +1223,9 @@ class GdnReplayMtpUmmaRubin:
                             slot = 2 * hh + g
                             cute.arch.mbarrier_wait(st_full[slot], 0)
                             U.fence_after_sync()
+                            if cutlass.const_expr(self.stamps and g == 1):
+                                if lane == 0:
+                                    U.stamp_clk(stp + 8 * (5 + hh))
                             for ka in cutlass.range_constexpr(4):
                                 U.umma_ss(
                                     tbase + rcol,
@@ -1506,7 +1559,12 @@ class GdnReplayMtpUmmaRubin:
             cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
             tbase = tmem_addr[0]
+            if cutlass.const_expr(self.stamps):
+                if tid == 32 * CW0:
+                    U.stamp_clk(stp + 8 * 14)
             ctx = dict(
+                stp=stp,
+                stamp=Int32(tid == 32 * CW0),
                 sidx=sidx,
                 ridx=ridx,
                 base=base,
@@ -1586,6 +1644,14 @@ class GdnReplayMtpUmmaRubin:
                         self._head(hh, False, ctx)
             U.fence_before_sync()
             cute.arch.mbarrier_arrive(tmem_done)
+            if cutlass.const_expr(self.stamps):
+                if tid == 32 * CW0:
+                    U.stamp_clk(stp + 8 * 15)
+                    U.stamp_gt(stp + 8 * 16)
+                    st_f = Int32(0)
+                    if is_flush:
+                        st_f = Int32(1)
+                    U.stg_u16(stp + 8 * 18, Uint32(st_f))
 
     @cute.kernel
     def kernel_early(
@@ -1622,6 +1688,7 @@ class GdnReplayMtpUmmaRubin:
         norm_z_row: Int32,
         norm_w: Int64,
         norm_eps: Float32,
+        state: cute.Tensor,
     ):
         """One (key head, row) CTA, ``early_split`` builds (register split, 4 heads per CTA,
         T >= 5): the same steps as ``kernel``, with warps 0 / 1 reading the cursors themselves
@@ -4552,21 +4619,35 @@ class GdnReplayMtpUmmaRubin:
             # consumed that stage, so the stage is stored and reloaded early and this head's
             # epilogue overlaps the next head's state load.
             vv = self._d_build(hh, 32, ctx, flush=True)
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 20) + Int64(hh) * 8, ctx["stamp"])
             cute.arch.mbarrier_wait(self._mb(ctx, "f_mma_a", hh), 0)
             cute.arch.mbarrier_wait(self._mb(ctx, "rd0", hh), 0)
             U.fence_after_sync()
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 8) + Int64(hh) * 8, ctx["stamp"])
             self._rmw(hh, 0, ctx)
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 5) + Int64(hh) * 8, ctx["stamp"])
             cute.arch.mbarrier_wait(self._mb(ctx, "f_mma_b", hh), 0)
             cute.arch.mbarrier_wait(self._mb(ctx, "mma_done", hh), 0)
             U.fence_after_sync()
             self._rmw(hh, 1, ctx)
             self._epilogue(hh, 0, ctx, vv, False)
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 11) + Int64(hh) * 8, ctx["stamp"])
         else:
             vv = self._d_build(hh, 64 + (hh % 2) * 8, ctx, self.vsmem)
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 20) + Int64(hh) * 8, ctx["stamp"])
             cute.arch.mbarrier_wait(self._mb(ctx, "mma_done", hh), ctx.get("ph", 0))
             U.fence_after_sync()
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 8) + Int64(hh) * 8, ctx["stamp"])
             # vsmem: v from SMEM (vv None)
             self._epilogue(hh, (hh % 2) * 32, ctx, None if self.vsmem else vv, True)
+            if cutlass.const_expr(self.stamps and "stp" in ctx):
+                U.stamp_clk_if(ctx["stp"] + Int64(8 * 11) + Int64(hh) * 8, ctx["stamp"])
 
     # ------------------------------------------------------------------ compile
     @staticmethod
@@ -4593,6 +4674,8 @@ class GdnReplayMtpUmmaRubin:
         ring_rows: bool = False,
         fused_conv: bool = False,
         fused_norm: bool = False,
+        state_l2pf: int = 0,
+        stamps: bool = False,
     ):
         """Compile one specialisation for ``device``'s architecture (callers use ``_get_kernel``).
         ``h_io`` / ``hv_io``: head counts of the input / output tensors' token rows (see
@@ -4690,6 +4773,8 @@ class GdnReplayMtpUmmaRubin:
             ring_rows,
             fused_conv,
             fused_norm,
+            state_l2pf,
+            stamps,
         )
         opts = gdn_compile_options(device, cute.EnableTVMFFI(True))
         if persistent:
@@ -4721,6 +4806,27 @@ class GdnReplayMtpUmmaRubin:
 
 
 _KERNELS: dict = {}
+
+
+STAMPS: dict = {}
+
+
+def _stamps_addr(device) -> int:
+    """Diagnostics: the stamps buffer (SGLANG_GDN_UCACHE_STAMPS=1; 0 otherwise, never read)."""
+    if os.environ.get("SGLANG_GDN_UCACHE_STAMPS", "0") != "1":
+        return 0
+    buf = STAMPS.get(device.index)
+    if buf is None:
+        buf = STAMPS[device.index] = torch.zeros(16 * 1024 * _NSTAMP, dtype=torch.int64, device=device)
+    return buf.data_ptr()
+
+
+def _state_l2pf() -> int:
+    """SGLANG_GDN_UCACHE_STATE_L2PF=1 (every row) / 2 (flush rows only): the non-persistent builds
+    with more than one value head per CTA prefetch the later heads' states into L2 (see
+    ``state_l2pf``). Default 0 (off)."""
+    v = os.environ.get("SGLANG_GDN_UCACHE_STATE_L2PF", "0")
+    return int(v) if v in ("1", "2") else 0
 
 
 def _get_kernel(
@@ -4778,6 +4884,8 @@ def _get_kernel(
         bool(ring_rows),
         bool(fused_conv),
         bool(fused_norm),
+        _state_l2pf(),
+        os.environ.get("SGLANG_GDN_UCACHE_STAMPS", "0") == "1" and not fused_conv,
     )
     fn = _KERNELS.get(key)
     if fn is None:
@@ -4804,6 +4912,8 @@ def _get_kernel(
             bool(ring_rows),
             bool(fused_conv),
             bool(fused_norm),
+            key[-2],
+            key[-1],
         )
         _KERNELS[key] = fn
     return fn
@@ -5919,7 +6029,7 @@ def _launch(
             scale,
             flush_min,
             int(hv_base),
-            *(fused_conv["addrs"] if fused_conv is not None else (0, 0, 0, 0, 0)),
+            *(fused_conv["addrs"] if fused_conv is not None else (_stamps_addr(q.device), 0, 0, 0, 0)),
             fused_conv["x_row"] if fused_conv is not None else 0,
             *(fused_norm if fused_norm is not None else (0, 0, 0, 0.0)),
         )
