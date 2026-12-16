@@ -14,6 +14,11 @@ _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)),
 _OUT = ((17, 28, 32, Plan(12, 2, 8, 2)), (29, 32, 32, Plan(6, 4, 10, 1)), (33, 36, 48, Plan(6, 4, 10, 1)), (37, 40, 48, Plan(6, 4, 8, 2)),
         (41, 48, 48, Plan(6, 4, 10, 1)), (49, 64, 64, Plan(6, 4, 8, 2)), (65, 80, 80, Plan(6, 4, 4, 2)), (81, 96, 96, Plan(6, 4, 8, 2)),
         (97, 112, 112, Plan(6, 4, 8, 2)), (113, 128, 128, Plan(6, 4, 6, 2)), (129, 144, 144, Plan(6, 4, 6, 2)))
+# STEPJ1 SGLANG_Q38_MID_ROWS_OUT_80_STAGES=N (default 0 = table): ring depth N at 65-80 rows, same ks6 split and k order
+# (bitwise); the table's 4 stages sit 1-2 us/call above the 64- and 96-row plans in-server (stepj/README.md §3).
+_OUT80 = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_80_STAGES", "0") or 0)
+if _OUT80:
+    _OUT = tuple((lo, hi, mp, Plan(p.ks, p.kpb, _OUT80, p.l2, p.epi) if lo == 65 else p) for lo, hi, mp, p in _OUT)
 # SGLANG_Q38_MID_ROWS_OUT_KS8=1: 8-way split-K (160 CTAs) at 17-28 and 49-96 rows, -0.2..-0.4 us/call in the late
 # chain (dense/README.md D1b; split-K sum order changes, deterministic).
 if os.environ.get("SGLANG_Q38_MID_ROWS_OUT_KS8", "0") == "1":
