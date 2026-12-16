@@ -20,7 +20,9 @@ import triton.language as tl
 from sglang.srt.layers.attention.qsa.metadata import pending_ring_rows
 
 
-@triton.jit
+# HANG2: per-step counts are not specialized, so the variant set is fixed at capture on every rank (a new
+# value class of a DP rank's bs / padding no longer compiles a kernel mid-serving, on that rank only).
+@triton.jit(do_not_specialize=["bs", "num_tokens", "num_padding"])
 def _qsa_graph_layout_kernel(
     # Request-level inputs.
     seq_lens_ptr,  # [bs] base lengths
@@ -68,7 +70,7 @@ def _qsa_graph_layout_kernel(
         tl.store(row_req_pool_ptr + row, req.to(tl.int32))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["req_to_token_row_stride", "max_pages", "bs", "num_padding", "extend_len", "seq_offset"])
 def _qsa_graph_row_metadata_kernel(
     # Row layout buffers (filled by the layout kernel).
     row_seq_lens_ptr,
@@ -225,7 +227,7 @@ def launch_graph_metadata(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["row_stride", "bs", "num_padding"])
 def _qsa_draft_graph_metadata_kernel(
     buffers,
     seq_lens,

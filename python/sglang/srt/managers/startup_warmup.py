@@ -43,9 +43,11 @@ _SM103_DP_SAMPLING = {"temperature": 1.0, "top_k": 20, "top_p": 0.95}
 
 def _sm103_dp_attention() -> bool:
     from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.utils import is_sm103
+    from sglang.srt.utils import is_sm103, is_sm107
 
-    return is_sm103() and get_parallel().attn_dp_enabled
+    # HANG2: Rubin DEP servers skipped the warm-up, so each DP rank compiled the first-decode kernels at its own
+    # served step while the other ranks waited in collectives.
+    return (is_sm103() or is_sm107()) and get_parallel().attn_dp_enabled
 
 
 def run_decode_warmup(
