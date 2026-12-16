@@ -44,7 +44,6 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
-import os
 
 import torch
 from cutlass import const_expr
@@ -164,7 +163,15 @@ _STAGGER = 0
 #: Bit 5 (32) = coalesced q copy: softmax warp w copies rows w, w + 4, .. one 16-byte chunk a lane (was 32 copies a
 #: row's thread, 32 lines an instruction), then a 128-thread barrier before the rows are read. Bit 6 (64, with 16) =
 #: dense unit words (> 6 groups) of the group-bitmap scan extracted by the whole warp (one bit a lane).
-_PWS = 0
+#: QSAV3: SGLANG_Q38_QSAV_PWS=<n> sets `_PWS` for the server (default 0 = the served code). The validated stack is 60
+#: (A + B + C + B2, bitwise); bits 0 (stamps) and 64 (C2, a loss) are bench-only and refused here.
+_PWS = int(os.environ.get("SGLANG_Q38_QSAV_PWS", "0") or 0)
+assert not (_PWS & ~(2 | 4 | 8 | 16 | 32)), f"SGLANG_Q38_QSAV_PWS={_PWS}: only bits 2/4/8/16/32 (stack 60)"
+#: QSAV3 kb-mode table load (`_TAB_MODE` 2; compile key; 0 = as QSAB built it). 1 = clamped word index, no per-thread
+#: branch: the last chunk's guarded copy made NVVM re-read %tid.x / %ctaid.x inside the branch, after which ptxas wraps
+#: every UTCHMMA of the MMA warp in an ELECT / R2UR / BRA.U.ANY loop (394 vs 152 instructions a tile, +0.2 us/tile).
+#: 2 = addresses hoisted out of the copy loop, guarded copy kept.
+_TABLD = 0
 
 
 def _gemm_ts_z(op, acc_tmem, a_tmem, tCrA, tCrB, sB, zero):
@@ -409,6 +416,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.uscan = _USCAN
         self.stagger = _STAGGER
         self.pws = _PWS
+        self.tabld = _TABLD
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -1831,10 +1839,22 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
         # warp-uniform: a per-thread n_loc makes the MMA warp wrap every UTCHMMA in an R2UR waterfall loop (+0.25 us/tile)
         n_loc = cute.arch.make_warp_uniform(_ldg1(base))
-        for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
-            w = tidx + i * THREADS
-            if w < self.tab_words:
+        if const_expr(self.tabld == 1):
+            # QSAV3: no per-thread branch (threads past the table copy its last word again: same value)
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                w = cutlass.min(tidx + i * THREADS, self.tab_words - 1)
                 _sts1(s_tab + w * 4, _ldg1(base + 4 + cutlass.Int64(w) * 4))
+        elif const_expr(self.tabld == 2):
+            g0 = base + 4 + cutlass.Int64(tidx) * 4
+            s0 = s_tab + tidx * 4
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                if tidx + i * THREADS < self.tab_words:
+                    _sts1(s0 + i * THREADS * 4, _ldg1(g0 + i * THREADS * 4))
+        else:
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                w = tidx + i * THREADS
+                if w < self.tab_words:
+                    _sts1(s_tab + w * 4, _ldg1(base + 4 + cutlass.Int64(w) * 4))
         cute.arch.sync_threads()
         return n_loc
 
@@ -2472,6 +2492,7 @@ def fp8_sparse_gqa_verify_grouped(
         _USCAN,
         _STAGGER,
         _PWS,
+        _TABLD,
     )
     if merged > 0:
         part = torch.empty(
