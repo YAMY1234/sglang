@@ -35,6 +35,7 @@ _Q38C_QSA_PDL_FIX = os.environ.get("SGLANG_Q38C_QSA_PDL_FIX", "0") == "1"
 # PKERN7: on the prefill rows path, return the gate as a strided [T, H, D] view of q_gate instead of copying it
 # (fused_sigmoid_mul reads a 3-D strided gate; same values, so bitwise). Default off.
 _GATE_INPLACE = os.environ.get("SGLANG_Q38_QK_GATE_INPLACE", "0") == "1"
+_GATE_INPLACE_AB = bool(os.environ.get("SGLANG_PK3_AB_CTL", ""))  # same-server A/B: read per call
 
 
 @triton.jit
@@ -244,7 +245,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     rows_path = kv_write is None and _qk_rows.ENABLED and _qk_rows.applies(
         q_gate, k, positions, T, head_dim, rotary_dim, has_gate
     )
-    if rows_path and _GATE_INPLACE:
+    if rows_path and (os.environ.get("SGLANG_Q38_QK_GATE_INPLACE", "0") == "1" if _GATE_INPLACE_AB else _GATE_INPLACE):
         _qk_rows.launch(
             q_gate=q_gate, k=k, q_out=q_out, k_out=k_out, gate_out=q_out, q_weight=q_weight,
             k_weight=k_weight, cos_sin_cache=cos_sin_cache, positions=positions,

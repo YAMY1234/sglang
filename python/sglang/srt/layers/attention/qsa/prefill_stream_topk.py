@@ -114,7 +114,7 @@ _K19_FBSKIP = os.environ.get("SGLANG_QSA_K19_FBSKIP", "0").strip() == "1"
 # row; faster on 32K-row calls, slower on 16K-row ones). Same output at either cfg.
 _K19_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_QSA_K19_WIDE_MIN_ROWS", "0"))
 _K19_WIDE_CFG = (32, 4, 4)
-# Under the same-server A/B (layers/pk3_ab.py) the append, cfg, fbskip and wide keys are read per call.
+# Under the same-server A/B (layers/pk3_ab.py) the append, cfg, fbskip, wide and capacity-gate keys are read per call.
 _K19_AB = bool(os.environ.get("SGLANG_PK3_AB_CTL", ""))
 
 
@@ -3197,7 +3197,8 @@ def select_blocks(
         and debug_out is None
         and not skip_empty
         and query.dtype is torch.float8_e4m3fn
-        and capacity <= _K19_CAP_GATE
+        and capacity <= (int(os.environ.get("SGLANG_QSA_K19_MAX_CAPACITY", str(_K19_MAX_CAPACITY))) if _K19_AB
+                         else _K19_CAP_GATE)
     ):
         return k19_select_blocks(query, keys, request_starts, complete, capacity)
     selected = (
