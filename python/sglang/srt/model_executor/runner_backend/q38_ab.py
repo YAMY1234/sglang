@@ -48,6 +48,7 @@ _QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
 _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
 _HF = "sglang.srt.layers.q38_dp.hc_fold"
 _TF = f"{_MR}.hc_decode_tc_first"
+_GU = "sglang.kernels.ops.attention.linear.gdn_ucache_rubin.gdn_replay_mtp_umma_rubin"
 
 
 def _fold(v):
@@ -97,6 +98,13 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
+    # DEPSTACK4 composite levers (render keys of the vtqe hours): VT, QE, hpc1 window, OUT80
+    "SGLANG_Q35MF_BK_VEC_COPY": [("sglang.kernels.ops.memory.small_field_copy", "_VEC", _b())],
+    "SGLANG_Q38_LOGIT_TOPK_V2": [("sglang.kernels.ops.sampling.logits_topk", "_V2", _b())],
+    "SGLANG_Q38_DRAFT_ENTRY_CAT": [("sglang.srt.models.qwen4_exp_mtp", "_ENTRY_CAT", lambda v: "0" if v is None else v)],
+    "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
+    "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
+    "SGLANG_Q38_MID_ROWS_OUT_80_STAGES": [],  # _OUT table: _o80() below (pdrun/o80 mid_rows/__init__.py)
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -121,6 +129,12 @@ def _ks8(table):
     return tuple((lo, hi, mp, plan(8, 4, 9, 2) if (hi <= 28 or 49 <= lo <= 96) else p) for lo, hi, mp, p in table)
 
 
+def _o80(table, n):
+    """pdrun/o80 mid_rows' SGLANG_Q38_MID_ROWS_OUT_80_STAGES=n rewrite of _OUT (same expression as its import)."""
+    plan = type(table[0][3])
+    return tuple((lo, hi, mp, plan(p.ks, p.kpb, n, p.l2, p.epi) if lo == 65 else p) for lo, hi, mp, p in table)
+
+
 def _cta2(table):
     """sglang-d3f mid_rows' SGLANG_Q38_MID_ROWS_INPROJ_CTA2 rewrite of _INPROJ (same expression as its import)."""
     plan = type(table[-1][2])
@@ -141,6 +155,8 @@ def _set(key, value):
         sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
     if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
         sys.modules[_MR]._OUT = _ks8(_out0) if value == "1" else _out0
+    if key == "SGLANG_Q38_MID_ROWS_OUT_80_STAGES" and _MR in sys.modules:
+        sys.modules[_MR]._OUT = _o80(_out0, int(value)) if int(value or 0) else _out0
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
 
@@ -159,8 +175,11 @@ def prepare():
     rows = [_rows(a["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1] for a in _ARMS if "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS" in a]
     assert not rows or max(rows) <= _rows(_BOOT["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1], (
         "an arm's EPI_ROWS exceeds the boot value, which sized xsave")
-    if any("SGLANG_Q38_MID_ROWS_OUT_KS8" in a for a in _ARMS):
-        assert _BOOT["SGLANG_Q38_MID_ROWS_OUT_KS8"] != "1", "boot SGLANG_Q38_MID_ROWS_OUT_KS8 off (it rewrites _OUT)"
+    if any("SGLANG_Q38_MID_ROWS_OUT_KS8" in a or "SGLANG_Q38_MID_ROWS_OUT_80_STAGES" in a for a in _ARMS):
+        assert _BOOT.get("SGLANG_Q38_MID_ROWS_OUT_KS8") != "1" and not int(_BOOT.get("SGLANG_Q38_MID_ROWS_OUT_80_STAGES") or 0), (
+            "boot SGLANG_Q38_MID_ROWS_OUT_KS8 and _OUT_80_STAGES off (they rewrite _OUT)")
+        assert not (any("SGLANG_Q38_MID_ROWS_OUT_KS8" in a for a in _ARMS)
+                    and any("SGLANG_Q38_MID_ROWS_OUT_80_STAGES" in a for a in _ARMS)), "toggle one _OUT rewrite per run"
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401
 
         _out0 = sys.modules[_MR]._OUT
