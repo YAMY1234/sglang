@@ -233,6 +233,8 @@ def build_replay_fb_view(
         iteration_ids=forward_batch.iteration_ids,
         iteration_cols=forward_batch.iteration_cols,
         origin_out_cache_loc=getattr(forward_batch, "origin_out_cache_loc", None),
+        # FCAD reads the scheduler step on target-verify replay init (hybrid_linear_attn_backend._fold_cadence)
+        forward_iter=getattr(forward_batch, "forward_iter", None),
         out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),
         max_seq_len_override=forward_batch.max_seq_len_override,
         # The mamba-track registry slot (VIRTUAL ids) is the v2p translate SOURCE
