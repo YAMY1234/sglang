@@ -162,6 +162,7 @@ KEYS = {
     "SGLANG_Q38_PLE_MCTA": [],
     "SGLANG_Q38_PLE_MCTA_ROWS": [],
     "SGLANG_Q38_RACE_ARGMAX": [],
+    "SGLANG_Q38_TOP20_V2": [],
     "SGLANG_Q38_EMBED_REPL": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
