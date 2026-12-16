@@ -183,6 +183,97 @@ def _stg_f32(addr, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _stamp(addr, *, loc=None, ip=None):
+    """HCK: %globaltimer and %clock64 (u64 each) to [addr] (16-byte aligned)."""
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr)],
+        "{ .reg .u64 g, c; mov.u64 c, %clock64; mov.u64 g, %globaltimer; "
+        "st.global.v2.u64 [$1], {g, c}; mov.u32 $0, 0; }",
+        "=r,l",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _stamp_smid(addr, *, loc=None, ip=None):
+    """HCK: %smid (u64) to [addr]."""
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr)],
+        "{ .reg .u32 s; .reg .u64 d; mov.u32 s, %smid; cvt.u64.u32 d, s; st.global.v2.u64 [$1], {d, d}; mov.u32 $0, 0; }",
+        "=r,l",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _mbar_init_tx(addr, count, tx, *, loc=None, ip=None):
+    """HCK push: init a CTA mbarrier (`count` arrivals), make it visible cluster-wide, and arrive on it
+    expecting `tx` bytes (the phase completes when every byte has landed)."""
+    _asm(
+        T.i32(),
+        [cutlass.Int32(addr), cutlass.Int32(count), cutlass.Int32(tx)],
+        "{ mbarrier.init.shared::cta.b64 [$1], $2; fence.mbarrier_init.release.cluster; "
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], $3; mov.u32 $0, 0; }",
+        "=r,r,r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _mbar_wait0(addr, *, loc=None, ip=None):
+    """HCK push: wait for phase 0 of a CTA mbarrier (acquire, cluster scope: peers' bulk writes)."""
+    _asm(
+        T.i32(),
+        [cutlass.Int32(addr)],
+        "{ .reg .pred p; HCK_W: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], 0; "
+        "@!p bra HCK_W; mov.u32 $0, 0; }",
+        "=r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _fence_proxy_async_smem(*, loc=None, ip=None):
+    """HCK push: this thread's generic-proxy shared-memory writes before the bulk copy (async proxy) reads them."""
+    _asm(T.i32(), [], "{ fence.proxy.async.shared::cta; mov.u32 $0, 0; }", "=r", loc, ip, side_effects=True)
+
+
+@dsl_user_op
+def _bulk_s2c(dst, src, size, mbar, *, loc=None, ip=None):
+    """HCK push: one bulk copy of `size` bytes from this CTA's shared memory to a cluster peer's
+    (shared::cluster addresses `dst`, `mbar`), completing `size` bytes on the peer's mbarrier."""
+    _asm(
+        T.i32(),
+        [cutlass.Int32(dst), cutlass.Int32(src), cutlass.Int32(size), cutlass.Int32(mbar)],
+        "{ cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [$1], [$2], $3, [$4]; "
+        "mov.u32 $0, 0; }",
+        "=r,r,r,r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _lds_f32(saddr, *, loc=None, ip=None):
+    """HCK push: `ld.shared.f32` (volatile: stays behind the mbarrier wait)."""
+    return cutlass.Float32(
+        _asm(T.f32(), [cutlass.Int32(saddr)], "ld.volatile.shared.f32 $0, [$1];", "=f,r", loc, ip,
+             side_effects=True)
+    )
+
+
+@dsl_user_op
 def _sts_f32(saddr, v, *, loc=None, ip=None):
     _asm(
         T.i32(),
@@ -234,7 +325,17 @@ class HcDecodeTcFirstKernel:
     rows). Runtime: the row count (one grid-z M tile per `tm` rows) and the pointers.
     """
 
-    def __init__(self, bn, ks, hc, rank, n_cols, k, with_inject, epi_cols=16, tm=128, ss=None, inject_logit=False):
+    def __init__(self, bn, ks, hc, rank, n_cols, k, with_inject, epi_cols=16, tm=128, ss=None, inject_logit=False,
+                 stamp=False, push=False):
+        # HCK: per-phase %globaltimer / %clock64 stamps, 16 slots x 16 B a CTA at the `ss` pointer (plain form).
+        self.stamp = bool(stamp)
+        # HCK push (SGLANG_Q38_HC_TC_PUSH): the K-slice reduce as a push. Each CTA bulk-copies rows
+        # [j*R, (j+1)*R) (R = tm / KS) of its fp32 partial into CTA j's receive buffer (slot = its K
+        # rank); CTA j waits on one mbarrier for all KS slices and sums them from its own shared memory
+        # in K-rank order, the order the pull form uses: outputs bitwise the pull form's. Replaces the
+        # cluster barrier + remote loads + exit barrier with one early cluster sync and one late one.
+        self.push = bool(push)
+        assert not (self.push and ss is not None), "push: the plain form"
         self.inject_logit = inject_logit  # L49: write the injection as its logit z
         assert tm in (64, 128)
         self.tm = tm
@@ -285,6 +386,11 @@ class HcDecodeTcFirstKernel:
         # The fp32 partial, one padded row per accumulator row (conflict-free row stores).
         self.p_stride = self.bn + 1
         p_bytes = self.tm * self.p_stride * 4 + (1024 if self.ss is not None else 0)
+        if self.push:
+            # 16-byte rows (bulk copies; conflict-free 16-byte row stores) and a receive buffer as large.
+            assert self.tm % self.ks == 0
+            self.p_stride = self.bn + 4
+            p_bytes = 2 * self.tm * self.p_stride * 4 + 256
         self.num_ab_stage = max(2, min(self.k_tiles, (smem_capacity - 2048 - p_bytes) // ab_bytes))
         self.n_pre = min(self.num_ab_stage, self.k_tiles)
         self.a_smem_layout_staged = utils.sm100.make_smem_layout_a(
@@ -387,12 +493,19 @@ class HcDecodeTcFirstKernel:
         kr = bidx  # K slice == rank in the (KS, 1, 1) cluster
         nt = bidy  # column tile
         mt = bidz  # M tile of `tm` rows
+        st = cutlass.Int64(0)
+        if cutlass.const_expr(self.stamp):
+            st = ss_base + cutlass.Int64((bidz * self.n_tiles + bidy) * self.ks + bidx) * 256
+            if tidx == 32 * self.tma_warp_id:
+                _stamp(st)
+                _stamp_smid(st + 15 * 16)
 
         @cute.struct
         class SharedStorage:
             ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             tmem_dealloc_mbar: cutlass.Int64
+            recv_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
         smem = utils.SmemAllocator()
@@ -426,6 +539,13 @@ class HcDecodeTcFirstKernel:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+        rmb = cutlass.Int32(0)
+        if cutlass.const_expr(self.push):
+            rmb = cutlass.Int32(storage.recv_mbar.ptr.toint())
+            if tidx == 0:
+                _mbar_init_tx(rmb, 1, self.tm * self.p_stride * 4)
+            # Phase 1 of the cluster barrier: every peer's receive mbarrier is initialized.
+            cute.arch.cluster_arrive_relaxed()
 
         sA = smem.allocate_tensor(
             element_type=self.io_dtype,
@@ -442,8 +562,16 @@ class HcDecodeTcFirstKernel:
         sP = smem.allocate_tensor(
             element_type=self.acc_dtype,
             layout=cute.make_layout((self.tm, self.bn), stride=(self.p_stride, 1)),
-            byte_alignment=16,
+            byte_alignment=128 if self.push else 16,
         )
+        rcv = cutlass.Int32(0)
+        if cutlass.const_expr(self.push):
+            sRv = smem.allocate_tensor(
+                element_type=self.acc_dtype,
+                layout=cute.make_layout((self.tm * self.p_stride,)),
+                byte_alignment=128,
+            )
+            rcv = cutlass.Int32(sRv.iterator.toint())
         r_base = cutlass.Int32(0)
         if cutlass.const_expr(self.ss is not None):
             # This CTA's stream's rstd, one fp32 an activation row of the tile.
@@ -485,6 +613,9 @@ class HcDecodeTcFirstKernel:
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if warp_idx == self.tma_warp_id:
+            if cutlass.const_expr(self.stamp):
+                if tidx == 32 * self.tma_warp_id:
+                    _stamp(st + 1 * 16)
             tAgA_slice = tAgA[(None, mt, None, 0)]
             tBgB_slice = tBgB[(None, nt, None, 0)]
             ab_producer.reset()
@@ -501,7 +632,13 @@ class HcDecodeTcFirstKernel:
                     tma_bar_ptr=handle.barrier,
                 )
                 pre.append(handle)
+            if cutlass.const_expr(self.stamp):
+                if tidx == 32 * self.tma_warp_id:
+                    _stamp(st + 2 * 16)
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.stamp):
+                if tidx == 32 * self.tma_warp_id:
+                    _stamp(st + 3 * 16)
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = pre[kk]
                 cute.copy(
@@ -524,6 +661,9 @@ class HcDecodeTcFirstKernel:
                     tBsB[(None, handle.index)],
                     tma_bar_ptr=handle.barrier,
                 )
+            if cutlass.const_expr(self.stamp):
+                if tidx == 32 * self.tma_warp_id:
+                    _stamp(st + 4 * 16)
             ab_producer.tail()
 
         if warp_idx == self.mma_warp_id:
@@ -540,6 +680,9 @@ class HcDecodeTcFirstKernel:
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for k_tile in cutlass.range(0, self.k_tiles, 1, unroll=1):
                 handle = ab_consumer.wait_and_advance(peek)
+                if cutlass.const_expr(self.stamp):
+                    if (k_tile == 0) & (tidx == 32 * self.mma_warp_id):
+                        _stamp(st + 5 * 16)
                 num_kblocks = cute.size(tCrA, mode=[2])
                 for kb in cutlass.range(num_kblocks, unroll_full=True):
                     kcrd = (None, None, kb, handle.index)
@@ -550,6 +693,9 @@ class HcDecodeTcFirstKernel:
                 if handle.count + 1 < self.k_tiles:
                     peek = ab_consumer.try_wait()
             acc_pipeline.producer_commit(acc_producer_state)
+            if cutlass.const_expr(self.stamp):
+                if tidx == 32 * self.mma_warp_id:
+                    _stamp(st + 6 * 16)
             acc_producer_state.advance()
             acc_pipeline.producer_tail(acc_producer_state)
 
@@ -608,9 +754,14 @@ class HcDecodeTcFirstKernel:
                 if tidx < 128:
                     _sts_f32(r_base + tidx * 4, rv)
             acc_pipeline.consumer_wait(acc_consumer_state)
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 7 * 16)
             for sub in cutlass.range_constexpr(self.bn // self.epi_cols):
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                 cute.autovec_copy(tTR_rAcc, tTR_sP[(None, None, None, 0, sub)])
+            if cutlass.const_expr(self.push):
+                _fence_proxy_async_smem()
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()
@@ -619,70 +770,144 @@ class HcDecodeTcFirstKernel:
                 barrier_id=self.epilog_sync_bar_id,
                 number_of_threads=32 * len(self.epilogue_warp_id),
             )
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 8 * 16)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 
-        # Release / acquire at cluster scope, every thread of every CTA: after it, each
-        # CTA reads all `KS` partials of its column tile out of its peers' shared memory.
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
+        if cutlass.const_expr(self.push):
+            self._push_reduce(tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, cutlass.Int32(sP.iterator.toint()), st)
+        else:
+            # Release / acquire at cluster scope, every thread of every CTA: after it, each
+            # CTA reads all `KS` partials of its column tile out of its peers' shared memory.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 9 * 16)
 
-        # This CTA's share of the tile's `rows * BN` outputs (`rows` of this M tile),
-        # all 6 warps. Every load is issued before any sum (predicated on the thread's share,
-        # indices clamped in bounds, so no branch separates them); the `KS` partials are summed
-        # in slice order (deterministic).
-        row0 = mt * self.tm
-        total = cutlass.min(m - row0, self.tm) * self.bn
-        per = (total + self.ks - 1) // self.ks
-        base = kr * per
-        nthr = self.threads_per_cta
-        vals = cute.make_rmem_tensor((self.red_iters * self.ks,), self.acc_dtype)
-        p_base = cutlass.Int32(sP.iterator.toint())
-        peers = [_mapa(p_base, j) for j in range(self.ks)]
-        if cutlass.const_expr(self.ss is not None):
-            # Stream s's rstd sits in the shared memory of its first K slice.
-            rs = cute.make_rmem_tensor((self.red_iters * self.hc,), self.acc_dtype)
-            rpeers = [_mapa(r_base, s * (self.ks // self.hc)) for s in range(self.hc)]
-        for it in cutlass.range_constexpr(self.red_iters):
-            fs = cutlass.min(base + tidx + it * nthr, total - 1)
-            row = fs // self.bn
-            col = fs - row * self.bn
-            off = (row * self.p_stride + col) * 4
-            # Only the loads of a step this thread sums (the sum's own condition): every load is
-            # consumed before the exit barrier, so none is in flight when the peers exit.
-            live = cutlass.Int32(0)
-            if tidx + it * nthr < per and base + tidx + it * nthr < total:
-                live = cutlass.Int32(1)
-            for j in cutlass.range_constexpr(self.ks):
-                vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
+            # This CTA's share of the tile's `rows * BN` outputs (`rows` of this M tile),
+            # all 6 warps. Every load is issued before any sum (predicated on the thread's share,
+            # indices clamped in bounds, so no branch separates them); the `KS` partials are summed
+            # in slice order (deterministic).
+            row0 = mt * self.tm
+            total = cutlass.min(m - row0, self.tm) * self.bn
+            per = (total + self.ks - 1) // self.ks
+            base = kr * per
+            nthr = self.threads_per_cta
+            vals = cute.make_rmem_tensor((self.red_iters * self.ks,), self.acc_dtype)
+            p_base = cutlass.Int32(sP.iterator.toint())
+            peers = [_mapa(p_base, j) for j in range(self.ks)]
             if cutlass.const_expr(self.ss is not None):
-                for s in cutlass.range_constexpr(self.hc):
-                    rs[it * self.hc + s] = _ld_dsmem_f32_if(rpeers[s] + row * 4, live)
-        inv_hc = cutlass.Float32(1.0 / self.hc)
-        for it in cutlass.range_constexpr(self.red_iters):
-            local = tidx + it * nthr
-            f = base + local
-            if local < per and f < total:
-                row = f // self.bn
-                col = f - row * self.bn
-                n = nt * self.bn + col
-                acc = vals[it * self.ks]
-                if cutlass.const_expr(self.ss is None):
-                    for j in cutlass.range_constexpr(1, self.ks):
-                        acc = acc + vals[it * self.ks + j]
-                else:
-                    # A stream's slices in slice order, times the stream's rstd, the streams
-                    # in order (fp32, explicit rounding: no contraction).
-                    qs: cutlass.Constexpr = self.ks // self.hc
+                # Stream s's rstd sits in the shared memory of its first K slice.
+                rs = cute.make_rmem_tensor((self.red_iters * self.hc,), self.acc_dtype)
+                rpeers = [_mapa(r_base, s * (self.ks // self.hc)) for s in range(self.hc)]
+            for it in cutlass.range_constexpr(self.red_iters):
+                fs = cutlass.min(base + tidx + it * nthr, total - 1)
+                row = fs // self.bn
+                col = fs - row * self.bn
+                off = (row * self.p_stride + col) * 4
+                # Only the loads of a step this thread sums (the sum's own condition): every load is
+                # consumed before the exit barrier, so none is in flight when the peers exit.
+                live = cutlass.Int32(0)
+                if tidx + it * nthr < per and base + tidx + it * nthr < total:
+                    live = cutlass.Int32(1)
+                for j in cutlass.range_constexpr(self.ks):
+                    vals[it * self.ks + j] = _ld_dsmem_f32_if(peers[j] + off, live)
+                if cutlass.const_expr(self.ss is not None):
                     for s in cutlass.range_constexpr(self.hc):
-                        part = vals[it * self.ks + s * qs]
-                        for j in cutlass.range_constexpr(1, qs):
-                            part = _add_rn(part, vals[it * self.ks + s * qs + j])
-                        term = _mul_rn(part, rs[it * self.hc + s])
-                        if cutlass.const_expr(s == 0):
-                            acc = term
-                        else:
-                            acc = _add_rn(acc, term)
+                        rs[it * self.hc + s] = _ld_dsmem_f32_if(rpeers[s] + row * 4, live)
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 10 * 16)
+            inv_hc = cutlass.Float32(1.0 / self.hc)
+            for it in cutlass.range_constexpr(self.red_iters):
+                local = tidx + it * nthr
+                f = base + local
+                if local < per and f < total:
+                    row = f // self.bn
+                    col = f - row * self.bn
+                    n = nt * self.bn + col
+                    acc = vals[it * self.ks]
+                    if cutlass.const_expr(self.ss is None):
+                        for j in cutlass.range_constexpr(1, self.ks):
+                            acc = acc + vals[it * self.ks + j]
+                    else:
+                        # A stream's slices in slice order, times the stream's rstd, the streams
+                        # in order (fp32, explicit rounding: no contraction).
+                        qs: cutlass.Constexpr = self.ks // self.hc
+                        for s in cutlass.range_constexpr(self.hc):
+                            part = vals[it * self.ks + s * qs]
+                            for j in cutlass.range_constexpr(1, qs):
+                                part = _add_rn(part, vals[it * self.ks + s * qs + j])
+                            term = _mul_rn(part, rs[it * self.hc + s])
+                            if cutlass.const_expr(s == 0):
+                                acc = term
+                            else:
+                                acc = _add_rn(acc, term)
+                    z = acc * inv_hc
+                    sg = cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-z))
+                    if n < self.rank:
+                        mLow[(row0 + row, n)] = (z * sg).to(self.io_dtype)
+                    if cutlass.const_expr(self.with_inject):
+                        if n >= self.rank and n < self.rank + self.hc:
+                            if cutlass.const_expr(self.inject_logit):
+                                mInj[(row0 + row, n - self.rank)] = z.to(self.io_dtype)
+                            else:
+                                mInj[(row0 + row, n - self.rank)] = (cutlass.Float32(2.0) * sg).to(
+                                    self.io_dtype
+                                )
+
+            # No CTA may exit (releasing its shared memory) while a peer still reads it. A relaxed
+            # arrive suffices because a thread arrives only after summing every load it issued; a
+            # load issued but never summed would still be in flight here, and a peer could exit under
+            # it (CUDBG_EXCEPTION_CLUSTER_BLOCK_NOT_PRESENT).
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 11 * 16)
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
+            if cutlass.const_expr(self.stamp):
+                if tidx == 0:
+                    _stamp(st + 12 * 16)
+
+    @cute.jit
+    def _push_reduce(self, tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, pb, st):
+        R: cutlass.Constexpr = self.tm // self.ks
+        row_b: cutlass.Constexpr = self.p_stride * 4
+        chunk: cutlass.Constexpr = R * self.p_stride * 4
+        # Every thread: peers' receive mbarriers are initialized (phase 1 completes long before this).
+        cute.arch.cluster_wait()
+        if cutlass.const_expr(self.stamp):
+            if tidx == 0:
+                _stamp(st + 9 * 16)
+        if tidx == 0:
+            # The epilogue warps fenced their partial stores (async proxy) before their named barrier.
+            for j in cutlass.range_constexpr(self.ks):
+                _bulk_s2c(_mapa(rcv + kr * chunk, j), pb + j * chunk, chunk, _mapa(rmb, j))
+        _mbar_wait0(rmb)
+        # Phase 2 arrive: every slice this CTA receives has landed. The wait at exit then also covers the
+        # bulk copies that read this CTA's partial (each lands in a peer that arrived after it).
+        cute.arch.cluster_arrive_relaxed()
+        if cutlass.const_expr(self.stamp):
+            if tidx == 0:
+                _stamp(st + 10 * 16)
+        row0 = mt * self.tm
+        inv_hc = cutlass.Float32(1.0 / self.hc)
+        per: cutlass.Constexpr = R * self.bn
+        for it in cutlass.range_constexpr((per + self.threads_per_cta - 1) // self.threads_per_cta):
+            f = tidx + it * self.threads_per_cta
+            rr = f // self.bn
+            col = f - rr * self.bn
+            row = kr * R + rr
+            if f < per and row0 + row < m:
+                n = nt * self.bn + col
+                off = rcv + rr * row_b + col * 4
+                vals = [_lds_f32(off + j * chunk) for j in range(self.ks)]
+                acc = vals[0]
+                for j in cutlass.range_constexpr(1, self.ks):
+                    acc = acc + vals[j]
                 z = acc * inv_hc
                 sg = cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-z))
                 if n < self.rank:
@@ -695,14 +920,13 @@ class HcDecodeTcFirstKernel:
                             mInj[(row0 + row, n - self.rank)] = (cutlass.Float32(2.0) * sg).to(
                                 self.io_dtype
                             )
-
-        # No CTA may exit (releasing its shared memory) while a peer still reads it. A relaxed
-        # arrive suffices because a thread arrives only after summing every load it issued; a
-        # load issued but never summed would still be in flight here, and a peer could exit under
-        # it (CUDBG_EXCEPTION_CLUSTER_BLOCK_NOT_PRESENT).
-        cute.arch.cluster_arrive_relaxed()
+        if cutlass.const_expr(self.stamp):
+            if tidx == 0:
+                _stamp(st + 11 * 16)
         cute.arch.cluster_wait()
-
+        if cutlass.const_expr(self.stamp):
+            if tidx == 0:
+                _stamp(st + 12 * 16)
 
 class HcDecodeTcFirstRowsNKernel:
     """`HcDecodeTcFirstKernel` with the operand roles swapped ("rows on N").

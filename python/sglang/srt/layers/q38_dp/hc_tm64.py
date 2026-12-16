@@ -34,19 +34,26 @@ def takes_x2(rows: int) -> bool:
     return ENABLED_X2 and LO_X2 <= rows <= HI_X2
 
 
-def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None):
+# HCK (SGLANG_Q38_HC_TC_PUSH=1): TC first's K-slice reduce as a push (bulk copies into each K rank's
+# receive buffer + one mbarrier) instead of cluster barrier + remote loads. Same sums in the same order:
+# bitwise the default. Acts wherever this module's TC first runs (TM64 5..64 rows, TM64X2 65..128).
+PUSH = os.environ.get("SGLANG_Q38_HC_TC_PUSH", "0") == "1"
+
+
+def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False):
     bn, ks = tile or _tc._TILE64
-    key = (bn, ks, hc, rank, n_cols, k, inject_logit)
+    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, PUSH)
     fn = _COMPILED.get(key)
     if fn is None:
-        kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=64, inject_logit=inject_logit)
+        kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=64, inject_logit=inject_logit,
+                                         stamp=stamp, push=PUSH)
         gmem = cute.AddressSpace.gmem
         cptrs = [
             make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
             make_ptr(cutlass.BFloat16, ptrs[1], gmem, assumed_align=16),
             from_dlpack(ptrs[2], assumed_align=16).mark_layout_dynamic(leading_dim=1),
             make_ptr(cutlass.BFloat16, ptrs[3], gmem, assumed_align=2),
-            make_ptr(cutlass.Float32, ptrs[1], gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, ptrs[4] if len(ptrs) > 4 else ptrs[1], gmem, assumed_align=16),
             make_ptr(cutlass.Float32, ptrs[1], gmem, assumed_align=16),
         ]
         fn = cute.compile(kern, _tc.MAX_ROWS, *cptrs,
@@ -56,20 +63,26 @@ def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None):
     return fn
 
 
-def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False):
+def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_tc_first's contract on the 64-row tile: normed [T, K] bf16 (5 <= T <= 64), w_cat [rank + hc, K]."""
     rows, k = normed.shape
     low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     first = w_cat.t()
     ptrs = (normed.data_ptr(), first.data_ptr(), low, inject.data_ptr())
-    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _tc._TILE64X2 if x2 else None)(rows, *ptrs, ptrs[1], ptrs[1])
+    if stamp is not None:  # HCK: stamp buffer on the (unused in the plain form) `ss` pointer
+        sp = stamp.data_ptr()
+        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, (*ptrs, sp), _tc._TILE64X2 if x2 else None,
+                  True)(rows, *ptrs, sp, ptrs[1])
+    else:
+        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _tc._TILE64X2 if x2 else None)(rows, *ptrs, ptrs[1], ptrs[1])
     if rows not in _logged:
         _logged.add(rows)
         __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(f"L42_HC_TM64{'X2' if x2 else ''}_ENGAGED rows={rows}")  # L69: logger adds the DP rank tag the per-rank gate counts
     return low, inject
 
 
-def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False):
+def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
-    return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, release_early=release_early, tm=64)
+    kw = {} if stamp is None else {"stamp": stamp}  # HCK bench only (the stamped up/mean kernel lives in hck/files)
+    return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, release_early=release_early, tm=64, **kw)
