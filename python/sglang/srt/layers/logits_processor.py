@@ -133,6 +133,9 @@ _VERIFY_BF16_TOPK = os.environ.get("SGLANG_Q38_VERIFY_BF16_TOPK", "0") == "1"
 # it before the forward and gets the full FP32 logits from the same sharded GEMM (vhs_full_logits); eager steps keep
 # the full head.
 _VERIFY_HEAD_SHARD = os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD", "0") == "1"
+# verify rows per rank above which the verify keeps the full head (0: no cap); the shard's gain shrinks as the head
+# turns FLOP-bound (about 200 rows on VR200)
+_VERIFY_HEAD_SHARD_MAX_ROWS = int(os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD_MAX_ROWS", "0"))
 
 
 def _get_head_shard_peer(dim: int, vocab: int):
@@ -898,6 +901,7 @@ class LogitsProcessor(nn.Module):
             and _VERIFY_HEAD_SHARD
             and self.head_shard_peer is not None
             and get_is_capture_mode()
+            and (not _VERIFY_HEAD_SHARD_MAX_ROWS or pruned_states.shape[0] <= _VERIFY_HEAD_SHARD_MAX_ROWS)
         ):
             k = _HEAD_SHARD_K
         else:
