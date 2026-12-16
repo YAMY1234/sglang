@@ -776,6 +776,17 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
     return out
 
 
+def _ple_ids_gather():
+    """F3b (SGLANG_Q38_DP_LAMPORT_IDS with SGLANG_Q38_DP_LAMPORT): the n-gram id all-gather on the
+    Lamport workspace (ids are table rows: 0 <= id < 2**60)."""
+    if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":
+        from sglang.srt.layers.q38_dp import lamport
+
+        if lamport.IDS:
+            return lamport.ids_gather()
+    return nullcontext()
+
+
 def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
@@ -1002,9 +1013,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             )
 
         global_ngram_ids = ngram_ids.new_empty((global_tokens, *ngram_ids.shape[1:]))
-        dp_gather_replicate(
-            global_ngram_ids, padded_ngram_ids.contiguous(), forward_batch
-        )
+        with _ple_ids_gather():
+            dp_gather_replicate(
+                global_ngram_ids, padded_ngram_ids.contiguous(), forward_batch
+            )
         return global_ngram_ids, semantic_tokens
 
     def _finish_embedding_lookup(

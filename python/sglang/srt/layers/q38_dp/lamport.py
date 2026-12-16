@@ -9,6 +9,7 @@ call outside graph capture (collective: every rank makes that call). Host-index 
 `wrap_forward(cls)` brackets the model forward in one `LamportSteps` region (captured with the graph); with
 SGLANG_Q38_DP_LAMPORT_STEP=0 the device-counter form (no region; ~2-3 us/call slower at W=8 in the microbench).
 """
+import contextlib
 import logging
 import os
 
@@ -23,6 +24,9 @@ _FIN = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"
 #: Stage only on MAX_LEN batches whose MoE rows are world x this rank's padded rows (the exit's RS is then the
 #: patched one), and form the placeholder before any all-reduce / reduce_scatterv reads it.
 _FIN_GUARD = os.environ.get("SGLANG_Q38_DP_RS_FINALIZE_GUARD", "1") == "1"
+#: F3b: the PLE n-gram id all-gather (int64, `ids_gather()`) over the same workspace, as 15-bit chunks.
+IDS = os.environ.get("SGLANG_Q38_DP_LAMPORT_IDS", "0") == "1"
+_STATE["ids"] = False
 _STEPS = None
 if os.environ.get("SGLANG_Q38_DP_LAMPORT_STEP", "1") == "1":
     from sglang.srt.layers.q38_dp import lamport_round_trip as _rt
@@ -73,6 +77,38 @@ def _eligible(group, rows, t):
     )
 
 
+@contextlib.contextmanager
+def ids_gather():
+    """The all-gathers inside carry int64 ids with 0 <= id < 2**60 (the PLE n-gram lookup ids)."""
+    _STATE["ids"] = True
+    try:
+        yield
+    finally:
+        _STATE["ids"] = False
+
+
+def _gather_ids(group, output, input):
+    """F3b: an id all-gather on the Lamport workspace; False keeps NCCL. Every rank of an
+    all_gather_into_tensor has the same shapes, so every rank answers the same."""
+    import torch.distributed as dist
+
+    trip = _STATE["trip"]
+    if trip is None or input.dtype is not torch.int64 or input.dim() != 2 or not output.is_contiguous():
+        return False
+    rows, n = input.shape[0], 4 * input.shape[1]
+    if not (group.world_size == dist.get_world_size() and group.rank_in_group == dist.get_rank()
+            and 1 <= rows <= trip.max_rows and (rows * n) % 8 == 0 and rows * n <= trip.max_rows * trip.hidden
+            and output.shape[0] == rows * group.world_size):
+        return False
+    x = input if input.is_contiguous() and input.data_ptr() % 16 == 0 else input.clone()
+    out = output if output.data_ptr() % 16 == 0 else torch.empty_like(output)
+    trip.gather_ids(x, out)
+    if out is not output:
+        output.copy_(out)
+    _once(("ids", rows), f"F3B_IDS_GATHER_ENGAGED rows={rows} k={input.shape[1]}")
+    return True
+
+
 def install():
     from sglang.srt.distributed.parallel_state import GroupCoordinator
 
@@ -84,6 +120,8 @@ def install():
     def _all_gather_into_tensor(self, output, input):
         flush()
         materialize()
+        if IDS and _STATE["ids"] and _gather_ids(self, output, input):
+            return
         if _eligible(self, input.shape[0] if input.dim() == 2 else 0, input) and output.is_contiguous():
             trip = _trip(self)
             if trip is not None and input.shape[0] <= trip.max_rows:
