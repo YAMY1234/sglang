@@ -114,6 +114,25 @@ def _asm(ret, args, text, cons, loc, ip, side=False):
     )
 
 
+# Phase stamps (diagnosis only): a nonzero device address set before the first compile makes
+# each CTA write 8 x 16 B of (%globaltimer, %clock64) at addr + 128 * (tile * KS + rank).
+STAMP_ADDR = 0
+
+
+@dsl_user_op
+def _stamp(addr, *, loc=None, ip=None):
+    _asm(T.i32(), [cutlass.Int64(addr)],
+         "{ .reg .u64 g, c; mov.u64 c, %clock64; mov.u64 g, %globaltimer; "
+         "st.global.v2.u64 [$1], {g, c}; mov.u32 $0, 0; }", "=r,l", loc, ip, side=True)
+
+
+@dsl_user_op
+def _stamp_smid(addr, *, loc=None, ip=None):
+    _asm(T.i32(), [cutlass.Int64(addr)],
+         "{ .reg .u32 s; .reg .u64 d; mov.u32 s, %smid; cvt.u64.u32 d, s; "
+         "st.global.v2.u64 [$1], {d, d}; mov.u32 $0, 0; }", "=r,l", loc, ip, side=True)
+
+
 def _unpack(res, n, ty, loc, ip):
     mlir_ty = T.i32() if ty is cutlass.Int32 else T.f32()
     return [ty(llvm.extractvalue(mlir_ty, res, [i], loc=loc, ip=ip)) for i in range(n)]
@@ -696,6 +715,7 @@ class _MidMm:
             self.conv_items = -(-((mpad // ct) * (BM // 8)) // 256)
         epi_cols = min(plan.epi, mpad)
         assert mpad % 16 == 0 and 16 <= mpad <= 256 and mpad % epi_cols == 0
+        self.stamp_addr = int(STAMP_ADDR)
         self.n, self.k, self.plan, self.mpad, self.fp8, self.w_mode, self.pdl = (
             n,
             k,
@@ -908,6 +928,9 @@ class _MidMm:
         bidx, bidy, _ = cute.arch.block_idx()
         kr = bidx  # K slice == rank in the (KS, 1, 1) cluster
         nt = bidy  # weight-row tile
+        st0 = cutlass.Int64(0)
+        if const_expr(self.stamp_addr != 0):
+            st0 = cutlass.Int64(self.stamp_addr) + cutlass.Int64(bidy * self.ks + bidx) * 128
         ks: cutlass.Constexpr = self.ks
         mpad: cutlass.Constexpr = self.mpad
         n0 = nt * BM
@@ -1043,6 +1066,10 @@ class _MidMm:
         if warp_idx == self.tma_warp_id:
             tAgA_slice = tAgA[(None, nt, None, 0)]
             tBgB_slice = tBgB[(None, 0, None, 0)]
+            if const_expr(self.stamp_addr != 0):
+                with cute.arch.elect_one():
+                    _stamp(st0)
+                    _stamp_smid(st0 + 96)
             ab_producer.reset()
             # The weight does not depend on the previous kernel: the ring's stages of it
             # stream before the grid-dependency wait, the activation rows after it.
@@ -1064,6 +1091,9 @@ class _MidMm:
                     cute.prefetch(tma_atom_a, tAgA_slice[(None, k0 + kk)])
             if const_expr(self.pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(self.stamp_addr != 0):
+                with cute.arch.elect_one():
+                    _stamp(st0 + 16)
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = pre[kk]
                 cute.copy(
@@ -1105,6 +1135,13 @@ class _MidMm:
             num_kblocks = cute.size(tCrA, mode=[2])
             for k_tile in cutlass.range(0, self.k_tiles, 1, unroll=1):
                 handle = ab_consumer.wait_and_advance(peek)
+                if const_expr(self.stamp_addr != 0):
+                    if k_tile == 0:
+                        with cute.arch.elect_one():
+                            _stamp(st0 + 32)
+                    if k_tile == self.k_tiles - 1:
+                        with cute.arch.elect_one():
+                            _stamp(st0 + 48)
                 for kb in cutlass.range_constexpr(num_kblocks):
                     if const_expr(kb == 0):
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
@@ -1242,6 +1279,9 @@ class _MidMm:
                 if tidx == 0:
                     _mbar_expect_tx(red_bar, n_own * (ks - 1) * 512)
             acc_pipeline.consumer_wait(acc_consumer_state)
+            if const_expr(self.stamp_addr != 0):
+                if tidx == 0:
+                    _stamp(st0 + 64)
             if const_expr(ks > 1 and self.alias_mbox):
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
@@ -1376,6 +1416,9 @@ class _MidMm:
                         w4[2],
                         w4[3],
                     )
+            if const_expr(self.stamp_addr != 0):
+                if tidx == 0:
+                    _stamp(st0 + 80)
         else:
             # The owner sums its units' KS partials (its own and the peers', which arrive on
             # the mailbox barrier) in rank order and stores them: an item is one unit's weight
