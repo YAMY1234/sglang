@@ -3,17 +3,17 @@ selector verify: DFlashSparseVerify's support and accept vs accept_sampling."""
 
 import sys
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.verify_rows import VerifyRows
-from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -166,15 +166,8 @@ def _dense_selector_accept(
     return accept_len.to(torch.int32), bonus.to(torch.int64)
 
 
-def _topk_lowest_id_ties(scores, k):
-    """Exact top-k keeping the lowest ids among ties at the k-th place, the sparse
-    support's rule; FlashInfer's radix select may keep other tied ids."""
-    vals, ids = torch.sort(scores, dim=-1, descending=True, stable=True)
-    return vals[:, :k], ids[:, :k]
-
-
 def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
-    stats = dict(all_accepted=0, rejected=0)
+    stats = dict(all_accepted=0, rejected=0, kth_ties=0)
     for t in range(trials):
         raw, cands, q_ids, q_rows, sampling_info, draft_input = _make_case(
             bs=bs, top_ks=top_ks, temperature=temperature, seed=seed + t, **case_kw
@@ -185,24 +178,29 @@ def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
         for other in supports[1:]:
             for a, b in zip(supports[0], other):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
-        sup_vals, _ = supports[0]
+        sup_vals, sup_ids = supports[0]
         full = _dense_full_logits(raw, world)
         k = draft_input.max_top_k
-        # The merged support is the top-k of the full softcapped rows, sorted desc.
-        torch.testing.assert_close(
-            sup_vals[:, :k], torch.topk(full, k, dim=-1).values, rtol=0, atol=0
-        )
+        # The merged support is the dense verify's top-k of the full softcapped
+        # rows, ids and order included: ties at the k-th place keep the lowest ids.
+        dense_vals, dense_ids = radix_topk(full, k, lowest_id_ties=True)
+        torch.testing.assert_close(sup_vals[:, :k], dense_vals, rtol=0, atol=0)
+        assert torch.equal(sup_ids[:, :k].long(), dense_ids)
+        # Its first id is the simulated acceptance's target argmax.
+        assert torch.equal(sup_ids[:, 0].long(), sampling_argmax(full))
+        # Rows where a tie straddles the k-th place: some tied ids are cut.
+        kth = full.gather(1, dense_ids[:, k - 1 :])
+        stats["kth_ties"] += int((full >= kth).sum(dim=1).gt(k).sum())
 
         torch.cuda.manual_seed(1000 + t)
-        with mock.patch.object(dflash_utils, "radix_topk", _topk_lowest_id_ties):
-            dense = _dense_selector_accept(
-                candidates=cands,
-                full=full,
-                q_ids=q_ids,
-                q_rows=q_rows,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-            )
+        dense = _dense_selector_accept(
+            candidates=cands,
+            full=full,
+            q_ids=q_ids,
+            q_rows=q_rows,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+        )
         dense_probe = torch.rand(4, device="cuda")
         torch.cuda.manual_seed(1000 + t)
         sparse_verify = _sparse_verify(world)
@@ -240,6 +238,8 @@ def test_top_k_64_matches_the_dense_verify(world, bs, temperature):
         seed=17 * world + 101 * bs,
     )
     assert stats["rejected"] > 0
+    # bf16-rounded logits: some rows tie at the k-th place.
+    assert stats["kth_ties"] > 0
 
 
 def test_long_accepts_sample_the_bonus_from_the_last_row():

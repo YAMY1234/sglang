@@ -1298,8 +1298,11 @@ def build_speculative_verify_target_probs(
         # Sparse exact path for joint top-k/top-p filtering, then scatter to dense.
         if 0 < max_top_k < vocab_size:
             # A positive temperature keeps the order of the logits, so select on
-            # the raw logits and scale only the selected values.
-            topk_logits, topk_indices = radix_topk(next_token_logits, max_top_k)
+            # the raw logits and scale only the selected values. Lowest-id ties:
+            # DFlashSparseVerify's merge keeps the same support.
+            topk_logits, topk_indices = radix_topk(
+                next_token_logits, max_top_k, lowest_id_ties=True
+            )
             topk_logits = topk_logits / expanded_temperature
             if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
                 ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[

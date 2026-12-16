@@ -33,9 +33,11 @@ from sglang.kernels.ops.sampling.topk import radix_topk
 
 
 def shard_topk_width(max_top_k: int) -> int:
-    """Per-shard top-k width. The 16 extra slots keep logits tied with the k-th one,
-    common with bf16 logits; the merge keeps the lowest ids among ties, a valid
-    exactly-k truncation whose tied ids may differ from torch.topk's."""
+    """Per-shard top-k width. Each shard keeps its lowest ids among raw ties and the
+    merge keeps the lowest ids among softcapped ties, as the dense verify's
+    ``radix_topk(lowest_id_ties=True)`` does; the extra slots hold logits that the
+    softcap rounds onto the k-th value (exact while no shard has more than
+    ``W - max_top_k`` of them)."""
     return triton.next_power_of_2(max_top_k + 16)
 
 
@@ -244,7 +246,7 @@ def pack_shard_topk(
     assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
     rows = logits_shard.shape[0]
     w = shard_topk_width(max_top_k)
-    vals, ids = radix_topk(logits_shard, w, sorted=False)
+    vals, ids = radix_topk(logits_shard, w, sorted=False, lowest_id_ties=True)
     out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
     _pack_shard_topk_kernel[(rows,)](
         vals,

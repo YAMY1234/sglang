@@ -28,5 +28,23 @@ def test_radix_topk_matches_torch(device, dtype, k, strided):
     assert torch.all(ids.sort(-1).values.diff(dim=-1) > 0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [8, 768])
+@pytest.mark.parametrize("width", [50512, 202048])
+@pytest.mark.parametrize("k", [64, 128])
+def test_radix_topk_lowest_id_ties(rows, width, k):
+    g = torch.Generator(device="cuda").manual_seed(rows + width + k)
+    # bf16-rounded scores tie at the k-th place in most rows.
+    scores = torch.randn((rows, width), generator=g, device="cuda") * 3
+    scores = scores.bfloat16().float()
+    values, ids = radix_topk(scores, k, lowest_id_ties=True)
+    # A stable descending sort orders ties by ascending id.
+    ref_values, ref_ids = torch.sort(scores, dim=-1, descending=True, stable=True)
+    torch.testing.assert_close(values, ref_values[:, :k], rtol=0, atol=0)
+    assert torch.equal(ids, ref_ids[:, :k])
+    kth = ref_values[:, k - 1 : k]
+    assert (scores >= kth).sum(dim=1).gt(k).any()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

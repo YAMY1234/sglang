@@ -3771,8 +3771,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_top_k=draft_input.max_top_k,
             )
             if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
-                target_predict = target_lp.deferred_argmax(logits).view(
-                    bs, int(self.block_size)
+                # The support is sorted (value desc, id asc): its first id is the
+                # argmax of the softcapped row with the lowest id among ties.
+                target_predict = (
+                    sparse_support[1][:, 0].view(bs, int(self.block_size)).long()
                 )
         accept = self._accept_block(
             candidates=draft_tokens,
