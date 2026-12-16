@@ -46,13 +46,27 @@ UP_BH16_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_UP_BH16_MIN_ROWS", "0"))
 X2_BN32_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_TC_X2_BN32_MIN_ROWS", "0"))
 
 
-def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False):
+# HCF (SGLANG_Q38_HC_MIDW=1, default off): at 129..256 rows (two 128-row M tiles on the 48x8 plan) TC first as
+# mid_rows' push form of the same plan and the up/mean as mid_rows' 8-warp `wide` epilogue (block_h 32, tm 128).
+# Same tiles, K split, sum order and epilogue statements: bitwise the default (hcf/README.md, 192 / 208 rows).
+MIDW = os.environ.get("SGLANG_Q38_HC_MIDW", "0") == "1"
+MIDW_LO = max(129, int(os.environ.get("SGLANG_Q38_HC_MIDW_MIN_ROWS", "129")))
+MIDW_HI = _tc.MAX_ROWS
+_MIDW_TILE = (48, 8)
+
+
+def takes_midw(rows: int) -> bool:
+    return MIDW and MIDW_LO <= rows <= MIDW_HI
+
+
+def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, tm=64, push=None):
     bn, ks = tile or _tc._TILE64
-    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, PUSH)
+    push = PUSH if push is None else push
+    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm)
     fn = _COMPILED.get(key)
     if fn is None:
-        kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=64, inject_logit=inject_logit,
-                                         stamp=stamp, push=PUSH)
+        kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=tm, inject_logit=inject_logit,
+                                         stamp=stamp, push=push)
         gmem = cute.AddressSpace.gmem
         cptrs = [
             make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
@@ -100,3 +114,23 @@ def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stam
         block_h = 16
     kw = {} if stamp is None else {"stamp": stamp}  # HCK bench only (the stamped up/mean kernel lives in hck/files)
     return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, release_early=release_early, tm=64, **kw)
+
+
+def midw_tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
+    """sglang.srt.layers.q38_dp.hc_tc_first's contract at 129..256 rows (SGLANG_Q38_HC_MIDW): the 48x8 plan, push reduce."""
+    rows, k = normed.shape
+    low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
+    inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
+    ptrs = (normed.data_ptr(), w_cat.t().data_ptr(), low, inject.data_ptr())
+    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _MIDW_TILE, tm=128, push=True)(
+        rows, *ptrs, ptrs[1], ptrs[1])
+    if rows not in _logged:
+        _logged.add(rows)
+        __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+            f"HCF_MIDW_ENGAGED rows={rows} tc=48x8p up=bh32w")
+    return low, inject
+
+
+def midw_up_gate_mean(low, w_up, normed, hc_count, release_early=False):
+    """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract at 129..256 rows (SGLANG_Q38_HC_MIDW): `wide` epilogue."""
+    return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=128)
