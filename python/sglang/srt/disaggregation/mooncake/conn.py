@@ -3860,6 +3860,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         stats_interval = envs.SGLANG_DISAGG_TRANSFER_STATS_INTERVAL.get()
         stats = _TransferWorkerStats(worker_index) if stats_interval > 0 else None
         detail = stats is not None and getattr(self, "_xfer_detail", False)
+        direct_store = getattr(self, "_direct_store_writer", None) is not None
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
             try:
@@ -4279,7 +4280,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
                                 # Decode reads the pages once told: land them first.
-                                stored = self._flush_direct_store(kv_chunk.room)
+                                stored = not direct_store or self._flush_direct_store(
+                                    kv_chunk.room
+                                )
                                 if not stored:
                                     self._poison_unsettled_send(kv_chunk.room)
                                 status = (
@@ -4318,7 +4321,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             start_ts,
                         )
 
-                if not self._flush_direct_store(kv_chunk.room):
+                if direct_store and not self._flush_direct_store(kv_chunk.room):
                     self._poison_unsettled_send(kv_chunk.room)
                     self.conclude_failure(
                         bootstrap_room=kv_chunk.room,
