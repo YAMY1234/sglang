@@ -399,6 +399,9 @@ class TcgMoE:
         self.jit = jit
         # tests: MMOE2_D3_EARLY=0 keeps the flags but drops the early PDL release (rs_inject then starts at the tail)
         self.early = os.environ.get("MMOE2_D3_EARLY", "1") == "1"
+        # MMOE2_D3_LAG=1: a FC2 job's flag is released at the next job (its G2 stores have drained by then, so the
+        # release's fence does not stall the epilogue), and at the end
+        self.lag = os.environ.get("MMOE2_D3_LAG", "1") == "1"
         assert not (flags and split), "FC2 done flags need whole 256-column FC2 jobs (split=0)"
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
@@ -976,6 +979,7 @@ class TcgMoE:
         ka = Int32(0)
         f2 = Int32(1)
         done = Int32(0)
+        pend = Int32(-1)
         while done == Int32(0):
             xj = self._job(base, k)
             if xj == Int32(DONE):
@@ -1004,6 +1008,11 @@ class TcgMoE:
                         cute.arch.store(gptr(wfl + (v * FC1_JOBS + jb) * 4), tag, sem="release", scope="gpu")
                         if cutlass.const_expr(self.ts):
                             self._ts(tsb, 7)
+                    if cutlass.const_expr(self.flags and self.lag):
+                        if pend >= 0:  # the barrier above follows that job's stores
+                            if tidx == 0:
+                                cute.arch.store(gptr(fl2 + pend * 4), tag, sem="release", scope="gpu")
+                            pend = Int32(-1)
                     ka += 1
                 else:
                     u0, nn = self._fc2_job(nud, c - nud * FC1_JOBS)
@@ -1022,6 +1031,12 @@ class TcgMoE:
                         if h < nn:
                             _, blk = self._fc2_unit(base, voff, u0 + h)
                             ta = self._acc_wait(base, tl, ka)
+                            if cutlass.const_expr(self.flags and self.lag):
+                                if pend >= 0:  # the previous FC2 job's stores, issued an accumulator ago
+                                    cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
+                                    if tidx == 0:
+                                        cute.arch.store(gptr(fl2 + pend * 4), tag, sem="release", scope="gpu")
+                                    pend = Int32(-1)
                             if cutlass.const_expr(self.ts):
                                 if f2 == 1 and tidx == 0:
                                     self._ts(tsb, 8)
@@ -1030,13 +1045,20 @@ class TcgMoE:
                                 self._fc2_out(ta, cnt, start, blk, al, g2)
                             self._acc_free(base, ka)
                             ka += 1
-                    if cutlass.const_expr(self.flags):
+                    if cutlass.const_expr(self.flags and self.lag):
+                        pend = v * FC2_JOBS + blk0 // FP
+                    elif cutlass.const_expr(self.flags):
                         # every epilogue warp's G2 stores of this job, then one release of (tile v, slice blk0 / 2)
                         cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
                         if tidx == 0:
                             cute.arch.store(gptr(fl2 + (v * FC2_JOBS + blk0 // FP) * 4), tag, sem="release",
                                             scope="gpu")
             k += 1
+        if cutlass.const_expr(self.flags and self.lag):
+            if pend >= 0:
+                cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
+                if tidx == 0:
+                    cute.arch.store(gptr(fl2 + pend * 4), tag, sem="release", scope="gpu")
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 12)

@@ -142,8 +142,8 @@ _GO_B, _SEEN_B = 0, 128
 #: Tests: ns of nanosleep between unready polls (0 = none).
 _SPIN_NS = int(__import__("os").environ.get("MMOE2_SPIN_NS", "0"))
 #: 1: a FLAGS CTA spins on the picks of every partial it forms before its first publish (one fence, none after a
-#: remote store); 0: per partial, right before its rows are read.
-_ALLSPIN = int(__import__("os").environ.get("MMOE2_ALLSPIN", "1"))
+#: remote store); 0: per partial, right before its rows are read; 2: 1 where a CTA forms at most two partials.
+_ALLSPIN = int(__import__("os").environ.get("MMOE2_ALLSPIN", "2"))
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -490,7 +490,7 @@ def _rs_inject_kernel(
         clear_vector_idx = clear_vector_idx + clear_stride
     if cutlass.const_expr(FIN and PUBF and FLAGS):
         # Design D: the re-arm pass ran while D3 works; now the first peer's FC2 rows, once flagged.
-        if cutlass.const_expr(FLAGS != 2 and _ALLSPIN):
+        if cutlass.const_expr(FLAGS != 2 and (_ALLSPIN == 1 or (_ALLSPIN == 2 and HC // SPP >= WORLD_SIZE - 1))):
             # Every partial this CTA forms (its peers', then its own row) is flagged before the first publish:
             # the fence of the spin then never waits behind a store to a peer.
             own_g = cutlass.Int64(LOCAL_RANK) * cutlass.Int64(rows) + cutlass.Int64(row)
