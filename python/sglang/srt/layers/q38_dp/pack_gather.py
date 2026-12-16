@@ -818,10 +818,10 @@ class PackGather:
         else:
             lg = torch.empty((w * rows, self.experts), dtype=torch.bfloat16, device=dev)
         erk = tw = None
+        RANKED.clear()  # only this launch's routing may be taken as ranked (an unranked lg can reuse a stale address)
         if self.nl:  # erk: e << 16 | rank of each local pick, else -1 (4 words of padding for D3's 16-byte copies)
             erk = torch.empty(w * rows * 10 + 4, dtype=torch.int32, device=dev)
             tw = torch.empty((w * rows, 10), dtype=torch.bfloat16, device=dev)
-            RANKED.clear()
             RANKED[lg.data_ptr()] = (erk, tw, self.cnt)
         stream = _raw_stream(dev.index)
         index = trip.steps.next(trip, stream)

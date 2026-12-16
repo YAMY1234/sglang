@@ -48,6 +48,11 @@ _QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
 _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
 _HF = "sglang.srt.layers.q38_dp.hc_fold"
 _TF = f"{_MR}.hc_decode_tc_first"
+_DD = "sglang.srt.layers.moe.moe_runner.q38_d3_dep"
+
+
+def _d3_opts(v):
+    return dict(kv.split("=") for kv in (v or "").split(",") if kv)
 
 
 def _fold(v):
@@ -100,6 +105,8 @@ KEYS = {
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
+    # P' (PFRONT1): packed_moe reads q38_d3_dep.ROUTE per call; only `route` may differ from the boot options
+    "SGLANG_Q38_D3_OPTS": [(_DD, "ROUTE", lambda v: _d3_opts(v).get("route", "0") == "1")],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -164,6 +171,14 @@ def prepare():
     rows = [_rows(a["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1] for a in _ARMS if "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS" in a]
     assert not rows or max(rows) <= _rows(_BOOT["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1], (
         "an arm's EPI_ROWS exceeds the boot value, which sized xsave")
+    if any("SGLANG_Q38_D3_OPTS" in a for a in _ARMS):
+        boot = _d3_opts(_BOOT["SGLANG_Q38_D3_OPTS"])
+        assert boot.get("route") == "1", "boot SGLANG_Q38_D3_OPTS with route=1 (the ranked pack is built at boot)"
+        for a in _ARMS:
+            if "SGLANG_Q38_D3_OPTS" in a:
+                o = _d3_opts(a["SGLANG_Q38_D3_OPTS"])
+                assert {k: v for k, v in o.items() if k != "route"} == {k: v for k, v in boot.items() if k != "route"}, (
+                    "SGLANG_Q38_D3_OPTS arms may differ from the boot value in route only")
     if any("SGLANG_Q38_MID_ROWS_OUT_KS8" in a for a in _ARMS):
         assert _BOOT["SGLANG_Q38_MID_ROWS_OUT_KS8"] != "1", "boot SGLANG_Q38_MID_ROWS_OUT_KS8 off (it rewrites _OUT)"
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401

@@ -136,11 +136,12 @@ def install():
             rk = _S["pack_rk"]
             if rk is not None and pack is _S["pack"]:
                 from sglang.kernels.ops.moe import q38_tcg_moe as _tk
+                from sglang.srt.layers.moe.moe_runner import q38_d3_dep as _dd
 
-                g = rows * self.world_size
-                if _tk.route_tiles(g, rk.nl) <= _tk.P2S_TILES:
+                g = rows * self.world_size  # ROUTE is read per call: q38_ab arms toggle it after boot
+                if _dd.ROUTE and _tk.route_tiles(g, rk.nl) <= _tk.P2S_TILES:
                     pack = rk
-                _once(("rk", rows), f"PFRONT_PACK_RANKS rows={rows} gathered={g} ranks={pack is rk}")
+                _once(("rk", rows, _dd.ROUTE), f"PFRONT_PACK_RANKS rows={rows} gathered={g} ranks={pack is rk}")
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")
