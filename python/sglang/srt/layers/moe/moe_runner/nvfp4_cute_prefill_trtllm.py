@@ -35,6 +35,30 @@ ENABLED = get_bool_env_var(ENV, "false")
 MIN_ROWS = get_int_env_var("SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM_MIN_ROWS", 2048)
 
 
+# SGLANG_Q38_MOE_PREFILL_BF16_COMBINE (default off, read per call; ROOFP M1, Q11 BF16 combine): the model writes
+# bf16(sigmoid(x . w_gate) * shared) into the layer output on its stream and hands (output, event) over through
+# arm_bf16_combine; GEMM2 then BF16-reduces each routed row times its router weight into that output (no expanded
+# rows, no finalize kernel). Lossy vs the FP32 finalize: BF16 rounding at each add, in atomic order.
+_BF16_COMBINE: list = []
+
+
+def bf16_combine_wanted(num_tokens: int) -> bool:
+    return os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE", "0") == "1" and num_tokens >= int(
+        os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_COMBINE_MIN", "16384")
+    )
+
+
+def arm_bf16_combine(out: torch.Tensor, ready: torch.cuda.Event) -> None:
+    _BF16_COMBINE[:] = [out, ready]
+
+
+def disarm_bf16_combine() -> bool:
+    """True if run_routed_experts consumed the armed output (the caller then skips its finalize)."""
+    used = not _BF16_COMBINE
+    _BF16_COMBINE.clear()
+    return used
+
+
 class TrtllmLayoutPrefillWeights(NamedTuple):
     w13: torch.Tensor  # [E, 2I, H/2] uint8, trtllm-gen layout (the served tensor)
     w13_sf: torch.Tensor  # trtllm-gen GEMM1 block scales (128x4 swizzle)
@@ -450,6 +474,26 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         enable_pdl=pdl,
         **fc1_tactic,
     )
+    if _BF16_COMBINE:
+        combined, ready = _BF16_COMBINE
+        _BF16_COMBINE.clear()
+        torch.cuda.current_stream().wait_event(ready)
+        fc2(
+            a=inter,
+            a_scale=inter_sf,
+            weights=weights,
+            tile_idx_to_expert_idx=tile_to_expert,
+            num_non_exiting_tiles=num_tiles,
+            tile_idx_to_mn_limit=tile_to_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            token_final_scales=scales_f32,
+            out=combined,
+            fused_finalize=True,
+            tile256_meta=t256 in ("1", "2"),
+            **tactic,
+        )
+        ncp._log_once("trtllm-bf16-combine", logging.INFO, "%s BF16 combine engaged: first call rows=%d", ENV, m)
+        return combined
     fc2(
         a=inter,
         a_scale=inter_sf,

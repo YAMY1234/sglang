@@ -1062,6 +1062,27 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output,
         )
 
+    def _q38_arm_bf16_combine(self, hidden_states, shared_output, fused_finalize, ordered_finalize_sink, staged, stream):
+        """SGLANG_Q38_MOE_PREFILL_BF16_COMBINE (ROOFP M1, Q11): the gated shared output, written here on the shared
+        stream, becomes the routed GEMM2's BF16 reduce target; True if armed."""
+        if not (fused_finalize and ordered_finalize_sink is None and not staged and self.tp_size == 1):
+            return False
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm as ncpt
+
+        if shared_output is None or not ncpt.bf16_combine_wanted(hidden_states.shape[0]):
+            return False
+        out = fused_gate_sigmoid_mul(hidden_states, self.shared_expert_gate.weight.squeeze(0), shared_output)
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        ncpt.arm_bf16_combine(out, ready)
+        return True
+
+    @staticmethod
+    def _q38_bf16_combined() -> bool:
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm as ncpt
+
+        return ncpt.disarm_bf16_combine()
+
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
         def forward_normal_dual_stream(
@@ -1173,6 +1194,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     stage_shared_expert_add(shared_output, current_stream)
                     staged = True
             # ===== END TO BE REFACTORED ====
+            bf16_combine = self._q38_arm_bf16_combine(
+                hidden_states, shared_output, fused_finalize, ordered_finalize_sink, staged, current_stream
+            )
 
             with torch.cuda.stream(self.alt_stream):
                 if ordered_finalize_sink is not None:
@@ -1195,6 +1219,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     )
 
             current_stream.wait_stream(self.alt_stream)
+            if bf16_combine and self._q38_bf16_combined():
+                return router_output, None
 
             if fused_finalize and not isinstance(router_output, torch.Tensor):
                 for tensor in (
@@ -1324,6 +1350,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     stage_shared_expert_add(shared_output, current_stream)
                     staged = True
             # ===== END TO BE REFACTORED ====
+            bf16_combine = self._q38_arm_bf16_combine(
+                hidden_states, shared_output, fused_finalize, ordered_finalize_sink, staged, current_stream
+            )
 
             with torch.cuda.stream(self.alt_stream):
                 if ordered_finalize_sink is not None:
@@ -1346,6 +1375,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     )
 
             current_stream.wait_stream(self.alt_stream)
+            if bf16_combine and self._q38_bf16_combined():
+                return router_output, None
 
             if fused_finalize and not isinstance(router_output, torch.Tensor):
                 for tensor in (
