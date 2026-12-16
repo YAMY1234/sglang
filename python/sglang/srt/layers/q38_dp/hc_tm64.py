@@ -53,6 +53,9 @@ MIDW = os.environ.get("SGLANG_Q38_HC_MIDW", "0") == "1"
 MIDW_LO = max(129, int(os.environ.get("SGLANG_Q38_HC_MIDW_MIN_ROWS", "129")))
 MIDW_HI = _tc.MAX_ROWS
 _MIDW_TILE = (48, 8)
+# HCF (SGLANG_Q38_HC_MIDW_T64=1, with MIDW): TC first on 64-row M tiles, same 8-way K split and order (bitwise):
+# 48x8 at 129..192 rows (3 tiles, 168 CTAs), 80x8 at 193..256 (4 tiles, 160 CTAs; 48x8 would need 224 = two waves).
+MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
 
 
 def takes_midw(rows: int) -> bool:
@@ -122,12 +125,13 @@ def midw_tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
     low = torch.empty((rows, rank), dtype=normed.dtype, device=normed.device)
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     ptrs = (normed.data_ptr(), w_cat.t().data_ptr(), low, inject.data_ptr())
-    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _MIDW_TILE, tm=128, push=True)(
+    tile, tm = (((48, 8) if rows <= 192 else (80, 8)), 64) if MIDW_T64 else (_MIDW_TILE, 128)
+    _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, tile, tm=tm, push=True)(
         rows, *ptrs, ptrs[1], ptrs[1])
     if rows not in _logged:
         _logged.add(rows)
         __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
-            f"HCF_MIDW_ENGAGED rows={rows} tc=48x8p up=bh32w")
+            f"HCF_MIDW_ENGAGED rows={rows} tc={tile[0]}x{tile[1]}t{tm}p up=bh32w")
     return low, inject
 
 
