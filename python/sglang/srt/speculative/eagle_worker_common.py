@@ -15,7 +15,11 @@ from sglang.kernels.ops.speculative.eagle import (
     prepare_verify_commit_outputs,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import _VERIFY_BF16_TOPK
+from sglang.srt.layers.logits_processor import (
+    _VERIFY_BF16_TOPK,
+    _VERIFY_HEAD_SHARD,
+    verify_head_shard_set_need,
+)
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -33,6 +37,8 @@ from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
     eagle_sample,
+    verify_head_shard_compact,
+    verify_head_shard_select,
     widen_bf16_verify_logits,
 )
 from sglang.srt.speculative.spec_utils import (
@@ -724,6 +730,9 @@ def run_eagle_verify(
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
     # (post-pad).
+    if _VERIFY_HEAD_SHARD:
+        vhs_compact = verify_head_shard_compact(batch)
+        verify_head_shard_set_need(not vhs_compact)
     forward_batch_output = target_worker.forward_batch_generation(
         batch=None,
         forward_batch=verify_forward_batch,
@@ -733,6 +742,8 @@ def run_eagle_verify(
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VF1)
     logits_output = forward_batch_output.logits_output
+    if _VERIFY_HEAD_SHARD:
+        verify_head_shard_select(batch, logits_output, vhs_compact)
     if _VERIFY_BF16_TOPK:
         widen_bf16_verify_logits(batch, logits_output, uno_target_max_top_k)
 

@@ -600,7 +600,7 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
 def verify_head_shard_compact(batch: Optional[ScheduleBatch]) -> bool:
     """SGLANG_Q38_VERIFY_HEAD_SHARD: whether this rank's decode batch can verify on the sharded top-K, which is exact
     for an all-greedy batch or one on the compact top-k branch with top_k <= SGLANG_Q38_HEAD_SHARD_K and nothing else
-    reading the logits. Any other batch votes its step off the decode graphs; eager verifies keep the full head."""
+    reading the logits. Any other batch takes the full logits the sharded verify also returns on request."""
     if batch is None or not batch.reqs or batch.forward_mode.is_idle():
         return True
     if (
@@ -629,6 +629,16 @@ def verify_head_shard_compact(batch: Optional[ScheduleBatch]) -> bool:
 
     max_top_k = compact_verify_max_top_k(batch)
     return max_top_k is not None and max_top_k <= _HEAD_SHARD_K
+
+
+def verify_head_shard_select(batch: ScheduleBatch, logits_output, compact: bool) -> None:
+    """SGLANG_Q38_VERIFY_HEAD_SHARD, after the verify forward: a sharded verify (top-K ids present) of a batch that
+    is not compact continues on the full fp32 logits the forward wrote for it."""
+    if compact or logits_output.next_token_topk_ids is None or logits_output.vhs_full_logits is None:
+        return
+    rows = logits_output.next_token_topk_ids.shape[0]
+    logits_output.next_token_logits = logits_output.vhs_full_logits[:rows]
+    logits_output.next_token_topk_ids = None
 
 
 _BF16_WIDEN_BUF: list = []
