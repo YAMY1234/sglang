@@ -1606,6 +1606,8 @@ class RowParallelLinear(LinearBase):
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
         self.use_dp_attention_reduce = use_dp_attention_reduce
+        # AR1 PUB1: attention o_proj / GDN out_proj are built reduce_results=False; the layer's TP sum takes their output
+        self._q38_pub_site = not reduce_results and prefix.rsplit(".", 1)[-1] in ("o_proj", "out_proj")
 
         # Divide the weight matrix along the last dimension.
         _, tp_size = get_group_rank_size(self.tp_group)
@@ -1841,7 +1843,14 @@ class RowParallelLinear(LinearBase):
         return output, output_bias
 
     def _q38_tep_pub_group(self, forward_batch):
-        """The coordinator whose all_reduce the branch below calls, or None (AR1 PUB1)."""
+        """The coordinator whose all_reduce the branch below (or, for an o_proj / out_proj built reduce_results=False,
+        the layer's TP sum) calls, or None (AR1 PUB1). A publish the next TP sum does not take raises at capture."""
+        if self._q38_pub_site:
+            if forward_batch is not None and not forward_batch.forward_mode.is_decode_or_idle():
+                return None
+            from sglang.srt.distributed.parallel_state import get_tp_group
+
+            return get_tp_group()
         if not (
             ((self.reduce_results and get_group_rank_size(self.tp_group)[1] > 1) or self.use_decode_attn_tp)
             and not should_skip_mlp_all_reduce()
