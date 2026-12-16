@@ -45,6 +45,8 @@ from sglang.kernels.jit.utils import (
 SPLIT_TOPK_CHUNK = 4096  # kept for API compatibility with v1
 _SUPPORTED_K = (512,)
 _THREADS = 1024
+# LLQSA1 TK3: lower ranks' totals in one parallel DSMEM read, final barrier split (bitwise; read per call).
+_TOPK_PAR_PREFIX = os.environ.get("SGLANG_QSA_TOPK_PAR_PREFIX", "0") == "1"
 _MAX_ITERS = 8  # float4 loads per thread (32 keys in registers)
 _MAX_CLUSTER = 16  # non-portable cluster size, allowed on sm_90+
 
@@ -121,7 +123,7 @@ SGL_DEVICE uint32_t warp_suffix_sum(uint32_t x, int lane) {
   return x;
 }
 
-template <int kThreads, int kCluster, int kIters, bool kVec, bool kUsePDL>
+template <int kThreads, int kCluster, int kIters, bool kVec, bool kUsePDL, bool kParPrefix>
 __global__ __launch_bounds__(kThreads) void cluster_topk_kernel(const Params __grid_constant__ p) {
   constexpr int kItems = kIters * 4;
   constexpr int kBinsPerThread = kBins / kThreads;
@@ -296,15 +298,28 @@ __global__ __launch_bounds__(kThreads) void cluster_topk_kernel(const Params __g
   }
   cluster_arrive();
   cluster_wait();
-  if (tx == 0) {
-    unsigned long long prior = 0;
-    for (uint32_t r = 0; r < rank; ++r) {
-      const uint2 count = remote_ld2(map_rank(smem_addr(&s_total), r));
-      prior += static_cast<unsigned long long>(count.x) | (static_cast<unsigned long long>(count.y) << 32);
+  if constexpr (kParPrefix) {
+    // One DSMEM round trip: lane r < rank reads rank r's totals; integer sums, same bits as the serial loop.
+    if (tx < 32) {
+      uint2 count = make_uint2(0u, 0u);
+      if (static_cast<uint32_t>(tx) < rank) count = remote_ld2(map_rank(smem_addr(&s_total), tx));
+      const uint32_t lo = __reduce_add_sync(0xffffffffu, count.x);
+      const uint32_t hi = __reduce_add_sync(0xffffffffu, count.y);
+      if (tx == 0) s_base = static_cast<unsigned long long>(lo) | (static_cast<unsigned long long>(hi) << 32);
     }
-    s_base = prior;
+    __syncthreads();
+    cluster_arrive();  // this CTA's last DSMEM access is done; the matching wait is right before exit
+  } else {
+    if (tx == 0) {
+      unsigned long long prior = 0;
+      for (uint32_t r = 0; r < rank; ++r) {
+        const uint2 count = remote_ld2(map_rank(smem_addr(&s_total), r));
+        prior += static_cast<unsigned long long>(count.x) | (static_cast<unsigned long long>(count.y) << 32);
+      }
+      s_base = prior;
+    }
+    __syncthreads();
   }
-  __syncthreads();
   const int local_need = int(need) - int(s_base >> 32);
   if (local_need <= 0) {
     if (tx == 0) s_tie_id = -1;
@@ -362,16 +377,16 @@ __global__ __launch_bounds__(kThreads) void cluster_topk_kernel(const Params __g
     for (int v = 0; v < 4; ++v)
       if (chosen & (1u << (4 * j + v))) out[slot++] = beg + (j * kThreads + tx) * 4 + v;
   }
-  cluster_arrive();
+  if constexpr (!kParPrefix) cluster_arrive();
   cluster_wait();
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
 }  // namespace qsa_cluster_topk_detail
 
-template <int kThreads, int kCluster, int kIters, bool kVec, bool kUsePDL>
+template <int kThreads, int kCluster, int kIters, bool kVec, bool kUsePDL, bool kParPrefix>
 struct QsaClusterTopKKernel {
-  static constexpr auto kernel = qsa_cluster_topk_detail::cluster_topk_kernel<kThreads, kCluster, kIters, kVec, kUsePDL>;
+  static constexpr auto kernel = qsa_cluster_topk_detail::cluster_topk_kernel<kThreads, kCluster, kIters, kVec, kUsePDL, kParPrefix>;
 
   static void run(const tvm::ffi::TensorView score, const tvm::ffi::TensorView lengths, const tvm::ffi::TensorView indices) {
     using namespace host;
@@ -429,8 +444,8 @@ def _source_path() -> str:
 
 
 @cache_once
-def _module(threads: int, cluster: int, iters: int, vec: bool):
-    args = make_cpp_args(threads, cluster, iters, vec, is_arch_support_pdl())
+def _module(threads: int, cluster: int, iters: int, vec: bool, par_prefix: bool = False):
+    args = make_cpp_args(threads, cluster, iters, vec, is_arch_support_pdl(), par_prefix)
     return load_jit(
         "qsa_cluster_topk",
         *args,
@@ -502,7 +517,7 @@ def split_fast_topk(
         return indices
     threads, cluster, iters = _config(rows, width)
     vec = score.data_ptr() % 16 == 0 and score.stride(0) % 4 == 0
-    _module(threads, cluster, iters, vec).cluster_topk(score, lengths, indices)
+    _module(threads, cluster, iters, vec, _TOPK_PAR_PREFIX).cluster_topk(score, lengths, indices)
     return indices
 
 
