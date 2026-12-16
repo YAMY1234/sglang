@@ -85,9 +85,14 @@ KEYS = {
     "SGLANG_QSA_K21_VSCORE_PERSIST": [("sglang.srt.layers.attention.qsa.verify_score_k21", "PERSIST",
                                        lambda v: int(("0" if v is None else v) or 0))],
     # QSAD1 Q3: the output gate inside the TRT grouped verify / its merge (backend reads _QSAD_TRT_GATE per call; the
-    # model passes the gate only with SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1 at boot).
+    # model passes the gate only while SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1, also a per-call key below).
     "SGLANG_QSAD_TRT_VERIFY_GATE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_TRT_GATE",
                                      lambda v: ("0" if v is None else v) == "1")],
+    # Model passes the verify gate to the backend; the backend's pool merge applies it (both read per call).
+    "SGLANG_ENABLE_QSA_POOL_MERGE_GATE": [("sglang.srt.models.qwen4_exp", "_QSA_POOL_MERGE_GATE",
+                                           lambda v: ("0" if v is None else v) == "1"),
+                                          ("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA_POOL_MERGE_GATE",
+                                           lambda v: ("0" if v is None else v) == "1")],
     # QSAD1 / AUDIT17 F2: the verify row floor of the union / TRT grouped verify path (pool_union_decode.admits reads
     # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
     "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
