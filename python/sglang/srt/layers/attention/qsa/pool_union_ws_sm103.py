@@ -50,6 +50,7 @@ import torch
 import triton
 
 from sglang.srt.layers.attention.qsa import pool_union_decode as union
+from sglang.srt.layers.attention.qsa import verify_topk as _verify_topk
 from sglang.srt.layers.attention.qsa.pool_decode import LAST_KERNEL, LOG2E, _num_sms, _qsa_write_new_kv
 from sglang.srt.layers.attention.qsa.pool_decode import FUSED_FP8_KV_WRITE, write_new_kv_e4m3
 
@@ -701,12 +702,14 @@ def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices,
         if not _trt_v.takes_grouped(q3, kc, table, block_indices, page, width, width=ib * ratio + ratio - 1):
             return None
         pre = _BLKSEL >= 2 and kv_written
-        if (rows, pre) not in _BLKSEL_LOGGED:
-            _BLKSEL_LOGGED.add((rows, pre))
-            logger.info("QSAF3 BLKSEL engaged rows=%d width=%d requests=%d pre_wait=%s", rows, width, rows // width, pre)
+        bm = _verify_topk.bitmap_for(block_indices) if _verify_topk._QSAV6_BM else None
+        if (rows, pre, bm is not None) not in _BLKSEL_LOGGED:
+            _BLKSEL_LOGGED.add((rows, pre, bm is not None))
+            logger.info("QSAF3 BLKSEL engaged rows=%d width=%d requests=%d pre_wait=%s qsav6_bm=%s", rows, width,
+                        rows // width, pre, bm is not None)
         res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, block_indices, ridx, page, scale, width,
                                                    block_positions=query_positions, block_lengths=sequence_lens,
-                                                   block_ratio=ratio, pre_wait=pre)
+                                                   block_ratio=ratio, pre_wait=pre, block_bitmap=bm)
         if out is None:
             return res.view(rows, -1)
         out.copy_(res.view(rows, -1))
