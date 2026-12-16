@@ -707,9 +707,10 @@ def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices,
             _BLKSEL_LOGGED.add((rows, pre, bm is not None))
             logger.info("QSAF3 BLKSEL engaged rows=%d width=%d requests=%d pre_wait=%s qsav6_bm=%s", rows, width,
                         rows // width, pre, bm is not None)
+        bkw = {} if bm is None else {"block_bitmap": bm}
         res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, block_indices, ridx, page, scale, width,
                                                    block_positions=query_positions, block_lengths=sequence_lens,
-                                                   block_ratio=ratio, pre_wait=pre, block_bitmap=bm)
+                                                   block_ratio=ratio, pre_wait=pre, **bkw)
         if out is None:
             return res.view(rows, -1)
         out.copy_(res.view(rows, -1))
