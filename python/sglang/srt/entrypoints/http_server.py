@@ -2401,9 +2401,10 @@ def _dp_chunked_warmup_applies() -> bool:
 
 
 def _run_dp_chunked_warmup(url, headers, ssl_verify, warmup_timeout):
-    """HANG3: before ready, every DP rank prefills one sampled prompt of two chunks plus an odd tail, all ranks
-    at once. Chunks after the first carry a prefix, a path the scheduler's warm-up rounds (one forward per
-    prompt) never take, so without this each rank compiled it at its own first long served prompt."""
+    """HANG3: before ready, every DP rank prefills sampled multi-chunk prompts (tails of 17 / 40 / 100 / 300 tokens
+    after one chunk, then two chunks plus an odd tail), all ranks at once. Chunks after the first carry a prefix, a
+    path the scheduler's warm-up rounds (one forward per prompt) never take, so without this each rank compiled it
+    at its own first long served prompt."""
     from concurrent.futures import ThreadPoolExecutor
 
     from sglang.srt.runtime_context import get_schedule
@@ -2416,17 +2417,20 @@ def _run_dp_chunked_warmup(url, headers, ssl_verify, warmup_timeout):
     t0 = time.perf_counter()
 
     def one(rank):
-        n = min(2 * chunk + 1001 + 97 * rank, ctx - 64)
-        ids = [3000 + (i * 7919 + rank * 131) % 30000 for i in range(n)]
-        res = requests.post(
-            url + "/generate",
-            json={"input_ids": ids, "sampling_params": sampling, "routed_dp_rank": rank},
-            headers=headers,
-            timeout=timeout,
-            verify=ssl_verify,
-        )
-        assert res.status_code == 200, f"{res.text}"
-        return n
+        # One prompt per prefix-path tile bucket of the last chunk (sparse-GQA 32 / 64 / 128 / 512 / more), sent one
+        # after another so each tail runs alone; ranks run in parallel.
+        lens = [min(n, ctx - 64) for n in (chunk + 17, chunk + 40, chunk + 100, chunk + 300, 2 * chunk + 1001 + 97 * rank)]
+        for n in lens:
+            ids = [3000 + (i * 7919 + rank * 131 + n) % 30000 for i in range(n)]
+            res = requests.post(
+                url + "/generate",
+                json={"input_ids": ids, "sampling_params": sampling, "routed_dp_rank": rank},
+                headers=headers,
+                timeout=timeout,
+                verify=ssl_verify,
+            )
+            assert res.status_code == 200, f"{res.text}"
+        return lens[-1]
 
     ranks = get_parallel().num_dp_ranks
     with ThreadPoolExecutor(ranks) as pool:
