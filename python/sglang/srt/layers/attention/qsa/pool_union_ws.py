@@ -2284,6 +2284,23 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
     return out
 
 
+# QSAF2 (12-15): SGLANG_Q38_QSA_TRT_VERIFY=1 off sm_103 too: TRT-LLM's grouped e4m3 verify (pool_union_ws_sm103's
+# _trt_verify) in front of ws4, with the sm_103-only "qsa_fp8_verify" gate opened for this GPU. Q2 vs ws4.
+_TRT_VERIFY = _env_flag("SGLANG_Q38_QSA_TRT_VERIFY")
+
+
+def _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions,
+                    width, scale, ratio, out):
+    from sglang.kernels.ops.gemm.mid_rows import archs
+    from sglang.srt.layers.attention.qsa import pool_union_ws_sm103 as ws103
+
+    cap = tuple(torch.cuda.get_device_capability(q3.device))
+    if cap not in archs.FAST_PATHS["qsa_fp8_verify"]:
+        archs.FAST_PATHS["qsa_fp8_verify"] = frozenset(archs.FAST_PATHS["qsa_fp8_verify"] | {cap})
+    return ws103._trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
+                             query_positions, width, scale, ratio, out)
+
+
 def qsa_pool_union_decode_ws(
     q,
     k_cache,
@@ -2325,6 +2342,7 @@ def qsa_pool_union_decode_ws(
     assert k_new.dtype == v_new.dtype == k_cache.dtype == v_cache.dtype or (
         FUSED_FP8_KV_WRITE and k_new.dtype == v_new.dtype == torch.bfloat16 and k_cache.dtype == v_cache.dtype
     )
+    out_given = out is not None
     if out is None:
         out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
     if rows == 0:
@@ -2347,6 +2365,14 @@ def qsa_pool_union_decode_ws(
             _qsa_write_new_kv[(rows, kv_heads)](
                 k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0), kv_heads, dim, pdl, num_warps=1, **pdl_kw
             )
+    if _TRT_VERIFY:
+        from sglang.srt.layers.attention.qsa import pool_union_ws_sm103 as ws103
+
+        res = _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
+                              query_positions, width, scale, ratio,
+                              out if (out_given or not ws103._L51_GLUE) else None)
+        if res is not None:
+            return res
     if UNION_BM and width <= 4:  # the nibble map holds 4 rows per block
         union_tokens_bm(block_indices, sequence_lens, query_positions, loc, req_to_token, row_requests, tok_slots,
                         tok_masks, ntok, ninv, requests, width, ratio, nb, nt, tb, pdl)
