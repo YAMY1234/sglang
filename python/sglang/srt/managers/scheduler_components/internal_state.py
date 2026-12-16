@@ -7,6 +7,8 @@ time; it only reads it.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
@@ -26,6 +28,15 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
+
+# SGLANG_SIM_ACC_RUNTIME=1 (off by default): /set_internal_state may switch synthetic acceptance
+# ({"server_args": {"simulate_acc_len": 2.32 | -1, ...}}) between batches. Control requests reach every
+# TP rank in the same scheduler iteration, so ranks never disagree; nothing runs per step.
+_SIM_ACC_KEYS = {
+    "simulate_acc_len": "SIMULATE_ACC_LEN",
+    "simulate_acc_method": "SIMULATE_ACC_METHOD",
+    "simulate_acc_token_mode": "SIMULATE_ACC_TOKEN_MODE",
+}
 
 # The CUDA graph phases whose captured memory a PD router attributes to decode.
 _DECODE_GRAPH_PHASES = ("decode", "target_verify", "draft_decode", "draft_extend")
@@ -57,6 +68,10 @@ class SchedulerInternalStateController:
             self._add_env_vars,
         ):
             contribute(state)
+        if os.environ.get("SGLANG_SIM_ACC_RUNTIME") == "1":
+            from sglang.srt.speculative import spec_utils
+
+            state["simulate_acc"] = {k: getattr(spec_utils, v) for k, v in _SIM_ACC_KEYS.items()}
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
@@ -166,7 +181,7 @@ class SchedulerInternalStateController:
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
-        return {
+        handlers = {
             "pp_max_micro_batch_size": _UpdateHandler(
                 self._validate_pp_micro_batch_size, _override
             ),
@@ -183,6 +198,44 @@ class SchedulerInternalStateController:
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
         }
+        if os.environ.get("SGLANG_SIM_ACC_RUNTIME") == "1":
+            for key in _SIM_ACC_KEYS:
+                handlers[key] = _UpdateHandler(self._validate_sim_acc, self._apply_sim_acc)
+        return handlers
+
+    def _validate_sim_acc(self, key: str, value: Any) -> None:
+        # DFlash / DSpark workers copy the setting at init; the EAGLE verify reads spec_utils per call.
+        algo = self.scheduler.spec_algorithm
+        if algo.is_none() or algo.is_dflash_family() or algo.is_dspark():
+            raise UpdateRejected(f"{key} needs an EAGLE-family speculative worker.")
+        if key == "simulate_acc_len":
+            try:
+                float(value)
+            except (TypeError, ValueError):
+                raise UpdateRejected(f"{key} must be a number, got {value!r}.")
+        elif key == "simulate_acc_method" and value not in ("multinomial", "match-expected"):
+            raise UpdateRejected(f"{key} must be multinomial or match-expected, got {value!r}.")
+        elif key == "simulate_acc_token_mode":
+            if value not in ("fixed", "real-draft-token"):
+                raise UpdateRejected(f"{key} must be fixed or real-draft-token, got {value!r}.")
+            topk = get_context().resolved_server_args_dict().get("speculative_eagle_topk")
+            if value == "real-draft-token" and topk not in (None, 1):
+                raise UpdateRejected(f"{key}=real-draft-token needs speculative_eagle_topk 1.")
+
+    def _apply_sim_acc(self, key: str, value: Any) -> None:
+        name = _SIM_ACC_KEYS[key]
+        value = float(value) if key == "simulate_acc_len" else str(value)
+        # spec_utils owns the value; also rebind module-level `from spec_utils import` copies.
+        for mod in list(sys.modules.values()):
+            if getattr(mod, "__name__", "").startswith("sglang.") and name in getattr(mod, "__dict__", {}):
+                setattr(mod, name, value)
+        os.environ["SGLANG_" + name] = str(value)
+        # Acceptance statistics describe the previous setting; start over.
+        metrics_reporter = self.scheduler.metrics_reporter
+        metrics_reporter.spec_total_num_accept_tokens = (
+            metrics_reporter.spec_total_num_forward_ct
+        ) = 0
+        logger.info(f"Synthetic acceptance: {name}={value!r}")
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size
