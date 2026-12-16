@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, List, Optional
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation import l12_trace
+from sglang.srt.disaggregation import l12_trace, psovh_pstat
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -824,6 +824,7 @@ class SchedulerDisaggregationPrefillMixin:
         batch = None
         batch_result = None
         war_barrier_pending = False
+        ps = psovh_pstat.init()
 
         while True:
             if self.gracefully_exit:
@@ -833,6 +834,8 @@ class SchedulerDisaggregationPrefillMixin:
             received_inputs = self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
             )
+            if ps is not None:
+                ps.mark("in")
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
@@ -842,6 +845,8 @@ class SchedulerDisaggregationPrefillMixin:
             # Resume batch creation on completion, new/ready requests, or an idle step.
             if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
                 skip_batch_creation = False
+            if ps is not None:
+                ps.mark("boot")
 
             # Keep at most two batches in flight.
             if (
@@ -870,7 +875,13 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
+                    if ps is not None:
+                        ps.mark("sched")
+                        ps.gpu_a(self.forward_stream, self.forward_ct + 1)
                     batch_result = self.run_batch(batch)
+                    if ps is not None:
+                        ps.gpu_b(self.forward_stream)
+                        ps.launched(self, batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the inflight queue mutate no request in this forward (a
@@ -900,12 +911,22 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
                 # Process the oldest batch result.
                 oldest_batch, oldest_batch_result = self.result_queue.popleft()
+                if ps is not None:
+                    ps.mark("wait")
+                    # process_batch_result starts with this same wait; split it out.
+                    if oldest_batch_result.copy_done is not None:
+                        oldest_batch_result.copy_done.synchronize()
+                    ps.mark("sync")
                 self.process_batch_result(oldest_batch, oldest_batch_result)
+                if ps is not None:
+                    ps.mark("res")
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
+            if ps is not None:
+                ps.mark("infl")
 
             if war_barrier_pending:
                 self._apply_war_barrier()
@@ -919,6 +940,8 @@ class SchedulerDisaggregationPrefillMixin:
             self._sched_idled = batch is None
             self.last_batch = batch
             waiting_for_batch_result = False
+            if ps is not None:
+                ps.mark("tail")
 
     def is_disagg_prefill_batch_result_ready(
         self: Scheduler,
