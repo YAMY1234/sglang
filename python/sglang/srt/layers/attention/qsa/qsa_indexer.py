@@ -781,6 +781,8 @@ class QSAIndexer(MultiPlatformOp):
             pool.set_qsa_rope_position_buffer(
                 state_slots[: token_k.shape[0]], rope_positions
             )
+        if metadata.head_keys is not None:
+            self._compress_head_groups(token_k, metadata)
 
         if metadata.is_cuda_graph:
             self._compress_decode_cuda_graph(metadata)
@@ -836,6 +838,34 @@ class QSAIndexer(MultiPlatformOp):
         )
         normalized = self.normalize_compressed_keys(pooled, compressed_rope_positions)
         pool.set_qsa_compressed_k_buffer(self.layer_id, compressed_locs, normalized)
+
+    def _compress_head_groups(self, token_k: torch.Tensor, metadata) -> None:
+        """Groups straddling a mid-group prefix end (backend _qsa_head_plan): members
+        before it come from the captured pending ring, the rest from this forward."""
+        pool = metadata.token_to_kv_pool
+        keys = metadata.head_keys[pool._transfer_full_attention_id(self.layer_id)]
+        keys = keys.index_copy(
+            0,
+            metadata.head_dst,
+            token_k.index_select(0, metadata.head_src).to(keys.dtype),
+        )
+        if self._use_fused_compress(pool):
+            self._fused_compress_store(
+                pool,
+                metadata.head_group_locs,
+                metadata.head_write_locs,
+                source_keys=keys,
+                source_rope=metadata.head_rope,
+            )
+            return
+        group_locs = metadata.head_group_locs.long()
+        pooled = average_pool_qsa_keys(keys[group_locs])
+        rope = self._rope_from_matrix(metadata.head_rope[group_locs[:, 0]])
+        pool.set_qsa_compressed_k_buffer(
+            self.layer_id,
+            metadata.head_write_locs,
+            self.normalize_compressed_keys(pooled, rope),
+        )
 
     def _extend_group_locs(self, metadata, num_rows: int):
         """Each planned group's member rows in the chunk, and their int32 copy when
