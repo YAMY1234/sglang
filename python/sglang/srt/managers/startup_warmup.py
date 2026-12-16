@@ -28,6 +28,8 @@ from array import array
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import torch
+
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
@@ -97,6 +99,9 @@ def _sweep_rounds(scheduler: Scheduler, batch_sizes: List[int], prompt_len: int)
     return rounds
 
 
+# The serving loops' grad mode: Dynamo guards on it, so entries compiled here under
+# grad mode would all recompile at the first served step.
+@torch.no_grad()
 def run_decode_warmup(
     scheduler: Scheduler,
     *,
