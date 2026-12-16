@@ -37,6 +37,7 @@ max moves differently. A target has to call it.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -344,6 +345,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         n_whole: cutlass.Int32,
         tail_row0: cutlass.Int32,
         n_ctas: cutlass.Int32,
+        n_req: cutlass.Int32,
         stream,
     ):
         def qk():
@@ -399,7 +401,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 
         self.shared_storage = SharedStorage
         bt = cute.make_tensor(
-            bt_ptr, cute.make_layout((self.num_requests, self.bt_width), stride=(self.bt_width, 1))
+            bt_ptr,
+            cute.make_layout(
+                (n_req if self.num_requests is None else self.num_requests, self.bt_width),
+                stride=(self.bt_width, 1),
+            ),
         )
         req = cute.make_tensor(req_ptr, cute.make_layout((rows,), stride=(1,)))
         gs = cute.make_tensor(gs_ptr, cute.make_layout((3,), stride=(1,)))
@@ -1071,7 +1077,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for t in cutlass.range_constexpr(rpr):
             row = r0 + t
             xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
+            n_req = mBT.shape[0] if self.num_requests is None else self.num_requests
+            okr = (row < rows) & (xr >= 0) & (xr < n_req)
             rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
             handled = handled | cutlass.Int32(
                 cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
@@ -1429,6 +1436,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 _COMPILED: dict = {}
 #: (floor, geometry) pairs whose every reachable launch plan is compiled.
 _PLANNED: set = set()
+# J2 (DEPSTACK3): the block table's request count is a runtime argument, not a compile constant, so one compile
+# per launch plan serves every batch size (graph capture compiled each captured size's plans again: ~350 s a boot).
+# A plan a later, larger batch needs compiles on its first call (once, not per size). Bitwise by construction.
+_DYN_REQ = os.environ.get("SGLANG_Q38_QSA_VERIFY_DYN_REQ", "0") == "1"
+_DYN_REQ_PLAN_GROUPS = int(os.environ.get("SGLANG_Q38_QSA_VERIFY_DYN_REQ_PLAN_GROUPS", "0") or 0)
 
 
 def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
@@ -1667,7 +1679,7 @@ def fp8_sparse_gqa_verify_grouped(
         tail,
         float(softmax_scale),
         num_pages,
-        tuple(block_table.shape),
+        (-1, block_table.shape[1]) if _DYN_REQ else tuple(block_table.shape),
         tuple(k_cache.stride()[:3]),
         (0, 0),
         tuple(q.stride()[:2]),
@@ -1708,6 +1720,7 @@ def fp8_sparse_gqa_verify_grouped(
         cutlass.Int32(n_whole),
         cutlass.Int32(tail_row0),
         cutlass.Int32(n_ctas),
+        cutlass.Int32(block_table.shape[0]),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
     merge_args = (
@@ -1728,7 +1741,7 @@ def fp8_sparse_gqa_verify_grouped(
         scale=float(softmax_scale),
         num_pages=num_pages,
         bt_width=block_table.shape[1],
-        num_requests=block_table.shape[0],
+        num_requests=None if _DYN_REQ else block_table.shape[0],
         k_strides=tuple(k_cache.stride()[:3]),
         ks_strides=(0, 0),
         q_strides=tuple(q.stride()[:2]),
@@ -1746,7 +1759,7 @@ def fp8_sparse_gqa_verify_grouped(
     if splits_given is None and (floor,) + key[:5] + key[7:] not in _PLANNED:
         _PLANNED.add((floor,) + key[:5] + key[7:])
         # A group is one request's rows: at most a block-table row's worth of them.
-        max_groups = block_table.shape[0]
+        max_groups = max(block_table.shape[0], _DYN_REQ_PLAN_GROUPS) if _DYN_REQ else block_table.shape[0]
         for plan_splits_, plan_tail in reachable_plans(
             max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
         ):
@@ -1782,6 +1795,7 @@ def fp8_sparse_gqa_verify_grouped(
         n_whole,
         tail_row0,
         n_ctas,
+        block_table.shape[0],
     )
     if merged <= 0:
         return out
