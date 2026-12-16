@@ -1019,6 +1019,8 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            if req.phor_read is not None and not self.phor_p.check(req):
+                req.phor_failed = True
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
 
@@ -1035,6 +1037,11 @@ class SchedulerDisaggregationPrefillMixin:
                 # Test hook: exercise the release/requeue retry path.
                 if req.pending_bootstrap and should_force_retry(req):
                     self.optimistic_release_and_requeue(req)
+                    advance_logprob_pt(i, req)
+                    continue
+
+                if req.phor_failed:
+                    self.phor_release_and_recompute(req)
                     advance_logprob_pt(i, req)
                     continue
 
@@ -1166,7 +1173,11 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if (
+                    self.enable_overlap
+                    and not req.pending_bootstrap
+                    and not req.phor_failed
+                ):
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -1510,6 +1521,8 @@ class SchedulerDisaggregationPrefillMixin:
     ) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
+        if req.phor_read is not None or req.phor_failed:
+            return
 
         # Staging sends into positional grid slots, so the early-send boundary
         # must stay stable across the request's batches: snapshot the at-rest
@@ -1733,7 +1746,11 @@ class SchedulerDisaggregationPrefillMixin:
             payloads = {
                 StateType.MAMBA: _mamba_payload,
                 StateType.QSA_PENDING: _qsa_pending_payload,
-                StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+                StateType.QSA_COMPRESSED: (
+                    _full_kv_pages_payload
+                    if self.phor_p is None
+                    else _dsa_pages_payload  # pages [decode_prefix_len, seq_len)
+                ),
                 StateType.SWA: _swa_payload,
                 StateType.DSA: _dsa_pages_payload,
                 StateType.DSA_TAIL: _dsa_tail_payload,
@@ -1854,6 +1871,29 @@ class SchedulerDisaggregationPrefillMixin:
             self.forward_stream if self.enable_overlap else torch.cuda.current_stream()
         )
         req.disagg_kv_sender._early_send_wait_event = ev
+
+    def phor_release_and_recompute(self: Scheduler, req: Req) -> None:
+        """A PHOR prefix read whose entry changed under it: drop everything this
+        attempt computed and prefill the request again without a read. Nothing
+        was sent (sends wait for the verdict); decode's mapped prefix and
+        decode_prefix_len stand."""
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.start_send_idx = req.disagg_decode_prefix_len
+        self.clear_pending_chunk_send(req)
+        req.tmp_end_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.phor_failed = False
+        req.phor_noread = True
+        req.advance_cache_request_handle()
+        logger.info("PHOR: req %s recomputes (prefix entry changed during the read)", req.rid)
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        self.waiting_queue.insert(0, req)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

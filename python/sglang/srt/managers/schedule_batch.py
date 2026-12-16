@@ -1453,6 +1453,12 @@ class Req(ReqDllmMixin):
         # At-rest device-resident prefix end, snapshotted on the request's
         # first prefill batch; the cached-prefix early-send never goes past it.
         self.early_send_prefix_end: Optional[int] = None
+        # PHOR3: P's prefix read at pick (phor.PhorP), its verdict, and a recompute opt-out;
+        # D's retained-prompt bookkeeping (phor.PhorD).
+        self.phor_read = None
+        self.phor_failed: bool = False
+        self.phor_noread: bool = False
+        self.phor_d = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should
