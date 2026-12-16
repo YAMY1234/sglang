@@ -10,6 +10,9 @@ equivalent (Q2), not bitwise. SGLANG_Q38_D3_DEP_MIN_ROWS / _MAX_ROWS bound the g
 as for the TP1 D3 (grp=1, split=N, prew=1).
 P' (PFRONT1, `SGLANG_Q38_D3_OPTS=route=1`, default off): the packed gather ranks each local pick inside its expert
 (atomic counts) and D3 builds its tile tables from those ranks (`run_routed`), so the route front does not run.
+L2PF (MOED7, `SGLANG_Q38_D3_L2PF=1` at boot, or `SGLANG_Q38_D3_OPTS=l2pf=1`): the runner is built with D3's pre-wait
+prefetch of the first k (`SGLANG_Q38_D3_L2PF_K`, 8) active local experts' FC1 codes a die half; `run` passes it the
+pack's device list (pack_gather.pf_take) when the pack of this call built one (on / k read per call).
 """
 
 from __future__ import annotations
@@ -102,6 +105,12 @@ def _check(kw, nl) -> Optional[str]:
     return None
 
 
+def _l2pf_opt() -> bool:
+    from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+    return _OPTS.get("l2pf", "1" if _pg.PF_BOOT else "0") == "1"
+
+
 def _get_runner(kw, nl, dev):
     global _runner
     if _runner is None:
@@ -113,7 +122,7 @@ def _get_runner(kw, nl, dev):
         _runner = tk.TcgRunner(dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
                                layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
                                split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl,
-                               p2s=_OPTS.get("p2s", "0") == "1")
+                               p2s=_OPTS.get("p2s", "0") == "1", l2pf=_l2pf_opt())
         logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", _runner.info(), MIN_ROWS, MAX_ROWS)
     if _runner.k.ne != nl:
         raise RuntimeError(f"D3 DEP: runner built for {_runner.k.ne} local experts, layer has {nl}")
@@ -203,8 +212,15 @@ def run(kw, md, rows: int, nl: int) -> torch.Tensor:
         slot = _slots.setdefault(key, len(_slots))
         if slot >= r.nslot:
             raise RuntimeError("D3 DEP: more MoE layers than prew slots")
+    pf = None
+    if r.k.l2pf:  # MOED7 L2PF: the pack's list of this call (None: no PF pack ran, or k = 0)
+        from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+        pf = _pg.pf_take()
+        _log_once(f"D3 L2PF {'engaged' if pf else 'not taken (no PF pack list)'}: rows={rows} local={nl} "
+                  f"k={(pf[1] & 255) if pf else 0}")
     g2 = r(w13, kw["gemm1_weights_scale"], kw["gemm2_weights"], kw["gemm2_weights_scale"], kw["hidden_states"],
            kw["hidden_states_scale"], md, slot=slot, a1=kw["output1_scale_gate_scalar"], a2=kw["output2_scale_scalar"],
-           norm=_layers[key].w2_input_scale_quant)
+           norm=_layers[key].w2_input_scale_quant, pf=pf)
     _log_once(f"D3 DEP engaged: rows={rows} local={nl} range {MIN_ROWS}-{MAX_ROWS} opts {_OPTS}")
     return g2

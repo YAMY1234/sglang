@@ -187,6 +187,9 @@ KEYS = {
     # FX (MOED5): packed_moe reads pack_gather.FX per call (FX packs built at boot only when on); the routed MoE call
     # picks the FX front from the ids buffer, so an arm with FX off runs today's pack + front unchanged
     "SGLANG_Q38_FRONT_FX": [("sglang.srt.layers.q38_dp.pack_gather", "FX", _b())],
+    # L2PF (MOED7): the PF packs and D3's l2pf runner are built at boot only when on; on / k read per call
+    "SGLANG_Q38_D3_L2PF": [("sglang.srt.layers.q38_dp.pack_gather", "PF", _b())],
+    "SGLANG_Q38_D3_L2PF_K": [("sglang.srt.layers.q38_dp.pack_gather", "PF_K", lambda v: int("8" if v is None else v))],
     # DPSYNC1 P2 (5a2d2d8a77a): rs_inject fin hoists the first peer's e2p / weight loads above the PDL wait behind D3
     "SGLANG_Q38_DP_RS_FIN_HOIST": [("sglang.srt.layers.q38_dp.lamport_rs_inject", "_HOIST", _b())],
     # DRAFT1 F6: the MTP forward runs in one LamportSteps region per call (qwen4_exp_mtp reads it per call)
@@ -202,6 +205,7 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
             "SGLANG_Q38_DP_PACK_PX": "the PX pack is built only when on at boot (with SGLANG_Q38_DP_PACK_PDL=1)",
             "SGLANG_Q38_FRONT_FX": "the FX packs and their armed ids buffer are built only when on at boot",
+            "SGLANG_Q38_D3_L2PF": "the L2PF packs and D3's l2pf runner are built only when on at boot",
             "SGLANG_Q38_DRAFT_FP8_DFIN": "the draft's FP8 experts are made deferred-capable at load only when on"}
 
 _cur = 0

@@ -89,6 +89,22 @@ FX_PTRS: set = set()
 FX_PENDING: list = [None]
 _FX_LG: dict = {}
 _FX_WARNED: list = []
+#: L2PF (MOED7): D3 prefetches the routed experts' FC1 codes into L2 before its PDL wait, from a device list the PF
+#: pack's routing warp builds as each row's ids arrive: this rank's active local experts (a 128-bit mask), the
+#: arrival count, and the last arrival's globaltimer (q38_tcg_moe `l2pf`). Cache hints only: outputs are bitwise.
+#: PF on / PF_K experts a die half: both read per call (q38_ab keys); the PF packs and D3's l2pf runner are built at
+#: boot only when PF_BOOT. LATE: a D3 warp that reads the list more than LATE ns after the last arrival skips it.
+PF = os.environ.get("SGLANG_Q38_D3_L2PF", "0") == "1"
+PF_BOOT = PF
+PF_K = int(os.environ.get("SGLANG_Q38_D3_L2PF_K", "8"))
+PF_LATE_NS = int(os.environ.get("SGLANG_Q38_D3_L2PF_LATE_NS", "2500"))
+#: state words: mask [0, 4), arrived 4, last-arrival time 5 (globaltimer_lo | 1, 0 = not yet), D3 exit count 6 (the
+#: last D3 warp zeroes 0..6), 7 D3 warps that issued (never reset; a bench / engagement counter)
+PF_WORDS = 8
+#: (state, rows, k) of the last PF pack launch until D3 takes it (q38_d3_dep.run)
+PF_PENDING: list = [None]
+_PF_STATE: dict = {}
+_PF_WARNED: list = []
 
 
 @dsl_user_op
@@ -135,6 +151,61 @@ def _st_v2_rlx(addr: Int64, w0: Int32, w1: Int32, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _pf_or(m0, m1, m2, m3, w, ok, lo: int, nl: int, *, loc=None, ip=None):
+    """L2PF: (m0..m3) with the bit of packed word `w`'s expert set when `ok` != 0 (a pick slot, not padding) and the
+    expert is one of this rank's `nl` (<= 128) local experts [lo, lo + nl); bit e - lo of the 128-bit mask."""
+    out = _mdf._asm(
+        _mdf._struct(4),
+        [_mdf._i32(v, loc, ip) for v in (m0, m1, m2, m3, w, ok)],
+        "{\n\t.reg .b32 e, b, s;\n\t.reg .pred p, q;\n\t"
+        f"shr.u32 e, $8, 16;\n\tsub.u32 e, e, {int(lo)};\n\tsetp.lt.u32 p, e, {int(nl)};\n\t"
+        "setp.ne.b32 q, $9, 0;\n\tand.pred p, p, q;\n\t"
+        "and.b32 s, e, 31;\n\tmov.b32 b, 1;\n\tshl.b32 b, b, s;\n\tselp.b32 b, b, 0, p;\n\tshr.u32 e, e, 5;\n\t"
+        + "".join(f"setp.eq.u32 q, e, {i};\n\tselp.b32 s, b, 0, q;\n\tor.b32 ${i}, ${i + 4}, s;\n\t" for i in range(4))
+        + "}",
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        loc=loc,
+        ip=ip,
+    )
+    return _mdf._unpack(out, 4, loc, ip)
+
+
+@dsl_user_op
+def _redux_or(x, *, loc=None, ip=None):
+    return Int32(_mdf._asm(_mdf.T.i32(), [_mdf._i32(x, loc, ip)], "redux.sync.or.b32 $0, $1, 0xffffffff;", "=r,r",
+                           loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _pf_publish(pf: Int64, m0, m1, m2, m3, rows, *, loc=None, ip=None) -> None:
+    """L2PF, one thread a CTA: OR the CTA's mask words into the state, count the arrival (acq_rel), and the arrival
+    that completes `rows` stores the globaltimer (release): a reader that sees it nonzero sees every CTA's mask."""
+    _mdf._asm(
+        None,
+        [_mdf._i64(pf, loc, ip)] + [_mdf._i32(v, loc, ip) for v in (m0, m1, m2, m3, rows)],
+        "{\n\t.reg .pred p;\n\t.reg .b32 o, t;\n\t"
+        + "".join(f"setp.ne.b32 p, ${i + 1}, 0;\n\t@p red.relaxed.gpu.global.or.b32 [$0+{4 * i}], ${i + 1};\n\t"
+                  for i in range(4))
+        + "atom.acq_rel.gpu.global.add.u32 o, [$0+16], 1;\n\tsub.u32 t, $5, 1;\n\tsetp.eq.u32 p, o, t;\n\t"
+        "mov.u32 t, %globaltimer_lo;\n\tor.b32 t, t, 1;\n\t@p st.release.gpu.global.b32 [$0+20], t;\n\t}",
+        "l,r,r,r,r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _pf_vec(m0, m1, m2, m3, w0, w1, w2, w3, kk, PFNL: cutlass.Constexpr, PFLO: cutlass.Constexpr):
+    """L2PF: the mask with routing vector `kk`'s picks (4 kk .. 4 kk + 3; slots past the 10 picks are padding)."""
+    ws_ = (w0, w1, w2, w3)
+    for j in cutlass.range_constexpr(4):
+        ok = _mdf._sel_lt(kk * Int32(4) + Int32(j), Int32(10), Int32(1), Int32(0))
+        m0, m1, m2, m3 = _pf_or(m0, m1, m2, m3, ws_[j], ok, PFLO, PFNL)
+    return m0, m1, m2, m3
 
 
 @dsl_user_op
@@ -392,6 +463,48 @@ def _receive_rk(
                   got[3], r_all[k - 1])
 
 
+@cute.jit
+def _receive_pf(
+    local,
+    nz_vec,
+    ping_base,
+    ws,
+    off,
+    out_ptr,
+    out_col,
+    rows,
+    row,
+    kk,
+    o0,
+    o1,
+    o2,
+    o3,
+    WORLD_SIZE: cutlass.Constexpr,
+    PEER_ORDER: cutlass.Constexpr,
+    SPIN_NS: cutlass.Constexpr,
+    PFNL: cutlass.Constexpr,
+    PFLO: cutlass.Constexpr,
+):
+    """`_receive` of routing vector `kk` (packed ids, 40-byte rows) that also returns this rank's active local experts
+    among the vector's picks, the own row's (`o0..o3`) and each peer's once it is stored (L2PF mask words)."""
+    first = []
+    for k in cutlass.range_constexpr(1, WORLD_SIZE):
+        first.append(
+            local.load(
+                ping_base + Int64(PEER_ORDER[k]) * ws + off, 4, alignment=_ALIGN, is_volatile=True
+            )
+        )
+    m0, m1, m2, m3 = _pf_vec(Int32(0), Int32(0), Int32(0), Int32(0), o0, o1, o2, o3, kk, PFNL, PFLO)
+    for k in cutlass.range_constexpr(1, WORLD_SIZE):
+        o = ping_base + Int64(PEER_ORDER[k]) * ws + off
+        got = _poll_from(local, o, first[k - 1], SPIN_NS)
+        local.store(nz_vec[0:4, cutlass.align(_ALIGN)], o, 4, alignment=_ALIGN, is_volatile=True)
+        orow = Int64(PEER_ORDER[k]) * Int64(rows) + Int64(row)
+        _st_row(out_ptr + orow * Int64(40) + out_col, kk, got[0], got[1], got[2], got[3], True, SPIN_NS > 0)
+        m0, m1, m2, m3 = _pf_vec(m0, m1, m2, m3, got[0], got[1], got[2], got[3], kk, PFNL, PFLO)
+    return m0, m1, m2, m3
+
+
 @cute.kernel
 def _pack_kernel(
     x_ptr: Int64,
@@ -404,6 +517,7 @@ def _pack_kernel(
     erk_ptr: Int64,
     tw_ptr: Int64,
     cnt_ptr: Int64,
+    pf_ptr: Int64,
     buffers: list[cute.Tensor],
     signal_state: cute.Tensor,
     launch_index: Int32,
@@ -420,6 +534,8 @@ def _pack_kernel(
     NL: cutlass.Constexpr[int] = 0,
     ROFF: cutlass.Constexpr[int] = 0,
     FXNS: cutlass.Constexpr[int] = 0,
+    PFNL: cutlass.Constexpr[int] = 0,
+    PFLO: cutlass.Constexpr[int] = 0,
 ):
     """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
     then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
@@ -468,6 +584,11 @@ def _pack_kernel(
     c2 = Int32(0)
     c3 = Int32(0)
     s16 = Int32(0)
+    # L2PF: this CTA's active local experts (routing warp lanes 0..2; 0 elsewhere)
+    m0 = Int32(0)
+    m1 = Int32(0)
+    m2 = Int32(0)
+    m3 = Int32(0)
     if u < Int32(cv):
         src = x_ptr + (Int64(row) * Int64(a_stride) + Int64(u) * Int64(32)) * Int64(2)
         a0, a1, a2, a3 = _ld_x(src, PX)
@@ -669,6 +790,28 @@ def _pack_kernel(
                 NL,
                 ROFF,
             )
+        elif const_expr(PFNL > 0):
+            m0, m1, m2, m3 = _receive_pf(
+                local,
+                nz_vec,
+                ping_base,
+                ws,
+                off_l,
+                lgo_ptr,
+                Int64(kk) * Int64(16),
+                rows,
+                row,
+                kk,
+                c0,
+                c1,
+                c2,
+                c3,
+                WORLD_SIZE,
+                PEER_ORDER,
+                FXNS,
+                PFNL,
+                PFLO,
+            )
         else:
             _receive(
                 local,
@@ -687,6 +830,15 @@ def _pack_kernel(
                 OWNK and PACKED,
                 FXNS,
             )
+    if const_expr(PFNL > 0):
+        # L2PF: the routing warp (every lane) ORs its lanes' masks; one thread publishes them and the arrival
+        if (u >= Int32(l0)) & (pf_ptr != Int64(0)):
+            r0 = _redux_or(m0)
+            r1 = _redux_or(m1)
+            r2 = _redux_or(m2)
+            r3 = _redux_or(m3)
+            if lane_id == Int32(0):
+                _pf_publish(pf_ptr, r0, r1, r2, r3, rows)
     # Every vector was re-armed by its reader: the slot's count is 0 (CTA 0, a plain store).
     if bidx + tidx == 0:
         slot_count_ptr = (
@@ -716,6 +868,7 @@ def _pack_launch(
     erk_ptr: Int64,
     tw_ptr: Int64,
     cnt_ptr: Int64,
+    pf_ptr: Int64,
     buffers: list[cute.Tensor],
     signal_state: cute.Tensor,
     launch_index: Int32,
@@ -733,6 +886,8 @@ def _pack_launch(
     NL: cutlass.Constexpr[int] = 0,
     ROFF: cutlass.Constexpr[int] = 0,
     FXNS: cutlass.Constexpr[int] = 0,
+    PFNL: cutlass.Constexpr[int] = 0,
+    PFLO: cutlass.Constexpr[int] = 0,
 ) -> None:
     _pack_kernel(
         x_ptr,
@@ -745,6 +900,7 @@ def _pack_launch(
         erk_ptr,
         tw_ptr,
         cnt_ptr,
+        pf_ptr,
         buffers,
         signal_state,
         launch_index,
@@ -761,6 +917,8 @@ def _pack_launch(
         NL,
         ROFF,
         FXNS,
+        PFNL,
+        PFLO,
     ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -790,6 +948,26 @@ def fx_buffer(trip) -> torch.Tensor:
     return buf
 
 
+def pf_state(trip) -> torch.Tensor:
+    """L2PF: the group's state words int32 [PF_WORDS], zero (one per workspace; D3's last warp zeroes words 0..6)."""
+    key = trip.buffer.device.index
+    st = _PF_STATE.get(key)
+    if st is None:
+        st = torch.zeros(PF_WORDS, dtype=torch.int32, device=trip.buffer.device)
+        _PF_STATE[key] = st
+    return st
+
+
+def pf_take():
+    """L2PF: (state, D3 argument word) of the last PF pack launch, once, or None. The word packs k experts a die
+    half (bits 0..7), the pack's rows = its CTAs (bits 8..19) and LATE in 100 ns (bits 20..30)."""
+    p, PF_PENDING[0] = PF_PENDING[0], None
+    if p is None:
+        return None
+    st, rows, k = p
+    return st, min(int(k), 16) | (int(rows) << 8) | (min(PF_LATE_NS // 100, 2047) << 20)
+
+
 def vectors_a_row(hidden: int, experts: int, ownk: bool = False) -> int:
     """16-byte vectors a row travels as."""
     return hidden // 32 + hidden // 256 + (3 if ownk else experts // 8)
@@ -801,7 +979,8 @@ class PackGather:
     build; outside graph capture."""
 
     def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
-                 pdl: bool = _PDL, px: bool = False, ranks: tuple | None = None, fx: int = 0) -> None:
+                 pdl: bool = _PDL, px: bool = False, ranks: tuple | None = None, fx: int = 0,
+                 pf: tuple | None = None) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
@@ -819,9 +998,12 @@ class PackGather:
         # FX (`fx` = the poll bound in ns): packed ids into the armed persistent buffer, read only by the FX front
         self.fx = int(fx)
         assert not self.fx or (self.packed and not self.nl), "FX takes the packed (unranked) owner routing"
+        # L2PF (`pf` = (local experts, first local expert)): the routing warp publishes this rank's active local experts
+        self.pfnl, self.pflo = pf if pf is not None else (0, 0)
+        assert not self.pfnl or (self.packed and not self.nl and self.pfnl in (64, 128) and self.pflo % self.pfnl == 0), pf
         key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed) + ((True,) if self.pdl else ()) + (
             ("px",) if self.px else ()) + ((("rk", self.nl, self.roff),) if self.nl else ()) + (
-            (("fx", self.fx),) if self.fx else ())
+            (("fx", self.fx),) if self.fx else ()) + ((("pf", self.pfnl, self.pflo),) if self.pfnl else ())
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -852,6 +1034,7 @@ class PackGather:
                 z,
                 z,
                 z,
+                z,
                 fake_buffers,
                 fake_state,
                 zi,
@@ -869,6 +1052,8 @@ class PackGather:
                 self.nl,
                 self.roff,
                 self.fx,
+                self.pfnl,
+                self.pflo,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn
@@ -878,6 +1063,7 @@ class PackGather:
         # the slot it clears ahead, and D3 zeroes the slot it read
         self.cnt = torch.zeros(3 * self.nl + 4, dtype=torch.int32, device=trip.buffer.device) if self.nl else None
         self.lg_fx = fx_buffer(trip) if self.fx else None
+        self.pf_state = pf_state(trip) if self.pfnl else None
 
     def takes(self, rows: int, x: torch.Tensor) -> bool:
         """Every rank answers the same for the group's rows: in the workspace, bf16 `[R, H]` rows."""
@@ -919,6 +1105,15 @@ class PackGather:
             erk = torch.empty(w * rows * 10 + 4, dtype=torch.int32, device=dev)
             tw = torch.empty((w * rows, 10), dtype=torch.bfloat16, device=dev)
             RANKED[lg.data_ptr()] = (erk, tw, self.cnt)
+        pf = 0
+        if self.pfnl and PF and PF_K > 0:  # L2PF: read per call (q38_ab keys); D3 (q38_d3_dep.run) takes the list
+            if PF_PENDING[0] is not None and not _PF_WARNED:
+                _PF_WARNED.append(1)
+                import logging
+
+                logging.getLogger(__name__).warning("L2PF list of an earlier pack was not taken by D3")
+            pf = self.pf_state.data_ptr()
+            PF_PENDING[0] = (self.pf_state, rows, PF_K)
         stream = _raw_stream(dev.index)
         index = trip.steps.next(trip, stream)
         self.fn(
@@ -932,6 +1127,7 @@ class PackGather:
             0 if erk is None else erk.data_ptr(),
             0 if tw is None else tw.data_ptr(),
             0 if self.cnt is None else self.cnt.data_ptr(),
+            pf,
             self.buffers,
             trip.state,
             0 if index is None else index,

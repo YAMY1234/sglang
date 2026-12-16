@@ -82,26 +82,31 @@ def _ready(group, mlp, rows):
         rs = _l42._STATE["rs"]
         for spp in sorted({spp for spp, _ in rs.layouts if rs.hc_count % spp == 0} | {rs.hc_count}):
             rs._fn(spp, True, _VAR)
-        _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
-        if _pg.PX and _S["pack"].pdl:
-            _S["pack_px"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pdl=True, px=True)
-        if _pg.FX_BOOT and OWNK:
-            # FX (MOED5): the same packs writing the armed packed-ids buffer the FX front polls (pack_gather.FX per call)
-            _S["pack_fx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=_S["pack"].pdl,
-                                           fx=_pg.FX_SPIN_NS)
-            if _S["pack_px"] is not None:
-                _S["pack_pxfx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=True, px=True,
-                                                 fx=_pg.FX_SPIN_NS)
         from sglang.srt.layers.moe.moe_runner import q38_d3_dep
 
         ex = mlp.experts
+        # L2PF (MOED7): every packed owner-routing pack also publishes this rank's active local experts for D3's
+        # pre-wait FC1 prefetch (built at boot only when on; pack_gather.PF_K per call)
+        pf = None
+        if _pg.PF_BOOT and OWNK and q38_d3_dep.ENABLED and ex.num_local_experts in (64, 128):
+            pf = (ex.num_local_experts, ex.moe_ep_rank * ex.num_local_experts)
+        _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pf=pf)
+        if _pg.PX and _S["pack"].pdl:
+            _S["pack_px"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pdl=True, px=True, pf=pf)
+        if _pg.FX_BOOT and OWNK:
+            # FX (MOED5): the same packs writing the armed packed-ids buffer the FX front polls (pack_gather.FX per call)
+            _S["pack_fx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=_S["pack"].pdl,
+                                           fx=_pg.FX_SPIN_NS, pf=pf)
+            if _S["pack_px"] is not None:
+                _S["pack_pxfx"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True, pdl=True, px=True,
+                                                 fx=_pg.FX_SPIN_NS, pf=pf)
         if q38_d3_dep.ROUTE and OWNK and ex.num_local_experts in (64, 128):
             # P': a second pack that ranks this rank's picks for D3's route mode
             _S["pack_rk"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=True,
                                            ranks=(ex.num_local_experts, ex.moe_ep_rank * ex.num_local_experts))
         logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
                        f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None} ranks={_S['pack_rk'] is not None} "
-                       f"fx={_S['pack_fx'] is not None}")
+                       f"fx={_S['pack_fx'] is not None} l2pf={pf}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -179,6 +184,8 @@ def install():
                 pack = _S["pack_pxfx"] if pack is _S["pack_px"] else _S["pack_fx"]
                 _once(("fx", rows), f"FX_PACK_ENGAGED rows={rows} px={pack is _S['pack_pxfx']}")
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
+            if pack.pfnl:
+                _once(("l2pf", rows, _pg.PF, _pg.PF_K), f"L2PF_PACK rows={rows} on={_pg.PF} k={_pg.PF_K}")
             if ev is not None:  # SF', routed first: the pack is captured, now the shared expert (after the router)
                 _fork_shared(mlp, input, rows, ev)
             _S["stash"] = (input, xq, xsf, lg)

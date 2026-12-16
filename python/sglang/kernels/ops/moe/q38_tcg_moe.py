@@ -363,6 +363,87 @@ def as_f32(x, *, loc=None, ip=None):
     return Float32(llvm.bitcast(T.f32(), Int32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
 
 
+# L2PF (MOED7): the routed experts' FC1 codes into L2 before griddepcontrol.wait, from the pack's device list
+# (pack_gather `pf`: state words mask [0, 4), arrived 4, last-arrival globaltimer_lo 5, exit count 6, issued 7)
+PF_WARPS = 4                  # epilogue warps 0-3 (idle until the tables)
+PF_EXP = FC1_N * H // 2       # FC1 code bytes an expert
+PF_CPE = PF_EXP // 4096       # 4 KiB chunks (one warp prefetch: 32 lines) an expert
+PF_BOUND_NS = 4000            # wait for the pack's last arrival at most this long (then no prefetch)
+
+
+@dsl_user_op
+def _shfl_idx(x, src, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [_i32(x, loc, ip), _i32(src, loc, ip)], "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+                      "=r,r,r", loc, ip))
+
+
+@dsl_user_op
+def _pf_wait(pfs, late, *, loc=None, ip=None):
+    """L2PF: (t, mask words) once the pack's last arrival is published (bounded by PF_BOUND_NS); t = 0 if it is not,
+    or if it is more than `late` ns old (the front is past: no prefetch). Signed age: the stamp is globaltimer | 1."""
+    out = _asm(llvm.StructType.get_literal([T.i32()] * 5), [_i64(pfs, loc, ip), _i32(late, loc, ip)],
+               "{ .reg .pred p; .reg .b32 t0, t1, d;\n"
+               "mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; mov.b32 $4, 0; mov.u32 t0, %globaltimer_lo;\n"
+               "PF_POLL:\nld.acquire.gpu.global.b32 $0, [$5+20]; setp.ne.b32 p, $0, 0; @p bra PF_GOT;\n"
+               f"mov.u32 t1, %globaltimer_lo; sub.u32 d, t1, t0; setp.lt.u32 p, d, {PF_BOUND_NS}; @p bra PF_POLL;\n"
+               "bra PF_END;\nPF_GOT:\nld.relaxed.gpu.global.b32 $1, [$5]; ld.relaxed.gpu.global.b32 $2, [$5+4];\n"
+               "ld.relaxed.gpu.global.b32 $3, [$5+8]; ld.relaxed.gpu.global.b32 $4, [$5+12];\n"
+               "mov.u32 t1, %globaltimer_lo; sub.u32 d, t1, $0; setp.gt.s32 p, d, $6; @p mov.b32 $0, 0;\n"
+               "PF_END:\n}", "=&r,=&r,=&r,=&r,=&r,l,r,~{memory}", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(5))
+
+
+@dsl_user_op
+def _pf_list(w0, w1, w2, w3, k, lane, t, ne: int, *, loc=None, ip=None):
+    """L2PF, lane j: (e, n, a, hs) for list slot j = (die half j & 1, rank j >> 1): e = the half's (j >> 1)-th active
+    local expert (ascending, D3's FC1 job order); n = k0 + k1 entries (k_h = min(k, actives of half h); 0 if t == 0);
+    entry i is slot i below 2a (a = min(k0, k1)), then slot 2 (i - a) + hs of the half hs with more."""
+    pc = ("popc.b32 c0, $4; popc.b32 c, $5; add.u32 c0, c0, c; popc.b32 c1, $6; popc.b32 c, $7; add.u32 c1, c1, c;"
+          "selp.b32 lo, $6, $4, z; selp.b32 hi, $7, $5, z;" if ne == 128 else
+          "popc.b32 c0, $4; popc.b32 c1, $5; selp.b32 lo, $5, $4, z; mov.b32 hi, 0;")
+    nth = "".join("setp.ne.u32 q, i, 0; @q sub.u32 c, m, 1; @q and.b32 m, m, c; @q sub.u32 i, i, 1;\n"
+                  for _ in range(15))
+    out = _asm(llvm.StructType.get_literal([T.i32()] * 4),
+               [_i32(v, loc, ip) for v in (w0, w1, w2, w3, k, lane, t)],
+               "{ .reg .pred p, q, z; .reg .b32 h, r, c0, c1, k0, k1, lo, hi, c, m, i;\n"
+               "and.b32 h, $9, 1; shr.u32 r, $9, 1; setp.ne.u32 z, h, 0;\n" + pc + "\n"
+               "min.u32 k0, c0, $8; min.u32 k1, c1, $8;\n"
+               "popc.b32 c, lo; setp.lt.u32 p, r, c; selp.b32 m, lo, hi, p; selp.b32 c, 0, c, p; sub.u32 i, r, c;\n"
+               + nth +
+               "neg.s32 c, m; and.b32 c, m, c; sub.u32 c, c, 1; popc.b32 c, c; selp.b32 i, 0, 32, p; add.u32 c, c, i;\n"
+               f"selp.b32 i, {ne // 2}, 0, z; add.u32 $0, c, i;\n"
+               "add.u32 $1, k0, k1; setp.eq.u32 q, $10, 0; @q mov.b32 $1, 0;\n"
+               "min.u32 $2, k0, k1; setp.gt.u32 q, k0, k1; selp.b32 $3, 0, 1, q; }",
+               "=&r,=&r,=&r,=&r,r,r,r,r,r,r,r", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _pf_src(idx, a, hs, *, loc=None, ip=None):
+    """L2PF: the lane holding list entry `idx` (see _pf_list)."""
+    return Int32(_asm(T.i32(), [_i32(v, loc, ip) for v in (idx, a, hs)],
+                      "{ .reg .pred p; .reg .b32 t, u; shl.b32 t, $2, 1; setp.lt.u32 p, $1, t;"
+                      " sub.u32 u, $1, $2; shl.b32 u, u, 1; add.u32 u, u, $3; selp.b32 $0, $1, u, p; }",
+                      "=r,r,r,r", loc, ip, side=False))
+
+
+@dsl_user_op
+def _pf_line(addr, *, loc=None, ip=None):
+    _asm(None, [_i64(addr, loc, ip)], "prefetch.global.L2 [$0];", "l,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _pf_done(pfs, last, issued, *, loc=None, ip=None):
+    """L2PF, one lane a warp: count an issuing warp (word 7), then the exit; the last of `last + 1` exits zeroes the
+    state words 0..6 (every reader has read the mask before its exit: acq_rel)."""
+    _asm(None, [_i64(pfs, loc, ip), _i32(last, loc, ip), _i32(issued, loc, ip)],
+         "{ .reg .pred p; .reg .b32 o, z; mov.b32 z, 0;\n"
+         "setp.ne.b32 p, $2, 0; @p red.relaxed.gpu.global.add.u32 [$0+28], 1;\n"
+         "atom.acq_rel.gpu.global.add.u32 o, [$0+24], 1; setp.eq.u32 p, o, $1;\n"
+         "@p st.relaxed.gpu.global.v4.b32 [$0], {z, z, z, z}; @p st.relaxed.gpu.global.v2.b32 [$0+16], {z, z};\n"
+         "@p st.relaxed.gpu.global.b32 [$0+24], z; }", "l,r,r,~{memory}", loc, ip)
+
+
 # ------------------------------------------------------------------------------------------------- kernel
 class _Layout:
     """Smem byte offsets: the weight ring (as many 128 x 640 stages as smem and TMEM hold), the FC1 epilogue's
@@ -405,8 +486,13 @@ class TcgMoE:
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
                  ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
-                 n_exp: int = E, p2s: bool = False, route: bool = False, unsafe_nowait: bool = False):
+                 n_exp: int = E, p2s: bool = False, route: bool = False, unsafe_nowait: bool = False,
+                 l2pf: bool = False):
         self.G = grid
+        # l2pf (MOED7): before griddepcontrol.wait, warps 0-3 prefetch the first k active local experts of each die
+        # half's FC1 codes into L2 from the pack's device list (`pfs` / `pfa`; pfa & 255 = 0: off at run time)
+        assert not l2pf or n_exp in (64, 128), n_exp
+        self.l2pf = l2pf
         # unsafe_nowait (route only; the fuzz's unsafe twin): skip griddepcontrol.wait, so the tables race the pack
         assert not unsafe_nowait or route
         self.nowait = unsafe_nowait
@@ -448,9 +534,10 @@ class TcgMoE:
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                  x: Int64, xsf: Int64, p2t: Int64, t_e: Int64, t_lim: Int64, ntiles: Int64, hq: Int64, hs: Int64,
-                 g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, stream: cuda.CUstream):
+                 g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, pfs: Int64, pfw: Int64,
+                 pfa: Int32, stream: cuda.CUstream):
         self.kernel(tmap13, w13_sf, tmap2, w2_sf, a1, a2, norm, x, xsf, p2t, t_e, t_lim, ntiles, hq, hs, g2, wfl,
-                    ctrl, sm_die, dbg, tsb).launch(grid=[self.G, 1, 1], block=[THREADS, 1, 1], smem=self.L.smem, stream=stream,
+                    ctrl, sm_die, dbg, tsb, pfs, pfw, pfa).launch(grid=[self.G, 1, 1], block=[THREADS, 1, 1], smem=self.L.smem, stream=stream,
                                          use_pdl=True)
 
     def _misc(self, base):
@@ -494,7 +581,8 @@ class TcgMoE:
     @cute.kernel
     def kernel(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                x: Int64, xsf: Int64, p2t: Int64, t_e: Int64, t_lim: Int64, ntiles: Int64, hq: Int64, hs: Int64,
-               g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64):
+               g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, pfs: Int64, pfw: Int64,
+               pfa: Int32):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -534,6 +622,10 @@ class TcgMoE:
                 first = self._claim(ctrl, misc[_M_DIE])
             if tidx == 0:
                 misc[_M_TAG] = _ldg(ctrl + C_TAG * 4, sem="relaxed", scope="gpu") + 1
+        if cutlass.const_expr(self.l2pf):
+            if warp < PF_WARPS:
+                if (pfa & Int32(255)) != Int32(0):
+                    self._l2pf(pfs, pfw, pfa, bidx, warp)
         if cutlass.const_expr(not self.nowait):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.ts):
@@ -567,6 +659,27 @@ class TcgMoE:
         if warp == MMA_WARP:
             _fence_after()
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM), TMEM_COLS)
+
+    @cute.jit
+    def _l2pf(self, pfs, pfw, pfa, bidx, warp):
+        """Warp `warp` < PF_WARPS (pre-wait): wait for the pack's list (bounded), then prefetch its share of the list's
+        FC1 code lines, 4 KiB a step (chunk c -> warp c mod G PF_WARPS); the last exiting warp re-arms the state."""
+        lane = cute.arch.lane_idx()
+        t, w0, w1, w2, w3 = _pf_wait(pfs, ((pfa >> Int32(20)) & Int32(2047)) * Int32(100))
+        t = _shfl_idx(t, Int32(0))
+        w0 = _shfl_idx(w0, Int32(0))
+        w1 = _shfl_idx(w1, Int32(0))
+        w2 = _shfl_idx(w2, Int32(0))
+        w3 = _shfl_idx(w3, Int32(0))
+        e, n, a, hs = _pf_list(w0, w1, w2, w3, pfa & Int32(255), lane, t, self.ne)
+        c = bidx * Int32(PF_WARPS) + warp
+        while c < n * Int32(PF_CPE):
+            idx = c // Int32(PF_CPE)
+            ee = _shfl_idx(e, _pf_src(idx, a, hs))
+            _pf_line(pfw + Int64(ee) * Int64(PF_EXP) + Int64(c - idx * Int32(PF_CPE)) * Int64(4096) + Int64(lane) * Int64(128))
+            c = c + Int32(self.G * PF_WARPS)
+        if lane == Int32(0):
+            _pf_done(pfs, Int32(self.G * PF_WARPS - 1), n)
 
     @cute.jit
     def _route_cnt(self, erk, e2p, cnt, rc, base):
@@ -1317,11 +1430,11 @@ class TcgRunner:
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
                  c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E, p2s=False, route=False,
-                 unsafe_nowait=False):
+                 unsafe_nowait=False, l2pf=False):
         props = torch.cuda.get_device_properties(dev)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
                         evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, p2s=p2s, route=route,
-                        unsafe_nowait=unsafe_nowait)
+                        unsafe_nowait=unsafe_nowait, l2pf=l2pf)
         if route:  # e2p (the finalize's index map) is written by CTA 0, 16 bytes at a time
             self.e2p = torch.full((NVMAX * TT + 4,), -1, dtype=torch.int32, device=dev)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
@@ -1343,13 +1456,15 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "p2s": self.k.p2s, "route": self.k.route}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "p2s": self.k.p2s, "route": self.k.route,
+                "l2pf": self.k.l2pf}
 
     def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None, erk=None, cnt=None,
-                 rows=0):
+                 rows=0, pf=None):
         """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
         x_sf: the layer input rows (NVFP4, linear scales); md: the tile-32 routing metadata; a1 / a2 / norm: this
-        layer's fp32 alphas and FC2 input scale (default: the runner's). Writes self.g2 rows at the permuted positions."""
+        layer's fp32 alphas and FC2 input scale (default: the runner's); pf: (state, argument word) of the pack's L2PF
+        list (pack_gather.pf_take), taken only by an l2pf runner. Writes self.g2 rows at the permuted positions."""
         key = w1.data_ptr()
         if key not in self.tmaps:
             self.tmaps[key] = (tensor_map(w1.view(torch.uint8).reshape(-1, H // 2), ROWS, KC // 128),
@@ -1368,6 +1483,8 @@ class TcgRunner:
         args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x_fp4), P(x_sf), *tabs,
                 P(self.hq), P(self.hs), P(self.g2), P(self.wfl[slot]), P(self.ctrl[slot]),
                 P(self.smid_die), P(self.dbg), P(self.tsb)]
+        pf = pf if self.k.l2pf else None
+        args += [P(pf[0]) if pf else Int64(0), Int64(w1.data_ptr()), Int32(pf[1] if pf else 0)]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:
             self.compiled = cute.compile(self.k, *args, stream)
