@@ -1,0 +1,755 @@
+"""PHOR3: design B (Atrium form) on PD. D keeps each finished prompt (KV + indexer pages + prompt-end
+recurrent state) as cache; P reads a session prefix from D at pick and keeps no cache of its own.
+
+Off unless SGLANG_PHOR=1 on both roles (P and D must agree: QSA compressed pages go suffix-only on both);
+off, nothing here is imported and every hook is a None check.
+
+D (PhorD): at transfer success the prompt-end item state (Mamba slot + QSA pending ring) is copied into a
+slab slot (one stream-ordered kernel). At finish the prompt pages stay (cache_protected_len covers them) and
+become an entry {slab slot, gen, pages}; pages are refcounted (entries + requests that map them). Eviction is
+LRU, lazy: only when free KV < LOW_WM of the pool, up to HIGH_WM. Evicting bumps the entry's generation
+counter (D HBM, fabric-exported) on a side stream; its pages and slot are reused only after that bump has run
+(quarantine, polled, never waited on). Entries are published to every P over the bootstrap ZMQ channel
+(NOBLOCK). A new request whose prompt extends an entry maps the entry's full pages (zero copy) and asks P for
+the suffix only (decode_prefix_len).
+P (PhorP): an index of D entries (metadata only). At pick, the longest indexed prefix is read with one capped
+gather kernel per index space on a side stream from D's mapped pages into the request's own pages, then the
+entry's generation is read back; the forward waits on the read's CUDA event. At result time a changed
+generation makes only that request recompute.
+"""
+
+from __future__ import annotations
+
+import collections
+import hashlib
+import logging
+import os
+import pickle
+import time
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+logger = logging.getLogger(__name__)
+
+READ_CTAS = int(os.environ.get("SGLANG_PHOR_READ_CTAS", "64"))
+SLAB_SLOTS = int(os.environ.get("SGLANG_PHOR_SLAB", "64"))
+LOW_WM = float(os.environ.get("SGLANG_PHOR_LOW_WM", "0.10"))
+HIGH_WM = float(os.environ.get("SGLANG_PHOR_HIGH_WM", "0.15"))
+MIN_PREFIX = int(os.environ.get("SGLANG_PHOR_MIN_PREFIX", "64"))
+# Test only: pretend every Nth read failed its generation check (exercises the recompute path).
+TEST_FAIL_EVERY = int(os.environ.get("SGLANG_PHOR_TEST_FAIL_EVERY", "0"))
+MSG = b"PHOR"
+
+# ----------------------------------------------------------------------------------------------- hashing
+_W: Optional[np.ndarray] = None
+
+
+def _weights(n: int) -> np.ndarray:
+    global _W
+    if _W is None or len(_W) < n:
+        rng = np.random.default_rng(0x50484F52)
+        _W = rng.integers(1, 2**63, size=max(n, 1 << 18), dtype=np.uint64) | np.uint64(1)
+    return _W[:n]
+
+
+def tokens_np(ids) -> np.ndarray:
+    """Token ids (list, array('q') or ndarray) as int64 (array('q') without a copy)."""
+    return np.asarray(ids, dtype=np.int64)
+
+
+def page_hashes(tok: np.ndarray, page: int, n_pages: int) -> np.ndarray:
+    """H[k] = linear hash of tok[:k*page] for k = 0..n_pages (position-weighted, mod 2^64)."""
+    t = tok[: n_pages * page].astype(np.uint64)
+    h = np.zeros(n_pages + 1, dtype=np.uint64)
+    if n_pages:
+        with np.errstate(over="ignore"):
+            per = (t * _weights(n_pages * page)).reshape(n_pages, page).sum(axis=1, dtype=np.uint64)
+            np.cumsum(per, dtype=np.uint64, out=h[1:])
+    return h
+
+
+def digest(tok: np.ndarray) -> bytes:
+    return hashlib.blake2b(tok.tobytes(), digest_size=16).digest()
+
+
+class Key:
+    """An entry's lookup key: page-boundary hash at k = L1 // page, the tail tokens, a digest of the prompt."""
+
+    __slots__ = ("L1", "k", "hk", "tail", "dig")
+
+    def __init__(self, tok: np.ndarray, page: int):
+        self.L1 = len(tok)
+        self.k = self.L1 // page
+        self.hk = int(page_hashes(tok, page, self.k)[-1])
+        self.tail = tok[self.k * page :].tobytes()
+        self.dig = digest(tok)
+
+
+class Index:
+    """Longest-prefix lookup over prompt-end entries; O(pages) per probe, O(1) per insert/remove."""
+
+    def __init__(self, page: int):
+        self.page = page
+        self.by_hk: Dict[int, list] = {}
+
+    def add(self, key: Key, val) -> None:
+        self.by_hk.setdefault(key.hk, []).append((key, val))
+
+    def remove(self, key: Key, val) -> None:
+        lst = self.by_hk.get(key.hk)
+        if lst is None:
+            return
+        lst[:] = [kv for kv in lst if kv[1] is not val]
+        if not lst:
+            del self.by_hk[key.hk]
+
+    def __len__(self):
+        return sum(len(v) for v in self.by_hk.values())
+
+    def probe(self, tok: np.ndarray, accept=None):
+        """Best (key, val) with key.L1 < len(tok), tok[:L1] == the entry's prompt; else None."""
+        if not self.by_hk:
+            return None
+        L = len(tok)
+        n = (L - 1) // self.page
+        H = page_hashes(tok, self.page, n)
+        for k in range(n, -1, -1):
+            lst = self.by_hk.get(int(H[k]))
+            if not lst:
+                continue
+            best = None
+            for key, val in lst:
+                if key.k != k or key.L1 >= L or (best is not None and key.L1 <= best[0].L1):
+                    continue
+                if tok[k * self.page : key.L1].tobytes() != key.tail or digest(tok[: key.L1]) != key.dig:
+                    continue
+                if accept is not None and not accept(val):
+                    continue
+                best = (key, val)
+            if best is not None:
+                return best
+        return None
+
+
+# ----------------------------------------------------------------------------------------------- fabric
+def _ck(res):
+    err = res[0]
+    if int(err) != 0:
+        raise RuntimeError(f"CUDA driver error {err}")
+    return res[1:] if len(res) > 2 else (res[1] if len(res) == 2 else None)
+
+
+def fab_export(ptr: int) -> dict:
+    """Fabric handle of the VMM allocation holding ptr (Mooncake NVLinkAllocator memory)."""
+    from cuda.bindings import driver as cu
+
+    base, size = _ck(cu.cuMemGetAddressRange(cu.CUdeviceptr(ptr)))
+    h = _ck(cu.cuMemRetainAllocationHandle(ptr))
+    fh = _ck(cu.cuMemExportToShareableHandle(h, cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0))
+    return dict(base=int(base), size=int(size), fh=bytes(fh.data).hex())
+
+
+def fab_import(entries: List[dict], dev_ord: int) -> Dict[int, int]:
+    """Import + map each distinct remote segment once; returns {remote base: local va}."""
+    from cuda.bindings import driver as cu
+
+    out = {}
+    for e in entries:
+        if e["base"] in out:
+            continue
+        fh = cu.CUmemFabricHandle()
+        fh.data = bytes.fromhex(e["fh"])
+        try:
+            h = _ck(cu.cuMemImportFromShareableHandle(fh, cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC))
+        except Exception:
+            h = _ck(cu.cuMemImportFromShareableHandle(fh.getPtr(), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC))
+        va = _ck(cu.cuMemAddressReserve(e["size"], 0, 0, 0))
+        _ck(cu.cuMemMap(va, e["size"], 0, h, 0) + (None,))
+        acc = cu.CUmemAccessDesc()
+        acc.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        acc.location.id = dev_ord
+        acc.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        _ck(cu.cuMemSetAccess(va, e["size"], [acc], 1) + (None,))
+        out[e["base"]] = int(va)
+    return out
+
+
+def fabric_mempool(device):
+    """A torch MemPool whose segments are fabric-exportable (the allocator Mooncake MNNVL uses)."""
+    from mooncake.allocator import NVLinkAllocator
+
+    return torch.cuda.MemPool(NVLinkAllocator.get_allocator(device).allocator())
+
+
+# ----------------------------------------------------------------------------------------------- kernels
+_K = {}
+
+
+def kernels():
+    if _K:
+        return _K
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=["npages", "total"])
+    def _pages(src_tab, dst_tab, words_tab, sp, dp, npages, total, BLOCK: tl.constexpr):
+        # work item w = (buffer k, page i); 8-byte words; CTAs capped by the grid.
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        offs = tl.arange(0, BLOCK)
+        for w in range(pid, total, nprog):
+            k = w // npages
+            i = w % npages
+            nw = tl.load(words_tab + k)
+            s = tl.load(src_tab + k).to(tl.pointer_type(tl.int64))
+            d = tl.load(dst_tab + k).to(tl.pointer_type(tl.int64))
+            so = tl.load(sp + i) * nw
+            do = tl.load(dp + i) * nw
+            for o in range(0, nw, BLOCK):
+                m = o + offs < nw
+                v = tl.load(s + so + o + offs, mask=m)
+                tl.store(d + do + o + offs, v, mask=m)
+
+    @triton.jit(do_not_specialize=["s_fix", "s_row", "d_fix", "d_row", "nbuf"])
+    def _items(src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, nbuf,
+               NCH: tl.constexpr, BLOCK: tl.constexpr):
+        # one item per buffer; index = fixed, or (kind 0: device scalar, kind 1: row); split in NCH chunks.
+        pid = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        offs = tl.arange(0, BLOCK)
+        sdv = tl.load(s_dev)
+        ddv = tl.load(d_dev)
+        for w in range(pid, nbuf * NCH, nprog):
+            k = w // NCH
+            c = w % NCH
+            nw = tl.load(words_tab + k)
+            kind = tl.load(kind_tab + k)
+            si = tl.where(s_fix >= 0, s_fix, tl.where(kind == 0, sdv, s_row))
+            di = tl.where(d_fix >= 0, d_fix, tl.where(kind == 0, ddv, d_row))
+            s = tl.load(src_tab + k).to(tl.pointer_type(tl.int64)) + si * nw
+            d = tl.load(dst_tab + k).to(tl.pointer_type(tl.int64)) + di * nw
+            per = (nw + NCH - 1) // NCH
+            lo = c * per
+            hi = tl.minimum(lo + per, nw)
+            for o in range(lo, hi, BLOCK):
+                m = o + offs < hi
+                v = tl.load(s + o + offs, mask=m)
+                tl.store(d + o + offs, v, mask=m)
+
+    @triton.jit(do_not_specialize=["slot"])
+    def _gen(gen_tab, slot, out):
+        # after the gather on the same stream: the entry's current generation, bypassing caches.
+        g = tl.load(gen_tab).to(tl.pointer_type(tl.int64))
+        tl.store(out, tl.load(g + slot, volatile=True))
+
+    _K.update(pages=_pages, items=_items, gen=_gen)
+    return _K
+
+
+def launch_pages(src_tab, dst_tab, words_tab, sp, dp, ctas=None):
+    npages = int(sp.numel())
+    total = int(src_tab.numel()) * npages
+    if total:
+        kernels()["pages"][(max(1, min(ctas or READ_CTAS, total)),)](
+            src_tab, dst_tab, words_tab, sp, dp, npages, total, BLOCK=1024)
+
+
+def launch_items(src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, ctas=None):
+    nbuf = int(src_tab.numel())
+    if nbuf:
+        kernels()["items"][(max(1, min(ctas or READ_CTAS, nbuf * 4)),)](
+            src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, nbuf, NCH=4, BLOCK=1024)
+
+
+# ----------------------------------------------------------------------------------------------- layout
+PAGE_STATES = ("qsa_compressed",)
+ITEM_STATES = {"mamba": 0, "qsa_pending": 1}  # kind 0: index from a device scalar (Mamba slot); 1: request row
+
+
+def layout_of(kv_args) -> dict:
+    """The PD transfer's own buffers, split by index space: page-indexed (KV incl. draft, QSA compressed)
+    and item-indexed (Mamba slot, QSA pending ring by request row). addr = ptr + index * item_len."""
+    page = [(int(p), int(n)) for p, n in zip(kv_args.kv_data_ptrs, kv_args.kv_item_lens)]
+    item = []
+    for st, ptrs, lens in zip(kv_args.state_types, kv_args.state_data_ptrs, kv_args.state_item_lens):
+        name = st.value
+        if name in PAGE_STATES:
+            page += [(int(p), int(n)) for p, n in zip(ptrs, lens)]
+        elif name in ITEM_STATES:
+            item += [(int(p), int(n), ITEM_STATES[name]) for p, n in zip(ptrs, lens)]
+        else:
+            raise RuntimeError(f"PHOR: state type {name} not supported")
+    for p, n, *_ in page + item:
+        if p % 8 or n % 8:
+            raise RuntimeError(f"PHOR: buffer {p:#x} item {n} not 8-byte aligned")
+    return dict(page=page, item=item)
+
+
+def _i64(vals, device) -> torch.Tensor:
+    return torch.tensor(list(vals), dtype=torch.int64, device=device)
+
+
+def _h2d(arr: np.ndarray, device) -> torch.Tensor:
+    return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.int64)).pin_memory().to(device, non_blocking=True)
+
+
+def warmup(dev) -> None:
+    """Compile the three kernels at startup (a first-pick JIT costs ~0.7 s)."""
+    buf = torch.zeros(64, dtype=torch.int64, device=dev)
+    tab = _i64([buf.data_ptr()], dev)
+    one = _i64([1], dev)
+    zero = torch.zeros(1, dtype=torch.int64, device=dev)
+    launch_pages(tab, tab, one, zero, zero)
+    launch_items(tab, tab, one, zero, -1, 0, zero, -1, 0, zero)
+    kernels()["gen"][(1,)](tab, 0, buf[1:2])
+    torch.cuda.synchronize(dev)
+
+
+def _state_slot(alloc, table, row_slice) -> torch.Tensor:
+    """The request's Mamba slot id on device (the PD transfer's _mamba_payload, without .cpu())."""
+    ids = alloc.state_ids(table.state_sub_pool).ids(table.req_index_to_mamba_index_mapping[row_slice])
+    assert ids.numel() == 1, f"PHOR: {ids.numel()} state ids per request"
+    return ids.reshape(1).to(torch.int64)
+
+
+def _check_identity_translation(allocator) -> None:
+    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+
+    f = type(allocator).translate_kv_indices_for_transfer
+    if f is not BaseTokenToKVPoolAllocator.translate_kv_indices_for_transfer:
+        raise RuntimeError("PHOR: virtual KV ids (unified pool) not supported")
+
+
+# ----------------------------------------------------------------------------------------------- decode side
+class _Entry:
+    __slots__ = ("slot", "gen", "key", "pages", "uses")
+
+    def __init__(self, slot, gen, key, pages):
+        self.slot, self.gen, self.key, self.pages, self.uses = slot, gen, key, pages, 0
+
+
+class _DReq:
+    """Per-request D state: the slab slot holding its prompt-end state, and the entry pages it maps."""
+
+    __slots__ = ("slot", "mapped", "entry")
+
+    def __init__(self):
+        self.slot = None
+        self.mapped = None
+        self.entry = None
+
+
+class PhorD:
+    def __init__(self, scheduler):
+        self.s = scheduler
+        q = scheduler.disagg_decode_prealloc_queue
+        self.kv_mgr = q.kv_manager
+        self.alloc = scheduler.token_to_kv_pool_allocator
+        _check_identity_translation(self.alloc)
+        self.table = scheduler.req_to_token_pool
+        self.page = self.alloc.page_size
+        self.dev = torch.device("cuda", torch.cuda.current_device())
+        self.lay = layout_of(self.kv_mgr.kv_args)
+        self.total_tokens = scheduler.max_total_num_tokens
+        self.ref = np.zeros(self.alloc.size // self.page + 2, dtype=np.int32)
+        self.index = Index(self.page)
+        self.lru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()
+        self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
+        self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
+        self.quarantined_tokens = 0
+        self.bump_stream = torch.cuda.Stream(priority=-1)
+        self.stats = collections.Counter()
+        self._last_log = time.monotonic()
+
+        # Slab (retained item state) and generation counters, in fabric memory P can map.
+        item = self.lay["item"]
+        self.slab_off, off = [], 0
+        for _, n, _ in item:
+            self.slab_off.append(off)
+            off += (SLAB_SLOTS * n + 255) // 256 * 256
+        pool = fabric_mempool(self.dev)
+        with torch.cuda.use_mem_pool(pool):
+            self.slab = torch.zeros(max(off, 8), dtype=torch.uint8, device=self.dev)
+            self.gen = torch.zeros(SLAB_SLOTS, dtype=torch.int64, device=self.dev)
+        self._pool = pool
+        self.gen_cpu = np.zeros(SLAB_SLOTS, dtype=np.int64)
+        self.free_slots = list(range(SLAB_SLOTS - 1, -1, -1))
+        base = self.slab.data_ptr()
+        # Admission copy: working item state -> slab slot.
+        self.c_src = _i64([p for p, _, _ in item], self.dev)
+        self.c_dst = _i64([base + o for o in self.slab_off], self.dev)
+        self.c_words = _i64([n // 8 for _, n, _ in item], self.dev)
+        self.c_kind = _i64([k for _, _, k in item], self.dev)
+        self.zero = torch.zeros(1, dtype=torch.int64, device=self.dev)
+
+        ptrs = [p for p, _ in self.lay["page"]] + [p for p, _, _ in item] + [base, self.gen.data_ptr()]
+        fab = {}
+        for p in ptrs:
+            e = fab_export(p)
+            fab[e["base"]] = e
+        self.sid = self.kv_mgr.get_session_id()
+        msg = dict(
+            sid=self.sid, page=self.lay["page"], item=self.lay["item"], fab=list(fab.values()),
+            slab=[base + o for o in self.slab_off], gen=self.gen.data_ptr(), page_size=self.page,
+        )
+        self.kv_mgr._phor_fab_msg = [MSG, b"fab", pickle.dumps(msg)]
+        self.kv_mgr._phor_peers = {}
+        from sglang.srt.mem_cache import common as mc
+
+        mc._PHOR_RELEASE_HOOK = self.on_release
+        warmup(self.dev)
+        logger.info(
+            "PHOR D: %d page buffers, %d item buffers (%.1f MB/slot), slab %d slots, %d fabric segments, wm %.2f/%.2f",
+            len(self.lay["page"]), len(item), sum(n for _, n, _ in item) / 1e6, SLAB_SLOTS, len(fab), LOW_WM, HIGH_WM,
+        )
+
+    # -- D -> P publication (NOBLOCK; P keeps it as an index)
+    def _publish(self, kind: bytes, payload) -> None:
+        import zmq
+
+        from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+
+        body = pickle.dumps(payload)
+        for info in list(self.kv_mgr._phor_peers.values()):
+            try:
+                sock, lock = CommonKVReceiver._connect_to_bootstrap_server(info)
+                with lock:
+                    sock.send_multipart([MSG, kind, body], flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                self.stats["pub_drop"] += 1
+
+    # -- admission: prompt-end item state into a slab slot
+    def on_transferred(self, reqs) -> None:
+        copied = False
+        for req in reqs:
+            if not self.free_slots:
+                self._evict_for_slot()
+            if not self.free_slots:
+                self.stats["no_slot"] += 1
+                continue
+            info = req.phor_d or _DReq()
+            info.slot = self.free_slots.pop()
+            req.phor_d = info
+            row = int(req.kv.req_pool_idx)
+            ids = _state_slot(self.alloc, self.table, slice(row, row + 1))
+            launch_items(self.c_src, self.c_dst, self.c_words, self.c_kind, -1, row, ids, info.slot, 0, self.zero,
+                         ctas=32)
+            copied = True
+            self.stats["slab_copy"] += 1
+        if copied:  # the request's first decode step runs after the copy (GPU-side order only)
+            ev = torch.cuda.Event()
+            ev.record()
+            self.s.forward_stream.wait_event(ev)
+
+    # -- prealloc: map the longest retained prefix's full pages (zero copy)
+    def match(self, req) -> Tuple[Optional[torch.Tensor], int]:
+        hit = self.index.probe(tokens_np(req.origin_input_ids), accept=lambda e: e.slot in self.lru)
+        if hit is None:
+            return None, 0
+        key, e = hit
+        pages = e.pages[: key.k]
+        if len(pages) == 0:
+            return None, 0
+        self.ref[pages] += 1
+        e.uses += 1
+        self.lru.move_to_end(e.slot)
+        info = req.phor_d or _DReq()
+        info.mapped, info.entry = pages, e
+        req.phor_d = info
+        tok = (pages.astype(np.int64)[:, None] * self.page + np.arange(self.page)).reshape(-1)
+        self.stats["d_map"] += 1
+        self.stats["d_map_tokens"] += len(tok)
+        return _h2d(tok, self.dev), len(tok)
+
+    def unmatch(self, req, deficit: int) -> None:
+        """Admission did not fit: drop the mapping, and evict (LRU) what the request was short of."""
+        info = req.phor_d
+        if info is not None and info.mapped is not None:
+            self._drop_refs(info.mapped)
+            info.entry.uses -= 1
+            info.mapped = info.entry = None
+        if deficit > 0 and self.lru:
+            self.evict_until(self.alloc.available_size() + self.quarantined_tokens + deficit)
+
+    # -- release (called from release_kv_cache before it frees the row)
+    def on_release(self, req) -> None:
+        info = req.phor_d
+        req.phor_d = None
+        from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+        keep = info.slot is not None and req.finished() and not isinstance(req.finished_reason, FINISH_ABORT)
+        if keep:
+            L1 = len(req.origin_input_ids)
+            keep_end = min(-(-L1 // self.page) * self.page, req.owned_kv_len())
+            if keep_end < L1:
+                keep = False
+        if not keep:
+            if info.mapped is not None:
+                self._drop_refs(info.mapped)
+                info.entry.uses -= 1
+            if info.slot is not None:
+                self.free_slots.append(info.slot)
+            return
+        req.kv.cache_protected_len = max(req.kv.cache_protected_len, keep_end)
+        row = self.table.req_to_token[req.kv.req_pool_idx, :keep_end:self.page]
+        host = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
+        host.copy_(row, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        key = Key(tokens_np(req.origin_input_ids)[:L1].copy(), self.page)
+        self.pending.append((info, key, host, ev))
+
+    def _drop_refs(self, pages: np.ndarray) -> None:
+        self.ref[pages] -= 1
+        dead = pages[self.ref[pages] == 0]
+        if len(dead):
+            ev = torch.cuda.Event()
+            ev.record(self.bump_stream)
+            self._quarantine(ev, dead, None)
+
+    def _quarantine(self, ev, pages, slot) -> None:
+        self.quarantine.append((ev, pages, slot))
+        self.quarantined_tokens += len(pages) * self.page
+
+    # -- every scheduler iteration: finalize entries, release quarantine, lazy watermark eviction
+    def maintain(self) -> None:
+        while self.pending and self.pending[0][3].query():
+            info, key, host, _ = self.pending.popleft()
+            pages = (host.numpy() // self.page).astype(np.int64)
+            if info.mapped is not None:
+                self.ref[info.mapped] -= 1
+                info.entry.uses -= 1
+            self.ref[pages] += 1
+            e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
+            self.lru[e.slot] = e
+            self.index.add(key, e)
+            self.stats["retain"] += 1
+            self._publish(b"pub", (self.sid, e.slot, e.gen, key.L1, key.k, key.hk, key.tail, key.dig,
+                                   pages.astype(np.int32).tobytes()))
+        while self.quarantine and self.quarantine[0][0].query():
+            _, pages, slot = self.quarantine.popleft()
+            self.quarantined_tokens -= len(pages) * self.page
+            if len(pages):
+                self.alloc.free_page_ids(_h2d(pages, self.dev))
+            if slot is not None:
+                self.free_slots.append(slot)
+        free = self.alloc.available_size() + self.quarantined_tokens
+        if free < LOW_WM * self.total_tokens:
+            self.evict_until(HIGH_WM * self.total_tokens)
+        if time.monotonic() - self._last_log > 30:
+            self._last_log = time.monotonic()
+            logger.info("PHOR D: entries %d, free %.3f, quarantined %d tok, %s", len(self.lru),
+                        self.alloc.available_size() / self.total_tokens, self.quarantined_tokens, dict(self.stats))
+
+    def evict_until(self, target_free: float) -> None:
+        evicted = []
+        for slot in list(self.lru.keys()):
+            if self.alloc.available_size() + self.quarantined_tokens >= target_free:
+                break
+            e = self.lru[slot]
+            if e.uses:
+                continue
+            self._evict(e)
+            evicted.append((e.slot, e.gen))
+        if evicted:
+            self._publish(b"evict", (self.sid, evicted))
+
+    def _evict_for_slot(self) -> None:
+        for slot in list(self.lru.keys()):
+            e = self.lru[slot]
+            if not e.uses:
+                self._evict(e)
+                self._publish(b"evict", (self.sid, [(e.slot, e.gen)]))
+                return
+
+    def _evict(self, e: _Entry) -> None:
+        del self.lru[e.slot]
+        self.index.remove(e.key, e)
+        self.gen_cpu[e.slot] += 1
+        with torch.cuda.stream(self.bump_stream):
+            self.gen[e.slot : e.slot + 1].fill_(int(self.gen_cpu[e.slot]))
+            ev = torch.cuda.Event()
+            ev.record(self.bump_stream)
+        self.ref[e.pages] -= 1
+        dead = e.pages[self.ref[e.pages] == 0]
+        self._quarantine(ev, dead, e.slot)
+        self.stats["evict"] += 1
+
+
+# ----------------------------------------------------------------------------------------------- prefill side
+class _DPeer:
+    """One D as P sees it: its buffers mapped into P's address space."""
+
+    def __init__(self, msg, mine, dev):
+        self.sid = msg["sid"]
+        if [n for _, n in msg["page"]] != [n for _, n in mine["page"]] or [
+            (n, k) for _, n, k in msg["item"]
+        ] != [(n, k) for _, n, k in mine["item"]]:
+            raise RuntimeError(f"PHOR: D {self.sid} layout differs from this P's")
+        vmap = fab_import(msg["fab"], dev.index)
+        bases = sorted(vmap)
+
+        def va(p):
+            i = int(np.searchsorted(bases, p, side="right")) - 1
+            b = bases[i]
+            seg = next(e for e in msg["fab"] if e["base"] == b)
+            assert b <= p < b + seg["size"], hex(p)
+            return vmap[b] + (p - b)
+
+        self.p_src = _i64([va(p) for p, _ in msg["page"]], dev)
+        self.p_dst = _i64([p for p, _ in mine["page"]], dev)
+        self.p_words = _i64([n // 8 for _, n in mine["page"]], dev)
+        self.i_src = _i64([va(p) for p in msg["slab"]], dev)
+        self.i_dst = _i64([p for p, _, _ in mine["item"]], dev)
+        self.i_words = _i64([n // 8 for _, n, _ in mine["item"]], dev)
+        self.i_kind = _i64([k for _, _, k in mine["item"]], dev)
+        self.gen_tab = _i64([va(msg["gen"])], dev)
+
+
+class _Read:
+    __slots__ = ("peer", "slot", "gen", "L1", "ev", "t0", "t1", "out", "host", "keep", "failed")
+
+
+class PhorP:
+    def __init__(self, scheduler):
+        self.s = scheduler
+        self.kv_mgr = scheduler.disagg_prefill_bootstrap_queue.kv_manager
+        self.alloc = scheduler.token_to_kv_pool_allocator
+        _check_identity_translation(self.alloc)
+        self.table = scheduler.req_to_token_pool
+        self.page = self.alloc.page_size
+        self.dev = torch.device("cuda", torch.cuda.current_device())
+        self.mine = layout_of(self.kv_mgr.kv_args)
+        self.peers: Dict[str, _DPeer] = {}
+        self.index = Index(self.page)
+        self.by_slot: Dict[Tuple[str, int], tuple] = {}
+        self.inbox: collections.deque = collections.deque()
+        self.kv_mgr._phor_inbox = self.inbox
+        self.stream = torch.cuda.Stream()
+        self.events: List[torch.cuda.Event] = []
+        self.zero = torch.zeros(1, dtype=torch.int64, device=self.dev)
+        self.stats = collections.Counter()
+        self.n_reads = 0
+        self._last_log = time.monotonic()
+        warmup(self.dev)
+        logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d", len(self.mine["page"]),
+                    len(self.mine["item"]), READ_CTAS)
+
+    def drain(self) -> None:
+        while self.inbox:
+            kind, body = self.inbox.popleft()
+            msg = pickle.loads(body)
+            if kind == b"fab":
+                if msg["sid"] not in self.peers:
+                    try:
+                        self.peers[msg["sid"]] = _DPeer(msg, self.mine, self.dev)
+                        logger.info("PHOR P: mapped D %s (%d segments)", msg["sid"], len(msg["fab"]))
+                    except Exception as e:  # a D this P cannot read stays a plain PD peer
+                        logger.error("PHOR P: D %s not mapped: %r", msg["sid"], e)
+            elif kind == b"pub":
+                sid, slot, gen, L1, k, hk, tail, dig, pages = msg
+                key = Key.__new__(Key)
+                key.L1, key.k, key.hk, key.tail, key.dig = L1, k, hk, tail, dig
+                old = self.by_slot.pop((sid, slot), None)
+                if old is not None:
+                    self.index.remove(old[0], old[1])
+                val = (sid, slot, gen, np.frombuffer(pages, dtype=np.int32))
+                self.index.add(key, val)
+                self.by_slot[(sid, slot)] = (key, val)
+            elif kind == b"evict":
+                sid, lst = msg
+                for slot, gen in lst:
+                    old = self.by_slot.get((sid, slot))
+                    if old is not None and old[1][2] == gen:
+                        del self.by_slot[(sid, slot)]
+                        self.index.remove(old[0], old[1])
+
+    # -- pick: tentative prefix before the adder sees the request; the read starts once it is admitted
+    def before_add(self, req, adder) -> None:
+        req.phor_read = None
+        req.phor_failed = False
+        if self.inbox:
+            self.drain()
+        # ignore_eos: the adder path audited for a mapped prefix with the tree cache off (AgentX is ignore_eos)
+        if req.kv.holds_kv or req.prefix_len or req.phor_noread or not self.by_slot or not req.sampling_params.ignore_eos:
+            return
+        hit = self.index.probe(tokens_np(req.origin_input_ids), accept=lambda v: v[0] in self.peers)
+        if hit is None or hit[0].L1 < MIN_PREFIX:
+            return
+        key, val = hit
+        need = -(-key.L1 // self.page) * self.page
+        if adder.rem_total_tokens < need + len(req.origin_input_ids) - key.L1 + 4 * self.page:
+            self.stats["no_room"] += 1
+            return
+        req.prefix_len = key.L1
+        req.phor_read = (key, val, need)
+
+    def after_add(self, req, admitted: bool) -> None:
+        plan = req.phor_read
+        if plan is None:
+            return
+        if not admitted:
+            req.prefix_len = 0
+            req.phor_read = None
+            return
+        key, (sid, slot, gen, dpages), need = plan
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        loc = self.alloc.alloc(need)
+        assert loc is not None, "PHOR: prefix pages not allocatable after the budget check"
+        rows = kv_storage_of(self.table, self.alloc).acquire([req])
+        assert rows is not None, "PHOR: no request row after the adder admitted the request"
+        row = int(req.kv.req_pool_idx)
+        req.kv.mamba_needs_clear = False  # the read fills the slot
+        self.table.req_to_token[row, : key.L1] = loc[: key.L1].to(self.table.req_to_token.dtype)
+        req.kv.kv_allocated_len = key.L1
+        req.kv.kv_committed_len = key.L1
+        peer = self.peers[sid]
+        r = _Read()
+        r.peer, r.slot, r.gen, r.L1, r.failed = sid, slot, gen, key.L1, False
+        sp = _h2d(dpages[: need // self.page], self.dev)
+        dp = (loc[:: self.page] // self.page).to(torch.int64)
+        mslot = _state_slot(self.alloc, self.table, slice(row, row + 1))
+        r.out = torch.empty(1, dtype=torch.int64, device=self.dev)
+        r.host = torch.empty(1, dtype=torch.int64, pin_memory=True)
+        r.t0, r.t1, r.ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), torch.cuda.Event()
+        cur = torch.cuda.current_stream()
+        self.stream.wait_stream(cur)  # the row/slot writes above, and the H2D of the page lists
+        with torch.cuda.stream(self.stream):
+            r.t0.record()
+            launch_pages(peer.p_src, peer.p_dst, peer.p_words, sp, dp)
+            launch_items(peer.i_src, peer.i_dst, peer.i_words, peer.i_kind, slot, 0, self.zero, -1, row, mslot)
+            kernels()["gen"][(1,)](peer.gen_tab, slot, r.out)
+            r.host.copy_(r.out, non_blocking=True)
+            r.t1.record()
+            r.ev.record()
+        r.keep = (sp, dp, mslot, loc)
+        req.phor_read = r
+        self.events.append(r.ev)
+        self.stats["read"] += 1
+        self.stats["read_tokens"] += key.L1
+
+    def join(self, stream) -> None:
+        """Forward stream waits on this batch's reads (no host sync)."""
+        for ev in self.events:
+            stream.wait_event(ev)
+        self.events.clear()
+
+    def check(self, req) -> bool:
+        """At result time (the forward waited on the read, so the event is done): True = read is valid."""
+        r = req.phor_read
+        req.phor_read = None
+        if not isinstance(r, _Read):
+            return True
+        r.ev.synchronize()  # a no-op: the forward whose result this is waited on the read
+        self.n_reads += 1
+        ok = int(r.host[0]) == r.gen
+        if TEST_FAIL_EVERY and self.n_reads % TEST_FAIL_EVERY == 0:
+            ok = False
+        ms = r.t0.elapsed_time(r.t1)
+        self.stats["read_ok" if ok else "read_fail"] += 1
+        logger.info("PHOR read rid=%s L1=%d slot=%d gen=%d/%d %.3f ms ok=%s", req.rid, r.L1, r.slot, r.gen,
+                    int(r.host[0]), ms, ok)
+        return ok

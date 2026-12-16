@@ -2991,6 +2991,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if room == "STAGING_RSP":
                     handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
                     continue
+                if room == "PHOR":  # disaggregation/phor.py: D's handles and entries
+                    if self._phor_inbox is not None:
+                        self._phor_inbox.append(
+                            (waiting_req_bytes[1], waiting_req_bytes[2])
+                        )
+                    continue
                 if self._handle_abort_notification(waiting_req_bytes):
                     continue
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")

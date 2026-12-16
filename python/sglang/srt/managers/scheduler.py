@@ -1613,6 +1613,7 @@ class Scheduler(
         self.disagg_prefill_inflight_queue = None
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.phor_p = self.phor_d = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         self.transfer_backend = TransferBackend(
@@ -1710,6 +1711,10 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
             )
+            if envs.SGLANG_PHOR.get():
+                from sglang.srt.disaggregation.phor import PhorD
+
+                self.phor_d = PhorD(self)
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             # *2 for the headroom.
@@ -1745,6 +1750,10 @@ class Scheduler(
             self.disagg_prefill_pending_chunk_rids: Set[str] = set()
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            if envs.SGLANG_PHOR.get():
+                from sglang.srt.disaggregation.phor import PhorP
+
+                self.phor_p = PhorP(self)
 
         # Init mm receiver for EPD disaggregation mode
         if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
@@ -4575,11 +4584,15 @@ class Scheduler(
                     continue
             if s17_t:
                 s17_a = time.perf_counter_ns()
+            if self.phor_p is not None:
+                self.phor_p.before_add(req, adder)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if self.phor_p is not None:
+                self.phor_p.after_add(req, bool(adder.can_run_list) and req is adder.can_run_list[-1])
             if s17_t:
                 s17_add += time.perf_counter_ns() - s17_a
 
@@ -4987,6 +5000,10 @@ class Scheduler(
         # Run forward
         if host_trace.ENABLED:
             host_trace.mark(host_trace.RB1)
+        if self.phor_p is not None:  # the forward waits on this batch's prefix reads (GPU-side only)
+            self.phor_p.join(
+                self.forward_stream if self.enable_overlap else torch.cuda.current_stream()
+            )
         if self.is_generation:
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2

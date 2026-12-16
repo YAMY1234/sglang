@@ -1639,8 +1639,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_indices = None
                 prefix_len = 0
                 total_prefix_len = 0
+                if self.scheduler.phor_d is not None and not decode_req.is_rebootstrap:
+                    # A retained prompt this one extends: map its full pages, ask P for the rest.
+                    prefix_indices, prefix_len = self.scheduler.phor_d.match(
+                        decode_req.req
+                    )
+                    total_prefix_len = prefix_len
                 required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=self._pre_alloc_fill_len(decode_req.req), prefix_len=0
+                    fill_len=self._pre_alloc_fill_len(decode_req.req),
+                    prefix_len=prefix_len,
                 )
 
             full_required_for_admission = self._required_admission_tokens(
@@ -1671,6 +1678,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
+                elif self.scheduler.phor_d is not None:
+                    self.scheduler.phor_d.unmatch(
+                        decode_req.req,
+                        full_required_for_admission - full_allocatable_tokens,
+                    )
                 break
 
             if swa_allocatable_tokens is not None:
@@ -1854,7 +1866,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             payloads = {
                 StateType.MAMBA: _mamba_payload,
                 StateType.QSA_PENDING: _qsa_pending_payload,
-                StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+                StateType.QSA_COMPRESSED: (
+                    _full_kv_pages_payload
+                    if self.scheduler.phor_d is None
+                    else _dsa_pages_payload  # pages [total_prefix_len, seq_len)
+                ),
                 StateType.SWA: _swa_payload,
                 StateType.DSA: _dsa_pages_payload,
                 StateType.DSA_TAIL: _dsa_tail_payload,
@@ -1992,10 +2008,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     ]
                 )
             elif state_type == StateType.QSA_COMPRESSED:
-                # _full_kv_pages_payload (kv_to_page_indices) without its .cpu()
+                # _full_kv_pages_payload (kv_to_page_indices) without its .cpu();
+                # with PHOR, the suffix after the mapped prefix (as _dsa_pages_payload)
                 device_page_size = self.token_to_kv_pool.page_size
+                start = (
+                    0
+                    if self.scheduler.phor_d is None
+                    else decode_req.req.kv.cache_protected_len
+                )
                 kv_indices_full = self.req_to_token_pool.req_to_token[
-                    req_pool_idx, :seq_len
+                    req_pool_idx, start:seq_len
                 ]
                 src = kv_indices_full[::device_page_size] // device_page_size
             else:
@@ -3882,6 +3904,8 @@ class SchedulerDisaggregationDecodeMixin:
         # gates below) so their timeouts fire under memory pressure.
         self.disagg_decode_transfer_queue.resolve_deferred_releases()
         self.disagg_decode_prealloc_queue.flush_deferred_sends()
+        if self.phor_d is not None:
+            self.phor_d.maintain()
         if ls is not None:
             ls.add("pq_rel", t0)
             t0 = l16_loopstat._now()
@@ -3913,6 +3937,8 @@ class SchedulerDisaggregationDecodeMixin:
             transferred_reqs = (
                 self.disagg_decode_transfer_queue.pop_transferred()
             )  # the requests which kv has arrived
+            if self.phor_d is not None:
+                self.phor_d.on_transferred(transferred_reqs)
             if ls is not None:
                 ls.add("px", t0)
                 ls.meta["nnew"] = len(transferred_reqs)
