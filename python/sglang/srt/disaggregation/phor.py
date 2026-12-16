@@ -313,21 +313,51 @@ ITEM_STATES = {"mamba": 0, "qsa_pending": 1}  # kind 0: index from a device scal
 
 def layout_of(kv_args) -> dict:
     """The PD transfer's own buffers, split by index space: page-indexed (KV incl. draft, QSA compressed)
-    and item-indexed (Mamba slot, QSA pending ring by request row). addr = ptr + index * item_len."""
+    and item-indexed (Mamba slot, QSA pending ring by request row). addr = ptr + index * item_len.
+    group[space] lists (name, layer ids, count) runs in entry order, so P pairs its entries with D's by layer id
+    the way the PD transfer does (D may hold entries P has not, e.g. its draft model's)."""
     page = [(int(p), int(n)) for p, n in zip(kv_args.kv_data_ptrs, kv_args.kv_item_lens)]
     item = []
-    for st, ptrs, lens in zip(kv_args.state_types, kv_args.state_data_ptrs, kv_args.state_item_lens):
+    group = dict(page=[("kv", list(kv_args.kv_layer_ids or []), len(page))], item=[])
+    for st, ptrs, lens, ids in zip(kv_args.state_types, kv_args.state_data_ptrs, kv_args.state_item_lens,
+                                   kv_args.state_layer_ids):
         name = st.value
         if name in PAGE_STATES:
             page += [(int(p), int(n)) for p, n in zip(ptrs, lens)]
+            group["page"].append((name, list(ids or []), len(ptrs)))
         elif name in ITEM_STATES:
             item += [(int(p), int(n), ITEM_STATES[name]) for p, n in zip(ptrs, lens)]
+            group["item"].append((name, list(ids or []), len(ptrs)))
         else:
             raise RuntimeError(f"PHOR: state type {name} not supported")
     for p, n, *_ in page + item:
         if p % 8 or n % 8:
             raise RuntimeError(f"PHOR: buffer {p:#x} item {n} not 8-byte aligned")
-    return dict(page=page, item=item)
+    return dict(page=page, item=item, group=group)
+
+
+def pair_entries(mine: list, theirs: list) -> List[Tuple[int, int]]:
+    """(my entry, their entry) for every entry of mine: by name, then as the PD transfer pairs P's entries with D's
+    (build_transfer_entry_pairs: by layer id, else positionally), so P reads what a native transfer writes there."""
+    from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
+    def runs(groups):
+        out, off = collections.defaultdict(lambda: ([], [])), 0
+        for name, ids, n in groups:
+            pos, lids = out[name]
+            pos += range(off, off + n)
+            lids += ids if len(ids) == n else []
+            off += n
+        return out
+
+    a, b = runs(mine), runs(theirs)
+    pairs = []
+    for name, (pos, ids) in a.items():
+        tpos, tids = b.get(name, ([], []))
+        ids = ids if len(ids) == len(pos) else []
+        tids = tids if len(tids) == len(tpos) else []
+        pairs += [(pos[i], tpos[j]) for i, j in build_transfer_entry_pairs(ids, tids, len(pos), len(tpos), True)]
+    return sorted(pairs)
 
 
 def _i64(vals, device) -> torch.Tensor:
@@ -435,7 +465,7 @@ class PhorD:
             fab[e["base"]] = e
         self.sid = self.kv_mgr.get_session_id()
         msg = dict(
-            sid=self.sid, page=self.lay["page"], item=self.lay["item"], fab=list(fab.values()),
+            sid=self.sid, page=self.lay["page"], item=self.lay["item"], group=self.lay["group"], fab=list(fab.values()),
             slab=[base + o for o in self.slab_off], gen=self.gen.data_ptr(), page_size=self.page,
         )
         self.kv_mgr._phor_fab_msg = [MSG, b"fab", pickle.dumps(msg)]
@@ -639,10 +669,15 @@ class _DPeer:
 
     def __init__(self, msg, mine, dev):
         self.sid = msg["sid"]
-        if [n for _, n in msg["page"]] != [n for _, n in mine["page"]] or [
-            (n, k) for _, n, k in msg["item"]
-        ] != [(n, k) for _, n, k in mine["item"]]:
+        pp = pair_entries(mine["group"]["page"], msg["group"]["page"])
+        ip = pair_entries(mine["group"]["item"], msg["group"]["item"])
+        if (len(pp) != len(mine["page"]) or len(ip) != len(mine["item"])
+                or any(mine["page"][i][1] != msg["page"][j][1] for i, j in pp)
+                or any(mine["item"][i][1:] != tuple(msg["item"][j][1:]) for i, j in ip)):
             raise RuntimeError(f"PHOR: D {self.sid} layout differs from this P's")
+        read = {j for _, j in ip}
+        self.unread = (len(msg["page"]) - len(pp), len(msg["item"]) - len(ip),
+                       sum(n for j, (_, n, _) in enumerate(msg["item"]) if j not in read))
         vmap = fab_import(msg["fab"], dev.index)
         bases = sorted(vmap)
 
@@ -653,13 +688,13 @@ class _DPeer:
             assert b <= p < b + seg["size"], hex(p)
             return vmap[b] + (p - b)
 
-        self.p_src = _i64([va(p) for p, _ in msg["page"]], dev)
-        self.p_dst = _i64([p for p, _ in mine["page"]], dev)
-        self.p_words = _i64([n // 8 for _, n in mine["page"]], dev)
-        self.i_src = _i64([va(p) for p in msg["slab"]], dev)
-        self.i_dst = _i64([p for p, _, _ in mine["item"]], dev)
-        self.i_words = _i64([n // 8 for _, n, _ in mine["item"]], dev)
-        self.i_kind = _i64([k for _, _, k in mine["item"]], dev)
+        self.p_src = _i64([va(msg["page"][j][0]) for _, j in pp], dev)
+        self.p_dst = _i64([mine["page"][i][0] for i, _ in pp], dev)
+        self.p_words = _i64([mine["page"][i][1] // 8 for i, _ in pp], dev)
+        self.i_src = _i64([va(msg["slab"][j]) for _, j in ip], dev)
+        self.i_dst = _i64([mine["item"][i][0] for i, _ in ip], dev)
+        self.i_words = _i64([mine["item"][i][1] // 8 for i, _ in ip], dev)
+        self.i_kind = _i64([mine["item"][i][2] for i, _ in ip], dev)
         self.gen_tab = _i64([va(msg["gen"])], dev)
 
 
@@ -701,7 +736,9 @@ class PhorP:
                 if msg["sid"] not in self.peers:
                     try:
                         self.peers[msg["sid"]] = _DPeer(msg, self.mine, self.dev)
-                        logger.info("PHOR P: mapped D %s (%d segments)", msg["sid"], len(msg["fab"]))
+                        logger.info("PHOR P: mapped D %s (%d segments); D entries P does not read: %d page, %d item "
+                                    "(%.1f MB/slot)", msg["sid"], len(msg["fab"]), *self.peers[msg["sid"]].unread[:2],
+                                    self.peers[msg["sid"]].unread[2] / 1e6)
                     except Exception as e:  # a D this P cannot read stays a plain PD peer
                         logger.error("PHOR P: D %s not mapped: %r", msg["sid"], e)
             elif kind == b"pub":
