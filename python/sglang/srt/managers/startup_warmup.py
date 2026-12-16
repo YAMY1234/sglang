@@ -79,9 +79,12 @@ def _sweep_rounds(scheduler: Scheduler, batch_sizes: List[int], prompt_len: int)
         page_size=scheduler.page_size,
         max_req_input_len=scheduler.max_req_input_len,
     )
-    cap = min(_prefill_budget(scheduler.max_prefill_tokens, scheduler.chunked_prefill_size),
-              scheduler.max_req_input_len - 1)
-    rounds += [(1, n) for n in _SWEEP_PREFILL_LENS if n <= cap]
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+
+    if scheduler.disaggregation_mode != DisaggregationMode.DECODE:  # a PD decode server never prefills at serving
+        cap = min(_prefill_budget(scheduler.max_prefill_tokens, scheduler.chunked_prefill_size),
+                  scheduler.max_req_input_len - 1)
+        rounds += [(1, n) for n in _SWEEP_PREFILL_LENS if n <= cap]
     # Sampling-mode guard classes of the compiled verify-sampling helpers: greedy, no top-p, and a batch that
     # mixes greedy and sampled requests (a served smoke or client may send any of them).
     greedy = {"temperature": 0.0}
