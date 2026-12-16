@@ -367,6 +367,9 @@ class CommonKVManager(BaseKVManager):
     supported_versions: SupportedVersions = LEGACY_VERSIONS
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # Decode: the hit prefix prefill freed per room, from the room's first
+    # readiness (SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE).
+    released_prefix_lens: Optional[Dict[int, int]] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
 
@@ -549,6 +552,8 @@ class CommonKVManager(BaseKVManager):
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
                     + envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
                 )
+            elif envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
+                self.released_prefix_lens = {}
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -1066,7 +1071,7 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoints, reply = notification
+        endpoints, reply, *released = notification
         if reply:
             if isinstance(reply, bytes):
                 from atrium.adapters.sglang.landingnotice import send_key
@@ -1077,7 +1082,13 @@ class CommonKVManager(BaseKVManager):
         else:
             status, reason = KVPoll.WaitingForInput, None
         # Use the native status channel, outside the bootstrap table lock.
-        self.send_kv_status_message(targets=endpoints, bootstrap_room=room, status=status, failure_reason=reason)
+        self.send_kv_status_message(
+            targets=endpoints,
+            bootstrap_room=room,
+            status=status,
+            failure_reason=reason,
+            released_prefix_len=released[0] if released else 0,
+        )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
@@ -1181,6 +1192,21 @@ class CommonKVManager(BaseKVManager):
         except (UnicodeDecodeError, ValueError):
             logger.warning("Dropping unparsable prefill status message")
             return None
+        if self.released_prefix_lens is not None and status == KVPoll.WaitingForInput:
+            released = 0
+            if len(msg) > 3 and msg[-1].startswith(b"hp="):
+                released = int(msg[-1][3:])
+                msg = msg[:-1]
+            if bootstrap_room in self.request_status:
+                # Every PP stage frees the same prefix; the first readiness wins.
+                first = self.released_prefix_lens.setdefault(bootstrap_room, released)
+                if first != released:
+                    return (
+                        bootstrap_room,
+                        KVPoll.Failed,
+                        prefill_rank,
+                        f"prefill stages freed hit prefixes {first} and {released}",
+                    )
         failure_reason = None
         if len(msg) > 3 and msg[3]:
             if status == KVPoll.WaitingForInput and msg[3] == b"WINDOW_KEY" and len(msg) == 5:
@@ -1203,6 +1229,7 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
+        released_prefix_len: int = 0,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
         if not targets:
@@ -1212,6 +1239,9 @@ class CommonKVManager(BaseKVManager):
             status=status,
             failure_reason=failure_reason,
         )
+        if released_prefix_len:
+            # The last frame of a readiness (parse_kv_status_message).
+            parts.append(b"hp=%d" % released_prefix_len)
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)
             try:
@@ -2794,7 +2824,7 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self, key),
             )
 
-    def mark_prefill_complete(self) -> None:
+    def mark_prefill_complete(self, released_prefix_len: int = 0) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
         # Give decode admission a fresh budget, excluding prefill queue/compute.
@@ -2802,7 +2832,11 @@ class CommonKVSender(BaseKVSender):
             self._prefill_complete_time = time.time()
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
-                self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
+                self.kv_mgr.deferred_bootstrap.complete(
+                    self.bootstrap_room,
+                    self,
+                    released_prefix_len=released_prefix_len,
+                ),
             )
 
     def pop_decode_prefix_len(self) -> int:
@@ -3155,6 +3189,11 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
+
+    @property
+    def released_prefix_len(self) -> int:
+        lens = self.kv_mgr.released_prefix_lens
+        return lens.get(self.bootstrap_room, 0) if lens else 0
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3694,6 +3733,8 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr.released_prefix_lens:
+            self.kv_mgr.released_prefix_lens.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

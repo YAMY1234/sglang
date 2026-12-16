@@ -1040,6 +1040,9 @@ class Envs:
     # Shortest-prefill-first on prefill: a request requeued after a failed KV load
     # goes first in the waiting queue, in requeue order, instead of by its work.
     SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
+    # prefill_complete: prefill frees a request's loaded hit prefix after its
+    # forward and decode lands it from its source; set on prefill and decode.
+    SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
     # Direct store: prefill maps decode's KV pool (NVLink FABRIC handles) and
     # copies each page straight into it; decode runs without a staging ring.

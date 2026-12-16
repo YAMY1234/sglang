@@ -3616,6 +3616,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                disagg_keep_hit_prefix=recv_req.disagg_keep_hit_prefix,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.token_id_vocab_size,
                 priority=recv_req.priority,

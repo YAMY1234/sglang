@@ -13,7 +13,11 @@ import time
 import msgspec
 
 Endpoint = tuple[str, int]
-BootstrapNotification = tuple[list[Endpoint], bool | bytes] | None
+# (endpoints, reply), or (endpoints, False, K) for a readiness whose request
+# freed its hit prefix [0, K) on prefill.
+BootstrapNotification = (
+    tuple[list[Endpoint], bool | bytes] | tuple[list[Endpoint], bool, int] | None
+)
 
 
 class BootstrapRoom(msgspec.Struct):
@@ -21,6 +25,8 @@ class BootstrapRoom(msgspec.Struct):
     endpoints: list[Endpoint] = []
     fan_in: int = 1
     ready_reply: bool | bytes | None = None
+    # Tokens of hit prefix the request freed on prefill; its readiness says so.
+    released_prefix_len: int = 0
     ready_notified: list[Endpoint] = []
     failed: bool = False
     expires_at: float = 0.0
@@ -68,6 +74,8 @@ class DeferredBootstrap:
             pending = [e for e in endpoints if e not in state.ready_notified]
             if pending:
                 state.ready_notified = state.ready_notified + pending
+                if state.released_prefix_len:
+                    return pending, False, state.released_prefix_len
                 return pending, state.ready_reply
         return None
 
@@ -106,12 +114,19 @@ class DeferredBootstrap:
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
-    def complete(self, room: int, owner: object, reply: bool | bytes = False) -> BootstrapNotification:
+    def complete(
+        self,
+        room: int,
+        owner: object,
+        reply: bool | bytes = False,
+        released_prefix_len: int = 0,
+    ) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)
             if state is None or state.owner is not owner or state.failed:
                 return None
             state.ready_reply = reply
+            state.released_prefix_len = released_prefix_len
             return self._notification(state, state.endpoints)
 
     def conclude(self, room: int) -> bool:
