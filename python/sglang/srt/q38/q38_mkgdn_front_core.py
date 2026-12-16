@@ -955,17 +955,17 @@ class MkGdnFront:
                 pre_lane = epi_tid % 64
             pre_channel = cutlass.min(cute.arch.block_idx()[0] * 64 + pre_lane,
                                       cutlass.Int32(self.qkv_channels - 1))
-            for half_request in cutlass.range_constexpr(self.cta_n // 4 // pre_halves):
-                local_request = half_request
+            for pre_h in cutlass.range_constexpr(self.cta_n // 4 // pre_halves):
+                pre_local = pre_h
                 if cutlass.const_expr(pre_halves == 2):
-                    local_request = (epi_tid // 64) * (self.cta_n // 8) + half_request
-                request = cutlass.min(n_idx * (self.cta_n // 4) + local_request,
+                    pre_local = (epi_tid // 64) * (self.cta_n // 8) + pre_h
+                pre_req = cutlass.min(n_idx * (self.cta_n // 4) + pre_local,
                                       cutlass.Int32(self.verify_rows // 4 - 1))
-                slot = cutlass.Int64(state_indices[request])
-                inter = cutlass.Int64(intermediate_indices[request])
-                slot_c = cutlass.max(slot, cutlass.Int64(0))
-                pre.append((slot, inter, conv_state[slot_c, pre_channel, 0], conv_state[slot_c, pre_channel, 1],
-                            conv_state[slot_c, pre_channel, 2]))
+                pre_slot = cutlass.Int64(state_indices[pre_req])
+                pre_inter = cutlass.Int64(intermediate_indices[pre_req])
+                pre_slot_c = cutlass.max(pre_slot, cutlass.Int64(0))
+                pre.append((pre_slot, pre_inter, conv_state[pre_slot_c, pre_channel, 0],
+                            conv_state[pre_slot_c, pre_channel, 1], conv_state[pre_slot_c, pre_channel, 2]))
             pre_w = [conv_weight[pre_channel, 0], conv_weight[pre_channel, 1], conv_weight[pre_channel, 2],
                      conv_weight[pre_channel, 3]]
             if cutlass.const_expr(self.conv_has_bias):
