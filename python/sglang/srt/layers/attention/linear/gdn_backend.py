@@ -882,7 +882,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """The GdnFusedConv for this verify's flush launches, or None (the separate conv runs):
         launches whose heads per CTA split a key head (small batches) keep it."""
-        if not self._ucache_fused_conv_enabled:
+        if (
+            not self._ucache_fused_conv_enabled
+            or batch_size < envs.SGLANG_GDN_UCACHE_FUSED_CONV_MIN_BATCH.get()
+        ):
             return None
         from sglang.kernels.ops.attention.linear.gdn_ucache_rubin.gdn_replay_mtp_umma_rubin import (
             GdnFusedConv,
