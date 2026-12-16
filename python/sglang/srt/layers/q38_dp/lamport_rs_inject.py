@@ -116,6 +116,11 @@ _SHARED_DOT = __import__("os").environ.get("SGLANG_Q38_DP_RS_SHARED_DOT", "0") =
 #: L42 arm D: the `fin` form also adds the gated shared partial `sp [W * R, H]` (bf16) to the fp32
 #: finalize accumulator before its one rounding (`moe_finalize_fuse_shared`'s order). Read once at import.
 _FIN_SP = __import__("os").environ.get("SGLANG_Q38_DP_RS_FINALIZE_SPLIT", "0") == "1"
+#: DPC: in the `fin` form, issue the first peer partial's index / weight loads before the slot loads and
+#: its rows' loads beside the clear-count load, and publish the peer partials before forming this rank's
+#: own row. Same arithmetic per partial (bitwise); it shortens the dependent load chain in front of the
+#: publish. `build(pubf=...)` overrides it. Read once at import.
+_PUBFIRST = __import__("os").environ.get("SGLANG_Q38_DP_RS_FIN_PUBFIRST", "0") == "1"
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -219,6 +224,28 @@ def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base, sp
     return out
 
 
+def _fin_sum(slots, weights, rows, spv, spg_raw, TOPK: int, SP: bool, SPG: bool):
+    """`_finalized`'s arithmetic over loads already issued (`spg_raw`: the gate logit before its sigmoid)."""
+    if cutlass.const_expr(SPG):
+        spg = _hn._sigmoid(spg_raw)
+    acc = [cutlass.Float32(0.0) for _ in range(_VEC)]
+    for k in range(TOPK):
+        xs = _hn._vals(rows[k])
+        for e in range(_VEC):
+            acc[e] = _selp_valid(slots[k], _hn._fma(weights[k], xs[e], acc[e]), acc[e])
+    if cutlass.const_expr(SP):
+        svals = _hn._vals(spv)
+        for e in range(_VEC):
+            if cutlass.const_expr(SPG):
+                acc[e] = _hn._fma(spg, svals[e], acc[e])
+            else:
+                acc[e] = _hn._add(acc[e], svals[e])
+    out = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
+    for e in range(_VEC):
+        out[e] = _hn._round_bf16(acc[e]).to(cutlass.BFloat16)
+    return out
+
+
 def _rearm(local_buffer, offset, neg_zero_vec) -> None:
     """Store the not-ready marker into this rank's slot at `offset` (traced inline)."""
     local_buffer.store(
@@ -269,6 +296,7 @@ def _rs_inject_kernel(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    PUBF: cutlass.Constexpr[bool] = False,
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
     `[c * SPP, (c + 1) * SPP)` of the row."""
@@ -283,6 +311,20 @@ def _rs_inject_kernel(
     # The launch's CTAs in launch order and their count (the last-arrival advance counts them).
     bidx = cta * grid_x + row
     grid_n = grid_x * grid_y
+    if cutlass.const_expr(FIN and PUBF):
+        # The first peer partial of this CTA (ordinal cta + 1; a CTA past the last ordinal loads a row
+        # and publishes nothing): its index / weight / shared-partial loads go out before the slot loads.
+        p_col = cutlass.Int64(tidx * _VEC)
+        p_t = (cta + cutlass.Int32(LOCAL_RANK + 1)) % cutlass.Int32(WORLD_SIZE)
+        p_g = cutlass.Int64(p_t) * cutlass.Int64(rows) + cutlass.Int64(row)
+        p_slots = [_ld_s32(e2p_base + (p_g * TOPK + k) * 4) for k in range(TOPK)]
+        p_w = [_ld_bf16_f32(fw_base + (p_g * TOPK + k) * 2) for k in range(TOPK)]
+        p_spv = None
+        p_spg = None
+        if cutlass.const_expr(SP):
+            p_spv = _hn._ldg_v4(sp_base + (p_g * N + p_col) * 2, cutlass.Int32(1))
+        if cutlass.const_expr(SPG):
+            p_spg = _ld_bf16_f32(spg_base + p_g * 2)
 
     input_array = cutlass.make_array_view(input_tensor)
     buffer_arrays = [cutlass.make_array_view(buffer) for buffer in buffers]
@@ -337,6 +379,11 @@ def _rs_inject_kernel(
         clear_vectors = cute.arch.load(clear_count_ptr, cutlass.Int32, sem="relaxed", scope="gpu")
     else:
         clear_vectors = cute.arch.load(clear_count_ptr, cutlass.Int32, sem="acquire", scope="gpu")
+    if cutlass.const_expr(FIN and PUBF):
+        p_rows = [
+            _hn._ldg_v4(g2_base + (cutlass.Int64(p_slots[k]) * N + p_col) * 2, _valid(p_slots[k]))
+            for k in range(TOPK)
+        ]
     clear_vector_idx = row * bdim + tidx
     clear_stride = grid_x * bdim
     while clear_vector_idx < clear_vectors:
@@ -377,46 +424,94 @@ def _rs_inject_kernel(
             cutlass.Int64(LOCAL_RANK) * active_numel_i64 + base_idx_i64, _VEC, alignment=_ALIGN
         )
     else:
-        col = cutlass.Int64(tidx * _VEC)
-        own = _finalized(
-            g2_base,
-            e2p_base,
-            fw_base,
-            cutlass.Int64(LOCAL_RANK) * cutlass.Int64(rows) + cutlass.Int64(row),
-            col,
-            N,
-            TOPK,
-            sp_base,
-            spg_base,
-            SP,
-            SPG,
-        )
-        for c in cutlass.range_constexpr(HC // SPP):
-            if cta == c:
-                for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
-                    if cutlass.const_expr((peer_ordinal - 1) % (HC // SPP) == c):
-                        target_rank = PEER_ORDER[peer_ordinal]
-                        partial = _finalized(
-                            g2_base,
-                            e2p_base,
-                            fw_base,
-                            cutlass.Int64(target_rank) * cutlass.Int64(rows) + cutlass.Int64(row),
-                            col,
-                            N,
-                            TOPK,
-                            sp_base,
-                            spg_base,
-                            SP,
-                            SPG,
-                        )
-                        clean = _rt._sanitize(partial)
-                        buffer_arrays[target_rank].store(
-                            clean[0:_VEC, cutlass.align(_ALIGN)],
-                            write_offset,
-                            _VEC,
-                            alignment=_ALIGN,
-                            is_volatile=True,
-                        )
+        if cutlass.const_expr(PUBF):
+            col = cutlass.Int64(tidx * _VEC)
+            # Peers first (the first one from the loads issued in the prologue), then this rank's own row,
+            # which only the poll's sum needs: it forms while the published vectors cross the fabric.
+            p_first = _fin_sum(p_slots, p_w, p_rows, p_spv, p_spg, TOPK, SP, SPG)
+            for c in cutlass.range_constexpr(HC // SPP):
+                if cta == c:
+                    for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+                        if cutlass.const_expr((peer_ordinal - 1) % (HC // SPP) == c):
+                            target_rank = PEER_ORDER[peer_ordinal]
+                            if cutlass.const_expr(peer_ordinal == c + 1):
+                                partial = p_first
+                            else:
+                                partial = _finalized(
+                                    g2_base,
+                                    e2p_base,
+                                    fw_base,
+                                    cutlass.Int64(target_rank) * cutlass.Int64(rows) + cutlass.Int64(row),
+                                    col,
+                                    N,
+                                    TOPK,
+                                    sp_base,
+                                    spg_base,
+                                    SP,
+                                    SPG,
+                                )
+                            clean = _rt._sanitize(partial)
+                            buffer_arrays[target_rank].store(
+                                clean[0:_VEC, cutlass.align(_ALIGN)],
+                                write_offset,
+                                _VEC,
+                                alignment=_ALIGN,
+                                is_volatile=True,
+                            )
+            own = _finalized(
+                g2_base,
+                e2p_base,
+                fw_base,
+                cutlass.Int64(LOCAL_RANK) * cutlass.Int64(rows) + cutlass.Int64(row),
+                col,
+                N,
+                TOPK,
+                sp_base,
+                spg_base,
+                SP,
+                SPG,
+            )
+        else:
+            col = cutlass.Int64(tidx * _VEC)
+            own = _finalized(
+                g2_base,
+                e2p_base,
+                fw_base,
+                cutlass.Int64(LOCAL_RANK) * cutlass.Int64(rows) + cutlass.Int64(row),
+                col,
+                N,
+                TOPK,
+                sp_base,
+                spg_base,
+                SP,
+                SPG,
+            )
+            for c in cutlass.range_constexpr(HC // SPP):
+                if cta == c:
+                    for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+                        if cutlass.const_expr((peer_ordinal - 1) % (HC // SPP) == c):
+                            target_rank = PEER_ORDER[peer_ordinal]
+                            partial = _finalized(
+                                g2_base,
+                                e2p_base,
+                                fw_base,
+                                cutlass.Int64(target_rank) * cutlass.Int64(rows) + cutlass.Int64(row),
+                                col,
+                                N,
+                                TOPK,
+                                sp_base,
+                                spg_base,
+                                SP,
+                                SPG,
+                            )
+                            clean = _rt._sanitize(partial)
+                            buffer_arrays[target_rank].store(
+                                clean[0:_VEC, cutlass.align(_ALIGN)],
+                                write_offset,
+                                _VEC,
+                                alignment=_ALIGN,
+                                is_volatile=True,
+                            )
     parts = cutlass.Array(cutlass.BFloat16, WORLD_SIZE * _VEC, alignment=_ALIGN)
     for lane in cutlass.range_constexpr(_VEC):
         parts[LOCAL_RANK * _VEC + lane] = own[lane]
@@ -629,6 +724,7 @@ def _rs_inject(
     DOT: cutlass.Constexpr[bool],
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
+    PUBF: cutlass.Constexpr[bool] = False,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -670,6 +766,7 @@ def _rs_inject(
         DOT,
         SP,
         SPG,
+        PUBF,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
@@ -679,7 +776,8 @@ _COMPILED: dict = {}
 
 
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key[:15]
+    pubf = bool(key[15]) if len(key) > 15 else False
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -745,6 +843,7 @@ def _compile(key):
         bool(dot),
         bool(sp),
         bool(spg),
+        pubf,
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -821,6 +920,7 @@ class RsInject:
     base: tuple = ()
     step: bool = False
     fin: bool = False
+    pubf: bool = False
 
     def _fn(self, spp: int, fin: bool, var: tuple):
         """The launch for `(spp, fin, variant)`, compiled on first use (outside graph capture)."""
@@ -829,7 +929,8 @@ class RsInject:
         fn = cache.get(key)
         if fn is None:
             assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
-            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var))
+            fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var,
+                                        *((True,) if fin and self.pubf else ())))
         return fn
 
     def spp(self, rows: int) -> int:
@@ -1017,7 +1118,7 @@ _ENV_FIN_VARIANT = (True, False, True, False) if _FIN_SP else (True, False, Fals
 
 
 def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False,
-          fin_variants=None):
+          fin_variants=None, pubf=None):
     """Compile this rank's fused launches over `trip` (a `dep_lamport_round_trip.DepRoundTrip`):
     one a layout `streams_per_cta` can pick, and with `fin` the finalize forms too (`pdl`: those
     launch with programmatic dependent launch). Rank-local: it allocates nothing shared and
@@ -1037,6 +1138,7 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
         base=base,
         step=step,
         fin=bool(fin),
+        pubf=bool(fin and (_PUBFIRST if pubf is None else pubf)),
     )
     # Every layout's plain launch, and with `fin` the listed variants (default: the env's), up front:
     # a variant first asked for inside graph capture fails rather than compiling there.
