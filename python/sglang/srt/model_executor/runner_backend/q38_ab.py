@@ -100,6 +100,9 @@ KEYS = {
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
+    # MGRAPH1: eagle_sample reads _MG_TAIL per call (the attention-DP post-verify path is eager)
+    "SGLANG_Q38_MG_TAIL": [("sglang.srt.speculative.eagle_utils", "_MG_TAIL", _b())],
+    "SGLANG_Q38_MG_TAIL_CHECK": [("sglang.srt.speculative.eagle_utils", "_MG_TAIL_CHECK", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
