@@ -2290,8 +2290,9 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
 _QSAF_TRT_ATTN = _env_flag("SGLANG_Q38_QSAF_TRT_ATTN")
 _QSAF_TRT_LOGGED: set = set()
 # SGLANG_Q38_QSAF_TRT_CHECK=1 (accuracy arms only: it also runs ws4): per call, |TRT - ws4| max / sum / count and
-# sum |ws4| accumulate on the device (graph-safe); a daemon thread logs them every 60 s.
+# sum |ws4| accumulate on the device (graph-safe); a daemon thread logs them every _CHECK_SECS (when they changed).
 _QSAF_TRT_CHECK = _env_flag("SGLANG_Q38_QSAF_TRT_CHECK")
+_QSAF_TRT_CHECK_SECS = float(os.environ.get("SGLANG_Q38_QSAF_TRT_CHECK_SECS", "60") or 60)
 _QSAF_CHK: dict = {}
 
 
@@ -2300,12 +2301,16 @@ def _qsaf_chk_loop(st):
 
     side = torch.cuda.Stream(device=st.device)
     host = torch.zeros(st.shape, dtype=st.dtype, pin_memory=True)
+    last = None
     while True:
-        time.sleep(60)
+        time.sleep(_QSAF_TRT_CHECK_SECS)
         with torch.cuda.stream(side):
             host.copy_(st, non_blocking=True)
         side.synchronize()
         mx, sm, n, ref = host.tolist()
+        if n == last:
+            continue
+        last = n
         logger.info("QSAF TRT check calls_elems=%d maxabs=%.3e meanabs=%.3e ref_meanabs=%.3e", int(n), mx,
                     sm / max(n, 1.0), ref / max(n, 1.0))
 
