@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -61,6 +62,7 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING.get()
+_VERIFY_HEAD_SHARD = os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD", "0") == "1"
 _PACKED_VERIFY_BCAST = envs.SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST.get()
 _FUSED_ACCEPT = envs.SGLANG_Q35MF_FUSED_ACCEPT.get()
 _SHARDED_VERIFY = envs.SGLANG_Q35MF_SHARDED_VERIFY.get()
@@ -591,6 +593,40 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     return max(top_ks)
 
 
+def verify_head_shard_compact(batch: Optional[ScheduleBatch]) -> bool:
+    """SGLANG_Q38_VERIFY_HEAD_SHARD: whether this rank's decode batch can verify on the sharded top-K, which is exact
+    for an all-greedy batch or one on the compact top-k branch with top_k <= SGLANG_Q38_HEAD_SHARD_K and nothing else
+    reading the logits. Any other batch votes its step off the decode graphs; eager verifies keep the full head."""
+    if batch is None or not batch.reqs or batch.forward_mode.is_idle():
+        return True
+    if (
+        batch.return_logprob
+        or batch.has_grammar
+        or get_spec().speculative_use_rejection_sampling
+        or envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+    ):
+        return False
+    for req in batch.reqs:
+        sp = req.sampling_params
+        if (
+            sp.frequency_penalty != 0.0
+            or sp.presence_penalty != 0.0
+            or sp.repetition_penalty != 1.0
+            or sp.min_new_tokens > 0
+            or sp.logit_bias
+            or sp.watermark is not None
+            or sp.sampling_seed is not None
+            or sp.min_p != 0.0
+        ):
+            return False
+    if batch.sampling_info.is_all_greedy:
+        return True
+    from sglang.srt.layers.logits_processor import _HEAD_SHARD_K
+
+    max_top_k = compact_verify_max_top_k(batch)
+    return max_top_k is not None and max_top_k <= _HEAD_SHARD_K
+
+
 _BF16_WIDEN_BUF: list = []
 
 
@@ -1061,6 +1097,10 @@ def eagle_sample(
             from sglang.srt.speculative.uno_utils import (
                 sample_uno_tree_target_tokens_from_topk,
             )
+            if _VERIFY_HEAD_SHARD and topk_ids.shape[1] > uno_target_max_top_k:
+                # SGLANG_Q38_VERIFY_HEAD_SHARD: the first max_top_k columns are LOGIT_TOPK's support
+                next_token_logits = next_token_logits[:, :uno_target_max_top_k]
+                topk_ids = topk_ids[:, :uno_target_max_top_k]
 
             target_predict = sample_uno_tree_target_tokens_from_topk(
                 topk_logits=next_token_logits,

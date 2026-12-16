@@ -58,6 +58,7 @@ from sglang.srt.layers.logprob_processor import (
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
@@ -126,6 +127,11 @@ _head_shard_peer = None
 # run_eagle_verify widens them (exactly) unless the batch takes LOGIT_TOPK's compact branch, whose top-k reads
 # BF16 directly with the same ids and values (Q1).
 _VERIFY_BF16_TOPK = os.environ.get("SGLANG_Q38_VERIFY_BF16_TOPK", "0") == "1"
+# SGLANG_Q38_VERIFY_HEAD_SHARD (default off; needs SGLANG_Q38_HEAD_SHARD_DRAFT + _PEER): inside the decode CUDA
+# graphs the target verify head runs vocab-sharded over the attention-DP group and returns logits_topk's top-K
+# (head_shard_peer.topk_canon). A batch that needs anything else votes its step off the graphs
+# (eagle_utils.verify_head_shard_compact), and eager steps keep the full head.
+_VERIFY_HEAD_SHARD = os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD", "0") == "1"
 
 
 def _get_head_shard_peer(dim: int, vocab: int):
@@ -772,7 +778,15 @@ class LogitsProcessor(nn.Module):
                         head_shard_k,
                         pruned_states.shape[0],
                     )
-                if self.head_shard_peer is not None:
+                if (
+                    _VERIFY_HEAD_SHARD
+                    and not _HEAD_SHARD
+                    and logits_metadata.forward_mode.is_target_verify()
+                ):
+                    values, ids = self.head_shard_peer.topk_canon(
+                        pruned_states.contiguous(), lm_head.weight, head_shard_k
+                    )
+                elif self.head_shard_peer is not None:
                     values, ids = self.head_shard_peer.topk(
                         pruned_states.contiguous(), lm_head.weight, head_shard_k
                     )
@@ -859,6 +873,13 @@ class LogitsProcessor(nn.Module):
                     return 0
                 k = -1
         elif mode.is_target_verify() and _HEAD_SHARD:
+            k = _HEAD_SHARD_K
+        elif (
+            mode.is_target_verify()
+            and _VERIFY_HEAD_SHARD
+            and self.head_shard_peer is not None
+            and get_is_capture_mode()
+        ):
             k = _HEAD_SHARD_K
         else:
             return 0

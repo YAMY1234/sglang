@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
 
 
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
+# SGLANG_Q38_VERIFY_HEAD_SHARD: a decode batch the sharded verify top-K cannot serve exactly votes the graphs off
+_VERIFY_HEAD_SHARD = os.environ.get("SGLANG_Q38_VERIFY_HEAD_SHARD", "0") == "1"
 
 
 def exchange_sync_rows(
@@ -374,6 +377,11 @@ def _local_decode_cuda_graph_vote(
     """This rank's vote for the decode graph (min-reduced across dp ranks)."""
     if disable_cuda_graph:
         return False
+    if _VERIFY_HEAD_SHARD and local_batch is not None and local_batch.forward_mode.is_decode():
+        from sglang.srt.speculative.eagle_utils import verify_head_shard_compact
+
+        if not verify_head_shard_compact(local_batch):
+            return False
     return (
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
