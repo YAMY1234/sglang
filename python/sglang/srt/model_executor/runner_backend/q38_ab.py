@@ -127,6 +127,9 @@ KEYS = {
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
+    # MGRAPH1: eagle_sample reads _MG_TAIL per call (the attention-DP post-verify path is eager)
+    "SGLANG_Q38_MG_TAIL": [("sglang.srt.speculative.eagle_utils", "_MG_TAIL", _b())],
+    "SGLANG_Q38_MG_TAIL_CHECK": [("sglang.srt.speculative.eagle_utils", "_MG_TAIL_CHECK", _b())],
     # P' (PFRONT1): packed_moe reads q38_d3_dep.ROUTE per call; only `route` may differ from the boot options
     "SGLANG_Q38_D3_OPTS": [(_DD, "ROUTE", lambda v: _d3_opts(v).get("route", "0") == "1")],
     # PX (MOED2): the PX pack is built at first use only when on at boot; an arm with PX off keeps the router's early
