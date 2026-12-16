@@ -1045,8 +1045,8 @@ class TestHitPrefixLanding(CustomTestCase):
 
     def test_landing_takes_the_attention_tp_decode_with_a_window(self):
         """A TP4 decode whose pool has the SWA window and the DFLASH draft
-        window (two SWA entries) lands; ring, state, PP, radix and a unified
-        pool do not."""
+        window (two SWA entries) lands; ring, state, PP, radix, a staging
+        decode and a unified pool do not."""
         parallel = SimpleNamespace(attn_tp_size=4, attn_cp_size=1, pp_size=1)
         disagg = SimpleNamespace(
             disaggregation_decode_allocation_policy="prefill_complete",
@@ -1098,9 +1098,14 @@ class TestHitPrefixLanding(CustomTestCase):
                     self.assertFalse(
                         hit_prefix_landing_enabled(state_types=state_types)
                     )
+            get_parallel.return_value = parallel
+            get_disagg.return_value = disagg
+            with (
+                self.subTest("decode staging"),
+                envs.SGLANG_DISAGG_STAGING_BUFFER.override(True),
+            ):
+                self.assertFalse(hit_prefix_landing_enabled(state_types=[StateType.SWA]))
             with self.subTest("unified"):
-                get_parallel.return_value = parallel
-                get_disagg.return_value = disagg
                 get_memory.return_value = SimpleNamespace(enable_unified_memory=True)
                 self.assertFalse(hit_prefix_landing_enabled(state_types=[StateType.SWA]))
 
@@ -1228,10 +1233,18 @@ class TestHitPrefixLanding(CustomTestCase):
 
     def test_every_member_starts_the_same_landings_in_the_same_order(self):
         """The lander numbers the starts on each member alike: every member
-        starts the published requests' landings in queue order, even one whose
-        transfer already failed on that member."""
+        starts the published requests' landings in queue order in the same
+        pass, whatever its own transfer poll says, even a failed one."""
+        local_polls = (
+            (KVPoll.WaitingForInput, KVPoll.Transferring),
+            (KVPoll.Failed, KVPoll.Bootstrapping),
+            (KVPoll.Success, KVPoll.Failed),
+            (KVPoll.Transferring, KVPoll.Success),
+        )
         members = self._members(rids=("a", "b"))
-        members[1].decode_reqs[0].kv_receiver._poll = KVPoll.Failed
+        for m, polls in zip(members, local_polls):
+            for decode_req, poll in zip(m.decode_reqs, polls):
+                decode_req.kv_receiver._poll = poll
         self._pass(members)
         for m in members:
             self.assertEqual([rid for rid, _, _ in m.lander.started], ["a", "b"])
