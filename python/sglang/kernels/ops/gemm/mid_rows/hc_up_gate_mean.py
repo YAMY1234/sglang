@@ -237,9 +237,9 @@ class HcUpGateMeanKernel:
         # same statements (16-column epilogue tiles).
         assert block_h in (16, 32, 64) and hidden % block_h == 0 and rank % 64 == 0
         assert block_h != 16 or not (fp4 or wide or ss), "block_h 16: the plain bf16 kernel"
-        # The deferred-rstd form: bf16 out only, four epilogue warps, no early release.
+        # The deferred-rstd form: bf16 out (HC2 K1F: also on the `wide` eight-warp epilogue).
         self.ss = bool(ss)
-        assert not (self.ss and (fp4 or wide)), "ss: the plain bf16 kernel"
+        assert not (self.ss and fp4), "ss: the bf16 kernel"
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
         assert tm in (64, 128) and not (tm == 64 and (wide or fp4)), "64-row tiles: bf16, 4 warps"
         self.tm = tm
@@ -789,9 +789,17 @@ class HcUpGateMeanKernel:
                             tTR_tAcc[(None, None, None, s * halves + g)],
                             tTR_rAcc,
                         )
+                        if cutlass.const_expr(self.ss):
+                            cute.autovec_copy(gR_t[(None, None, None, s * halves + g)], rR)
                         for i in cutlass.range_constexpr(nfrag):
                             gate = _sigmoid(tTR_rAcc[i])
-                            if cutlass.const_expr(s == 0):
+                            if cutlass.const_expr(self.ss):
+                                xn = rN[i].to(self.acc_dtype) * rR[i]
+                                if cutlass.const_expr(s == 0):
+                                    tTR_rSum[i] = gate * xn
+                                else:
+                                    tTR_rSum[i] = tTR_rSum[i] + gate * xn
+                            elif cutlass.const_expr(s == 0):
                                 tTR_rSum[i] = gate * rN[i].to(self.acc_dtype)
                             else:
                                 tTR_rSum[i] = tTR_rSum[i] + gate * rN[i].to(self.acc_dtype)

@@ -158,3 +158,42 @@ def midw_tc_first(normed, w_cat, rank, hc_count, inject_logit=True):
 def midw_up_gate_mean(low, w_up, normed, hc_count, release_early=False):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract at 129..256 rows (SGLANG_Q38_HC_MIDW): `wide` epilogue."""
     return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=128)
+
+
+# HC2 (SGLANG_Q38_HC_K1F=1, default off): the attention-side site (`_hc_inject_norm` + TC first + up/mean) as K1F +
+# up/mean: the write-back and norm folded into TC first (mid_rows `HcDecodeTcFirstFoldKernel`; plans `FOLD_PLANS`,
+# 64-row M tiles, 16-way K) and the up/mean on the deferred-rstd form (`rstd=`; tm64 4 warps up to 64 rows, the
+# 128-row `wide` kernel at 65..128). The write-back is bitwise inject_norm's; low / gate / mixed are the deferred-rstd
+# form (TRT `Qwen4ExpHcDecodeTcFirstSs` + `mid_mm_inject`): rounding level, not bitwise.
+K1F = os.environ.get("SGLANG_Q38_HC_K1F", "0") == "1"
+K1F_LO = max(1, int(os.environ.get("SGLANG_Q38_HC_K1F_MIN_ROWS", "5")))
+K1F_TW = int(os.environ.get("SGLANG_Q38_HC_K1F_TW", "8"))  # transform warps: 4, 8 (best measured) or 16
+K1F_HI = min(_tc.FOLD_MAX_ROWS, int(os.environ.get("SGLANG_Q38_HC_K1F_MAX_ROWS", str(_tc.FOLD_MAX_ROWS))))
+
+
+_logged_k1f: set = set()
+
+
+def takes_k1f(rows: int) -> bool:
+    return K1F and K1F_LO <= rows <= K1F_HI
+
+
+def k1f_site(hc, block, gate_logits, norm_weight, eps, w_cat, w_up, hc_count, release_early=False, fma=True,
+             tw=None, diag="", plan=None):
+    """The A-site read: `hc [T, C*H]`, `block [T, H]`, `gate_logits [T, C]` bf16 -> `(x, mixed, z)`: the write-back
+    (inject_norm's `hc_out`), the mix input `[T, H]` and this read's injection logits."""
+    rows = hc.shape[0]
+    lowrank = w_cat.shape[0] - hc_count
+    x, a, low, z, rstd = _tc.hc_first_fold(hc, block, gate_logits, norm_weight, w_cat, lowrank, hc_count, eps,
+                                           plan=plan, fma=fma, tw=K1F_TW if tw is None else tw, diag=diag)
+    if rows > HI:
+        mixed = _ug.hc_up_gate_mean(low, w_up.t(), a, hc_count, 32, wide=True, release_early=release_early, tm=128,
+                                    rstd=rstd)
+    else:
+        mixed = _ug.hc_up_gate_mean(low, w_up.t(), a, hc_count, 32, release_early=release_early, tm=64, rstd=rstd)
+    if rows not in _logged_k1f:
+        _logged_k1f.add(rows)
+        bn, ks = _tc.fold_plan(rows)
+        __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+            f"HC2_K1F_ENGAGED rows={rows} tc={bn}x{ks}t64f up={'bh32w_t128' if rows > HI else 'bh32_t64'}_ss")
+    return x, mixed, z
