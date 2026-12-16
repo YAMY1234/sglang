@@ -121,6 +121,9 @@ _TAB_MODE = 0
 _TAB_ADDR = 0
 _TAB_STRIDE = 4096
 _STAMP_ADDR = 0
+#: QSAB knockouts (timing diagnosis only, wrong outputs): bit 0 = dequant stores the raw e4m3 words (no cvt);
+#: bit 2 = loaders issue zero-byte copies (no global K/V reads).
+_KO = 0
 
 
 @dsl_user_op
@@ -310,6 +313,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.blk_ib, self.blk_ratio, self.pre = blk_ib, blk_ratio, pre
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
         self.tab_mode, self.tab_addr, self.tab_stride, self.stamp = _TAB_MODE, _TAB_ADDR, _TAB_STRIDE, _STAMP_ADDR
+        self.ko = _KO
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -1424,6 +1428,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     n = 4 * gq + tk
                     ok = okg & (((mw >> (8 * tk)) & 0xFF) != 0)
                     nb = cutlass.Int32(cutlass.select_(ok, cutlass.Int32(16), cutlass.Int32(0)))
+                    if const_expr(self.ko & 4):
+                        nb = cutlass.Int32(0)
                     off = off0 + cutlass.Int64(tk * tok16 * 16)
                     _cp16z(rk + n * RAW_LD + 16 * q16, k_base + off, nb)
                     _cp16z(rv + n * RAW_LD + 16 * q16, v_base + off, nb)
@@ -1487,13 +1493,16 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 a = w[c][2 * h]
                 b = w[c][2 * h + 1]
                 ci = 2 * c + h
-                _sts4(
-                    dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)),
-                    _e4m3x2(a),
-                    _e4m3x2(a >> 16),
-                    _e4m3x2(b),
-                    _e4m3x2(b >> 16),
-                )
+                if const_expr(self.ko & 1):
+                    _sts4(dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)), a, a >> 16, b, b >> 16)
+                else:
+                    _sts4(
+                        dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)),
+                        _e4m3x2(a),
+                        _e4m3x2(a >> 16),
+                        _e4m3x2(b),
+                        _e4m3x2(b >> 16),
+                    )
 
     # The MMAs (warp 4), softmax and epilogue (warps 0-3) are the base class's.
 
@@ -1755,6 +1764,7 @@ def fp8_sparse_gqa_verify_grouped(
         _TAB_MODE,
         _TAB_ADDR,
         _STAMP_ADDR,
+        _KO,
     )
     if merged > 0:
         part = torch.empty(
