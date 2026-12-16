@@ -53,6 +53,14 @@ _GU = "sglang.kernels.ops.attention.linear.gdn_ucache_rubin.gdn_replay_mtp_umma_
 _DD = "sglang.srt.layers.moe.moe_runner.q38_d3_dep"
 
 
+def _k46map(v):
+    """flashinfer_trtllm's SGLANG_K46_MTP_FP8_TACTIC_MAP parse (same expression as its import)."""
+    return [
+        (int(r.split("-")[0]), int(r.split("-")[1]), -1 if t.strip() == "-1" else tuple(int(x) for x in t.split(",")))
+        for r, t in (kv.split(":") for kv in (v or "").split(";") if kv.strip())
+    ]
+
+
 def _d3_opts(v):
     return dict(kv.split("=") for kv in (v or "").split(",") if kv)
 
@@ -195,6 +203,15 @@ KEYS = {
     "SGLANG_Q38_PLE_EMU_GATHER": [("sglang.srt.models.qwen4_exp", "_PLE_EMU_GATHER", _b())],
     # DPSYNC2 RF: packed_moe captures the routed child of the shared-expert fork first (read per call)
     "SGLANG_Q38_SHARED_ROUTED_FIRST": [("sglang.srt.layers.q38_dp.packed_moe", "ROUTED_FIRST", _b())],
+    # EAGER1 (eager/README.md): eager-region stalls, module constants read per call. EH: verify hidden states into the
+    # draft extend input buffer on a side stream after the verify forward; H2D: decode KV lengths off the WAR-chained
+    # schedule stream; N3B: the verify replay's input re-copy skip, made per call
+    "SGLANG_Q38_EAGER_EH": [("sglang.srt.speculative.eagle_worker_v2", "_EAGER_EH", _b())],
+    "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
+    "SGLANG_Q35MF_MKH_N3B": [("sglang.srt.model_executor.runner.decode_cuda_graph_runner", "_N3B", _b())],
+    # DMOE1 (b) (dmoe1/README.md §4): per-row-count tactic map of the MTP FP8 MoE, read by the K46 choose_one hook per
+    # call; the hook installs at the first MoE call with a non-empty map, so arms toggle it at capture
+    "SGLANG_K46_MTP_FP8_TACTIC_MAP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm", "_K46_MAP", _k46map)],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

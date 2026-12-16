@@ -892,15 +892,22 @@ _K46_MTP_FP8_TACTIC = os.environ.get("SGLANG_K46_MTP_FP8_TACTIC", "").strip()
 _K46_MTP_FP8_MIN_TOKENS = int(os.environ.get("SGLANG_K46_MTP_FP8_MIN_TOKENS", "16000"))
 _K46_FP8_OP = "flashinfer::trtllm_fp8_block_scale_moe"
 _K46_HOOK = [False]
+# SGLANG_K46_MTP_FP8_TACTIC_MAP="lo-hi:tactic;..." (default off): per row-count tactic of the same MoE (rows =
+# hidden_states rows); "-1" = the C++ default, "a,b" = that tactic where valid (else the tuner's choice). Checked
+# before the >= MIN_TOKENS pin. Every valid tactic was bit-equal to the default (MOED4 M4.6), e.g. "1-64:-1;65-128:16,7".
+_K46_MAP = [
+    (int(r.split("-")[0]), int(r.split("-")[1]), -1 if t.strip() == "-1" else tuple(int(v) for v in t.split(",")))
+    for r, t in (kv.split(":") for kv in os.environ.get("SGLANG_K46_MTP_FP8_TACTIC_MAP", "").split(";") if kv.strip())
+]
 
 
 def _k46_install_fp8_tactic() -> None:
-    if _K46_HOOK[0] or not _K46_MTP_FP8_TACTIC:
+    if _K46_HOOK[0] or not (_K46_MTP_FP8_TACTIC or _K46_MAP):
         return
     _K46_HOOK[0] = True
     import flashinfer.autotuner as fi_autotuner
 
-    want = tuple(int(v) for v in _K46_MTP_FP8_TACTIC.split(","))
+    want = tuple(int(v) for v in _K46_MTP_FP8_TACTIC.split(",")) if _K46_MTP_FP8_TACTIC else None
     original = fi_autotuner.AutoTuner.choose_one
     logged = set()
 
@@ -910,7 +917,18 @@ def _k46_install_fp8_tactic() -> None:
                 tokens = int(inputs[4].shape[0])  # MoeRunnerInputs order: hidden_states is index 4
             except Exception:  # noqa: BLE001 - unknown layout: keep the tuner's choice
                 tokens = -1
-            if tokens >= _K46_MTP_FP8_MIN_TOKENS:
+            for lo, hi, pick in _K46_MAP if not getattr(self, "is_tuning_mode", False) else ():
+                if lo <= tokens <= hi:
+                    if pick == -1:
+                        return runners[0], -1
+                    for tactic in runners[0].get_valid_tactics(inputs, None):
+                        try:
+                            if tuple(int(v) for v in tactic) == pick:
+                                return runners[0], tactic
+                        except TypeError:
+                            pass
+                    break
+            if want is not None and tokens >= _K46_MTP_FP8_MIN_TOKENS:
                 for tactic in runners[0].get_valid_tactics(inputs, None):
                     try:
                         same = tuple(int(v) for v in tactic) == want
@@ -924,7 +942,7 @@ def _k46_install_fp8_tactic() -> None:
         return original(self, custom_op, runners, tuning_config, inputs, **kwargs)
 
     fi_autotuner.AutoTuner.choose_one = choose_one
-    logger.info("K46 MTP FP8 MoE tactic pin on: %s at >= %d tokens", want, _K46_MTP_FP8_MIN_TOKENS)
+    logger.info("K46 MTP FP8 MoE tactic pin on: %s at >= %d tokens, map %s", want, _K46_MTP_FP8_MIN_TOKENS, _K46_MAP)
 
 
 
@@ -1013,7 +1031,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
-    if _K46_MTP_FP8_TACTIC:
+    if _K46_MTP_FP8_TACTIC or _K46_MAP:
         _k46_install_fp8_tactic()
 
     _SUPPORTED_FP8_ACTIVATIONS = {"silu", "relu2"}
