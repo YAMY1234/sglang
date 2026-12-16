@@ -814,6 +814,10 @@ class _MidMm:
         self.inj_pack = bool(inj_pre & 12) and bool(self.inj)
         # Bit 8 (implies 4): the preload also widens hc to fp32 and computes the store offsets.
         self.inj_pw = bool(inj_pre & 8) and bool(self.inj)
+        # Bit 16 (with 8): the store loop by phase over a thread's items (all partial sums, one warp sync, all
+        # bf16 slot writes, sync, all hc' / y / ss partials, sync, all ss), so the items' chains overlap.
+        self.inj_px = bool(inj_pre & 16) and bool(self.inj)
+        assert self.inj_pw or not self.inj_px, "EPI_PRE bit 16: with bit 8"
         inj_pre &= 3
         self.inj_pre = bool(inj_pre) and bool(self.inj)
         assert self.inj_pre or not self.inj_pack, "EPI_PRE bit 4: with the preload (1 or 2)"
@@ -1631,7 +1635,65 @@ class _MidMm:
             sw2 = _ldg_f32(sw_base)
         vc2 = (m + 3) // 4
         n_own2 = (4 * vc2 - kr + ks - 1) // ks
-        if const_expr(self.inj_pre):
+        if const_expr(self.inj_px):
+            nwp: cutlass.Constexpr = 32 * len(self.epilogue_warp_id)
+            p_nc: cutlass.Constexpr = self.inj
+            p_ln = tidx % 32
+            p_last = n_own2 * 32 - 1
+            p_accs = []
+            p_ubs = []
+            for p_it in cutlass.range_constexpr(self.inj_it):
+                # Items past the rank's units read the last one's slot (clamped); only owned items store.
+                p_f = cutlass.min(tidx + p_it * nwp, p_last)
+                p_j = p_f // 32
+                p_base = mbox + ((p_j * ks) * 32 + (p_f - p_j * 32)) * 16
+                p_parts = [_lds_v4f(p_base + p_s * 512) for p_s in range(ks)]
+                p_acc = p_parts[0]
+                for p_s in cutlass.range_constexpr(1, ks):
+                    p_acc = [p_acc[p_e] + p_parts[p_s][p_e] for p_e in range(4)]
+                p_accs.append(p_acc)
+                p_ubs.append(mbox + (p_j * ks) * 512)
+            cute.arch.sync_warp()
+            for p_it in cutlass.range_constexpr(self.inj_it):
+                if tidx + p_it * nwp < n_own2 * 32:
+                    for p_e in cutlass.range_constexpr(4):
+                        _sts_bf16(p_ubs[p_it] + (p_e * 32 + p_ln) * 2, p_accs[p_it][p_e] * sw2)
+            cute.arch.sync_warp()
+            p_g = p_ln % 4
+            p_sx = (p_ln // 4) % p_nc
+            for p_it in cutlass.range_constexpr(self.inj_it):
+                if tidx + p_it * nwp < n_own2 * 32:
+                    p_xws, p_gss, p_w1, p_els = q_pre[p_it]
+                    for p_h in cutlass.range_constexpr(2):
+                        p_e_ = p_ln // 16 + 2 * p_h
+                        p_bw = _lds_v4(p_ubs[p_it] + (p_e_ * 32 + p_g * 8) * 2)
+                        p_hw = []
+                        p_yw = []
+                        p_sq = cutlass.Float32(0.0)
+                        for p_p in cutlass.range_constexpr(4):
+                            p_wd, p_yv, p_sq = _inj_pair_w(p_bw[p_p], p_xws[p_h][2 * p_p], p_xws[p_h][2 * p_p + 1],
+                                                           p_gss[p_h], p_w1[2 * p_p], p_w1[2 * p_p + 1], p_sq)
+                            p_hw.append(p_wd)
+                            p_yw.append(p_yv)
+                        _stg_v4(out_base + p_els[p_h], p_hw[0], p_hw[1], p_hw[2], p_hw[3])
+                        _stg_v4(y_base + p_els[p_h], p_yw[0], p_yw[1], p_yw[2], p_yw[3])
+                        _sts_f32(p_ubs[p_it] + 256 + ((p_e_ * p_nc + p_sx) * 4 + p_g) * 4, p_sq)
+            cute.arch.sync_warp()
+            for p_it in cutlass.range_constexpr(self.inj_it):
+                p_f = tidx + p_it * nwp
+                if (p_f < n_own2 * 32) & (p_ln < 4 * p_nc):
+                    p_j = p_f // 32
+                    p_u = kr + p_j * ks
+                    p_w_ = p_u // vc2
+                    p_cq = p_u - p_w_ * vc2
+                    p_p4 = _lds_v4f(p_ubs[p_it] + 256 + p_ln * 16)
+                    _stg_f32(
+                        ss_base
+                        + ((cutlass.Int64(p_cq * 4 + p_ln // p_nc) * p_nc + cutlass.Int64(p_ln % p_nc)) * (self.n // 32)
+                           + cutlass.Int64(nt * 4 + p_w_)) * 4,
+                        _add_rn(_add_rn(p_p4[0], p_p4[1]), _add_rn(p_p4[2], p_p4[3])),
+                    )
+        if const_expr(self.inj_pre and not self.inj_px):
             for q_it in cutlass.range_constexpr(self.inj_it):
                 q_f = tidx + q_it * 32 * len(self.epilogue_warp_id)
                 if q_f < n_own2 * 32:
