@@ -63,6 +63,12 @@ MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
 # up/mean as the 128-row `wide` kernel (80 CTAs a tile instead of 160). Same K split, MMA K order, sum order and
 # epilogue statements: bitwise the default (hck/README.md §HCK3: -0.6..-0.8 us/site at 48..128 rows).
 K3 = os.environ.get("SGLANG_Q38_HC_K3", "0") == "1"
+# HC2 (SGLANG_Q38_HC_UP_W64=1, default off): the up/mean at 5..64 rows on the eight-warp `wide` epilogue (warps w and
+# w + 4 split each stream's 32 columns; 4 warps carried the MUFU-bound epilogue). Same statements per element: bitwise.
+UP_W64 = os.environ.get("SGLANG_Q38_HC_UP_W64", "0") == "1"
+# HC2 (SGLANG_Q38_HC_RUN_SUM=G, default 0 = off): the push reduce with one receive mbarrier per sender, summed in K-rank
+# order G senders at a time as they land (`HcDecodeTcFirstKernel(run_sum=G)`). Same order and statements: bitwise.
+RUN_SUM = int(os.environ.get("SGLANG_Q38_HC_RUN_SUM", "0"))
 K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
 
 
@@ -73,11 +79,12 @@ def takes_midw(rows: int) -> bool:
 def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, tm=64, push=None, kmul=4):
     bn, ks = tile or _tc._TILE64
     push = PUSH if push is None else push
-    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm, kmul)
+    run_sum = RUN_SUM if push else 0
+    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm, kmul, run_sum)
     fn = _COMPILED.get(key)
     if fn is None:
         kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=tm, inject_logit=inject_logit,
-                                         stamp=stamp, push=push, kmul=kmul)
+                                         stamp=stamp, push=push, kmul=kmul, run_sum=run_sum)
         gmem = cute.AddressSpace.gmem
         cptrs = [
             make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
@@ -133,6 +140,8 @@ def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stam
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
     if K3 and stamp is None and low.shape[0] > HI:  # HCK3: TM64X2 rows on the 128-row `wide` kernel (80 CTAs a tile)
         return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=128)
+    if UP_W64 and stamp is None:  # HC2: the 64-row tile on the eight-warp `wide` epilogue (bitwise)
+        return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=64)
     if UP_BH16_MIN_ROWS and low.shape[0] >= UP_BH16_MIN_ROWS and not K3:
         block_h = 16
     kw = {} if stamp is None else {"stamp": stamp}  # HCK bench only (the stamped up/mean kernel lives in hck/files)
