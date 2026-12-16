@@ -116,6 +116,10 @@ _K14_EXTEND_SELECT = (
 _QSA_MTP_CAPTURE_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_CAPTURE_BATCHED", "0") == "1"
 # Verify pool decode: the attention output gate rides the split-K merge (bit-identical).
 _QSA_POOL_MERGE_GATE = os.environ.get("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "0") == "1"
+# QSAD1 Q3: the TRT grouped e4m3 verify applies the output gate (whole units in the verify, split units in its
+# merge) instead of a separate sigmoid_mul. Read per call (q38_ab key); needs the model to pass the gate
+# (SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1).
+_QSAD_TRT_GATE = os.environ.get("SGLANG_QSAD_TRT_VERIFY_GATE", "0") == "1"
 _QSA_MTP_BATCHED_LOGGED = set()
 
 
@@ -2259,7 +2263,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if union.admits(rows, kc.dtype, q.dtype):
                 return self._qsa_fp8_pool_verify(
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
-                    indices, width, kv_prestored,
+                    indices, width, kv_prestored, output_gate=output_gate if _QSAD_TRT_GATE else None,
                 )
         if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
             _L44_KV_CAST_IN_PREPARE
@@ -2368,7 +2372,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _qsa_fp8_pool_verify(
         self, union, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, width,
-        kv_prestored,
+        kv_prestored, output_gate=None,
     ):
         """SGLANG_QSA_FP8_POOL_VERIFY: a topk-1 verify's sparse attention read from an FP8
         pool, each request's union of rows once. k/v are already cast to the pool dtype; E4M3
@@ -2390,7 +2394,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                 from sglang.srt.layers.attention.qsa import pool_union_ws
 
             verify = pool_union_ws.qsa_pool_union_decode_ws
-        return verify(
+        gate_kw = {}
+        if (
+            output_gate is not None
+            and _QSA_FP8_POOL_VERIFY_WS
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.dim() == 2
+            and output_gate.shape == (rows, layer.tp_q_head_num * layer.head_dim)
+            and output_gate.stride(1) == 1
+        ):
+            gate_kw["gate"] = output_gate
+        res = verify(
             q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
             kc,
             vc,
@@ -2406,8 +2420,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer.scaling,
             ratio=self.compress_ratio,
             write_new_kv=not kv_prestored,
+            **gate_kw,
             **union.LAUNCH,
         )
+        if gate_kw:
+            out, applied = res
+            if applied:
+                _log_qsa_mtp_batched_once("QSAD1 TRT verify gate", rows)
+                return out, True
+            return out
+        return res
 
     def forward_extend(
         self,

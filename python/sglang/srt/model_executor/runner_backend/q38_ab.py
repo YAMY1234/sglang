@@ -75,6 +75,19 @@ KEYS = {
     # QSAV5 _ABX 4 probe (d4a3989c611): the served union phases run twice; in the verify compile key, boot value 0
     "SGLANG_Q38_QSAV5_ABX": [("sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_fp8_verify", "_ABX",
                               lambda v: int(("0" if v is None else v) or 0))],
+    # QSAD1: the index prologue fold (q_prep + k_compress in one launch, bit-identical; qsa_indexer reads QPF_ENABLED per
+    # call) and the K21 verify scorer's ring depth / CTAs per SM (verify_score_k21.score reads both per call; stages are in
+    # its compile key, PERSIST only sizes the grid). QPF needs SGLANG_QSA_QPF_SRC_DIR in the boot env.
+    "SGLANG_QSA_QPF": [("sglang.srt.layers.attention.qsa.prologue_fold", "QPF_ENABLED",
+                        lambda v: ("0" if v is None else v) != "0")],
+    "SGLANG_QSA_K21_VSCORE_STAGES": [("sglang.srt.layers.attention.qsa.verify_score_k21", "K_STAGES",
+                                      lambda v: int(("4" if v is None else v) or 4))],
+    "SGLANG_QSA_K21_VSCORE_PERSIST": [("sglang.srt.layers.attention.qsa.verify_score_k21", "PERSIST",
+                                       lambda v: int(("0" if v is None else v) or 0))],
+    # QSAD1 Q3: the output gate inside the TRT grouped verify / its merge (backend reads _QSAD_TRT_GATE per call; the
+    # model passes the gate only with SGLANG_ENABLE_QSA_POOL_MERGE_GATE=1 at boot).
+    "SGLANG_QSAD_TRT_VERIFY_GATE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_TRT_GATE",
+                                     lambda v: ("0" if v is None else v) == "1")],
     "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
     "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
     "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],
