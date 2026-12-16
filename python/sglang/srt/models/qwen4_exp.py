@@ -3671,8 +3671,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         d.copy_(s)
                         return not _PLE_COPY_VERIFY or torch.equal(d, s)
 
-                    with ThreadPoolExecutor(_PLE_COPY_THREADS) as pool:
-                        ok = list(pool.map(_copy, range(0, n_rows, -(-n_rows // _PLE_COPY_THREADS))))
+                    pool = getattr(copy_ple_rows_to_tp_embedding, "_pool", None)
+                    if pool is None:
+                        pool = copy_ple_rows_to_tp_embedding._pool = ThreadPoolExecutor(_PLE_COPY_THREADS)
+                    ok = list(pool.map(_copy, range(0, n_rows, -(-n_rows // _PLE_COPY_THREADS))))
                     if not all(ok):
                         raise RuntimeError(f"PLE row copy mismatch in rows {ov_start}..{ov_end}")
                     if _PLE_COPY_VERIFY:

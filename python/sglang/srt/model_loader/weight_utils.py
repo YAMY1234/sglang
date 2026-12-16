@@ -1323,6 +1323,25 @@ def fastsafetensors_weights_iterator(
                 _drop_file_cache_after_load(loaded_file)
 
 
+# SGLANG_LOAD_POPULATE=1: each reader thread maps the page-cache pages of its shard's tensors in one
+# madvise(MADV_POPULATE_READ) per tensor, so the main thread's copies do not take a page fault per page.
+_LOAD_POPULATE = os.environ.get("SGLANG_LOAD_POPULATE", "0") == "1"
+_PAGE = os.sysconf("SC_PAGE_SIZE")
+
+
+def _populate_mapped_tensors(tensors) -> None:
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    for t in tensors:
+        n = t.numel() * t.element_size()
+        if n == 0:
+            continue
+        start = t.data_ptr() // _PAGE * _PAGE
+        libc.madvise(start, t.data_ptr() + n - start, 22)  # MADV_POPULATE_READ; a failure only skips it
+
+
 def buffered_multi_thread_safetensors_weights_iterator(
     hf_weights_files: List[str],
     max_workers: int,
@@ -1358,6 +1377,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
                     for k in f.keys()
                     if key_filter is None or key_filter(k)
                 }
+            if _LOAD_POPULATE:
+                _populate_mapped_tensors(result.values())
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.
