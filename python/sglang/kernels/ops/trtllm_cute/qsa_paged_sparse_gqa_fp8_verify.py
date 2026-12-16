@@ -44,6 +44,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
+
 import torch
 from cutlass import const_expr
 from cutlass.cute.nvgpu import OperandMajorMode
@@ -70,12 +71,25 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _lds1,
     _lds4,
     _ptr,
+    _stg1,
     _sts1,
     _sts4,
 )
 
-from .qsa_nvfp4_verify_ptx import ctz, groups8, popc, red_or_shared, spread4
-from .qsa_paged_sparse_gqa_nvfp4_verify import _compile_merge, _num_sms, _phase
+from cutlass._mlir.dialects import llvm
+
+from .qsa_nvfp4_verify_ptx import (
+    ctz,
+    groups8,
+    instr_desc,
+    popc,
+    red_or_shared,
+    smem_desc_base,
+    spread4,
+    tcgen05_fence_after,
+    tcgen05_fence_before,
+)
+from .qsa_paged_sparse_gqa_nvfp4_verify import _compile_merge, _num_sms, _phase, _tree_fmax
 from .qsa_paged_sparse_gqa_nvfp4_verify import _VerifyKernel as _Nvfp4VerifyKernel
 
 try:
@@ -111,6 +125,117 @@ def _red_max_shared(saddr, v, *, loc=None, ip=None):
         ip,
         side=True,
     )
+
+
+#: QSAB probe (bench only; module globals read at compile time and part of the compile key, so the served path
+#: compiles the same code with all three at 0). _TAB_MODE 1: every CTA writes its first pass's local tile count and
+#: resolved tables to `_TAB_ADDR + bidx * _TAB_STRIDE` int32 words; 2: it loads them from there in place of the
+#: union + resolve (a precomputed union). _STAMP_ADDR: 16 int64 phase stamps a CTA (0 = off).
+_TAB_MODE = 0
+_TAB_ADDR = 0
+_TAB_STRIDE = 4096
+_STAMP_ADDR = 0
+#: QSAB knockouts (timing diagnosis only, wrong outputs): bit 0 = dequant stores the raw e4m3 words (no cvt);
+#: bit 2 = loaders issue zero-byte copies (no global K/V reads). QSAV: bit 3 (8) = softmax does no per-tile work
+#: (barriers only); bit 4 (16) = the MMA warp issues no MMAs (waits and commits kept); bit 5 (32) = softmax keeps the
+#: S load and P store, skips mask/max/exp2/sum/convert; bit 6 (64) = softmax skips only the exp2; bit 8 (256) =
+#: softmax runs exp2/sum on half of the tile's columns (proxy for two threads a row); bit 1 (2) = loaders issue no
+#: copies (arrive only); bit 7 (128) = dequant does no shared-memory loads or stores (waits and arrives only).
+_KO = 0
+#: QSAV verify-loop rewrite (compile time, in the compile key; 0 = the served code). Bit 0: the MMA rows spread over the
+#: four TMEM lane quarters (ceil(rows / 4) a quarter) and each row duplicated at lane + 16, so all four softmax warps
+#: work and a row's two lanes split its 64 columns (two threads a row); same S, P and O bits as the served kernel.
+#: Bit 1: the tile max as a pairwise tree (exact). Bit 0 implies the tree.
+_QSAV = 0
+#: QSAV fast union scan (wide plan; compile time, in the compile key; 0 = served). One pass over the units up to the
+#: highest selected token: lane-interleaved units (warp w, lane l, k-th: w * 32 * U + 32 k + l), 128-bit bitmap loads,
+#: warp scans and a single block combine; the same ascending group list, so Q1.
+_USCAN = int(os.environ.get("SGLANG_Q38_QSAV_USCAN", "0") or 0)
+#: QSAV bench probe (compile key): each CTA spins (bidx % 16) x _STAGGER clocks before its loop (lock-step test).
+_STAGGER = 0
+#: QSAV prologue probe (compile key): bit 0 = prewait sub-stamps (words 12-14, instead of the scan's); bit 1 = the
+#: request-row and scale loads issued first and consumed after the bitmap clear (same values: Q1); bit 2 = the
+#: CTA-uniform pass state (handled, lead, act) and the MMA warp's g / n_loc made warp-uniform (kb waterfall test).
+#: QSAV2: bit 3 (8) = no O = 0 in the prologue: the CTA's first PV MMA zero-initializes O (enable-input-d false), a
+#: CTA without tiles zeroes O before its epilogue, and the request-row / scale loads go first (as bit 1). Bit 4 (16)
+#: = group union bitmap (wide plan, block-id mode): the bits phase also sets one bit a four-token group in raw slot 0
+#: after the group list, and the scan reads one word a 128-token unit (lane-interleaved units, one block combine).
+#: Bit 5 (32) = coalesced q copy: softmax warp w copies rows w, w + 4, .. one 16-byte chunk a lane (was 32 copies a
+#: row's thread, 32 lines an instruction), then a 128-thread barrier before the rows are read. Bit 6 (64, with 16) =
+#: dense unit words (> 6 groups) of the group-bitmap scan extracted by the whole warp (one bit a lane).
+#: QSAV3: SGLANG_Q38_QSAV_PWS=<n> sets `_PWS` for the server (default 0 = the served code). The validated stack is 60
+#: (A + B + C + B2, bitwise); bits 0 (stamps) and 64 (C2, a loss) are bench-only and refused here.
+_PWS = int(os.environ.get("SGLANG_Q38_QSAV_PWS", "0") or 0)
+assert not (_PWS & ~(2 | 4 | 8 | 16 | 32)), f"SGLANG_Q38_QSAV_PWS={_PWS}: only bits 2/4/8/16/32 (stack 60)"
+#: QSAV3 kb-mode table load (`_TAB_MODE` 2; compile key; 0 = as QSAB built it). 1 = clamped word index, no per-thread
+#: branch: the last chunk's guarded copy made NVVM re-read %tid.x / %ctaid.x inside the branch, after which ptxas wraps
+#: every UTCHMMA of the MMA warp in an ELECT / R2UR / BRA.U.ANY loop (394 vs 152 instructions a tile, +0.2 us/tile).
+#: 2 = addresses hoisted out of the copy loop, guarded copy kept.
+_TABLD = 0
+
+
+def _gemm_ts_z(op, acc_tmem, a_tmem, tCrA, tCrB, sB, zero):
+    """`gemm_ts` with a run-time zero init: the first K step overwrites acc when `zero` != 0 (QSAV2 `_PWS & 8`)."""
+    idesc = instr_desc(op)
+    k_major_b = op.b_major_mode == tcgen05.OperandMajorMode.K
+    base_b = smem_desc_base(
+        cute.recast_layout(128, op.b_dtype.width, sB.layout[0]), sB.iterator.type.swizzle_type, k_major_b
+    )
+    b_lo = base_b & 0xFFFFFFFF
+    b_hi = (base_b >> 32) & 0xFFFFFFFF
+    a_layout = cute.recast_layout(32, tCrA.element_type.width, tCrA.layout)
+    n_k = cute.size(tCrA.shape[2])
+    off_a = [cute.crd2idx((0, 0, k), a_layout) for k in range(n_k)]
+    off_b = [cute.crd2idx((0, 0, k), tCrB.layout) for k in range(n_k)]
+    start_b = Int32(b_lo) | Int32((sB[None, None, 0].iterator.toint() & 0x3FFFF) >> 4)
+    body = (
+        "{\n\t.reg .pred leader, acc0;\n\t.reg .b32 db_lo;\n\t.reg .b64 db;\n\t"
+        "setp.eq.u32 acc0, $3, 0;\n\telect.sync _|leader, -1;\n\t"
+    )
+    for k in range(n_k):
+        acc = "acc0" if k == 0 else "1"
+        body += (
+            f"add.u32 db_lo, $2, {hex(off_b[k])};\n\t"
+            f"mov.b64 db, {{db_lo, {hex(b_hi)}}};\n\t"
+            f"@leader tcgen05.mma.cta_group::1.kind::f16 [$0], [$1 + {hex(off_a[k])}], db, "
+            f"{hex(idesc)}, {acc};\n\t"
+        )
+    body += "}\n"
+    llvm.inline_asm(
+        None,
+        [
+            Int32(cute.arch.make_warp_uniform(acc_tmem)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(a_tmem)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(start_b)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(zero)).ir_value(),
+        ],
+        body,
+        "r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _gstamp(gaddr, clk, *, loc=None, ip=None):
+    reg = "%clock64" if clk else "%globaltimer"
+    _asm(
+        T.i32(),
+        [_ir(gaddr, cutlass.Int64, loc, ip)],
+        "{ .reg .u64 t; mov.u64 t, " + reg + "; st.global.u64 [$1], t; mov.u32 $0, 0; }",
+        "=r,l",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def _clk32(*, loc=None, ip=None):
+    """Low 32 bits of %clock64 (bench stagger only)."""
+    return cutlass.Int32(_asm(T.i32(), [], "{ .reg .u64 t; mov.u64 t, %clock64; cvt.u32.u64 $0, t; }", "=r", loc, ip,
+                              side=True))
 
 
 HEAD_DIM = 256
@@ -285,6 +410,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         assert not pre or blk_ib
         self.blk_ib, self.blk_ratio, self.pre = blk_ib, blk_ratio, pre
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
+        self.tab_mode, self.tab_addr, self.tab_stride, self.stamp = _TAB_MODE, _TAB_ADDR, _TAB_STRIDE, _STAMP_ADDR
+        self.ko = _KO
+        self.qsav = _QSAV
+        self.uscan = _USCAN
+        self.stagger = _STAGGER
+        self.pws = _PWS
+        self.tabld = _TABLD
+        assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
         self.splits = splits
@@ -300,6 +433,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.rows_m = rpr * group
         #: softmax warps holding live MMA rows (the rest only keep the barriers' counts)
         self.live_warps = -(-self.rows_m // 32)
+        if self.qsav & 1:
+            #: rows a lane quarter (lanes 32 q + i and 32 q + 16 + i, i < rpq, hold row q * rpq + i)
+            self.rpq = -(-self.rows_m // 4)
+            assert self.rpq <= 16, "QSAV row spread needs at most 64 MMA rows"
+            self.live_warps = -(-self.rows_m // self.rpq)
         self.ngw, self.nw, self.ug_max, self.tmax = lay.ngw, lay.nw, lay.ug_max, lay.tmax
         self.raw_k = RAW_K
         self.raw_v = RAW_K
@@ -312,6 +450,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.u_ug = lay.u_ug
         self.u_bt = lay.u_bt
         self.wide, self.rows_k, self.rounds = lay.wide, lay.rows_k, lay.rounds
+        assert not (self.pws & (8 | 32)) or (self.qsav == 0 and not (self.ko & 16)), "QSAV2 B on the served loop only"
+        # QSAV2 C: the group union bitmap (`ngw` words) in raw slot 0 after the group list (wide plan: u_ug = 0)
+        self.u_gb = -(-(lay.ug_max * 4) // 16) * 16
+        self.ugb = bool(self.pws & 16) and lay.wide and blk_ib > 0 and self.u_gb + lay.ngw * 4 <= RAW_BUF
+        assert not self.ugb or lay.u_ug == 0
         # q rows (bf16, 528-byte rows: conflict-free) in raw slot 1 until Q is in tensor memory
         self.u_q = RAW_BUF
         # tables (int32 words). Per group: K/V row offset and scale offset of its first token
@@ -455,6 +598,143 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return s_bm2 + (t - self.rows_k) * self.nw * 4
 
     @cute.jit
+    def _union_wide_scan_v(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
+        """`_union_wide_scan`'s list in one pass (`_USCAN`): U = ceil(units / THREADS) units a thread, unit
+        w * 32 * U + 32 k + l for warp w, lane l, k < U, so a warp's units are consecutive (k-major) and dense
+        runs spread over lanes; warp scans per k, one block combine, then each thread writes its units' groups."""
+        rpr: cutlass.Constexpr = self.T
+        ngw: cutlass.Constexpr = self.ngw
+        R: cutlass.Constexpr = self.rounds
+        hi_tok = _lds1(s_scan + 124)
+        n_units = cutlass.min(cutlass.Int32(ngw), (hi_tok >> 7) + 1)
+        U = (n_units + THREADS - 1) // THREADS
+        ubase = warp * 32 * U + lane
+        gms = []
+        incls = []
+        cnts = []
+        wofs = []
+        wtot = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            gmv = cutlass.Int32(0)
+            if (k < U) & (unit < n_units):
+                xs = [cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)]
+                for t in cutlass.range_constexpr(rpr):
+                    w4 = _lds4(self._bm_row(s_bm, s_bm2, t) + unit * 16)
+                    for q in cutlass.range_constexpr(4):
+                        xs[q] = xs[q] | w4[q]
+                for q in cutlass.range_constexpr(4):
+                    gmv = gmv | (groups8(xs[q]) << (8 * q))
+            cnt = popc(gmv)
+            incl = cnt
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            gms.append(gmv)
+            cnts.append(cnt)
+            incls.append(incl)
+            wofs.append(wtot)
+            wtot = wtot + cute.arch.shuffle_sync(incl, 31)
+        if lane == 31:
+            _sts1(s_scan + warp * 4, wtot)
+        cute.arch.sync_threads()
+        self._ustamp(tidx, 96)
+        wsum = cutlass.Int32(0)
+        tot = cutlass.Int32(0)
+        if lane < THREADS // 32:
+            wv = _lds1(s_scan + lane * 4)
+            tot = wv
+            if lane < warp:
+                wsum = wv
+        before = cute.arch.warp_reduction_sum(wsum)
+        n_ug = cute.arch.warp_reduction_sum(tot)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            excl = before + wofs[k] + incls[k] - cnts[k]
+            xm = gms[k]
+            for j in cutlass.range(cnts[k]):
+                b = ctz(xm)
+                if excl + j < self.ug_max:
+                    _sts1(s_ug + (excl + j) * 4, 32 * unit + b)
+                xm = xm & (xm - 1)
+        cute.arch.sync_threads()
+        return cutlass.min(n_ug, self.ug_max)
+
+    @cute.jit
+    def _union_gb_scan(self, tidx, warp, lane, s_gb, s_scan, s_ug):
+        """QSAV2 `_PWS & 16`: `_union_wide_scan`'s list from the group union bitmap (bit b of word u: group
+        32 u + b has a token of the pass), one word a 128-token unit; units laid out as `_union_wide_scan_v`."""
+        ngw: cutlass.Constexpr = self.ngw
+        R: cutlass.Constexpr = self.rounds
+        hi_tok = _lds1(s_scan + 124)
+        n_units = cutlass.min(cutlass.Int32(ngw), (hi_tok >> 7) + 1)
+        U = (n_units + THREADS - 1) // THREADS
+        ubase = warp * 32 * U + lane
+        gms = []
+        incls = []
+        cnts = []
+        wofs = []
+        wtot = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            gmv = cutlass.Int32(0)
+            if (k < U) & (unit < n_units):
+                gmv = _lds1(s_gb + unit * 4)
+            cnt = popc(gmv)
+            incl = cnt
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            gms.append(gmv)
+            cnts.append(cnt)
+            incls.append(incl)
+            wofs.append(wtot)
+            wtot = wtot + cute.arch.shuffle_sync(incl, 31)
+        if lane == 31:
+            _sts1(s_scan + warp * 4, wtot)
+        cute.arch.sync_threads()
+        if const_expr(not (self.pws & 1)):
+            self._ustamp(tidx, 96)
+        wsum = cutlass.Int32(0)
+        tot = cutlass.Int32(0)
+        if lane < THREADS // 32:
+            wv = _lds1(s_scan + lane * 4)
+            tot = wv
+            if lane < warp:
+                wsum = wv
+        before = cute.arch.warp_reduction_sum(wsum)
+        n_ug = cute.arch.warp_reduction_sum(tot)
+        below = (cutlass.Int32(1) << lane) - 1
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            excl = before + wofs[k] + incls[k] - cnts[k]
+            xm = gms[k]
+            n_ser = cnts[k]
+            if const_expr(self.pws & 64):
+                dense = cnts[k] > 6
+                n_ser = cutlass.Int32(cutlass.select_(dense, cutlass.Int32(0), cnts[k]))
+                dm = cutlass.Int32(cute.arch.vote_ballot_sync(dense))
+                for _d in cutlass.range(popc(dm)):
+                    src = ctz(dm)
+                    w = cute.arch.shuffle_sync(xm, src)
+                    e = cute.arch.shuffle_sync(excl, src)
+                    u = cute.arch.shuffle_sync(unit, src)
+                    pos = e + popc(w & below)
+                    if ((w >> lane) & 1) != 0:
+                        if pos < self.ug_max:
+                            _sts1(s_ug + pos * 4, 32 * u + lane)
+                    dm = dm & (dm - 1)
+            for j in cutlass.range(n_ser):
+                b = ctz(xm)
+                if excl + j < self.ug_max:
+                    _sts1(s_ug + (excl + j) * 4, 32 * unit + b)
+                xm = xm & (xm - 1)
+        cute.arch.sync_threads()
+        return cutlass.min(n_ug, self.ug_max)
+
+    @cute.jit
     def _union_wide_scan(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
         """The union's group list from the rows' bitmaps where the table has more 128-token
         units than the CTA has threads: `rounds` rounds of the one-round scan, ascending."""
@@ -483,6 +763,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             if lane == 31:
                 _sts1(s_scan + warp * 4, incl)
             cute.arch.sync_threads()
+            if r == 0:
+                if const_expr(not (self.pws & 1)):
+                    self._ustamp(tidx, 104)
             wsum = cutlass.Int32(0)
             tot = cutlass.Int32(0)
             if lane < THREADS // 32:
@@ -503,6 +786,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             base = base + n_r
             # the next round's warp totals overwrite `s_scan`
             cute.arch.sync_threads()
+            if r == 0:
+                if const_expr(not (self.pws & 1)):
+                    self._ustamp(tidx, 112)
         return cutlass.min(base, self.ug_max)
 
     @cute.jit
@@ -540,6 +826,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 for t in cutlass.range_constexpr(rpr):
                     _sts1(s_scan + 96 + 4 * t, cutlass.Int32(0))
         cute.arch.sync_threads()
+        s_gb = s_ug + self.u_gb
         if const_expr(self.wide):
             if clr != 0:
                 for i in cutlass.range(-(-nw // THREADS)):
@@ -547,6 +834,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     if idx < nw:
                         for t in cutlass.range_constexpr(rpr):
                             _sts1(self._bm_row(s_bm, s_bm2, t) + idx * 4, cutlass.Int32(0))
+                if const_expr(self.ugb):
+                    for i in cutlass.range_constexpr(-(-self.ngw // THREADS)):
+                        idx = tidx + i * THREADS
+                        if idx < self.ngw:
+                            _sts1(s_gb + idx * 4, cutlass.Int32(0))
         else:
             if clr != 0:
                 for i in cutlass.range_constexpr(-(-(rpr * nw) // THREADS)):
@@ -556,17 +848,23 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if const_expr(self.blk_ib > 0):
             hi_tok = self._union_blk_bits(
                 act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT,
-                pos_base, len_base,
+                pos_base, len_base, s_gb,
             )
         else:
             hi_tok = self._union_tok_bits(act, lead, r0, rows, sel_base, tidx, s_bm, s_bm2, s_bt, mBT)
         if hi_tok != 0:
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
-        if const_expr(self.wide):
+        self._ustamp(tidx, 72)
+        if const_expr(self.ugb):
+            n_ug = self._union_gb_scan(tidx, warp, lane, s_gb, s_scan, s_ug)
+        elif const_expr(self.wide and self.uscan):
+            n_ug = self._union_wide_scan_v(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
+        elif const_expr(self.wide):
             n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
         else:
             n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
+        self._ustamp(tidx, 80)
         return n_ug
 
     @cute.jit
@@ -632,8 +930,17 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return hi_tok
 
     @cute.jit
+    def _ustamp(self, tidx, off: int):
+        """QSAV union sub-phase stamp (bench only; `_STAMP_ADDR`): word `off // 8` of the CTA's 16."""
+        if const_expr(self.stamp):
+            if tidx == 0:
+                bx, _, _ = cute.arch.block_idx()
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bx) * 128 + off, 1)
+
+    @cute.jit
     def _union_blk_bits(
-        self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base
+        self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base,
+        s_gb,
     ):
         """QSAF3: the rows' token bits straight from the top-k's block ids, with the expansion's rules
         (`_expand_qsa_block_indices_kernel`): column c's block b gives tokens 4b .. 4b + 3 below the row's
@@ -668,6 +975,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 if cnt != 0:
                     _red_add_shared(s_scan + 96 + 4 * t, cnt)
         cute.arch.sync_threads()
+        self._ustamp(tidx, 64)
         hi_tok = cutlass.Int32(0)
         for t in cutlass.range_constexpr(rpr):
             live_t = ((act >> t) & 1) != 0
@@ -686,6 +994,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
                 if m != 0:
                     red_or_shared(self._bm_row(s_bm, s_bm2, t) + (b >> 3) * 4, m << ((b & 7) * 4))
+                    if const_expr(self.ugb):
+                        red_or_shared(s_gb + (b >> 5) * 4, cutlass.Int32(1) << (b & 31))
                     hi_tok = cutlass.max(hi_tok, tok0 + popc(m) - 1)
             if tidx == t:
                 vis = poss[t] + 1
@@ -703,6 +1013,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
                 if mt != 0:
                     red_or_shared(self._bm_row(s_bm, s_bm2, t) + (ts >> 5) * 4, mt << (ts & 31))
+                    if const_expr(self.ugb):
+                        red_or_shared(s_gb + (ts >> 7) * 4, cutlass.Int32(1) << ((ts >> 2) & 31))
                     hi_tok = cutlass.max(hi_tok, ts + popc(mt) - 1)
         for i in cutlass.range_constexpr(n_bt):
             if tidx + i * THREADS < self.bt_width:
@@ -919,6 +1231,10 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128, 0)
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 8, 1)
         qk_mma.set(tcgen05.Field.ACCUMULATE, False)
         qk_mma_acc.set(tcgen05.Field.ACCUMULATE, True)
         pv_mma_acc.set(tcgen05.Field.ACCUMULATE, True)
@@ -943,6 +1259,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         kvh = unit % kvh_n
         r0 = gi * rpr
 
+        xr_early = [cutlass.Int64(0)] * rpr
+        gs_early = Float32(0.0)
+        if const_expr(self.pws & (2 | 8)):
+            for t in cutlass.range_constexpr(rpr):
+                xr_early[t] = cutlass.Int64(mReq[cutlass.min(r0 + t, rows - 1)])
+            gs_early = mGs[1]
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         q_full = storage.q_full.data_ptr()
@@ -980,6 +1302,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             cute.arch.alloc_tmem(TMEM_COLS, storage.tmem_holding.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
         cute.arch.sync_threads()
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 96)
         tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, storage.tmem_holding.ptr)
 
         qk_thr = qk_mma.get_slice(0)
@@ -1045,6 +1369,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         tview = (load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO)
 
         m = tidx
+        upper = cutlass.Int32(0)
+        if const_expr(self.qsav & 1):
+            # lane 32 q + 16 u + i (i < rpq) holds row q * rpq + i; dead lanes get rows past rows_m
+            lq = tidx % 32
+            upper = cutlass.Int32(cutlass.select_(lq >= 16, cutlass.Int32(1), cutlass.Int32(0)))
+            m = cutlass.Int32(
+                cutlass.select_((lq % 16) < self.rpq, (tidx // 32) * self.rpq + lq % 16, self.rows_m + lq)
+            )
         t_row = m // group
         h = m % group
         live = (m < self.rows_m) & (r0 + t_row < rows)
@@ -1059,50 +1391,88 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if warp < SOFT_WARPS:
             # O = 0; this row's q copied into raw slot 1 now, into tensor memory (f16) after the
             # first pass's resolve. Dead rows stage zeros.
-            rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
-            rZ.fill(0.0)
-            for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
-                cute.copy(
-                    store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
-                )
-            cute.arch.fence_view_async_tmem_store()
-            if m < self.rows_m:
-                qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
-                for i in cutlass.range_constexpr(HEAD_DIM // 8):
-                    _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
+            if const_expr(not (self.pws & 8)):
+                rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
+                rZ.fill(0.0)
+                for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                    cute.copy(
+                        store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
+                    )
+                cute.arch.fence_view_async_tmem_store()
+            if const_expr(self.pws & 32):
+                # warp w: rows w, w + 4, ..; lane l: the row's 16-byte chunk l (one row an instruction)
+                for i_q in cutlass.range_constexpr(-(-self.rows_m // SOFT_WARPS)):
+                    mr = warp + SOFT_WARPS * i_q
+                    if mr < self.rows_m:
+                        tr = mr // group
+                        safe_r = cutlass.min(r0 + tr, rows - 1)
+                        src_q = q_base + (
+                            cutlass.Int64(safe_r) * qs0 + cutlass.Int64(kvh * group + mr % group) * qs1
+                        ) * 2
+                        qn_r = cutlass.Int32(cutlass.select_(r0 + tr < rows, cutlass.Int32(16), cutlass.Int32(0)))
+                        _cp16z(s_raw + self.u_q + mr * Q_LD + 16 * lane, src_q + cutlass.Int64(16 * lane), qn_r)
+            else:
+                if (m < self.rows_m) & (upper == 0):
+                    qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
+                    for i in cutlass.range_constexpr(HEAD_DIM // 8):
+                        _cp16z(q_s + 16 * i, q_row + cutlass.Int64(16 * i), qn)
             cute.arch.cp_async_commit_group()
 
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 104)
         rq = cute.make_rmem_tensor(cute.make_layout((rpr,), stride=(1,)), cutlass.Int32)
         handled = cutlass.Int32(0)
-        for t in cutlass.range_constexpr(rpr):
-            row = r0 + t
-            xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            n_req = mBT.shape[0] if self.num_requests is None else self.num_requests
-            okr = (row < rows) & (xr >= 0) & (xr < n_req)
-            rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
-            handled = handled | cutlass.Int32(
-                cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
-            )
+        n_req = mBT.shape[0] if self.num_requests is None else self.num_requests  # J2
         full = (1 << rpr) - 1
-        scale_log2 = Float32(self.scale_log2) * mGs[1]
+        scale_log2 = Float32(0.0)
+        if const_expr(not (self.pws & (2 | 8))):
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
+                okr = (row < rows) & (xr >= 0) & (xr < n_req)
+                rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
+                handled = handled | cutlass.Int32(
+                    cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
+                )
+            scale_log2 = Float32(self.scale_log2) * mGs[1]
+        if const_expr(self.pws & 1):
+            self._ustamp(tidx, 112)
         # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
-        if const_expr(self.wide):
-            for i_pw in cutlass.range(-(-self.nw // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < self.nw:
-                    for t_pw in cutlass.range_constexpr(rpr):
-                        _sts1(
-                            self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
-                            cutlass.Int32(0),
-                        )
+        if const_expr(self.tab_mode == 2):
+            pass
         else:
-            for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < rpr * self.nw:
-                    _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
+            if const_expr(self.wide):
+                for i_pw in cutlass.range(-(-self.nw // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < self.nw:
+                        for t_pw in cutlass.range_constexpr(rpr):
+                            _sts1(
+                                self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
+                                cutlass.Int32(0),
+                            )
+                if const_expr(self.ugb):
+                    for i_gb in cutlass.range_constexpr(-(-self.ngw // THREADS)):
+                        idx_gb = tidx + i_gb * THREADS
+                        if idx_gb < self.ngw:
+                            _sts1(s_raw + self.u_gb + idx_gb * 4, cutlass.Int32(0))
+            else:
+                for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < rpr * self.nw:
+                        _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
         # QSAF3 pre: the first pass's union + resolve before the PDL wait. The caller asks for it only when the launch
         # in front is the new-K/V write, which releases this launch after its own wait: the block ids, positions,
         # lengths, block table and request rows read here were all written before it.
+        if const_expr(self.pws & (2 | 8)):
+            for t in cutlass.range_constexpr(rpr):
+                row = r0 + t
+                xr = xr_early[t]
+                okr = (row < rows) & (xr >= 0) & (xr < n_req)
+                rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
+                handled = handled | cutlass.Int32(
+                    cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
+                )
+            scale_log2 = Float32(self.scale_log2) * gs_early
         n_loc_pre = cutlass.Int32(0)
         if const_expr(self.pre):
             if handled != full:
@@ -1129,8 +1499,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     pos_base,
                     len_base,
                 )
+        self._ustamp(tidx, 88)
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 16, 1)
+        if const_expr(self.pws & 4):
+            handled = cute.arch.make_warp_uniform(handled)
         n_done_pw = cutlass.Int32(0)
         neg_inf = -Float32.inf
         row_max = neg_inf
@@ -1141,6 +1517,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for _pass in cutlass.range(rpr):
             if handled != full:
                 lead, act = self._pass_rows(rq, handled)
+                if const_expr(self.pws & 4):
+                    lead = cute.arch.make_warp_uniform(lead)
+                    act = cute.arch.make_warp_uniform(act)
                 if const_expr(self.pre):
                     n_loc = n_loc_pre
                     if n_done_pw != 0:
@@ -1167,28 +1546,42 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                             len_base,
                         )
                 else:
-                    n_loc = self._pass_tiles(
-                        act,
-                        lead,
-                        kvh,
-                        r0,
-                        rows,
-                        sel_base,
-                        split,
-                        nsplit,
-                        tidx,
-                        warp,
-                        lane,
-                        s_raw,
-                        s_scan,
-                        s_tab,
-                        mBT,
-                        s_k16,
-                        s_v16,
-                        n_done_pw,
-                        pos_base,
-                        len_base,
-                    )
+                    if const_expr(self.tab_mode == 2):
+                        n_loc = self._tab_load(tidx, bidx, s_tab)
+                    else:
+                        n_loc = self._pass_tiles(
+                            act,
+                            lead,
+                            kvh,
+                            r0,
+                            rows,
+                            sel_base,
+                            split,
+                            nsplit,
+                            tidx,
+                            warp,
+                            lane,
+                            s_raw,
+                            s_scan,
+                            s_tab,
+                            mBT,
+                            s_k16,
+                            s_v16,
+                            n_done_pw,
+                            pos_base,
+                            len_base,
+                        )
+                        if const_expr(self.tab_mode == 1):
+                            self._tab_store(tidx, bidx, s_tab, n_loc)
+                if const_expr(self.stagger):
+                    if n_done_pw == 0:
+                        t_go = _clk32() + (bidx % 16) * self.stagger
+                        while (_clk32() - t_go) < 0:
+                            pass
+                if const_expr(self.stamp):
+                    if tidx == 0:
+                        if n_done_pw == 0:
+                            _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 24, 1)
                 n_done_pw = n_done_pw + 1
                 if warp >= DQ_WARP0:
                     self.dequant_tiles(
@@ -1221,46 +1614,73 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         q_full,
                     )
                 elif warp == MMA_WARP:
-                    self.mma_tiles(
-                        g,
-                        n_loc,
-                        qk_mma,
-                        pv_mma_acc,
-                        qk_thr,
-                        pv_thr,
-                        q_layout,
-                        p_layout,
-                        sK,
-                        sV,
-                        tmem_ptr,
-                        q_full,
-                        k_full,
-                        k_empty,
-                        v_full,
-                        v_empty,
-                        s_full,
-                        p_full,
-                        o_full,
-                    )
+                    if const_expr(self.ko & 16):
+                        self._mma_ko(g, n_loc, q_full, k_full, k_empty, v_full, v_empty, s_full, p_full, o_full)
+                    else:
+                        g_m, n_m = g, n_loc
+                        if const_expr(self.pws & 4):
+                            g_m = cute.arch.make_warp_uniform(g)
+                            n_m = cute.arch.make_warp_uniform(n_loc)
+                        mma_fn = self._mma_tiles_z if self.pws & 8 else self.mma_tiles
+                        mma_fn(
+                            g_m,
+                            n_m,
+                            qk_mma,
+                            pv_mma_acc,
+                            qk_thr,
+                            pv_thr,
+                            q_layout,
+                            p_layout,
+                            sK,
+                            sV,
+                            tmem_ptr,
+                            q_full,
+                            k_full,
+                            k_empty,
+                            v_full,
+                            v_empty,
+                            s_full,
+                            p_full,
+                            o_full,
+                        )
                 else:
                     if q_pending != 0:
+                        if const_expr(self.pws & 32):
+                            # other lanes / warps copied this row: their copies complete, then one barrier
+                            cute.arch.cp_async_wait_group(0)
+                            cute.arch.barrier(barrier_id=2, number_of_threads=32 * SOFT_WARPS)
+                        if const_expr(self.qsav & 1):
+                            # the upper lane reads the q row its lower lane copied
+                            cute.arch.cp_async_wait_group(0)
+                            cute.arch.sync_warp()
                         self.stage_q(q_s, live, tview, q_full)
                         q_pending = cutlass.Int32(0)
-                    row_max, row_sum = self.softmax_tiles(
-                        g,
-                        n_loc,
-                        row_max,
-                        row_sum,
-                        live,
-                        t_row,
-                        warp,
-                        s_tab,
-                        scale_log2,
-                        tview,
-                        s_full,
-                        p_full,
-                        o_full,
-                    )
+                    if const_expr(self.qsav & 1):
+                        row_max, row_sum = self._softmax_v(
+                            g, n_loc, row_max, row_sum, live, upper, t_row, warp, s_tab, scale_log2, tview,
+                            s_full, p_full, o_full,
+                        )
+                    elif const_expr((self.ko & (8 | 32 | 64 | 256)) or (self.qsav & 2)):
+                        row_max, row_sum = self._softmax_ko(
+                            g, n_loc, row_max, row_sum, live, t_row, warp, s_tab, scale_log2, tview, s_full,
+                            p_full, o_full,
+                        )
+                    else:
+                        row_max, row_sum = self.softmax_tiles(
+                            g,
+                            n_loc,
+                            row_max,
+                            row_sum,
+                            live,
+                            t_row,
+                            warp,
+                            s_tab,
+                            scale_log2,
+                            tview,
+                            s_full,
+                            p_full,
+                            o_full,
+                        )
                 g = g + n_loc
                 if const_expr(self.wide):
                     # the next pass's bitmaps overwrite the K/V slots: every MMA of this pass
@@ -1271,19 +1691,39 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     cute.arch.mbarrier_wait(pass_done, n_pass & 1)
                     n_pass = n_pass + 1
                 cute.arch.sync_threads()  # [P] end of the pass
+                if const_expr(self.stamp):
+                    if tidx == 0:
+                        _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 32, 1)
                 handled = handled | act
 
+        if const_expr(self.pws & 8):
+            # QSAV2 B: a CTA that issued no PV never wrote O (its first PV zero-initializes it)
+            if g == 0:
+                if warp < SOFT_WARPS:
+                    rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
+                    rZ.fill(0.0)
+                    for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                        cute.copy(
+                            store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
+                        )
+                    cute.arch.fence_view_async_tmem_store()
         if warp == MMA_WARP:
             with cute.arch.elect_one():
                 tcgen05.commit(o_final)
         if warp < SOFT_WARPS:
             cute.arch.cp_async_wait_group(0)
+            m_epi = m
+            live_epi = live
+            if const_expr(self.qsav & 1):
+                # a row's lower lane writes it; the upper lane's O row is a dead duplicate
+                m_epi = cutlass.Int32(cutlass.select_(upper == 0, m, self.rows_m + tidx % 32))
+                live_epi = live & (upper == 0)
             self.epilogue(
                 row_max,
                 row_sum,
-                live,
+                live_epi,
                 warp,
-                m,
+                m_epi,
                 r0,
                 rows,
                 kvh,
@@ -1304,8 +1744,119 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             )
         # every role done with tensor memory (the softmax warps read O last)
         cute.arch.sync_threads()
+        if const_expr(self.stamp):
+            if tidx == 0:
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 40, 1)
+                _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 48, 0)
+                _stg1(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 56, g)
         if warp == MMA_WARP:
             cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+
+    # ---- QSAV2 B: the base class's MMA loop, the CTA's first PV zero-initializing O ----------------
+    @cute.jit
+    def _mma_tiles_z(
+        self,
+        g,
+        n_loc,
+        qk_mma,
+        pv_mma_acc,
+        qk_thr,
+        pv_thr,
+        q_layout,
+        p_layout,
+        sK,
+        sV,
+        tmem_ptr,
+        q_full,
+        k_full,
+        k_empty,
+        v_full,
+        v_empty,
+        s_full,
+        p_full,
+        o_full,
+    ):
+        """`mma_tiles` with O never cleared: PV(gp) runs with enable-input-d false at gp == 0, the CTA's first PV
+        (g counts the CTA's tiles over its passes; rows outside a pass get P = 0, so O carries across passes)."""
+        tQ = cute.make_tensor(tmem_ptr + TMEM_Q, q_layout.outer)
+        tSrQ = qk_thr.make_fragment_A(tQ)[None, None, None, 0]
+        tSrQ = cute.make_tensor(cute.recast_ptr(tmem_ptr + TMEM_Q, dtype=F16), tSrQ.layout)
+        tSrK = qk_thr.make_fragment_B(sK)
+        tOrV = pv_thr.make_fragment_B(sV)
+        tP = cute.make_tensor(tmem_ptr + TMEM_S0, p_layout.outer)
+        tOrP = pv_thr.make_fragment_A(tP)[None, None, None, 0]
+        tOrP = cute.make_tensor(cute.recast_ptr(tmem_ptr + TMEM_S0, dtype=F16), tOrP.layout)
+        tbase = cutlass.Int32(tmem_ptr.toint())
+        qk_op = qk_mma.op
+        pv_op = pv_mma_acc.op
+        if n_loc > 0:
+            cute.arch.mbarrier_wait(q_full, 0)
+            cute.arch.mbarrier_wait(k_full + g % 2, _phase(g, 2))
+            tcgen05_fence_after()
+            self.issue_qk(qk_op, tbase, tSrQ, tSrK, sK, g % 2)
+            with cute.arch.elect_one():
+                tcgen05.commit(s_full + g % 2)
+                tcgen05.commit(k_empty + g % 2)
+            for j in cutlass.range(1, n_loc + 1, 1, unroll=1):
+                gj = g + j
+                if j < n_loc:
+                    cute.arch.mbarrier_wait(k_full + gj % 2, _phase(gj, 2))
+                    tcgen05_fence_after()
+                    self.issue_qk(qk_op, tbase, tSrQ, tSrK, sK, gj % 2)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_full + gj % 2)
+                        tcgen05.commit(k_empty + gj % 2)
+                gp = gj - 1
+                cute.arch.mbarrier_wait(v_full + gp % 2, _phase(gp, 2))
+                cute.arch.mbarrier_wait(p_full + gp % 2, _phase(gp, 2))
+                tcgen05_fence_after()
+                _gemm_ts_z(
+                    pv_op,
+                    tbase + TMEM_O,
+                    tbase + TMEM_S0 + (gp % 2) * BN,
+                    tOrP,
+                    tOrV[None, None, None, gp % 2],
+                    sV[None, None, None, gp % 2],
+                    cutlass.Int32(cutlass.select_(gp == 0, cutlass.Int32(1), cutlass.Int32(0))),
+                )
+                with cute.arch.elect_one():
+                    tcgen05.commit(v_empty + gp % 2)
+                    tcgen05.commit(o_full)
+
+    # ---- QSAB probe: a pass's tables to / from global memory (single-pass launches only) --------
+    @cute.jit
+    def _tab_store(self, tidx, bidx, s_tab, n_loc):
+        base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
+        if tidx == 0:
+            _stg1(base, n_loc)
+        for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+            w = tidx + i * THREADS
+            if w < self.tab_words:
+                _stg1(base + 4 + cutlass.Int64(w) * 4, _lds1(s_tab + w * 4))
+
+    @cute.jit
+    def _tab_load(self, tidx, bidx, s_tab):
+        base = cutlass.Int64(self.tab_addr) + cutlass.Int64(bidx) * (self.tab_stride * 4)
+        # warp-uniform: a per-thread n_loc makes the MMA warp wrap every UTCHMMA in an R2UR waterfall loop (+0.25 us/tile)
+        n_loc = cute.arch.make_warp_uniform(_ldg1(base))
+        if const_expr(self.tabld == 1):
+            # QSAV3: no per-thread branch (threads past the table copy its last word again: same value)
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                w = cutlass.min(tidx + i * THREADS, self.tab_words - 1)
+                _sts1(s_tab + w * 4, _ldg1(base + 4 + cutlass.Int64(w) * 4))
+        elif const_expr(self.tabld == 2):
+            g0 = base + 4 + cutlass.Int64(tidx) * 4
+            s0 = s_tab + tidx * 4
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                if tidx + i * THREADS < self.tab_words:
+                    _sts1(s0 + i * THREADS * 4, _ldg1(g0 + i * THREADS * 4))
+        else:
+            for i in cutlass.range_constexpr(-(-self.tab_words // THREADS)):
+                w = tidx + i * THREADS
+                if w < self.tab_words:
+                    _sts1(s_tab + w * 4, _ldg1(base + 4 + cutlass.Int64(w) * 4))
+        cute.arch.sync_threads()
+        return n_loc
 
     # ------------------------------------------------------------------ loaders (warps 5-6)
     @cute.jit
@@ -1355,9 +1906,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     n = 4 * gq + tk
                     ok = okg & (((mw >> (8 * tk)) & 0xFF) != 0)
                     nb = cutlass.Int32(cutlass.select_(ok, cutlass.Int32(16), cutlass.Int32(0)))
+                    if const_expr(self.ko & 4):
+                        nb = cutlass.Int32(0)
                     off = off0 + cutlass.Int64(tk * tok16 * 16)
-                    _cp16z(rk + n * RAW_LD + 16 * q16, k_base + off, nb)
-                    _cp16z(rv + n * RAW_LD + 16 * q16, v_base + off, nb)
+                    if const_expr(not (self.ko & 2)):
+                        _cp16z(rk + n * RAW_LD + 16 * q16, k_base + off, nb)
+                        _cp16z(rv + n * RAW_LD + 16 * q16, v_base + off, nb)
             cute.arch.cp_async_mbarrier_arrive_noinc(raw_full + r)
 
     # ------------------------------------------------------------------ dequant (warps 7-10)
@@ -1394,18 +1948,29 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 + cutlass.Int32(cutlass.select_(is_v, cutlass.Int32(self.raw_k), cutlass.Int32(0)))
                 + n * RAW_LD
             )
-            w = [_lds4(row_off + 16 * c) for c in range(16)]
-            cute.arch.mbarrier_arrive(raw_empty + r)
-            if is_v:
-                cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
-                self._decode_row(w, s_v16 + b * (BN * HEAD_DIM * 2), n)
-                cute.arch.fence_view_async_shared()
-                cute.arch.mbarrier_arrive(v_full + b)
+            if const_expr(self.ko & 128):
+                cute.arch.mbarrier_arrive(raw_empty + r)
+                if is_v:
+                    cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(v_full + b)
+                else:
+                    cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(k_full + b)
             else:
-                cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
-                self._decode_row(w, s_k16 + b * (BN * HEAD_DIM * 2), n)
-                cute.arch.fence_view_async_shared()
-                cute.arch.mbarrier_arrive(k_full + b)
+                w = [_lds4(row_off + 16 * c) for c in range(16)]
+                cute.arch.mbarrier_arrive(raw_empty + r)
+                if is_v:
+                    cute.arch.mbarrier_wait(v_empty + b, _phase(gg, 2) ^ 1)
+                    self._decode_row(w, s_v16 + b * (BN * HEAD_DIM * 2), n)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(v_full + b)
+                else:
+                    cute.arch.mbarrier_wait(k_empty + b, _phase(gg, 2) ^ 1)
+                    self._decode_row(w, s_k16 + b * (BN * HEAD_DIM * 2), n)
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(k_full + b)
 
     @cute.jit
     def _decode_row(self, w, dst, n):
@@ -1418,15 +1983,246 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 a = w[c][2 * h]
                 b = w[c][2 * h + 1]
                 ci = 2 * c + h
-                _sts4(
-                    dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)),
-                    _e4m3x2(a),
-                    _e4m3x2(a >> 16),
-                    _e4m3x2(b),
-                    _e4m3x2(b >> 16),
-                )
+                if const_expr(self.ko & 1):
+                    _sts4(dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)), a, a >> 16, b, b >> 16)
+                else:
+                    _sts4(
+                        dst + 8192 * (ci // 8) + 128 * n + 16 * ((ci % 8) ^ (n % 8)),
+                        _e4m3x2(a),
+                        _e4m3x2(a >> 16),
+                        _e4m3x2(b),
+                        _e4m3x2(b >> 16),
+                    )
 
     # The MMAs (warp 4), softmax and epilogue (warps 0-3) are the base class's.
+
+    # ---- QSAV knockouts (timing only, wrong outputs; `_KO`) ------------------------------------
+    @cute.jit
+    def _mma_ko(self, g, n_loc, q_full, k_full, k_empty, v_full, v_empty, s_full, p_full, o_full):
+        """`mma_tiles` with the waits and commits but no MMA (`_KO & 16`)."""
+        if n_loc > 0:
+            cute.arch.mbarrier_wait(q_full, 0)
+            cute.arch.mbarrier_wait(k_full + g % 2, _phase(g, 2))
+            tcgen05_fence_after()
+            with cute.arch.elect_one():
+                tcgen05.commit(s_full + g % 2)
+                tcgen05.commit(k_empty + g % 2)
+            for j in cutlass.range(1, n_loc + 1, 1, unroll=1):
+                gj = g + j
+                if j < n_loc:
+                    cute.arch.mbarrier_wait(k_full + gj % 2, _phase(gj, 2))
+                    tcgen05_fence_after()
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_full + gj % 2)
+                        tcgen05.commit(k_empty + gj % 2)
+                gp = gj - 1
+                cute.arch.mbarrier_wait(v_full + gp % 2, _phase(gp, 2))
+                cute.arch.mbarrier_wait(p_full + gp % 2, _phase(gp, 2))
+                tcgen05_fence_after()
+                with cute.arch.elect_one():
+                    tcgen05.commit(v_empty + gp % 2)
+                    tcgen05.commit(o_full)
+
+    @cute.jit
+    def _softmax_ko(
+        self, g, n_loc, row_max, row_sum, live, t_row, warp, s_tab, scale_log2, tview, s_full, p_full, o_full
+    ):
+        """`softmax_tiles` with knockouts: `_KO & 8` no per-tile work; `& 32` the S load and P store only; `& 64` no
+        exp2; `& 256` exp2 / sum over half of the columns."""
+        load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO = tview
+        rpr: cutlass.Constexpr = self.T
+        s_bits = s_tab + self.t_bits * 4
+        tau = Float32(RESCALE_TH)
+        neg_inf = -Float32.inf
+        live_warp = warp < self.live_warps
+        n_ex: cutlass.Constexpr = BN // 2 if self.ko & 256 else BN
+        for kl in cutlass.range(n_loc, unroll=1):
+            gg = g + kl
+            buf = gg % 2
+            cute.arch.mbarrier_wait(s_full + buf, _phase(gg, 2))
+            tcgen05_fence_after()
+            if const_expr(self.ko & 8):
+                pass
+            elif const_expr(self.ko & 32):
+                if live_warp:
+                    rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+                    tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+                    for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                        cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+                    cute.arch.fence_view_async_tmem_load()
+                    rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+                    for i in cutlass.range_constexpr(BN // 2):
+                        rP[i] = rS[i] + rS[i + BN // 2]
+                    cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+                    cute.arch.fence_view_async_tmem_store()
+            else:
+                if live_warp:
+                    lo = cutlass.Int32(0)
+                    hi = cutlass.Int32(0)
+                    if live:
+                        lo = _lds1(s_bits + (kl * rpr + t_row) * 8)
+                        hi = _lds1(s_bits + (kl * rpr + t_row) * 8 + 4)
+                    rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+                    tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+                    for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                        cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+                    cute.arch.fence_view_async_tmem_load()
+                    tile_max = neg_inf
+                    for i in cutlass.range_constexpr(BN):
+                        word = lo if i < 32 else hi
+                        x = rS[i]
+                        x = x if (word & (1 << (i % 32))) != 0 else neg_inf
+                        rS[i] = x
+                        if const_expr(not (self.qsav & 2)):
+                            tile_max = cute.arch.fmax(tile_max, x)
+                    if const_expr(self.qsav & 2):
+                        # max is exact, so the tree gives the chain's value
+                        tile_max = _tree_fmax([rS[i] for i in range(BN)])
+                    new_max = cute.arch.fmax(row_max, tile_max)
+                    use_max = row_max
+                    factor = Float32(1.0)
+                    if row_max == neg_inf:
+                        use_max = new_max
+                    elif (new_max - row_max) * scale_log2 > tau:
+                        use_max = new_max
+                        factor = cute.math.exp2((row_max - new_max) * scale_log2, fastmath=True)
+                    need = factor != Float32(1.0)
+                    if cute.arch.vote_any_sync(need):
+                        cute.arch.mbarrier_wait(o_full, (gg - 1) % 2)
+                        tcgen05_fence_after()
+                        for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                            rO = cute.make_rmem_tensor(tLcO.shape, Float32)
+                            cute.copy(load_o, cute.make_tensor(tLtO.iterator + c * CHUNK_COLS, tLtO.layout), rO)
+                            for i in cutlass.range_constexpr(cute.size(rO)):
+                                rO[i] = rO[i] * factor
+                            cute.copy(store_o, rO, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout))
+                        cute.arch.fence_view_async_tmem_store()
+                    row_max = use_max
+                    safe = use_max
+                    if use_max == neg_inf:
+                        safe = Float32(0.0)
+                    neg = -safe * scale_log2
+                    rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+                    rP16 = cute.make_tensor(cute.recast_ptr(rP.iterator, dtype=F16), rS.layout)
+                    acc0 = (Float32(0.0), Float32(0.0))
+                    acc1 = (Float32(0.0), Float32(0.0))
+                    for i in cutlass.range_constexpr(0, n_ex, 4):
+                        e = cute.make_rmem_tensor((4,), Float32)
+                        e[0], e[1] = cute.arch.fma_packed_f32x2(
+                            (rS[i], rS[i + 1]), (scale_log2, scale_log2), (neg, neg)
+                        )
+                        e[2], e[3] = cute.arch.fma_packed_f32x2(
+                            (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
+                        )
+                        for u in cutlass.range_constexpr(4):
+                            if const_expr(self.ko & 64):
+                                rS[i + u] = e[u]
+                            else:
+                                rS[i + u] = cute.math.exp2(e[u], fastmath=True)
+                        acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
+                        acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
+                    row_sum = row_sum * factor + ((acc0[0] + acc0[1]) + (acc1[0] + acc1[1]))
+                    rP16.store(rS.load().to(F16))
+                    cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+                    cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before()
+            cute.arch.mbarrier_arrive(p_full + buf)
+        return row_max, row_sum
+
+    @cute.jit
+    def _softmax_v(
+        self, g, n_loc, row_max, row_sum, live, upper, t_row, warp, s_tab, scale_log2, tview, s_full, p_full, o_full
+    ):
+        """QSAV softmax (`_QSAV & 1`): a row's lower lane takes columns 0-31, its upper lane (+16) columns 32-63.
+        The tile max is the max of the pair's maxes; each of the four sum chains of the served kernel (columns
+        i % 4 == r, i ascending) runs over the lower half, then the upper lane continues it over its half; P is
+        packed as the served kernel packs it and the lower lane stores the whole row. Same bits as `softmax_tiles`."""
+        load_s, tLtS0, tLcS, store_p, tPtP0, tPcP, load_o, store_o, tLtO, tLcO, tStO = tview
+        rpr: cutlass.Constexpr = self.T
+        hb: cutlass.Constexpr = BN // 2
+        s_bits = s_tab + self.t_bits * 4
+        tau = Float32(RESCALE_TH)
+        neg_inf = -Float32.inf
+        up = upper != 0
+        for kl in cutlass.range(n_loc, unroll=1):
+            gg = g + kl
+            buf = gg % 2
+            cute.arch.mbarrier_wait(s_full + buf, _phase(gg, 2))
+            tcgen05_fence_after()
+            word = cutlass.Int32(0)
+            if live:
+                word = _lds1(s_bits + (kl * rpr + t_row) * 8 + 4 * upper)
+            rS = cute.make_rmem_tensor(tLcS.shape, Float32)
+            tLtS_b = cute.make_tensor(tLtS0.iterator + buf * BN, tLtS0.layout)
+            for c in cutlass.range_constexpr(cute.size(rS, mode=[1])):
+                cute.copy(load_s, tLtS_b[None, c, 0, 0], rS[None, c, 0, 0])
+            cute.arch.fence_view_async_tmem_load()
+            xs = []
+            for j in cutlass.range_constexpr(hb):
+                x = Float32(cutlass.select_(up, rS[hb + j], rS[j]))
+                xs.append(Float32(cutlass.select_((word & (1 << j)) != 0, x, neg_inf)))
+            tile_max = _tree_fmax(xs)
+            tile_max = cute.arch.fmax(tile_max, cute.arch.shuffle_sync_bfly(tile_max, offset=16))
+            new_max = cute.arch.fmax(row_max, tile_max)
+            use_max = row_max
+            factor = Float32(1.0)
+            if row_max == neg_inf:
+                use_max = new_max
+            elif (new_max - row_max) * scale_log2 > tau:
+                use_max = new_max
+                factor = cute.math.exp2((row_max - new_max) * scale_log2, fastmath=True)
+            need = factor != Float32(1.0)
+            if cute.arch.vote_any_sync(need):
+                cute.arch.mbarrier_wait(o_full, (gg - 1) % 2)
+                tcgen05_fence_after()
+                for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                    rO = cute.make_rmem_tensor(tLcO.shape, Float32)
+                    cute.copy(load_o, cute.make_tensor(tLtO.iterator + c * CHUNK_COLS, tLtO.layout), rO)
+                    for i in cutlass.range_constexpr(cute.size(rO)):
+                        rO[i] = rO[i] * factor
+                    cute.copy(store_o, rO, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout))
+                cute.arch.fence_view_async_tmem_store()
+            row_max = use_max
+            safe = use_max
+            if use_max == neg_inf:
+                safe = Float32(0.0)
+            neg = -safe * scale_log2
+            rX = cute.make_rmem_tensor((hb,), Float32)
+            for i in cutlass.range_constexpr(0, hb, 4):
+                e = cute.make_rmem_tensor((4,), Float32)
+                e[0], e[1] = cute.arch.fma_packed_f32x2((xs[i], xs[i + 1]), (scale_log2, scale_log2), (neg, neg))
+                e[2], e[3] = cute.arch.fma_packed_f32x2((xs[i + 2], xs[i + 3]), (scale_log2, scale_log2), (neg, neg))
+                for u in cutlass.range_constexpr(4):
+                    rX[i + u] = cute.math.exp2(e[u], fastmath=True)
+            # the served chains: acc0 = (cols 4k, 4k + 1), acc1 = (4k + 2, 4k + 3), k ascending from 0. Pass 1 runs
+            # them over this lane's half from zero (the lower lane's result); the upper lane takes the lower's
+            # partials and pass 2 continues them over its own half.
+            acc0 = (Float32(0.0), Float32(0.0))
+            acc1 = (Float32(0.0), Float32(0.0))
+            for i in cutlass.range_constexpr(0, hb, 4):
+                acc0 = cute.arch.add_packed_f32x2(acc0, (rX[i], rX[i + 1]))
+                acc1 = cute.arch.add_packed_f32x2(acc1, (rX[i + 2], rX[i + 3]))
+            c0 = (cute.arch.shuffle_sync_bfly(acc0[0], offset=16), cute.arch.shuffle_sync_bfly(acc0[1], offset=16))
+            c1 = (cute.arch.shuffle_sync_bfly(acc1[0], offset=16), cute.arch.shuffle_sync_bfly(acc1[1], offset=16))
+            for i in cutlass.range_constexpr(0, hb, 4):
+                c0 = cute.arch.add_packed_f32x2(c0, (rX[i], rX[i + 1]))
+                c1 = cute.arch.add_packed_f32x2(c1, (rX[i + 2], rX[i + 3]))
+            tsum = (c0[0] + c0[1]) + (c1[0] + c1[1])
+            tsum = Float32(cutlass.select_(up, tsum, cute.arch.shuffle_sync_bfly(tsum, offset=16)))
+            row_sum = row_sum * factor + tsum
+            # P: this half's 16 words, the partner's 16 words; the lower lane's row is the live one
+            rH = cute.make_rmem_tensor((hb // 2,), Float32)
+            rH16 = cute.make_tensor(cute.recast_ptr(rH.iterator, dtype=F16), rX.layout)
+            rH16.store(rX.load().to(F16))
+            rP = cute.make_rmem_tensor(tPcP.shape, Float32)
+            for k in cutlass.range_constexpr(hb // 2):
+                rP[k] = rH[k]
+                rP[hb // 2 + k] = cute.arch.shuffle_sync_bfly(rH[k], offset=16)
+            cute.copy(store_p, rP, cute.make_tensor(tPtP0.iterator + buf * BN, tPtP0.layout))
+            cute.arch.fence_view_async_tmem_store()
+            tcgen05_fence_before()
+            cute.arch.mbarrier_arrive(p_full + buf)
+        return row_max, row_sum
 
 
 # ---------------------------------------------------------------------------------------
@@ -1688,6 +2484,15 @@ def fp8_sparse_gqa_verify_grouped(
         use_pdl,
         blk_ib,
         bool(pre_wait),
+        _TAB_MODE,
+        _TAB_ADDR,
+        _STAMP_ADDR,
+        _KO,
+        _QSAV,
+        _USCAN,
+        _STAGGER,
+        _PWS,
+        _TABLD,
     )
     if merged > 0:
         part = torch.empty(
