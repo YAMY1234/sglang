@@ -18,6 +18,8 @@ No torch.compile.
 
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -55,6 +57,22 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+# PKERN8 64K-chunk memory probe (default off): SGLANG_PK8_CAPTURE_EMPTY_CACHE=1 returns the warmup's cached
+# eager blocks to the driver before each shape's capture grows the graph pool; SGLANG_PK8_CAPMEM_LOG=1 logs it.
+_PK8_CAP_EMPTY = os.environ.get("SGLANG_PK8_CAPTURE_EMPTY_CACHE", "0") == "1"
+_PK8_CAPMEM_LOG = os.environ.get("SGLANG_PK8_CAPMEM_LOG", "0") == "1"
+
+
+def _pk8_capmem(tag: str, size: int) -> None:
+    if _PK8_CAPMEM_LOG:
+        torch.cuda.synchronize()
+        free, _ = torch.cuda.mem_get_info()
+        logging.getLogger(__name__).info(
+            "PK8_CAPMEM %s size=%d free=%.2f GB reserved=%.2f GB allocated=%.2f GB peak_reserved=%.2f GB",
+            tag, size, free / 2**30, torch.cuda.memory_reserved() / 2**30,
+            torch.cuda.memory_allocated() / 2**30, torch.cuda.max_memory_reserved() / 2**30)
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
@@ -126,8 +144,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
+        _pk8_capmem("warmed", size)
+        if _PK8_CAP_EMPTY:
+            self._device_module.synchronize()
+            torch.cuda.empty_cache()
+            _pk8_capmem("emptied", size)
+        graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         if self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
@@ -165,6 +188,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
         stored = self._slice_output(buffer, out_rows)
+        _pk8_capmem("captured", size)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
