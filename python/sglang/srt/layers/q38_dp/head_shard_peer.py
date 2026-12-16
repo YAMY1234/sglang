@@ -277,6 +277,7 @@ def _lam_rows_kernel(
             w = _ld_sys(own_a + o * 8)
             bad = tl.sum((mw & _has_neg0(w)).to(tl.int32), axis=0)
         tl.store(stage_ptr + o, w, mask=mw)
+        tl.debug_barrier()
         tl.store(own + o, neg4, mask=mw)
 
 
@@ -323,6 +324,9 @@ def _lam_argmax_kernel(
         while bad > 0:
             w = _ld_sys(own_a + o * 8)
             bad = tl.sum((qm & (w == -1)).to(tl.int32), axis=0)
+        # the [GN] slots are replicated over the warps, each polling on its own: no warp may reset them while
+        # another still waits (it would spin on the sentinel forever)
+        tl.debug_barrier()
         idx = (w >> 32).to(tl.int32)
         val = tl.where(qm, (w & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True), float("-inf"))
         mv = tl.max(val, axis=0)
@@ -371,6 +375,7 @@ def _lam_logits_kernel(
             w = _ld_sys(own_a + o * 8)
             bad = tl.sum((m & _has_neg0(w)).to(tl.int32), axis=0)
         tl.store(out_ptr + o, w, mask=m)
+        tl.debug_barrier()
         tl.store(own + o, neg4, mask=m)
 
 
