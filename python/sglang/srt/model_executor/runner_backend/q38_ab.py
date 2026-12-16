@@ -212,6 +212,10 @@ KEYS = {
     # DMOE1 (b) (dmoe1/README.md §4): per-row-count tactic map of the MTP FP8 MoE, read by the K46 choose_one hook per
     # call; the hook installs at the first MoE call with a non-empty map, so arms toggle it at capture
     "SGLANG_K46_MTP_FP8_TACTIC_MAP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm", "_K46_MAP", _k46map)],
+    # EAGER2 (eager/README.md stage 2): one launch per eager region (R1 draft extend, R2 draft, R3 verify prep)
+    "SGLANG_Q38_EAGER2_R1": [("sglang.kernels.ops.speculative.eager2_prep", "R1", _b())],
+    "SGLANG_Q38_EAGER2_R2": [("sglang.kernels.ops.speculative.eager2_prep", "R2", _b())],
+    "SGLANG_Q38_EAGER2_R3": [("sglang.kernels.ops.speculative.eager2_prep", "R3", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
