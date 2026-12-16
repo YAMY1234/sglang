@@ -333,7 +333,7 @@ def _hc_inject_norm_kernel(
     hid_ptr, sgw_ptr, shared_ptr,
     HC_COUNT: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr,
     PDL_TRIGGER: tl.constexpr = False, HAS_SHARED: tl.constexpr = False, PDL_WAIT: tl.constexpr = False,
-    W_EARLY: tl.constexpr = False,
+    W_EARLY: tl.constexpr = False, pf_addr=0, pf_lines=0, PF_BLOCK: tl.constexpr = 0,
 ):
     # Adapted from TensorRT-LLM qwen4_exp_hc_inject_norm._hc_inject_norm_kernel (Apache-2.0): one program per
     # (row, stream); g = 2 * sigmoid(gate logit); hc_out = bf16(x + b * g); normed = Gemma RMSNorm of hc_out.
@@ -350,6 +350,13 @@ def _hc_inject_norm_kernel(
     # bar.sync, a second L2 round trip on the critical path. Same values, same statements: bitwise.
     if W_EARLY:
         w = tl.load(weight_ptr + stream * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+    if PF_BLOCK > 0:
+        # HC4 WPF: L2-prefetch this program's slice of the next TC-first GEMM's static weight (128-B lines) before the
+        # wait; that kernel cannot be placed beside out_proj, so its own pre-wait weight stream starts late.
+        per = tl.cdiv(pf_lines, tl.num_programs(0))
+        ln = tl.minimum(pid * per + tl.arange(0, PF_BLOCK), pf_lines - 1)
+        tl.inline_asm_elementwise("prefetch.global.L2::evict_last [$1];\n\tmov.u32 $0, 0;", "=r,l",
+                                  [pf_addr + ln * 128], dtype=tl.int32, is_pure=False, pack=1)
     if PDL_WAIT:  # launched with PDL; nothing else is read before the predecessor completes
         tl.extra.cuda.gdc_wait()
     b = tl.load(block_ptr + row * stride_block + cols, mask=mask, other=0.0).to(tl.float32)
@@ -375,8 +382,17 @@ _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
 _INJ2 = os.environ.get("SGLANG_Q38_HC_INJ2", "0") == "1"  # HC1: norm weight before the wait (bitwise)
 
 
-def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
-    """``shared`` = (hid [rows, H], shared-gate weight [H], shared [rows, H]) folds the MoE shared-expert combine."""
+def _wpf_args(pf, programs):
+    if pf is None:
+        return {}
+    lines = pf.numel() * pf.element_size() // 128
+    return {"pf_addr": pf.data_ptr(), "pf_lines": lines, "PF_BLOCK": triton.next_power_of_2(triton.cdiv(lines, programs))}
+
+
+def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None,
+                   pf=None):
+    """``shared`` = (hid [rows, H], shared-gate weight [H], shared [rows, H]) folds the MoE shared-expert combine.
+    ``pf`` (HC4 WPF): a static tensor (the next TC-first GEMM's w_cat) L2-prefetched before the PDL wait; outputs unchanged."""
     rows, width = hc.shape
     hidden = width // hc_count
     hc_out = torch.empty_like(hc)
@@ -388,7 +404,7 @@ def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4,
         hid, sgw, sh,
         HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
         PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
-        W_EARLY=_INJ2,
+        W_EARLY=_INJ2, **_wpf_args(pf, rows * hc_count),
         num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}))
     return hc_out, normed
 

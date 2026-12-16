@@ -76,7 +76,17 @@ _HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
 
 _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"
 _HC_INJECT_NORM = os.environ.get("SGLANG_Q38_HC_INJECT_NORM", "0") == "1"
-_HC_INJECT_NORM_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS", "129"))  # above the macro / side-stream gate rows
+_HC_INJECT_NORM_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS", "129"))
+# HC4 WPF: the A-site write-back + norm L2-prefetches the next read's TC-first weight (w_cat) before its PDL wait.
+_INJ_WPF = os.environ.get("SGLANG_Q38_HC_INJ_WPF", "0") == "1"
+
+
+def _wpf_weight(next_mix):
+    if not _INJ_WPF or next_mix is None or "block_inject_weight" not in next_mix._modules:
+        return None
+    from sglang.kernels.ops.gemm.hc_mix_splitk import hc_wide_weights
+
+    return hc_wide_weights(next_mix.input_mix_weight_down.weight.data, next_mix.block_inject_weight.weight)[0]  # above the macro / side-stream gate rows
 # L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
 _L42_TC = os.environ.get("SGLANG_Q38_HC_TC_FIRST", "0") == "1"
 # HCDEP: the TC first GEMM up to 384 rows (3 M tiles) in place of the split-K wide read at 257..384.
@@ -733,7 +743,7 @@ class GatedResidual(HyperConnectionBase):
             and _FUSED_COMBINE_MIN_ROWS <= rows <= _FUSED_COMBINE_MAX_ROWS
         )
 
-    def _l1b_combine(self, block_output, residuals, next_norm, shared=None):
+    def _l1b_combine(self, block_output, residuals, next_norm, shared=None, pf=None):
         """Write-back + next norm in one row kernel; the gate logits came from this read's first GEMM.
         ``shared`` = (hidden, shared-gate weight, shared output): the MoE shared combine, folded in (L42)."""
         hyper_input, _, gate = residuals
@@ -773,7 +783,7 @@ class GatedResidual(HyperConnectionBase):
                 return fused[0], fused[1], None
         combined, normalized = hc_inject_norm(
             hyper_input, block_output, gate, next_norm.weight, next_norm.variance_epsilon, self.hc_count,
-            shared=shared,
+            shared=shared, pf=pf,
         )
         return combined, normalized, None
 
@@ -1348,7 +1358,7 @@ class GatedResidual(HyperConnectionBase):
                     self._l1e_logged2 = True
                     print(f"L1E_ENGAGED combine rows={block_output.shape[0]}", flush=True)
                 shared, self._folded_shared = getattr(self, "_folded_shared", None), None
-                return self._l1b_combine(block_output, residuals, next_norm, shared)
+                return self._l1b_combine(block_output, residuals, next_norm, shared, pf=_wpf_weight(next_mix))
             if (
                 next_mix is not None
                 and self._ks_boundary_max_rows
