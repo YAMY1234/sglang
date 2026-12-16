@@ -233,7 +233,10 @@ class HcUpGateMeanKernel:
         tm: int = 128,
         ss: bool = False,
     ):
-        assert block_h in (32, 64) and hidden % block_h == 0 and rank % 64 == 0
+        # HCK: block_h 16 (bf16, 4 warps, not wide / fp4): twice the CTAs of 32, each output formed by the
+        # same statements (16-column epilogue tiles).
+        assert block_h in (16, 32, 64) and hidden % block_h == 0 and rank % 64 == 0
+        assert block_h != 16 or not (fp4 or wide or ss), "block_h 16: the plain bf16 kernel"
         # The deferred-rstd form: bf16 out only, four epilogue warps, no early release.
         self.ss = bool(ss)
         assert not (self.ss and (fp4 or wide)), "ss: the plain bf16 kernel"
@@ -249,7 +252,7 @@ class HcUpGateMeanKernel:
         self.acc_dtype = cutlass.Float32
         self.io_dtype = cutlass.BFloat16
         self.mma_tiler = (tm, hc * block_h, 1)
-        self.epi_cols = 32
+        self.epi_cols = 16 if block_h == 16 else 32
         self.cta_group = tcgen05.CtaGroup.ONE
         self.cluster_shape_mn = (1, 1)
         self.epilogue_warp_id = (0, 1, 2, 3)

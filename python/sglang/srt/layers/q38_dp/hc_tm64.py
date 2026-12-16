@@ -38,6 +38,12 @@ def takes_x2(rows: int) -> bool:
 # receive buffer + one mbarrier) instead of cluster barrier + remote loads. Same sums in the same order:
 # bitwise the default. Acts wherever this module's TC first runs (TM64 5..64 rows, TM64X2 65..128).
 PUSH = os.environ.get("SGLANG_Q38_HC_TC_PUSH", "0") == "1"
+# HCK (SGLANG_Q38_HC_UP_BH16_MIN_ROWS=N, default 0 = off): the up/mean on 16-column hidden slices (160 CTAs a
+# 64-row tile instead of 80) at >= N rows. Each output is formed by the same statements: bitwise.
+UP_BH16_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_UP_BH16_MIN_ROWS", "0"))
+# HCK (SGLANG_Q38_HC_TC_X2_BN32_MIN_ROWS=N, default 0 = off): TM64X2's TC first on 32-column N tiles (176 CTAs in
+# 8-CTA clusters instead of 112) at >= N rows. Same K split and order: bitwise.
+X2_BN32_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_TC_X2_BN32_MIN_ROWS", "0"))
 
 
 def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False):
@@ -70,19 +76,27 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
     inject = torch.empty((rows, hc_count), dtype=normed.dtype, device=normed.device)
     first = w_cat.t()
     ptrs = (normed.data_ptr(), first.data_ptr(), low, inject.data_ptr())
+    tile = _tc._TILE64X2 if x2 else None
+    if x2 and X2_BN32_MIN_ROWS and rows >= X2_BN32_MIN_ROWS:
+        tile = (32, _tc._TILE64X2[1])
     if stamp is not None:  # HCK: stamp buffer on the (unused in the plain form) `ss` pointer
         sp = stamp.data_ptr()
-        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, (*ptrs, sp), _tc._TILE64X2 if x2 else None,
-                  True)(rows, *ptrs, sp, ptrs[1])
+        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, (*ptrs, sp), tile, True)(rows, *ptrs, sp, ptrs[1])
     else:
-        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, _tc._TILE64X2 if x2 else None)(rows, *ptrs, ptrs[1], ptrs[1])
+        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, tile)(rows, *ptrs, ptrs[1], ptrs[1])
     if rows not in _logged:
         _logged.add(rows)
         __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(f"L42_HC_TM64{'X2' if x2 else ''}_ENGAGED rows={rows}")  # L69: logger adds the DP rank tag the per-rank gate counts
+        if PUSH or UP_BH16_MIN_ROWS or X2_BN32_MIN_ROWS:
+            __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+                f"HCK_HC_ENGAGED rows={rows} push={int(PUSH)} tc_bn={(tile or _tc._TILE64)[0]} "
+                f"up_bh16={int(bool(UP_BH16_MIN_ROWS) and rows >= UP_BH16_MIN_ROWS)}")
     return low, inject
 
 
 def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
+    if UP_BH16_MIN_ROWS and low.shape[0] >= UP_BH16_MIN_ROWS:
+        block_h = 16
     kw = {} if stamp is None else {"stamp": stamp}  # HCK bench only (the stamped up/mean kernel lives in hck/files)
     return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, release_early=release_early, tm=64, **kw)
