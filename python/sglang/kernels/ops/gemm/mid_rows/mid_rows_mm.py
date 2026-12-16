@@ -66,6 +66,7 @@ thread) and 2.8 us from 17, against the ~2 us `gdn_conv_lean` launch it replaces
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -563,6 +564,53 @@ def _conv4_silu_bf16(c0, c1, c2, x, w01, w23, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _prmt(a, b, sel, *, loc=None, ip=None):
+    """prmt.b32 of the words `a` (bytes 0-3) and `b` (bytes 4-7) with selector `sel`."""
+    return cutlass.Int32(
+        _asm(T.i32(), [cutlass.Int32(a), cutlass.Int32(b)], f"prmt.b32 $0, $1, $2, {sel:#x};", "=r,r,r", loc, ip)
+    )
+
+
+def _pair_half(words, lo_idx, hi_idx):
+    """A word whose low half is bf16 `lo_idx` and high half bf16 `hi_idx` of a list of bf16x2 words."""
+    a, b = words[lo_idx // 2], words[hi_idx // 2]
+    la, hb = 2 * (lo_idx % 2), 4 + 2 * (hi_idx % 2)
+    return _prmt(a, b, la | (la + 1) << 4 | hb << 8 | (hb + 1) << 12)
+
+
+@dsl_user_op
+def _conv4_silu_bf16x2(w0, w1, w2, x, t0, t1, t2, t3, *, loc=None, ip=None):
+    """`_conv4_silu_bf16` for two channels at once (SGLANG_Q38_GDN_CONV_EPI_FAST): each operand is a
+    bf16x2 word holding (channel a | channel b << 16) of one window column or tap. Per channel the same
+    values as `_conv4_silu_bf16`: bf16 products (`mul.rn.bf16x2`), the fp32 sum from +0 in tap order with
+    `fma.rn.f32x2.bf16x2` (widen(p) * 1 + acc: exact product, one rounding, the add.rn), SiLU as
+    `acc / (1 + ex2.approx(acc * -log2 e))` with the multiply and the add packed f32x2 and `div.full.f32`,
+    one round to bf16. Returns the bf16x2 result word (channel a low)."""
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [cutlass.Int32(v) for v in (w0, w1, w2, x, t0, t1, t2, t3)],
+            "{ .reg .b32 u0, u1, u2, u3; .reg .b64 acc, one, e, m; .reg .f32 a0, a1, e0, e1, r0, r1; "
+            "mul.rn.bf16x2 u0, $1, $5; mul.rn.bf16x2 u1, $2, $6; "
+            "mul.rn.bf16x2 u2, $3, $7; mul.rn.bf16x2 u3, $4, $8; "
+            "mov.b64 one, {0f3F800000, 0f3F800000}; mov.b64 acc, {0f00000000, 0f00000000}; "
+            "fma.rn.f32x2.bf16x2.f32x2.f32x2 acc, u0, one, acc; "
+            "fma.rn.f32x2.bf16x2.f32x2.f32x2 acc, u1, one, acc; "
+            "fma.rn.f32x2.bf16x2.f32x2.f32x2 acc, u2, one, acc; "
+            "fma.rn.f32x2.bf16x2.f32x2.f32x2 acc, u3, one, acc; "
+            "mov.b64 m, {0fBFB8AA3B, 0fBFB8AA3B}; mul.rn.f32x2 e, acc, m; "
+            "mov.b64 {e0, e1}, e; ex2.approx.f32 e0, e0; ex2.approx.f32 e1, e1; "
+            "mov.b64 e, {e0, e1}; add.rn.f32x2 e, e, one; mov.b64 {e0, e1}, e; "
+            "mov.b64 {a0, a1}, acc; div.full.f32 r0, a0, e0; div.full.f32 r1, a1, e1; "
+            "cvt.rn.bf16x2.f32 $0, r1, r0; }",
+            "=r,r,r,r,r,r,r,r,r",
+            loc,
+            ip,
+        )
+    )
+
+
 def _half(words, idx):
     """bf16 `idx` of a list of bf16x2 words, as a word whose low half holds
     it (traced inline)."""
@@ -688,6 +736,8 @@ class _MidMm:
         # (256 threads over `mpad / T` requests x 16 groups).
         self.conv = conv
         self.conv_items = 0
+        # SGLANG_Q38_GDN_CONV_EPI_FAST: the conv on channel pairs (`_conv4_silu_bf16x2`), same values
+        self.conv_fast = bool(conv is not None and len(conv) > 3 and conv[3])
         if conv is not None:
             cdim, ct = conv[0], conv[1]
             assert not self.inj and not fp8 and w_mode == 0, "conv mode: bf16, no injection"
@@ -1326,7 +1376,27 @@ class _MidMm:
                         # (channel, t) reads elements t .. t + 3 of the channel's
                         # [win0, win1, win2, x0 .. x3].
                         cres = [[] for t_ in range(self.conv[1])]
-                        for e_ in cutlass.range_constexpr(8):
+                        if const_expr(self.conv_fast):
+                            # channel pairs (2p, 2p + 1): window columns and taps regrouped into
+                            # bf16x2 words; the staged rows already hold the pairs
+                            for p_ in cutlass.range_constexpr(4):
+                                cw_ = [_pair_half(cv_win[it], 6 * p_ + j_, 6 * p_ + 3 + j_) for j_ in range(3)]
+                                ct_ = [_pair_half(cv_tap[it], 8 * p_ + j_, 8 * p_ + 4 + j_) for j_ in range(4)]
+                                for t_ in cutlass.range_constexpr(self.conv[1]):
+                                    cres[t_].append(
+                                        _conv4_silu_bf16x2(cw_[0], cw_[1], cw_[2], cxw[t_][p_], *ct_)
+                                    )
+                                    cw_ = [cw_[1], cw_[2], cxw[t_][p_]]
+                            for t_ in cutlass.range_constexpr(self.conv[1]):
+                                _stg_v4(
+                                    o_base
+                                    + (cutlass.Int64(kb * self.conv[1] + t_) * self.conv[0] + ccol) * 2,
+                                    cres[t_][0],
+                                    cres[t_][1],
+                                    cres[t_][2],
+                                    cres[t_][3],
+                                )
+                        for e_ in cutlass.range_constexpr(0 if self.conv_fast else 8):
                             cc0 = _half(cv_win[it], 3 * e_)
                             cc1 = _half(cv_win[it], 3 * e_ + 1)
                             cc2 = _half(cv_win[it], 3 * e_ + 2)
@@ -1345,7 +1415,7 @@ class _MidMm:
                                 cc0 = cc1
                                 cc1 = cc2
                                 cc2 = cxv
-                        for t_ in cutlass.range_constexpr(self.conv[1]):
+                        for t_ in cutlass.range_constexpr(0 if self.conv_fast else self.conv[1]):
                             _stg_v4(
                                 o_base
                                 + (cutlass.Int64(kb * self.conv[1] + t_) * self.conv[0] + ccol) * 2,
@@ -1733,16 +1803,19 @@ def mid_mm_raw(
 
 #: The conv's kernel width (3 pool columns + the new row) and rows a request.
 CONV_WIDTH, CONV_ROWS = 4, 4
+#: SGLANG_Q38_GDN_CONV_EPI_FAST=1: the epilogue conv on channel pairs (packed f32x2), the same values.
+CONV_EPI_FAST = os.environ.get("SGLANG_Q38_GDN_CONV_EPI_FAST", "0") == "1"
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mm_conv(
-    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int
+    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool = False
 ):
     """`_MidMm` in conv mode: the bf16 KS = 1 GEMM with the lean conv on the weight tiles below
-    `cdim`."""
+    `cdim` (`fast`: on channel pairs)."""
     kern = _MidMm(
-        n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl, conv=(cdim, ct, pad)
+        n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl,
+        conv=(cdim, ct, pad, 1) if fast else (cdim, ct, pad),
     )
     assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
     dev = "cuda"
@@ -1805,6 +1878,7 @@ def mid_mm_conv_bf16(
     pad_slot_id: int = -1,
     pdl: bool = True,
     compile_only: bool = False,
+    fast: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The bf16 input projection of a GDN verify step with the lean conv as its epilogue.
 
@@ -1825,7 +1899,9 @@ def mid_mm_conv_bf16(
     c = conv_w.shape[0]
     if mpad is None:
         mpad = mma_rows(m)
-    fn = _compiled_mm_conv(n, k, plan, mpad, bool(pdl and _env_pdl()), c, seqlen, pad_slot_id)
+    if fast is None:
+        fast = CONV_EPI_FAST
+    fn = _compiled_mm_conv(n, k, plan, mpad, bool(pdl and _env_pdl()), c, seqlen, pad_slot_id, bool(fast))
     if compile_only:
         return None
     assert x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and w.shape[1] == k
