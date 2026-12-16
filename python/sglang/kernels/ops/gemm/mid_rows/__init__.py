@@ -26,15 +26,16 @@ if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_DEEP", "0") == "1":
 # SGLANG_Q38_MID_ROWS_RING107=1 (DENSE4 R107): KS = 1 rings at MMA rows <= 64 may use sm_107's 327 KB (mid_rows_mm
 # RING107_CAP), and the in_proj plans up to 64 rows ask for 16 stages (they get what fits: 16 at MMA rows 32, 13 at
 # 64); same k order, bitwise. Chain bench (DENSE4.md §2): GDN -0.61 / -0.73 us/layer at 64 / 48 rows, ~0 at 96.
-RING107 = os.environ.get("SGLANG_Q38_MID_ROWS_RING107", "0") == "1"
+# =2 extends both to MMA rows <= 96 (the 80 / 96-row in_proj plans: 12 / 11 stages).
+RING107_ROWS = {"1": 64, "2": 96}.get(os.environ.get("SGLANG_Q38_MID_ROWS_RING107", "0"), 0)
 
 
-def ring107_inproj(table):
-    return tuple((hi, rule, dataclasses.replace(p, stages=16) if hi <= 64 and p.ks == 1 else p) for hi, rule, p in table)
+def ring107_inproj(table, rows=64):
+    return tuple((hi, rule, dataclasses.replace(p, stages=16) if hi <= rows and p.ks == 1 else p) for hi, rule, p in table)
 
 
-if RING107:
-    _INPROJ = ring107_inproj(_INPROJ)
+if RING107_ROWS:
+    _INPROJ = ring107_inproj(_INPROJ, RING107_ROWS)
 _INPROJ_N = (16480, 14080, 13312)  # GDN in; TRT attn in (qkv + index qk); SGLang attn qkv (index qk is separate)
 # in_proj rows up to which mid_rows runs (and the up kernel in front releases early).
 INPROJ_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_MAX_ROWS", "256"))

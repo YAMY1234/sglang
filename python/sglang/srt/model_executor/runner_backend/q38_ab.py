@@ -99,7 +99,8 @@ KEYS = {
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
     # DENSE4 R107: the KS = 1 / <= 64-row ring cap (compiled kernels key on the ring it gives) and the in_proj table
     "SGLANG_Q38_MID_ROWS_RING107": [(f"{_MR}.mid_rows_mm", "RING107_CAP",
-                                     lambda v: (334848 if v == "1" else 232448) - 1024)],
+                                     lambda v: (334848 if v in ("1", "2") else 232448) - 1024),
+                                    (f"{_MR}.mid_rows_mm", "RING107_ROWS", lambda v: {"1": 64, "2": 96}.get(v or "0", 0))],
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
@@ -152,7 +153,8 @@ def _set(key, value):
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
     if key == "SGLANG_Q38_MID_ROWS_RING107" and _MR in sys.modules:
-        sys.modules[_MR]._INPROJ = sys.modules[_MR].ring107_inproj(_in0) if value == "1" else _in0
+        sys.modules[_MR]._INPROJ = (sys.modules[_MR].ring107_inproj(_in0, {"1": 64, "2": 96}[value])
+                                    if value in ("1", "2") else _in0)
 
 
 def prepare():
@@ -175,7 +177,7 @@ def prepare():
 
         _out0 = sys.modules[_MR]._OUT
     if any("SGLANG_Q38_MID_ROWS_RING107" in a for a in _ARMS):
-        assert _BOOT["SGLANG_Q38_MID_ROWS_RING107"] != "1" and not any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS), (
+        assert _BOOT["SGLANG_Q38_MID_ROWS_RING107"] in (None, "0") and not any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS), (
             "boot SGLANG_Q38_MID_ROWS_RING107 off (it rewrites _INPROJ and the ring cap); not with CTA2 arms")
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401,F811
 
