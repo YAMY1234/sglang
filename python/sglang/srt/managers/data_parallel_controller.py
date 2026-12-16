@@ -54,6 +54,7 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
+from sglang.srt.managers.dp_decode_placement import decode_placement_from_env
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
@@ -234,6 +235,12 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        # Decode, opt-in: place by step work with an in-flight ledger (dp_decode_placement).
+        self.decode_placement = decode_placement_from_env(
+            get_parallel().num_dp_ranks,
+            get_parallel().load_balance_method,
+            get_disagg().disaggregation_mode,
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -410,7 +417,11 @@ class DataParallelController:
         if now - self._last_refresh_time < 0.02:
             return
         self._last_refresh_time = now
-        self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
+        loads = self.load_snapshot_reader.read_all()
+        if self.decode_placement is not None:
+            self.decode_placement.update_budget(loads)
+        else:
+            self.dp_budget.update_budget(loads)
 
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         is_health_check = is_health_check_generate_req(req)
@@ -979,12 +990,23 @@ class DataParallelController:
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
-            return
         # input_embeds requests carry input_ids=None.
         estimated_tokens = (
             len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
         )
+        if self.maybe_external_dp_rank_routing(req):
+            if self.decode_placement is not None:
+                self.decode_placement.record(req.routed_dp_rank, estimated_tokens)
+            return
+        if self.decode_placement is not None:
+            routable = self._routable_workers()
+            if not routable:
+                raise DPRoutingUnavailable(
+                    "No active DP workers are available for routing."
+                )
+            target_worker = self.decode_placement.dispatch(routable, estimated_tokens)
+            sock_send(self.workers[target_worker], req)
+            return
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
