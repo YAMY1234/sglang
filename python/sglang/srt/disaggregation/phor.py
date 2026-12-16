@@ -87,15 +87,28 @@ class Key:
         self.dig = digest(tok)
 
 
+class Probe:
+    """One request's lookup state: its page hashes (computed once), its best entry, the add seq it has seen."""
+
+    __slots__ = ("tok", "H", "best", "seq")
+
+
 class Index:
-    """Longest-prefix lookup over prompt-end entries; O(pages) per probe, O(1) per insert/remove."""
+    """Longest-prefix lookup over prompt-end entries. A request pays one O(pages) pass when first probed; later
+    probes check only its cached best (O(1)) and the entries added since (O(new entries))."""
+
+    ADD_LOG = 8192
 
     def __init__(self, page: int):
         self.page = page
         self.by_hk: Dict[int, list] = {}
+        self.seq = 0
+        self.adds: collections.deque = collections.deque(maxlen=self.ADD_LOG)  # (seq, key, val)
 
     def add(self, key: Key, val) -> None:
         self.by_hk.setdefault(key.hk, []).append((key, val))
+        self.seq += 1
+        self.adds.append((self.seq, key, val))
 
     def remove(self, key: Key, val) -> None:
         lst = self.by_hk.get(key.hk)
@@ -108,22 +121,20 @@ class Index:
     def __len__(self):
         return sum(len(v) for v in self.by_hk.values())
 
-    def probe(self, tok: np.ndarray, accept=None):
+    def probe(self, tok: np.ndarray, accept=None, H: Optional[np.ndarray] = None):
         """Best (key, val) with key.L1 < len(tok), tok[:L1] == the entry's prompt; else None."""
         if not self.by_hk:
             return None
         L = len(tok)
-        n = (L - 1) // self.page
-        H = page_hashes(tok, self.page, n)
-        for k in range(n, -1, -1):
+        if H is None:
+            H = page_hashes(tok, self.page, (L - 1) // self.page)
+        for k in range(len(H) - 1, -1, -1):
             lst = self.by_hk.get(int(H[k]))
             if not lst:
                 continue
             best = None
             for key, val in lst:
-                if key.k != k or key.L1 >= L or (best is not None and key.L1 <= best[0].L1):
-                    continue
-                if tok[k * self.page : key.L1].tobytes() != key.tail or digest(tok[: key.L1]) != key.dig:
+                if key.k != k or (best is not None and key.L1 <= best[0].L1) or not self._covers(tok, key):
                     continue
                 if accept is not None and not accept(val):
                     continue
@@ -131,6 +142,38 @@ class Index:
             if best is not None:
                 return best
         return None
+
+    def _covers(self, tok: np.ndarray, key: Key) -> bool:
+        return (
+            key.L1 < len(tok)
+            and tok[key.k * self.page : key.L1].tobytes() == key.tail
+            and digest(tok[: key.L1]) == key.dig
+        )
+
+    def probe_cached(self, st: Optional[Probe], tok_of, accept, valid) -> Probe:
+        """probe() for a request seen again: re-scan only if its best entry left the index or it missed more
+        adds than ADD_LOG keeps; otherwise test just the entries added since its last probe."""
+        if st is None:
+            st = Probe()
+            st.tok = tok_of()
+            st.H = page_hashes(st.tok, self.page, (len(st.tok) - 1) // self.page)
+            st.best, st.seq = None, -1
+        oldest = self.adds[0][0] if self.adds else self.seq + 1
+        if st.seq < 0 or st.seq + 1 < oldest or (st.best is not None and not valid(st.best)):
+            st.best = self.probe(st.tok, accept, st.H)
+        elif st.seq < self.seq:
+            n = len(st.H) - 1
+            for s, key, val in reversed(self.adds):
+                if s <= st.seq:
+                    break
+                if key.k > n or int(st.H[key.k]) != key.hk:
+                    continue
+                if st.best is not None and key.L1 <= st.best[0].L1:
+                    continue
+                if self._covers(st.tok, key) and accept(val) and valid((key, val)):
+                    st.best = (key, val)
+        st.seq = self.seq
+        return st
 
 
 # ----------------------------------------------------------------------------------------------- fabric
@@ -633,6 +676,7 @@ class PhorP:
         self.stats = collections.Counter()
         self.n_reads = 0
         self._last_log = time.monotonic()
+        scheduler.policy.prefix_probe = self.matched_len  # shortest-prefill-first sorts on the readable prefix
         warmup(self.dev)
         logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d", len(self.mine["page"]),
                     len(self.mine["item"]), READ_CTAS)
@@ -666,20 +710,40 @@ class PhorP:
                         del self.by_slot[(sid, slot)]
                         self.index.remove(old[0], old[1])
 
+    def _valid(self, kv) -> bool:
+        cur = self.by_slot.get((kv[1][0], kv[1][1]))
+        return cur is not None and cur[1] is kv[1]
+
+    def _hit(self, req):
+        """The request's longest readable entry (cached per request; see Index.probe_cached), or None."""
+        if self.inbox:
+            self.drain()
+        if req.phor_noread or not self.by_slot:
+            return None
+        req.phor_probe = self.index.probe_cached(
+            req.phor_probe, lambda: tokens_np(req.origin_input_ids), lambda v: v[0] in self.peers, self._valid
+        )
+        hit = req.phor_probe.best
+        return hit if hit is not None and hit[0].L1 >= MIN_PREFIX else None
+
+    def matched_len(self, req) -> int:
+        """Tokens a pick would read instead of computing: the prefix shortest-prefill-first sorts on."""
+        hit = self._hit(req)
+        return 0 if hit is None else hit[0].L1
+
     # -- pick: tentative prefix before the adder sees the request; the read starts once it is admitted
     def before_add(self, req, adder) -> None:
         req.phor_read = None
         req.phor_failed = False
-        if self.inbox:
-            self.drain()
         # Every request whose prompt extends an entry reads, whatever its sampling params; both adder paths
         # (add_one_req and its ignore_eos branch) budget only the suffix past req.prefix_len.
-        if req.kv.holds_kv or req.prefix_len or req.phor_noread or not self.by_slot:
+        if req.kv.holds_kv or req.prefix_len:
             return
-        hit = self.index.probe(tokens_np(req.origin_input_ids), accept=lambda v: v[0] in self.peers)
-        if hit is None or hit[0].L1 < MIN_PREFIX:
+        hit = self._hit(req)
+        if hit is None:
             return
         key, val = hit
+        req.num_matched_prefix_tokens = key.L1
         need = -(-key.L1 // self.page) * self.page
         if adder.rem_total_tokens < need + len(req.origin_input_ids) - key.L1 + 4 * self.page:
             self.stats["no_room"] += 1

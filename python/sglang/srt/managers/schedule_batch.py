@@ -1458,6 +1458,7 @@ class Req(ReqDllmMixin):
         self.phor_read = None
         self.phor_failed: bool = False
         self.phor_noread: bool = False
+        self.phor_probe = None
         self.phor_d = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
