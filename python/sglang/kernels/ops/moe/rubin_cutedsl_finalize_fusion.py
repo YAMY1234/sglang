@@ -212,6 +212,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         lsu_red_rows: int = 0,
         n_split: int = 1,
         early_scale: int = 0,
+        acc_stages: int = 0,
+        epi8: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -267,6 +269,16 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # load is issued inside the reduce-issue burst (pmoe2-s3: es2's loop top stalls ~900 cycles there).
         self.early_scale = int(early_scale)
         self.es_depth2 = self.early_scale == 2
+        # acc_stages (PMOE3, P5 kill test a): override the TMEM accumulator stage count (0 = computed, 2 for the
+        # 1-CTA N=256 tile). 1 = the TMEM budget a fused FC1->FC2 kernel leaves each GEMM; same values.
+        self.acc_stages = int(acc_stages)
+        assert self.acc_stages in (0, 1, 2)
+        # epi8 (PMOE3, P5 kill test b): 8 epilogue warps, row split: warp group g = warp // 4 fills and reduce-adds
+        # columns g * N/2 .. g * N/2 + N/2 - 1 of each of its rows (TMEM lane quarter = warp % 4), so each row goes
+        # out as two N/2 bulk reduce-adds. MMA / TMA / sched warps move to 8 / 9 / 10. Same per-element adds.
+        self.epi8 = bool(epi8)
+        assert not self.epi8 or (use_fused_finalize and row_local_sync and early_idx and c_stages == 2
+                                 and not store_warp and not lsu_red_rows and not early_scale)
         assert not early_scale or (use_fused_finalize and row_local_sync and early_idx and not store_warp
                                    and not lsu_red_rows)
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
@@ -288,6 +300,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.tma_warp_id = 5
         self.sched_warp_id = 6
         self.store_warp_id = 7  # first store warp (store_warp > 0)
+        if self.epi8:
+            self.epilog_warp_id = tuple(range(8))
+            self.mma_warp_id, self.tma_warp_id, self.sched_warp_id, self.store_warp_id = 8, 9, 10, 11
 
         self.threads_per_warp = 32
         self.threads_per_cta = self.threads_per_warp * len(
@@ -502,6 +517,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.enable_breuse,
             self.c_stages,
         )
+        if cutlass.const_expr(self.acc_stages > 0):
+            self.num_acc_stage = self.acc_stages
 
         # Compute A/B/SFA/SFB/C shared memory layout
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -1635,6 +1652,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
             # Partition for epilogue
             epi_tidx = tidx % 128
+            epi_grp = warp_idx // 4  # epi8: column half of each row
             (
                 tiled_copy_t2r,
                 tTR_tAcc_base,
@@ -1812,6 +1830,11 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 # In non-B-reuse (cta_tile_m=128): mode-3 is (1,4), m_iter_cnt=1, n_subtile_cnt=4
                 m_iter_cnt = cute.size(tTR_tAcc.shape[3], mode=[0])
                 n_subtile_cnt = cute.size(tTR_tAcc.shape[3], mode=[1])
+                n_cnt = n_subtile_cnt
+                n_lo = 0
+                if cutlass.const_expr(self.epi8):
+                    n_cnt = n_subtile_cnt // 2
+                    n_lo = epi_grp * n_cnt
 
                 # TODO:How could reduction be done with a better perf?
                 # Process all m-iterations and n-subtiles
@@ -1838,10 +1861,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                 token_scale = token_final_scales[(token_idx, topk_idx)]
                                 alpha_val_iter = alpha_val * token_scale
 
-                    for n_iter_idx in cutlass.range(n_subtile_cnt):
+                    for n_iter_idx in cutlass.range(n_cnt):
+                        n_sub = n_iter_idx
+                        if cutlass.const_expr(self.epi8):
+                            n_sub = n_iter_idx + n_lo
                         # Load accumulator from tensor memory buffer to register
                         # Index with (m_iter_idx, subtile_idx) for the composite mode-3
-                        tTR_tAcc_mn = tTR_tAcc[(None, None, None, (m_iter_idx, n_iter_idx))]
+                        tTR_tAcc_mn = tTR_tAcc[(None, None, None, (m_iter_idx, n_sub))]
                         cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
 
                         # For block reduce: retile then load, compute, store
@@ -1861,7 +1887,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                 tiled_copy_r2s,
                                 # TODO: check if there is a better way to index and make same rank
                                 tRS_rC[None, 0, 0],
-                                tRS_sC_grouped[(None, (m_iter_idx, n_iter_idx), cst)],
+                                tRS_sC_grouped[(None, (m_iter_idx, n_sub), cst)],
                             )
 
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -1917,6 +1943,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                             sC[sC_row, None, cst],
                                             cutlass.Int32(self.copy_size),
                                         )
+                                elif cutlass.const_expr(self.epi8):
+                                    hn = self.cta_tile_shape_mnk[1] // 2
+                                    blk_reduce_bf16(
+                                        cute.domain_offset((output_idx, coord_n + epi_grp * hn, 0), c),
+                                        cute.domain_offset((epi_grp * hn,), sC[sC_row, None, cst]),
+                                        cutlass.Int32(self.copy_size // 2),
+                                    )
                                 else:
                                     blk_reduce_bf16(
                                         scatter_out_offset,

@@ -383,6 +383,8 @@ def fc2(
     lsu_red_rows: int = 0,
     n_split: int = 1,
     early_scale: int = 0,
+    acc_stages: int = 0,
+    epi8: bool = False,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -426,7 +428,7 @@ def fc2(
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages,
-           store_warp, lsu_red_rows, n_split, early_scale)
+           store_warp, lsu_red_rows, n_split, early_scale, acc_stages, epi8)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -453,6 +455,8 @@ def fc2(
             lsu_red_rows=lsu_red_rows,
             n_split=n_split,
             early_scale=early_scale,
+            acc_stages=acc_stages,
+            epi8=epi8,
         )
         compiled = cute.compile(
             kernel.wrapper,
