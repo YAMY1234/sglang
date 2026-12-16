@@ -97,6 +97,9 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
+    # DENSE4 R107: the ring cap (compiled kernels key on it) and the in_proj table (_ring107() below)
+    "SGLANG_Q38_MID_ROWS_RING107": [(f"{_MR}.mid_rows_mm", "_SMEM_CAP",
+                                     lambda v: (334848 if v == "1" else 232448) - 1024)],
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
@@ -148,6 +151,8 @@ def _set(key, value):
         sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
+    if key == "SGLANG_Q38_MID_ROWS_RING107" and _MR in sys.modules:
+        sys.modules[_MR]._INPROJ = sys.modules[_MR].ring107_inproj(_in0) if value == "1" else _in0
 
 
 def prepare():
@@ -169,6 +174,12 @@ def prepare():
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401
 
         _out0 = sys.modules[_MR]._OUT
+    if any("SGLANG_Q38_MID_ROWS_RING107" in a for a in _ARMS):
+        assert _BOOT["SGLANG_Q38_MID_ROWS_RING107"] != "1" and not any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS), (
+            "boot SGLANG_Q38_MID_ROWS_RING107 off (it rewrites _INPROJ and the ring cap); not with CTA2 arms")
+        import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401,F811
+
+        _in0 = sys.modules[_MR]._INPROJ
     if any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS):
         assert _BOOT["SGLANG_Q38_MID_ROWS_INPROJ_CTA2"] != "1" and os.environ.get("SGLANG_Q38_MID_ROWS_NMW2") != "1", (
             "boot SGLANG_Q38_MID_ROWS_INPROJ_CTA2 and _NMW2 off (they rewrite _INPROJ)")
