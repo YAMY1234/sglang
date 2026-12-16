@@ -1535,7 +1535,8 @@ class PrefillAdder:
             ):
                 return AddReqResult.OTHER
 
-            # prefix_len > 0 only for a PHOR prefix read (the tree cache is off here)
+            # prefix_len > 0 only for a PHOR prefix read (the tree cache is off here);
+            # add_one_req's general path takes it through _select_prefill_admission
             req.extend_end = req.prefix_len + trunc_len
             self.can_run_list.append(req)
             self.new_chunked_req = req
