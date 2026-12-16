@@ -901,6 +901,7 @@ class LogitsProcessor(nn.Module):
             and _VERIFY_HEAD_SHARD
             and self.head_shard_peer is not None
             and get_is_capture_mode()
+            and pruned_states.shape[0] <= _HEAD_SHARD_PEER_ROWS
             and (not _VERIFY_HEAD_SHARD_MAX_ROWS or pruned_states.shape[0] <= _VERIFY_HEAD_SHARD_MAX_ROWS)
         ):
             k = _HEAD_SHARD_K
