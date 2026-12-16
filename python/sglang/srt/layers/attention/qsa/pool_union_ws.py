@@ -2290,7 +2290,7 @@ _TRT_VERIFY = _env_flag("SGLANG_Q38_QSA_TRT_VERIFY")
 
 
 def _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions,
-                    width, scale, ratio, out):
+                    width, scale, ratio, out, kv_written=False):
     from sglang.kernels.ops.gemm.mid_rows import archs
     from sglang.srt.layers.attention.qsa import pool_union_ws_sm103 as ws103
 
@@ -2298,7 +2298,7 @@ def _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indi
     if cap not in archs.FAST_PATHS["qsa_fp8_verify"]:
         archs.FAST_PATHS["qsa_fp8_verify"] = frozenset(archs.FAST_PATHS["qsa_fp8_verify"] | {cap})
     return ws103._trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
-                             query_positions, width, scale, ratio, out)
+                             query_positions, width, scale, ratio, out, kv_written=kv_written)
 
 
 def qsa_pool_union_decode_ws(
@@ -2370,7 +2370,7 @@ def qsa_pool_union_decode_ws(
 
         res = _trt_verify_any(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
                               query_positions, width, scale, ratio,
-                              out if (out_given or not ws103._L51_GLUE) else None)
+                              out if (out_given or not ws103._L51_GLUE) else None, kv_written=write_new_kv)
         if res is not None:
             return res
     if UNION_BM and width <= 4:  # the nibble map holds 4 rows per block
