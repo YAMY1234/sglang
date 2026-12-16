@@ -1,5 +1,5 @@
-"""CPU-only checks of the batched direct store: the segment plan moves the same
-bytes as the per-page plan, and a room's held sends merge into one send.
+"""CPU-only checks of the batched direct store: the segment plan addresses the
+head slice the slice path sends, and a room's held sends merge into one send.
 
 direct_store.py loads without GPU dependencies; the conn.py methods are compiled
 unchanged against small fakes.
@@ -75,29 +75,30 @@ def mspark_layout(rank, pages=6, page_size=128):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
-def test_segment_plan_moves_the_page_plan_bytes(rank):
+def test_segment_plan_addresses_the_rank_head_slice(rank):
     ds = load_direct_store()
     kw = mspark_layout(rank)
-    page = ds.build_page_plan(**kw)
     seg = ds.build_segment_plan(**kw)
-    s = seg.segs
-    expand = lambda col, pages: np.concatenate(
-        [base + pages * item for base, item in zip(s[:, col], s[:, col + 2])]
-    )
-    assert np.array_equal(expand(0, seg.prefill_pages), page.src_base)
-    assert np.array_equal(expand(1, seg.decode_pages), page.dst_base)
-    n = seg.prefill_pages.size
-    assert np.array_equal(np.repeat(s[:, 4], n), page.src_stride)
-    assert np.array_equal(np.repeat(s[:, 5], n), page.dst_stride)
-    assert np.array_equal(np.repeat(s[:, 6], n), page.row_bytes)
-    assert seg.rows == page.rows and seg.total_bytes() == page.total_bytes()
+    # page p of entry e: prefill row of 16 heads x 64 B, rank's 4 heads at
+    # 4 * rank; decode row of 4 heads, all of them
+    expected = [
+        (src + rank * 256, dst, 128 * 1024, 128 * 256, 1024, 256, 256)
+        for src, dst in zip(kw["src_ptrs"], kw["dst_ptrs"])
+    ]
+    assert seg.segs.tolist() == [list(row) for row in expected]
+    assert np.array_equal(seg.prefill_pages, kw["prefill_pages"])
+    assert np.array_equal(seg.decode_pages, kw["decode_pages"])
+    assert seg.rows == 128 and seg.total_bytes() == 8 * 6 * 128 * 256
 
 
-def test_segment_plan_refuses_what_the_page_plan_refuses():
+def test_segment_plan_refuses_layouts_the_slice_path_cannot_page():
     ds = load_direct_store()
     kw = mspark_layout(0)
     kw["dst_item_lens"] = [128 * 256 + 8] * 8
-    assert ds.build_page_plan(**kw) is None and ds.build_segment_plan(**kw) is None
+    assert ds.build_segment_plan(**kw) is None
+    kw = mspark_layout(0)
+    kw["src_heads_per_rank"] = 8
+    assert ds.build_segment_plan(**kw) is None
     kw = mspark_layout(0)
     kw["decode_pages"] = kw["decode_pages"][:-1]
     assert ds.build_segment_plan(**kw) is None

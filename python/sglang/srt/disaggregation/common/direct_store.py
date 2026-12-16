@@ -82,21 +82,6 @@ class AddressTranslator:
         if len(order) > 1 and np.any(self._bases[1:] < self._ends[:-1]):
             raise ValueError("direct store: overlapping decode allocations")
 
-    def translate(
-        self, addrs: np.ndarray, extents: np.ndarray
-    ) -> Optional[np.ndarray]:
-        """Local address per decode address, or None if any [addr, addr+extent)
-        is not inside one imported allocation."""
-        a = np.asarray(addrs, dtype=np.int64)
-        if a.size == 0 or self._bases.size == 0:
-            return a.copy() if a.size == 0 else None
-        idx = np.searchsorted(self._bases, a, side="right") - 1
-        if np.any(idx < 0):
-            return None
-        if np.any(a + np.asarray(extents, dtype=np.int64) > self._ends[idx]):
-            return None
-        return self._local[idx] + (a - self._bases[idx])
-
     def translate_range(self, start: int, end: int) -> Optional[int]:
         """Local address of ``start`` when [start, end) lies inside one
         imported allocation, else None."""
@@ -112,120 +97,11 @@ class AddressTranslator:
 
 
 @dataclass
-class PagePlan:
-    """One strided page copy per item: ``rows`` rows of ``row_bytes`` from
-    src_base + r*src_stride to dst_base + r*dst_stride."""
-
-    src_base: np.ndarray  # int64 per item
-    dst_base: np.ndarray  # int64 per item (decode address until translated)
-    src_stride: np.ndarray  # int64 per item
-    dst_stride: np.ndarray  # int64 per item
-    row_bytes: np.ndarray  # int64 per item
-    rows: int
-
-    @property
-    def num_items(self) -> int:
-        return int(self.src_base.size)
-
-    def dst_extent(self) -> np.ndarray:
-        return (self.rows - 1) * self.dst_stride + self.row_bytes
-
-    def total_bytes(self) -> int:
-        return int(self.row_bytes.sum()) * self.rows
-
-
-def build_page_plan(
-    *,
-    src_ptrs: Sequence[int],
-    src_item_lens: Sequence[int],
-    dst_ptrs: Sequence[int],
-    dst_item_lens: Sequence[int],
-    entry_pairs: Sequence[Tuple[int, int]],
-    prefill_pages: np.ndarray,
-    decode_pages: np.ndarray,
-    page_size: int,
-    src_heads_per_rank: int,
-    dst_heads_per_rank: int,
-    src_head_start: int,
-    dst_head_start: int,
-    num_heads: int,
-) -> Optional[PagePlan]:
-    """Fragments of ``send_kvcache_slice`` grouped per (entry pair, page).
-
-    Per entry the head byte size is derived from the decode item length the
-    same way the slice path does; an entry whose prefill row does not hold
-    ``src_heads_per_rank`` such heads returns None (caller falls back).
-    """
-    prefill_pages = np.asarray(prefill_pages, dtype=np.int64).reshape(-1)
-    decode_pages = np.asarray(decode_pages, dtype=np.int64).reshape(-1)
-    if prefill_pages.size != decode_pages.size:
-        return None
-    segs = _entry_segments(
-        src_ptrs, src_item_lens, dst_ptrs, dst_item_lens, entry_pairs, page_size,
-        src_heads_per_rank, dst_heads_per_rank, src_head_start, dst_head_start, num_heads,
-    )
-    if segs is None:
-        return None
-    n_pages = prefill_pages.size
-    srcs, dsts, sst, dstr, rb = [], [], [], [], []
-    for src, dst, s_item, d_item, s_tok, d_tok, row in segs:
-        srcs.append(src + prefill_pages * s_item)
-        dsts.append(dst + decode_pages * d_item)
-        sst.append(np.full(n_pages, s_tok, dtype=np.int64))
-        dstr.append(np.full(n_pages, d_tok, dtype=np.int64))
-        rb.append(np.full(n_pages, row, dtype=np.int64))
-    if not srcs:
-        empty = np.zeros(0, dtype=np.int64)
-        return PagePlan(empty, empty, empty, empty, empty, page_size)
-    return PagePlan(
-        np.concatenate(srcs),
-        np.concatenate(dsts),
-        np.concatenate(sst),
-        np.concatenate(dstr),
-        np.concatenate(rb),
-        page_size,
-    )
-
-
-def _entry_segments(
-    src_ptrs, src_item_lens, dst_ptrs, dst_item_lens, entry_pairs, page_size,
-    src_heads_per_rank, dst_heads_per_rank, src_head_start, dst_head_start, num_heads,
-) -> Optional[List[Tuple[int, int, int, int, int, int, int]]]:
-    """Per entry pair: (src base, dst base, src item bytes, dst item bytes, src
-    row stride, dst row stride, row bytes), bases at the head slice; None when
-    an entry is not page-plannable."""
-    segs = []
-    for s, d in entry_pairs:
-        s_item = int(src_item_lens[s])
-        d_item = int(dst_item_lens[d])
-        if s_item % page_size or d_item % page_size:
-            return None
-        s_tok = s_item // page_size
-        d_tok = d_item // page_size
-        if d_tok % dst_heads_per_rank:
-            return None
-        head_bytes = d_tok // dst_heads_per_rank
-        if head_bytes * src_heads_per_rank != s_tok:
-            return None
-        segs.append(
-            (
-                int(src_ptrs[s]) + src_head_start * head_bytes,
-                int(dst_ptrs[d]) + dst_head_start * head_bytes,
-                s_item,
-                d_item,
-                s_tok,
-                d_tok,
-                num_heads * head_bytes,
-            )
-        )
-    return segs
-
-
-@dataclass
 class SegmentPlan:
     """A send as the page-list kernel takes it: per entry pair one segment row
-    (see ``_entry_segments``; dst base is a decode address until localized)
-    over the same prefill / decode page lists."""
+    (src base, dst base, src item bytes, dst item bytes, src row stride, dst row
+    stride, row bytes; bases at the head slice, dst a decode address until
+    localized) over the same prefill / decode page lists."""
 
     segs: np.ndarray  # int64 [entries, 7]
     prefill_pages: np.ndarray  # int64
@@ -252,18 +128,40 @@ def build_segment_plan(
     dst_head_start: int,
     num_heads: int,
 ) -> Optional[SegmentPlan]:
-    """``build_page_plan``'s copy without per-page arrays; None when it would
-    return None."""
+    """Fragments of ``send_kvcache_slice`` grouped per (entry pair, page).
+
+    Per entry the head byte size is derived from the decode item length the
+    same way the slice path does; an entry whose prefill row does not hold
+    ``src_heads_per_rank`` such heads returns None (caller falls back).
+    """
     prefill_pages = np.asarray(prefill_pages, dtype=np.int64).reshape(-1)
     decode_pages = np.asarray(decode_pages, dtype=np.int64).reshape(-1)
     if prefill_pages.size != decode_pages.size:
         return None
-    segs = _entry_segments(
-        src_ptrs, src_item_lens, dst_ptrs, dst_item_lens, entry_pairs, page_size,
-        src_heads_per_rank, dst_heads_per_rank, src_head_start, dst_head_start, num_heads,
-    )
-    if segs is None:
-        return None
+    segs = []
+    for s, d in entry_pairs:
+        s_item = int(src_item_lens[s])
+        d_item = int(dst_item_lens[d])
+        if s_item % page_size or d_item % page_size:
+            return None
+        s_tok = s_item // page_size
+        d_tok = d_item // page_size
+        if d_tok % dst_heads_per_rank:
+            return None
+        head_bytes = d_tok // dst_heads_per_rank
+        if head_bytes * src_heads_per_rank != s_tok:
+            return None
+        segs.append(
+            (
+                int(src_ptrs[s]) + src_head_start * head_bytes,
+                int(dst_ptrs[d]) + dst_head_start * head_bytes,
+                s_item,
+                d_item,
+                s_tok,
+                d_tok,
+                num_heads * head_bytes,
+            )
+        )
     return SegmentPlan(
         np.asarray(segs, dtype=np.int64).reshape(-1, 7), prefill_pages, decode_pages, page_size
     )
@@ -289,14 +187,6 @@ def localize_segments(plan: SegmentPlan, translator: AddressTranslator) -> Optio
     if np.any(segs % 8):
         return None
     return segs
-
-
-def plan_word_aligned(plan: PagePlan, local_dst: np.ndarray) -> bool:
-    """The kernel moves 8-byte words: every base, stride and row must be 8-aligned."""
-    for arr in (plan.src_base, local_dst, plan.src_stride, plan.dst_stride, plan.row_bytes):
-        if arr.size and np.any(np.asarray(arr, dtype=np.int64) % 8):
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -431,101 +321,6 @@ class PeerPool:
 # ---------------------------------------------------------------------------
 # Copy kernel
 # ---------------------------------------------------------------------------
-
-_kernel = None
-
-
-def _get_kernel():
-    global _kernel
-    if _kernel is not None:
-        return _kernel
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _strided_page_copy_kernel(
-        src_base_ptr,
-        dst_base_ptr,
-        src_stride_ptr,
-        dst_stride_ptr,
-        row_words_ptr,
-        n_items,
-        rows,
-        NUM_PROGRAMS: tl.constexpr,
-        BLOCK_R: tl.constexpr,
-        BLOCK_W: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs_r = tl.arange(0, BLOCK_R)
-        offs_w = tl.arange(0, BLOCK_W)
-        for item in range(pid, n_items, NUM_PROGRAMS):
-            src = tl.load(src_base_ptr + item).to(tl.uint64).to(tl.pointer_type(tl.int64))
-            dst = tl.load(dst_base_ptr + item).to(tl.uint64).to(tl.pointer_type(tl.int64))
-            s_stride = tl.load(src_stride_ptr + item) // 8
-            d_stride = tl.load(dst_stride_ptr + item) // 8
-            words = tl.load(row_words_ptr + item)
-            for r0 in range(0, rows, BLOCK_R):
-                r = r0 + offs_r
-                for w0 in range(0, words, BLOCK_W):
-                    w = w0 + offs_w
-                    m = (r[:, None] < rows) & (w[None, :] < words)
-                    v = tl.load(src + r[:, None] * s_stride + w[None, :], mask=m)
-                    tl.store(dst + r[:, None] * d_stride + w[None, :], v, mask=m)
-
-    _kernel = _strided_page_copy_kernel
-    return _kernel
-
-
-def strided_page_copy(
-    src_base,
-    dst_base,
-    src_stride,
-    dst_stride,
-    row_bytes,
-    rows: int,
-    *,
-    num_programs: int,
-    device,
-    stream=None,
-) -> None:
-    """Launch the CTA-capped strided page copy. Arrays are host int64; every
-    value must be 8-byte aligned (see plan_word_aligned)."""
-    import torch
-
-    n = int(np.asarray(src_base).size)
-    if n == 0:
-        return
-    host = np.stack(
-        [
-            np.asarray(src_base, dtype=np.int64),
-            np.asarray(dst_base, dtype=np.int64),
-            np.asarray(src_stride, dtype=np.int64),
-            np.asarray(dst_stride, dtype=np.int64),
-            np.asarray(row_bytes, dtype=np.int64) // 8,
-        ]
-    )
-    meta = torch.from_numpy(host).pin_memory().to(device, non_blocking=True)
-    grid = (max(1, min(int(num_programs), n)),)
-    max_words = int(host[4].max())
-    block_w = 1 << max(0, (min(max_words, 256) - 1).bit_length())
-    block_r = max(1, min(64, 2048 // block_w))
-    kernel = _get_kernel()
-    kernel[grid](
-        meta[0],
-        meta[1],
-        meta[2],
-        meta[3],
-        meta[4],
-        n,
-        rows,
-        NUM_PROGRAMS=grid[0],
-        BLOCK_R=block_r,
-        BLOCK_W=block_w,
-        num_warps=4,
-    )
-    # keep meta alive until the copy finished (caller synchronizes the stream)
-    return meta
-
 
 _list_kernel = None
 
@@ -715,52 +510,30 @@ class DirectStoreWriter:
         import torch
 
         pending, self._local.pending = getattr(self._local, "pending", None) or [], []
-        parts = [(segs, p.prefill_pages, p.decode_pages) for p, segs in pending if p.prefill_pages.size]
-        if not parts:
+        by_rows: Dict[int, list] = {}
+        for p, segs in pending:
+            if p.prefill_pages.size:
+                by_rows.setdefault(p.rows, []).append((segs, p.prefill_pages, p.decode_pages))
+        if not by_rows:
             return 0
-        rows = pending[0][0].rows
         stream = self._stream()
+        metas = []
         with torch.cuda.stream(stream):
             try:
-                meta = page_list_copy(
-                    parts,
-                    rows,
-                    num_programs=self._ctas,
-                    device=torch.device("cuda", self._device_id),
-                )
+                for rows, parts in by_rows.items():
+                    metas.append(
+                        page_list_copy(
+                            parts,
+                            rows,
+                            num_programs=self._ctas,
+                            device=torch.device("cuda", self._device_id),
+                        )
+                    )
             finally:
                 # whatever reached the stream still writes decode pages and reads
                 # ours: drain before reporting success or failure.
                 stream.synchronize()
-        del meta
         return sum(p.total_bytes() for p, _ in pending)
-
-    def store(self, pool: PeerPool, plan: PagePlan) -> bool:
-        """Copy the plan into the peer pool and wait. False (nothing moved) when
-        a page is outside the imported pool or misaligned."""
-        import torch
-
-        local_dst = pool.translator.translate(plan.dst_base, plan.dst_extent())
-        if local_dst is None or not plan_word_aligned(plan, local_dst):
-            return False
-        stream = self._stream()
-        with torch.cuda.stream(stream):
-            try:
-                strided_page_copy(
-                    plan.src_base,
-                    local_dst,
-                    plan.src_stride,
-                    plan.dst_stride,
-                    plan.row_bytes,
-                    plan.rows,
-                    num_programs=self._ctas,
-                    device=torch.device("cuda", self._device_id),
-                )
-            finally:
-                # whatever reached the stream still writes decode pages and reads
-                # ours: drain before reporting success or failure.
-                stream.synchronize()
-        return True
 
     def close(self) -> None:
         with self._lock:

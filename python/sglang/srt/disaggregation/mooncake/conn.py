@@ -2555,9 +2555,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """SGLANG_DISAGG_DIRECT_STORE_STATE: one head-sliced paged state entry
         (SWA window tail) copied through decode's mapped pool with the
         direct-store kernel: the bytes ``_send_swa_state_slice`` writes with one
-        transfer-engine descriptor per token per layer. None when it does not
-        apply (the caller takes that path), else 0 / -1."""
-        from sglang.srt.disaggregation.common.direct_store import build_page_plan
+        transfer-engine descriptor per token per layer. Queued like
+        ``send_kvcache_direct``. None when it does not apply (the caller takes
+        that path), else 0."""
+        from sglang.srt.disaggregation.common.direct_store import (
+            build_segment_plan,
+            localize_segments,
+        )
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
             resolve_total_kv_heads,
@@ -2613,7 +2617,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_tp_rank,
             total_kv_heads,
         )
-        plan = build_page_plan(
+        plan = build_segment_plan(
             src_ptrs=src_ptrs,
             src_item_lens=src_item_lens,
             dst_ptrs=dst_ptrs,
@@ -2633,14 +2637,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "[direct-store] state layout not page-plannable; existing path used"
             )
             return None
-        try:
-            ok = writer.store(pool, plan)
-        except Exception as e:  # noqa: BLE001
-            logger.error(
-                f"[direct-store] state copy to {mooncake_session_id} failed: {e}"
-            )
-            return -1
-        if not ok:
+        local_segs = localize_segments(plan, pool.translator)
+        if local_segs is None:
             # Decode did not export its state pool (flag off there, or not
             # FABRIC memory): nothing moved, the slice path sends it.
             logger.warning_once(
@@ -2648,6 +2646,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "state keeps the existing path"
             )
             return None
+        writer.add(plan, local_segs)
         return 0
 
     def send_kvcache_slice(
