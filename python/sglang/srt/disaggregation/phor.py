@@ -644,8 +644,10 @@ def _h2d(arr: np.ndarray, device) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.int64)).pin_memory().to(device, non_blocking=True)
 
 
-def warmup(dev) -> None:
-    """Compile the three kernels at startup (a first-pick JIT costs ~0.7 s)."""
+def warmup(dev, page: int, r2t_dtype) -> None:
+    """Compile the three kernels at startup (a first-pick JIT costs ~0.7 s), and run the req_to_token writes of P's
+    copy-engine read and D's prefix map once: cold, their first launch blocked the host 156 ms behind queued GEMMs,
+    warm 0.2 ms (ATR3 cegpu3)."""
     buf = torch.zeros(64, dtype=torch.int64, device=dev)
     tab = _i64([buf.data_ptr()], dev)
     one = _i64([1], dev)
@@ -653,6 +655,11 @@ def warmup(dev) -> None:
     launch_pages(tab, tab, one, zero, zero)
     launch_items(tab, tab, one, zero, -1, 0, zero, -1, 0, zero)
     kernels()["gen"][(1,)](tab, 0, buf[1:2])
+    r2t = torch.zeros((1, 2 * page), dtype=r2t_dtype, device=dev)
+    ar = torch.arange(page, dtype=torch.int64, device=dev)
+    r2t[0, : 2 * page] = (_h2d(np.zeros(2), dev)[:, None] * page + ar).reshape(-1)[: 2 * page].to(r2t_dtype)
+    _ = (r2t[0, : 2 * page : page] // page).to(torch.int64)
+    r2t[0, : 2 * page] = _h2d(np.zeros(2 * page), dev).to(r2t_dtype)
     torch.cuda.synchronize(dev)
 
 
@@ -787,7 +794,7 @@ class PhorD:
         from sglang.srt.mem_cache import common as mc
 
         mc._PHOR_RELEASE_HOOK = self.on_release
-        warmup(self.dev)
+        warmup(self.dev, self.page, self.table.req_to_token.dtype)
         logger.info(
             "PHOR D: %d page buffers, %d item buffers (%.1f MB/slot), slab %d slots, %d fabric segments, wm %.2f/%.2f, "
             "host tier %d pages (%d tok) + %d slots", len(self.lay["page"]), len(item), sum(n for _, n, _ in item) / 1e6,
@@ -1447,7 +1454,7 @@ class PhorP:
                 logger.warning("PHOR P: read stays behind the forward: %d acquire-written tensors share read targets",
                                len(hit))
         self.mark_ev = self.mark_pages = self.mark_slots = None
-        warmup(self.dev)
+        warmup(self.dev, self.page, self.table.req_to_token.dtype)
         # ATR3: the copy-engine read's destination partition (staging for reads in flight, not a cache) and helper.
         self.part = self.ce = None
         self.ce_wait = 0
