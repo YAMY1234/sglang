@@ -48,6 +48,8 @@ CTA must be resident at once on every rank (one 192-thread CTA a row).
 
 from __future__ import annotations
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -66,6 +68,9 @@ _PING_PONG = _rt._PING_PONG
 #: Two marker lanes in one word.
 _NZ_WORD = -2147450880  # 0x80008000
 _raw_stream = torch._C._cuda_getCurrentRawStream
+#: F4 (DPOVH): launch the pack with programmatic dependent launch; it waits for its predecessor
+#: (the router GEMM) right after releasing its own dependents, before it reads anything.
+_PDL = os.environ.get("SGLANG_Q38_DP_PACK_PDL", "0") == "1"
 
 
 @dsl_user_op
@@ -235,6 +240,7 @@ def _pack_kernel(
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool] = False,
 ):
     """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
     then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
@@ -244,8 +250,12 @@ def _pack_kernel(
     grid_x, _, _ = cute.arch.grid_dim()
     bdim, _, _ = cute.arch.block_dim()
     # The routing front behind it may be scheduled now; its own wait holds it until this grid has
-    # completed. This grid is no PDL launch: everything before it has completed.
+    # completed. Without PDL this grid is no PDL launch: everything before it has completed.
     cute.arch.griddepcontrol_launch_dependents()
+    if const_expr(PDL):
+        # Every CTA of this grid is resident (the release above counts them all); nothing is read
+        # before the predecessor has completed.
+        cute.arch.griddepcontrol_wait()
     cv: cutlass.Constexpr = HIDDEN // 32
     sv: cutlass.Constexpr = HIDDEN // 256
     lv: cutlass.Constexpr = 3 if OWNK else EXPERTS // 8
@@ -493,6 +503,7 @@ def _pack_launch(
     EXPERTS: cutlass.Constexpr[int],
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
+    PDL: cutlass.Constexpr[bool] = False,
 ) -> None:
     _pack_kernel(
         x_ptr,
@@ -513,7 +524,8 @@ def _pack_launch(
         EXPERTS,
         OWNK,
         PACKED,
-    ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream)
+        PDL,
+    ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream, use_pdl=PDL)
 
 
 _COMPILED: dict = {}
@@ -538,7 +550,8 @@ class PackGather:
     for this rank at `hidden` / `experts` (`ownk`: rows carry their owner's routing). Rank-local to
     build; outside graph capture."""
 
-    def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True) -> None:
+    def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
+                 pdl: bool = _PDL) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
@@ -546,7 +559,8 @@ class PackGather:
         self.packed = bool(packed) and self.ownk
         self.vpr = vectors_a_row(hidden, experts, ownk)
         dev = trip.buffer.device.index
-        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed)
+        self.pdl = bool(pdl)
+        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed) + ((True,) if self.pdl else ())
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -586,6 +600,7 @@ class PackGather:
                 experts,
                 self.ownk,
                 self.packed,
+                self.pdl,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn
