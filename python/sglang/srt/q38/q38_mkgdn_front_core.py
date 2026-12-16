@@ -239,6 +239,7 @@ class MkGdnFront:
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
             f"{'_cp1' if self.conv_preload else ''}"
+            f"{f'_pc{self.pdl_count}' if self.pdl_count >= 0 else ''}"
         )
 
     @cute.experimental.jit

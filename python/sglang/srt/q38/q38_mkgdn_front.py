@@ -88,7 +88,9 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         stages = min(stages, 8)
     # GDN1 CP (read per call, in the compile key; same bits): conv inputs loaded before the PDL wait.
     conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
-    key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
+    # GDN1 T: k-tile after whose A load DMA_A fires launch_dependents (-1 = after the last; 0 = before the wait)
+    pdl_count = int(os.environ.get("SGLANG_Q38_GDN_FRONT_PDL_COUNT", "-1"))
+    key = (stages, split_k, conv_pre, pdl_count, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -96,11 +98,11 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     compiled = _CACHE.get(key)
     if compiled is None:
         import logging
-        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d conv_pre=%d arch=%s", stages, rows, channels, int(conv_pre), torch.cuda.get_device_capability(x.device))
+        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d conv_pre=%d pdl_count=%d arch=%s", stages, rows, channels, int(conv_pre), pdl_count, torch.cuda.get_device_capability(x.device))
         op = MkGdnFront(
             cta_m=64, cta_n=cta_n, cta_k=128, num_ab_stage=stages,
             use_2cta=False, use_pdl=True, has_bias=False,
-            out_dtype=cutlass.BFloat16, split_k=split_k)
+            out_dtype=cutlass.BFloat16, split_k=split_k, pdl_count=pdl_count)
         op.qkv_channels = channels
         op.verify_rows = rows
         op.conv_has_bias = conv_bias is not None
