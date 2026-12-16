@@ -84,6 +84,8 @@ _HICACHE_PINNED_INDEX_REPORT_EVERY = 1024
 # side-state rows are read on the load stream (pool_host/slot_state_copy.py), so it never waits for
 # the schedule or load stream, both fenced on the in-flight forward.
 _HICACHE_LOAD_BACK_DEVICE_ORDERED = _env_flag("SGLANG_HICACHE_LOAD_BACK_DEVICE_ORDERED")
+# Debug, default off: SGLANG_HICACHE_COMPRESS_GEN_CHECK=count|raise (see hicache_compress.GEN_CHECK).
+_HICACHE_COMPRESS_GEN_CHECK = bool(os.environ.get("SGLANG_HICACHE_COMPRESS_GEN_CHECK", "").strip())
 # Host time of start_loading per load-back under that switch: [count, seconds, max seconds] over
 # the current window of _HICACHE_PINNED_INDEX_REPORT_EVERY load-backs, and the process total.
 _load_back_host_stats = [0, 0.0, 0.0, 0]
@@ -1584,6 +1586,10 @@ class HiCacheController:
         )
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
+        if _HICACHE_COMPRESS_GEN_CHECK:
+            from sglang.srt.mem_cache.pool_host.compressed import gen_check_load
+
+            gen_check_load(self.mem_pool_host, op)
         # The switch off keeps the stock call (and test doubles that only stub it).
         host_indices, device_indices, pool_transfers = (
             self._move_load_op_indices

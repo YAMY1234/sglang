@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import traceback
 from typing import Optional, Sequence
 
 import numpy as np
@@ -169,6 +170,92 @@ class TailBook:
                 self.stats[f"{kind}_fit_bytes"] += int(k["used"](fit).sum())
 
 
+class GenCheck:
+    """Debug (``SGLANG_HICACHE_COMPRESS_GEN_CHECK``): per host page, its alloc / free generation and the generation
+    its last KV / indexer encode was submitted for. A load-back of a page whose last encode is not for its current
+    generation reads an unencoded (zero header: the decoder never finishes) or stale slot. Host-side numpy only; each
+    alloc, free and encode records its call site so a hit names the path that handed out the page."""
+
+    REPORT = 8  # hits logged in full; later ones are counted
+
+    def __init__(self, page_num: int, mode: str):
+        self.mode = mode
+        self.gen = np.zeros(page_num, dtype=np.int64)
+        self.enc = {k: np.full(page_num, -1, dtype=np.int64) for k in ("kv", "idx")}
+        self.site = {k: np.full(page_num, -1, dtype=np.int32) for k in ("alloc", "free", "kv", "idx")}
+        self.has_idx = False
+        self._ids: dict = {}
+        self._names: list = []
+        self.stats = collections.Counter()
+
+    def _site(self) -> int:
+        stack = "".join(traceback.format_list(traceback.extract_stack(limit=16)[:-2]))
+        i = self._ids.get(stack)
+        if i is None:
+            i = self._ids[stack] = len(self._names)
+            self._names.append(stack)
+        return i
+
+    def _name(self, kind: str, page: int) -> str:
+        i = int(self.site[kind][page])
+        return self._names[i] if i >= 0 else "  (none)\n"
+
+    def on_alloc(self, pages: np.ndarray) -> None:
+        self.gen[pages] += 1
+        self.site["alloc"][pages] = self._site()
+
+    def on_free(self, pages: np.ndarray) -> None:
+        self.gen[pages] += 1
+        self.site["free"][pages] = self._site()
+
+    def on_encode(self, kind: str, pages: np.ndarray) -> None:
+        self.enc[kind][pages] = self.gen[pages]
+        self.site[kind][pages] = self._site()
+
+    def check_load(self, pages: np.ndarray, node_ids) -> None:
+        self.stats["loads"] += 1
+        self.stats["pages"] += int(pages.size)
+        for kind in ("kv", "idx") if self.has_idx else ("kv",):
+            bad = pages[self.enc[kind][pages] != self.gen[pages]]
+            if not bad.size:
+                continue
+            never = int((self.enc[kind][bad] < 0).sum())
+            self.stats[f"{kind}_hits"] += 1
+            self.stats[f"{kind}_bad_pages"] += int(bad.size)
+            self.stats[f"{kind}_never_encoded"] += never
+            n = self.stats[f"{kind}_hits"]
+            if n <= self.REPORT:
+                p = int(bad[0])
+                logger.error(
+                    "HICACHE_COMPRESS gen-check: load-back of %d / %d %s pages with no encode for their current "
+                    "generation (%d never encoded; nodes %s); page %d gen %d enc %d\n-- this load:\n%s-- last alloc:\n"
+                    "%s-- last free:\n%s-- last %s encode:\n%s-- stats %s",
+                    bad.size, pages.size, kind, never, list(node_ids)[:8], p, int(self.gen[p]),
+                    int(self.enc[kind][p]), "".join(traceback.format_list(traceback.extract_stack(limit=16)[:-1])),
+                    self._name("alloc", p), self._name("free", p), kind, self._name(kind, p), dict(self.stats),
+                )
+            elif n & (n - 1) == 0:
+                logger.error("HICACHE_COMPRESS gen-check: %d %s hits; stats %s", n, kind, dict(self.stats))
+            if self.mode == "raise" and kind == "kv":
+                raise RuntimeError(f"HICACHE_COMPRESS gen-check: load-back of {bad.size} unencoded or stale KV pages")
+        if self.stats["loads"] & (self.stats["loads"] - 1) == 0 and self.stats["loads"] >= 1024:
+            logger.info("HICACHE_COMPRESS gen-check: %s", dict(self.stats))
+
+
+def gen_check_load(mem_pool_host, op) -> None:
+    """``SGLANG_HICACHE_COMPRESS_GEN_CHECK``: check a merged load op's host pages (CPU indices) before its move."""
+    pool = mem_pool_host
+    if not isinstance(pool, CompressedMHATokenToKVPoolHost):
+        pool = getattr(getattr(mem_pool_host, "anchor_entry", None), "host_pool", None)
+    check = getattr(pool, "gen_check", None)
+    if check is None:
+        return
+    if op.host_indices.is_cuda:
+        check.stats["cuda_indices"] += 1
+        return
+    check.check_load(pool._pages_of(op.host_indices), op.node_ids)
+
+
 class RuntimeTables:
     """``SGLANG_HICACHE_COMPRESS_TABLES=runtime``: the pools start on ``hc.bootstrap_tables()`` (every page stored raw,
     i.e. spilled), the write-backs accumulate per-channel byte histograms of the device rows they back up (GPU), and
@@ -285,6 +372,7 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         self.n_tail = tail_pages or hc.TAIL_PAGES
         self.slots = self.tails = None
         self.book = None
+        self.gen_check = None
         self._ops = 0
         super().__init__(
             buffer_info,
@@ -346,6 +434,10 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         self.fd = getattr(self.allocator, "fd", None)
         self.book = TailBook(self.page_num)
         self.book.add_kind("kv", self.n_tail, self.spilled_pages, self.used_bytes)
+        if hc.GEN_CHECK:
+            self.gen_check = GenCheck(self.page_num, hc.GEN_CHECK)
+            logger.warning("HICACHE_COMPRESS gen-check on (%s): host-side generation check of every load-back",
+                           hc.GEN_CHECK)
         logger.info(
             "Allocating %s compressed hierarchical KV host pool: %d pages (%d tokens), slots %.2f GB (%d B per page = "
             "%.4f of %d raw), %d spill tails %.2f GB; tables %016x; %.2f GB host memory.",
@@ -431,6 +523,8 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         super().clear()
         if self.book is not None:
             self.book.clear()
+        if self.gen_check is not None:
+            self.gen_check = GenCheck(self.page_num, self.gen_check.mode)
 
     def _pages_of(self, indices: torch.Tensor) -> np.ndarray:
         idx = indices.cpu() if indices.is_cuda else indices
@@ -443,17 +537,23 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         indices = super().alloc(need_size)
         if indices is None:
             return None
-        if not self.book.reserve(self._pages_of(indices)):
+        pages = self._pages_of(indices)
+        if not self.book.reserve(pages):
             super().free(indices)
             return None
+        if self.gen_check is not None:
+            self.gen_check.on_alloc(pages)
         return indices
 
     @synchronized
     def free(self, indices: torch.Tensor) -> int:
         n = super().free(indices)
         if n:
-            self.book.release_pages(self._pages_of(indices))
+            pages = self._pages_of(indices)
+            self.book.release_pages(pages)
             self.book.poll()
+            if self.gen_check is not None:
+                self.gen_check.on_free(pages)
         return n
 
     # ------------------------------------------------------------ transfers
@@ -486,6 +586,8 @@ class CompressedMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         event = torch.cuda.Event()
         event.record()
         self.book.on_backup("kv", pages, tails, event)
+        if self.gen_check is not None:
+            self.gen_check.on_encode("kv", pages)
         self._count(pages.size)
         if self.runtime is not None and self.runtime.ready():
             self.runtime.build()
@@ -637,6 +739,8 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
         hicache_compress_load.prebuild()
         self.book = anchor_host.book
         self.book.add_kind("idx", self.n_tail, self.spilled_pages, self.used_bytes)
+        if anchor_host.gen_check is not None:
+            anchor_host.gen_check.has_idx = True
         self.runtime = anchor_host.runtime
         if self.runtime is not None:
             self.runtime.pools.append(self)
@@ -695,6 +799,8 @@ class CompressedQSAIndexerPoolHost(QSAIndexerPoolHost):
             event = torch.cuda.Event()
             event.record()
             self.book.on_backup("idx", pages, tails, event)
+            if self.anchor.gen_check is not None:
+                self.anchor.gen_check.on_encode("idx", pages)
 
     def load_to_device_per_layer(self, device_pool, host_indices, device_indices, layer_id, io_backend, *, is_draft=False):
         if not self._has_transfer_indices(host_indices, device_indices):

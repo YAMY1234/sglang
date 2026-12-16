@@ -50,6 +50,7 @@ constexpr int kHdrBytes = 64;
 constexpr int kHdrFlagsWord = 14;  // u32 flags at byte 56: 0xC4 << 24 | version << 16 | SPILL (bit 0)
 constexpr int kHdrTailWord = 15;   // u32 tail id at byte 60
 constexpr uint32_t kFlagSpill = 1u;
+constexpr uint32_t kMagic = 0xC4u;  // flags >> 24 of every encoded slot
 #ifndef C4_PROXY_FENCE
 #define C4_PROXY_FENCE 0
 #endif
@@ -308,6 +309,8 @@ C4_DEVICE void c4_load_body(const LoadParams& p) {
     x.off1 = ((x.b + 1) & 1u) ? (w1 >> 16) : (w1 & 0xffffu);
     x.flags = __shfl_sync(kFull, x.hw, kHdrFlagsWord);
     x.tail_id = __shfl_sync(kFull, x.hw, kHdrTailWord);
+    // A slot no encode wrote (or a block of no words) would leave the stream waiting on a chunk never issued.
+    if ((x.flags >> 24) != kMagic || (!(x.flags & kFlagSpill) && x.off1 <= x.off0)) __trap();
   };
 
   uint32_t blk = warp * gridDim.x + blockIdx.x;
