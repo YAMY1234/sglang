@@ -26,11 +26,15 @@ generation makes only that request recompute.
 
 from __future__ import annotations
 
+import bisect
 import collections
+import ctypes
 import hashlib
 import logging
 import os
 import pickle
+import queue
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -56,6 +60,13 @@ HOST_SLOTS = int(os.environ.get("SGLANG_PHOR_HOST_SLOTS", "0"))
 HOST_BUF_LO = float(os.environ.get("SGLANG_PHOR_HOST_BUF_LO", "0.02"))
 HOST_BUF_HI = float(os.environ.get("SGLANG_PHOR_HOST_BUF_HI", "0.04"))
 MOVE_CTAS = int(os.environ.get("SGLANG_PHOR_MOVE_CTAS", "16"))
+# ATR3 copy-engine read (SGLANG_PHOR_READ_CE=1): P reads into a staging partition of its KV pool taken once at init
+# (not a cache: a request holds its pages only while it is on P), so the copy plan is known on the host; a helper
+# thread issues it with cudaMemcpyBatchAsync and the forward waits on a flag it writes (no host wait anywhere).
+READ_CE = os.environ.get("SGLANG_PHOR_READ_CE", "0") == "1"
+READ_PART_TOK = int(os.environ.get("SGLANG_PHOR_READ_PART_TOK", str(2 << 20)))
+# a read needing more copies than this (short page runs; ~0.45 us of host time per copy) uses the gather kernel
+CE_MAX_COPIES = int(os.environ.get("SGLANG_PHOR_CE_MAX_COPIES", "16384"))
 # Test only: pretend every Nth read failed its generation check (exercises the recompute path).
 TEST_FAIL_EVERY = int(os.environ.get("SGLANG_PHOR_TEST_FAIL_EVERY", "0"))
 MSG = b"PHOR"
@@ -368,6 +379,202 @@ def launch_items(src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_f
     if nbuf:
         kernels()["items"][(max(1, min(ctas or READ_CTAS, nbuf * 4)),)](
             src_tab, dst_tab, words_tab, kind_tab, s_fix, s_row, s_dev, d_fix, d_row, d_dev, nbuf, NCH=4, BLOCK=1024)
+
+
+# ----------------------------------------------------------------------------------------------- copy engine
+class Part:
+    """ATR3: host run allocator over P's read-destination pages (sorted free runs, first fit, coalescing free).
+    One request takes one run when a free run is long enough, so P-side runs are full length by construction."""
+
+    def __init__(self, pages: np.ndarray):
+        p = np.unique(np.asarray(pages, dtype=np.int64))
+        cut = np.flatnonzero(np.diff(p) != 1) + 1
+        lo = np.concatenate(([0], cut))
+        hi = np.concatenate((cut, [len(p)]))
+        self.starts = [int(p[a]) for a in lo]
+        self.lens = [int(b - a) for a, b in zip(lo, hi)]
+        self.total = self.free = len(p)
+
+    def alloc(self, n: int) -> Optional[List[Tuple[int, int]]]:
+        if n <= 0 or n > self.free:
+            return None
+        self.free -= n
+        for i, ln in enumerate(self.lens):
+            if ln >= n:
+                s = self.starts[i]
+                if ln == n:
+                    del self.starts[i], self.lens[i]
+                else:
+                    self.starts[i] += n
+                    self.lens[i] -= n
+                return [(s, n)]
+        out = []
+        while n:  # no run is long enough: whole runs in address order
+            s, ln = self.starts[0], self.lens[0]
+            t = min(ln, n)
+            out.append((s, t))
+            if t == ln:
+                del self.starts[0], self.lens[0]
+            else:
+                self.starts[0] += t
+                self.lens[0] -= t
+            n -= t
+        return out
+
+    def release(self, runs: List[Tuple[int, int]]) -> None:
+        for s, n in runs:
+            i = bisect.bisect_left(self.starts, s)
+            if i > 0 and self.starts[i - 1] + self.lens[i - 1] == s:
+                i -= 1
+                self.lens[i] += n
+            else:
+                self.starts.insert(i, s)
+                self.lens.insert(i, n)
+            if i + 1 < len(self.starts) and self.starts[i] + self.lens[i] == self.starts[i + 1]:
+                self.lens[i] += self.lens[i + 1]
+                del self.starts[i + 1], self.lens[i + 1]
+            self.free += n
+
+
+def run_pages(runs: List[Tuple[int, int]]) -> np.ndarray:
+    return np.concatenate([np.arange(s, s + n, dtype=np.int64) for s, n in runs])
+
+
+def ce_plan(dpages: np.ndarray, ppages: np.ndarray, src: np.ndarray, dst: np.ndarray, nbytes: np.ndarray):
+    """One copy per (maximal page run contiguous on both sides) x page buffer: (dsts, srcs, sizes) as uint64, and
+    the run count. src / dst / nbytes are per buffer (base address, bytes per page)."""
+    d = np.asarray(dpages, dtype=np.int64)
+    n = len(d)
+    cut = np.flatnonzero((np.diff(d) != 1) | (np.diff(ppages) != 1)) + 1
+    lo = np.concatenate(([0], cut))
+    ln = np.diff(np.concatenate((lo, [n]))).astype(np.uint64)
+    ds, ps = d[lo].astype(np.uint64), ppages[lo].astype(np.uint64)
+    return ((dst[:, None] + ps[None, :] * nbytes[:, None]).ravel(),
+            (src[:, None] + ds[None, :] * nbytes[:, None]).ravel(),
+            (ln[None, :] * nbytes[:, None]).ravel(), len(lo))
+
+
+class _Attr(ctypes.Structure):  # cudaMemcpyAttributes (location hints apply to managed memory only)
+    _fields_ = [("srcAccessOrder", ctypes.c_int), ("srcLocType", ctypes.c_int), ("srcLocId", ctypes.c_int),
+                ("dstLocType", ctypes.c_int), ("dstLocId", ctypes.c_int), ("flags", ctypes.c_uint)]
+
+
+def _cudart():
+    with open("/proc/self/maps") as f:
+        for line in f:
+            if "libcudart.so" in line:
+                return ctypes.CDLL(line.split()[-1])
+    return ctypes.CDLL("libcudart.so")
+
+
+class CEJob:
+    __slots__ = ("seq", "wait", "dpages", "ppages", "src", "dst", "nbytes", "pages", "items", "gen", "r")
+
+
+class CE:
+    """ATR3: the read's issuing thread and stream. The scheduler thread enqueues a job and returns; this thread
+    waits the job's input event (GPU side), issues the page copies as one cudaMemcpyBatchAsync (ctypes drops the
+    GIL), launches the item gather and the generation read, then writes the job's seq to a device flag that the
+    forward waits on (cuStreamWaitValue32). A job whose plan needs more than CE_MAX_COPIES copies, or whose batch
+    call fails, reads with the gather kernel instead; a job that cannot finish leaves its generation at -1, so
+    its request recomputes. The flag is written for every job, in order."""
+
+    def __init__(self, dev):
+        self.dev = dev
+        self.rt = _cudart()
+        v = ctypes.c_int()
+        self.rt.cudaRuntimeGetVersion(ctypes.byref(v))
+        self.fail_arg = v.value < 13000  # 12.8-12.9 carry failIdx; 13.x dropped it
+        self.attr = _Attr(1, 1, dev.index, 1, dev.index, 1)  # stream order; PreferOverlapWithCompute
+        self.idx = (ctypes.c_size_t * 1)(0)
+        self.failidx = ctypes.c_size_t(0)
+        self.stream = torch.cuda.Stream(dev)
+        self.flag = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.seq = 0  # last enqueued (scheduler thread)
+        self.stats = collections.Counter()  # written by the helper only
+        self.q: "queue.SimpleQueue[CEJob]" = queue.SimpleQueue()
+        from cuda.bindings import driver as cu
+
+        self.cu = cu
+        self.fptr = cu.CUdeviceptr(self.flag.data_ptr())
+        self._th = threading.Thread(target=self._run, name="phor-ce", daemon=True)
+        self._th.start()
+
+    def warm(self) -> None:
+        """First calls at init (batch copy, flag write and wait), where a sync is allowed."""
+        a = torch.arange(8, dtype=torch.int64, device=self.dev)
+        b = torch.zeros_like(a)
+        u = lambda x: np.array([x], dtype=np.uint64)  # noqa: E731
+        self.batch(u(b.data_ptr()), u(a.data_ptr()), u(a.nbytes), self.stream)
+        cu = self.cu
+        _ck(cu.cuStreamWriteValue32(cu.CUstream(self.stream.cuda_stream), self.fptr, cu.cuuint32_t(0), 0) + (None,))
+        self.wait(torch.cuda.current_stream(self.dev), 0)
+        self.stream.synchronize()
+        torch.cuda.current_stream(self.dev).synchronize()
+        assert torch.equal(a, b), "PHOR P: copy-engine warm copy mismatch"
+
+    def submit(self, job: CEJob) -> int:
+        self.seq += 1
+        job.seq = self.seq
+        self.q.put(job)
+        return job.seq
+
+    def wait(self, stream, seq: int) -> None:
+        """stream (the forward) waits on the GPU until jobs up to seq have finished (cyclic >=)."""
+        cu = self.cu
+        _ck(cu.cuStreamWaitValue32(cu.CUstream(stream.cuda_stream), self.fptr, cu.cuuint32_t(seq & 0xFFFFFFFF),
+                                   int(cu.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ)) + (None,))
+
+    def batch(self, dsts: np.ndarray, srcs: np.ndarray, sizes: np.ndarray, stream) -> None:
+        P = ctypes.c_void_p
+        args = [P(dsts.ctypes.data), P(srcs.ctypes.data), P(sizes.ctypes.data), ctypes.c_size_t(len(dsts)),
+                ctypes.byref(self.attr), self.idx, ctypes.c_size_t(1)]
+        if self.fail_arg:
+            args.append(ctypes.byref(self.failidx))
+        args.append(P(stream.cuda_stream))
+        err = self.rt.cudaMemcpyBatchAsync(*args)
+        if err:
+            raise RuntimeError(f"cudaMemcpyBatchAsync error {err}")
+
+    def _run(self) -> None:
+        torch.cuda.set_device(self.dev)
+        cu = self.cu
+        cs = cu.CUstream(self.stream.cuda_stream)
+        while True:
+            j = self.q.get()
+            if j is None:
+                return
+            try:
+                self._issue(j)
+            except Exception as e:  # its generation stays -1: that request recomputes
+                self.stats["ce_error"] += 1
+                logger.error("PHOR P: copy-engine read seq %d failed: %r", j.seq, e)
+            finally:
+                j.r.t1.record(self.stream)
+                j.r.ev.record(self.stream)
+                _ck(cu.cuStreamWriteValue32(cs, self.fptr, cu.cuuint32_t(j.seq & 0xFFFFFFFF), 0) + (None,))
+                j.dpages = j.ppages = None
+
+    def _issue(self, j: CEJob) -> None:
+        s = self.stream
+        r = j.r
+        r.t0.record(s)
+        dsts, srcs, sizes, nseg = ce_plan(j.dpages, j.ppages, j.src, j.dst, j.nbytes)
+        r.nseg = nseg
+        if len(dsts) <= CE_MAX_COPIES:
+            self.batch(dsts, srcs, sizes, s)
+            r.mode = "ce"
+        else:
+            self.stats["ce_gather"] += 1
+            r.mode = "gather"
+            with torch.cuda.stream(s):
+                j.pages(_h2d(j.dpages, self.dev), _h2d(j.ppages, self.dev))
+        if j.wait is not None:  # the items' destination slot id (the pages need no wait)
+            s.wait_event(j.wait)
+        with torch.cuda.stream(s):
+            j.items()
+            j.gen()
+            r.host.copy_(r.out, non_blocking=True)
 
 
 # ----------------------------------------------------------------------------------------------- layout
@@ -1061,6 +1268,12 @@ class _DPeer:
         if host:
             self.h_src = _i64([va(host["page"][j]) for _, j in pp], dev)
             self.hi_src = _i64([va(host["item"][j]) for _, j in ip], dev)
+        # ATR3: host copies for the copy-engine plan (per page buffer: source base per tier, destination base, bytes)
+        u64 = lambda xs: np.array(list(xs), dtype=np.uint64)  # noqa: E731
+        self.p_src_h = u64(va(msg["page"][j][0]) for _, j in pp)
+        self.h_src_h = u64(va(host["page"][j]) for _, j in pp) if host else None
+        self.p_dst_h = u64(mine["page"][i][0] for i, _ in pp)
+        self.p_bytes_h = u64(mine["page"][i][1] for i, _ in pp)
 
     def tables(self, slot: int):
         """(page src, item src, item index) of the tier that holds generation id slot."""
@@ -1068,9 +1281,13 @@ class _DPeer:
             return self.p_src, self.i_src, slot
         return self.h_src, self.hi_src, slot - self.nslab
 
+    def src_h(self, slot: int) -> np.ndarray:
+        return self.p_src_h if slot < self.nslab else self.h_src_h
+
 
 class _Read:
-    __slots__ = ("peer", "slot", "gen", "L1", "ev", "t0", "t1", "out", "host", "keep", "failed", "fast", "prev_end")
+    __slots__ = ("peer", "slot", "gen", "L1", "ev", "t0", "t1", "out", "host", "keep", "failed", "fast", "prev_end",
+                 "mode", "nseg")
 
 
 class PhorP:
@@ -1150,9 +1367,28 @@ class PhorP:
                                len(hit))
         self.mark_ev = self.mark_pages = self.mark_slots = None
         warmup(self.dev)
+        # ATR3: the copy-engine read's destination partition (staging for reads in flight, not a cache) and helper.
+        self.part = self.ce = None
+        self.ce_wait = 0
+        if READ_CE:
+            if type(self.alloc).alloc is not PagedTokenToKVPoolAllocator.alloc:
+                raise RuntimeError(f"PHOR P: copy-engine read needs the paged allocator, not {type(self.alloc).__name__}")
+            n = max(1, READ_PART_TOK // self.page)
+            loc = self.alloc.alloc(n * self.page)
+            assert loc is not None, f"PHOR P: no room for a {n}-page read partition"
+            self.part = Part((loc[:: self.page] // self.page).cpu().numpy())  # init: one sync allowed
+            self.ce = CE(self.dev)
+            self.ce.warm()
+            self.ar_page = torch.arange(self.page, dtype=torch.int64, device=self.dev)
         logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d, boundary chunk %d, read under the "
-                    "previous forward %s", len(self.mine["page"]), len(self.mine["item"]), READ_CTAS, self.chunk,
-                    "on" if self.fast else "off (%s)" % type(self.alloc).__name__)
+                    "previous forward %s, copy-engine read %s", len(self.mine["page"]), len(self.mine["item"]),
+                    READ_CTAS, self.chunk, "on" if self.fast else "off (%s)" % type(self.alloc).__name__,
+                    "off" if self.part is None else "on (partition %d pages in %d runs, max %d copies)" % (
+                        self.part.total, len(self.part.starts), CE_MAX_COPIES))
+
+    def held_tokens(self) -> int:
+        """KV tokens outside the allocator and outside every request's own count: the read partition."""
+        return 0 if self.part is None else self.part.total * self.page
 
     def mark(self) -> None:
         """Scheduler._apply_war_barrier, before the schedule stream waits on the forward just launched."""
@@ -1241,18 +1477,24 @@ class PhorP:
         self.stats["pick"] += 1
         if time.monotonic() - self._last_log > 30:
             self._last_log = time.monotonic()
-            logger.info("PHOR P: index %d entries, %s", len(self.by_slot), dict(self.stats))
+            logger.info("PHOR P: index %d entries, %s%s", len(self.by_slot), dict(self.stats), "" if self.part is None
+                        else ", partition free %d/%d pages, helper %s" % (self.part.free, self.part.total,
+                                                                          dict(self.ce.stats)))
         if hit is None:
             return
         self.stats["pick_hit"] += 1
         key, val = hit
         req.num_matched_prefix_tokens = key.L1
         need = -(-key.L1 // self.page) * self.page
-        if adder.rem_total_tokens < need + len(req.origin_input_ids) - key.L1 + 4 * self.page:
+        # ATR3: a copy-engine read takes its prefix pages from the read partition, not from the adder's budget
+        part = self.part is not None and self.part.free >= need // self.page
+        if self.part is not None and not part:
+            self.stats["part_full"] += 1
+        if adder.rem_total_tokens < (0 if part else need) + len(req.origin_input_ids) - key.L1 + 4 * self.page:
             self.stats["no_room"] += 1
             return
         req.prefix_len = key.L1
-        req.phor_read = (key, val, need)
+        req.phor_read = (key, val, need, part)
 
     def after_add(self, req, admitted: bool) -> None:
         plan = req.phor_read
@@ -1262,9 +1504,12 @@ class PhorP:
             req.prefix_len = 0
             req.phor_read = None
             return
-        key, (sid, slot, gen, dpages), need = plan
+        key, (sid, slot, gen, dpages), need, part = plan
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
+        if part:
+            self._read_ce(req, key, sid, slot, gen, dpages, need)
+            return
         n = need // self.page
         fp = self.alloc.free_pages if self.fast else None
         fast = (fp is not None and self.mark_ev is not None and fp.dtype == torch.int64 and n <= len(fp)
@@ -1287,6 +1532,7 @@ class PhorP:
         peer = self.peers[sid]
         r = _Read()
         r.peer, r.slot, r.gen, r.L1, r.failed, r.fast, r.prev_end = sid, slot, gen, key.L1, False, fast, None
+        r.mode, r.nseg = "kernel", 0
         r.out = torch.empty(1, dtype=torch.int64, device=self.dev)
         r.host = torch.empty(1, dtype=torch.int64, pin_memory=True)
         r.t0, r.t1, r.ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), torch.cuda.Event()
@@ -1325,10 +1571,70 @@ class PhorP:
         if key.L1 % self.group:
             self.stats["read_mid_group"] += 1
 
+    def _read_ce(self, req, key, sid, slot, gen, dpages, need) -> None:
+        """ATR3: the read into partition pages, issued by the copy-engine helper. The page copies wait for nothing:
+        partition pages are host-known and free (a request returns them only after its forward and transfer are
+        done, and every write to them is on the helper's one stream). Only the item gather waits, for the request's
+        state slot id: the mark event when the slot was free at the mark, else this point of the schedule stream."""
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        n = need // self.page
+        runs = self.part.alloc(n)
+        rows = kv_storage_of(self.table, self.alloc).acquire([req])
+        assert rows is not None, "PHOR: no request row after the adder admitted the request"
+        row = int(req.kv.req_pool_idx)
+        req.kv.mamba_needs_clear = False  # the read fills the slot
+        req.phor_part = runs
+        pp = run_pages(runs)
+        pid = _h2d(pp, self.dev)
+        self.table.req_to_token[row, : key.L1] = (pid[:, None] * self.page + self.ar_page).reshape(-1)[
+            : key.L1].to(self.table.req_to_token.dtype)
+        req.kv.kv_allocated_len = key.L1
+        req.kv.kv_committed_len = key.L1
+        req.kv.cache_protected_len = need  # release returns [0, need) to the partition (on_release), not the allocator
+        ms = req.kv.mamba_pool_idx
+        fast = (self.fast and self.mark_ev is not None and ms.dtype == torch.int64 and _same(ms, self.mark_slots)
+                and self.slots._late_join_guard.marker is None)
+        peer = self.peers[sid]
+        p_src, i_src, islot = peer.tables(slot)
+        r = _Read()
+        r.peer, r.slot, r.gen, r.L1, r.failed, r.fast, r.prev_end = sid, slot, gen, key.L1, False, fast, None
+        r.mode, r.nseg = "ce", 0
+        r.out = torch.empty(1, dtype=torch.int64, device=self.dev)
+        r.host = torch.full((1,), -1, dtype=torch.int64, pin_memory=True)  # -1 until the read lands: recompute
+        r.t0, r.t1, r.ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), torch.cuda.Event()
+        if fast:
+            wait, mslot = self.mark_ev, ms.reshape(1)
+            self.stats["read_under_fwd"] += 1
+        else:
+            mslot = _state_slot(self.alloc, self.table, slice(row, row + 1))
+            wait = torch.cuda.Event()
+            wait.record()  # the row / slot writes above
+        out = r.out
+        j = CEJob()
+        j.wait, j.r = wait, r
+        j.dpages, j.ppages = dpages[:n], pp
+        j.src, j.dst, j.nbytes = peer.src_h(slot), peer.p_dst_h, peer.p_bytes_h
+        j.pages = lambda sp, dp: launch_pages(p_src, peer.p_dst, peer.p_words, sp, dp)
+        j.items = lambda: launch_items(i_src, peer.i_dst, peer.i_words, peer.i_kind, islot, 0, self.zero, -1, row,
+                                       mslot)
+        j.gen = lambda: kernels()["gen"][(1,)](peer.gen_tab, slot, out)
+        r.keep = (mslot,)
+        self.ce_wait = self.ce.submit(j)
+        req.phor_read = r
+        self.batch_reads.append(r)
+        self.stats["read"] += 1
+        self.stats["read_ce"] += 1
+        self.stats["read_tokens"] += key.L1
+        if slot >= peer.nslab:
+            self.stats["read_host"] += 1
+        if key.L1 % self.group:
+            self.stats["read_mid_group"] += 1
+
     def join(self, stream) -> None:
         """Forward stream waits on this batch's reads (no host sync), then snapshots the boundary states that
         equal a request's state before this forward (Lp == its extend start)."""
-        if self.events:
+        if self.batch_reads:
             # Done when everything queued before this forward on its stream is: the previous forward's end.
             end = torch.cuda.Event(enable_timing=True)
             end.record(stream)
@@ -1336,6 +1642,9 @@ class PhorP:
                 r.prev_end = end
         for ev in self.events:
             stream.wait_event(ev)
+        if self.ce_wait:  # copy-engine reads: their events may not be recorded yet; the flag orders them
+            self.ce.wait(stream, self.ce_wait)
+            self.ce_wait = 0
         self.events.clear()
         self.batch_reads.clear()
         if self.pre_copies:
@@ -1392,10 +1701,15 @@ class PhorP:
                                                                                              non_blocking=True)
 
     def on_release(self, req) -> None:
-        """release_kv_cache (transfer done or failed, abort, recompute): the boundary slot goes back."""
+        """release_kv_cache (transfer done or failed, abort, recompute): the boundary slot and the read partition
+        pages go back."""
+        if req.phor_part is not None:
+            self.part.release(req.phor_part)
+            req.phor_part = None
         slot, req.phor_tslot = req.phor_tslot, None
         req.phor_blen = 0
-        self.storage.free_state_slots(self.sub, slot)
+        if slot is not None:
+            self.storage.free_state_slots(self.sub, slot)
 
     def check(self, req) -> bool:
         """At result time (the forward waited on the read, so the event is done): True = read is valid."""
@@ -1403,7 +1717,9 @@ class PhorP:
         req.phor_read = None
         if not isinstance(r, _Read):
             return True
-        r.ev.synchronize()  # a no-op: the forward whose result this is waited on the read
+        if not r.ev.query():  # never expected: the forward whose result this is waited on the read
+            self.stats["read_unready"] += 1
+            r.ev.synchronize()
         self.n_reads += 1
         ok = int(r.host[0]) == r.gen
         if TEST_FAIL_EVERY and self.n_reads % TEST_FAIL_EVERY == 0:
@@ -1412,6 +1728,6 @@ class PhorP:
         # under = read time before the previous forward ended (> 0: the read ran under it; = ms: fully hidden)
         under = -1.0 if r.prev_end is None else max(0.0, min(ms, r.t0.elapsed_time(r.prev_end)))
         self.stats["read_ok" if ok else "read_fail"] += 1
-        logger.info("PHOR read rid=%s L1=%d slot=%d gen=%d/%d %.3f ms ok=%s under %.3f fast=%d", req.rid, r.L1,
-                    r.slot, r.gen, int(r.host[0]), ms, ok, under, r.fast)
+        logger.info("PHOR read rid=%s L1=%d slot=%d gen=%d/%d %.3f ms ok=%s under %.3f fast=%d mode=%s runs=%d",
+                    req.rid, r.L1, r.slot, r.gen, int(r.host[0]), ms, ok, under, r.fast, r.mode, r.nseg)
         return ok
