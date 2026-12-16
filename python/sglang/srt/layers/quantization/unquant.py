@@ -445,11 +445,11 @@ def _bf16_splitk_gemm_out(
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
-        peers = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
-        if peers is not None:
+        views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
+        if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
 
-            run_splitk_dense_pub(x_2d, weight.T, out, True, tactic, peers)
+            run_splitk_dense_pub(x_2d, weight.T, out, True, tactic, views[0], views[1], _tep_rank())
             return out
         _run_splitk_dense(
             x_2d,
@@ -465,23 +465,31 @@ def _bf16_splitk_gemm_out(
 _TEP_PUB_READY: set = set()
 
 
+def _tep_rank() -> int:
+    import torch.distributed as dist
+
+    return dist.get_rank()
+
+
 def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
-    """AR1 PUB1 (SGLANG_Q38_TEP_PUB, per call): the peer TP-sum slot views when this captured split-K GEMM is armed
-    to publish (tep_tp_sum.arm_publish); eager calls with the key on compile the publish variant."""
-    if bias is not None or key[1] != 2560 or key[0] > 16 or os.environ.get("SGLANG_Q38_TEP_PUB", "0") != "1":
+    """AR1 PUB1 / F (SGLANG_Q38_TEP_PUB 1 / 2, per call): (peer slot views, own slot views or None) when this
+    captured split-K GEMM is armed to publish (tep_tp_sum.arm_publish); eager calls with the key on compile it."""
+    mode = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
+    if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
         return None
+    rkey = key + (mode,)
     if not torch.cuda.is_current_stream_capturing():
-        if key not in _TEP_PUB_READY:
+        if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
 
-            compile_pub(x_2d, weight.T, out, True, tactic)
-            _TEP_PUB_READY.add(key)
+            compile_pub(x_2d, weight.T, out, True, tactic, mode == "2", _tep_rank())
+            _TEP_PUB_READY.add(rkey)
         return None
-    if key not in _TEP_PUB_READY:
+    if rkey not in _TEP_PUB_READY:
         return None
     from sglang.srt.distributed.device_communicators import tep_tp_sum
 
-    return tep_tp_sum.take_publish(out)
+    return tep_tp_sum.take_publish(out, mode == "2")
 
 
 def _bf16_splitk_gemm(

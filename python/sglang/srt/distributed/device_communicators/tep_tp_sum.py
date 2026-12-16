@@ -18,10 +18,16 @@ _PUB_LOGGED: set = set()
 _STATE = {"op": None, "calls": 0, "arm": None, "pending": None}
 
 
+def pub_mode() -> int:
+    """AR1 SGLANG_Q38_TEP_PUB (read per call: q38_ab key). 1 = PUB1 (SR): the split-K GEMM before a TP sum publishes
+    its output to the peers' slot and the TP sum runs reduce-only. 2 = F: that GEMM also reduces (the TP sum lands in
+    its output, no TP-sum launch). 0 = the served path."""
+    v = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
+    return 2 if v == "2" else (1 if v == "1" else 0)
+
+
 def pub_on() -> bool:
-    """AR1 PUB1 (SGLANG_Q38_TEP_PUB, read per call: q38_ab key): the split-K GEMM before a TP sum publishes its
-    output to the peers' slot and the TP sum runs reduce-only. Off = the served path."""
-    return os.environ.get("SGLANG_Q38_TEP_PUB", "0") == "1"
+    return pub_mode() != 0
 
 
 def arm_publish(group) -> bool:
@@ -36,9 +42,10 @@ def disarm() -> None:
     _STATE["arm"] = None
 
 
-def take_publish(out):
-    """The split-K GEMM runner: the three peer slot views to publish `out` into (the slot the next TP sum takes), or
-    None. A taken publish must be consumed by the next TP sum on the same tensor (all_reduce raises otherwise)."""
+def take_publish(out, fused: bool = False):
+    """The split-K GEMM runner: the three peer slot views to publish `out` into (the slot the next TP sum takes) and,
+    with `fused` (F), this rank's own slot views of the peers to reduce from (else None); or None. A taken publish
+    must be consumed by the next TP sum on the same tensor (all_reduce raises otherwise)."""
     group, _STATE["arm"] = _STATE["arm"], None
     if group is None or _STATE["pending"] is not None or not _eligible(group, out) or not out.is_contiguous():
         return None
@@ -47,11 +54,13 @@ def take_publish(out):
     if not tep_allreduce.TepTpSum.takes(out):
         return None
     slot = _STATE["calls"] % tep_allreduce.SLOTS
-    _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot)
-    if out.shape[0] not in _PUB_LOGGED:
-        _PUB_LOGGED.add(out.shape[0])
-        logging.getLogger(__name__).info("Q38_TEP_PUB_ENGAGED rank=%d rows=%d", group.rank_in_group, out.shape[0])
-    return _STATE["op"].pub_views(slot, out.shape[0])
+    _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot, bool(fused))
+    if (out.shape[0], bool(fused)) not in _PUB_LOGGED:
+        _PUB_LOGGED.add((out.shape[0], bool(fused)))
+        logging.getLogger(__name__).info("Q38_TEP_PUB_ENGAGED rank=%d rows=%d mode=%s", group.rank_in_group,
+                                         out.shape[0], "F" if fused else "SR")
+    op = _STATE["op"]
+    return op.pub_views(slot, out.shape[0]), (op.own_views(slot, out.shape[0]) if fused else None)
 
 
 def _eligible(group, x) -> bool:
@@ -96,5 +105,7 @@ def all_reduce(group, x):
     _STATE["calls"] += 1
     if pending is not None:
         assert pending[2] == slot, (pending, slot)
+        if pending[3]:  # F: the GEMM already wrote the sum into x
+            return x
         return _STATE["op"](x, slot, pub=True)
     return _STATE["op"](x, slot)

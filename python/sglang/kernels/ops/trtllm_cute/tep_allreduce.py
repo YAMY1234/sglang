@@ -796,6 +796,11 @@ class TepTpSum:
             if p != self.rank
         ]
 
+    def own_views(self, slot: int, rows: int) -> list:
+        """AR1 F: the three peers' `[rows, HIDDEN]` rows of slot `slot` in this rank's own buffer, in rank order."""
+        assert 0 <= slot < SLOTS and 1 <= rows <= TP_SUM_MAX_ROWS
+        return [self.buffer[slot, p, : rows * HIDDEN].view(rows, HIDDEN) for p in range(WORLD) if p != self.rank]
+
     @staticmethod
     def takes(x: torch.Tensor) -> bool:
         """Whether the plain launch takes `x` (host values every rank of the group shares)."""

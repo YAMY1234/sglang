@@ -1784,7 +1784,7 @@ class RowParallelLinear(LinearBase):
             )
         # AR1 PUB1: the GEMM publishes its output to the peers' TP-sum slot when the TP sum below takes it.
         pub_armed = False
-        if tp_size == 4 and not skip_all_reduce and os.environ.get("SGLANG_Q38_TEP_PUB", "0") == "1":
+        if tp_size == 4 and not skip_all_reduce and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2"):
             pub_group = self._q38_tep_pub_group(forward_batch)
             if pub_group is not None:
                 from sglang.srt.distributed.device_communicators import tep_tp_sum

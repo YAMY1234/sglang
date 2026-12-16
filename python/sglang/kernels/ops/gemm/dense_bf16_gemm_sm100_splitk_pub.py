@@ -7,6 +7,12 @@ follows runs reduce-only and the NVLink hop overlaps the kernel boundary.
 The kernel body and epilogue are the base file's (copied, not changed: the base class keeps the served code path),
 plus three peer tensors laid out as the output and, after the owner's output store, three more stores of the same
 bf16 values with -0.0 written as +0.0. Output bits are unchanged.
+
+AR1 F (`fuse`): the owner CTAs also finish the TP sum. After the publish, one epilogue thread per 16-byte vector of the
+tile (cta_n rows x cta_m / 8 vectors) reads its vector of the output back, polls the three peers' vectors in this
+rank's own slot, sums the four in fp32 in rank order (tep_allreduce._reduce_store_clean's arithmetic: bitwise the
+served TP sum), stores the sum over the output in place and writes the marker back. The TP-sum launch is gone.
+`fused_reduce` is the per-vector stage a fold epilogue (LLHC2) overrides, as `_TpSumFold` does on the TP sum.
 """
 
 from __future__ import annotations
@@ -18,8 +24,11 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Float32, Int32, Int64
 from cutlass.cute import experimental as cute_ext
+from cutlass.cutlass_dsl import dsl_user_op
+
+from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
 from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk as _base
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
@@ -36,8 +45,44 @@ from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
 )
 
 
+@dsl_user_op
+def _bar_epilog(*, loc=None, ip=None) -> None:
+    """Named barrier 15 over the 128 epilogue threads (warps 4-7): orders their output stores before the F reads."""
+    _tar._asm(None, [], "bar.sync 15, 128;", "", loc, ip)
+
+
 class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
-    """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors."""
+    """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
+    F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
+
+    def __init__(self, *, fuse: bool = False, rank: int = 0, **kw) -> None:
+        super().__init__(**kw)
+        self.fuse = bool(fuse)
+        self.rank = int(rank)
+        if self.fuse:
+            assert self.cta_m % 8 == 0 and self.cta_n * (self.cta_m // 8) <= self.epilog_threads
+
+    def fused_reduce(self, row, col, out_base, own):
+        """AR1 F, one thread's 8 columns of one row: own vector (read back from the output) + the three peers' from
+        this rank's slot (`own`: their row-0 addresses, rank order), fp32 rank-order sum, stored in place, marker back."""
+        off = (Int64(row) * Int64(_tar.HIDDEN) + Int64(col)) * Int64(2)
+        mine = [_tar._sanitize(w) for w in _tar._ld_v4(out_base + off)]
+        addrs = [own[i] + off for i in range(3)]
+        got = _tar._poll3_lanes(addrs[0], addrs[1], addrs[2])
+        words = {self.rank: mine}
+        for i, p in enumerate([p for p in range(_tar.WORLD) if p != self.rank]):
+            words[p] = [got[4 * i + j] for j in range(4)]
+        red = [Float32(0.0)] * 8
+        for r in range(_tar.WORLD):  # rank order 0..3, the served TP sum's fp32 order
+            for j in range(4):
+                v_lo, v_hi = _tar._unpack_bf16x2(words[r][j])
+                red[2 * j] = _tar._add(red[2 * j], v_lo)
+                red[2 * j + 1] = _tar._add(red[2 * j + 1], v_hi)
+        o = [_tar._pack_bf16x2(red[2 * j], red[2 * j + 1]) for j in range(4)]
+        _tar._st_v4(out_base + off, o[0], o[1], o[2], o[3])
+        m = Int32(_tar._SENTINEL_WORD)
+        for a in addrs:
+            _tar._st_v4_volatile(a, m, m, m, m)
 
     @cute.experimental.jit
     def __call__(
@@ -49,9 +94,12 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         p0: cute.Tensor,
         p1: cute.Tensor,
         p2: cute.Tensor,
+        l0: cute.Tensor,
+        l1: cute.Tensor,
+        l2: cute.Tensor,
         stream: _cuda.CUstream,
     ):
-        self.kernel(a, b, c, bias, p0, p1, p2).launch(
+        self.kernel(a, b, c, bias, p0, p1, p2, l0, l1, l2).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -74,6 +122,9 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         mP0: cute.Tensor,  # AR1 PUB1: the three peers' TP-sum slot rows of this rank, laid out as mC
         mP1: cute.Tensor,
         mP2: cute.Tensor,
+        mL0: cute.Tensor,  # AR1 F: the three peers' rows in this rank's own slot (rank order), laid out as mC
+        mL1: cute.Tensor,
+        mL2: cute.Tensor,
     ):
         """Allocate storage and dispatch the specialized warps."""
         stages = self.num_ab_stage
@@ -254,6 +305,13 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 cute.local_tile(mP0, c_tiler_mn, (bidx, n_idx, l_idx)),
                 cute.local_tile(mP1, c_tiler_mn, (bidx, n_idx, l_idx)),
                 cute.local_tile(mP2, c_tiler_mn, (bidx, n_idx, l_idx)),
+                bidx,
+                n_idx,
+                mC.iterator.toint(),
+                cute.size(mC, mode=[1]),
+                mL0.iterator.toint(),
+                mL1.iterator.toint(),
+                mL2.iterator.toint(),
             )
 
     @cute.experimental.jit
@@ -275,6 +333,13 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         gP0: cute.Tensor,
         gP1: cute.Tensor,
         gP2: cute.Tensor,
+        bidx: cutlass.Int32,
+        n_idx: cutlass.Int32,
+        out_base: cutlass.Int64,
+        rows: cutlass.Int32,
+        own0: cutlass.Int64,
+        own1: cutlass.Int64,
+        own2: cutlass.Int64,
     ):
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -409,6 +474,15 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP0, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP1, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP2, epi_tile)[None, None, 0, 0])
+            if cutlass.const_expr(self.fuse):
+                # AR1 F: every epilogue thread's output stores land before any thread reads its vector back.
+                _bar_epilog()
+                vecs_row = cutlass.const_expr(self.cta_m // 8)
+                if epi_tid < cutlass.const_expr(self.cta_n * (self.cta_m // 8)):
+                    row = n_idx * Int32(self.cta_n) + epi_tid // Int32(vecs_row)
+                    col = bidx * Int32(self.cta_m) + (epi_tid % Int32(vecs_row)) * Int32(8)
+                    if row < rows:
+                        self.fused_reduce(row, col, out_base, (own0, own1, own2))
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
@@ -422,12 +496,18 @@ def _bmm_no_bias_pub(
     p0: cute.Tensor,
     p1: cute.Tensor,
     p2: cute.Tensor,
+    l0: cute.Tensor,
+    l1: cute.Tensor,
+    l2: cute.Tensor,
     stream: _cuda.CUstream,
 ):
     c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
     p0 = cute.make_tensor(p0.iterator, cute.select(p0.layout, mode=[1, 2, 0]))
     p1 = cute.make_tensor(p1.iterator, cute.select(p1.layout, mode=[1, 2, 0]))
     p2 = cute.make_tensor(p2.iterator, cute.select(p2.layout, mode=[1, 2, 0]))
+    l0 = cute.make_tensor(l0.iterator, cute.select(l0.layout, mode=[1, 2, 0]))
+    l1 = cute.make_tensor(l1.iterator, cute.select(l1.layout, mode=[1, 2, 0]))
+    l2 = cute.make_tensor(l2.iterator, cute.select(l2.layout, mode=[1, 2, 0]))
     gemm_op(
         cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0])),
         cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0])),
@@ -436,6 +516,9 @@ def _bmm_no_bias_pub(
         p0,
         p1,
         p2,
+        l0,
+        l1,
+        l2,
         stream,
     )
 
@@ -448,16 +531,18 @@ def _get_compiled_pub(
     use_pdl: bool,
     leading_dims: tuple[int, int, int],
     early_trigger: bool = False,
+    fuse: bool = False,
+    rank: int = 0,
 ):
     import torch
 
     with torch.cuda.device(device_index):
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
-        ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(3)]
+        ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger
+                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
             ),
             a,
             b,
@@ -471,31 +556,35 @@ def _swap_c(t):
     return t.unsqueeze(0).transpose(-2, -1)
 
 
-def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic):
-    """Compile (outside graph capture) the publish variant for run_splitk_dense_pub's arguments."""
-    import torch
-
+def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
+    """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger()
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank)
     )
 
 
-def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers):
-    """run_splitk_dense (no bias) whose owner CTAs also store the output to `peers` (3 tensors shaped as `out`)."""
+def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=None, rank: int = 0):
+    """run_splitk_dense (no bias) whose owner CTAs also store the output to `peers` (3 tensors shaped as `out`).
+    With `own` (AR1 F: the peers' rows in this rank's slot, rank order) `out` receives the TP sum instead."""
     import torch
 
     _base.validate_tactic(tactic, *_base._validate_runtime_tensors(a, b, None, out))
-    assert len(peers) == 3 and all(
+    views = list(peers) + list(own if own is not None else ())
+    assert len(peers) == 3 and (own is None or len(own) == 3) and all(
         p.shape == out.shape and p.stride() == out.stride() and p.dtype == out.dtype and p.data_ptr() % 32 == 0
-        for p in peers
+        for p in views
     ), "PUB1: peer slot views must match the output layout"
+    if own is not None:
+        assert out.is_contiguous() and out.shape[1] == 2560 and out.data_ptr() % 16 == 0
     with torch.cuda.device(a.device):
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
-            a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger()
+            a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
+            int(rank) if own is not None else 0,
         )
-        pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in peers]
+        pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
+                                                                                 views + views)]
         compiled(
             *tensors[:3],
             *pts,
