@@ -1137,8 +1137,10 @@ class _RowtileAttentionKernel:
                             (rS[i + 2], rS[i + 3]), (scale_log2, scale_log2), (neg, neg)
                         )
                         for u in cutlass.range_constexpr(4):
-                            x = cute.math.exp2(e[u], fastmath=True)
-                            rS[i + u] = x if (word & (1 << ((i + u) % 32))) != 0 else Float32(0.0)
+                            # Mask before exp2 (ex2(-inf) = +0, so bitwise-equal): the select no
+                            # longer waits on the MUFU result.
+                            ev = e[u] if (word & (1 << ((i + u) % 32))) != 0 else -Float32.inf
+                            rS[i + u] = cute.math.exp2(ev, fastmath=True)
                         acc0 = cute.arch.add_packed_f32x2(acc0, (rS[i], rS[i + 1]))
                         acc1 = cute.arch.add_packed_f32x2(acc1, (rS[i + 2], rS[i + 3]))
                     row_sum = row_sum * factor + ((acc0[0] + acc0[1]) + (acc1[0] + acc1[1]))
