@@ -393,6 +393,7 @@ def test_requeue_holds_a_failed_load_row_until_the_caller_gives_it_back(fresh):
             holds_kv=row is not None,
             holds_mamba=False,
             cache_protected_len=0,
+            owned_kv_start=0,
             kv_allocated_len=256 if row is not None else 0,
         )
 

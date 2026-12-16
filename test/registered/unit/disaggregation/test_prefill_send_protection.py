@@ -590,6 +590,7 @@ class TestPrefillSendProtection(CustomTestCase):
             self.assertTrue(enabled(state_types=()))
             self.assertFalse(enabled(windows=2))
             self.assertFalse(enabled(state_types=(StateType.SWA, StateType.MAMBA)))
+            self.assertFalse(enabled(state_types=(StateType.DSA,)))
             disagg.disaggregation_decode_allocation_policy = "early"
             self.assertFalse(enabled())
 

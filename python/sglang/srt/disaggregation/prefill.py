@@ -192,16 +192,17 @@ def _hit_prefix_release_enabled(
         get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
         and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         and not _uses_write_through_cache(tree_cache)
-        # Token page ids address every KV buffer but a window's, which keeps
-        # its own pages and is sent whole.
-        and set(kv_manager.kv_args.state_types) <= {StateType.DSA, StateType.SWA}
+        # Decode lands full-attention pages only; a window keeps its own pages
+        # and is sent whole (hit_prefix_landing_enabled).
+        and set(kv_manager.kv_args.state_types) <= {StateType.SWA}
         and len(tree_cache.window_sub_pools()) <= 1
     )
     if not eligible:
         logger.warning(
             "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on prefill: it needs the "
-            "prefill_complete policy, no staging buffer, no write-through cache "
-            "and at most one window"
+            "prefill_complete policy, no staging buffer, no write-through cache, "
+            "no layer group other than full attention and SWA windows, and at "
+            "most one window"
         )
     return eligible
 
