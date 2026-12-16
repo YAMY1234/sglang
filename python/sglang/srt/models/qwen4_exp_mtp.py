@@ -33,10 +33,12 @@ assert not (_L44_ELFOLD and __import__("os").environ.get("SGLANG_Q38_HEAD_GEMM_F
 _HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42: see hyperconnection.py
 _l42_zero_gate = None
 # SGLANG_Q38_DRAFT_ENTRY_CAT (default 0): the input fusion as entry_prep + one GEMM on [W_e | W_h] (MOED2 2b);
-# 1 = cuBLAS, mm = mid_rows MidMm up to 256 GEMM rows (cuBLAS above). Q2: one bf16 rounding instead of three.
+# 1 = cuBLAS, mm = mid_rows MidMm KS 8 up to 96 GEMM rows (cuBLAS above; moed2-ecat1: MidMm -8.3 / -6.7 us vs stock
+# at 64 / 96 rows, cuBLAS better from 192). Q2: one bf16 rounding instead of three.
 _ENTRY_CAT = os.environ.get("SGLANG_Q38_DRAFT_ENTRY_CAT", "0")
 assert _ENTRY_CAT == "0" or not (_L44_ELFOLD or _HEAD_GEMM_FOLD), "SGLANG_Q38_DRAFT_ENTRY_CAT replaces the folded add"
-_ENTRY_KS = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_KS", "0"))  # MidMm K split; 0 = default_plan
+_ENTRY_KS = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_KS", "8"))  # MidMm K split; 0 = default_plan
+_ENTRY_MM_MAX = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_MM_MAX_ROWS", "96"))
 
 
 _ENTRY_LOGGED = set()
@@ -154,7 +156,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             self.hc_count,
         )
         m = a.shape[0]
-        mm = _ENTRY_CAT == "mm" and 0 < m <= 256
+        mm = _ENTRY_CAT == "mm" and 0 < m <= min(_ENTRY_MM_MAX, 256)
         if mm:
             from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import Plan, default_plan, mid_mm_raw, mma_rows
 
