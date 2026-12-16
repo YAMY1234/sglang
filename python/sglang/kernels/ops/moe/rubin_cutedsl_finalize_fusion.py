@@ -112,6 +112,24 @@ def blk_reduce_bf16(dst_gemm, src_smem, size, loc=None, ip=None):
 
 
 @dsl_user_op
+def lsu_red_bf16x8(dst_gemm, src_smem, loc=None, ip=None):
+    """8 BF16 (16 B) from shared memory added into global memory through the LSU (not the bulk unit)."""
+    llvm.inline_asm(
+        None,
+        [
+            dst_gemm.iterator.llvm_ptr,
+            src_smem.iterator.llvm_ptr,
+        ],
+        "{\n\t.reg .b32 q<4>;\n\tld.shared.v4.b32 {q0, q1, q2, q3}, [$1];\n\t"
+        "red.global.v4.bf16x2.add.noftz [$0], {q0, q1, q2, q3};\n\t}",
+        "l,l",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def blk_reduce_fp32(dst_gemm, src_smem, size, loc=None, ip=None):
     """Block reduce for FP32 using cp.reduce.async.bulk."""
     llvm.inline_asm(
@@ -191,6 +209,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         early_idx: bool = False,
         c_stages: int = 1,
         store_warp: int = 0,
+        lsu_red_rows: int = 0,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -228,6 +247,12 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # PKERN5: the fused BF16 reduce takes the same row-local / early-index / 2-stage / store-warp path (the
         # reduce replaces the row copy; per-row values unchanged).
         assert c_stages in (1, 2) and (c_stages == 1 or row_local_sync)
+        # lsu_red_rows (PMOE1, fused BF16 reduce on the row-local / early-index path, no store warps): rows with
+        # r % 8 < lsu_red_rows are added by their warp through the LSU (16 B per lane from the C row), the rest by the
+        # bulk unit, so the two paths run at once. Same per-row adds; the order of a token's top-k adds may change.
+        self.lsu_red_rows = int(lsu_red_rows)
+        assert 0 <= self.lsu_red_rows <= 8
+        assert not self.lsu_red_rows or (use_fused_finalize and row_local_sync and early_idx and not store_warp)
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
@@ -1763,11 +1788,19 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                     cutlass.Int32(self.copy_size),
                                 )
                             elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
-                                blk_reduce_bf16(
-                                    scatter_out_offset,
-                                    sC[sC_row, None, cst],
-                                    cutlass.Int32(self.copy_size),
-                                )
+                                if cutlass.const_expr(self.lsu_red_rows > 0):
+                                    if epi_tidx % 8 >= self.lsu_red_rows:
+                                        blk_reduce_bf16(
+                                            scatter_out_offset,
+                                            sC[sC_row, None, cst],
+                                            cutlass.Int32(self.copy_size),
+                                        )
+                                else:
+                                    blk_reduce_bf16(
+                                        scatter_out_offset,
+                                        sC[sC_row, None, cst],
+                                        cutlass.Int32(self.copy_size),
+                                    )
                             elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
                                 blk_reduce_fp32(
                                     scatter_out_offset,
@@ -1780,6 +1813,23 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                     sC[sC_row, None, 0],
                                     cutlass.Int32(self.copy_size),
                                 )
+                    if cutlass.const_expr(self.lsu_red_rows > 0):
+                        # The warp's LSU rows (early_idx: one row per thread, pre_e = its expanded index or -1).
+                        assert self.cta_tile_shape_mnk[1] % 256 == 0
+                        cute.arch.sync_warp()
+                        lane = epi_tidx % 32
+                        coord_n = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
+                        for j in cutlass.range_constexpr(32):
+                            if cutlass.const_expr(j % 8 < self.lsu_red_rows):
+                                e_j = cute.arch.shuffle_sync(pre_e, j)
+                                if e_j >= 0:
+                                    for q in cutlass.range_constexpr(self.cta_tile_shape_mnk[1] // 256):
+                                        col = q * 256 + lane * 8
+                                        lsu_red_bf16x8(
+                                            cute.domain_offset((e_j // self.topK, coord_n + col, 0), c),
+                                            cute.domain_offset((col,), sC[epi_tidx - lane + j, None, cst]),
+                                        )
+                        cute.arch.sync_warp()
                     # The next tile reuses sC. Finish the async reductions' reads
                     # before any epilogue thread overwrites its shared rows.
                     cute.arch.cp_async_bulk_commit_group()

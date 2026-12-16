@@ -380,6 +380,7 @@ def fc2(
     early_idx: bool = False,
     c_stages: int = 1,
     store_warp: int = 0,
+    lsu_red_rows: int = 0,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -423,7 +424,7 @@ def fc2(
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages,
-           store_warp)
+           store_warp, lsu_red_rows)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -447,6 +448,7 @@ def fc2(
             early_idx=early_idx,
             c_stages=c_stages,
             store_warp=store_warp,
+            lsu_red_rows=lsu_red_rows,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -544,9 +546,13 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
             # SGLANG_Q38_MOE_PREFILL_BF16_SW (default off, read per call; PKERN5): the BF16 reduce takes the unfused
             # store's row-local / early-index / 2-stage path (same FC2_NB/EIDX/C2 keys); 1 = with the FC2_SW store
             # warps, 2 = without (faster for the reduce: 326.8 vs 337.5 us/call at 32K, pk5b microbench).
-            **(dict(row_local_sync=nb, early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
+            **(dict(row_local_sync=nb, early_idx=(eidx := os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1"),
                     c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
-                    store_warp=_fc2_store_warps(nb) if bsw == "1" else 0)
+                    store_warp=_fc2_store_warps(nb) if bsw == "1" else 0,
+                    # SGLANG_Q38_MOE_PREFILL_FC2_LSU (default 0, read per call; PMOE1, BF16_SW=2 + FC2_NB + FC2_EIDX
+                    # only): rows r % 8 < this value reduce through the LSU while the rest take the bulk unit.
+                    lsu_red_rows=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0")) if bsw == "2" and nb
+                    and eidx else 0)
                if (bsw := os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_SW", "0")) in ("1", "2") else {}),
             **tactic,
         )
