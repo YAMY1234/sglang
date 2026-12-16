@@ -37,6 +37,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_pending_ring_slots,
     build_rope_position_matrix,
     compressed_decode_view,
+    pending_ring_rows,
 )
 from sglang.srt.layers.attention.qsa.mtp_lookup import DeferredMtpSparseIndices
 from sglang.srt.layers.attention.qsa.sparse_attn import (
@@ -528,13 +529,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
+        ring = pending_ring_rows(self.compress_ratio)
+        pool_ring = getattr(self.token_to_kv_pool, "qsa_pending_ring_rows", ring)
+        if pool_ring != ring:
+            raise RuntimeError(
+                f"QSA pending ring: pool holds {pool_ring} rows per request, metadata uses {ring}"
+            )
+        if (
+            draft_tokens > self.compress_ratio
+            and draft_tokens + self.compress_ratio - 1 > ring
+        ):
+            # The pending-group ring keys state by position % ring; a verify window of T
+            # rows needs ring >= T + ratio - 1 or its later rows overwrite a completing group.
             raise NotImplementedError(
-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                "Qwen QSA requires speculative_num_draft_tokens + compress ratio - 1 "
+                f"<= the pending index-key ring ({ring} rows, ratio "
+                f"{self.compress_ratio}); got {draft_tokens} draft tokens"
             )
 
     @staticmethod
