@@ -32,6 +32,13 @@ _HC_AR_COMBINE_NORM = os.environ.get("SGLANG_HC_AR_COMBINE_NORM", "0") == "1"
 # Bench aid: log every fused write-back built (each graph capture runs Python once).
 _HC_AR_VERBOSE = os.environ.get("SGLANG_HC_AR_COMBINE_NORM_VERBOSE", "0") == "1"
 _HC_AR_LOGGED: set = set()
+# SGLANG_LLHC1_ISLAND=1 (TP1 decode, 1-8 rows): a write-back feeding next_mix's hc_mix read runs as one launch
+# (CNG + HC down + HC up + gated mean, kernels/ops/elementwise/llhc1_island.py); next_mix.mix() takes the stash.
+_LLHC1_ISLAND = os.environ.get("SGLANG_LLHC1_ISLAND", "0") == "1"
+# q38_ab may turn the island on in a later arm: its state (zeroed launch counters) is built on an eager call
+# whenever the island can be on, never under capture.
+_LLHC1_ISLAND_MAYBE = _LLHC1_ISLAND or "SGLANG_LLHC1_ISLAND" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
+_LLHC1_ISLAND_LOGGED: set = set()
 _HC_MACRO = envs.SGLANG_HC_MACRO.get()
 _HC_MACRO_MIN_ROWS = max(1, envs.SGLANG_HC_MACRO_MIN_ROWS.get())
 _HC_MACRO_MAX_ROWS = 32
@@ -775,6 +782,63 @@ class GatedResidual(HyperConnectionBase):
         )
         return combined, normalized, None
 
+    def _llhc1_island(self, block_output, residuals, next_norm, next_inject_weight, next_mix):
+        """hc_combine_norm_gate + next_mix's hc_mix as one launch: (combined, normalized, partials) with next_mix's
+        mixed input stashed in next_mix._premixed (same combined / normalized / partials bits; the mix is the same
+        GEMMs in another fp32 order). None, with nothing launched, anywhere else."""
+        hyper_input, _, partials = residuals
+        rows = block_output.shape[0]
+        if _LLHC1_ISLAND_MAYBE and not torch.cuda.is_current_stream_capturing():
+            from sglang.kernels.ops.elementwise import llhc1_island
+
+            llhc1_island.get(block_output.device)
+        if not (
+            _LLHC1_ISLAND
+            and next_mix is not None
+            and next_norm is not None
+            and next_norm is next_mix.hc_norm
+            and next_inject_weight is not None
+            and next_inject_weight is next_mix.block_inject_weight.weight
+            and 1 <= rows <= 8
+            and self._macro_rows(rows)
+            and getattr(next_mix, "_jit_mix_ok", False)
+            and rows <= next_mix._splitk_mix_max_rows
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and next_mix.config.hc_lowrank == 320
+            and next_norm.group_size == self.hidden_size
+            and partials is not None
+            and partials.dtype == torch.float32
+            and tuple(partials.shape) == (rows, 8, 4)
+            and partials.is_contiguous()
+            and block_output.dtype == torch.bfloat16
+            and tuple(block_output.shape) == (rows, 2560)
+            and block_output.is_contiguous()
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and next_norm.weight.dtype == torch.bfloat16
+            and next_inject_weight.dtype == torch.bfloat16
+            and next_inject_weight.is_contiguous()
+            and next_mix.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and next_mix.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            return None
+        from sglang.kernels.ops.elementwise import llhc1_island
+
+        island = llhc1_island.get(block_output.device)
+        if island is None:
+            return None
+        combined, normalized, next_partials, mixed = island(
+            block_output, hyper_input, partials, next_norm.weight, next_norm.variance_epsilon, next_inject_weight,
+            next_mix.input_mix_weight_down.weight, next_mix.input_mix_weight_up.weight,
+        )
+        next_mix._premixed = (normalized, mixed)
+        if rows not in _LLHC1_ISLAND_LOGGED:
+            _LLHC1_ISLAND_LOGGED.add(rows)
+            logger.info("LLHC1_ISLAND_ENGAGED rows=%d", rows)
+        return combined, normalized, next_partials
+
     def _macro_rows(self, rows: int) -> bool:
         """Whether the fused boundary serves this many rows; elsewhere the gate
         partials, if any, come from the stock side stream."""
@@ -1375,6 +1439,9 @@ class GatedResidual(HyperConnectionBase):
                 # recomputed from the normalized streams is the same.
                 partials = None
                 residuals = (hyper_input, hyper_input_normed, None)
+            island = self._llhc1_island(block_output, residuals, next_norm, next_inject_weight, next_mix)
+            if island is not None:
+                return island
             if (
                 partials is not None
                 and self._macro_rows(block_output.shape[0])
@@ -1448,6 +1515,9 @@ class GatedResidual(HyperConnectionBase):
             The next normalization and partials are None where not prepared.
             """
             hyper_input, _, partials = residuals
+            island = self._llhc1_island(block_output, residuals, next_norm, next_inject_weight, next_mix)
+            if island is not None:
+                return island
             if (
                 partials is not None
                 and self._macro_rows(block_output.shape[0])
