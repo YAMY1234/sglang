@@ -22,6 +22,9 @@ Two more first-use compiles sit in the target-verify graph capture (decode / agg
   GIL-bound lowering). One child process per kernel, with no GPU visible and the parent's arch and cache dir, compiles it
   into this boot's TileLang disk cache; the main path's first call then loads it from there. Same source, target and
   pass configs as the main path, so the same cache key; nothing persists beyond the boot's own cache dir.
+SGLANG_JIT_PREBUILD_CAPTURE=1: tvm-ffi modules that prefill-graph capture builds on first use (Q38 fused routing, its
+K39 split, HC combine gate / norm-gate, Q38 prefill routing), on daemon threads from load_model start. load_jit holds a
+file lock per build dir, so a main-path call that comes first waits for the build and loads it.
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ DIGEST = os.environ.get("SGLANG_BOOT_WEIGHT_DIGEST", "0") == "1"
 FI_MOE = os.environ.get("SGLANG_JIT_PREBUILD_FI_MOE", "0")  # "1" build early, "report" log only
 FMHA = os.environ.get("SGLANG_JIT_PREBUILD_FMHA", "0") == "1"
 TILELANG = os.environ.get("SGLANG_JIT_PREBUILD_TILELANG", "0") == "1"
+CAPTURE = os.environ.get("SGLANG_JIT_PREBUILD_CAPTURE", "0") == "1"
 
 _futures: Dict[Hashable, Future] = {}
 _long: Dict[str, Future] = {}
@@ -197,6 +201,33 @@ def _fi_fmha_build(device_index: int) -> float:
     return time.perf_counter() - _t0
 
 
+def _capture_jobs(model_config) -> Dict[str, Callable[[], object]]:
+    """Module builders prefill-graph capture calls first (b3j-j sampler: ~38 s of main-thread ninja builds)."""
+    jobs: Dict[str, Callable[[], object]] = {}
+    if os.environ.get("SGLANG_ENABLE_Q38_FUSED_ROUTING", "0") == "1":
+        from sglang.kernels.ops.moe import q38_fused_routing as fr
+
+        def routing():
+            fr.available()  # base kernel, and the wide one (probed) when SGLANG_Q38_ROUTING_WIDE_MIN_ROWS is set
+            fr._jit_module_k39(False)
+            if fr._WIDE_MIN_ROWS and int(fr._jit_module_wide().cluster_ctas()) == 16:
+                fr._jit_module_k39(True)
+
+        jobs["q38_fused_routing"] = routing
+    if getattr(model_config.hf_text_config, "hc_count", None):
+        from sglang.kernels.ops.elementwise import hc_combine_decode as hcd
+
+        jobs["hc_combine_decode"] = hcd._jit_module
+        jobs["hc_combine_decode_norm_gate"] = hcd._jit_norm_gate_module
+    from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill, nvfp4_cute_prefill_trtllm
+
+    if nvfp4_cute_prefill.ENABLED or nvfp4_cute_prefill_trtllm.ENABLED:  # their routing (CuTe prefill MoE)
+        from sglang.kernels.ops.moe import q38_prefill_routing
+
+        jobs["q38_prefill_routing"] = q38_prefill_routing._jit_module
+    return jobs
+
+
 def _tl_variants(model_config, server_args, device_index: int) -> list:
     """kwargs of the TileLang QSA verify scorer kernels the target-verify capture compiles on first use: the grouped v7
     kernel of mqa.tilelang_qsa_mqa_decode, one per CTA level reached by 1..16 requests (the gates mirror qsa_indexer's
@@ -350,7 +381,7 @@ def _run(fn: Callable[[], object], device_index: int) -> float:
 def start(model_config, server_args, device_index: int) -> None:
     """Start the builds (target model only, once per process)."""
     global _t0
-    if not (ENABLED or FMHA or TILELANG or FI_MOE in ("1", "report")) or _t0:
+    if not (ENABLED or FMHA or TILELANG or CAPTURE or FI_MOE in ("1", "report")) or _t0:
         return
     _t0 = time.perf_counter()
     if _fi_moe_wanted():
@@ -364,6 +395,11 @@ def start(model_config, server_args, device_index: int) -> None:
             _tl_start(model_config, server_args, device_index)
         except Exception as e:  # the main path compiles on first use as before
             logger.warning("JIT_PREBUILD_TILELANG: not started (%s)", e)
+    if CAPTURE:
+        cap = _capture_jobs(model_config)
+        for key, fn in cap.items():
+            _long[key] = _daemon(_run, fn, device_index)
+        logger.info("JIT_PREBUILD_CAPTURE: building %s in the background", ", ".join(cap) or "nothing")
     jobs = _jobs(model_config, server_args) if ENABLED else {}
     if not jobs:
         return
