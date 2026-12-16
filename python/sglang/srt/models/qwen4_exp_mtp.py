@@ -316,3 +316,22 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]
+
+# DRAFT1 F6: one LamportSteps region per MTP forward (one advance per workspace per draft pass instead of one per
+# launch); read per call, so q38_ab can toggle it (each arm captures its own graphs; the net slot move is the same).
+_MTP_REGION = os.environ.get("SGLANG_Q38_MTP_LAMPORT_REGION", "0") == "1"
+if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":
+    from sglang.srt.layers.q38_dp import lamport as _dp_lamport
+
+    if _dp_lamport._STEPS is not None:
+        _mtp_forward = Qwen4ExpForCausalLMMTP.forward
+
+        def _mtp_region_forward(self, *a, **k):
+            if not _MTP_REGION:
+                return _mtp_forward(self, *a, **k)
+            with _dp_lamport._STEPS.region():
+                out = _mtp_forward(self, *a, **k)
+                _dp_lamport.flush()
+                return out
+
+        Qwen4ExpForCausalLMMTP.forward = _mtp_region_forward

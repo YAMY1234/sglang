@@ -140,6 +140,8 @@ KEYS = {
     "SGLANG_Q38_DP_PACK_PX": [(_MR, "PX", _b()), ("sglang.srt.layers.q38_dp.pack_gather", "PX", _b())],
     # DPSYNC1 P2 (5a2d2d8a77a): rs_inject fin hoists the first peer's e2p / weight loads above the PDL wait behind D3
     "SGLANG_Q38_DP_RS_FIN_HOIST": [("sglang.srt.layers.q38_dp.lamport_rs_inject", "_HOIST", _b())],
+    # DRAFT1 F6: the MTP forward runs in one LamportSteps region per call (qwen4_exp_mtp reads it per call)
+    "SGLANG_Q38_MTP_LAMPORT_REGION": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_REGION", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
