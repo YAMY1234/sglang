@@ -1880,6 +1880,9 @@ _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD"
 _l42_qsa_seen = set()
 _L42_RSD = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"  # arm D: MoE finalize folded into the fused RS
 _L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_DP_PACKED_GATHER", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
+# MOED4 F7: the FP8 draft MoE stages its finalize (+ alt-stream gated shared partial) into the fused RS like the target;
+# needs SGLANG_Q38_DRAFT_FP8_DFIN=1 at boot (deferred-capable FP8 experts); read per call (q38_ab toggles it).
+_DRAFT_DFIN = os.environ.get("SGLANG_Q38_DRAFT_FP8_DFIN", "0") == "1"
 if _L47_PACK:
     from sglang.srt.layers.q38_dp import packed_moe as _packed_moe
 
@@ -2386,6 +2389,7 @@ class Qwen4ExpLayerExtensionMixin:
                     and not ffn_exit.defer_moe_finalize
                     and _dp_lamport.fin_rows_ok(hidden_states.shape[0], forward_batch)
                     and self.mlp.supports_deferred_finalize
+                    and (_DRAFT_DFIN or self.mlp.experts.w13_weight.dtype != torch.float8_e4m3fn)
                 )
                 if l47 is not None:
                     hidden_states = _packed_moe.moe(self.mlp, hidden_states, l47)

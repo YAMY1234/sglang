@@ -122,6 +122,8 @@ KEYS = {
     "SGLANG_Q38_LOGIT_TOPK_V2": [("sglang.kernels.ops.sampling.logits_topk", "_V2", _b())],
     "SGLANG_Q38_DRAFT_ENTRY_CAT": [("sglang.srt.models.qwen4_exp_mtp", "_ENTRY_CAT", lambda v: "0" if v is None else v)],
     "SGLANG_Q38_DRAFT_KV_DEFER": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_DRAFT_KV_DEFER", _b())],
+    # F7 (MOED4): the FP8 draft MoE stages its finalize into the fused RS; qwen4_exp reads _DRAFT_DFIN per call
+    "SGLANG_Q38_DRAFT_FP8_DFIN": [("sglang.srt.models.qwen4_exp", "_DRAFT_DFIN", _b())],
     "SGLANG_GDN_UCACHE_HPC1_MAX_WAVES": [(_GU, "_HPC1_MAX_WAVES", lambda v: float("1.0" if v is None else v))],
     "SGLANG_GDN_UCACHE_HPC1_MIN_BATCH": [(_GU, "_HPC1_MIN_BATCH", lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_MID_ROWS_OUT_80_STAGES": [],  # _OUT table: _o80() below (pdrun/o80 mid_rows/__init__.py)
@@ -141,7 +143,8 @@ KEYS = {
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
-            "SGLANG_Q38_DP_PACK_PX": "the PX pack is built only when on at boot (with SGLANG_Q38_DP_PACK_PDL=1)"}
+            "SGLANG_Q38_DP_PACK_PX": "the PX pack is built only when on at boot (with SGLANG_Q38_DP_PACK_PDL=1)",
+            "SGLANG_Q38_DRAFT_FP8_DFIN": "the draft's FP8 experts are made deferred-capable at load only when on"}
 
 _cur = 0
 _round = 0

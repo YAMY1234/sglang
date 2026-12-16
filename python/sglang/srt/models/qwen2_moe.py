@@ -473,6 +473,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             inplace=not _needs_hidden_after_experts,
             enable_qwen35_fp8_deferred_finalize=(
                 config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion()
+                # MOED4 F7: the Qwen3.8 MTP draft's FP8 experts may also hand their finalize to the fused RS
+                or os.environ.get("SGLANG_Q38_DRAFT_FP8_DFIN", "0") == "1"
             ),
         )
         self.topk.bind_runner_backend(
