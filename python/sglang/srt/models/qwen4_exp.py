@@ -1096,7 +1096,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         idx = torch.arange(seq_len, device=tensor.device, dtype=torch.long)
         eos_mask = tensor == self.eos_token_id
         eos_pos = torch.where(eos_mask, idx, -1)
-        prev_eos_inclusive = torch.cummax(eos_pos, dim=1).values
+        if seq_len <= 8 and os.environ.get("SGLANG_Q38_PLE_SMALL_CUMMAX", "0") == "1":
+            # PKERN6: the n-gram window is 3 wide; torch's innermost-dim scan takes ~180 us for [32K, 3] longs.
+            cols = [eos_pos[:, 0]]
+            for j in range(1, seq_len):
+                cols.append(torch.maximum(cols[-1], eos_pos[:, j]))
+            prev_eos_inclusive = torch.stack(cols, dim=1)
+        else:
+            prev_eos_inclusive = torch.cummax(eos_pos, dim=1).values
         prev_eos = torch.cat(
             [eos_pos.new_full((batch_size, 1), -1), prev_eos_inclusive[:, :-1]],
             dim=1,
@@ -1374,6 +1381,21 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.reduce(self.gather(input_ids))
+
+
+def _ple_scale(embedding: nn.Module):
+    """SGLANG_Q38_PLE_SCALE_SCALAR=1 (PKERN6, read per call): the PLE weight scale as a Python float, cached once
+    outside capture. A bf16 tensor times that float is torch's vectorized kernel with the same FP32 product and one
+    BF16 rounding (bitwise); times the [1] device tensor it is the broadcast elementwise_kernel (221 us per 32K rows)."""
+    if os.environ.get("SGLANG_Q38_PLE_SCALE_SCALAR", "0") != "1":
+        return embedding.weight_scale
+    value = getattr(embedding, "_q38_scale_float", None)
+    if value is None:
+        ws = embedding.weight_scale
+        if torch.cuda.is_current_stream_capturing() or ws.numel() != 1 or ws.dtype != torch.bfloat16:
+            return embedding.weight_scale
+        value = embedding._q38_scale_float = float(embedding.weight_scale.float().item())
+    return value
 
 
 class Qwen4ExpPLELayer(nn.Module):
@@ -1777,7 +1799,7 @@ class Qwen4ExpPLELayer(nn.Module):
         embeddings, semantic_tokens, physical_tokens = self._prefetch_state
         torch.cuda.current_stream().wait_stream(self._prefetch_stream)
         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
-        embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
+        embeddings = embeddings * _ple_scale(self.ple_embedding.ngram_embedding)
         embeddings = self.ple_embedding._finish_embedding_lookup(
             embeddings,
             semantic_tokens,
