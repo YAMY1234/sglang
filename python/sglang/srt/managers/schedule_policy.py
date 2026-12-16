@@ -1530,10 +1530,12 @@ class PrefillAdder:
                 return tile_stop
 
             # Reserve after the tile gate so rejected requests consume no scratch.
-            if not self._kv_shard_reserve_scratch(prefix_len=0, extend_len=trunc_len):
+            if not self._kv_shard_reserve_scratch(
+                prefix_len=req.prefix_len, extend_len=trunc_len
+            ):
                 return AddReqResult.OTHER
 
-            assert req.prefix_len == 0
+            # prefix_len > 0 only for a PHOR prefix read (the tree cache is off here)
             req.extend_end = req.prefix_len + trunc_len
             self.can_run_list.append(req)
             self.new_chunked_req = req

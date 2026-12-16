@@ -288,6 +288,11 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    # PHOR3 (disaggregation/phor.py): D's fabric handles, sent to each prefill at
+    # registration; the prefills that got them; P's inbox of D messages.
+    _phor_fab_msg: Optional[List[bytes]] = None
+    _phor_peers: Optional[dict] = None
+    _phor_inbox = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -2816,6 +2821,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 operation="_register_kv_args",
             ):
                 return False
+        if self.kv_mgr._phor_fab_msg is not None:
+            for bootstrap_info in self.bootstrap_infos:
+                if not self._send_bootstrap_message(
+                    bootstrap_info=bootstrap_info,
+                    message=self.kv_mgr._phor_fab_msg,
+                    operation="_register_kv_args",
+                ):
+                    return False
+                key = (bootstrap_info["rank_ip"], bootstrap_info["rank_port"])
+                self.kv_mgr._phor_peers[key] = bootstrap_info
         return True
 
     def _send_bootstrap_message(
