@@ -94,6 +94,11 @@ E4M3_MAX = 448.0
 #: Floor of a row's maximum: an all-zero row quantizes to zeros at this scale.
 AMAX_FLOOR = 1e-12
 _SMEM_CAP = 232448 - 1024
+#: Diagnosis only (DENSE3): SGLANG_Q38_MIDMM_NOFILL=1 at import completes each ring stage's transaction
+#: count without TMA (MMAs read stale shared memory), so a launch times the MMA issue alone. Hangs as of DENSE3.
+NOFILL = os.environ.get("SGLANG_Q38_MIDMM_NOFILL", "0") == "1"
+# nmw 2 end-of-CTA drain of the stage-release commits: "tma" (producer waits both last tiles), "mma" (each MMA warp waits its own last), "both", "none".
+NMW2_DRAIN = os.environ.get("SGLANG_Q38_MIDMM_NMW2_DRAIN", "both")
 
 
 # ------------------------------------------------------------------------------------------
@@ -351,6 +356,19 @@ def _mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
         T.i32(),
         [cutlass.Int32(addr), cutlass.Int32(nbytes)],
         "{ mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], $2; mov.u32 $0, 0; }",
+        "=r,r,r",
+        loc,
+        ip,
+        True,
+    )
+
+
+@dsl_user_op
+def _mbar_complete_tx(addr, nbytes, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [cutlass.Int32(addr), cutlass.Int32(nbytes)],
+        "{ mbarrier.complete_tx.shared::cta.b64 [$1], $2; mov.u32 $0, 0; }",
         "=r,r,r",
         loc,
         ip,
@@ -751,7 +769,12 @@ class Plan:
     cluster barrier, the owner reads them in rank order: the mailbox's sum order, same bits)
     instead of the DSMEM mailbox. `cta2` 1 (KS = 1, plain bf16): a CTA pair (cluster 2) runs one
     M = 256 MMA (cta_group::2), each CTA loading its 128 weight rows and half of the activation
-    rows, so the activation L2->SM bytes halve; same k order, same accumulator bits."""
+    rows, so the activation L2->SM bytes halve; same k order, same accumulator bits. `nmw` 2: two
+    MMA-issuing warps take alternate ring stages into their own accumulator and the epilogue adds
+    them (acc0 + acc1: a k-order change, not bitwise to `nmw` 1). `trows` < 128 (DENSE3 E2, KS = 1): a CTA takes
+    `trows` weight rows (N / trows CTAs, one wave at 80 for N 16480 or 64 for N 13312); the weight is viewed as
+    [N / trows][trows][K] for TMA, so the 128-row box's rows past `trows` are out of bounds (zero-filled, not read)
+    and the MMA, ring and k order are unchanged: bitwise to the 128-row plan."""
 
     ks: int = 1
     kpb: int = 4
@@ -760,6 +783,8 @@ class Plan:
     epi: int = 16
     red: int = 0
     cta2: int = 0
+    nmw: int = 1
+    trows: int = 128
 
 
 def mma_rows(m: int) -> int:
@@ -829,9 +854,21 @@ class _MidMm:
         self.mma_warp_id = 8
         self.tma_warp_id = 9
         self.threads = 32 * 10
+        # nmw 2 (DENSE3 E1): MMA warps 8 and 9, TMA warp 10. One thread issues a tcgen05 MMA every ~40 ns
+        # whatever N; two issuing warps cut MMA-only time 1.7-1.8x (dense/DENSE2.md 3.1).
+        self.nmw = plan.nmw
+        assert self.nmw in (1, 2)
+        if self.nmw == 2:
+            assert not self.cta2, "nmw 2: one-CTA MMA"
+            self.tma_warp_id = 10
+            self.threads = 32 * 11
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2
-        self.n_tiles = -(-n // BM)
+        self.trows = plan.trows
+        if self.trows != BM:
+            assert 16 <= self.trows < BM and self.trows % 8 == 0 and n % self.trows == 0, (n, self.trows)
+            assert plan.ks == 1 and not self.cta2 and conv is None and not inj and not rtile, "trows: plain KS 1"
+        self.n_tiles = -(-n // self.trows)
         # The tile staged for the stores, `[mpad][BM]` bf16 (KS = 1, over the drained ring).
         self.stage_bytes = mpad * BM * 2 if plan.ks == 1 else 0
         # The split-K mailbox (KS > 1): the most units a rank owns, KS slots of 512 bytes each;
@@ -847,6 +884,8 @@ class _MidMm:
         self.alias_mbox = mbox > (64 << 10)
         self.mbox_bytes = 0 if self.alias_mbox else mbox
         self.mbox_need = mbox
+        # the cluster barriers of those paths are not run by a second MMA warp
+        assert self.nmw == 1 or not (self.alias_mbox or self.l2red), "nmw 2: DSMEM mailbox or KS 1 only"
 
     def _setup(self):
         k_major = utils.LayoutEnum.ROW_MAJOR.mma_major_mode()
@@ -877,7 +916,7 @@ class _MidMm:
             tiled_mma, self.mma_tiler, self.io_dtype, self.stages
         )
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
-        acc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
+        acc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.nmw))
         self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(acc_fake, arch="sm_100")
         return tiled_mma
 
@@ -923,7 +962,11 @@ class _MidMm:
         stream: cuda.CUstream,
     ):
         k = self.k
-        a = cute.make_tensor(w_ptr, cute.make_layout((self.n, k, 1), stride=(k, 1, 0)))
+        if const_expr(self.trows != BM):
+            # [tile][trows][K]: the box's rows past `trows` fall outside mode 0 (TMA zero fill, no read)
+            a = cute.make_tensor(w_ptr, cute.make_layout((self.trows, k, self.n_tiles), stride=(k, 1, self.trows * k)))
+        else:
+            a = cute.make_tensor(w_ptr, cute.make_layout((self.n, k, 1), stride=(k, 1, 0)))
         b = cute.make_tensor(x_ptr, cute.make_layout((m, k, 1), stride=(k, 1, 0)))
         tiled_mma = self._setup()
         a_op = utils.sm100.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
@@ -1048,7 +1091,7 @@ class _MidMm:
             nt = bidy * 2 + bidx
         ks: cutlass.Constexpr = self.ks
         mpad: cutlass.Constexpr = self.mpad
-        n0 = nt * BM
+        n0 = nt * self.trows
         rt = 0
         if const_expr(self.rtile):
             # Row tile `bidz`: activation rows [bidz * mpad, + mpad); every row-indexed address below is
@@ -1069,18 +1112,20 @@ class _MidMm:
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
-        ab_producer, ab_consumer = PipelineTmaUmma.create(
+        ab_pipe = PipelineTmaUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=self.stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
             tx_count=self.num_tma_load_bytes,
             cta_layout_vmnk=cluster_layout_vmnk,
-        ).make_participants()
+        )
+        ab_producer, ab_consumer = ab_pipe.make_participants()
+        # nmw 2: the accumulator is complete when both MMA warps' commits have arrived.
         acc_pipeline = PipelineUmmaAsync.create(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=1,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.nmw),
             consumer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, len(self.epilogue_warp_id) * (2 if self.cta2 else 1)
             ),
@@ -1088,7 +1133,7 @@ class _MidMm:
         )
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
-            num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
+            num_threads=32 * (self.nmw + len(self.epilogue_warp_id)),
         )
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -1183,14 +1228,17 @@ class _MidMm:
         tCrA = tiled_mma.make_fragment_A(sA)
         tCrB = tiled_mma.make_fragment_B(sB)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
-        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
+        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.nmw))
 
         pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk if self.cta2 else self.cluster_shape_mn)
         if const_expr(ks > 1):
             cute.arch.cluster_wait()
 
         if warp_idx == self.tma_warp_id:
-            tAgA_slice = tAgA[(None, bidy if const_expr(self.cta2) else nt, None, 0)]
+            if const_expr(self.trows != BM):
+                tAgA_slice = tAgA[(None, 0, None, nt)]
+            else:
+                tAgA_slice = tAgA[(None, bidy if const_expr(self.cta2) else nt, None, 0)]
             tBgB_slice = tBgB[(None, rt, None, 0)]
             ab_producer.reset()
             # The weight does not depend on the previous kernel: the ring's stages of it
@@ -1198,12 +1246,15 @@ class _MidMm:
             pre = []
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = ab_producer.acquire_and_advance()
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_slice[(None, k0 + kk)],
-                    tAsA[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
+                if const_expr(NOFILL):
+                    _mbar_complete_tx(handle.barrier.toint(), self.num_tma_load_bytes)
+                else:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_slice[(None, k0 + kk)],
+                        tAsA[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
                 pre.append(handle)
             l2a: cutlass.Constexpr = min(self.plan.l2, self.k_tiles - self.n_pre)
             if const_expr(l2a > 0):
@@ -1215,34 +1266,84 @@ class _MidMm:
                 cute.arch.griddepcontrol_wait()
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = pre[kk]
-                cute.copy(
-                    tma_atom_b,
-                    tBgB_slice[(None, k0 + kk)],
-                    tBsB[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
+                if const_expr(not NOFILL):
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_slice[(None, k0 + kk)],
+                        tBsB[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
             for k_tile in cutlass.range(self.n_pre, self.k_tiles, 1, unroll=1):
                 handle = ab_producer.acquire_and_advance()
-                if const_expr(l2a > 0):
-                    if k_tile + l2a < self.k_tiles:
-                        cute.prefetch(tma_atom_a, tAgA_slice[(None, k0 + k_tile + l2a)])
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_slice[(None, k0 + k_tile)],
-                    tAsA[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
-                cute.copy(
-                    tma_atom_b,
-                    tBgB_slice[(None, k0 + k_tile)],
-                    tBsB[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
+                if const_expr(NOFILL):
+                    _mbar_complete_tx(handle.barrier.toint(), self.num_tma_load_bytes)
+                else:
+                    if const_expr(l2a > 0):
+                        if k_tile + l2a < self.k_tiles:
+                            cute.prefetch(tma_atom_a, tAgA_slice[(None, k0 + k_tile + l2a)])
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_slice[(None, k0 + k_tile)],
+                        tAsA[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_slice[(None, k0 + k_tile)],
+                        tBsB[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
             ab_producer.tail()
+            if const_expr(self.nmw == 2 and self.k_tiles >= 2 and NMW2_DRAIN in ("tma", "both")):
+                # tail() waits only the last tile's release; the other MMA warp released tile k_tiles - 2.
+                kq: cutlass.Constexpr = self.k_tiles - 2
+                ab_pipe.sync_object_empty.wait(kq % self.stages, (kq // self.stages) & 1)
             if const_expr(ks > 1 and (self.alias_mbox or self.l2red)):
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
-        if warp_idx == self.mma_warp_id:
+        if const_expr(self.nmw == 2):
+            # Warp 8 + c takes ring stages c, c + 2, ... into accumulator c.
+            for c in cutlass.range_constexpr(2):
+                if warp_idx == self.mma_warp_id + c:
+                    tmem.wait_for_alloc()
+                    tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+                    tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+                    tCtAcc = tCtAcc_base[(None, None, None, c)]
+                    acc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
+                    ab_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
+                    if const_expr(c == 1):
+                        ab_state.advance()
+                    acc_pipeline.producer_acquire(acc_producer_state)
+                    num_kblocks = cute.size(tCrA, mode=[2])
+                    for i in cutlass.range(0, (self.k_tiles - c + 1) // 2, 1, unroll=1):
+                        # With an odd ring the slot's previous tile is the other warp's: wait for its release
+                        # first, or the full-barrier parity wait can pass on that tile's (older) phase.
+                        ab_pipe.sync_object_empty.wait(ab_state.index, ab_state.phase ^ 1)
+                        ab_pipe.consumer_wait(ab_state)
+                        for kb in cutlass.range_constexpr(num_kblocks):
+                            if const_expr(kb == 0):
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, i != 0)
+                            else:
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                            cute.gemm(
+                                tiled_mma,
+                                tCtAcc,
+                                tCrA[(None, None, kb, ab_state.index)],
+                                tCrB[(None, None, kb, ab_state.index)],
+                                tCtAcc,
+                            )
+                        ab_pipe.consumer_release(ab_state)
+                        ab_state.advance()
+                        ab_state.advance()
+                    acc_pipeline.producer_commit(acc_producer_state)
+                    acc_producer_state.advance()
+                    if const_expr(NMW2_DRAIN in ("mma", "both")):
+                        # this warp's last stage release has landed before it leaves
+                        kq: cutlass.Constexpr = c + 2 * ((self.k_tiles - c + 1) // 2 - 1)
+                        ab_pipe.sync_object_empty.wait(kq % self.stages, (kq // self.stages) & 1)
+                    acc_pipeline.producer_tail(acc_producer_state)
+        mma1 = self.mma_warp_id if self.nmw == 1 else -1  # nmw 2: the loop above
+        if warp_idx == mma1:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             if mma_v == 0:
@@ -1362,6 +1463,10 @@ class _MidMm:
             tTR_tAcc_base = thr_copy_t2r.partition_S(tAcc_epi)
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, 0)]
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+            tTR_tAcc1 = tTR_tAcc
+            if const_expr(self.nmw == 2):
+                tTR_tAcc1 = tTR_tAcc_base[(None, None, None, None, None, 1)]
+                tTR_tAcc1 = cute.group_modes(tTR_tAcc1, 3, cute.rank(tTR_tAcc1))
             # This thread's accumulator row (a weight row) and first column (an activation
             # row): the 32dp32b load gives a thread one row's `epi_cols` consecutive columns.
             tCcC = thr_mma.partition_C(cute.make_identity_tensor((2 * BM if self.cta2 else BM, mpad)))
@@ -1378,6 +1483,7 @@ class _MidMm:
                 r_loc = tidx % BM
                 c_loc = tidx * 0
             tTR_rAcc = cute.make_rmem_tensor(frag_c.shape, self.acc_dtype)
+            tTR_rAcc1 = cute.make_rmem_tensor(frag_c.shape, self.acc_dtype)
             nfrag: cutlass.Constexpr = self.epi_cols
             n = n0 + r_loc
             sw = cutlass.Float32(1.0)
@@ -1408,6 +1514,9 @@ class _MidMm:
                 c0 = sub * self.epi_cols + c_loc
                 if (c0 < m) & (half == sub % 2):
                     cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
+                    if const_expr(self.nmw == 2):
+                        cute.copy(tiled_copy_t2r, tTR_tAcc1[(None, None, None, sub)], tTR_rAcc1)
+                        tTR_rAcc.store(tTR_rAcc.load() + tTR_rAcc1.load())
                     for q in cutlass.range_constexpr(nfrag // 4):
                         if const_expr(ks == 1):
                             if const_expr(self.fp8):
@@ -1555,6 +1664,8 @@ class _MidMm:
                 g = f - c * g8
                 n2 = n0 + 8 * g
                 keep_ = n2 < self.n
+                if const_expr(self.trows != BM):
+                    keep_ = keep_ & (8 * g < self.trows)
                 if const_expr(self.conv is not None):
                     # a conv tile stored its conv output and raw rows above.
                     keep_ = keep_ & (n0 >= self.conv[0])
