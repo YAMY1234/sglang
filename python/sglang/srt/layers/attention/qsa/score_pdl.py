@@ -72,7 +72,16 @@ SGL_DEVICE void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;" ::: 
 SGL_DEVICE uint32_t swz(int row, int chunk) { return static_cast<uint32_t>(row * 256 + ((chunk ^ (row & 7)) << 4)); }
 
 template <bool kUsePDL>
-__global__ __launch_bounds__(kThreads) void score_pdl_kernel(const Params __grid_constant__ p) {
+__global__ __launch_bounds__(kThreads) void score_pdl_kernel(const Params __grid_constant__ p0) {
+  // One request group of 4 rows per blockIdx.y (B2 verify: 2 groups); the kernel below sees only its group's rows.
+  Params p = p0;
+  const int g4 = static_cast<int>(blockIdx.y) * 4;
+  p.q += static_cast<int64_t>(g4) * 8 * kDim;
+  p.table += static_cast<int64_t>(g4) * p0.max_pages;
+  p.lengths += g4;
+  p.logits += static_cast<int64_t>(g4) * p0.capacity;
+  p.request = p0.request64 ? static_cast<const void*>(static_cast<const int64_t*>(p0.request) + g4)
+                           : static_cast<const void*>(static_cast<const int32_t*>(p0.request) + g4);
   __shared__ alignas(128) uint8_t s_k[kTokens * 256];
   __shared__ alignas(128) uint8_t s_q[16 * 256];
   const int tx = threadIdx.x;
@@ -286,12 +295,14 @@ struct QsaScorePdlKernel {
     auto C = SymbolicSize{"capacity"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({4, 8, 128}).with_dtype<bf16_t>().with_device(device).verify(q);
+    auto R = SymbolicSize{"rows"};
+    TensorMatcher({R, 8, 128}).with_dtype<bf16_t>().with_device(device).verify(q);
     TensorMatcher({P, 16, 1, 128}).with_dtype<bf16_t>().with_device(device).verify(k);
-    TensorMatcher({4, MP}).with_dtype<int32_t>().with_device(device).verify(table);
-    TensorMatcher({4}).with_dtype<int32_t>().with_device(device).verify(lengths);
-    TensorMatcher({4}).with_dtype<int32_t, int64_t>().with_device(device).verify(request);
-    TensorMatcher({4, C}).with_dtype<fp32_t>().with_device(device).verify(logits);
+    TensorMatcher({R, MP}).with_dtype<int32_t>().with_device(device).verify(table);
+    TensorMatcher({R}).with_dtype<int32_t>().with_device(device).verify(lengths);
+    TensorMatcher({R}).with_dtype<int32_t, int64_t>().with_device(device).verify(request);
+    TensorMatcher({R, C}).with_dtype<fp32_t>().with_device(device).verify(logits);
+    RuntimeCheck(R.unwrap() % 4 == 0 && R.unwrap() >= 4 && R.unwrap() <= 64, "score_pdl: rows must be 4 x groups");
     const auto params = qsa_score_pdl_detail::Params{
         .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
         .k = static_cast<const __nv_bfloat16*>(k.data_ptr()),
@@ -307,7 +318,8 @@ struct QsaScorePdlKernel {
         .long_min = static_cast<int32_t>(long_min),
         .scale = static_cast<float>(scale),
     };
-    LaunchKernel(1024u, qsa_score_pdl_detail::kThreads, device.unwrap(), 0).enable_pdl(kUsePDL)(kernel, params);
+    const dim3 grid(1024u, static_cast<uint32_t>(R.unwrap() / 4));
+    LaunchKernel(grid, qsa_score_pdl_detail::kThreads, device.unwrap(), 0).enable_pdl(kUsePDL)(kernel, params);
   }
 };
 
@@ -347,7 +359,7 @@ def score_pdl(q, k_cache, page_table, lengths, max_model_len, req_pool_indices, 
               margin=64, out=None, long_min=8192):
     """Drop-in for ``score_mk`` (rows 4); PDL launch. Adds no kernel when the index tensors are already int32."""
     assert min_scored_len == 512 and req_pool_indices.dtype in (torch.int32, torch.int64)
-    logits = out if out is not None else torch.empty((4, max_model_len), dtype=torch.float32, device=q.device)
+    logits = out if out is not None else torch.empty((q.shape[0], max_model_len), dtype=torch.float32, device=q.device)
     _module(is_arch_support_pdl()).score_pdl(
         q.contiguous(), k_cache.contiguous(), page_table.to(torch.int32).contiguous(),
         lengths.to(torch.int32).contiguous(), req_pool_indices.contiguous(), logits,
