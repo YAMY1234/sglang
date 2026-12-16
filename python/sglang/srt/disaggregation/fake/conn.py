@@ -58,6 +58,12 @@ class FakeKVSender(BaseKVSender):
         self.inited = False
         self.waiting_since: Optional[float] = None
 
+    @property
+    def supports_host_tensor_indices(self) -> bool:
+        # Take the real senders' early-send path (pinned D2H + event, no host sync)
+        # whenever the paired manager is a real one (FAKE_BOOTSTRAP_HOST requests).
+        return hasattr(self.kv_mgr, "enable_all_cp_ranks_for_transfer")
+
     def poll(self) -> KVPoll:
         if self.conclude_state is not None:
             return self.conclude_state
@@ -129,6 +135,7 @@ class FakeKVSender(BaseKVSender):
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
+        indices_event: Optional[object] = None,
     ):
         self.has_sent = True
         logger.debug(
