@@ -2139,6 +2139,8 @@ class Scheduler(
         # Clearing matters: a phase that skips the publish then falls back to coarse.
         if not self._war_barrier_enabled:
             return
+        if self.phor_p is not None:  # the next pick's prefix reads wait for this point, not for this forward
+            self.phor_p.mark()
         runner = self.model_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
