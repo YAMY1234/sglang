@@ -96,6 +96,8 @@ KEYS = {
     "SGLANG_Q38_MID_ROWS_OUT_KS8": [],  # _OUT table: _ks8() below
     "SGLANG_Q38_SHARED_EXPERT_FIRST": [("sglang.srt.models.qwen2_moe", "_SHARED_EXPERT_FIRST", _b()),
                                        ("sglang.srt.layers.q38_dp.packed_moe", "SHARED_FIRST", _b())],
+    # SF' (MOED2 F4a / PXa): fork the shared expert after the router GEMM; read per call, needs SHARED_FIRST on
+    "SGLANG_Q38_SHARED_EXPERT_AFTER_ROUTER": [("sglang.srt.layers.q38_dp.packed_moe", "SHARED_AFTER_ROUTER", _b())],
     "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": [("sglang.srt.layers.q38_dp.head_shard_peer", "_DIE_LOCAL", _b())],
     # L49 fold (HC3 L49R): the call sites test their module-level _HC_FOLD handle
     "SGLANG_Q38_HC_OUT_PROJ_FOLD": [("sglang.srt.models.qwen4_exp", "_HC_FOLD", _fold),
