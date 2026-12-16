@@ -528,6 +528,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             draft_tokens > self.compress_ratio
             and draft_tokens + self.compress_ratio - 1 > ring
+            and not os.environ.get("SGLANG_QSA_RING_GROUPS_FORCE")
         ):
             # The pending-group ring keys state by position % ring; a verify window of T
             # rows needs ring >= T + ratio - 1 or its later rows overwrite a completing group.
