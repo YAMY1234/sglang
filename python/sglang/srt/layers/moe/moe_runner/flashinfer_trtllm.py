@@ -2288,18 +2288,41 @@ def _l44_check_thread(dev):
                 wm = _L44_STATE["chk_wmax"].item()
                 l2 = _L44_STATE["chk_l2"].tolist()
                 nf = _L44_STATE["chk_nf"].tolist()
+                fb = _L44_STATE["chk_first"].tolist()
             logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
                         "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g out_rel_l2=%.3g nonfinite_rows mine_only=%d "
-                        "ref_only=%d both=%d (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm,
-                        (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0, nf[0], nf[1], nf[2])
+                        "ref_only=%d both=%d ref_nf_valid_slot=%d ref_nf_masked_slot=%d first_bad call=%d rows=%d "
+                        "capturing=%d (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm,
+                        (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0, nf[0], nf[1], nf[2], nf[3], nf[4], fb[1], fb[2], fb[3])
 
     threading.Thread(target=loop, daemon=True, name="l44-check").start()
 
 
-def _l44_chk_out(a, b):
-    """Finalized rows: non-finite rows by side (mine only / ref only / both); max abs and rel L2 over rows finite on both."""
+def _l44_fin(g, w, e, rows, ref=False):
+    """Finalize as the served path does: a masked slot (e = -1) adds 0 (multiplying its gathered row by 0 turns NaN into NaN).
+    ref=True also returns rows whose valid slots gather a non-finite row, and rows only the old 0-multiply form made non-finite."""
+    e = e.reshape(rows, 10).long()
+    v = (e >= 0).unsqueeze(-1)
+    x = g[e.clamp(min=0)].float()
+    w = w.float().reshape(rows, 10).unsqueeze(-1)
+    out = torch.where(v, x * w, 0.0).sum(1)
+    if not ref:
+        return out
+    valid = (~x.isfinite().all(dim=-1) & v.squeeze(-1)).any(dim=1)
+    masked = ~(x * (w * v)).sum(1).isfinite().all(dim=1) & out.isfinite().all(dim=1)
+    return out, valid, masked
+
+
+def _l44_chk_out(a, b, rv, rm, rows):
+    """Finalized rows: non-finite rows by side (mine only / ref only / both), ref valid-slot / masked-slot non-finite rows and
+    the first call with either (call, rows, capturing; device-side so graph replays keep it); max abs and rel L2 over rows
+    finite on both."""
     fa, fb = a.isfinite().all(dim=1), b.isfinite().all(dim=1)
-    _L44_STATE["chk_nf"] += torch.stack([(~fa & fb).sum(), (fa & ~fb).sum(), (~fa & ~fb).sum()])
+    _L44_STATE["chk_nf"] += torch.stack([(~fa & fb).sum(), (fa & ~fb).sum(), (~fa & ~fb).sum(), rv.sum(), rm.sum()])
+    f = _L44_STATE["chk_first"]
+    cur = torch.stack([torch.ones_like(f[0]), _L44_STATE["chk"][0], torch.full_like(f[0], rows),
+                       torch.full_like(f[0], int(torch.cuda.is_current_stream_capturing()))])
+    f.copy_(torch.where((f[0] == 0) & (rv | rm).any(), cur, f))
     d = torch.where((fa & fb).unsqueeze(1), a - b, 0.0)
     torch.maximum(_L44_STATE["chk_max"], d.abs().max(), out=_L44_STATE["chk_max"])
     _L44_STATE["chk_l2"] += torch.stack([d.double().square().sum(), torch.where(fb.unsqueeze(1), b, 0.0).double().square().sum()])
@@ -2312,7 +2335,8 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=logits.device)
-        _L44_STATE["chk_nf"] = torch.zeros(3, dtype=torch.int64, device=logits.device)
+        _L44_STATE["chk_nf"] = torch.zeros(5, dtype=torch.int64, device=logits.device)
+        _L44_STATE["chk_first"] = torch.zeros(4, dtype=torch.int64, device=logits.device)
         _l44_check_thread(logits.device)
     cnt = _L44_STATE["chk"]
     _L44_PIN.append([tile, config])
@@ -2328,12 +2352,8 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
     w_bad = wd.gt(0).any(dim=1)
     torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
 
-    def fin(g, w, e):
-        e = e.view(rows, 10).long()
-        return (g[e.clamp(min=0)].float() * (w.float() * (e >= 0)).unsqueeze(-1)).sum(1)
-
-    a = fin(gemm2, tw, e2p)
-    b = fin(ref[0] if isinstance(ref[0], torch.Tensor) else torch.from_dlpack(ref[0]), ref[1], ref[2])
+    a = _l44_fin(gemm2, tw, e2p, rows)
+    b, rv, rm = _l44_fin(ref[0] if isinstance(ref[0], torch.Tensor) else torch.from_dlpack(ref[0]), ref[1], ref[2], rows, ref=True)
     out_bad = (a != b).any(dim=1)
     act_f = torch.zeros(512, dtype=torch.int32, device=logits.device).index_add_(
         0, fid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
@@ -2341,7 +2361,7 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         0, rid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
     cnt += torch.stack([torch.ones((), dtype=torch.int64, device=logits.device), torch.full((), rows, dtype=torch.int64, device=logits.device),
                         ids_bad.sum(), w_bad.sum(), out_bad.sum(), (act_f != act_r).long()])
-    _l44_chk_out(a, b)
+    _l44_chk_out(a, b, rv, rm, rows)
 
 
 def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
@@ -2353,7 +2373,8 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=tw.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=tw.device)
         _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=tw.device)
-        _L44_STATE["chk_nf"] = torch.zeros(3, dtype=torch.int64, device=tw.device)
+        _L44_STATE["chk_nf"] = torch.zeros(5, dtype=torch.int64, device=tw.device)
+        _L44_STATE["chk_first"] = torch.zeros(4, dtype=torch.int64, device=tw.device)
         _l44_check_thread(tw.device)
     _L44_PIN.append([tile, config])
     try:
@@ -2364,14 +2385,11 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
     rw = tw if ref[1] is None else as_t(ref[1])
     wd = (tw.float().sort(dim=1).values - rw.float().view(rows, -1).sort(dim=1).values).abs()
 
-    def fin(g, w, e):
-        e = as_t(e).view(rows, 10).long()
-        return (as_t(g)[e.clamp(min=0)].float() * (as_t(w).float().view(rows, 10) * (e >= 0)).unsqueeze(-1)).sum(1)
-
-    a, b = fin(gemm2, tw, e2p), fin(ref[0], rw, ref[2])
+    a = _l44_fin(as_t(gemm2), tw, as_t(e2p), rows)
+    b, rv, rm = _l44_fin(as_t(ref[0]), rw, as_t(ref[2]), rows, ref=True)
     one = torch.ones((), dtype=torch.int64, device=tw.device)
     _L44_STATE["chk"] += torch.stack([one, one * rows, one * 0, wd.gt(0).any(dim=1).sum(), (a != b).any(dim=1).sum(), one * 0])
-    _l44_chk_out(a, b)
+    _l44_chk_out(a, b, rv, rm, rows)
     torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
 
 
