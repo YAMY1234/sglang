@@ -672,8 +672,9 @@ class PhorP:
         req.phor_failed = False
         if self.inbox:
             self.drain()
-        # ignore_eos: the adder path audited for a mapped prefix with the tree cache off (AgentX is ignore_eos)
-        if req.kv.holds_kv or req.prefix_len or req.phor_noread or not self.by_slot or not req.sampling_params.ignore_eos:
+        # Every request whose prompt extends an entry reads, whatever its sampling params; both adder paths
+        # (add_one_req and its ignore_eos branch) budget only the suffix past req.prefix_len.
+        if req.kv.holds_kv or req.prefix_len or req.phor_noread or not self.by_slot:
             return
         hit = self.index.probe(tokens_np(req.origin_input_ids), accept=lambda v: v[0] in self.peers)
         if hit is None or hit[0].L1 < MIN_PREFIX:
