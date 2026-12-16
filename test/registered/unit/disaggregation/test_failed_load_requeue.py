@@ -63,7 +63,10 @@ def method(path, cls, name, **namespace):
 
 
 @pytest.mark.parametrize("eager", [False, True])
-def test_eager_send_field_runs_the_existing_pipeline_guard(monkeypatch, eager):
+@pytest.mark.parametrize("unified, dcp", [(False, None), (True, None), (False, 64)])
+def test_pipeline_sends_on_transfer_info_unless_unified_memory_or_dcp(
+    monkeypatch, eager, unified, dcp
+):
     monkeypatch.setenv("SGLANG_DISAGG_PP_EAGER_SEND", str(int(eager)))
     envs = runpy.run_path(str(ROOT / "environ.py"))["envs"]
     can_send = method(
@@ -72,14 +75,14 @@ def test_eager_send_field_runs_the_existing_pipeline_guard(monkeypatch, eager):
         "_can_send_kv_on_transfer_info",
         envs=envs,
         get_parallel=lambda: SimpleNamespace(pp_size=4),
-        get_memory=lambda: SimpleNamespace(enable_unified_memory=False),
+        get_memory=lambda: SimpleNamespace(enable_unified_memory=unified),
     )
     sched = SimpleNamespace(
         disagg_prefill_bootstrap_queue=SimpleNamespace(
-            kv_manager=SimpleNamespace(_dcp_pack_max_tokens=None)
+            kv_manager=SimpleNamespace(_dcp_pack_max_tokens=dcp)
         )
     )
-    assert can_send(sched) is eager
+    assert can_send(sched) is (not unified and dcp is None)
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
