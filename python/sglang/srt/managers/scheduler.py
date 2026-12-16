@@ -2777,7 +2777,9 @@ class Scheduler(
             get_chunked_req=lambda: self.chunked_req,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             get_external_held_tokens=(
-                self.phor_d.held_tokens if self.phor_d is not None else (lambda: 0)
+                self.phor_d.held_tokens
+                if self.phor_d is not None
+                else (self.phor_p.held_tokens if self.phor_p is not None else (lambda: 0))
             ),
         )
 
