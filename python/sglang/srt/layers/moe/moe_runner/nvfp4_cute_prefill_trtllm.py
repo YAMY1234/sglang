@@ -305,6 +305,8 @@ def fc2(
     fused_finalize: bool = False,
     row_local_sync: bool = False,
     tile256_meta: bool = False,
+    early_idx: bool = False,
+    c_stages: int = 1,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -347,7 +349,7 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -368,6 +370,8 @@ def fc2(
             b_rows_shuffled_blk32=True,
             row_local_sync=row_local_sync,
             tile256_meta=tile256_meta,
+            early_idx=early_idx,
+            c_stages=c_stages,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -405,7 +409,13 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
     # 2 = the same with GEMM2 2-CTA too (pair it with SGLANG_Q38_MOE_PREFILL_FC2_NB=1: without it GEMM2 is slower).
     # Each output row is the same products in the same order as the 128-row path, so the rows are bit-identical.
     t256 = os.environ.get("SGLANG_Q38_MOE_PREFILL_T256", "0")
+    # Below SGLANG_Q38_MOE_PREFILL_T256_MIN tokens (default 16384) the 256-row units cost more padding than they
+    # save (8K: +9 µs per layer), so the call keeps the 128-row path.
+    if m < int(os.environ.get("SGLANG_Q38_MOE_PREFILL_T256_MIN", "16384")):
+        t256 = "0"
     fc1_tactic = dict(T256_TACTIC, acc2=True) if t256 in ("1", "2") else tactic
+    # SGLANG_Q38_MOE_PREFILL_FC2_NB (default off), read per call so the same-server A/B rig can flip it
+    nb = os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NB", "0") == "1"
 
     # Before the first kernel of the call: a lazily built index or buffer must precede the non-PDL GEMM2.
     identity = ncp._identity_index(m * top_k, router_logits.device)
@@ -450,9 +460,13 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         permuted_idx_to_expanded_idx=permuted_to_expanded,
         token_final_scales=scales_f32,
         out=expanded,
-        # SGLANG_Q38_MOE_PREFILL_FC2_NB (default off), read per call so the same-server A/B rig can flip it
-        row_local_sync=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NB", "0") == "1",
+        row_local_sync=nb,
         tile256_meta=t256 == "1",
+        # SGLANG_Q38_MOE_PREFILL_FC2_EIDX (default off, read per call): expanded-row index loaded before the
+        # accumulator wait instead of after the smem fill (same values and copies).
+        early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
+        # SGLANG_Q38_MOE_PREFILL_FC2_C2 (default off, read per call; needs FC2_NB=1): two C staging buffers.
+        c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
         **(T256_TACTIC if t256 == "2" else tactic),
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)
