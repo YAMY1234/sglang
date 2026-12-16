@@ -130,7 +130,8 @@ def _red_max_shared(saddr, v, *, loc=None, ip=None):
 #: QSAB probe (bench only; module globals read at compile time and part of the compile key, so the served path
 #: compiles the same code with all three at 0). _TAB_MODE 1: every CTA writes its first pass's local tile count and
 #: resolved tables to `_TAB_ADDR + bidx * _TAB_STRIDE` int32 words; 2: it loads them from there in place of the
-#: union + resolve (a precomputed union). _STAMP_ADDR: 16 int64 phase stamps a CTA (0 = off).
+#: union + resolve (a precomputed union); 3 (QSAV3 producer probe): mode 1's store, then no tiles, no epilogue
+#: and no merge launch. _STAMP_ADDR: 16 int64 phase stamps a CTA (0 = off).
 _TAB_MODE = 0
 _TAB_ADDR = 0
 _TAB_STRIDE = 4096
@@ -1571,8 +1572,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                             pos_base,
                             len_base,
                         )
-                        if const_expr(self.tab_mode == 1):
+                        if const_expr(self.tab_mode == 1 or self.tab_mode == 3):
                             self._tab_store(tidx, bidx, s_tab, n_loc)
+                        if const_expr(self.tab_mode == 3):
+                            # QSAV3 producer probe: tables only; the roles see no tiles
+                            n_loc = cutlass.Int32(0)
                 if const_expr(self.stagger):
                     if n_done_pw == 0:
                         t_go = _clk32() + (bidx % 16) * self.stagger
@@ -1718,30 +1722,31 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 # a row's lower lane writes it; the upper lane's O row is a dead duplicate
                 m_epi = cutlass.Int32(cutlass.select_(upper == 0, m, self.rows_m + tidx % 32))
                 live_epi = live & (upper == 0)
-            self.epilogue(
-                row_max,
-                row_sum,
-                live_epi,
-                warp,
-                m_epi,
-                r0,
-                rows,
-                kvh,
-                split,
-                nsplit,
-                tail_row0,
-                mGs,
-                scale_log2,
-                out_base,
-                part_base,
-                lse_base,
-                gate_base,
-                gate_stride,
-                tview,
-                o_final,
-                tidx,
-                s_k16,
-            )
+            if const_expr(self.tab_mode != 3):
+                self.epilogue(
+                    row_max,
+                    row_sum,
+                    live_epi,
+                    warp,
+                    m_epi,
+                    r0,
+                    rows,
+                    kvh,
+                    split,
+                    nsplit,
+                    tail_row0,
+                    mGs,
+                    scale_log2,
+                    out_base,
+                    part_base,
+                    lse_base,
+                    gate_base,
+                    gate_stride,
+                    tview,
+                    o_final,
+                    tidx,
+                    s_k16,
+                )
         # every role done with tensor memory (the softmax warps read O last)
         cute.arch.sync_threads()
         if const_expr(self.stamp):
@@ -2602,7 +2607,7 @@ def fp8_sparse_gqa_verify_grouped(
         n_ctas,
         block_table.shape[0],
     )
-    if merged <= 0:
+    if merged <= 0 or _TAB_MODE == 3:
         return out
     mfn = _compile_merge(num_q_heads, n_splits, gated, use_pdl, merge_args)
     mfn(
