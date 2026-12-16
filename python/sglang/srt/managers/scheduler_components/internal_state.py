@@ -229,7 +229,7 @@ class SchedulerInternalStateController:
         for mod in list(sys.modules.values()):
             if getattr(mod, "__name__", "").startswith("sglang.") and name in getattr(mod, "__dict__", {}):
                 setattr(mod, name, value)
-        os.environ["SGLANG_" + name] = str(value)
+        getattr(envs, "SGLANG_" + name).set(value)  # env + its frozen read (PERFLL_HOST_ENV_FREEZE)
         # Acceptance statistics describe the previous setting; start over.
         metrics_reporter = self.scheduler.metrics_reporter
         metrics_reporter.spec_total_num_accept_tokens = (
