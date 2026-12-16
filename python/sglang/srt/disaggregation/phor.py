@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 READ_CTAS = int(os.environ.get("SGLANG_PHOR_READ_CTAS", "64"))
 SLAB_SLOTS = int(os.environ.get("SGLANG_PHOR_SLAB", "64"))
+# Lazy slab buffer: maintain() keeps this share of slab slots free (or on their way back), evicting LRU entries.
+SLAB_RESERVE_PCT = float(os.environ.get("SGLANG_PHOR_SLAB_RESERVE_PCT", "3"))
 LOW_WM = float(os.environ.get("SGLANG_PHOR_LOW_WM", "0.10"))
 HIGH_WM = float(os.environ.get("SGLANG_PHOR_HIGH_WM", "0.15"))
 MIN_PREFIX = int(os.environ.get("SGLANG_PHOR_MIN_PREFIX", "64"))
@@ -434,6 +436,8 @@ class PhorD:
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
         self.quarantined_tokens = 0
+        self.quarantined_slots = 0
+        self.slab_reserve = max(1, int(round(SLAB_SLOTS * SLAB_RESERVE_PCT / 100)))
         self.pending_pages = 0  # pages of finished prompts kept but not yet refcounted (maintain() adds them)
         self.bump_stream = torch.cuda.Stream(priority=-1)
         self.stats = collections.Counter()
@@ -502,13 +506,12 @@ class PhorD:
         for req in reqs:
             if len(req.origin_input_ids) < MIN_PREFIX:  # P never reads a prompt this short
                 continue
-            if not self.free_slots:
-                self._evict_for_slot()
-            if not self.free_slots:
+            slot = self.free_slots.pop() if self.free_slots else self._slot_now()
+            if slot is None:  # every slab entry is mapped by a running request
                 self.stats["no_slot"] += 1
                 continue
             info = req.phor_d or _DReq()
-            info.slot = self.free_slots.pop()
+            info.slot = slot
             req.phor_d = info
             row = int(req.kv.req_pool_idx)
             ids = _state_slot(self.alloc, self.table, slice(row, row + 1))
@@ -601,6 +604,7 @@ class PhorD:
     def _quarantine(self, ev, pages, slot) -> None:
         self.quarantine.append((ev, pages, slot))
         self.quarantined_tokens += len(pages) * self.page
+        self.quarantined_slots += slot is not None
 
     # -- every scheduler iteration: finalize entries, release quarantine, lazy watermark eviction
     def maintain(self) -> None:
@@ -611,6 +615,10 @@ class PhorD:
             if info.mapped is not None:
                 self.ref[info.mapped] -= 1
                 info.entry.uses -= 1
+                if self.lru.get(info.entry.slot) is info.entry:
+                    # Superseded: the new entry holds its pages; only a prompt ending exactly at its end still
+                    # needs its slab slot, so it is the lowest-value entry.
+                    self.lru.move_to_end(info.entry.slot, last=False)
             self.ref[pages] += 1
             e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
             self.lru[e.slot] = e
@@ -625,6 +633,10 @@ class PhorD:
                 self.alloc.free_page_ids(_h2d(pages, self.dev))
             if slot is not None:
                 self.free_slots.append(slot)
+                self.quarantined_slots -= 1
+        short = self.slab_reserve - len(self.free_slots) - self.quarantined_slots
+        if short > 0:
+            self._evict_lru(short)
         free = self.alloc.available_size() + self.quarantined_tokens
         if free < LOW_WM * self.total_tokens:
             self.evict_until(HIGH_WM * self.total_tokens)
@@ -646,15 +658,32 @@ class PhorD:
         if evicted:
             self._publish(b"evict", (self.sid, evicted))
 
-    def _evict_for_slot(self) -> None:
-        for slot in list(self.lru.keys()):
-            e = self.lru[slot]
+    def _evict_lru(self, n: int) -> None:
+        """Evict the n least recently used entries no running request maps (the slab's lazy buffer)."""
+        victims = []
+        for e in self.lru.values():
+            if len(victims) == n:
+                break
             if not e.uses:
-                self._evict(e)
-                self._publish(b"evict", (self.sid, [(e.slot, e.gen)]))
-                return
+                victims.append(e)
+        for e in victims:
+            self._evict(e)
+        if victims:
+            self.stats["evict_reserve"] += len(victims)
+            self._publish(b"evict", (self.sid, [(e.slot, e.gen) for e in victims]))
 
-    def _evict(self, e: _Entry) -> None:
+    def _slot_now(self) -> Optional[int]:
+        """A slot for an admission arriving past the reserve (a burst): the LRU unused entry's. Its slab copy
+        runs after the generation bump on the GPU (stream order); the host does not wait."""
+        e = next((e for e in self.lru.values() if not e.uses), None)
+        if e is None:
+            return None
+        torch.cuda.current_stream().wait_event(self._evict(e, keep_slot=True))
+        self._publish(b"evict", (self.sid, [(e.slot, e.gen)]))
+        self.stats["evict_burst"] += 1
+        return e.slot
+
+    def _evict(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
         del self.lru[e.slot]
         self.index.remove(e.key, e)
         self.gen_cpu[e.slot] += 1
@@ -664,8 +693,9 @@ class PhorD:
             ev.record(self.bump_stream)
         self.ref[e.pages] -= 1
         dead = e.pages[self.ref[e.pages] == 0]
-        self._quarantine(ev, dead, e.slot)
+        self._quarantine(ev, dead, None if keep_slot else e.slot)
         self.stats["evict"] += 1
+        return ev
 
 
 # ----------------------------------------------------------------------------------------------- prefill side
@@ -731,8 +761,8 @@ class PhorP:
         scheduler.policy.prefix_probe = self.matched_len  # shortest-prefill-first sorts on the readable prefix
         from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 
-        # The suffix extend must start on a QSA group boundary (its write plan asserts it): a prompt end inside a
-        # group is not readable until the extend can compress a group whose head sits in the pending ring.
+        # A prompt end inside a QSA compress group is read like any other: the suffix extend compresses the
+        # straddling group from the pending ring it reads plus its own rows (QSA backend _qsa_head_plan).
         prof = parse_qsa_profile(scheduler.model_config.hf_config)
         self.group = prof.compress_ratio if prof is not None else 1
         warmup(self.dev)
@@ -786,13 +816,10 @@ class PhorP:
         hit = req.phor_probe.best
         return hit if hit is not None and hit[0].L1 >= MIN_PREFIX else None
 
-    def _readable(self, hit) -> bool:
-        return hit is not None and hit[0].L1 % self.group == 0
-
     def matched_len(self, req) -> int:
         """Tokens a pick would read instead of computing: the prefix shortest-prefill-first sorts on."""
         hit = self._hit(req)
-        return hit[0].L1 if self._readable(hit) else 0
+        return 0 if hit is None else hit[0].L1
 
     # -- pick: tentative prefix before the adder sees the request; the read starts once it is admitted
     def before_add(self, req, adder) -> None:
@@ -803,9 +830,7 @@ class PhorP:
         if req.kv.holds_kv or req.prefix_len:
             return
         hit = self._hit(req)
-        if not self._readable(hit):
-            if hit is not None:
-                self.stats["mid_group"] += 1
+        if hit is None:
             return
         key, val = hit
         req.num_matched_prefix_tokens = key.L1
@@ -860,6 +885,8 @@ class PhorP:
         self.events.append(r.ev)
         self.stats["read"] += 1
         self.stats["read_tokens"] += key.L1
+        if key.L1 % self.group:
+            self.stats["read_mid_group"] += 1
 
     def join(self, stream) -> None:
         """Forward stream waits on this batch's reads (no host sync)."""
