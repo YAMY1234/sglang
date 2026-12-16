@@ -327,12 +327,16 @@ def _lam_argmax_kernel(
         # the [GN] slots are replicated over the warps, each polling on its own: no warp may reset them while
         # another still waits (it would spin on the sentinel forever)
         tl.debug_barrier()
+        # `bad` reduces one warp's copy, so another warp can leave the poll holding a stale sentinel (LMHEAD 12-15):
+        # reload once every slot is final (nothing resets them before the barrier below)
+        w = _ld_sys(own_a + o * 8)
         idx = (w >> 32).to(tl.int32)
         val = tl.where(qm, (w & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True), float("-inf"))
         mv = tl.max(val, axis=0)
         mi = tl.min(tl.where(qm & (val == mv), idx, 2147483647), axis=0)
         tl.store(out_val + r, mv)
         tl.store(out_idx + r, mi.to(tl.int64))
+        tl.debug_barrier()
         tl.store(a, tl.full((GN,), -1, tl.int64), mask=qm)
 
 
