@@ -1828,6 +1828,9 @@ class Envs:
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(False)
+    # Allow those graphs under DP attention with attn-TP 1 and no sharded verify: the body then has no
+    # collective, and each rank captures a key on its own (no TP-group graph_capture context).
+    SGLANG_Q38_POST_VERIFY_DP = EnvBool(False)
     # The EAGLE verify's fp32 softmax (vocab >= 65536, <= 64 rows) and target-only tree sampling as multi-CTA
     # kernels that keep the stock kernels' reduction orders, so outputs are bitwise equal.
     SGLANG_ENABLE_MULTI_CTA_VERIFY_SAMPLING = EnvBool(False)

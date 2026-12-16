@@ -6,6 +6,7 @@ reproduce; any other batch runs SGLang's eager path."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from types import SimpleNamespace
@@ -615,7 +616,12 @@ class _PostVerifyGraphs:
 
     def _capture(self, slot: SimpleNamespace) -> None:
         from sglang.srt.distributed.parallel_state import graph_capture
+        from sglang.srt.runtime_context import get_parallel
 
+        if get_parallel().attn_dp_enabled:
+            # Ranks capture a key at different rounds; the TP group's capture context ends in a
+            # collective (custom all-reduce buffer registration), and the body has none.
+            graph_capture = _local_graph_capture
         presize = 0
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
@@ -654,6 +660,23 @@ class _PostVerifyGraphs:
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
+
+
+@contextlib.contextmanager
+def _local_graph_capture(stream):
+    yield SimpleNamespace(stream=stream)
+
+
+def post_verify_dp_capturable() -> bool:
+    """Under DP attention the post-verify body is rank-local only with attn-TP 1 and no
+    vocabulary-sharded verify (SGLANG_Q38_POST_VERIFY_DP opts in)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    return (
+        envs.SGLANG_Q38_POST_VERIFY_DP.get()
+        and get_parallel().attn_tp_size == 1
+        and not _SHARDED_VERIFY
+    )
 
 
 def _check_lengths_outlive(slot: SimpleNamespace, seq_lens: torch.Tensor) -> None:
