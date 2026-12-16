@@ -282,11 +282,65 @@ def _ldj(rb: cutlass.Int64, jn: cutlass.Int32, j: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _stsf(a: cutlass.Int32, v: cutlass.Float32, j: int, *, loc=None, ip=None):
+    """st.shared.f32 [a + j*4096] = v."""
+    _asm(None, [a, v], f"st.shared.f32 [$0+{j * 4096}], $1;", "r,f", side=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _ldsf(a: cutlass.Int32, j: int, *, loc=None, ip=None):
+    """ld.shared.f32 [a + j*4096]."""
+    return cutlass.Float32(_asm(cutlass.Float32.mlir_type, [a], f"ld.shared.f32 $0, [$1+{j * 4096}];", "=f,r",
+                                side=True, loc=loc, ip=ip))
+
+
+@dsl_user_op
 def _dball(v: cutlass.Float32, f: cutlass.Float32, aw: cutlass.Int32, l0: cutlass.Int32, j: int, *, loc=None, ip=None):
     """ballot(v >= f) stored by lane 0 at shared [aw + j*128] (word of chunk j)."""
     _asm(None, [v, f, aw, l0],
          "{ .reg .pred p, q; .reg .b32 r; setp.ge.f32 p, $0, $1; vote.sync.ballot.b32 r, p, 0xffffffff; "
          f"setp.ne.s32 q, $3, 0; @q st.shared.b32 [$2+{j * 128}], r; }}", "f,f,r,r", side=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _ldj2(rb: cutlass.Int64, jn: cutlass.Int32, i: int, *, loc=None, ip=None):
+    """fp32 at rb + i*8192 if i < jn, else -inf (split rows: chunk 2i + rank of the row)."""
+    return cutlass.Float32(_asm(
+        cutlass.Float32.mlir_type, [rb, jn],
+        f"{{ .reg .pred p; setp.gt.s32 p, $2, {i}; mov.f32 $0, 0fFF800000; @p ld.global.f32 $0, [$1+{i * 8192}]; }}",
+        "=f,l,r", side=True, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _dball_c(v: cutlass.Float32, f: cutlass.Float32, aw: cutlass.Int32, l0: cutlass.Int32, i: int, *, loc=None,
+             ip=None):
+    """ballot(v >= f) stored by lane 0 at cluster-shared [aw + i*256] (rank 0's word of chunk 2i + rank)."""
+    _asm(None, [v, f, aw, l0],
+         "{ .reg .pred p, q; .reg .b32 r; setp.ge.f32 p, $0, $1; vote.sync.ballot.b32 r, p, 0xffffffff; "
+         f"setp.ne.s32 q, $3, 0; @q st.shared::cluster.b32 [$2+{i * 256}], r; }}", "f,f,r,r,~{{memory}}", side=True,
+         loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _mapa(addr: cutlass.Int32, rank: cutlass.Int32, *, loc=None, ip=None):
+    return cutlass.Int32(_asm(cutlass.Int32.mlir_type, [addr, rank], "mapa.shared::cluster.u32 $0, $1, $2;", "=r,r,r",
+                              loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _st_cluster(addr: cutlass.Int32, val: cutlass.Int32, *, loc=None, ip=None):
+    _asm(None, [addr, val], "st.shared::cluster.b32 [$0], $1;", "r,r,~{memory}", side=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _cluster_sync(*, loc=None, ip=None):
+    _asm(None, [], "barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;", "~{memory}",
+         side=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _sreg(name: str, *, loc=None, ip=None):
+    return cutlass.Int32(_asm(cutlass.Int32.mlir_type, [], f"mov.u32 $0, %{name};", "=r", loc=loc, ip=ip))
 
 
 @dsl_user_op
@@ -300,7 +354,17 @@ def _bit_below(x: cutlass.Int32, b: cutlass.Int32, *, loc=None, ip=None):
 class TopK512RS:
     """Kernel object; `stamps` adds %globaltimer phase stamps (slots 0-9) and diagnostics (10-15) per row."""
 
-    def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True, v3: bool = False):
+    def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True, v3: bool = False, split: bool = False,
+                 stash: bool = False, gb: bool = False):
+        self.gb = gb and not split  # TK6: ballot only the 1024-id chunks below n (uniform branch per 4 chunks)
+        if self.gb:
+            v3 = True
+        self.stash = stash and not split  # TK5: chunks of ids >= 32768 kept in shared memory for the ballot pass
+        if self.stash:
+            v3 = True
+        self.split = split  # TK4: a 2-CTA cluster per row (chunks 2i + rank each); rank 0 finishes the row
+        if split:
+            v3 = True
         self.stamps = stamps
         self.pdl = pdl
         self.v3 = v3  # TK3: the first 32 chunks (ids < 32768) stay in registers from the max pass to the ballot pass
@@ -309,8 +373,13 @@ class TopK512RS:
     @cute.jit
     def __call__(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
                  stride: cutlass.Int32, rows: cutlass.Int32, stream: cuda.CUstream):
-        self.kernel(logits, lengths, out, stamps, stride).launch(
-            grid=(rows, 1, 1), block=(_T, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.pdl)
+        if cutlass.const_expr(self.split):
+            self.kernel(logits, lengths, out, stamps, stride).launch(
+                grid=(rows * 2, 1, 1), block=(_T, 1, 1), cluster=[2, 1, 1], stream=stream, min_blocks_per_mp=1,
+                use_pdl=self.pdl)
+        else:
+            self.kernel(logits, lengths, out, stamps, stride).launch(
+                grid=(rows, 1, 1), block=(_T, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.pdl)
 
     # ------------------------------------------------------------------------------------------------- helpers
     @cute.jit
@@ -335,11 +404,17 @@ class TopK512RS:
     @cute.kernel
     def kernel(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
                stride: cutlass.Int32):
-        row, _, _ = cute.arch.block_idx()
         t, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.split):
+            row = _sreg("clusterid.x")
+            rank = _sreg("cluster_ctarank")
+        else:
+            row, _, _ = cute.arch.block_idx()
+            rank = cutlass.Int32(0)
+        tst = t + rank * 4096  # stamps / single-writer sites: rank 0 only
         warp = cute.arch.make_warp_uniform(t // 32)
         lane = cute.arch.lane_idx()
-        self._stamp(stamps, row, t, 0)
+        self._stamp(stamps, row, tst, 0)
 
         smem = utils.SmemAllocator()
         sA = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAXW,)), 16)
@@ -349,6 +424,10 @@ class TopK512RS:
         sH = smem.allocate_tensor(cutlass.Int32, cute.make_layout((2 * _BINS,)), 16)
         sW = smem.allocate_tensor(cutlass.Int32, cute.make_layout((8 * 32,)), 16)
         sM = smem.allocate_tensor(cutlass.Int32, cute.make_layout((16,)), 16)
+        aBt = cutlass.Int32(0)
+        if cutlass.const_expr(self.stash):
+            sB = smem.allocate_tensor(cutlass.Float32, cute.make_layout((32768,)), 16)
+            aBt = cutlass.Int32(sB.iterator.toint() + cutlass.Int64(t * 4))
         aA = sA.iterator.toint()
         aE = sE.iterator.toint()
         aC = sC.iterator.toint()
@@ -362,13 +441,13 @@ class TopK512RS:
             sE[k * _T + t] = cutlass.Int32(0)
             sH[k * _T + t] = cutlass.Int32(0)
         cute.arch.griddepcontrol_wait()
-        self._stamp(stamps, row, t, 1)
+        self._stamp(stamps, row, tst, 1)
 
         base = logits.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(stride) * cutlass.Int64(4)
         obase = out.iterator.toint() + cutlass.Int64(row) * cutlass.Int64(_TOPK * 4)
 
         if n <= _TOPK:
-            if t < _TOPK:
+            if tst < _TOPK:
                 v = cutlass.Int32(-1)
                 if t < n:
                     v = t
@@ -378,7 +457,13 @@ class TopK512RS:
             # ---- A: thread max over registers
             m = cutlass.Float32(float("-inf"))
             vals0 = []
-            if cutlass.const_expr(self.v3):
+            if cutlass.const_expr(self.split):
+                rbs = base + cutlass.Int64((rank * 1024 + t) * 4)
+                jns = (n - rank * 1024 - t + 2047) >> 11
+                vals0 = [_ldj2(rbs, jns, i) for i in range(32)]
+                for i in cutlass.range_constexpr(32):
+                    m = _fmaxn(m, vals0[i])
+            elif cutlass.const_expr(self.v3):
                 rb0 = base + cutlass.Int64(t * 4)
                 jn0 = (n - t + 1023) >> 10
                 vals0 = [_ldj(rb0, jn0, j) for j in range(32)]
@@ -387,8 +472,14 @@ class TopK512RS:
                 if nb == 2:
                     rb1 = base + cutlass.Int64((32768 + t) * 4)
                     jn1 = (n - 32768 - t + 1023) >> 10
-                    for j in cutlass.range_constexpr(32):
-                        m = _fmaxn(m, _ldj(rb1, jn1, j))
+                    if cutlass.const_expr(self.stash):
+                        vals1 = [_ldj(rb1, jn1, j) for j in range(32)]
+                        for j in cutlass.range_constexpr(32):
+                            m = _fmaxn(m, vals1[j])
+                            _stsf(aBt, vals1[j], j)
+                    else:
+                        for j in cutlass.range_constexpr(32):
+                            m = _fmaxn(m, _ldj(rb1, jn1, j))
             elif cutlass.const_expr(self.v2):
                 for b in cutlass.range(nb, unroll=1):
                     rb = base + cutlass.Int64((b * 32768 + t) * 4)
@@ -413,10 +504,19 @@ class TopK512RS:
                 sW[32 + warp] = _skey(wmx)
                 sW[64 + warp] = nanb
             cute.arch.sync_threads()
-            self._stamp(stamps, row, t, 2)
+            self._stamp(stamps, row, tst, 2)
             Fk = _wmin(sW[lane])
             Kk = _wmax(sW[32 + lane])
             anynan = _wor(sW[64 + lane])
+            if cutlass.const_expr(self.split):
+                aX = cutlass.Int32(sM.iterator.toint() + cutlass.Int64((4 + rank * 4) * 4))
+                if t < 6:
+                    xv = _sel(cutlass.Int32(t % 3 == 0), Fk, _sel(cutlass.Int32(t % 3 == 1), Kk, anynan))
+                    _st_cluster(_mapa(aX + (t % 3) * 4, cutlass.Int32(t // 3)), xv)
+                _cluster_sync()
+                Fk = _imax(sM[4], sM[8])
+                Kk = _imax(sM[5], sM[9])
+                anynan = sM[6] | sM[10]
             F = _kval(Fk)
             generic = cutlass.Int32(0)
             if anynan != 0:
@@ -431,7 +531,30 @@ class TopK512RS:
             C = cutlass.Int32(0)
             if generic == 0:
                 # ---- D: candidate bitmap, one ballot per 32 ids
-                if cutlass.const_expr(self.v3):
+                if cutlass.const_expr(self.split):
+                    l0 = cutlass.Int32(lane == 0)
+                    awc = _mapa(cutlass.Int32(aC + cutlass.Int64((rank * 32 + warp) * 4)), cutlass.Int32(0))
+                    for i in cutlass.range_constexpr(32):
+                        _dball_c(vals0[i], F, awc, l0, i)
+                elif cutlass.const_expr(self.gb):
+                    l0 = cutlass.Int32(lane == 0)
+                    aw0 = cutlass.Int32(aC + cutlass.Int64(warp * 4))
+                    jb0 = (n + 1023) >> 10
+                    for c in cutlass.range_constexpr(8):
+                        if jb0 > 4 * c:
+                            for q in cutlass.range_constexpr(4):
+                                _dball(vals0[4 * c + q], F, aw0, l0, 4 * c + q)
+                    if nb == 2:
+                        rb1 = base + cutlass.Int64((32768 + t) * 4)
+                        jn1 = (n - 32768 - t + 1023) >> 10
+                        jb1 = (n - 32768 + 1023) >> 10
+                        aw1 = cutlass.Int32(aC + cutlass.Int64((1024 + warp) * 4))
+                        vals1 = [_ldj(rb1, jn1, j) for j in range(32)]
+                        for c in cutlass.range_constexpr(8):
+                            if jb1 > 4 * c:
+                                for q in cutlass.range_constexpr(4):
+                                    _dball(vals1[4 * c + q], F, aw1, l0, 4 * c + q)
+                elif cutlass.const_expr(self.v3):
                     l0 = cutlass.Int32(lane == 0)
                     aw0 = cutlass.Int32(aC + cutlass.Int64(warp * 4))
                     for j in cutlass.range_constexpr(32):
@@ -440,8 +563,12 @@ class TopK512RS:
                         rb1 = base + cutlass.Int64((32768 + t) * 4)
                         jn1 = (n - 32768 - t + 1023) >> 10
                         aw1 = cutlass.Int32(aC + cutlass.Int64((1024 + warp) * 4))
-                        for j in cutlass.range_constexpr(32):
-                            _dball(_ldj(rb1, jn1, j), F, aw1, l0, j)
+                        if cutlass.const_expr(self.stash):
+                            for j in cutlass.range_constexpr(32):
+                                _dball(_ldsf(aBt, j), F, aw1, l0, j)
+                        else:
+                            for j in cutlass.range_constexpr(32):
+                                _dball(_ldj(rb1, jn1, j), F, aw1, l0, j)
                 elif cutlass.const_expr(self.v2):
                     l0 = cutlass.Int32(lane == 0)
                     for b in cutlass.range(nb, unroll=1):
@@ -456,229 +583,234 @@ class TopK512RS:
                             v = _ldf(base, (b * 32 + j) * _T + t, n)
                             bal = _ball_ge(v, F)
                             _sts_if(aC + cutlass.Int64(((b * 32 + j) * 32 + warp) * 4), bal, cutlass.Int32(lane == 0))
-                cute.arch.sync_threads()
-                self._stamp(stamps, row, t, 3)
-                # ---- E: compaction (thread owns fast_topk's words W0, W1)
-                c0 = cutlass.Int32(0)
-                c1 = cutlass.Int32(0)
-                if W0 < words:
-                    c0 = sC[W0]
-                if R == 2:
-                    if W1 < words:
-                        c1 = sC[W1]
-                cnt = _popc(c0) + _popc(c1)
-                slot, C = self._block_excl(cnt, aW + cutlass.Int64(96 * 4), lane, warp)
-                if C > _CAP:
-                    generic = cutlass.Int32(1)
+                if cutlass.const_expr(self.split):
+                    _cluster_sync()
                 else:
-                    bits = c0
-                    while bits != 0:
-                        sId[slot] = W0 * 32 + _lowbit(bits)
-                        slot = slot + 1
-                        bits = bits & (bits - 1)
-                    bits = c1
-                    while bits != 0:
-                        sId[slot] = W1 * 32 + _lowbit(bits)
-                        slot = slot + 1
-                        bits = bits & (bits - 1)
-                cute.arch.sync_threads()
-            self._stamp(stamps, row, t, 4)
+                    cute.arch.sync_threads()
+                self._stamp(stamps, row, tst, 3)
+                if rank == 0:
+                    # ---- E: compaction (thread owns fast_topk's words W0, W1)
+                    c0 = cutlass.Int32(0)
+                    c1 = cutlass.Int32(0)
+                    if W0 < words:
+                        c0 = sC[W0]
+                    if R == 2:
+                        if W1 < words:
+                            c1 = sC[W1]
+                    cnt = _popc(c0) + _popc(c1)
+                    slot, C = self._block_excl(cnt, aW + cutlass.Int64(96 * 4), lane, warp)
+                    if C > _CAP:
+                        generic = cutlass.Int32(1)
+                    else:
+                        bits = c0
+                        while bits != 0:
+                            sId[slot] = W0 * 32 + _lowbit(bits)
+                            slot = slot + 1
+                            bits = bits & (bits - 1)
+                        bits = c1
+                        while bits != 0:
+                            sId[slot] = W1 * 32 + _lowbit(bits)
+                            slot = slot + 1
+                            bits = bits & (bits - 1)
+                    cute.arch.sync_threads()
+            self._stamp(stamps, row, tst, 4)
 
-            # ---- F: exact rank-512 range
-            lo = Fk
-            hi = Kk
-            if generic != 0:
-                lmin = cutlass.Int32(2147483647)
-                lmax = cutlass.Int32(-2147483648)
-                for i in cutlass.range(t, n, _T, unroll=1):
-                    key = _skey(_ldf(base, i, n))
-                    lmin = _imin(lmin, key)
-                    lmax = _imax(lmax, key)
-                lmin = _wmin(lmin)
-                lmax = _wmax(lmax)
-                if lane == 0:
-                    sW[128 + warp] = lmin
-                    sW[160 + warp] = lmax
-                cute.arch.sync_threads()
-                lo = _wmin(sW[128 + lane])
-                hi = _wmax(sW[160 + lane])
-            # fast mode: up to 4 candidates per thread in registers
-            Ce = _sel(generic, cutlass.Int32(0), C)
-            aId = sId.iterator.toint()
-            ck = []
-            ci = []
-            for k in cutlass.range_constexpr(4):
-                i = k * _T + t
-                cid = _lds_lt(aId + cutlass.Int64(i * 4), i, Ce)
-                ci.append(cid)
-                ck.append(_skey(_ldf(base, cid, _sel(cutlass.Int32(i < Ce), n, cutlass.Int32(0)))))
-            need = cutlass.Int32(_TOPK)
-            ties = cutlass.Int32(1)
-            done = cutlass.Int32(0)
-            it = cutlass.Int32(0)
-            if hi == lo:
-                done = cutlass.Int32(1)
-            while done == 0:
-                cur = aH + cutlass.Int64((it % 2) * _BINS * 4)
-                oth = (it + 1) % 2
-                u = hi - lo
-                s = _imax(cutlass.Int32(0), 21 - _clz(u))
-                sH[oth * _BINS + t] = cutlass.Int32(0)
-                sH[oth * _BINS + _T + t] = cutlass.Int32(0)
+            if rank == 0:
+                # ---- F: exact rank-512 range
+                lo = Fk
+                hi = Kk
+                if generic != 0:
+                    lmin = cutlass.Int32(2147483647)
+                    lmax = cutlass.Int32(-2147483648)
+                    for i in cutlass.range(t, n, _T, unroll=1):
+                        key = _skey(_ldf(base, i, n))
+                        lmin = _imin(lmin, key)
+                        lmax = _imax(lmax, key)
+                    lmin = _wmin(lmin)
+                    lmax = _wmax(lmax)
+                    if lane == 0:
+                        sW[128 + warp] = lmin
+                        sW[160 + warp] = lmax
+                    cute.arch.sync_threads()
+                    lo = _wmin(sW[128 + lane])
+                    hi = _wmax(sW[160 + lane])
+                # fast mode: up to 4 candidates per thread in registers
+                Ce = _sel(generic, cutlass.Int32(0), C)
+                aId = sId.iterator.toint()
+                ck = []
+                ci = []
+                for k in cutlass.range_constexpr(4):
+                    i = k * _T + t
+                    cid = _lds_lt(aId + cutlass.Int64(i * 4), i, Ce)
+                    ci.append(cid)
+                    ck.append(_skey(_ldf(base, cid, _sel(cutlass.Int32(i < Ce), n, cutlass.Int32(0)))))
+                need = cutlass.Int32(_TOPK)
+                ties = cutlass.Int32(1)
+                done = cutlass.Int32(0)
+                it = cutlass.Int32(0)
+                if hi == lo:
+                    done = cutlass.Int32(1)
+                while done == 0:
+                    cur = aH + cutlass.Int64((it % 2) * _BINS * 4)
+                    oth = (it + 1) % 2
+                    u = hi - lo
+                    s = _imax(cutlass.Int32(0), 21 - _clz(u))
+                    sH[oth * _BINS + t] = cutlass.Int32(0)
+                    sH[oth * _BINS + _T + t] = cutlass.Int32(0)
+                    if generic == 0:
+                        for k in cutlass.range_constexpr(4):
+                            if ck[k] >= lo:
+                                if ck[k] <= hi:
+                                    _red_add_s(cur + cutlass.Int64(_bin(ck[k], lo, s) * 4), cutlass.Int32(1))
+                    else:
+                        for i in cutlass.range(t, n, _T, unroll=1):
+                            key = _skey(_ldf(base, i, n))
+                            if key >= lo:
+                                if key <= hi:
+                                    _red_add_s(cur + cutlass.Int64(_bin(key, lo, s) * 4), cutlass.Int32(1))
+                    cute.arch.sync_threads()
+                    h0 = _lds(cur + cutlass.Int64((_BINS - 1 - 2 * t) * 4))
+                    h1 = _lds(cur + cutlass.Int64((_BINS - 2 - 2 * t) * 4))
+                    s2 = h0 + h1
+                    excl, _tot = self._block_excl(s2, aW + cutlass.Int64(192 * 4), lane, warp)
+                    if excl < need:
+                        if need <= excl + h0:
+                            sM[0] = _BINS - 1 - 2 * t
+                            sM[1] = h0
+                            sM[2] = need - excl
+                        else:
+                            if need <= excl + s2:
+                                sM[0] = _BINS - 2 - 2 * t
+                                sM[1] = h1
+                                sM[2] = need - excl - h0
+                    cute.arch.sync_threads()
+                    bn = sM[0]
+                    bc = sM[1]
+                    need = sM[2]
+                    ties = _sel(cutlass.Int32(bc == need), cutlass.Int32(0), cutlass.Int32(1))
+                    nlo = lo + (bn << s)
+                    top = cutlass.Int64(nlo) + cutlass.Int64((cutlass.Int32(1) << s) - 1)
+                    if top < cutlass.Int64(hi):
+                        hi = cutlass.Int32(top)
+                    lo = nlo
+                    it = it + 1
+                    if bc == need:
+                        done = cutlass.Int32(1)
+                    if s == 0:
+                        done = cutlass.Int32(1)
+                self._stamp(stamps, row, tst, 5)
+
+                # ---- G: a / e bitmaps
                 if generic == 0:
                     for k in cutlass.range_constexpr(4):
                         if ck[k] >= lo:
-                            if ck[k] <= hi:
-                                _red_add_s(cur + cutlass.Int64(_bin(ck[k], lo, s) * 4), cutlass.Int32(1))
+                            bit = cutlass.Int32(1) << (ci[k] & 31)
+                            wa = cutlass.Int64((ci[k] >> 5) * 4)
+                            if ck[k] > hi:
+                                _red_or_s(aA + wa, bit)
+                            else:
+                                _red_or_s(aE + wa, bit)
                 else:
-                    for i in cutlass.range(t, n, _T, unroll=1):
+                    nj = (n + _T - 1) // _T
+                    for j in cutlass.range(nj, unroll=1):
+                        i = j * _T + t
                         key = _skey(_ldf(base, i, n))
-                        if key >= lo:
-                            if key <= hi:
-                                _red_add_s(cur + cutlass.Int64(_bin(key, lo, s) * 4), cutlass.Int32(1))
+                        pa = cutlass.Int32(0)
+                        pe = cutlass.Int32(0)
+                        if i < n:
+                            if key > hi:
+                                pa = cutlass.Int32(1)
+                            else:
+                                if key >= lo:
+                                    pe = cutlass.Int32(1)
+                        ba = _ball(pa)
+                        be = _ball(pe)
+                        _sts_if(aA + cutlass.Int64((j * 32 + warp) * 4), ba, cutlass.Int32(lane == 0))
+                        _sts_if(aE + cutlass.Int64((j * 32 + warp) * 4), be, cutlass.Int32(lane == 0))
                 cute.arch.sync_threads()
-                h0 = _lds(cur + cutlass.Int64((_BINS - 1 - 2 * t) * 4))
-                h1 = _lds(cur + cutlass.Int64((_BINS - 2 - 2 * t) * 4))
-                s2 = h0 + h1
-                excl, _tot = self._block_excl(s2, aW + cutlass.Int64(192 * 4), lane, warp)
-                if excl < need:
-                    if need <= excl + h0:
-                        sM[0] = _BINS - 1 - 2 * t
-                        sM[1] = h0
-                        sM[2] = need - excl
-                    else:
-                        if need <= excl + s2:
-                            sM[0] = _BINS - 2 - 2 * t
-                            sM[1] = h1
-                            sM[2] = need - excl - h0
-                cute.arch.sync_threads()
-                bn = sM[0]
-                bc = sM[1]
-                need = sM[2]
-                ties = _sel(cutlass.Int32(bc == need), cutlass.Int32(0), cutlass.Int32(1))
-                nlo = lo + (bn << s)
-                top = cutlass.Int64(nlo) + cutlass.Int64((cutlass.Int32(1) << s) - 1)
-                if top < cutlass.Int64(hi):
-                    hi = cutlass.Int32(top)
-                lo = nlo
-                it = it + 1
-                if bc == need:
-                    done = cutlass.Int32(1)
-                if s == 0:
-                    done = cutlass.Int32(1)
-            self._stamp(stamps, row, t, 5)
+                self._stamp(stamps, row, tst, 6)
 
-            # ---- G: a / e bitmaps
-            if generic == 0:
-                for k in cutlass.range_constexpr(4):
-                    if ck[k] >= lo:
-                        bit = cutlass.Int32(1) << (ci[k] & 31)
-                        wa = cutlass.Int64((ci[k] >> 5) * 4)
-                        if ck[k] > hi:
-                            _red_or_s(aA + wa, bit)
-                        else:
-                            _red_or_s(aE + wa, bit)
-            else:
-                nj = (n + _T - 1) // _T
-                for j in cutlass.range(nj, unroll=1):
-                    i = j * _T + t
-                    key = _skey(_ldf(base, i, n))
-                    pa = cutlass.Int32(0)
-                    pe = cutlass.Int32(0)
-                    if i < n:
-                        if key > hi:
-                            pa = cutlass.Int32(1)
-                        else:
-                            if key >= lo:
-                                pe = cutlass.Int32(1)
-                    ba = _ball(pa)
-                    be = _ball(pe)
-                    _sts_if(aA + cutlass.Int64((j * 32 + warp) * 4), ba, cutlass.Int32(lane == 0))
-                    _sts_if(aE + cutlass.Int64((j * 32 + warp) * 4), be, cutlass.Int32(lane == 0))
-            cute.arch.sync_threads()
-            self._stamp(stamps, row, t, 6)
-
-            # ---- H: emission
-            if n > 4096:
-                a0 = cutlass.Int32(0)
-                e0 = cutlass.Int32(0)
-                a1 = cutlass.Int32(0)
-                e1 = cutlass.Int32(0)
-                if W0 < words:
-                    a0 = sA[W0]
-                    e0 = sE[W0]
-                if R == 2:
-                    if W1 < words:
-                        a1 = sA[W1]
-                        e1 = sE[W1]
-                tie_path = cutlass.Int32(1)
-                if cutlass.const_expr(self.v2):
-                    tie_path = ties
-                if tie_path == 0:
-                    a0 = a0 | e0
-                    a1 = a1 | e1
-                else:
-                    eqc = _popc(e0) + _popc(e1)
-                    eq_before, _eqt = self._block_excl(_wsum(eqc) * cutlass.Int32(lane == 0), aW + cutlass.Int64(224 * 4),
-                                                       lane, warp)
-                    eq_before = _shfl_i(eq_before, cutlass.Int32(0))
-                    # round 0
-                    c = _popc(e0)
-                    prior = _wscan(c) - c
-                    a0 = a0 | _lowest_bits(e0, need - (eq_before + prior))
-                    eq_before = eq_before + _shfl_i(prior + c, cutlass.Int32(31))
+                # ---- H: emission
+                if n > 4096:
+                    a0 = cutlass.Int32(0)
+                    e0 = cutlass.Int32(0)
+                    a1 = cutlass.Int32(0)
+                    e1 = cutlass.Int32(0)
+                    if W0 < words:
+                        a0 = sA[W0]
+                        e0 = sE[W0]
                     if R == 2:
-                        c1e = _popc(e1)
-                        prior1 = _wscan(c1e) - c1e
-                        a1 = a1 | _lowest_bits(e1, need - (eq_before + prior1))
-                    cute.arch.sync_threads()  # scratch row reuse
-                chosen = _popc(a0) + _popc(a1)
-                slot, _tot2 = self._block_excl(chosen, aW + cutlass.Int64(224 * 4), lane, warp)
-                bits = a0
-                while bits != 0:
-                    _stg(obase, slot, W0 * 32 + _lowbit(bits))
-                    slot = slot + 1
-                    bits = bits & (bits - 1)
-                bits = a1
-                while bits != 0:
-                    _stg(obase, slot, W1 * 32 + _lowbit(bits))
-                    slot = slot + 1
-                    bits = bits & (bits - 1)
-            else:
-                # emit_short order: thread t, items id = i*1024 + t; ties = smallest ids (e prefix over <= 128 words)
-                ew = cutlass.Int32(0)
-                if t < 128:
-                    ew = sE[t]
-                epre, _et = self._block_excl(_popc(ew), aW + cutlass.Int64(224 * 4), lane, warp)
-                if t < 128:
-                    sC[t] = epre
-                cute.arch.sync_threads()
-                chosen = cutlass.Int32(0)
-                for i in cutlass.range_constexpr(4):
-                    idv = i * _T + t
-                    if idv < n:
-                        wd = idv >> 5
-                        bt = idv & 31
-                        aw = sA[wd]
-                        ewd = sE[wd]
-                        if ((aw >> bt) & 1) != 0:
-                            chosen = chosen | (1 << i)
-                        else:
-                            if ((ewd >> bt) & 1) != 0:
-                                if sC[wd] + _bit_below(ewd, bt) < need:
-                                    chosen = chosen | (1 << i)
-                slot, _tot3 = self._block_excl(_popc(chosen), aW + cutlass.Int64(0), lane, warp)
-                for i in cutlass.range_constexpr(4):
-                    if ((chosen >> i) & 1) != 0:
-                        _stg(obase, slot, i * _T + t)
+                        if W1 < words:
+                            a1 = sA[W1]
+                            e1 = sE[W1]
+                    tie_path = cutlass.Int32(1)
+                    if cutlass.const_expr(self.v2):
+                        tie_path = ties
+                    if tie_path == 0:
+                        a0 = a0 | e0
+                        a1 = a1 | e1
+                    else:
+                        eqc = _popc(e0) + _popc(e1)
+                        eq_before, _eqt = self._block_excl(_wsum(eqc) * cutlass.Int32(lane == 0), aW + cutlass.Int64(224 * 4),
+                                                           lane, warp)
+                        eq_before = _shfl_i(eq_before, cutlass.Int32(0))
+                        # round 0
+                        c = _popc(e0)
+                        prior = _wscan(c) - c
+                        a0 = a0 | _lowest_bits(e0, need - (eq_before + prior))
+                        eq_before = eq_before + _shfl_i(prior + c, cutlass.Int32(31))
+                        if R == 2:
+                            c1e = _popc(e1)
+                            prior1 = _wscan(c1e) - c1e
+                            a1 = a1 | _lowest_bits(e1, need - (eq_before + prior1))
+                        cute.arch.sync_threads()  # scratch row reuse
+                    chosen = _popc(a0) + _popc(a1)
+                    slot, _tot2 = self._block_excl(chosen, aW + cutlass.Int64(224 * 4), lane, warp)
+                    bits = a0
+                    while bits != 0:
+                        _stg(obase, slot, W0 * 32 + _lowbit(bits))
                         slot = slot + 1
-            if cutlass.const_expr(self.stamps):
-                if t == 0:
-                    stamps[row, 10] = cutlass.Int64(C)
-                    stamps[row, 11] = cutlass.Int64(it)
-                    stamps[row, 12] = cutlass.Int64(generic)
-                    stamps[row, 13] = cutlass.Int64(need)
-        self._stamp(stamps, row, t, 7)
+                        bits = bits & (bits - 1)
+                    bits = a1
+                    while bits != 0:
+                        _stg(obase, slot, W1 * 32 + _lowbit(bits))
+                        slot = slot + 1
+                        bits = bits & (bits - 1)
+                else:
+                    # emit_short order: thread t, items id = i*1024 + t; ties = smallest ids (e prefix over <= 128 words)
+                    ew = cutlass.Int32(0)
+                    if t < 128:
+                        ew = sE[t]
+                    epre, _et = self._block_excl(_popc(ew), aW + cutlass.Int64(224 * 4), lane, warp)
+                    if t < 128:
+                        sC[t] = epre
+                    cute.arch.sync_threads()
+                    chosen = cutlass.Int32(0)
+                    for i in cutlass.range_constexpr(4):
+                        idv = i * _T + t
+                        if idv < n:
+                            wd = idv >> 5
+                            bt = idv & 31
+                            aw = sA[wd]
+                            ewd = sE[wd]
+                            if ((aw >> bt) & 1) != 0:
+                                chosen = chosen | (1 << i)
+                            else:
+                                if ((ewd >> bt) & 1) != 0:
+                                    if sC[wd] + _bit_below(ewd, bt) < need:
+                                        chosen = chosen | (1 << i)
+                    slot, _tot3 = self._block_excl(_popc(chosen), aW + cutlass.Int64(0), lane, warp)
+                    for i in cutlass.range_constexpr(4):
+                        if ((chosen >> i) & 1) != 0:
+                            _stg(obase, slot, i * _T + t)
+                            slot = slot + 1
+                if cutlass.const_expr(self.stamps):
+                    if t == 0:
+                        stamps[row, 10] = cutlass.Int64(C)
+                        stamps[row, 11] = cutlass.Int64(it)
+                        stamps[row, 12] = cutlass.Int64(generic)
+                        stamps[row, 13] = cutlass.Int64(need)
+        self._stamp(stamps, row, tst, 7)
         cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -699,7 +831,8 @@ def _meta(tensor, leading_dim: int):
     return from_dlpack(tensor, assumed_align=4).mark_layout_dynamic(leading_dim=leading_dim)
 
 
-def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True, v3: bool = True):
+def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True, v3: bool = True, split=False,
+            stash: bool = False, gb: bool = True):
     """out[r, :] <- fast_topk(logits[r, :lengths[r]], 512) for decode rows (row start 0). logits fp32 [rows, width]
     with unit column stride and width <= 65536; lengths int32 [rows]; out int32 [rows, 512]."""
     import torch
@@ -710,10 +843,15 @@ def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True
     st = stamps is not None
     if stamps is None:
         stamps = _dummy_stamps(logits.device)
-    key = (logits.device.index, st, pdl, v2, v3)
+    if split is None:
+        split = rows * 2 <= _nsm(logits.device)
+    split = bool(split) and v3
+    stash = bool(stash) and not split
+    gb = bool(gb) and not split
+    key = (logits.device.index, st, pdl, v2, v3, split, stash, gb)
     fn = _COMPILED.get(key)
     if fn is None:
-        op = TopK512RS(stamps=st, pdl=pdl, v2=v2, v3=v3)
+        op = TopK512RS(stamps=st, pdl=pdl, v2=v2, v3=v3, split=split, stash=stash, gb=gb)
         fn = cute.compile(op, _meta(logits, 1), _meta(lengths, 0), _meta(out, 1), _meta(stamps, 1), 1, 1,
                           cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                           options="--enable-tvm-ffi --opt-level 3")
@@ -723,6 +861,16 @@ def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True
 
 
 _DUMMY: dict = {}
+_NSM: dict = {}
+
+
+def _nsm(device):
+    import torch
+
+    d = device.index if device.index is not None else torch.cuda.current_device()
+    if d not in _NSM:
+        _NSM[d] = torch.cuda.get_device_properties(d).multi_processor_count
+    return _NSM[d]
 
 
 def _dummy_stamps(device):
