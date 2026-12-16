@@ -15,9 +15,11 @@ C = 4. One CTA per 32 hidden columns (H / 32 CTAs), one tile each:
   `mixed` is bitwise `hc_up_gate_mean`'s when the swapped MMA's fp32 sums are (the HC5 probe checks that).
 * `ss`: the deferred-rstd form (`normed` is the stream before its rstd, `rstd` fp32 [>= rows, C]).
 
-`w_smem` (the default at <= `WSMEM_ROWS` rows): the weight slice goes TMA -> SW128 shared memory at kernel start
-(one 5-D box a K block, row L = 32q + 8s + jj) and the MMA reads A from there, so the weights are in place before
-`griddepcontrol.wait` returns (the register -> `tcgen05.st` path lands ~0.5 us after it at <= 64 rows).
+`w_path` (how the weight slice gets to the MMA; HC5 R1b / R1c):
+* "reg": registers -> `tcgen05.st` before `griddepcontrol.wait` (lands ~0.5 us after the wait at <= 64 rows).
+* "smem": TMA (one 5-D box a K block, row L = 32q + 8s + jj) -> SW128 shared memory at kernel start; A read from
+  shared memory (80 KB of it; slower in the chain at 32 / 64 / 96 rows, HC5 hc5-swap4).
+* "cp": the same TMA into a `CP_STAGES`-deep 16 KB ring, `tcgen05.cp.128x256b` -> TMEM by a 10th warp; A from TMEM.
 
 `mode` "dump" / "ref" are probes (HC5 bench): "dump" writes the swapped accumulator, "ref" runs the unswapped
 M = `ref_m` MMA (A = `low`, B = the same weight rows, staged in shared memory) and writes its accumulator; both
@@ -66,7 +68,10 @@ except ImportError:  # HC5 local compile check (no sglang): the same asm
 MAX_ROWS = 96
 _LDALL = __import__("os").environ.get("SGLANG_Q38_HC_UP_SWAP_LDALL", "0") == "1"  # HC5 bench variant
 _BH = 32  # hidden columns a CTA
-WSMEM_ROWS = int(__import__("os").environ.get("SGLANG_Q38_HC_UP_SWAP_WSMEM_ROWS", "64"))
+_ENV = __import__("os").environ
+WSMEM_ROWS = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_WSMEM_ROWS", "0"))  # rows <= this: w_path "smem"
+WCP_ROWS = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_WCP_ROWS", "0"))  # else rows <= this: "cp"; else "reg"
+CP_STAGES = int(_ENV.get("SGLANG_Q38_HC_UP_SWAP_CP_STAGES", "3"))
 
 
 def _tptr(addr, loc, ip):
@@ -136,6 +141,19 @@ def _st32(addr, vals, first: int, num: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _cp(taddr, desc, *, loc=None, ip=None):
+    """tcgen05.cp.cta_group::1.128x256b: 128 rows x 16 bf16 (a K16 slice, SW128 K-major descriptor) -> TMEM."""
+    nvvm.tcgen05_cp(nvvm.Tcgen05CpShape.SHAPE_128x256b, _tptr(taddr, loc, ip), Uint64(desc).ir_value(loc=loc, ip=ip),
+                    group=nvvm.CTAGroupKind.CTA_1, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _smid(*, loc=None, ip=None):
+    return Int32(llvm.inline_asm(T.i32(), [], "mov.u32 $0, %smid;", "=r", has_side_effects=True,
+                                 is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
+@dsl_user_op
 def _gtime(*, loc=None, ip=None):
     return Int64(llvm.inline_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", has_side_effects=True,
                                  is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
@@ -153,16 +171,22 @@ _SDESC = (1 << 16) | ((1024 >> 4) << 32) | (1 << 46) | (2 << 61)
 
 class HcUpGateSwapKernel:
     def __init__(self, n: int, hc: int, hidden: int, rank: int, ss: bool = False, release_early: bool = False,
-                 mode: str = "full", ref_m: int = 64, stamp: bool = False, w_smem: bool = False):
+                 mode: str = "full", ref_m: int = 64, stamp: bool = False, w_path: str = "reg",
+                 cp_stages: int = 3):
         assert hc == 4 and hidden % _BH == 0 and rank % 64 == 0 and rank // 2 <= 160
         assert n % 16 == 0 and 16 <= n <= (128 if mode == "ref" else MAX_ROWS)
         assert mode in ("full", "dump", "ref") and ref_m in (64, 128)
         assert mode != "ref" or n == ref_m, "ref: the low tile is the unswapped MMA's M tile"
         self.n, self.hc, self.hidden, self.rank = n, hc, hidden, rank
         self.ss, self.release_early, self.mode, self.ref_m = bool(ss), bool(release_early), mode, ref_m
-        # HC5 bench: globaltimer stamps of each CTA's phases into stamp_ptr [H / 32, 8] (full mode)
+        # HC5 bench: globaltimer stamps of each CTA's phases into stamp_ptr [H / 32, 16] (full mode; slot 8 = %smid)
         self.stamp = bool(stamp) and mode == "full"
-        self.w_smem = bool(w_smem) and mode != "ref"
+        assert w_path in ("reg", "smem", "cp") and 1 <= cp_stages <= rank // 64
+        self.w_smem = w_path == "smem" and mode != "ref"
+        self.w_cp = w_path == "cp" and mode != "ref"
+        self.w_reg = not (self.w_smem or self.w_cp)
+        self.cp_stages = cp_stages
+        self.w_warp = 9  # "cp": TMA + tcgen05.cp of the weights
         self.kb = rank // 64  # 64-wide K blocks (one TMA box / smem stage each)
         self.half = rank // 2  # bf16 of a weight row per epilogue thread (two threads a row)
         self.tm_d = 0  # accumulator columns [0, n) (ref: [0, 128))
@@ -170,7 +194,7 @@ class HcUpGateSwapKernel:
         self.tmem_cols = 128 if self.w_smem else 256
         assert self.w_smem or self.tm_a + rank // 2 <= self.tmem_cols
         self.ctl_warp = 8
-        self.threads = 32 * 9
+        self.threads = 32 * (10 if self.w_cp else 9)
         self.nh = n // 16  # 8-column TMEM chunks an epilogue warp reads (the two warps of a lane quarter split n)
 
     @cute.jit
@@ -191,7 +215,8 @@ class HcUpGateSwapKernel:
         tma_atom_b, tma_b = cute.nvgpu.make_tiled_tma_atom_B(b_op, b, b_one, mma_tiler, tiled_mma, cl.shape)
         self.tx_bytes = cute.size_in_bytes(BFloat16, b_one)
         # The weight slice of CTA blk as a 128-row tile: row L = jj + 8s + 32q is up row s*H + 32blk + 8q + jj.
-        a_staged = utils.sm100.make_smem_layout_a(tiled_mma, mma_tiler, BFloat16, self.kb)
+        a_staged = utils.sm100.make_smem_layout_a(tiled_mma, mma_tiler, BFloat16,
+                                                  self.cp_stages if self.w_cp else self.kb)
         w = cute.make_tensor(up_ptr, cute.make_layout(((8, 4, 4, hid // _BH), rank, 1),
                                                       stride=((rank, hid * rank, 8 * rank, _BH * rank), 1, 0)))
         a_op = utils.sm100.cluster_shape_to_tma_atom_A((1, 1), tiled_mma.thr_id)
@@ -202,11 +227,21 @@ class HcUpGateSwapKernel:
         mix = cute.make_tensor(mixed_ptr, cute.make_layout((m, hid), stride=(hid, 1)))
         rst = cute.make_tensor(rstd_ptr, cute.make_layout((m, hc), stride=(hc, 1)))
         dmp = cute.make_tensor(dump_ptr, cute.make_layout((m, hc * hid), stride=(hc * hid, 1)))
-        stp = cute.make_tensor(stamp_ptr, cute.make_layout((hid // _BH * 8,), stride=(1,)))
+        stp = cute.make_tensor(stamp_ptr, cute.make_layout((hid // _BH * 16,), stride=(1,)))
         self.kernel(tiled_mma, tma_atom_b, tma_b, b_staged, tma_atom_a, tma_a, a_staged, up_ptr, nrm, mix, rst, dmp,
                     stp, m).launch(
             grid=[hid // _BH, 1, 1], block=[self.threads, 1, 1], cluster=[1, 1, 1], stream=stream, use_pdl=_PDL
         )
+
+    @cute.jit
+    def _w_part(self, tiled_mma, tma_atom_a, mA_mkl, sA, bid):
+        """(smem stages, this CTA's K blocks) of the weight TMA."""
+        gA = cute.local_tile(mA_mkl, cute.slice_((128, self.n, 64), (None, 0, None)), (None, None, None))
+        tCgA = tiled_mma.get_slice(0).partition_A(gA)
+        tAsA, tAgA = cpasync.tma_partition(
+            tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3)
+        )
+        return tAsA, tAgA[(None, bid, None, 0)]
 
     @cute.kernel
     def kernel(self, tiled_mma: cute.TiledMma, tma_atom_b: cute.CopyAtom, mB_nkl: cute.Tensor,
@@ -224,6 +259,7 @@ class HcUpGateSwapKernel:
         class Storage:
             mbar_low: cute.struct.MemRange[Int64, self.kb]
             mbar_w: cute.struct.MemRange[Int64, self.kb]
+            mbar_c: cute.struct.MemRange[Int64, self.kb]
             mbar_a: Int64
             mbar_acc: Int64
             mbar_done: Int64
@@ -233,7 +269,7 @@ class HcUpGateSwapKernel:
         st = smem.allocate(Storage)
         sB = smem.allocate_tensor(element_type=BFloat16, layout=b_staged.outer, byte_alignment=1024,
                                   swizzle=b_staged.inner)
-        if cutlass.const_expr(self.w_smem):
+        if cutlass.const_expr(not self.w_reg):
             sA = smem.allocate_tensor(element_type=BFloat16, layout=a_staged.outer, byte_alignment=1024,
                                       swizzle=a_staged.inner)
         if cutlass.const_expr(self.mode == "ref"):
@@ -242,6 +278,7 @@ class HcUpGateSwapKernel:
                                       byte_alignment=1024)
         mbar_low = st.mbar_low.data_ptr()
         mbar_w = st.mbar_w.data_ptr()
+        mbar_c = st.mbar_c.data_ptr()
         mbar_a = st.mbar_a.ptr
         mbar_acc = st.mbar_acc.ptr
         mbar_done = st.mbar_done.ptr
@@ -253,8 +290,9 @@ class HcUpGateSwapKernel:
         rW = cute.make_rmem_tensor((half,), BFloat16)
         if cutlass.const_expr(self.stamp):
             if tidx == 32 * self.ctl_warp:
-                mS[bid * 8 + 0] = _gtime()
-        if cutlass.const_expr(not self.w_smem):
+                mS[bid * 16 + 0] = _gtime()
+                mS[bid * 16 + 8] = Int64(_smid())
+        if cutlass.const_expr(self.w_reg):
             if warp < 8:
                 wrow = (lane // 8) * hid + h0 + 8 * q + lane % 8
                 off = cute.assume(wrow * rank + hk * half, divby=8)
@@ -264,32 +302,59 @@ class HcUpGateSwapKernel:
             if lane == 0:
                 for i in cutlass.range_constexpr(self.kb):
                     cute.arch.mbarrier_init(mbar_low + i, 1)
-                    cute.arch.mbarrier_init(mbar_w + i, 1)
+                    if cutlass.const_expr(not self.w_cp):  # "cp": the weight warp owns mbar_w / mbar_c
+                        cute.arch.mbarrier_init(mbar_w + i, 1)
                 cute.arch.mbarrier_init(mbar_a, 256)
                 cute.arch.mbarrier_init(mbar_acc, 1)
                 cute.arch.mbarrier_init(mbar_done, 256)
             cute.arch.mbarrier_init_fence()
             if cutlass.const_expr(self.w_smem):
                 # The static weight slice, before the grid dependency: one TMA a K block.
-                gA = cute.local_tile(mA_mkl, cute.slice_((128, n, 64), (None, 0, None)), (None, None, None))
-                tCgA = tiled_mma.get_slice(0).partition_A(gA)
-                tAsA, tAgA = cpasync.tma_partition(
-                    tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3)
-                )
-                tAg = tAgA[(None, bid, None, 0)]
+                tAsA, tAg = self._w_part(tiled_mma, tma_atom_a, mA_mkl, sA, bid)
                 for i in cutlass.range_constexpr(self.kb):
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(mbar_w + i, self.w_tx_bytes)
                     cute.copy(tma_atom_a, tAg[(None, i)], tAsA[(None, i)], tma_bar_ptr=mbar_w + i)
             cute.arch.alloc_tmem(self.tmem_cols, st.tmem_hold.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
+        if cutlass.const_expr(self.w_cp):
+            if warp == self.w_warp:
+                if lane == 0:
+                    for i in cutlass.range_constexpr(self.kb):
+                        cute.arch.mbarrier_init(mbar_w + i, 1)
+                        cute.arch.mbarrier_init(mbar_c + i, 1)
+                cute.arch.mbarrier_init_fence()
+                tAsA, tAg = self._w_part(tiled_mma, tma_atom_a, mA_mkl, sA, bid)
+                for i in cutlass.range_constexpr(self.cp_stages):
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(mbar_w + i, self.w_tx_bytes)
+                    cute.copy(tma_atom_a, tAg[(None, i)], tAsA[(None, i)], tma_bar_ptr=mbar_w + i)
         cute.arch.sync_threads()
         tbase = cute.make_tensor(st.tmem_hold.ptr, cute.make_layout((1,)))[0]
+        if cutlass.const_expr(self.w_cp):
+            if warp == self.w_warp:
+                # K block i: wait its TMA, 4 x tcgen05.cp (K16 slices) into weight columns 96 + 32i + 8k, commit; then
+                # refill the stage with block i + stages once those copies have read it.
+                tAsA, tAg = self._w_part(tiled_mma, tma_atom_a, mA_mkl, sA, bid)
+                sa = sA.iterator.toint()
+                for i in cutlass.range_constexpr(self.kb):
+                    cute.arch.mbarrier_wait(mbar_w + i, 0)
+                    with cute.arch.elect_one():
+                        for k in cutlass.range_constexpr(4):
+                            _cp(tbase + self.tm_a + i * 32 + k * 8, Uint64(_SDESC) | Uint64(
+                                ((sa + (i % self.cp_stages) * 128 * 128 + k * 32) >> 4) & 0x3FFF))
+                        _commit(mbar_c + i)
+                    if cutlass.const_expr(i + self.cp_stages < self.kb):
+                        cute.arch.mbarrier_wait(mbar_c + i, 0)
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive_and_expect_tx(mbar_w + i + self.cp_stages, self.w_tx_bytes)
+                        cute.copy(tma_atom_a, tAg[(None, i + self.cp_stages)], tAsA[(None, i % self.cp_stages)],
+                                  tma_bar_ptr=mbar_w + i + self.cp_stages)
         if cutlass.const_expr(self.stamp):
             if tidx == 32 * self.ctl_warp:
-                mS[bid * 8 + 1] = _gtime()
+                mS[bid * 16 + 1] = _gtime()
 
-        if cutlass.const_expr(not self.w_smem):
+        if cutlass.const_expr(self.w_reg):
             if warp < 8:
                 if cutlass.const_expr(self.mode == "ref"):
                     # Thread row L = 32q + l at byte (L / 8) * 1024 + (L % 8) * 128 of each 16 KB K block, its 16-byte
@@ -328,7 +393,7 @@ class HcUpGateSwapKernel:
             cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.stamp):
                 if lane == 0:
-                    mS[bid * 8 + 3] = _gtime()
+                    mS[bid * 16 + 3] = _gtime()
             for i in cutlass.range_constexpr(self.kb):
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(mbar_low + i, self.tx_bytes)
@@ -336,24 +401,33 @@ class HcUpGateSwapKernel:
             if cutlass.const_expr(self.w_smem):
                 if cutlass.const_expr(self.stamp):
                     cute.arch.mbarrier_wait(mbar_w + self.kb - 1, 0)
+            elif cutlass.const_expr(self.w_cp):
+                if cutlass.const_expr(self.stamp):
+                    cute.arch.mbarrier_wait(mbar_c + self.kb - 1, 0)
             else:
                 cute.arch.mbarrier_wait(mbar_a, 0)
                 _fence_after()
             if cutlass.const_expr(self.stamp):
                 if lane == 0:
-                    mS[bid * 8 + 2] = _gtime()
+                    mS[bid * 16 + 2] = _gtime()
             t0 = cute.arch.clock64()
             if cutlass.const_expr(self.mode != "full"):
                 for i in cutlass.range_constexpr(self.kb):
                     cute.arch.mbarrier_wait(mbar_low + i, 0)
                     if cutlass.const_expr(self.w_smem):
                         cute.arch.mbarrier_wait(mbar_w + i, 0)
+                    if cutlass.const_expr(self.w_cp):
+                        cute.arch.mbarrier_wait(mbar_c + i, 0)
+                        _fence_after()
                 t0 = cute.arch.clock64()
             sb = sB.iterator.toint()
             for i in cutlass.range_constexpr(self.kb):
                 if cutlass.const_expr(self.mode == "full"):
                     if cutlass.const_expr(self.w_smem):
                         cute.arch.mbarrier_wait(mbar_w + i, 0)
+                    if cutlass.const_expr(self.w_cp):
+                        cute.arch.mbarrier_wait(mbar_c + i, 0)
+                        _fence_after()
                     cute.arch.mbarrier_wait(mbar_low + i, 0)
                 with cute.arch.elect_one():
                     for k in cutlass.range_constexpr(4):
@@ -370,13 +444,13 @@ class HcUpGateSwapKernel:
                                  i > 0 or k > 0, True)
             if cutlass.const_expr(self.stamp):
                 if lane == 0:
-                    mS[bid * 8 + 4] = _gtime()
+                    mS[bid * 16 + 4] = _gtime()
             with cute.arch.elect_one():
                 _commit(mbar_acc)
             if cutlass.const_expr(self.stamp):
                 cute.arch.mbarrier_wait(mbar_acc, 0)
                 if lane == 0:
-                    mS[bid * 8 + 5] = _gtime()
+                    mS[bid * 16 + 5] = _gtime()
             if cutlass.const_expr(self.mode != "full"):
                 cute.arch.mbarrier_wait(mbar_acc, 0)
                 t1 = cute.arch.clock64()
@@ -410,7 +484,7 @@ class HcUpGateSwapKernel:
                 _fence_after()
                 if cutlass.const_expr(self.stamp):
                     if tidx == 0:
-                        mS[bid * 8 + 6] = _gtime()
+                        mS[bid * 16 + 6] = _gtime()
                 inv_hc = Float32(1.0 / hc)
                 vl = []
                 if cutlass.const_expr(_LDALL):
@@ -444,7 +518,7 @@ class HcUpGateSwapKernel:
                             mX[r, col] = (tot * inv_hc).to(BFloat16)
                 if cutlass.const_expr(self.stamp):
                     if tidx == 0:
-                        mS[bid * 8 + 7] = _gtime()
+                        mS[bid * 16 + 7] = _gtime()
             else:
                 cute.arch.mbarrier_wait(mbar_acc, 0)
                 _fence_after()
@@ -480,12 +554,12 @@ class HcUpGateSwapKernel:
 _COMPILED: dict = {}
 
 
-def _launcher(n, hc, hidden, rank, ss, release_early, mode="full", ref_m=64, stamp=False, w_smem=False):
-    key = (n, hc, hidden, rank, bool(ss), bool(release_early), mode, ref_m, bool(stamp), _LDALL, bool(w_smem))
+def _launcher(n, hc, hidden, rank, ss, release_early, mode="full", ref_m=64, stamp=False, w_path="reg", cp_stages=3):
+    key = (n, hc, hidden, rank, bool(ss), bool(release_early), mode, ref_m, bool(stamp), _LDALL, w_path, cp_stages)
     fn = _COMPILED.get(key)
     if fn is None:
         kern = HcUpGateSwapKernel(n, hc, hidden, rank, ss=ss, release_early=release_early, mode=mode, ref_m=ref_m,
-                                  stamp=stamp, w_smem=w_smem)
+                                  stamp=stamp, w_path=w_path, cp_stages=cp_stages)
         g = cute.AddressSpace.gmem
         fake = 1 << 20
         ptrs = [make_ptr(BFloat16, fake, g, assumed_align=16) for _ in range(4)]
@@ -515,7 +589,7 @@ def n_for(rows: int) -> int:
 
 def hc_up_gate_swap(low: torch.Tensor, up: torch.Tensor, normed: torch.Tensor, hc_count: int,
                     release_early: bool = False, rstd: torch.Tensor | None = None,
-                    stamp: torch.Tensor | None = None, w_smem: bool | None = None) -> torch.Tensor:
+                    stamp: torch.Tensor | None = None, w_path: str | None = None) -> torch.Tensor:
     """`hc_up_gate_mean(low, up.t(), normed, hc_count, 32, ...)`'s result at 1..96 rows; `up` the contiguous
     [C*H, R] up weight. `rstd` (fp32 [>= rows, C], contiguous): the deferred-rstd form."""
     rows, rank = low.shape
@@ -524,10 +598,11 @@ def hc_up_gate_swap(low: torch.Tensor, up: torch.Tensor, normed: torch.Tensor, h
     mixed = torch.empty((-(-rows // 64) * 64, hidden), dtype=normed.dtype, device=normed.device)[:rows]
     if rows > 0:
         rp = mixed.data_ptr() if rstd is None else rstd.data_ptr()
-        # `stamp` (HC5 bench): int64 [H / 32 * 8] globaltimer stamps of each CTA's phases
-        ws = rows <= WSMEM_ROWS if w_smem is None else w_smem
+        # `stamp` (HC5 bench): int64 [H / 32 * 16] globaltimer stamps of each CTA's phases
+        if w_path is None:
+            w_path = "smem" if rows <= WSMEM_ROWS else "cp" if rows <= WCP_ROWS else "reg"
         _launcher(n_for(rows), hc_count, hidden, rank, rstd is not None, release_early, stamp=stamp is not None,
-                  w_smem=ws)(
+                  w_path=w_path, cp_stages=CP_STAGES)(
             rows, low.data_ptr(), up.data_ptr(), normed.data_ptr(), mixed.data_ptr(), rp, rp,
             mixed.data_ptr() if stamp is None else stamp.data_ptr(),
             _anchor(low.device))
@@ -535,13 +610,13 @@ def hc_up_gate_swap(low: torch.Tensor, up: torch.Tensor, normed: torch.Tensor, h
 
 
 def probe(low: torch.Tensor, up: torch.Tensor, hc_count: int, hidden: int, mode: str, ref_m: int = 64,
-          w_smem: bool = False):
+          w_path: str = "reg"):
     """HC5 probe: (fp32 logits [rows, C*H], MMA clocks [H / 32]) of the swapped ("dump") or unswapped ("ref") MMA."""
     rows, rank = low.shape
     d = torch.zeros((rows, hc_count * hidden), dtype=torch.float32, device=low.device)
     stamps = torch.zeros((hidden // _BH,), dtype=torch.int64, device=low.device)
     n = ref_m if mode == "ref" else n_for(rows)
-    _launcher(n, hc_count, hidden, rank, False, False, mode, ref_m, w_smem=w_smem)(
+    _launcher(n, hc_count, hidden, rank, False, False, mode, ref_m, w_path=w_path, cp_stages=CP_STAGES)(
         rows, low.data_ptr(), up.data_ptr(), low.data_ptr(), low.data_ptr(), d.data_ptr(), d.data_ptr(),
         stamps.data_ptr(), _anchor(low.device))
     return d, stamps
