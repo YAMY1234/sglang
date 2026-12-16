@@ -93,12 +93,17 @@ MAX_ROWS = 256
 E4M3_MAX = 448.0
 #: Floor of a row's maximum: an all-zero row quantizes to zeros at this scale.
 AMAX_FLOOR = 1e-12
-_SMEM_CAP = 232448 - 1024
+_SMEM_CAP = int(os.environ.get("SGLANG_Q38_MID_ROWS_SMEM_CAP", "232448")) - 1024
 #: Diagnosis only (DENSE3): SGLANG_Q38_MIDMM_NOFILL=1 at import completes each ring stage's transaction
 #: count without TMA (MMAs read stale shared memory), so a launch times the MMA issue alone. Hangs as of DENSE3.
 NOFILL = os.environ.get("SGLANG_Q38_MIDMM_NOFILL", "0") == "1"
 # nmw 2 end-of-CTA drain of the stage-release commits: "tma" (producer waits both last tiles), "mma" (each MMA warp waits its own last), "both", "none".
 NMW2_DRAIN = os.environ.get("SGLANG_Q38_MIDMM_NMW2_DRAIN", "both")
+# SGLANG_Q38_MID_ROWS_RING107=1 (DENSE4 R107): KS = 1 rings at MMA rows <= 64 (=2: <= 96; the in_proj) may
+# use sm_107's 327 KB of shared memory; every other plan keeps the 227 KB ring it had. The compiled-kernel caches
+# key on the ring depth a plan gets (`cap=_ring(...)`), so toggling RING107_CAP (one-boot A/B) never reuses a ring.
+RING107_ROWS = {"1": 64, "2": 96}.get(os.environ.get("SGLANG_Q38_MID_ROWS_RING107", "0"), 0)
+RING107_CAP = (334848 if RING107_ROWS else 232448) - 1024
 
 
 # ------------------------------------------------------------------------------------------
@@ -1040,7 +1045,8 @@ class _MidMm:
         inst_k = 32 if self.fp8 else 16
         kb = inst_k * self.plan.kpb * bpe
         k_tiles = self.k // (inst_k * self.plan.kpb) // self.ks
-        fit = (_SMEM_CAP - self.mbox_bytes - 4096) // ((BM + self.bn_cta) * kb)
+        cap = max(_SMEM_CAP, RING107_CAP) if self.ks == 1 and self.mpad <= RING107_ROWS else _SMEM_CAP
+        fit = (cap - self.mbox_bytes - 4096) // ((BM + self.bn_cta) * kb)
         return max(1, min(self.plan.stages, k_tiles, fit))
 
     def smem_bytes(self) -> int:
@@ -2239,10 +2245,16 @@ def _compiled_quant(k: int, pdl: bool):
 
 
 @functools.lru_cache(maxsize=None)
+def _ring(n: int, k: int, plan: Plan, mpad: int, fp8: bool, cap: tuple) -> int:
+    """The ring depth `plan` gets under the current caps (`cap` = (RING107_CAP, RING107_ROWS), the cache key)."""
+    return _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=0, pdl=True)._stages()
+
+
+@functools.lru_cache(maxsize=None)
 def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool = False,
-                 late: bool = False):
+                 late: bool = False, cap: int = 0):
     kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl, rtile=rtile, late=late)
-    assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
+    assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
     dev = "cuda"
     dt = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
     x = torch.empty(16, dtype=torch.uint8, device=dev)
@@ -2273,11 +2285,11 @@ INJ_PRE = int(os.environ.get("SGLANG_Q38_HC_FOLD_EPI_PRE", "0"))  # 1: ahead of 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mm_inject(n: int, k: int, plan: Plan, mpad: int, pdl: bool, hc: int, inj_logit: bool = False,
-                        inj_pre: int = 0):
+                        inj_pre: int = 0, cap: int = 0):
     """`_compiled_mm` for the bf16 split-K GEMM in inject mode (`inj` = `hc`)."""
     kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl, inj=hc, inj_logit=inj_logit,
                   inj_pre=inj_pre)
-    assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
+    assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
     dev = "cuda"
     bf, gm = cutlass.BFloat16, cute.AddressSpace.gmem
     x = torch.empty(64, dtype=torch.uint8, device=dev)
@@ -2326,7 +2338,8 @@ def mid_mm_inject(
     c = inject.shape[1]
     mpad = mma_rows(m) if mpad is None else mpad
     pre = INJ_PRE if pre is None else pre
-    fn = _compiled_mm_inject(n, k, plan, mpad, bool(pdl and _env_pdl()), c, bool(inject_logit), int(pre))
+    fn = _compiled_mm_inject(n, k, plan, mpad, bool(pdl and _env_pdl()), c, bool(inject_logit), int(pre),
+                             cap=_ring(n, k, plan, mpad, False, (RING107_CAP, RING107_ROWS)))
     if compile_only:
         return None
     assert x.dtype == w.dtype == hc.dtype == inject.dtype == norm_w.dtype == torch.bfloat16
@@ -2395,7 +2408,8 @@ def mid_mm_raw(
     w_mode = 0 if sw is None else (1 if sw.numel() == 1 else 2)
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     pdl = bool(pdl and _env_pdl())
-    fn = _compiled_mm(n, k, plan, mpad, fp8, w_mode, pdl, False, bool(late and pdl))
+    fn = _compiled_mm(n, k, plan, mpad, fp8, w_mode, pdl, False, bool(late and pdl),
+                      cap=_ring(n, k, plan, mpad, fp8, (RING107_CAP, RING107_ROWS)))
     dummy = out.data_ptr()
     ws = dummy
     if plan.red == 1 and plan.ks > 1:
@@ -2429,7 +2443,8 @@ def mid_mm_rt(x: torch.Tensor, w: torch.Tensor, plan: Plan, mtile: int = 64, pdl
     assert m >= 1 and n % 16 == 0 and mtile in (32, 64, 128)
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     pdl = bool(pdl and _env_pdl())
-    fn = _compiled_mm(n, k, plan, mtile, False, 0, pdl, True, bool(late and pdl))
+    fn = _compiled_mm(n, k, plan, mtile, False, 0, pdl, True, bool(late and pdl),
+                      cap=_ring(n, k, plan, mtile, False, (RING107_CAP, RING107_ROWS)))
     dummy = out.data_ptr()
     fn(m, x.data_ptr(), w.data_ptr(), out, dummy, dummy, dummy, dummy, dummy, dummy, dummy, *_NO_CONV)
     return out
@@ -2466,7 +2481,7 @@ CONV_EPI_FAST = os.environ.get("SGLANG_Q38_GDN_CONV_EPI_FAST", "0") == "1"
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mm_conv(
-    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool = False
+    n: int, k: int, plan: Plan, mpad: int, pdl: bool, cdim: int, ct: int, pad: int, fast: bool = False, cap: int = 0
 ):
     """`_MidMm` in conv mode: the bf16 KS = 1 GEMM with the lean conv on the weight tiles below
     `cdim` (`fast`: on channel pairs)."""
@@ -2474,7 +2489,7 @@ def _compiled_mm_conv(
         n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl,
         conv=(cdim, ct, pad, 1) if fast else (cdim, ct, pad),
     )
-    assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
+    assert kern.smem_bytes() <= max(_SMEM_CAP, RING107_CAP), (plan, kern.smem_bytes())
     dev = "cuda"
     bf, gm = cutlass.BFloat16, cute.AddressSpace.gmem
     x = torch.empty(16, dtype=torch.uint8, device=dev)
@@ -2558,7 +2573,8 @@ def mid_mm_conv_bf16(
         mpad = mma_rows(m)
     if fast is None:
         fast = CONV_EPI_FAST
-    fn = _compiled_mm_conv(n, k, plan, mpad, bool(pdl and _env_pdl()), c, seqlen, pad_slot_id, bool(fast))
+    fn = _compiled_mm_conv(n, k, plan, mpad, bool(pdl and _env_pdl()), c, seqlen, pad_slot_id, bool(fast),
+                           cap=_ring(n, k, plan, mpad, False, (RING107_CAP, RING107_ROWS)))
     if compile_only:
         return None
     assert x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and w.shape[1] == k
@@ -2680,7 +2696,7 @@ def precompile(mw: MidWeight, lo: int = 1, hi: int = MAX_ROWS, pdl: bool = True)
     w_mode = 0 if mw.scale is None else (1 if mw.scale.numel() == 1 else 2)
     keys = {(default_plan(mw.n, mw.k, m, mw.fp8), mma_rows(m)) for m in range(lo, hi + 1)}
     for plan, mpad in sorted(keys, key=str):
-        _compiled_mm(mw.n, mw.k, plan, mpad, mw.fp8, w_mode, pdl)
+        _compiled_mm(mw.n, mw.k, plan, mpad, mw.fp8, w_mode, pdl, cap=_ring(mw.n, mw.k, plan, mpad, mw.fp8, (RING107_CAP, RING107_ROWS)))
     if mw.fp8:
         _compiled_quant(mw.k, pdl)
     return len(keys)

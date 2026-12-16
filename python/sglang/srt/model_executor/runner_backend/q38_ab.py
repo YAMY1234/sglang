@@ -108,6 +108,11 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
+    # DENSE4 R107 (q38fn-rubin-dense4 369f979f1d2): the KS = 1 ring cap (compiled kernels key on the ring it gives) and
+    # the in_proj table (_inproj() below rebuilds it from both R107 and CTA2)
+    "SGLANG_Q38_MID_ROWS_RING107": [(f"{_MR}.mid_rows_mm", "RING107_CAP",
+                                     lambda v: (334848 if v in ("1", "2") else 232448) - 1024),
+                                    (f"{_MR}.mid_rows_mm", "RING107_ROWS", lambda v: {"1": 64, "2": 96}.get(v or "0", 0))],
     # DEPSTACK4 composite levers (render keys of the vtqe hours): VT, QE, hpc1 window, OUT80
     "SGLANG_Q35MF_BK_VEC_COPY": [("sglang.kernels.ops.memory.small_field_copy", "_VEC", _b())],
     "SGLANG_Q38_LOGIT_TOPK_V2": [("sglang.kernels.ops.sampling.logits_topk", "_V2", _b())],
@@ -178,8 +183,18 @@ def _set(key, value):
         sys.modules[_MR]._OUT = _o80(_out0, int(value)) if int(value or 0) else _out0
     if key.startswith("SGLANG_Q38_HC_R1C_K") and _HC in sys.modules:
         sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
-    if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
-        sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
+    if key in _INPROJ_KEYS and _MR in sys.modules:
+        sys.modules[_MR]._INPROJ = _inproj()
+
+
+_INPROJ_KEYS = ("SGLANG_Q38_MID_ROWS_INPROJ_CTA2", "SGLANG_Q38_MID_ROWS_RING107")
+
+
+def _inproj():
+    """_INPROJ for the current CTA2 and R107 values, from the boot table (both off at boot; they touch disjoint rows)."""
+    t = _cta2(_in0) if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_CTA2") == "1" else _in0
+    r = {"1": 64, "2": 96}.get(os.environ.get("SGLANG_Q38_MID_ROWS_RING107") or "0", 0)
+    return sys.modules[_MR].ring107_inproj(t, r) if r else t
 
 
 def prepare():
@@ -212,9 +227,10 @@ def prepare():
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401
 
         _out0 = sys.modules[_MR]._OUT
-    if any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS):
-        assert _BOOT["SGLANG_Q38_MID_ROWS_INPROJ_CTA2"] != "1" and os.environ.get("SGLANG_Q38_MID_ROWS_NMW2") != "1", (
-            "boot SGLANG_Q38_MID_ROWS_INPROJ_CTA2 and _NMW2 off (they rewrite _INPROJ)")
+    if any(k in a for a in _ARMS for k in _INPROJ_KEYS):
+        assert (os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_CTA2") != "1" and os.environ.get("SGLANG_Q38_MID_ROWS_NMW2") != "1"
+                and os.environ.get("SGLANG_Q38_MID_ROWS_RING107") in (None, "0")), (
+            "boot SGLANG_Q38_MID_ROWS_INPROJ_CTA2, _NMW2 and _RING107 off (they rewrite _INPROJ)")
         import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401,F811
 
         _in0 = sys.modules[_MR]._INPROJ
