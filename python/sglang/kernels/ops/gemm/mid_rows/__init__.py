@@ -14,6 +14,11 @@ _INPROJ = ((64, "op", Plan(1, 8, 5, 2, 16)), (96, "fine", Plan(1, 4, 8, 4, 16)),
 _OUT = ((17, 28, 32, Plan(12, 2, 8, 2)), (29, 32, 32, Plan(6, 4, 10, 1)), (33, 36, 48, Plan(6, 4, 10, 1)), (37, 40, 48, Plan(6, 4, 8, 2)),
         (41, 48, 48, Plan(6, 4, 10, 1)), (49, 64, 64, Plan(6, 4, 8, 2)), (65, 80, 80, Plan(6, 4, 4, 2)), (81, 96, 96, Plan(6, 4, 8, 2)),
         (97, 112, 112, Plan(6, 4, 8, 2)), (113, 128, 128, Plan(6, 4, 6, 2)), (129, 144, 144, Plan(6, 4, 6, 2)))
+# SGLANG_Q38_MID_ROWS_OUT_MAX_ROWS (default 144 = TRT's table): out_proj on mid_rows up to this row count; 145..256
+# rows otherwise fall back to cuBLAS (nvjet 64x48, ~9 us exposed at 192 rows on VR200). Plans: DSTEP2 OUTX sweep.
+_OUT_MAX = int(os.environ.get("SGLANG_Q38_MID_ROWS_OUT_MAX_ROWS", "144"))
+_OUT_WIDE = tuple((lo, lo + 15, lo + 15, Plan(8, 4, 10, 2)) for lo in range(145, 257, 16))
+_OUT = tuple(r for r in _OUT + _OUT_WIDE if r[0] <= _OUT_MAX)
 # SGLANG_Q38_MID_ROWS_INPROJ_DEEP=1: at <= 64 rows a deeper ring of half-size stages (kpb 4; same k order, bitwise).
 # The post-wait stream is bound by ring bytes in flight, not by the MMAs (dres/A2-README.md).
 if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_DEEP", "0") == "1":
