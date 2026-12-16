@@ -64,6 +64,8 @@ class SchedulerInvariantChecker:
     # The chunked-prefill request parked between chunks is in neither batch;
     # it still owns its KV row.
     get_chunked_req: Callable = field(default=lambda: None)
+    # Full-pool tokens held outside the tree and request rows (PHOR D's retained prompts).
+    get_external_held_tokens: Callable = field(default=lambda: 0)
     count_req_pool_leak_warnings: int = 0
     count_memory_leak_warnings: int = 0
     recent_busy_msgs: Deque[str] = field(
@@ -96,7 +98,10 @@ class SchedulerInvariantChecker:
         # The token sub-pool's capacity as the stats report it: the sized cap
         # with a window, the schedulable token count with state.
         total = ps.full_capacity
-        session_held = self.pool_stats_observer.session_held_tokens()
+        session_held = (
+            self.pool_stats_observer.session_held_tokens()
+            + self.get_external_held_tokens()
+        )
         if ps.is_hybrid_swa or ps.is_hybrid_ssm:
             protected = self.tree_cache.full_protected_size()
         else:
