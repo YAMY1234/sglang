@@ -595,7 +595,27 @@ struct MuseSparkAllGatherNormResidual {
         int64_t(num_rows) * kHidden * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
     uint32_t grid = num_rows * kClusterSize;
     if constexpr (kClusterSize == 1) {
-      grid = std::min<uint32_t>(num_rows, push.default_blocks);
+      // Rows are latency bound (poll then norm): up to 4 co-resident blocks per SM instead of one.
+      static const uint32_t resident = [] {
+        int dev = 0, sms = 0, occ = 0;
+        RuntimeDeviceCheck(cudaGetDevice(&dev));
+        RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ,
+            muse_spark_all_gather_norm_residual_row_kernel<
+                kHidden,
+                kWorld,
+                kNumThreads,
+                kUsePDL,
+                kPrefetchWeights,
+                kPostNormIsInputScale,
+                kHasPostWeight,
+                kHasGate>,
+            kNumThreads,
+            0));
+        return static_cast<uint32_t>(std::min(occ, 4) * sms);
+      }();
+      grid = std::min<uint32_t>(num_rows, std::max(push.default_blocks, resident));
     }
 
     const auto params = muse_ag_norm::Params{

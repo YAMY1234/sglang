@@ -39,6 +39,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -485,6 +486,14 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
+def _apply_endpoint_metadata_gate(polls, decode_reqs, metadata_buffers, *, transfer_queue):
+    """Vote completed receives in the same native TP reduction as pending transfers."""
+    eager_aborts = getattr(transfer_queue, "_eager_aborts", ())
+    for i, poll_val in enumerate(polls):
+        if poll_val == int(KVPoll.Success):
+            decode_reqs[i].vote_window_receipt(polls, i, metadata_buffers, eager_aborts)
+
+
 def kv_layout_signature(kv_args: KVArgs) -> int:
     """Identify the KV layout a checksum digests.
 
@@ -561,6 +570,7 @@ def check_state_wire(
                 "draft model and front rows, or a prefill keeping more."
             )
     from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.speculative.dflash_draft_window import DRAFT_WINDOW_WIRE_KEY
 
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
@@ -574,6 +584,13 @@ def check_state_wire(
                 f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
                 f"{role} server, or set it to 1 on both and align the flags the "
                 "ring needs."
+            )
+        if wire[:-1] == other and wire[-1][1] == DRAFT_WINDOW_WIRE_KEY:
+            raise RuntimeError(
+                f"PD state entry mismatch: only the {role} server keeps its DFLASH "
+                "draft KV in the target's SWA slots. Set "
+                "SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA to the same value on both "
+                "servers, with the same draft model and draft attention backend."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -609,24 +626,40 @@ def check_stage_state_wires(
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+def _newest_window_pages(kv_args: KVArgs, state_indices, peer_state_indices):
+    """``state_indices`` with each window entry longer than its peer's cut to
+    its newest pages; the input itself when none is."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
-    state_types = getattr(kv_args, "state_types", None) or []
-    aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+    cut = None
+    for i, state_type in enumerate(getattr(kv_args, "state_types", None) or ()):
+        if state_type not in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
             continue
-        if i >= len(aligned) or i >= len(dst_state_indices):
+        if i >= len(state_indices) or i >= len(peer_state_indices):
             continue
-        src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
+        pages, peer = state_indices[i], peer_state_indices[i]
+        if pages is None or peer is None or len(pages) <= len(peer):
             continue
-        aligned[i] = src[len(src) - len(dst) :]
-    return aligned
+        if cut is None:
+            cut = list(state_indices)
+        cut[i] = pages[len(pages) - len(peer) :]
+    return state_indices if cut is None else cut
+
+
+def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """The prefill's lists, each window entry (its pages, or their block scales)
+    paired with the decode's by token position. Both lists of an entry end at
+    the request's last token, so a longer prefill list keeps its newest pages."""
+    return _newest_window_pages(kv_args, prefill_state_indices, dst_state_indices)
+
+
+def align_window_destinations(
+    kv_args: KVArgs, prefill_state_indices, dst_state_indices
+):
+    """The decode's lists, paired as in `align_window_tails`: a prefill that
+    holds fewer window rows (it resumed from the readers' window) fills the
+    decode's newest slots."""
+    return _newest_window_pages(kv_args, dst_state_indices, prefill_state_indices)
 
 
 def state_indices_per_entry(
@@ -674,13 +707,14 @@ def poll_and_all_reduce(
     gloo_group: dist.ProcessGroup,
     decode_reqs=None,
     metadata_buffers: Optional[MetadataBuffers] = None,
+    metadata_gate=_apply_metadata_gate,
 ):
     # at a certain prob, the poll is failed to simulate failure
     polls = _poll_with_failure_injection(pollers)
 
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
-        _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+        metadata_gate(polls, decode_reqs, metadata_buffers)
     return _all_reduce_polls(polls, gloo_group)
 
 
@@ -747,6 +781,7 @@ def poll_and_all_reduce_with_staging(
     gloo_group: dist.ProcessGroup,
     metadata_buffers: Optional[MetadataBuffers] = None,
     pollers=None,
+    metadata_gate=_apply_metadata_gate,
 ):
     """Staging-aware polling: advance scatter, demote incomplete transfers, all_reduce."""
     for decode_req in decode_reqs:
@@ -774,7 +809,7 @@ def poll_and_all_reduce_with_staging(
                 raw_polls[i] = int(KVPoll.Transferring)
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if metadata_buffers is not None:
-        _apply_metadata_gate(raw_polls, decode_reqs, metadata_buffers)
+        metadata_gate(raw_polls, decode_reqs, metadata_buffers)
     return _all_reduce_polls(raw_polls, gloo_group)
 
 
@@ -1738,6 +1773,7 @@ def build_staging_slot_metadata(
     num_draft_entries: int,
     kv_pool,
     draft_kv_pool,
+    num_hidden_layers: Optional[int] = None,
 ):
     """Buffers and per-slot layer ids for the staging gather.
 
@@ -1761,6 +1797,32 @@ def build_staging_slot_metadata(
             draft_kv_pool = inner
     if not isinstance(kv_pool, MHAKVView):
         return None
+
+    # Unified envelopes omit ids; staging needs the per-layer views' model ids.
+    target_ids = list(getattr(kv_pool, "model_layer_ids", ()))
+    if (
+        num_hidden_layers is not None
+        and len(target_ids) == len(kv_pool.k_buffer)
+        and len(kv_layer_ids or []) != 2 * len(kv_pool.k_buffer) + num_draft_entries
+    ):
+        k_buffers, v_buffers = list(kv_pool.k_buffer), list(kv_pool.v_buffer)
+        ids = target_ids
+        if num_draft_entries:
+            if not isinstance(draft_kv_pool, MHAKVView):
+                if get_parallel().pp_size > 1:
+                    raise RuntimeError("Muse staging requires an MHA draft KV view")
+                return k_buffers, v_buffers, []
+            draft_ids = list(getattr(draft_kv_pool, "model_layer_ids", ()))
+            if len(draft_ids) != len(draft_kv_pool.k_buffer):
+                raise RuntimeError("Staged draft buffers require per-layer model ids")
+            if len(draft_ids) * 2 != num_draft_entries:
+                raise RuntimeError(
+                    "Staged draft buffer count must match registered entries"
+                )
+            ids += remap_draft_layer_ids(draft_ids, num_hidden_layers)
+            k_buffers += list(draft_kv_pool.k_buffer)
+            v_buffers += list(draft_kv_pool.v_buffer)
+        return k_buffers, v_buffers, ids + ids
 
     ids = list(kv_layer_ids or [])
     num_target = len(ids) - num_draft_entries
@@ -2036,17 +2098,25 @@ def setup_state_kv_args(
     window_tails: Optional[Dict[str, int]] = None,
     draft_kv_ring: Optional[DFlashDraftKVRing] = None,
     empty_draft_kv_ring: bool = False,
+    label_swa_model_ids: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
     A DFLASH draft KV ring's rows and floor go after the storage's entries:
     readers that zip against the storage's wire entries skip them, and the wire
-    check and the checksum filter find them there."""
+    check and the checksum filter find them there. So does a DFLASH draft
+    window (`dflash_draft_window`), one SWA entry on the target's SWA pages."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.speculative.dflash_draft_window import (
+        DRAFT_WINDOW_WIRE_KEY,
+        draft_window_state_entry,
+        is_draft_window_pool,
+    )
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2071,6 +2141,22 @@ def setup_state_kv_args(
     for entry in storage.wire_entries():
         region = storage.regions(entry.sub_pool, part=entry.part)
         state_type = _wire_state_type(entry.state_type)
+        layer_ids = list(region.layer_ids)
+        if (
+            label_swa_model_ids
+            and state_type == StateType.SWA
+            and not layer_ids
+            and region.kv_layout == "nhd"
+        ):
+            # Static SWA regions can omit global ids required for PP pairing.
+            view = storage.view(entry.sub_pool)
+            model_ids = list(getattr(view, "model_layer_ids", ()))
+            if model_ids and len(region.ptrs) == 2 * len(model_ids):
+                layer_ids = model_ids + model_ids
+            elif region.ptrs and get_parallel().pp_size > 1:
+                raise RuntimeError(
+                    "Muse PP SWA transfer requires one model layer id per K/V pair"
+                )
         append_state_component(
             kv_args,
             state_type,
@@ -2080,7 +2166,7 @@ def setup_state_kv_args(
             list(region.dim_per_tensor),
             list(region.conv_shard_groups),
             list(region.slice_outer_counts),
-            list(region.layer_ids),
+            layer_ids,
             sub_pool=storage.entry_sub_pool(entry),
             wire_key=storage.entry_wire_key(entry),
         )
@@ -2096,6 +2182,25 @@ def setup_state_kv_args(
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
         )
+    kv_args.draft_window_state_index = None
+    kv_args.draft_window_total_kv_heads = 0
+    if is_draft_window_pool(draft_token_to_kv_pool):
+        ptrs, lens, item_lens, layer_ids = draft_window_state_entry(
+            draft_token_to_kv_pool, total_kv_layers=total_kv_layers
+        )
+        kv_args.draft_window_state_index = len(kv_args.state_types)
+        kv_args.draft_window_total_kv_heads = (
+            draft_token_to_kv_pool.dflash_draft_window_total_kv_heads
+        )
+        append_state_component(
+            kv_args,
+            StateType.SWA,
+            ptrs,
+            lens,
+            item_lens,
+            layer_ids=layer_ids,
+            wire_key=DRAFT_WINDOW_WIRE_KEY,
+        )
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         append_state_component(
@@ -2108,9 +2213,20 @@ def setup_state_kv_args(
         # A PP stage without the draft keeps empty slots and sends nothing for them.
         append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    # A window entry without a sub-pool (a static pool's, the draft window on its
+    # pages) carries the static window's tail.
+    static_tail = (window_tails or {}).get(BaseSWAKVPool.WINDOW_SUB_POOL)
     kv_args.state_window_tails = [
-        (window_tails or {}).get(sub_pool) if sub_pool is not None else None
-        for sub_pool in kv_args.state_sub_pools
+        (
+            (window_tails or {}).get(sub_pool)
+            if sub_pool is not None
+            else (
+                static_tail
+                if state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+                else None
+            )
+        )
+        for state_type, sub_pool in zip(kv_args.state_types, kv_args.state_sub_pools)
     ]
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (

@@ -317,6 +317,19 @@ def count_pool_hits(results: dict[str, List[bool]]) -> dict[str, int]:
     }
 
 
+def sidecar_transfers_complete(
+    pool_transfers: Optional[List[PoolTransfer]], pool_hits: dict[str, int]
+) -> bool:
+    """Whether every non-KV-derived sidecar read got all its pages; KV-derived
+    pools fold their hits into the KV completed tokens instead."""
+    return all(
+        transfer.keys is not None
+        and pool_hits.get(transfer.name, 0) == len(transfer.keys)
+        for transfer in pool_transfers or ()
+        if transfer.indices_from_pool != PoolName.KV
+    )
+
+
 def disabled_l3_layout(
     reason: str, *, backend: Optional[str] = None, page_size: Optional[int] = None
 ) -> dict:

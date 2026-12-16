@@ -29,6 +29,11 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.managed_l3 import (
+    ManagedL3Lru,
+    _obj_size,
+    resolve_managed_l3_budget,
+)
 from sglang.srt.observability.metrics_collector import StorageMetrics
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
@@ -36,6 +41,14 @@ SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
 
 logger = logging.getLogger(__name__)
+# w20f: off by default. Leasing every fresh put removes the master's put-only-first order,
+# so a reused chain loses to one-shot churn written after its last touch (rig 8975).
+_W20_TOUCH_ON_WRITE = os.getenv("SGLANG_HICACHE_L3_TOUCH_ON_WRITE", "0").strip().lower() in ("1", "true", "yes", "on")
+# w26 F1 (overlay-dr): demote refresh. With SGLANG_HICACHE_L3_DEMOTE_REFRESH=1 every storage write
+# also refreshes the keys that are already present (batch_get_replica_desc: w20 mcpolicy 8969 kept
+# 30/30 desc-touched objects vs 9/30 exist-touched), and touch-on-write uses the same desc touch.
+# The urc decides which nodes to re-write (hicache_l3_refresh); this file only does the per-rank IO.
+_W26_DR = os.getenv("SGLANG_HICACHE_L3_DEMOTE_REFRESH", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -877,6 +890,27 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.prefetch_bandwidth = []
             self.backup_bandwidth = []
 
+            self.managed_l3 = None
+            budget = resolve_managed_l3_budget(self.pp_rank, self.pp_size)
+            if budget is not None:
+                if self.unified_suffixes is not None:
+                    raise ValueError(
+                        "SGLANG_HICACHE_L3_MANAGED_EVICTION does not support the "
+                        "unified key scheme: its objects are shared across ranks."
+                    )
+                self.managed_l3 = ManagedL3Lru(
+                    budget,
+                    self._managed_remove,
+                    evict_ratio=envs.SGLANG_HICACHE_L3_MANAGED_EVICT_RATIO.get(),
+                    name=f" pp{self.pp_rank} r{self.local_rank}",
+                )
+                logger.info(
+                    "Managed L3 eviction on: pp rank %d budget %.1f GiB "
+                    "(run the Mooncake master with eviction off)",
+                    self.pp_rank,
+                    budget / (1 << 30),
+                )
+
         except ValueError as e:
             logger.error("Configuration loading failed: %s", e)
             raise
@@ -1450,11 +1484,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfers: List[PoolTransfer],
         is_set: bool,
         session_id: Optional[str] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ):
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
         prepared = []
         all_key_strs = []
+        all_page_ids = []
+        managed_pages = []
         all_ptrs = []
         all_sizes = []
         all_group_ids = []
@@ -1476,6 +1513,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             key_strs = self._tag_keys(key_strs)
             start = len(all_key_strs)
             all_key_strs.extend(key_strs)
+            if self.managed_l3 is not None:
+                all_page_ids.extend(
+                    tagged_keys[j // key_multiplier] for j in range(len(key_strs))
+                )
+                managed_pages.extend(tagged_keys)
             buffer_requests.append(
                 (host_pool, host_indices, key_strs, key_multiplier, start)
             )
@@ -1517,26 +1559,59 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             assert exist_result is not None
             io_results = [0 if state == 1 else -1 for state in exist_result]
             missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
+            if _W26_DR:
+                st = self._w26_st()
+                st["set_ops"] += 1
+                refset = self.__dict__.get("_dr_refresh_keys")
+                is_ref = False
+                if refset:
+                    for t in transfers:
+                        k0 = t.keys[0] if t.keys else None
+                        if k0 is not None and k0 in refset:
+                            refset.discard(k0)
+                            is_ref = True
+                n_present = len(all_key_strs) - len(missing_idx)
+                if is_ref:
+                    st["ref_ops"] += 1
+                    st["ref_present"] += n_present
+                    st["ref_missing"] += len(missing_idx)
+                else:
+                    st["other_present"] += n_present
+                if n_present:
+                    self._w26_touch(
+                        [k for k, state in zip(all_key_strs, exist_result) if state == 1]
+                    )
+            managed_chain = (
+                self._managed_chain(extra_info, managed_pages)
+                if self.managed_l3 is not None
+                else []
+            )
             if missing_idx:
-                put_results = self._put_batch_zero_copy_impl(
+                put_results = self._put_managed(
                     [all_key_strs[i] for i in missing_idx],
                     [all_ptrs[i] for i in missing_idx],
                     [all_sizes[i] for i in missing_idx],
                     self._filter_group_ids(
                         all_group_ids if all_group_ids else None, missing_idx
                     ),
-                    session_ids=(
+                    (
                         [session_id] * len(missing_idx)
                         if session_id and self._supports_session_ids
                         else None
                     ),
+                    [all_page_ids[i] for i in missing_idx] if managed_chain else [],
+                    managed_chain,
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+            elif managed_chain:
+                self.managed_l3.touch_chain(managed_chain)
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
             )
+            if self.managed_l3 is not None:
+                self._managed_touch_read(all_page_ids, io_results)
 
         results: dict = {}
         for name, key_multiplier, start, end in prepared:
@@ -1604,7 +1679,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict:
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            return self._batch_io_v2(transfers, is_set=False)
+            return self._batch_io_v2(transfers, is_set=False, extra_info=extra_info)
 
     def batch_set_v2(
         self,
@@ -1618,7 +1693,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             session_id = (
                 (extra_info.extra_info or {}).get("session_id") if extra_info else None
             )
-            return self._batch_io_v2(transfers, is_set=True, session_id=session_id)
+            return self._batch_io_v2(
+                transfers, is_set=True, session_id=session_id, extra_info=extra_info
+            )
 
     def _get_mha_split_heads_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = (
@@ -1792,6 +1869,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 result if result == size else -1
                 for result, size in zip(get_results, buffer_sizes)
             ]
+        if self.managed_l3 is not None and keys:
+            km = max(1, len(key_strs) // len(keys))
+            self._managed_touch_read(
+                [keys[i // km] for i in range(len(key_strs))], get_results
+            )
         return self._batch_postprocess(get_results, is_set_operate=False)
 
     def batch_set_v1(
@@ -1809,6 +1891,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # its trace_id/span_id reach the bridge so backup spans correlate to
         # the (real or virtual) root.
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            # w26 dr2: refresh ops are attributed by their first raw page hash (before tagging).
+            dr_ref = False
+            if _W26_DR:
+                refset = self.__dict__.get("_dr_refresh_keys")
+                if refset and keys and keys[0] in refset:
+                    refset.discard(keys[0])
+                    dr_ref = True
             # Apply config prefix if available.
             keys = self._tag_keys(keys)
 
@@ -1822,6 +1911,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 else None
             )
             exist_result = self._batch_exist(key_strs)
+            if _W26_DR:
+                # w26 dr2 (fix after 9096): the KV main pool is written here (page_set_func ->
+                # batch_set_v1), not via _batch_io_v2, so 9096 never touched the KV pages of a
+                # refresh, only sidecars. Present pages are desc-touched (exist alone is not an
+                # access that survives the never-read-first eviction, w20 8969).
+                st = self._w26_st()
+                st["v1_ops"] = st.get("v1_ops", 0) + 1
+                present = [k for k, e in zip(key_strs, exist_result) if e == 1]
+                n_miss = len(key_strs) - len(present)
+                if dr_ref:
+                    st["v1_ref_ops"] = st.get("v1_ref_ops", 0) + 1
+                    st["v1_ref_present"] = st.get("v1_ref_present", 0) + len(present)
+                    st["v1_ref_missing"] = st.get("v1_ref_missing", 0) + n_miss
+                else:
+                    st["v1_other_present"] = st.get("v1_other_present", 0) + len(present)
+                if present:
+                    self._w26_touch(present)
 
             set_keys = []
             set_buffer_ptrs = []
@@ -1837,14 +1943,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 else:
                     set_results[i] = 0
 
+            managed_chain = (
+                self._managed_chain(extra_info, keys)
+                if self.managed_l3 is not None
+                else []
+            )
             # Only set non-existing keys to storage
             if len(set_keys) > 0:
                 start_time = time.perf_counter()
-                put_results = self._put_batch_zero_copy_impl(
+                put_results = self._put_managed(
                     set_keys,
                     set_buffer_ptrs,
                     set_buffer_sizes,
                     self._filter_group_ids(group_ids, set_indices),
+                    None,
+                    [keys[i // key_multiplier] for i in set_indices],
+                    managed_chain,
                 )
                 end_time = time.perf_counter()
 
@@ -1862,6 +1976,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
                 for i in range(len(set_indices)):
                     set_results[set_indices[i]] = put_results[i]
+                if _W26_DR and dr_ref and not _W20_TOUCH_ON_WRITE:
+                    # A refresh re-put is the demote-time stamp: make it an access too
+                    # (with TOUCH_ON_WRITE the put path already touched it).
+                    ok = [k for k, r in zip(set_keys, put_results) if r == 0]
+                    if ok:
+                        self._w26_touch(ok)
+                        st = self._w26_st()
+                        st["v1_ref_reput_touch"] = st.get("v1_ref_reput_touch", 0) + len(ok)
+            elif managed_chain:
+                self.managed_l3.touch_chain(managed_chain)
 
             return self._batch_postprocess(set_results, is_set_operate=True)
 
@@ -2017,10 +2141,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             exist_result = self._batch_exist(query_keys)
+        hit_pages = len(query_keys) // key_multiplier
         for i in range(len(query_keys)):
             if exist_result[i] != 1:
-                return i // key_multiplier
-        return len(query_keys) // key_multiplier
+                hit_pages = i // key_multiplier
+                break
+        if getattr(self, "managed_l3", None) is not None and keys:
+            # The store leases what this query found: refresh it here too.
+            self.managed_l3.note_query(keys, hit_pages)
+        return hit_pages
 
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
@@ -2029,8 +2158,159 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def clear(self) -> None:
         self.store.remove_all()
+        if getattr(self, "managed_l3", None) is not None:
+            self.managed_l3.reset()
+
+    def _managed_remove(self, keys: List[str]) -> List[int]:
+        codes: List[int] = []
+        for i in range(0, len(keys), 4096):
+            codes.extend(self.store.batch_remove(keys[i : i + 4096], False))
+        return codes
+
+    def _managed_chain(self, extra_info, tagged_page_keys: List[str]) -> List[str]:
+        """Tagged prefix chain of a call: its prefix_keys, then its own pages."""
+        prefix = getattr(extra_info, "prefix_keys", None) if extra_info else None
+        chain = self._tag_keys(list(prefix)) if prefix else []
+        seen = set(chain)
+        for key in tagged_page_keys:
+            if key not in seen:
+                seen.add(key)
+                chain.append(key)
+        return chain
+
+    def _managed_touch_read(self, page_ids: List[str], results: List[int]) -> None:
+        """Refresh the pages whose objects were all read."""
+        m = self.managed_l3
+        if m is None or not page_ids:
+            return
+        bad = {pid for pid, res in zip(page_ids, results) if res <= 0}
+        order = []
+        seen = set()
+        for pid in page_ids:
+            if pid not in bad and pid not in seen:
+                seen.add(pid)
+                order.append(pid)
+        m.touch_chain(order)
+
+    def _w26_st(self) -> dict:
+        st = self.__dict__.get("_dr_st")
+        if st is None:
+            st = dict(set_ops=0, ref_ops=0, ref_present=0, ref_missing=0, other_present=0,
+                      touch_calls=0, touch_keys=0, touch_ms=0.0, touch_err=0, desc_api=-1,
+                      tow_calls=0, tow_keys=0, tow_ms=0.0)
+            self.__dict__["_dr_st"] = st
+        return st
+
+    def _w26_touch(self, keys: List[str]) -> None:
+        """Refresh the master's eviction rank of keys (desc; exist if the API lacks desc)."""
+        if not keys:
+            return
+        st = self._w26_st()
+        fn = getattr(self.store, "batch_get_replica_desc", None)
+        st["desc_api"] = 1 if fn is not None else 0
+        t0 = time.perf_counter()
+        try:
+            for i in range(0, len(keys), 4096):
+                if fn is not None:
+                    fn(keys[i : i + 4096])
+                else:
+                    self._batch_exist(keys[i : i + 4096])
+        except Exception as e:  # never fail a backup on the touch
+            st["touch_err"] += 1
+            if st["touch_err"] <= 5:
+                logger.warning("w26 dr touch failed: %r", e)
+        st["touch_calls"] += 1
+        st["touch_keys"] += len(keys)
+        st["touch_ms"] += (time.perf_counter() - t0) * 1e3
+
+    def _put_managed(
+        self,
+        key_strs: List[str],
+        buffer_ptrs: List[Any],
+        buffer_sizes: List[Any],
+        group_ids: Optional[List[str]],
+        session_ids: Optional[List[str]],
+        page_ids: List[str],
+        chain: List[str],
+    ) -> List[int]:
+        """Put with managed eviction: make room, put, account, refresh the chain."""
+        m = self.managed_l3
+        if m is None:
+            return self._put_batch_zero_copy_impl(
+                key_strs, buffer_ptrs, buffer_sizes, group_ids, session_ids=session_ids
+            )
+        sizes = [_obj_size(size) for size in buffer_sizes]
+        protect = set(chain)
+        protect.update(page_ids)
+        m.touch_chain(chain)
+        m.reserve(sum(sizes), protect)
+        results = list(
+            self._put_batch_zero_copy_impl(
+                key_strs, buffer_ptrs, buffer_sizes, group_ids, session_ids=session_ids
+            )
+        )
+        failed = [i for i, res in enumerate(results) if res != 0]
+        if failed:
+            # The store can lack an allocation while this rank is under budget
+            # (fragmentation, a budget share set too high): free more, retry once.
+            m.force_evict(sum(sizes[i] for i in failed) * 2 + m.budget // 100, protect)
+            retry = self._put_batch_zero_copy_impl(
+                [key_strs[i] for i in failed],
+                [buffer_ptrs[i] for i in failed],
+                [buffer_sizes[i] for i in failed],
+                self._filter_group_ids(group_ids, failed),
+                session_ids=(
+                    [session_ids[i] for i in failed] if session_ids is not None else None
+                ),
+            )
+            for i, res in zip(failed, retry):
+                results[i] = res
+            still = sum(1 for i in failed if results[i] != 0)
+            if still:
+                logger.warning(
+                    "managed L3: %d of %d objects failed to put after eviction "
+                    "(codes %s)",
+                    still,
+                    len(key_strs),
+                    sorted({results[i] for i in failed if results[i] != 0})[:4],
+                )
+        m.record_put(
+            (page_ids[i], key_strs[i], sizes[i])
+            for i, res in enumerate(results)
+            if res == 0
+        )
+        m.touch_chain(chain)
+        return results
 
     def _put_batch_zero_copy_impl(
+        self,
+        key_strs: List[str],
+        buffer_ptrs: List[Any],
+        buffer_sizes: List[Any],
+        group_ids: Optional[List[str]] = None,
+        session_ids: Optional[List[str]] = None,
+    ) -> List[int]:
+        results = self._put_batch_zero_copy_impl_raw(
+            key_strs, buffer_ptrs, buffer_sizes, group_ids, session_ids
+        )
+        if _W20_TOUCH_ON_WRITE:
+            # w20: the master evicts objects that were never accessed first; a
+            # fresh put counts as no access, so the newest pages and the SWA
+            # endpoint window of a chain went first while its old, re-touched
+            # pages survived (KV present, window gone -> lookup 0). An exist
+            # right after the put makes a write an access, so eviction is LRU.
+            ok = [k for k, r in zip(key_strs, results) if r == 0]
+            if ok:
+                # w26: desc (reliable refresh, mcpolicy 8969) instead of exist (partial).
+                st = self._w26_st()
+                t0 = time.perf_counter()
+                self._w26_touch(ok)
+                st["tow_calls"] += 1
+                st["tow_keys"] += len(ok)
+                st["tow_ms"] += (time.perf_counter() - t0) * 1e3
+        return results
+
+    def _put_batch_zero_copy_impl_raw(
         self,
         key_strs: List[str],
         buffer_ptrs: List[Any],

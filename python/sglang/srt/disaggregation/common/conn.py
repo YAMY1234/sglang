@@ -55,6 +55,7 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
+    build_transfer_entry_pairs,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
@@ -321,6 +322,9 @@ class AbortAck(msgspec.Struct, frozen=True):
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    # The writers' prefill and the node failures seen when this room connected.
+    bootstrap_addr: str = ""
+    failures_seen: int = 0
 
 
 class SendRecord:
@@ -334,6 +338,27 @@ class SendRecord:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+
+
+def deferred_allocation_rejected_states(state_types) -> List[str]:
+    """State pools prefill_complete cannot defer, by wire value.
+
+    DSA is always supported. With SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID, window
+    (SWA, target and DFLASH draft window) and per-request state (DFLASH draft
+    ring, request rows, Mamba) are too: they ride the request's last send and
+    are addressed by the destination indices decode publishes when it allocates.
+    """
+    allowed = {StateType.DSA}
+    if envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get():
+        allowed |= {
+            StateType.SWA,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+            StateType.MAMBA,
+        }
+    return sorted(
+        {StateType(s).value for s in state_types} - {s.value for s in allowed}
+    )
 
 
 class CommonKVManager(BaseKVManager):
@@ -512,9 +537,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            rejected = deferred_allocation_rejected_states(args.state_types)
+            if rejected:
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete does not support the state pools "
+                    f"{rejected} (SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID=1 adds "
+                    "swa, draft_ring, request_row and mamba)"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
@@ -568,6 +596,10 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
+            # Prefill address -> node-failure count at its last death. A writer
+            # that died after its room connected writes nothing more.
+            self._node_failure_count = 0
+            self._writer_deaths: Dict[str, int] = {}
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -1034,15 +1066,18 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoints, failed = notification
-        # Use the normal status channel; readiness does not authorize writes.
-        # No room-table lock is held while sending to a potentially dead peer.
-        self.send_kv_status_message(
-            targets=endpoints,
-            bootstrap_room=room,
-            status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
-        )
+        endpoints, reply = notification
+        if reply:
+            if isinstance(reply, bytes):
+                from atrium.adapters.sglang.landingnotice import send_key
+
+                send_key(self, room, endpoints, reply, NetworkAddress, KVPoll)
+                return
+            status, reason = KVPoll.Failed, "Prefill bootstrap failed"
+        else:
+            status, reason = KVPoll.WaitingForInput, None
+        # Use the native status channel, outside the bootstrap table lock.
+        self.send_kv_status_message(targets=endpoints, bootstrap_room=room, status=status, failure_reason=reason)
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
@@ -1061,6 +1096,10 @@ class CommonKVManager(BaseKVManager):
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            # Only the native ABORT branch reaches here. Recovery extends its
+            # parsed endpoint frame without changing healthy BOOTSTRAP work.
+            return self._handle_eager_recompute_control(msg)
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
         self.deferred_bootstrap.cancel(room)
@@ -1142,11 +1181,19 @@ class CommonKVManager(BaseKVManager):
         except (UnicodeDecodeError, ValueError):
             logger.warning("Dropping unparsable prefill status message")
             return None
-        failure_reason = (
-            msg[3].decode("utf-8", errors="replace")
-            if len(msg) > 3 and msg[3]
-            else None
-        )
+        failure_reason = None
+        if len(msg) > 3 and msg[3]:
+            if status == KVPoll.WaitingForInput and msg[3] == b"WINDOW_KEY" and len(msg) == 5:
+                receipt = self.prefill_response_tracker.get(bootstrap_room)
+                read_key = getattr(receipt, "read_landing_key", None)
+                if read_key is not None:
+                    current = self.request_status.get(bootstrap_room)
+                    if current in (None, KVPoll.Success, KVPoll.Failed):
+                        return None
+                    if not read_key(prefill_rank, msg[4]):
+                        return bootstrap_room, KVPoll.Failed, prefill_rank, "conflicting prefill endpoint identity"
+                return bootstrap_room, status, prefill_rank, None
+            failure_reason = msg[3].decode("utf-8", errors="replace")
         return bootstrap_room, status, prefill_rank, failure_reason
 
     def send_kv_status_message(
@@ -1208,6 +1255,12 @@ class CommonKVManager(BaseKVManager):
                 int(part.decode("ascii")) for part in msg[1:5]
             )
             writer_id = msg[5].decode("ascii")
+            if len(msg) > 6:
+                # Destination sessions are shared across PP writers; use the source rank.
+                writer_id = f"prefill-rank:{int(msg[6].decode('ascii'))}"
+            else:
+                # Legacy frames carry no source identity; retain arrival counting.
+                writer_id = None
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed CHUNK_READY message")
             return True
@@ -1353,13 +1406,23 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int) -> int:
+    def _apply_eager_prefill_status(self, **kwargs) -> None:
+        """Installed only after the first failed generation is received."""
+        if kwargs["bootstrap_room"] in self._eager_recompute_receives:
+            return
+        CommonKVManager.apply_prefill_status(self, **kwargs)
+
+    def register_deferred_abort_room(
+        self, bootstrap_room: int, bootstrap_addr: str = "", failures_seen: int = 0
+    ) -> int:
         """Arm a new generation for a held room and return its wire id."""
         self._deferred_abort_generation += 1
         generation = self._deferred_abort_generation
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            bootstrap_addr=bootstrap_addr,
+            failures_seen=failures_seen,
         )
         return generation
 
@@ -1375,6 +1438,8 @@ class CommonKVManager(BaseKVManager):
         """Consume an ABORT_ACK and record it for an armed decode room."""
         if not msg or msg[0] != ABORT_ACK_TAG:
             return False
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            return self._handle_eager_recompute_control(msg)
         if not self.enable_deferred_decode_kv_release:
             return True
         ack = AbortAck.from_zmq(msg)
@@ -1390,10 +1455,15 @@ class CommonKVManager(BaseKVManager):
         return True
 
     def is_abort_release_safe(self, bootstrap_room: int, required_acks: int) -> bool:
-        """True once every prefill rank that could still write these pages has acked."""
+        """True once every prefill rank that could still write these pages has
+        acked, or their prefill died after this room connected (writer death is
+        its drain proof)."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
-        acks = state.prefill_ranks if state is not None else ()
-        return len(acks) >= required_acks
+        if state is None:
+            return required_acks <= 0
+        if self._writer_deaths.get(state.bootstrap_addr, 0) > state.failures_seen:
+            return True
+        return len(state.prefill_ranks) >= required_acks
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
@@ -2219,10 +2289,12 @@ class CommonKVManager(BaseKVManager):
         dst_page_indices: npt.NDArray[np.int32],
         dst_attn_tp_size: int,
         dst_tp_rank: int,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
+        total_kv_heads: Optional[int] = None,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
-        if self.pp_size > 1:
+        # Dense local SWA indices cannot locate a PP stage's global layers.
+        if self.pp_size > 1 and not (src_layer_ids and dst_layer_ids):
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
                 "non-MLA SWA hybrid models with pipeline parallelism yet."
@@ -2239,23 +2311,47 @@ class CommonKVManager(BaseKVManager):
             resolve_total_kv_heads,
         )
 
-        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
-            self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
-        )
-        _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
-            src_item_lens, dst_item_lens
-        )
-        entries = list(
-            zip(
-                src_k_ptrs + src_v_ptrs,
-                dst_k_ptrs + dst_v_ptrs,
-                src_item_lens,
-                dst_k_lens + dst_v_lens,
+        if src_layer_ids or dst_layer_ids:
+            if len(src_item_lens) != len(src_ptrs) or len(dst_item_lens) != len(
+                dst_ptrs
+            ):
+                raise RuntimeError(
+                    "SWA pointer and page-stride metadata lengths must match"
+                )
+            pairs = build_transfer_entry_pairs(
+                src_layer_ids or [],
+                dst_layer_ids or [],
+                len(src_ptrs),
+                len(dst_ptrs),
+                allow_positional_fallback=self.pp_size == 1,
             )
-        )
+            entries = [
+                (src_ptrs[i], dst_ptrs[j], src_item_lens[i], dst_item_lens[j])
+                for i, j in pairs
+            ]
+        else:
+            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
+                self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
+            )
+            _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
+                src_item_lens, dst_item_lens
+            )
+            entries = list(
+                zip(
+                    src_k_ptrs + src_v_ptrs,
+                    dst_k_ptrs + dst_v_ptrs,
+                    src_item_lens,
+                    dst_k_lens + dst_v_lens,
+                )
+            )
+            if 2 * num_layers != len(src_ptrs):
+                raise RuntimeError(
+                    "Head-sliced PD transfer needs matching per-layer K/V buffers: "
+                    f"prefill has {len(src_ptrs)} entries, decode has {len(dst_ptrs)}"
+                )
         # A single page-envelope region (unified memory) has no per-layer K/V
         # split to slice heads from.
-        if len(entries) != len(src_ptrs) or 2 * num_layers != len(src_ptrs):
+        if len(entries) != len(src_ptrs):
             raise RuntimeError(
                 "Head-sliced PD transfer needs matching per-layer K/V buffers: "
                 f"prefill has {len(src_ptrs)} entries, decode has {len(dst_ptrs)}"
@@ -2266,7 +2362,8 @@ class CommonKVManager(BaseKVManager):
                 f"prefill={len(src_page_indices)}, decode={len(dst_page_indices)}"
             )
 
-        total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        if total_kv_heads is None:
+            total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
         src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
             src_attn_tp_size=self.attn_tp_size,
             dst_attn_tp_size=dst_attn_tp_size,
@@ -2531,6 +2628,8 @@ class CommonKVManager(BaseKVManager):
 
     def _handle_node_failure(self, failed_bootstrap_addr: str):
         """Handle failure of a prefill node."""
+        self._node_failure_count += 1
+        self._writer_deaths[failed_bootstrap_addr] = self._node_failure_count
         with self.connection_lock:
             keys_to_remove = [
                 k
@@ -2678,6 +2777,22 @@ class CommonKVSender(BaseKVSender):
         logger.debug(
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
+
+    def mark_window_landing(self, req, key) -> None:
+        from atrium.adapters.sglang.landingnotice import mark_landing
+
+        mark_landing(self, req, key)
+
+    def mark_window_complete(self, key: bytes) -> None:
+        if self.kv_mgr.deferred_bootstrap is None:
+            return
+        # Give decode admission a fresh budget, excluding prefill queue/compute.
+        if self._prefill_complete_time is None:
+            self._prefill_complete_time = time.time()
+            self.kv_mgr._notify_bootstrap(
+                self.bootstrap_room,
+                self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self, key),
+            )
 
     def mark_prefill_complete(self) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
@@ -2881,6 +2996,18 @@ class CommonKVSender(BaseKVSender):
             self.trace_ctx.trace_req_finish()
         return status
 
+    def _poll_eager_revoked(self, *unused) -> KVPoll:
+        return (
+            KVPoll.Bootstrapping
+            if self._eager_recompute_request.pending_bootstrap
+            else KVPoll.Transferring
+        )
+
+    def _clear_eager_revoked(self) -> None:
+        # Worker retirement retains a permanent native Failed tombstone.
+        # Native clear() would remove it and let delayed metadata reopen it.
+        return
+
     def _concluded_room_in_worker_cleanup(self) -> bool:
         """An abort after the worker's Success caches Failed, yet releasing the
         room must still wait for the worker's room-keyed cleanup, as the Success
@@ -3040,6 +3167,7 @@ class CommonKVReceiver(BaseKVReceiver):
         mgr: CommonKVManager,
         bootstrap_addr: str,
         bootstrap_room: Optional[int] = None,
+        response_set=set,
     ):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
@@ -3054,6 +3182,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
+        self._failures_seen = mgr._node_failure_count
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -3064,7 +3193,7 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
-        self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
+        self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, response_set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
     def init(self, prefill_dp_rank: int):
@@ -3160,6 +3289,9 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
+                if getattr(self.kv_mgr, "_eager_recompute_enabled", False):
+                    self._eager_recompute_deadline = "Timed out waiting for prefill completion"
+                    return KVPoll.Bootstrapping
                 self.abort()
                 self.kv_mgr.record_failure(
                     self.bootstrap_room, "Timed out waiting for prefill completion"
@@ -3175,6 +3307,64 @@ class CommonKVReceiver(BaseKVReceiver):
             if timeout is not None:
                 return timeout
         return status
+
+    def eager_recompute_pending(self):
+        record = getattr(self.kv_mgr, "_eager_recompute_receives", {}).get(
+            self.bootstrap_room
+        )
+        return record if record is not None and not record.get("finished") else None
+
+    def begin_eager_recompute(self) -> None:
+        """Request-local quarantine; only append work on the scheduler thread."""
+        record = self.eager_recompute_pending()
+        if record is None or record.get("begun"):
+            return
+        record["begun"] = True
+        record["receiver"] = self
+        record["prefill_dp_rank"] = self.prefill_dp_rank
+        record["required_ranks"] = self.required_prefill_response_num
+        # Only this failed instance changes polling. No healthy receiver pays
+        # an extra method call, deadline test, or synchronization.
+        self._poll = self._poll_eager_recompute
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_begin_receive, record
+        )
+
+    def _poll_eager_recompute(self) -> KVPoll:
+        return KVPoll.Transferring if self.init_time is not None else KVPoll.Bootstrapping
+
+    def eager_recompute_drained(self) -> bool:
+        record = self.eager_recompute_pending()
+        return record is not None and record.get("ready", False)
+
+    def prepare_eager_recompute_receiver(self):
+        record = self.eager_recompute_pending()
+        if record is None or not record.get("ready") or record.get("error"):
+            return None
+        if not record.get("prepare_requested"):
+            record["prepare_requested"] = True
+            self.kv_mgr.submit_eager_recompute_work(
+                self.kv_mgr._eager_prepare_receiver, record
+            )
+        return record.get("new_receiver")
+
+    def finish_eager_recompute(self):
+        record = self.eager_recompute_pending()
+        if record is None or not record.get("ready"):
+            raise RuntimeError("old generation has no all-writer drain proof")
+        # Keep the old room's tombstone forever; its physical destination may
+        # belong to the fresh receiver as soon as the caller publishes it.
+        self._owns_bootstrap_room = False
+        record["finished"] = True
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_retire_receiver, self
+        )
+        return record
+
+    def confirm_eager_recompute_bound(self, old_room: int) -> None:
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_confirm_bound, self, old_room
+        )
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3456,6 +3646,9 @@ class CommonKVReceiver(BaseKVReceiver):
         elapsed = time.time() - self.init_time
         if elapsed < self.kv_mgr.waiting_timeout:
             return None
+        if getattr(self.kv_mgr, "_eager_recompute_enabled", False):
+            self._eager_recompute_deadline = "Timed out waiting for transfer completion"
+            return KVPoll.WaitingForInput
         logger.warning_once(
             "Some requests fail to receive KV Cache transfer done signal after bootstrapping. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
@@ -3553,7 +3746,7 @@ class CommonKVReceiver(BaseKVReceiver):
             force_arm or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
-                self.bootstrap_room
+                self.bootstrap_room, self.bootstrap_addr, self._failures_seen
             )
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.

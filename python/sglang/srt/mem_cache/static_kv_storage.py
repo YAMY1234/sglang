@@ -155,6 +155,8 @@ class StaticKVStorage:
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
+        # The readers' part of a retention widened for export (`bind_window_export`).
+        self._window_readers: Optional[Dict[str, int]] = None
         self._row_resets = RowResets(self._reset_request_rows)
 
     def bind_shape(self, shape: StaticPoolShape) -> None:
@@ -189,6 +191,7 @@ class StaticKVStorage:
         table, was told at startup."""
         self._shape = other._shape
         self._window_retention = other._window_retention
+        self._window_readers = other._window_readers
         # The rows index the same allocator state: a pending reset survives the swap.
         self._row_resets = other._row_resets
         self.bind_transfer_draft(
@@ -807,6 +810,16 @@ class StaticKVStorage:
             }
         )
 
+    def bind_window_export(self, reaches: Dict[str, int]) -> None:
+        """Widen the bound retention by ``reaches``, history kept for export
+        only: a PD peer sends and binds it and running requests keep it, while
+        a resume still loads the readers' window alone."""
+        retention = self._window_retention or {}
+        self._window_readers = dict(retention)
+        self._window_retention = {
+            name: max(window, reaches.get(name, 0)) for name, window in retention.items()
+        }
+
     def retained_window_lengths(self) -> Dict[str, int]:
         """See `KVStorage.retained_window_lengths`. A per-request window ring
         holds the window alone, and is asked first: under encoder replay the
@@ -836,13 +849,21 @@ class StaticKVStorage:
 
     def tree_slots(self) -> Tuple[TreeSlot, ...]:
         shape = self._shape
-        window = None
+        window = reader = None
         if shape.window is not None:
             window = (self._window_retention or {}).get(_WINDOW, shape.window)
+            reader = (self._window_readers or {}).get(_WINDOW)
         return (
             (TreeSlot(component="FULL", family=TREE_TOKEN),)
             + (
-                (TreeSlot(component="SWA", family=TREE_WINDOW, window=window),)
+                (
+                    TreeSlot(
+                        component="SWA",
+                        family=TREE_WINDOW,
+                        window=window,
+                        reader_window=reader if reader != window else None,
+                    ),
+                )
                 if shape.has_window
                 else ()
             )
