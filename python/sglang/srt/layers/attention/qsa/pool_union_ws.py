@@ -2289,6 +2289,41 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
 # once a forward). The kernel's arch gate (sm103 only) is opened for this device; shapes it does not take run ws4.
 _QSAF_TRT_ATTN = _env_flag("SGLANG_Q38_QSAF_TRT_ATTN")
 _QSAF_TRT_LOGGED: set = set()
+# SGLANG_Q38_QSAF_TRT_CHECK=1 (accuracy arms only: it also runs ws4): per call, |TRT - ws4| max / sum / count and
+# sum |ws4| accumulate on the device (graph-safe); a daemon thread logs them every 60 s.
+_QSAF_TRT_CHECK = _env_flag("SGLANG_Q38_QSAF_TRT_CHECK")
+_QSAF_CHK: dict = {}
+
+
+def _qsaf_chk_loop(st):
+    import time
+
+    side = torch.cuda.Stream(device=st.device)
+    host = torch.zeros(st.shape, dtype=st.dtype, pin_memory=True)
+    while True:
+        time.sleep(60)
+        with torch.cuda.stream(side):
+            host.copy_(st, non_blocking=True)
+        side.synchronize()
+        mx, sm, n, ref = host.tolist()
+        logger.info("QSAF TRT check calls_elems=%d maxabs=%.3e meanabs=%.3e ref_meanabs=%.3e", int(n), mx,
+                    sm / max(n, 1.0), ref / max(n, 1.0))
+
+
+def _qsaf_check(res, ref):
+    st = _QSAF_CHK.get(res.device)
+    if st is None:
+        if torch.cuda.is_current_stream_capturing():  # a captured zeros() would re-zero on every replay
+            return
+        import threading
+
+        st = _QSAF_CHK[res.device] = torch.zeros(4, dtype=torch.float64, device=res.device)
+        threading.Thread(target=_qsaf_chk_loop, args=(st,), daemon=True).start()
+    d = (res.reshape(ref.shape).float() - ref.float()).abs()
+    st[0:1].copy_(torch.maximum(st[0:1], d.max().double().reshape(1)))
+    st[1:2].add_(d.sum().double().reshape(1))
+    st[2:3].add_(float(d.numel()))
+    st[3:4].add_(ref.float().abs().sum().double().reshape(1))
 
 
 def _qsaf_trt(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions, width,
@@ -2356,14 +2391,6 @@ def qsa_pool_union_decode_ws(
         out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
     if rows == 0:
         return out
-    requests = rows // width
-    nb, tb, nt = union.union_buffers(rows, width, ib, ratio)
-    dev = q.device
-    tok_slots = torch.empty(requests * nt, dtype=torch.int32, device=dev)
-    tok_masks = torch.empty(requests * nt, dtype=torch.int32, device=dev)
-    scratch = torch.empty(requests * nb, dtype=torch.int32, device=dev)
-    ntok = torch.empty(requests, dtype=torch.int32, device=dev)
-    ninv = torch.empty(rows, dtype=torch.int32, device=dev)
     pdl_kw = {"launch_pdl": True} if pdl else {}
     if write_new_kv:
         nk = k_new.reshape(rows, kv_heads * dim) if k_new.dim() == 3 else k_new
@@ -2378,7 +2405,31 @@ def qsa_pool_union_decode_ws(
         res = _qsaf_trt(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
                         query_positions, width, scale, ratio, out if out_given else None)
         if res is not None:
+            if not _QSAF_TRT_CHECK:
+                return res
+            res = res.clone() if res.data_ptr() == out.data_ptr() else res
+            _qsaf_check(res, _ws4_tail(q3, k_cache, v_cache, loc, req_to_token, row_requests, block_indices,
+                                       sequence_lens, query_positions, width, scale, ratio, out, pdl, rows, ib))
+            if out_given:
+                out.copy_(res.reshape(out.shape))
+                return out
             return res
+    return _ws4_tail(q3, k_cache, v_cache, loc, req_to_token, row_requests, block_indices, sequence_lens,
+                     query_positions, width, scale, ratio, out, pdl, rows, ib)
+
+
+def _ws4_tail(q3, k_cache, v_cache, loc, req_to_token, row_requests, block_indices, sequence_lens, query_positions,
+              width, scale, ratio, out, pdl, rows, ib):
+    """qsa_pool_union_decode_ws after the new-KV write: union tokens, then the ws4 (or persistent) attention."""
+    requests = rows // width
+    nb, tb, nt = union.union_buffers(rows, width, ib, ratio)
+    dev = q3.device
+    tok_slots = torch.empty(requests * nt, dtype=torch.int32, device=dev)
+    tok_masks = torch.empty(requests * nt, dtype=torch.int32, device=dev)
+    scratch = torch.empty(requests * nb, dtype=torch.int32, device=dev)
+    ntok = torch.empty(requests, dtype=torch.int32, device=dev)
+    ninv = torch.empty(rows, dtype=torch.int32, device=dev)
+    pdl_kw = {"launch_pdl": True} if pdl else {}
     if UNION_BM and width <= 4:  # the nibble map holds 4 rows per block
         union_tokens_bm(block_indices, sequence_lens, query_positions, loc, req_to_token, row_requests, tok_slots,
                         tok_masks, ntok, ninv, requests, width, ratio, nb, nt, tb, pdl)
