@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from typing import Callable, Optional
 
 import torch
@@ -110,6 +111,17 @@ SM103_NONBITWISE_LOWM_ROUTES = {
     **{(m, *_OUT_PROJ): ("warp", (32, 16, 256, 9, 2)) for m in range(9, 17)},
     **{(m, *_ATTN_QKV): ("warp", (16, 8, 128, 4, 1)) for m in range(1, 9)},
     **{(m, *_GDN_IN_PROJ): ("warp", (16, 8, 128, 4, 1)) for m in range(1, 8)},
+}
+# SGLANG_Q38_TP1_LOWM_ROUTES=1 (SM107, with the LOWM routes on) adds TP1 B1-B2 keys (verify M 4-8, draft M 1-4). Stock
+# runs attn_qkv as cuBLAS split-K plus a reduce, gdn_in_proj as TGV on 258 CTAs (1.2 waves on 212 SMs), out_proj at
+# M 1-3 as TGV and at M 4 as cluster split-K on 160 CTAs. Per call, cold weights, graph (llk2 gemm1/gemm2): qkv 8.7 ->
+# 6.2-6.3 us, in_proj TGV 10.2 -> 9.1, out_proj 5.8 (M1) / 4.3 (M4) -> 3.5, MTP fc 2560x2560 4.4 -> 2.5.
+_TP1_LOWM = os.environ.get("SGLANG_Q38_TP1_LOWM_ROUTES", "0") == "1"
+TP1_LOWM_ROUTES = {
+    **{(m, *_ATTN_QKV): ("warp", (16, 8, 128, 8, 1)) for m in range(1, 9)},
+    **{(m, *_GDN_IN_PROJ): ("warp", (32, 8, 128, 4, 1)) for m in range(1, 9)},
+    **{(m, *_OUT_PROJ): ("warp", (16, 8, 256, 16, 2)) for m in range(1, 5)},
+    **{(m, 2560, 2560): ("warp", (32, 8, 256, 8, 2)) for m in range(1, 9)},
 }
 _TABLES = {
     107: (ROUTES, NONBITWISE_ROUTES, NONBITWISE_LOWM_ROUTES),
@@ -205,6 +217,8 @@ def _install_routes(
         )
         return False
     routes, nonbitwise, lowm = _TABLES[device_sm]
+    if _TP1_LOWM and device_sm == 107:
+        lowm = {**lowm, **TP1_LOWM_ROUTES}
     _lowm = lowm
     try:
         import cuda.bindings.driver as cuda_driver
