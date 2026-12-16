@@ -2389,6 +2389,51 @@ def _run_sampled_decode_warmup(url, headers, ssl_verify, warmup_timeout):
     )
 
 
+def _dp_chunked_warmup_applies() -> bool:
+    """SGLANG_DP_CHUNKED_WARMUP: auto (default) = Rubin with DP attention, 1 = any DP attention, 0 = off."""
+    from sglang.srt.utils import get_device_sm
+
+    mode = os.environ.get("SGLANG_DP_CHUNKED_WARMUP", "auto")
+    if mode == "0" or get_parallel().num_dp_ranks < 2:
+        return False
+    # Read through NVML: this process keeps torch.cuda uninitialized.
+    return mode == "1" or get_device_sm() == 107
+
+
+def _run_dp_chunked_warmup(url, headers, ssl_verify, warmup_timeout):
+    """HANG3: before ready, every DP rank prefills one sampled prompt of two chunks plus an odd tail, all ranks
+    at once. Chunks after the first carry a prefix, a path the scheduler's warm-up rounds (one forward per
+    prompt) never take, so without this each rank compiled it at its own first long served prompt."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sglang.srt.runtime_context import get_schedule
+
+    timeout = warmup_timeout if warmup_timeout > 0 else 600
+    chunk = get_schedule().chunked_prefill_size
+    chunk = chunk if chunk and chunk > 0 else 8192
+    ctx = _global_state.tokenizer_manager.model_config.context_len
+    sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "max_new_tokens": 8, "ignore_eos": True}
+    t0 = time.perf_counter()
+
+    def one(rank):
+        n = min(2 * chunk + 1001 + 97 * rank, ctx - 64)
+        ids = [3000 + (i * 7919 + rank * 131) % 30000 for i in range(n)]
+        res = requests.post(
+            url + "/generate",
+            json={"input_ids": ids, "sampling_params": sampling, "routed_dp_rank": rank},
+            headers=headers,
+            timeout=timeout,
+            verify=ssl_verify,
+        )
+        assert res.status_code == 200, f"{res.text}"
+        return n
+
+    ranks = get_parallel().num_dp_ranks
+    with ThreadPoolExecutor(ranks) as pool:
+        lens = list(pool.map(one, range(ranks)))
+    logger.info(f"DP chunked warmup done (prompts {lens} on DP ranks 0-{ranks - 1}) in {time.perf_counter() - t0:.1f} s")
+
+
 def _sampled_decode_warmup_applies() -> bool:
     from sglang.srt.layers.dp_attention import is_tep_layout
     from sglang.srt.utils import get_device_sm
@@ -2539,6 +2584,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if model_info["is_generation"] and _dp_chunked_warmup_applies():
+                _run_dp_chunked_warmup(url, headers, ssl_verify, warmup_timeout)
             if (
                 model_info["is_generation"]
                 and _sampled_decode_warmup_applies()

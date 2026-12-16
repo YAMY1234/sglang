@@ -21,6 +21,7 @@ A failed round or a pool that does not come back stops the server.
 from __future__ import annotations
 
 import logging
+import os
 import random
 import time
 from array import array
@@ -39,6 +40,12 @@ _DEFAULT_PREFILL_BUDGET = 8192
 # GB300 DP-attention decode warms up with the served model's default sampling, so
 # the top-k path is traced, when --preferred-sampling-params is unset.
 _SM103_DP_SAMPLING = {"temperature": 1.0, "top_k": 20, "top_p": 0.95}
+# HANG3 sweep (SGLANG_DECODE_WARMUP_SWEEP: auto = Rubin DP attention, 1 = any DP-attention warm-up, 0 = off):
+# bs-1 prompt lengths across the row-count tiers of the prefill-path kernels (HC mix / inject tables, sparse
+# GQA tile buckets, the 17-token conv warm-up floor, Dynamo's size-1 guard), each tier's == 1 / multiple-of-16
+# / other value classes, so no rank meets a first-use shape at serving.
+_SWEEP_PREFILL_LENS = (1, 9, 16, 17, 25, 32, 33, 48, 64, 65, 100, 128, 129, 200, 256, 257, 300, 384, 385,
+                       449, 512, 513, 700, 1024, 1025, 3001)
 
 
 def _sm103_dp_attention() -> bool:
@@ -48,6 +55,43 @@ def _sm103_dp_attention() -> bool:
     # HANG2: Rubin DEP servers skipped the warm-up, so each DP rank compiled the first-decode kernels at its own
     # served step while the other ranks waited in collectives.
     return (is_sm103() or is_sm107()) and get_parallel().attn_dp_enabled
+
+
+def _sweep_on() -> bool:
+    from sglang.srt.utils import is_sm107
+
+    mode = os.environ.get("SGLANG_DECODE_WARMUP_SWEEP", "auto")
+    return mode == "1" or (mode == "auto" and is_sm107())
+
+
+def _sweep_rounds(scheduler: Scheduler, batch_sizes: List[int], prompt_len: int) -> list:
+    """Rounds the configured sizes miss: one decode round per power-of-two batch-size bucket up to
+    max_running_requests (replay-metadata BS_UPPER, verify-row tiers), then the bs-1 prefill length sweep."""
+    max_running = scheduler.max_running_requests
+    have = {min(bs, max_running) for bs in batch_sizes}
+    cover = {min(1 << k, max_running) for k in range(max_running.bit_length() + 1)} - have
+    rounds = _plan(
+        batch_sizes=sorted(cover),
+        prompt_len=prompt_len,
+        max_running_requests=max_running,
+        max_prefill_tokens=scheduler.max_prefill_tokens,
+        chunked_prefill_size=scheduler.chunked_prefill_size,
+        page_size=scheduler.page_size,
+        max_req_input_len=scheduler.max_req_input_len,
+    )
+    cap = min(_prefill_budget(scheduler.max_prefill_tokens, scheduler.chunked_prefill_size),
+              scheduler.max_req_input_len - 1)
+    rounds += [(1, n) for n in _SWEEP_PREFILL_LENS if n <= cap]
+    # Sampling-mode guard classes of the compiled verify-sampling helpers: greedy, no top-p, and a batch that
+    # mixes greedy and sampled requests (a served smoke or client may send any of them).
+    greedy = {"temperature": 0.0}
+    no_top_p = {"temperature": 1.0, "top_k": 20, "top_p": 1.0}
+    for bs in (1, 2, 4):
+        if bs <= max_running:
+            rounds += [(bs, 64, greedy), (bs, 64, no_top_p)]
+    if max_running >= 2:
+        rounds.append((2, 64, [greedy, _SM103_DP_SAMPLING]))
+    return rounds
 
 
 def run_decode_warmup(
@@ -75,7 +119,11 @@ def run_decode_warmup(
 
     sampling = sampling or _SM103_DP_SAMPLING
     _run_rounds(
-        scheduler, batch_sizes=batch_sizes, prompt_len=prompt_len, sampling=sampling
+        scheduler,
+        batch_sizes=batch_sizes,
+        prompt_len=prompt_len,
+        sampling=sampling,
+        extra_rounds=_sweep_rounds(scheduler, batch_sizes, prompt_len) if _sweep_on() else (),
     )
     if _refusal(scheduler, scheduler.model_worker) is not None:
         return
@@ -107,6 +155,7 @@ def _run_rounds(
     batch_sizes: List[int],
     prompt_len: int,
     sampling: Optional[dict],
+    extra_rounds=(),
 ) -> None:
     worker = scheduler.model_worker
     refusal = _refusal(scheduler, worker)
@@ -121,7 +170,7 @@ def _run_rounds(
         chunked_prefill_size=scheduler.chunked_prefill_size,
         page_size=scheduler.page_size,
         max_req_input_len=scheduler.max_req_input_len,
-    )
+    ) + list(extra_rounds)
     pools_before = _pool_text(scheduler)
     saved = _save_rng()
     started = time.perf_counter()
@@ -131,13 +180,13 @@ def _run_rounds(
     )
     try:
         with stream_ctx:
-            for bs, round_prompt_len in rounds:
+            for bs, round_prompt_len, *mode in rounds:
                 prefill_s, decode_s = _round(
                     scheduler,
                     worker,
                     bs=bs,
                     prompt_len=round_prompt_len,
-                    sampling=sampling or {},
+                    sampling=mode[0] if mode else (sampling or {}),
                     tag=str(done),
                 )
                 if done == 0:
@@ -168,9 +217,9 @@ def _run_rounds(
             "Decode warm-up failed; restart without --enable-decode-warmup"
         ) from error
     logger.info(
-        "Decode warm-up done: %d rounds at bs %s in %.1f s; pools unchanged",
+        "Decode warm-up done: %d rounds (bs x prompt) %s in %.1f s; pools unchanged",
         done,
-        [bs for bs, _ in rounds],
+        " ".join(f"{r[0]}x{r[1]}" + ("s" if len(r) > 2 else "") for r in rounds),
         time.perf_counter() - started,
     )
 
@@ -192,6 +241,13 @@ def _refusal(scheduler: Scheduler, worker) -> Optional[str]:
     return None
 
 
+def _prefill_budget(max_prefill_tokens: Optional[int], chunked_prefill_size: Optional[int]) -> int:
+    budgets = [
+        b for b in (max_prefill_tokens, chunked_prefill_size) if b is not None and b > 0
+    ]
+    return min(budgets) if budgets else _DEFAULT_PREFILL_BUDGET
+
+
 def _plan(
     *,
     batch_sizes: List[int],
@@ -204,10 +260,7 @@ def _plan(
 ) -> List[Tuple[int, int]]:
     """(batch size, prompt tokens per request) per round, in descending batch size;
     each batch fits the prefill budget and max_running_requests."""
-    budgets = [
-        b for b in (max_prefill_tokens, chunked_prefill_size) if b is not None and b > 0
-    ]
-    prefill_budget = min(budgets) if budgets else _DEFAULT_PREFILL_BUDGET
+    prefill_budget = _prefill_budget(max_prefill_tokens, chunked_prefill_size)
     page = max(1, page_size)
     rounds = []
     for bs in sorted(
@@ -222,10 +275,10 @@ def _plan(
 
 
 def _round(
-    scheduler: Scheduler, worker, *, bs: int, prompt_len: int, sampling: dict, tag: str
+    scheduler: Scheduler, worker, *, bs: int, prompt_len: int, sampling, tag: str
 ) -> Tuple[float, float]:
-    """One dummy prefill and one decode round on ``bs`` fresh requests;
-    (prefill seconds, decode seconds)."""
+    """One dummy prefill and one decode round on ``bs`` fresh requests; ``sampling`` is one dict or one per
+    request (cycled). (prefill seconds, decode seconds)."""
     import torch
 
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -240,7 +293,7 @@ def _round(
                 tree_cache,
                 i=i,
                 prompt_len=prompt_len,
-                sampling=sampling,
+                sampling=sampling[i % len(sampling)] if isinstance(sampling, list) else sampling,
                 tag=tag,
             )
             reqs.append(req)

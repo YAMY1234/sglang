@@ -25,7 +25,9 @@ def _gate_term(acc, x_ptr, offs_m, offs_j, mask_m, stride_x, g: tl.constexpr, HS
     return tl.sigmoid(logit) * xg
 
 
-@triton.jit
+# HANG3: M (rows) only bounds the row masks; unspecialized, a DP rank's first prefill at a new rows value class no
+# longer compiles mid-serving on that rank alone.
+@triton.jit(do_not_specialize=["M"])
 def _hc_up_gate_kernel(
     t_ptr,
     w_ptr,

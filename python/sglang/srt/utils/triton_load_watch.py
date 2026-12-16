@@ -57,6 +57,9 @@ def install() -> None:
     _prev_compile_listener = compilation.listener
     hook.add(_on_kernel_load)
     compilation.listener = _on_compilation
+    if envs.SGLANG_TRITON_LOG_VARIANTS_AFTER_READY.get() and getattr(runtime, "jit_post_compile_hook", 1) is None:
+        # Triton calls it only when a JIT function misses its in-process variant cache.
+        runtime.jit_post_compile_hook = _on_new_variant
     _installed = True
 
 
@@ -89,6 +92,25 @@ def _on_compilation(*, src, metadata, metadata_group, times, cache_hit) -> None:
         src.name,
         compile_time_secs,
     )
+
+
+def _on_new_variant(*, key, repr, fn, compile, is_manual_warmup, already_compiled):
+    if not _serving_started:
+        return None
+    import json
+
+    try:
+        spec = json.loads(compile["specialization_data"])
+        what = "consts=%s attrs=%s warps=%s stages=%s" % (
+            dict(zip(map(tuple, spec["constant_keys"]), spec["constant_vals"])),
+            dict(zip(map(tuple, spec["attrs_keys"]), spec["attrs_vals"])),
+            compile.get("num_warps"),
+            compile.get("num_stages"),
+        )
+    except Exception:  # the log must never fail a launch
+        what = str(key)[:400]
+    logger.warning("Triton variant after ready: %s %s", getattr(fn, "name", fn), what)
+    return None
 
 
 def _on_kernel_load(module, function, name, metadata_group, hash) -> None:
