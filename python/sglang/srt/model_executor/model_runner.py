@@ -18,6 +18,8 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+
+from sglang.srt.layers import pk3_ab as _pk3_ab
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Union
@@ -1891,6 +1893,7 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        _pk3_ab.refresh()
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:

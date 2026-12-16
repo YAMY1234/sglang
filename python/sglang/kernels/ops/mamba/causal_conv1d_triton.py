@@ -1471,6 +1471,15 @@ def _parse_prefill_conv_v3(value: str) -> Optional[tuple]:
 # SGLANG_GDN_PREFILL_CONV_V3 (default off; acts with SGLANG_GDN_PREFILL_CONV_V2=l2): the v3 strip kernel, bit-identical
 # to v2 + fused l2 at fewer instructions and a cp.async row ring (gdn_prefill_conv_strip_v3).
 _PREFILL_CONV_V3 = _parse_prefill_conv_v3(os.environ.get("SGLANG_GDN_PREFILL_CONV_V3", ""))
+_CONV_V3_SEEN = {os.environ.get("SGLANG_GDN_PREFILL_CONV_V3", ""): _PREFILL_CONV_V3}
+
+
+def _conv_v3_now() -> Optional[tuple]:
+    """The v3 tile for the key's current value (read per call for the same-server A/B, pk3_ab)."""
+    v = os.environ.get("SGLANG_GDN_PREFILL_CONV_V3", "")
+    if v not in _CONV_V3_SEEN:
+        _CONV_V3_SEEN[v] = _parse_prefill_conv_v3(v)
+    return _CONV_V3_SEEN[v]
 
 
 def _log_prefill_conv_retile_once(key: str, message: str, *args) -> None:
@@ -1555,14 +1564,15 @@ def _prefill_conv_strip(
         _log_prefill_conv_retile_once(
             "v2", "SGLANG_GDN_PREFILL_CONV_V2 on: v2 strip conv%s", " + fused q/k l2norm" if l2 else ""
         )
-        if l2 and _PREFILL_CONV_V3 is not None:
+        v3 = _conv_v3_now() if l2 else None
+        if v3 is not None:
             from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v3 as strip3
 
-            _log_prefill_conv_retile_once("v3", "SGLANG_GDN_PREFILL_CONV_V3 on: v3 strip conv %s", _PREFILL_CONV_V3)
+            _log_prefill_conv_retile_once("v3", "SGLANG_GDN_PREFILL_CONV_V3 on: v3 strip conv %s", v3)
             out = strip3.conv_split_qkv(
                 x, weight, bias, conv_states, query_start_loc, max(seq_lens_cpu), q_dim, k_dim,
                 cache_indices, has_initial_state, activation is not None, kwargs.get("pad_slot_id", PAD_SLOT_ID),
-                *_PREFILL_CONV_V3, l2_eps=strip2.L2_EPS,
+                *v3, l2_eps=strip2.L2_EPS,
             )
         else:
             out = strip2.conv_split_qkv(
