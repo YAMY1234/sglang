@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -4888,7 +4889,9 @@ _HPC_TUNED_CC = ((10, 7),)
 # archs whose SGLang verify serves the conv prologue (fused_conv_unsupported_reason): sm_107a, and sm_103a on the
 # sm_100a build (the prologue is plain bf16x2 / f32 arithmetic; heads per CTA from the untuned caps there)
 _FUSED_CONV_CC = ((10, 3), (10, 7))
-_HPC1_MAX_WAVES = 1.0
+# STEPJ1 SGLANG_GDN_UCACHE_HPC1_MAX_WAVES (default 1.0 = stock): cap1 below. Rubin DEP verify (16 key x 3 value
+# heads, T 4): 1.85 keeps 1 head per CTA up to 32 rows, where it beats all 3 per CTA (gfx/README.md §4); same bits.
+_HPC1_MAX_WAVES = float(os.environ.get("SGLANG_GDN_UCACHE_HPC1_MAX_WAVES", "1.0"))
 _HPC2_MAX_WAVES = 8  # without T
 _HPC2_MAX_WAVES_MTP = 1.5  # T >= 2, round to nearest
 # T >= 2 with LCG / Philox of at most _HPC_PHILOX_FAST_ROUNDS rounds (and slower Philox at T >= 5
