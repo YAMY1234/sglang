@@ -115,11 +115,15 @@ KEYS = {
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
     # P' (PFRONT1): packed_moe reads q38_d3_dep.ROUTE per call; only `route` may differ from the boot options
     "SGLANG_Q38_D3_OPTS": [(_DD, "ROUTE", lambda v: _d3_opts(v).get("route", "0") == "1")],
+    # PX (MOED2): the PX pack is built at first use only when on at boot; an arm with PX off keeps the router's early
+    # release, so the call site's LATE_OUT check falls back to the plain (PDL) pack. PDL itself stays boot-only.
+    "SGLANG_Q38_DP_PACK_PX": [(_MR, "PX", _b()), ("sglang.srt.layers.q38_dp.pack_gather", "PX", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
-            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on"}
+            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
+            "SGLANG_Q38_DP_PACK_PX": "the PX pack is built only when on at boot (with SGLANG_Q38_DP_PACK_PDL=1)"}
 
 _cur = 0
 _round = 0
