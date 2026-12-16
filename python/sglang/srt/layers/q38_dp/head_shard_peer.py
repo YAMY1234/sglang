@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.sampling.logits_topk import _order_key, logits_topk
+
 # L49: the owner's merge re-sorts the G*K candidates, so the per-shard top-K need not be sorted.
 _L49_UNSORTED = os.environ.get("SGLANG_Q38_HEAD_SHARD_UNSORTED", "0") == "1"
 # L49: SGLANG_Q38_HEAD_SHARD_TOPK1=1 replaces the per-shard flashinfer top-K with l49_topk1 (one HBM pass, values equal; ties by column).
@@ -337,6 +339,56 @@ def _lam_argmax_kernel(
 
 
 @triton.jit
+def _lam_cand_kernel(
+    cv_ptr, ci_ptr, rows, base, stride, vc_off, id_base, out_val, out_idx,
+    ME: tl.constexpr, G: tl.constexpr, K: tl.constexpr, KP: tl.constexpr, GKP: tl.constexpr, NP: tl.constexpr,
+    NCH: tl.constexpr,
+):
+    """SGLANG_Q38_VERIFY_HEAD_SHARD: gathered row j's local top-K (cv in the shard logits' dtype, shard-local ids ci,
+    from logits_topk) goes packed (global id << 32 | fp32 bits) to owner j // rows at slots [ME, j % rows, 0:K]; each
+    owned row then polls its G*K slots, ranks them in logits_topk's order (NaN first, larger value, lower id) and
+    writes fp32 values and int64 ids, then resets the slots to -1."""
+    pid = tl.program_id(0)
+    base = tl.cast(base, tl.int64)
+    stride = tl.cast(stride, tl.int64)
+    kk = tl.arange(0, KP)
+    km = kk < K
+    for j in range(pid, G * rows, NP):
+        v = tl.load(cv_ptr + j.to(tl.int64) * K + kk, mask=km, other=0.0).to(tl.float32)
+        i = tl.load(ci_ptr + j.to(tl.int64) * K + kk, mask=km, other=0)
+        w = ((i + id_base).to(tl.int64) << 32) | (v.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF)
+        slot = ((ME * rows + j % rows) * NCH + kk).to(tl.int64)
+        dst = (base + (j // rows).to(tl.int64) * stride + vc_off).to(tl.pointer_type(tl.int64)) + slot
+        tl.store(dst, w, mask=km)
+    q = tl.arange(0, GKP)
+    qm = q < G * K
+    own_a = base + ME * stride + vc_off
+    own = own_a.to(tl.pointer_type(tl.int64))
+    for r in range(pid, rows, NP):
+        o = tl.where(qm, ((q // K) * rows + r) * NCH + q % K, 0).to(tl.int64)
+        w = _ld_sys(own_a + o * 8)
+        bad = tl.sum((qm & (w == -1)).to(tl.int32), axis=0)
+        while bad > 0:
+            w = _ld_sys(own_a + o * 8)
+            bad = tl.sum((qm & (w == -1)).to(tl.int32), axis=0)
+        # every warp polls its own copy of the slots: none may reset them while another still waits
+        tl.debug_barrier()
+        gid = w >> 32
+        v = (w & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+        key = _order_key(v, qm)
+        ki, kj = key[:, None], key[None, :]
+        ii, ij = gid[:, None], gid[None, :]
+        beats = ((kj > ki) | ((kj == ki) & (ij < ii))) & qm[None, :]
+        rank = tl.sum(beats.to(tl.int32), axis=1)
+        keep = qm & (rank < K)
+        tl.store(out_val + r * K + rank, v, mask=keep)
+        tl.store(out_idx + r * K + rank, gid, mask=keep)
+        # the ranking may re-read slots in another thread layout: all reads finish before any reset
+        tl.debug_barrier()
+        tl.store(own + o, tl.full((GKP,), -1, tl.int64), mask=qm)
+
+
+@triton.jit
 def _lam_logits_kernel(
     logits_ptr, out_ptr, rows, S, V, base, stride, lg_off,
     ME: tl.constexpr, G: tl.constexpr, CW: tl.constexpr, NP: tl.constexpr,
@@ -402,7 +454,9 @@ class PeerHeadShard:
         self.lam_hid_off = self.idx_off + (cand + 1023) // 1024 * 1024
         self.lam_cand_off = self.lam_hid_off + (hid + 1023) // 1024 * 1024
         lam_cand = world * max_rows * LAM_MAXNCH * 8
-        self.lam_lg_off = self.lam_cand_off + (lam_cand + 1023) // 1024 * 1024
+        # verify top-K candidates (SGLANG_Q38_VERIFY_HEAD_SHARD): their own slots, apart from the draft's
+        self.lam_vc_off = self.lam_cand_off + (lam_cand + 1023) // 1024 * 1024
+        self.lam_lg_off = self.lam_vc_off + (lam_cand + 1023) // 1024 * 1024
         self.vocab = vocab
         self.lg_rows = LAM_LG_ROWS if vocab else 0
         size = self.lam_lg_off + self.lg_rows * vocab * 2
@@ -422,6 +476,7 @@ class PeerHeadShard:
         self.own_bytes.zero_()
         self.own(self.lam_hid_off, world * max_rows * dim, torch.int16).fill_(NEG0)
         self.own(self.lam_cand_off, world * max_rows * LAM_MAXNCH, torch.int64).fill_(-1)
+        self.own(self.lam_vc_off, world * max_rows * LAM_MAXNCH, torch.int64).fill_(-1)
         self.own(self.lam_lg_off, self.lg_rows * vocab, torch.int16).fill_(NEG0)
         self.stage = torch.empty((world * max_rows, dim), dtype=torch.bfloat16, device=device)
         torch.cuda.synchronize()
@@ -505,6 +560,26 @@ class PeerHeadShard:
             return cand_val.gather(1, pos), cand_id.gather(1, pos).to(torch.int64)
         v, pos = torch.topk(cand_val, k, dim=-1)
         return v, cand_id.gather(1, pos).to(torch.int64)
+
+    def topk_canon(self, hidden: torch.Tensor, weight: torch.Tensor, k: int):
+        """SGLANG_Q38_VERIFY_HEAD_SHARD: logits_topk(hidden @ weight.T, k) for this rank's rows (fp32 values, int64
+        ids; same ids and value bits as on the unsharded BF16 logits), each rank reading 1/G of the head."""
+        G, me = self.world, self.rank
+        rows = hidden.shape[0]
+        assert rows <= self.max_rows and k <= LAM_MAXNCH and hidden.is_contiguous()
+        shard = weight.shape[0] // G
+        lg = self._lam_gemm(hidden, weight, rows, shard)
+        cv, ci = logits_topk(lg, k)
+        out_val = torch.empty((rows, k), dtype=torch.float32, device=hidden.device)
+        out_idx = torch.empty((rows, k), dtype=torch.int64, device=hidden.device)
+        np_ = min(LAM_NP, _sms())
+        # no more threads than slots: a replicated layout lets a warp leave the poll on another warp's copy
+        gkp = max(triton.next_power_of_2(G * k), 32)
+        _lam_cand_kernel[(np_,)](
+            cv, ci, rows, self.base, self.stride, self.lam_vc_off, me * shard, out_val, out_idx,
+            ME=me, G=G, K=k, KP=triton.next_power_of_2(k), GKP=gkp, NP=np_, NCH=LAM_MAXNCH, num_warps=max(1, min(4, gkp // 32)),
+        )
+        return out_val, out_idx
 
     def _lam_gemm(self, hidden: torch.Tensor, weight: torch.Tensor, rows: int, shard: int) -> torch.Tensor:
         """Lamport row exchange, then this rank's vocab slice for all G*rows gathered rows: [G*rows, shard]."""
