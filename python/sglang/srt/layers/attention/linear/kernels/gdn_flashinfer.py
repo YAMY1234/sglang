@@ -1239,9 +1239,15 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             else _sparse_checkpoints_mismatch(plan, kw)
         )
         if reason is None:
-            k44 = _k44_prefill(plan.lens, plan.targets, plan.src_host, cp_split, kw)
-            if k44 is not None:
-                return k44
+            # K44 under the same rule as the untracked call (a CP split plan), so storing a checkpoint
+            # never changes the kernel that computes the forward itself.
+            if (
+                cp_split is not None
+                and _cp_split_mismatch(cp_split, dict(kw, checkpoint_every_n_tokens=0)) is None
+            ):
+                k44 = _k44_prefill(plan.lens, plan.targets, plan.src_host, cp_split, kw)
+                if k44 is not None:
+                    return k44
             return _run_prefill_sparse_checkpoints(self._prefill_fn, plan, kw)
         ckpts = kw["state_checkpoints"]
         if ckpts is None or ckpts.shape[0] != plan.num_rows:
