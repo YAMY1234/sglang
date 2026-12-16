@@ -8,6 +8,12 @@ load_model starts them all in worker threads right away, so they overlap each ot
 build is the same compile into the same per-boot cache as before; nothing persists across boots. A main-path call that
 arrives while its build is still running waits on the builder's file lock and loads the result. The HC readiness
 checks at construction instead count on the running build (defer) and finish() verifies it before any forward.
+
+SGLANG_JIT_PREBUILD_FI_MOE=1 (independent of the switch above) also starts FlashInfer's `moe_utils` build (moe_sort of
+the CuTe prefill MoE paths, ~210 s of nvcc on Rubin) at load_model start. It outlasts load_model, so finish() does not
+wait for it: the first moe_sort call blocks on FlashInfer's file lock until it is done and then loads the same .so.
+SGLANG_JIT_PREBUILD_FI_MOE=report builds nothing and only logs, once the main path has built it, the module's sha256 and
+its slowest ninja steps (the control arm of an A/B).
 """
 
 from __future__ import annotations
@@ -24,8 +30,10 @@ logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_JIT_PREBUILD", "0") == "1"
 DIGEST = os.environ.get("SGLANG_BOOT_WEIGHT_DIGEST", "0") == "1"
+FI_MOE = os.environ.get("SGLANG_JIT_PREBUILD_FI_MOE", "0")  # "1" build early, "report" log only
 
 _futures: Dict[Hashable, Future] = {}
+_long: Dict[str, Future] = {}
 _deferred: set = set()
 _t0 = 0.0
 
@@ -100,6 +108,85 @@ def _jobs(model_config, server_args) -> Dict[Hashable, Callable[[], object]]:
     return jobs
 
 
+def _fi_moe_wanted() -> bool:
+    """Whether this process's prefill MoE path calls FlashInfer's moe_sort (the CuTe-DSL prefill runners)."""
+    if FI_MOE not in ("1", "report") or torch.cuda.get_device_capability()[0] < 10:
+        return False
+    from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill, nvfp4_cute_prefill_trtllm
+
+    return nvfp4_cute_prefill.ENABLED or nvfp4_cute_prefill_trtllm.ENABLED
+
+
+def _fi_moe_report(t_start: float, built_here: bool) -> None:
+    """Log the moe_utils .so sha256 and the slowest ninja steps of its build (same values whoever built it)."""
+    import hashlib
+
+    from flashinfer.jit import env as fi_env
+
+    build_dir = fi_env.FLASHINFER_JIT_DIR / "moe_utils"
+    so = build_dir / "moe_utils.so"
+    steps = []
+    try:
+        for line in (build_dir / ".ninja_log").read_text().splitlines():
+            f = line.split("\t")
+            if len(f) >= 4 and f[0].isdigit():
+                steps.append(((int(f[1]) - int(f[0])) / 1000.0, os.path.basename(f[3])))
+    except OSError:
+        pass
+    steps.sort(reverse=True)
+    logger.info(
+        "JIT_PREBUILD_FI_MOE: moe_utils %s, ready %.1f s after load_model start; so sha256=%s; ninja steps %d, "
+        "slowest: %s",
+        "built in the background" if built_here else "built by the main path",
+        time.perf_counter() - t_start,
+        hashlib.sha256(so.read_bytes()).hexdigest()[:16] if so.exists() else "missing",
+        len(steps),
+        ", ".join(f"{n} {d:.1f}s" for d, n in steps[:4]),
+    )
+
+
+def _fi_moe_build(device_index: int) -> float:
+    torch.cuda.set_device(device_index)
+    from flashinfer.fused_moe.cute_dsl import moe_utils as fi_moe_utils
+
+    fi_moe_utils._get_moe_utils_module()  # what the first moe_sort call runs; holds FlashInfer's lock while building
+    _fi_moe_report(_t0, True)
+    return time.perf_counter() - _t0
+
+
+def _fi_moe_watch(device_index: int) -> float:
+    """report mode: wait (polling every 2 s, no GPU work) for the main path's build, then log it."""
+    from flashinfer.jit import env as fi_env
+
+    so = fi_env.FLASHINFER_JIT_DIR / "moe_utils" / "moe_utils.so"
+    size = -1
+    while time.perf_counter() - _t0 < 1800:
+        time.sleep(2.0)
+        now = so.stat().st_size if so.exists() else -1
+        if now > 0 and now == size:  # the link step has finished writing it
+            _fi_moe_report(_t0, False)
+            break
+        size = now
+    return time.perf_counter() - _t0
+
+
+def _daemon(fn: Callable[..., float], *args) -> Future:
+    """Run fn on a daemon thread (never holds up process exit) and expose it as a Future."""
+    import threading
+
+    fut: Future = Future()
+
+    def body():
+        try:
+            fut.set_result(fn(*args))
+        except BaseException as e:  # noqa: B036 - reported by finish() / the log, the main path then builds as before
+            logger.warning("JIT_PREBUILD_FI_MOE: %s failed (%s); the main path builds it itself", fn.__name__, e)
+            fut.set_exception(e)
+
+    threading.Thread(target=body, name="jit-prebuild-long", daemon=True).start()
+    return fut
+
+
 def _run(fn: Callable[[], object], device_index: int) -> float:
     torch.cuda.set_device(device_index)  # the current device is per thread
     fn()
@@ -109,10 +196,13 @@ def _run(fn: Callable[[], object], device_index: int) -> float:
 def start(model_config, server_args, device_index: int) -> None:
     """Start the builds (target model only, once per process)."""
     global _t0
-    if not ENABLED or _t0:
+    if not (ENABLED or FI_MOE in ("1", "report")) or _t0:
         return
     _t0 = time.perf_counter()
-    jobs = _jobs(model_config, server_args)
+    if _fi_moe_wanted():
+        _long["fi_moe_utils"] = _daemon(_fi_moe_build if FI_MOE == "1" else _fi_moe_watch, device_index)
+        logger.info("JIT_PREBUILD_FI_MOE: %s", "building moe_utils in the background" if FI_MOE == "1" else "report only")
+    jobs = _jobs(model_config, server_args) if ENABLED else {}
     if not jobs:
         return
     pool = ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="jit-prebuild")
@@ -134,6 +224,10 @@ def defer(key: Hashable) -> bool:
 
 def finish() -> None:
     """Wait for every build (end of load_model, before any forward) and log when each was ready."""
+    for key, fut in _long.items():
+        state = "running" if not fut.done() else ("failed: %s" % fut.exception() if fut.exception() else "done")
+        logger.info("JIT_PREBUILD_FI_MOE: %s %s at load_model end (%.1f s after start); not awaited", key, state,
+                    time.perf_counter() - _t0)
     if not _futures:
         return
     t = time.perf_counter()
