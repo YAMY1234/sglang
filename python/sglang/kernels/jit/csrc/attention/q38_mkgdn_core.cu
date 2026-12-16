@@ -24,6 +24,12 @@
 // update vectors and their decays -- before the wait, held there; the same arithmetic, the same bits), FLAT_STORES
 // (1: the ring entries and BF16 outputs computed first and only their stores predicated, one low-part test, the update
 // vectors stored after the output; the same bits).
+// FUSE_OUT (GDN2 R1): the out_proj GEMM in this launch. Grid = requests x FO_G channel groups x HV heads; a cluster
+// spans the HV heads of one (request, group). Each CTA runs its head's core (ring / state / o_out writes only in group
+// 0, so the state is the same bits), multiplies its BF16 normalized rows by its W_out slice [OUT_N / FO_G, VD] (copied
+// to smem before the wait) with mma.m16n8k16 (fp32), and sends each 16-channel m-tile partial by st.async to the
+// cluster CTA owning that m-tile, which sums the HV heads in head order and stores y (one BF16 rounding). PUB also
+// stores y (-0.0 as +0.0) into the 3 peers' TP-sum slots (AR1 SR contract; all stores after griddepcontrol.wait).
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -52,6 +58,27 @@ typedef unsigned int u32;
 #error full-head RMS requires VROWS=128
 #endif
 #define FULL 0xffffffffu
+#ifndef FUSE_OUT
+#define FUSE_OUT 0
+#endif
+#ifndef PUB
+#define PUB 0
+#endif
+#ifndef FO_NRM
+#define FO_NRM 0  // FUSE_OUT checks only: also store the normalized rows to y
+#endif
+#if FUSE_OUT
+#ifndef OUT_N
+#define OUT_N 2560
+#endif
+#define FO_NSL (OUT_N / FO_G)          // channels of one group
+#define FO_MT (FO_NSL / 16)            // m16 tiles of one group
+#define FO_OWN ((FO_MT + HV - 1) / HV) // most m-tiles one cluster CTA owns
+#define FO_YS (VD + 8)                 // sY row (BF16), padded against bank conflicts
+#if FO_NSL % 16 || VROWS != 128 || !FUSED_NORM || FLAT_STORES || TT > 8
+#error FUSE_OUT needs 16-channel tiles, full heads, the fused norm, TT <= 8
+#endif
+#endif
 
 struct alignas(16) U4 { u32 x, y, z, w; };
 
@@ -92,6 +119,13 @@ struct Params {
   long long y_stride;
   u16* o_out;            // [rows, HV, V] replay output (STORE_O)
   long long* prof;       // PROF: clock64 stamps [cta][warp][8]
+  const u16* wout;       // FUSE_OUT: out_proj weight [OUT_N, HV * VD], row stride wout_stride
+  long long wout_stride;
+  u16* yo;               // FUSE_OUT: out_proj output [rows, OUT_N]
+  long long yo_stride;
+  u16* pub0;             // PUB: the 3 peers' TP-sum slots, laid out as yo
+  u16* pub1;
+  u16* pub2;
 };
 
 __device__ __forceinline__ float bflo(u32 x) { return __int_as_float(x << 16); }
@@ -144,6 +178,44 @@ __device__ __forceinline__ void kred(float (&acc)[4], const U4 (&A)[4], const U4
     for (int e = 0; e < 2; ++e)
       mma16816(acc, word(A[c], 2 * e), 0u, word(A[c], 2 * e + 1), 0u, word(B[c], 2 * e), word(B[c], 2 * e + 1));
 }
+__device__ __forceinline__ u32 smem_u32(const void* p) { return (u32)__cvta_generic_to_shared(p); }
+#if FUSE_OUT
+__device__ __forceinline__ u32 mapa_u32(u32 a, int rank) {
+  u32 r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank));
+  return r;
+}
+__device__ __forceinline__ void st_async2(u32 a, float x, float y, u32 bar) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 [%0], {%1, %2}, [%3];"
+               :: "r"(a), "f"(x), "f"(y), "r"(bar) : "memory");
+}
+__device__ __forceinline__ void cluster_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
+__device__ __forceinline__ void cluster_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+__device__ __forceinline__ void ldsm4(u32 (&a)[4], u32 addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+}
+// bounded: traps after ~2^31 clocks (~1 s) instead of spinning forever
+__device__ __forceinline__ void mbar_wait0(u32 bar) {
+  const long long t0 = clock64();
+  u32 done = 0;
+  while (!done) {
+    asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], 0; selp.u32 %0, 1, 0, p; }"
+                 : "=r"(done) : "r"(bar) : "memory");
+    if (!done && clock64() - t0 > (1ll << 31)) asm volatile("trap;");
+  }
+}
+// y and the published copies (the SR readers treat -0.0 as not-ready)
+__device__ __forceinline__ void fo_store(const Params& p, long long off, u16 v) {
+  p.yo[off] = v;
+#if PUB
+  const u16 w = v == 0x8000 ? (u16)0 : v;
+  p.pub0[off] = w;
+  p.pub1[off] = w;
+  p.pub2[off] = w;
+#endif
+}
+#endif
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
@@ -193,10 +265,19 @@ __device__ __forceinline__ long long prof_time_after(float dep) {
 extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const Params p) {
   constexpr int GRP = HV / HK;
   const int cta = blockIdx.x;
+#if FUSE_OUT
+  const int hv = cta % HV;  // == cluster rank
+  const int grp = (cta / HV) % FO_G;
+  const int n = cta / (HV * FO_G);
+  const int slice = 0;
+  const bool own_state = grp == 0;
+#else
   const int slice = cta % (VD / VROWS);
   const int head_cta = cta / (VD / VROWS);
   const int n = head_cta / HV;
   const int hv = head_cta - n * HV;
+  const bool own_state = true;
+#endif
   const int hk = hv / GRP;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -233,6 +314,32 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #pragma unroll
       for (int c = 0; c < 4; ++c)
         H[m][h][c] = live ? ld16(sp + (vb + 16 * m + 8 * h + r) * KD + 32 * c + 8 * q) : zero4();
+#if FUSE_OUT
+  extern __shared__ __align__(128) unsigned char fo_smem[];
+  u16* sW = reinterpret_cast<u16*>(fo_smem);                                  // [FO_NSL][VD], 16 B chunks XOR row
+  u16* sY = reinterpret_cast<u16*>(fo_smem + FO_NSL * VD * 2);                // [8][FO_YS]
+  float* sRed = reinterpret_cast<float*>(fo_smem + FO_NSL * VD * 2 + 8 * FO_YS * 2);  // [FO_OWN][HV][64]
+  unsigned long long* fo_bar = reinterpret_cast<unsigned long long*>(sRed + FO_OWN * HV * 64);
+  const int nmine = hv < FO_MT ? (FO_MT - 1 - hv) / HV + 1 : 0;  // m-tiles hv, hv + HV, ... this CTA sums
+  if (tid == 0) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(fo_bar)) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    if (nmine)
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                   :: "r"(smem_u32(fo_bar)), "r"(nmine * HV * 256) : "memory");
+  }
+  {
+    const u16* ws = p.wout + (long long)grp * FO_NSL * p.wout_stride + hv * VD;
+    for (int i = tid; i < FO_NSL * 16; i += NW * 32) {
+      const int row = i >> 4, c = i & 15;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                   :: "r"(smem_u32(sW + row * VD + ((c ^ (row & 7)) << 3))), "l"(ws + row * p.wout_stride + (c << 3))
+                   : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  }
+  cluster_arrive();
+#endif
   long long rid = 0;
   int wp = 0, base = 0;
   if (live) {
@@ -244,6 +351,19 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   if (!live) {
     // padding (or a flush row, which the verify never sees): zeros for out_proj
     pdl_wait();
+#if FUSE_OUT
+    // the whole cluster is this request: each owner stores zeros for its m-tiles (out_proj of zero rows)
+    cluster_wait();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    for (int e = tid; e < nmine * 64; e += NW * 32) {
+      const int mt = (e >> 6) * HV + hv, j = e & 63;
+      if ((j & 3) < TT) fo_store(p, (row0 + (j & 3)) * p.yo_stride + grp * FO_NSL + mt * 16 + (j >> 2), 0);
+    }
+#if FO_NRM
+    for (int t = 0; t < TT && tid < VROWS && own_state; ++t) p.y[(row0 + t) * p.y_stride + hv * VD + tid] = 0;
+#endif
+    return;
+#endif
     for (int t = 0; t < TT && tid < VROWS; ++t) {
       p.y[(row0 + t) * p.y_stride + hv * VD + slice * VROWS + tid] = 0;
 #if STORE_O
@@ -463,9 +583,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   }
   // this step's ring entries at (base + wp + t) mod RING, t < TT, wp + t < RING: keys (warp 2) and
   // log-decays (warp 3) now, while warps 0 / 1 finish the head-common products; updates at the end
-  if (slice == 0 && warp == 3 && lane < TT && wp + lane < RING)
+  if (slice == 0 && own_state && warp == 3 && lane < TT && wp + lane < RING)
     p.ring_g[rid * p.g_slot + hv * RING + ((base + wp + lane) & (RING - 1))] = gl;
-  if (slice == 0 && warp == 2 && hv % GRP == 0 && r < TT && wp + r < RING) {
+  if (slice == 0 && own_state && warp == 2 && hv % GRP == 0 && r < TT && wp + r < RING) {
     const long long off = ((long long)hk * RING + ((base + wp + r) & (RING - 1))) * KD;
     u16* kp = p.ring_k + rid * p.k_slot + off;
     u16* klp = p.ring_klo ? p.ring_klo + rid * p.klo_slot + off : nullptr;
@@ -659,7 +779,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   STAMP(6, U[2 * MT - 1][TT - 1] + U[0][TT - 1]);
 #if !FLAT_STORES
   // this step's update vectors (high, low parts) into the ring
-  {
+  if (own_state) {
     u16* dp = p.ring_d + rid * p.d_slot + (long long)hv * RING * VD;
     u16* dlp = p.ring_dlo ? p.ring_dlo + rid * p.dlo_slot + (long long)hv * RING * VD : nullptr;
     const bool w0 = ok0 && wp + t0 < RING, w1 = ok1 && wp + t1 < RING;
@@ -749,7 +869,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     for (int i = 0; i < 4; ++i) {
       const int t = (i & 1) ? t1 : t0;
       const int v = vb + 16 * m + 8 * (i >> 1) + r;
-      if (t < TT) p.o_out[((row0 + t) * HV + hv) * VD + v] = f2bf(O[m][i]);
+      if (t < TT && own_state) p.o_out[((row0 + t) * HV + hv) * VD + v] = f2bf(O[m][i]);
     }
 #endif
 #if !FUSED_NORM
@@ -816,9 +936,64 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         const int v = vb + 16 * m + 8 * h + r;
         float yv = xb[m][i] * ((i & 1) ? rstd1 : rstd0) * nw[m][h];
         yv *= zg[m][i];
+#if FUSE_OUT
+        sY[t * FO_YS + v] = f2bf(yv);
+#if FO_NRM
+        if (own_state) p.y[(row0 + t) * p.y_stride + hv * VD + v] = f2bf(yv);
+#endif
+#else
         p.y[(row0 + t) * p.y_stride + hv * VD + v] = f2bf(yv);
+#endif
       }
     }
+#endif
+#if FUSE_OUT
+  // ---------------- out_proj: this head's K slice of y = nrm . W_out^T, summed over the cluster's heads ----------------
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+  __syncthreads();
+  u32 bfr[8][2];  // B = nrm^T (k = v, n = token r); tokens >= TT zero
+#pragma unroll
+  for (int ks = 0; ks < 8; ++ks) {
+    bfr[ks][0] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + 16 * ks + 2 * q) : 0u;
+    bfr[ks][1] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + 16 * ks + 8 + 2 * q) : 0u;
+  }
+  cluster_wait();  // every cluster CTA's barrier is initialised (arrived before the PDL wait)
+  {
+    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lhalf = lane >> 4;
+    const u32 sW0 = smem_u32(sW);
+    const u32 red0 = smem_u32(sRed) + (u32)(hv * 64 + r * 4 + 2 * q) * 4u;
+    const u32 bar0 = smem_u32(fo_bar);
+    for (int mt = warp; mt < FO_MT; mt += NW) {
+      float d[4] = {0.f, 0.f, 0.f, 0.f};
+      const int row = mt * 16 + lrow;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        u32 a[4];
+        ldsm4(a, sW0 + (u32)(row * VD * 2 + (((2 * ks + lhalf) ^ (row & 7)) << 4)));
+        mma16816(d, a[0], a[1], a[2], a[3], bfr[ks][0], bfr[ks][1]);
+      }
+      const int owner = mt % HV;
+      if (q < 2) {
+        const u32 la = red0 + (u32)((mt / HV) * HV * 64) * 4u;
+        const u32 ra = mapa_u32(la, owner), rb = mapa_u32(bar0, owner);
+        st_async2(ra, d[0], d[1], rb);
+        st_async2(ra + 128u, d[2], d[3], rb);
+      }
+    }
+  }
+  if (nmine) {
+    mbar_wait0(smem_u32(fo_bar));
+    for (int e = tid; e < nmine * 64; e += NW * 32) {
+      const int s = e >> 6, j = e & 63, tok = j & 3;
+      if (tok < TT) {
+        const float* src = sRed + s * HV * 64 + j;
+        float acc = src[0];
+#pragma unroll
+        for (int h = 1; h < HV; ++h) acc += src[h * 64];
+        fo_store(p, (row0 + tok) * p.yo_stride + grp * FO_NSL + (s * HV + hv) * 16 + (j >> 2), f2bf(acc));
+      }
+    }
+  }
 #endif
 #endif  // FUSED_NORM
 #if PROF
