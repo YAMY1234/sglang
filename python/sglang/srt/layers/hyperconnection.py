@@ -32,6 +32,10 @@ _HC_AR_COMBINE_NORM = os.environ.get("SGLANG_HC_AR_COMBINE_NORM", "0") == "1"
 # Bench aid: log every fused write-back built (each graph capture runs Python once).
 _HC_AR_VERBOSE = os.environ.get("SGLANG_HC_AR_COMBINE_NORM_VERBOSE", "0") == "1"
 _HC_AR_LOGGED: set = set()
+# SGLANG_LLHC1_SPLIT_AR=1 (TEP4 decode, macro rows): the attention write-back's tep_tp_sum + hc_combine_norm_gate
+# pair as publish -> reduce+combine+norm+gate (kernels/ops/communication/llhc1_split_ar.py), the same bits.
+_LLHC1_SPLIT_AR = os.environ.get("SGLANG_LLHC1_SPLIT_AR", "0") == "1"
+_LLHC1_LOGGED: set = set()
 _HC_MACRO = envs.SGLANG_HC_MACRO.get()
 _HC_MACRO_MIN_ROWS = max(1, envs.SGLANG_HC_MACRO_MIN_ROWS.get())
 _HC_MACRO_MAX_ROWS = 32
@@ -910,6 +914,79 @@ class GatedResidual(HyperConnectionBase):
                 plane.max_push_size,
             )
         return combined, normalized, None
+
+    def llhc1_all_reduce_combine_and_normalize(
+        self,
+        block_partial: torch.Tensor,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        next_norm: Optional[GroupedGemmaRMSNorm],
+        next_inject_weight: Optional[torch.Tensor],
+        coordinator,
+        site: str,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """``combine_and_normalize(coordinator.all_reduce(block_partial), ...)`` where the all-reduce is
+        tep_tp_sum (captured) and the write-back the macro hc_combine_norm_gate with the next gate: the
+        TP sum split around a kernel boundary on tep_tp_sum's workspace and slot count, the same bits.
+        None, with nothing launched, anywhere else."""
+        if not _LLHC1_SPLIT_AR or torch.compiler.is_compiling():
+            return None
+        import torch.distributed as dist
+
+        from sglang.srt.distributed.device_communicators import tep_tp_sum
+        from sglang.srt.layers.dp_attention import is_sm103_tep
+
+        hyper_input, _, partials = residuals
+        rows = block_partial.shape[0]
+        if not (
+            is_sm103_tep()
+            and coordinator.world_size == 4
+            and dist.get_world_size() == 4
+            and coordinator.rank_in_group == dist.get_rank()
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and 1 <= rows <= tep_tp_sum._MAX_ROWS
+            and self._macro_rows(rows)
+            and partials is not None
+            and partials.dtype == torch.float32
+            and tuple(partials.shape) == (rows, 8, 4)
+            and partials.is_contiguous()
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
+            and next_inject_weight is not None
+            and next_inject_weight.dtype == torch.bfloat16
+            and tuple(next_inject_weight.shape) == (4, 4 * 2560)
+            and next_inject_weight.is_contiguous()
+            and block_partial.dtype == torch.bfloat16
+            and tuple(block_partial.shape) == (rows, 2560)
+            and block_partial.is_contiguous()
+            and hyper_input.dtype == torch.bfloat16
+            and tuple(hyper_input.shape) == (rows, 4 * 2560)
+            and hyper_input.is_contiguous()
+        ):
+            return None
+        from sglang.kernels.ops.communication import llhc1_split_ar
+
+        if not torch.cuda.is_current_stream_capturing():
+            llhc1_split_ar.module()  # the JIT build, on every rank, before any capture
+            return None
+        op = tep_tp_sum._STATE["op"]
+        if op is None:
+            return None
+        fused = getattr(op, "_llhc1", None)
+        if fused is None:
+            fused = op._llhc1 = llhc1_split_ar.Fused(dist.get_rank(), op.peers)
+        slot = tep_tp_sum._STATE["calls"] % 3
+        tep_tp_sum._STATE["calls"] += 1
+        combined, normalized, next_partials = fused(
+            block_partial, hyper_input, partials, next_norm.weight, next_norm.variance_epsilon,
+            next_inject_weight, slot,
+        )
+        if rows not in _LLHC1_LOGGED:
+            _LLHC1_LOGGED.add(rows)
+            logger.info("LLHC1_SPLIT_AR_ENGAGED site=%s rows=%d rank=%d", site, rows, dist.get_rank())
+        return combined, normalized, next_partials
 
     def _ext_rows(
         self,

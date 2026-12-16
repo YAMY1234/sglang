@@ -48,6 +48,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.hyperconnection import (
     _HC_AR_COMBINE_NORM,
+    _LLHC1_SPLIT_AR,
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
@@ -2195,6 +2196,9 @@ class Qwen4ExpLayerExtensionMixin:
         """SGLANG_HC_AR_COMBINE_NORM: write-backs that complete their input's
         TP all-reduce themselves; none otherwise, which keeps the stages stock."""
         parallel = get_parallel()
+        if _LLHC1_SPLIT_AR and not _HC_AR_COMBINE_NORM and _HC_FOLD is None and parallel.tp_size == 4:
+            # LLHC1: the attention write-back only (the TEP decode MoE reduces inside qwen4_decode_moe).
+            return dict(attn_combine_owing_sum=self._attn_combine_owing_sum)
         if not (_HC_AR_COMBINE_NORM and parallel.tp_size > 1):
             return {}
         from sglang.kernels.ops.communication import hc_all_reduce_combine_norm
@@ -2214,6 +2218,20 @@ class Qwen4ExpLayerExtensionMixin:
         nothing launched, where the fused kernel does not apply."""
         if self._hc_norms is None:
             return None
+        if _LLHC1_SPLIT_AR and not _HC_AR_COMBINE_NORM:
+            mlp_hc = self.mlp_hyper_connection
+            result = self.attn_hyper_connection.llhc1_all_reduce_combine_and_normalize(
+                hidden_states,
+                residuals,
+                mlp_hc.hc_norm,
+                mlp_hc.block_inject_weight.weight,
+                coordinator,
+                site=f"attn{self.layer_id}",
+            )
+            if result is None:
+                return None
+            hidden_states, self._hc_norms.ffn_input, self._hc_norms.ffn_partials = result
+            return hidden_states
         result = self.attn_hyper_connection.all_reduce_combine_and_normalize(
             hidden_states,
             residuals,
