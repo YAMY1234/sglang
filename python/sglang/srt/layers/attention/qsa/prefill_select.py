@@ -112,6 +112,48 @@ _K46_EXPAND = os.environ.get("SGLANG_K46_EXPAND", "0").strip() == "1"
 _K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
 _K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
 _TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
+# SGLANG_Q38_UNION_BLOCKS=1 (PKERN7, default off): a fast select keeps its top-512 block ids, query positions and
+# sequence lengths beside the expanded output; the next union prefill build on that output reads the block ids
+# (K57 build, bitwise to K53 on the expansion). One use; every select clears it first.
+_UNION_BLOCKS = os.environ.get("SGLANG_Q38_UNION_BLOCKS", "0").strip() == "1"
+_UNION_BLOCKS_AB = bool(os.environ.get("SGLANG_PK3_AB_CTL", ""))  # same-server A/B (layers/pk3_ab.py): read per call
+_BLOCKS: list = [None]
+
+
+def union_blocks_on() -> bool:
+    if _UNION_BLOCKS_AB:
+        return os.environ.get("SGLANG_Q38_UNION_BLOCKS", "0").strip() == "1"
+    return _UNION_BLOCKS
+_I32: list = [None, None]  # (source, int32 copy) of the last two cast inputs: a forward's layers pass the same tensors
+
+
+def _keep_blocks(output, block_indices, query_positions, sequence_lengths, compress_ratio, token_topk):
+    if (union_blocks_on() and compress_ratio == 4 and token_topk == 2048 and block_indices.shape[1] == 512
+            and block_indices.dtype == torch.int32 and block_indices.stride(1) == 1):
+        _BLOCKS[0] = (output, block_indices, query_positions, sequence_lengths)
+
+
+def _int32(t, slot):
+    if t.dtype == torch.int32 and t.is_contiguous():
+        return t
+    c = _I32[slot]
+    if c is not None and c[0] is t:
+        return c[1]
+    out = t.to(torch.int32).contiguous()
+    _I32[slot] = (t, out)
+    return out
+
+
+def take_blocks(indices):
+    """(blocks [rows, 512] int32, qpos [rows] int32, seqlen [rows] int32) of the select that wrote ``indices``,
+    or None. Clears the record either way."""
+    rec, _BLOCKS[0] = _BLOCKS[0], None
+    if rec is None or rec[0].data_ptr() != indices.data_ptr() or rec[0].shape != indices.shape:
+        return None
+    _, blocks, qpos, seqlen = rec
+    if qpos.device != blocks.device or seqlen.device != blocks.device:
+        return None
+    return blocks, _int32(qpos, 0), _int32(seqlen, 1)
 
 # GB300 / Rubin prefill: a forward's layers pass the same cached row ranges, so their lengths,
 # zero starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
@@ -389,6 +431,7 @@ def select_prefill_fast(
     """Fill ``output`` [rows, token_topk + ratio - 1] exactly as the stock
     request-relative path of ``select_prefill_tokens`` does. Returns False,
     touching nothing, when the path does not apply."""
+    _BLOCKS[0] = None
     reason = _skip_reason(indexer, q, compressed_keys, max_row_keys)
     if reason is not None:
         _log_skip_once(reason)
@@ -453,6 +496,8 @@ def select_prefill_fast(
         indexer.compress_ratio,
         indexer.token_topk,
     )
+    _keep_blocks(output, work.block_indices, query_positions, sequence_lengths_for_rows,
+                 indexer.compress_ratio, indexer.token_topk)
     return True
 
 
@@ -485,6 +530,8 @@ def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_posi
         indexer.compress_ratio,
         indexer.token_topk,
     )
+    _keep_blocks(output, block_indices, query_positions, sequence_lengths, indexer.compress_ratio,
+                 indexer.token_topk)
     return True
 
 
