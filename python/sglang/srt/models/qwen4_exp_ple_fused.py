@@ -625,6 +625,120 @@ def _ple_gate_chain_kernel(
     tl.store(x_ptr + out, xn.to(tl.bfloat16), mask=m)
 
 
+@triton.jit
+def _warp_ss(ptr, base, W: tl.constexpr, SQ_MODE: tl.constexpr):
+    """One warp's (W) share of grouped_gemma_rmsnorm's sum of squares: per-lane pair sum, then the xor butterfly."""
+    li = tl.arange(0, 32)[:, None]
+    ki = tl.arange(0, 16)[None, :]
+    x = tl.load(ptr + base + W * 512 + li * 16 + ki).to(tl.float32)
+    xe, xo = tl.split(tl.reshape(x, [32, 8, 2]))
+    t = _sq_pair(xe, xo, SQ_MODE)
+    e, o = tl.split(tl.reshape(t, [32, 2, 2, 2]))
+    e0, e1 = tl.split(e)
+    o0, o1 = tl.split(o)
+    p0, p4 = tl.split(e0)
+    p2, p6 = tl.split(e1)
+    p1, p5 = tl.split(o0)
+    p3, p7 = tl.split(o1)
+    s = p0 + p1
+    s = s + p2
+    s = s + p3
+    s = s + p4
+    s = s + p5
+    s = s + p6
+    s = s + p7
+    s = tl.sum(tl.reshape(s, [2, 16]), axis=0)
+    s = tl.sum(tl.reshape(s, [2, 8]), axis=0)
+    s = tl.sum(tl.reshape(s, [2, 4]), axis=0)
+    s = tl.sum(tl.reshape(s, [2, 2]), axis=0)
+    return tl.sum(s, axis=0)
+
+
+@triton.jit
+def _group_rstd(ptr, base, eps, SQ_MODE: tl.constexpr):
+    v0 = _warp_ss(ptr, base, 0, SQ_MODE)
+    v1 = _warp_ss(ptr, base, 1, SQ_MODE)
+    v2 = _warp_ss(ptr, base, 2, SQ_MODE)
+    v3 = _warp_ss(ptr, base, 3, SQ_MODE)
+    v4 = _warp_ss(ptr, base, 4, SQ_MODE)
+    ss = ((v0 + v4) + v2) + (v1 + v3)
+    return libdevice.rsqrt(tl.math.div_rn(ss, 2560.0) + eps)
+
+
+@triton.jit
+def _gate_part(k_ptr, q_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, W: tl.constexpr):
+    o = W * 512 + tl.arange(0, 512)
+    k = tl.load(k_ptr + kb + o).to(tl.float32)
+    q = tl.load(q_ptr + qb + o).to(tl.float32)
+    kn = ((k * rk) * (1.0 + tl.load(wk_ptr + wb + o).to(tl.float32))).to(tl.bfloat16).to(tl.float32)
+    qn = ((q * rq) * (1.0 + tl.load(wq_ptr + wb + o).to(tl.float32))).to(tl.bfloat16).to(tl.float32)
+    return tl.sum((kn * qn).to(tl.bfloat16).to(tl.float32), axis=0)
+
+
+@triton.jit
+def _gv_part(value_ptr, vb, gv_ptr, ob, sg, W: tl.constexpr):
+    o = W * 512 + tl.arange(0, 512)
+    gv = (sg * tl.load(value_ptr + vb + o).to(tl.float32)).to(tl.bfloat16)
+    tl.store(gv_ptr + ob + o, gv)
+
+
+@triton.jit
+def _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, W: tl.constexpr):
+    o = W * 512 + tl.arange(0, 512)
+    gv = tl.load(gv_ptr + ob + o).to(tl.float32)
+    xn = (gv * r) * (1.0 + tl.load(wc_ptr + wb + o).to(tl.float32))
+    tl.store(x_ptr + ob + o, xn.to(tl.bfloat16))
+
+
+@triton.jit
+def _ple_gate_chain2_kernel(
+    key_ptr, query_ptr, value_ptr, wk_ptr, wq_ptr, wc_ptr, gv_ptr, x_ptr, eps, scale, lower,
+    key_stride, query_stride, value_stride,
+    HC: tl.constexpr, DIVIDE: tl.constexpr, SQ_MODE: tl.constexpr,
+):
+    """Multi-pass form of _ple_gate_chain_kernel (same math, same norm order): 16 values per lane, the group re-read
+    from L1/L2 per pass instead of held in registers. gv is re-read from its own store for norm_conv."""
+    pid = tl.program_id(0).to(tl.int64)
+    tok = pid // HC
+    h = pid % HC
+    wb = h * 2560
+    kb = tok * key_stride + wb
+    qb = tok * query_stride + wb
+    ob = tok * (HC * 2560) + wb
+    vb = tok * value_stride
+    rk = _group_rstd(key_ptr, kb, eps, SQ_MODE)
+    rq = _group_rstd(query_ptr, qb, eps, SQ_MODE)
+    g = _gate_part(key_ptr, query_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, 0)
+    g += _gate_part(key_ptr, query_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, 1)
+    g += _gate_part(key_ptr, query_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, 2)
+    g += _gate_part(key_ptr, query_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, 3)
+    g += _gate_part(key_ptr, query_ptr, wk_ptr, wq_ptr, kb, qb, wb, rk, rq, 4)
+    g = g.to(tl.bfloat16).to(tl.float32)
+    if DIVIDE:
+        g = _bf16r(tl.div_rn(g, scale))
+    else:
+        g = _bf16r(g * scale)
+    a = tl.abs(g)
+    mm = _bf16r(tl.where(a != a, a, tl.maximum(a, lower)))
+    rt = _bf16r(tl.sqrt_rn(mm))
+    sgn = (g > 0.0).to(tl.float32) - (g < 0.0).to(tl.float32)
+    t = _bf16r(rt * sgn)
+    sg = _bf16r(tl.div_rn(1.0, 1.0 + libdevice.exp(-t)))
+    _gv_part(value_ptr, vb, gv_ptr, ob, sg, 0)
+    _gv_part(value_ptr, vb, gv_ptr, ob, sg, 1)
+    _gv_part(value_ptr, vb, gv_ptr, ob, sg, 2)
+    _gv_part(value_ptr, vb, gv_ptr, ob, sg, 3)
+    _gv_part(value_ptr, vb, gv_ptr, ob, sg, 4)
+    tl.debug_barrier()
+    r = _group_rstd(gv_ptr, ob, eps, SQ_MODE)
+    _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, 0)
+    _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, 1)
+    _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, 2)
+    _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, 3)
+    _xn_part(gv_ptr, ob, wc_ptr, wb, x_ptr, r, 4)
+
+
+_GATE_CHAIN_V = int(os.environ.get(GATE_CHAIN_ENV + "_V", "1") or 1)  # 2 = _ple_gate_chain2_kernel
 _GATE_CHAIN_WARPS = int(os.environ.get(GATE_CHAIN_ENV + "_WARPS", "1") or 1)  # mb3: 478 us at 1 warp, 613 at 4
 _GATE_CHAIN_SQ = int(os.environ.get(GATE_CHAIN_ENV + "_SQ", "0") or 0)  # 0 = CUDA order (bitwise); 3 = any order (Q2), 359 us at 2 warps
 
@@ -644,14 +758,15 @@ def gemma_norm_test(x, weight, eps, sq_mode=None):
     return out
 
 
-def fused_gate_chain(key, query, value, wk, wq, wc, eps, divide, scale, lower, sq_mode=None, warps=None):
+def fused_gate_chain(key, query, value, wk, wq, wc, eps, divide, scale, lower, sq_mode=None, warps=None, v=None):
     """key, query [T, HC*2560] (row-strided), value [T, 2560] -> (gated_value, its norm_conv) as [T, HC*2560] each."""
     tokens, width = key.shape
     hc = width // _GROUP
     gv = torch.empty((tokens, width), dtype=key.dtype, device=key.device)
     xn = torch.empty_like(gv)
+    kernel = _ple_gate_chain2_kernel if (_GATE_CHAIN_V if v is None else v) == 2 else _ple_gate_chain_kernel
     if tokens:
-        _ple_gate_chain_kernel[(tokens * hc,)](
+        kernel[(tokens * hc,)](
             key, query, value, wk, wq, wc, gv, xn, eps, scale, lower,
             key.stride(0), query.stride(0), value.stride(0),
             HC=hc, DIVIDE=divide, SQ_MODE=_GATE_CHAIN_SQ if sq_mode is None else sq_mode,
