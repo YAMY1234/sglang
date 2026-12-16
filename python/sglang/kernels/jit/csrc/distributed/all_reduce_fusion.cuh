@@ -325,7 +325,8 @@ template <
     bool kCollapse = false,
     bool kTwoShot = false,
     uint32_t kVecs = 1,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kEarlyTrigger = false>
 __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::kBlockSize)
     __cluster_dims__(1, kClusterSize, 1) void moe_finalize_all_reduce_kernel(
         const __grid_constant__ MoeFinalizeAllReduceParams<kWorldSize, WeightT> params) {
@@ -348,6 +349,10 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
   // Reading the epoch before the PDL wait can see a predecessor all-reduce
   // mid-flip on this plane; prefetch_metadata defers the wait to finalize_vec.
   if (!params.prefetch_metadata) PDLWaitPrimary<kUsePDL>();
+  // AR1 (kEarlyTrigger): release the dependents here instead of after the output store, so the consumer
+  // (hc_combine_norm_gate) pre-launches and loads its constants while this grid polls. Its PDL wait still
+  // returns only at this grid's completion; the next kernel on this push plane is never the direct dependent.
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   if (row_idx == params.num_tokens) {
     PDLWaitPrimary<kUsePDL>();
@@ -365,7 +370,8 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
       __syncthreads();
       epoch.unsafe_flip_range(row_idx, params.num_push_counters);
     }
-    return PDLTriggerSecondary<kUsePDL>();
+    if constexpr (!kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
+    return;
   }
 
   // this cluster's epoch: the counter at blockIdx.x, one per row cluster
@@ -552,7 +558,7 @@ __global__ __launch_bounds__(RowClusterTrait<kHiddenDim, kClusterSize, kVecs>::k
       if constexpr (kQuant) mhc_quant_vec<kHiddenDim>(params, out, row_idx, hvec);
     }
   }
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   // re-establish the empty markers for the next same-phase round
   StageVec zero_vec;
@@ -584,7 +590,8 @@ template <
     bool kMhc = false,
     bool kQuant = false,
     bool kCollapse = false,
-    bool kGatedShared = false>
+    bool kGatedShared = false,
+    bool kEarlyTrigger = false>
 struct MoeFinalizeAllReduceKernel {
  private:
   static_assert(std::is_same_v<WeightT, bf16_t> || std::is_same_v<WeightT, fp32_t>);
@@ -607,7 +614,8 @@ struct MoeFinalizeAllReduceKernel {
       kCollapse,
       kTwoShot,
       kVecs,
-      kGatedShared>;
+      kGatedShared,
+      kEarlyTrigger>;
   static constexpr bool kTwoVecsFit = Trait::kRowVecs % (kClusterSize * 2 * device::kWarpThreads) == 0;
 
  public:

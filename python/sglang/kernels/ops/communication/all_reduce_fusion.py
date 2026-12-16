@@ -22,6 +22,7 @@ the routed values to BF16, before the collective.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -464,6 +465,7 @@ def _jit_shared_gate_module(
     top_k: int,
     cluster_size: int,
     weight_dtype: torch.dtype,
+    early_trigger: bool = False,
 ) -> Module:
     require_cluster_launch_arch()
     assert cluster_size in valid_cluster_sizes(hidden_dim)
@@ -478,6 +480,7 @@ def _jit_shared_gate_module(
         False,  # kQuant
         False,  # kCollapse
         True,  # kGatedShared
+        *((True,) if early_trigger else ()),  # kEarlyTrigger (AR1); omitted = the default instantiation
     )
     return load_jit(
         "moe_finalize_shared_gate_all_reduce",
@@ -506,12 +509,15 @@ def moe_finalize_shared_gate_all_reduce(
     _, hidden_dim = shared_output.shape
     if out is None:
         out = torch.empty_like(shared_output)
+    # AR1: SGLANG_Q38_FIN_EARLY_TRIGGER=1 releases the PDL dependents right after the wait (read per call, a
+    # q38_ab key); the arithmetic and the transport are unchanged.
     _jit_shared_gate_module(
         comm.world_size,
         hidden_dim,
         expert_weights.shape[1],
         cluster_size or default_cluster_size(hidden_dim),
         expert_weights.dtype,
+        os.environ.get("SGLANG_Q38_FIN_EARLY_TRIGGER", "0") == "1",
     ).run(
         comm,
         out,
