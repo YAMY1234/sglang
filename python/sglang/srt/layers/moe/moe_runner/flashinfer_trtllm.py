@@ -2223,6 +2223,7 @@ _L44_LOGGED: set = set()
 _L44_D2_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS", "").split(",") if r}
 _L44_R_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_ROWS", "").split(",") if r}
 _L44_D2_CHECK = os.environ.get("SGLANG_L44_D2_CHECK", "") == "1"
+_D3_DEP = os.environ.get("SGLANG_Q38_D3_DEP", "0") == "1"  # q38_d3_dep: D3 FC1 + FC2 behind the front
 _L44_PIN: list = []
 
 
@@ -2285,8 +2286,10 @@ def _l44_check_thread(dev):
                 c = _L44_STATE["chk"].tolist()
                 m = _L44_STATE["chk_max"].item()
                 wm = _L44_STATE["chk_wmax"].item()
+                l2 = _L44_STATE["chk_l2"].tolist()
             logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
-                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm)
+                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g out_rel_l2=%.3g (thread)", c[0], c[1], c[2], c[3],
+                        c[4], c[5], m, wm, (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0)
 
     threading.Thread(target=loop, daemon=True, name="l44-check").start()
 
@@ -2297,6 +2300,7 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=logits.device)
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=logits.device)
+        _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=logits.device)
         _l44_check_thread(logits.device)
     cnt = _L44_STATE["chk"]
     _L44_PIN.append([tile, config])
@@ -2326,6 +2330,7 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
     cnt += torch.stack([torch.ones((), dtype=torch.int64, device=logits.device), torch.full((), rows, dtype=torch.int64, device=logits.device),
                         ids_bad.sum(), w_bad.sum(), out_bad.sum(), (act_f != act_r).long()])
     torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
+    _L44_STATE["chk_l2"] += torch.stack([(a - b).double().square().sum(), b.double().square().sum()])
 
 
 def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
@@ -2336,6 +2341,7 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
         _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=tw.device)
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=tw.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=tw.device)
+        _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=tw.device)
         _l44_check_thread(tw.device)
     _L44_PIN.append([tile, config])
     try:
@@ -2355,6 +2361,7 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
     _L44_STATE["chk"] += torch.stack([one, one * rows, one * 0, wd.gt(0).any(dim=1).sum(), (a != b).any(dim=1).sum(), one * 0])
     torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
     torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
+    _L44_STATE["chk_l2"] += torch.stack([(a - b).double().square().sum(), b.double().square().sum()])
 
 
 def _l44_front_moe(form, rows_set, tac, kw, src, orig):
@@ -2374,7 +2381,14 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
               and kw.get("per_token_scale") is None and kw["hidden_states"].dtype == torch.uint8
               and (not fin or kw.get("output") is not None)):
         why = "config"
-    elif torch.cuda.is_current_stream_capturing() and ("rlog", rows, tac[rows][0], nl, packed) not in _L44_STATE:
+    d3 = False
+    if why is None and _D3_DEP and not fin:
+        from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+        rem = rows * 10
+        d3 = q38_d3_dep.ready(kw, rows, nl, min(nl, rem) + (rem - min(nl, rem)) // 32)
+    if why is None and torch.cuda.is_current_stream_capturing() and (
+            "rlog", rows, 32 if d3 else tac[rows][0], nl, packed) not in _L44_STATE:
         why = "first use in capture"
     if why is not None:
         if why != "rows":
@@ -2385,7 +2399,7 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
 
     from sglang.srt.layers.moe.moe_runner.q38_fused_routing import _stock_runner
 
-    tile, config = tac[rows]
+    tile, config = (32, -1) if d3 else tac[rows]  # D3 reads tile-32 tables (one tile = one virtual expert)
     fn = _l44_route_logits_front(rows, tile, nl, packed)
     if fn is None:
         return None
@@ -2411,6 +2425,20 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
         logits = src if not packed else torch.zeros((rows, 512), dtype=torch.bfloat16, device=dev)
         _L44_STATE[tkey] = (tab, tids, tw, md, e2p, out, logits)
     tab, tids, tw, md, e2p, out, dummy = _L44_STATE[tkey]
+    if d3:
+        import cuda.bindings.driver as cuda
+        import cutlass
+
+        z = cutlass.Int64(0)
+        fn(cutlass.Int64(src.data_ptr()), z, z, z, z, cutlass.Int64(tids.data_ptr()), cutlass.Int64(tw.data_ptr()),
+           cutlass.Int64(tab.data_ptr()), cutlass.Int32(off), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        gemm2 = q38_d3_dep.run(kw, md, rows, nl)
+        _l44_d2_count(rows, nl, off, tile, config, form + " d3")
+        if _L44_D2_CHECK and packed:
+            _l44_check_packed(kw, orig, tw, e2p, gemm2, *tac[rows])
+        elif _L44_D2_CHECK:
+            _l44_check(kw, orig, src, tids, tw, e2p, gemm2, *tac[rows], nl, off)
+        return [gemm2, tw, e2p]
     mk = {k: v for k, v in kw.items() if k != "topk_ids"}
     mk.update(output=out, do_finalize=fin)
     if packed:
