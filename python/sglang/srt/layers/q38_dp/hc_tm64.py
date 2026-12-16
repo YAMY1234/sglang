@@ -66,9 +66,6 @@ K3 = os.environ.get("SGLANG_Q38_HC_K3", "0") == "1"
 # HC2 (SGLANG_Q38_HC_UP_W64=1, default off): the up/mean at 5..64 rows on the eight-warp `wide` epilogue (warps w and
 # w + 4 split each stream's 32 columns; 4 warps carried the MUFU-bound epilogue). Same statements per element: bitwise.
 UP_W64 = os.environ.get("SGLANG_Q38_HC_UP_W64", "0") == "1"
-# HC2 (SGLANG_Q38_HC_RUN_SUM=G, default 0 = off): the push reduce with one receive mbarrier per sender, summed in K-rank
-# order G senders at a time as they land (`HcDecodeTcFirstKernel(run_sum=G)`). Same order and statements: bitwise.
-RUN_SUM = int(os.environ.get("SGLANG_Q38_HC_RUN_SUM", "0"))
 K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
 
 
@@ -79,12 +76,11 @@ def takes_midw(rows: int) -> bool:
 def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, tm=64, push=None, kmul=4):
     bn, ks = tile or _tc._TILE64
     push = PUSH if push is None else push
-    run_sum = RUN_SUM if push else 0
-    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm, kmul, run_sum)
+    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm, kmul)
     fn = _COMPILED.get(key)
     if fn is None:
         kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=tm, inject_logit=inject_logit,
-                                         stamp=stamp, push=push, kmul=kmul, run_sum=run_sum)
+                                         stamp=stamp, push=push, kmul=kmul)
         gmem = cute.AddressSpace.gmem
         cptrs = [
             make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
