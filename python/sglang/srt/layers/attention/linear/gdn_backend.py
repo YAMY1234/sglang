@@ -3378,6 +3378,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 _g4.log_engaged("core", seq_len, f" grid={seq_len // 4 * HV} fused_norm=1")
 
             normalized = torch.empty_like(out) if norm_weight is not None else None
+            # GDN2 R1: the layer handed over its out_proj (weight, output, publish views, groups); the core launch
+            # writes out_proj's output and the returned rows are unused
+            fo = self.__dict__.pop("_q38_fo_req", None) if normalized is not None and seq_len in (4, 8, 12) else None
             result = core(
                 packed_qkv, a, b, layer.A_log, layer.dt_bias,
                 layer_cache.temporal, d_cache, layer_cache.replayssm_k,
@@ -3386,7 +3389,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps,
+                **({} if fo is None else dict(out_weight=fo[0], y_out=fo[1], pub=fo[2], fo_g=fo[3])),
             )
+            if fo is not None:
+                result = normalized
             if seq_len == 32 and return_normalized and normalized is not None:
                 return result.reshape(value.shape), True
             return result.reshape(value.shape)
