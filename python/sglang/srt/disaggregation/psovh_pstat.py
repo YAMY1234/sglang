@@ -11,7 +11,9 @@ samples the scheduler thread's Python stack from a daemon thread over those batc
 (time between samples is charged to the stack seen); SGLANG_PSOVH_SYNCDBG=<first_fct>:<last_fct> turns on torch sync-debug
 warnings for those batches and counts each synchronizing call by stack;
 SGLANG_PSOVH_HOST_SPIN_MS=<ms> busy-spins (GIL held) after each launch, standing in for
-the served P's post-launch host work on a rig.
+the served P's post-launch host work on a rig. SGLANG_PSOVH_KINETO=<first_fct>:<n> records a
+CPU+CUDA torch profiler trace over n batches (<base>.kineto.json.gz; the stop and export stall
+the loop for seconds, so unscored runs only).
 """
 
 from __future__ import annotations
@@ -59,6 +61,12 @@ class PrefillStat:
         if sp:
             self.sampler = _Sampler(base, int(sp.split(":")[0]) * 1e-6, threading.get_ident())
             self.sampler.start()
+        kt = os.environ.get("SGLANG_PSOVH_KINETO", "")
+        self.kt_range = None
+        if kt:
+            first, n = (int(x) for x in kt.split(":"))
+            self.kt_range = (first, first + n)
+        self.kt = None
         sd = os.environ.get("SGLANG_PSOVH_SYNCDBG", "")
         self.sd_range = tuple(int(x) for x in sd.split(":")) if sd else None
         self.sd_on = False
@@ -119,6 +127,8 @@ class PrefillStat:
                     with open(self.base + ".sync.txt", "w") as fh:
                         for k, n in sorted(self.sd_acc.items(), key=lambda x: -x[1]):
                             fh.write(f"{n} {k}\n")
+        if self.kt_range:
+            self._kineto(sched.forward_ct)
         self._harvest()
         now = _now()
         if now - self.last_flush > 10_000_000_000:
@@ -128,6 +138,17 @@ class PrefillStat:
             end = _now() + self.spin_ns
             while _now() < end:
                 pass
+
+    def _kineto(self, fct: int) -> None:
+        if self.kt is None and self.kt_range[0] <= fct < self.kt_range[1]:
+            from torch.profiler import ProfilerActivity, profile
+
+            self.kt = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
+            self.kt.start()
+        elif self.kt is not None and fct >= self.kt_range[1]:
+            self.kt.stop()
+            self.kt.export_chrome_trace(self.base + ".kineto.json.gz")
+            self.kt, self.kt_range = None, None
 
     def _harvest(self) -> None:
         while self.pending and self.pending[0][2] is not None and self.pending[0][2].query():
