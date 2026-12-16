@@ -295,6 +295,9 @@ class DTier:
             if flags & KV:
                 self.used -= self.kv_page_bytes
                 self.samp.discard(h)
+                nid = self.page_node.pop(h, None)
+                if nid is not None:  # its node, if still on the host, re-copies
+                    self.torn.add(nid)
             if flags & STATE:
                 self.used -= self.state_bytes
             if flags:
@@ -720,14 +723,16 @@ class DTier:
         self.held_tok -= op.tok
 
     def _release_landed(self) -> None:
-        """Release the holds of copies whose put has ended (ack not drained yet)."""
-        landed, holds, n = self.landed, self.holds, 0
+        """Ack the copies whose put has ended (their results are final) before
+        an eviction can take their nodes: the hold goes and the index shows the
+        copy in one step, so a pick never misses a page between host and tier.
+        The ack queue's later on_ack for them is a no-op."""
+        landed, ops, n = self.landed, self.ops, 0
         while landed:
-            i = landed.popleft()
-            op = holds.get(i)
+            op = ops.get(landed.popleft())
             if op is not None:
-                self._release(i, op)
-                n += 1
+                n += op.lock is not None
+                self.on_ack(op.ref)
         self.st["hold_landed_rel"] += n
 
     def release_for_room(self, need: int) -> bool:
