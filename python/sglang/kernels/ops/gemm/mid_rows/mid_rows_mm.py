@@ -740,6 +740,8 @@ class _MidMm:
         # sigmoid, 1 + w) are issued before the mailbox wait, `inj_it` items a thread (the most units a rank owns,
         # ceil(mpad / KS), x 32 lanes over the 8 epilogue warps); same arithmetic, so the same bits.
         self.inj_pre = bool(inj_pre) and bool(self.inj)
+        # HC3 (EPI_PRE=2): the same loads at the epilogue warps' start, under the mainloop (`_inj_preload`).
+        self.inj_early = self.inj_pre and int(inj_pre) == 2
         self.inj_it = -(-(-(-mpad // plan.ks) * 32) // 256) if self.inj_pre else 0
         # `conv` = (conv_dim, rows a request, pad slot id) or None (`mid_mm_conv_bf16`).
         # `conv_items`: the (request, 8 channels) items an epilogue thread of a conv tile holds
@@ -1206,6 +1208,10 @@ class _MidMm:
             # This CTA allocates no more tensor memory: a CTA of the next launch may be
             # scheduled on this SM now (programmatic dependent launch).
             tmem.relinquish_alloc_permit()
+            q_pre_e = []
+            if const_expr(self.inj_early):
+                # HC3 EPI_PRE=2: the store loop's hc / inject / norm-weight loads under the mainloop.
+                q_pre_e = self._inj_preload(tidx, kr, m, n0, hc_base, inj_base, nw_base)
             # what a thread's conv items hold (filled by the loads, here
             # or behind the tensor-memory barrier below)
             cv_live = []
@@ -1446,6 +1452,8 @@ class _MidMm:
                                 _bf16x2(cres[t_][4], cres[t_][5]),
                                 _bf16x2(cres[t_][6], cres[t_][7]),
                             )
+            if const_expr(ks > 1 and self.inj_early):
+                self._ks_store(tidx, kr, nt, m, n0, mbox, red_mbar_ptr, hc_base, inj_base, nw_base, out_base, y_base, ss_base, sw_base, sx_s, q_pre_e)
         # The tile's stores (KS = 1): an item is 8 weight rows of one activation row (16 bytes
         # out), consecutive threads take consecutive items (coalesced).
         g8: cutlass.Constexpr = BM // 8
@@ -1470,233 +1478,251 @@ class _MidMm:
                     )
         else:
             # The owner sums its units' KS partials (its own and the peers', which arrive on
-            # the mailbox barrier) in rank order and stores them: an item is one unit's weight
-            # row (lane) and its 4 activation rows; consecutive threads take consecutive rows.
-            if warp_idx < self.mma_warp_id:
-                q_pre = []
-                if const_expr(self.inj_pre):
-                    # HC3: the store loop's operands that do not depend on the partials, loaded
-                    # behind this thread's own grid-dependency wait while the peers' partials
-                    # are in flight. Items past the rank's units load the last one's (clamped).
-                    cute.arch.griddepcontrol_wait()
-                    q_ncp: cutlass.Constexpr = self.inj
-                    q_vcp = (m + 3) // 4
-                    q_lastp = ((4 * q_vcp - kr + ks - 1) // ks) * 32 - 1
-                    for q_it in cutlass.range_constexpr(self.inj_it):
-                        q_fp = cutlass.min(tidx + q_it * 32 * len(self.epilogue_warp_id), q_lastp)
-                        q_jp = q_fp // 32
-                        q_lnp = q_fp - q_jp * 32
-                        q_up = kr + q_jp * ks
-                        q_wp = q_up // q_vcp
-                        q_cqp = q_up - q_wp * q_vcp
-                        q_sp_ = (q_lnp // 4) % q_ncp
-                        q_sc0p = cutlass.Int64(q_sp_) * self.n + cutlass.Int64(n0 + q_wp * 32 + (q_lnp % 4) * 8)
-                        q_wwp = _ldg_v4(nw_base + q_sc0p * 2)
-                        q_xwp = []
-                        q_gsp = []
-                        for q_h in cutlass.range_constexpr(2):
-                            q_rwp = cutlass.Int64(q_cqp * 4 + q_lnp // 16 + 2 * q_h)
-                            q_xwp.append(_ldg_v4(hc_base + (q_rwp * (q_ncp * self.n) + q_sc0p) * 2))
-                            q_g_in = _ldg_bf16(inj_base + (q_rwp * q_ncp + cutlass.Int64(q_sp_)) * 2)
-                            if const_expr(self.inj_logit):
-                                q_g_in = _mul_rn(cutlass.Float32(2.0), _l49_sigmoid(q_g_in))
-                            q_gsp.append(q_g_in)
-                        q_w1p = [
-                            _add_rn(_bf16_half(q_wwp[q_i // 2], q_i % 2 == 1), cutlass.Float32(1.0))
-                            for q_i in range(8)
-                        ]
-                        q_pre.append((q_xwp, q_gsp, q_w1p))
-                # The peers' partials arrive by st.async, whose complete-tx releases at cluster
-                # scope: a relaxed cluster-scope wait followed by an acquire fence restricted to
-                # shared::cluster is the ISA's acquire pattern for it. Unlike .acquire.cluster on
-                # the wait itself it makes ptxas emit no L1 invalidate (the mailbox is shared
-                # memory, which never lives in L1).
-                while not prims.mbarrier_try_wait_parity(
-                    red_mbar_ptr,
-                    0,
-                    scope=prims.MBarrierScope.CLUSTER,
-                    order=prims.MemOrder.RELAXED,
-                ):
-                    pass
-                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
-                sw2 = cutlass.Float32(1.0)
-                if const_expr(self.w_mode == 1):
-                    sw2 = _ldg_f32(sw_base)
-                vc2 = (m + 3) // 4
-                n_own2 = (4 * vc2 - kr + ks - 1) // ks
-                if const_expr(self.inj_pre):
-                    for q_it in cutlass.range_constexpr(self.inj_it):
-                        q_f = tidx + q_it * 32 * len(self.epilogue_warp_id)
-                        if q_f < n_own2 * 32:
-                            q_j = q_f // 32
-                            q_ln = q_f - q_j * 32
-                            q_u = kr + q_j * ks
-                            q_w_ = q_u // vc2
-                            q_cq = q_u - q_w_ * vc2
-                            q_base = mbox + ((q_j * ks) * 32 + q_ln) * 16
-                            q_parts = [_lds_v4f(q_base + q_s_ * 512) for q_s_ in range(ks)]
-                            q_acc = q_parts[0]
-                            for q_s_ in cutlass.range_constexpr(1, ks):
-                                q_acc = [q_acc[q_e] + q_parts[q_s_][q_e] for q_e in range(4)]
-                            q_xws, q_gss, q_w1 = q_pre[q_it]
-                            q_ub = mbox + (q_j * ks) * 512
-                            q_nc: cutlass.Constexpr = self.inj
-                            q_wid: cutlass.Constexpr = self.inj * self.n
-                            q_r0 = q_cq * 4
-                            cute.arch.sync_warp()
-                            for q_e in cutlass.range_constexpr(4):
-                                _sts_bf16(q_ub + (q_e * 32 + q_ln) * 2, q_acc[q_e] * sw2)
-                            cute.arch.sync_warp()
-                            q_g_ = q_ln % 4
-                            q_s_ = (q_ln // 4) % q_nc
-                            q_col0 = n0 + q_w_ * 32 + q_g_ * 8
-                            q_sc0 = cutlass.Int64(q_s_) * self.n + cutlass.Int64(q_col0)
-                            for q_h in cutlass.range_constexpr(2):
-                                q_e_ = q_ln // 16 + 2 * q_h
-                                q_el = (cutlass.Int64(q_r0 + q_ln // 16 + 2 * q_h) * q_wid + q_sc0) * 2
-                                q_bw = _lds_v4(q_ub + (q_e_ * 32 + q_g_ * 8) * 2)
-                                q_hw = []
-                                q_yw = []
-                                q_sq = cutlass.Float32(0.0)
-                                for q_p in cutlass.range_constexpr(4):
-                                    q_x0 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], False), _bf16_half(q_xws[q_h][q_p], False))
-                                    q_x1 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], True), _bf16_half(q_xws[q_h][q_p], True))
-                                    q_wd = _bf16x2(q_x0, q_x1)
-                                    q_f0 = _bf16_half(q_wd, False)
-                                    q_f1 = _bf16_half(q_wd, True)
-                                    q_hw.append(q_wd)
-                                    q_yw.append(_bf16x2(_mul_rn(q_f0, q_w1[2 * q_p]), _mul_rn(q_f1, q_w1[2 * q_p + 1])))
-                                    q_sq = _fma_rn(q_f0, q_f0, q_sq)
-                                    q_sq = _fma_rn(q_f1, q_f1, q_sq)
-                                _stg_v4(out_base + q_el, q_hw[0], q_hw[1], q_hw[2], q_hw[3])
-                                _stg_v4(y_base + q_el, q_yw[0], q_yw[1], q_yw[2], q_yw[3])
-                                _sts_f32(q_ub + 256 + ((q_e_ * q_nc + q_s_) * 4 + q_g_) * 4, q_sq)
-                            cute.arch.sync_warp()
-                            if q_ln < 4 * q_nc:
-                                q_p4 = _lds_v4f(q_ub + 256 + q_ln * 16)
-                                _stg_f32(
-                                    ss_base
-                                    + ((cutlass.Int64(q_r0 + q_ln // q_nc) * q_nc + cutlass.Int64(q_ln % q_nc)) * (self.n // 32)
-                                       + cutlass.Int64(nt * 4 + q_w_)) * 4,
-                                    _add_rn(_add_rn(q_p4[0], q_p4[1]), _add_rn(q_p4[2], q_p4[3])),
-                                )
-                for f in cutlass.range(
-                    tidx, (0 if self.inj_pre else n_own2 * 32), 32 * len(self.epilogue_warp_id), unroll=1
-                ):
-                    j = f // 32
-                    ln = f - j * 32
-                    u = kr + j * ks
-                    w_ = u // vc2
-                    cq = u - w_ * vc2
-                    n2 = n0 + w_ * 32 + ln
-                    if n2 < self.n:
-                        base = mbox + ((j * ks) * 32 + ln) * 16
-                        parts = [_lds_v4f(base + s_ * 512) for s_ in range(ks)]
-                        acc = parts[0]
-                        for s_ in cutlass.range_constexpr(1, ks):
-                            acc = [acc[e] + parts[s_][e] for e in range(4)]
-                        sc = sw2
-                        if const_expr(self.w_mode == 2):
-                            sc = _ldg_f32(sw_base + cutlass.Int64(n2) * 4)
+            # the mailbox barrier) in rank order and stores them (`_ks_store`); with the early preload
+            # it runs at the end of the epilogue warps' block above instead.
+            if const_expr(not self.inj_early):
+                if warp_idx < self.mma_warp_id:
+                    self._ks_store(tidx, kr, nt, m, n0, mbox, red_mbar_ptr, hc_base, inj_base, nw_base, out_base, y_base, ss_base, sw_base, sx_s, [])
+
+    def _inj_preload(self, tidx, kr, m, n0, hc_base, inj_base, nw_base):
+        """HC3: the inject store loop's operands that do not depend on the partials (`inj_it` items a thread):
+        hc, inject (and 2 sigmoid(z)), 1 + w. Called behind the mailbox wait's start (EPI_PRE=1) or, early
+        (EPI_PRE=2), at the epilogue warps' start so the loads run under the mainloop."""
+        ks = self.ks
+        q_pre = []
+        # HC3: the store loop's operands that do not depend on the partials, loaded
+        # behind this thread's own grid-dependency wait while the peers' partials
+        # are in flight. Items past the rank's units load the last one's (clamped).
+        cute.arch.griddepcontrol_wait()
+        q_ncp: cutlass.Constexpr = self.inj
+        q_vcp = (m + 3) // 4
+        q_lastp = ((4 * q_vcp - kr + ks - 1) // ks) * 32 - 1
+        for q_it in range(self.inj_it):
+            q_fp = cutlass.min(tidx + q_it * 32 * len(self.epilogue_warp_id), q_lastp)
+            q_jp = q_fp // 32
+            q_lnp = q_fp - q_jp * 32
+            q_up = kr + q_jp * ks
+            q_wp = q_up // q_vcp
+            q_cqp = q_up - q_wp * q_vcp
+            q_sp_ = (q_lnp // 4) % q_ncp
+            q_sc0p = cutlass.Int64(q_sp_) * self.n + cutlass.Int64(n0 + q_wp * 32 + (q_lnp % 4) * 8)
+            q_wwp = _ldg_v4(nw_base + q_sc0p * 2)
+            q_xwp = []
+            q_gsp = []
+            for q_h in range(2):
+                q_rwp = cutlass.Int64(q_cqp * 4 + q_lnp // 16 + 2 * q_h)
+                q_xwp.append(_ldg_v4(hc_base + (q_rwp * (q_ncp * self.n) + q_sc0p) * 2))
+                q_g_in = _ldg_bf16(inj_base + (q_rwp * q_ncp + cutlass.Int64(q_sp_)) * 2)
+                if self.inj_logit:
+                    q_g_in = _mul_rn(cutlass.Float32(2.0), _l49_sigmoid(q_g_in))
+                q_gsp.append(q_g_in)
+            q_w1p = [
+                _add_rn(_bf16_half(q_wwp[q_i // 2], q_i % 2 == 1), cutlass.Float32(1.0))
+                for q_i in range(8)
+            ]
+            q_pre.append((q_xwp, q_gsp, q_w1p))
+        return q_pre
+
+    @cute.jit
+    def _ks_store(self, tidx, kr, nt, m, n0, mbox, red_mbar_ptr, hc_base, inj_base, nw_base, out_base, y_base, ss_base,
+                  sw_base, sx_s, q_pre_in):
+        """The KS > 1 owner loop (module docstring): mailbox wait, rank-order sums, stores; inject mode included."""
+        ks: cutlass.Constexpr = self.ks
+        q_pre = q_pre_in
+        if const_expr(self.inj_pre and not self.inj_early):
+            q_pre = self._inj_preload(tidx, kr, m, n0, hc_base, inj_base, nw_base)
+        # The peers' partials arrive by st.async, whose complete-tx releases at cluster
+        # scope: a relaxed cluster-scope wait followed by an acquire fence restricted to
+        # shared::cluster is the ISA's acquire pattern for it. Unlike .acquire.cluster on
+        # the wait itself it makes ptxas emit no L1 invalidate (the mailbox is shared
+        # memory, which never lives in L1).
+        while not prims.mbarrier_try_wait_parity(
+            red_mbar_ptr,
+            0,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.RELAXED,
+        ):
+            pass
+        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+        sw2 = cutlass.Float32(1.0)
+        if const_expr(self.w_mode == 1):
+            sw2 = _ldg_f32(sw_base)
+        vc2 = (m + 3) // 4
+        n_own2 = (4 * vc2 - kr + ks - 1) // ks
+        if const_expr(self.inj_pre):
+            for q_it in cutlass.range_constexpr(self.inj_it):
+                q_f = tidx + q_it * 32 * len(self.epilogue_warp_id)
+                if q_f < n_own2 * 32:
+                    q_j = q_f // 32
+                    q_ln = q_f - q_j * 32
+                    q_u = kr + q_j * ks
+                    q_w_ = q_u // vc2
+                    q_cq = q_u - q_w_ * vc2
+                    q_base = mbox + ((q_j * ks) * 32 + q_ln) * 16
+                    q_parts = [_lds_v4f(q_base + q_s_ * 512) for q_s_ in range(ks)]
+                    q_acc = q_parts[0]
+                    for q_s_ in cutlass.range_constexpr(1, ks):
+                        q_acc = [q_acc[q_e] + q_parts[q_s_][q_e] for q_e in range(4)]
+                    q_xws, q_gss, q_w1 = q_pre[q_it]
+                    q_ub = mbox + (q_j * ks) * 512
+                    q_nc: cutlass.Constexpr = self.inj
+                    q_wid: cutlass.Constexpr = self.inj * self.n
+                    q_r0 = q_cq * 4
+                    cute.arch.sync_warp()
+                    for q_e in cutlass.range_constexpr(4):
+                        _sts_bf16(q_ub + (q_e * 32 + q_ln) * 2, q_acc[q_e] * sw2)
+                    cute.arch.sync_warp()
+                    q_g_ = q_ln % 4
+                    q_s_ = (q_ln // 4) % q_nc
+                    q_col0 = n0 + q_w_ * 32 + q_g_ * 8
+                    q_sc0 = cutlass.Int64(q_s_) * self.n + cutlass.Int64(q_col0)
+                    for q_h in cutlass.range_constexpr(2):
+                        q_e_ = q_ln // 16 + 2 * q_h
+                        q_el = (cutlass.Int64(q_r0 + q_ln // 16 + 2 * q_h) * q_wid + q_sc0) * 2
+                        q_bw = _lds_v4(q_ub + (q_e_ * 32 + q_g_ * 8) * 2)
+                        q_hw = []
+                        q_yw = []
+                        q_sq = cutlass.Float32(0.0)
+                        for q_p in cutlass.range_constexpr(4):
+                            q_x0 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], False), _bf16_half(q_xws[q_h][q_p], False))
+                            q_x1 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], True), _bf16_half(q_xws[q_h][q_p], True))
+                            q_wd = _bf16x2(q_x0, q_x1)
+                            q_f0 = _bf16_half(q_wd, False)
+                            q_f1 = _bf16_half(q_wd, True)
+                            q_hw.append(q_wd)
+                            q_yw.append(_bf16x2(_mul_rn(q_f0, q_w1[2 * q_p]), _mul_rn(q_f1, q_w1[2 * q_p + 1])))
+                            q_sq = _fma_rn(q_f0, q_f0, q_sq)
+                            q_sq = _fma_rn(q_f1, q_f1, q_sq)
+                        _stg_v4(out_base + q_el, q_hw[0], q_hw[1], q_hw[2], q_hw[3])
+                        _stg_v4(y_base + q_el, q_yw[0], q_yw[1], q_yw[2], q_yw[3])
+                        _sts_f32(q_ub + 256 + ((q_e_ * q_nc + q_s_) * 4 + q_g_) * 4, q_sq)
+                    cute.arch.sync_warp()
+                    if q_ln < 4 * q_nc:
+                        q_p4 = _lds_v4f(q_ub + 256 + q_ln * 16)
+                        _stg_f32(
+                            ss_base
+                            + ((cutlass.Int64(q_r0 + q_ln // q_nc) * q_nc + cutlass.Int64(q_ln % q_nc)) * (self.n // 32)
+                               + cutlass.Int64(nt * 4 + q_w_)) * 4,
+                            _add_rn(_add_rn(q_p4[0], q_p4[1]), _add_rn(q_p4[2], q_p4[3])),
+                        )
+        for f in cutlass.range(
+            tidx, (0 if self.inj_pre else n_own2 * 32), 32 * len(self.epilogue_warp_id), unroll=1
+        ):
+            j = f // 32
+            ln = f - j * 32
+            u = kr + j * ks
+            w_ = u // vc2
+            cq = u - w_ * vc2
+            n2 = n0 + w_ * 32 + ln
+            if n2 < self.n:
+                base = mbox + ((j * ks) * 32 + ln) * 16
+                parts = [_lds_v4f(base + s_ * 512) for s_ in range(ks)]
+                acc = parts[0]
+                for s_ in cutlass.range_constexpr(1, ks):
+                    acc = [acc[e] + parts[s_][e] for e in range(4)]
+                sc = sw2
+                if const_expr(self.w_mode == 2):
+                    sc = _ldg_f32(sw_base + cutlass.Int64(n2) * 4)
+                if const_expr(self.fp8):
+                    s4 = _lds_v4f(sx_s + cq * 16)
+                if const_expr(self.inj == 0):
+                    for e in cutlass.range_constexpr(4):
+                        v = acc[e] * sc
                         if const_expr(self.fp8):
-                            s4 = _lds_v4f(sx_s + cq * 16)
-                        if const_expr(self.inj == 0):
-                            for e in cutlass.range_constexpr(4):
-                                v = acc[e] * sc
-                                if const_expr(self.fp8):
-                                    v = v * s4[e]
-                                if cq * 4 + e < m:
-                                    _stg_bf16(
-                                        out_base
-                                        + (cutlass.Int64(cq * 4 + e) * self.n + cutlass.Int64(n2))
-                                        * 2,
-                                        v,
-                                    )
-                        else:
-                            # Inject mode (module docstring): `out_base` is `hc'`; the
-                            # unit's first mailbox slot (512 bytes) is dead once every
-                            # lane has loaded its partials. Every lane of the warp runs
-                            # this (N is a multiple of BM), so the full-mask warp syncs
-                            # are safe; the row count is a multiple of 4 (no row guard).
-                            ub = mbox + (j * ks) * 512
-                            nc: cutlass.Constexpr = self.inj
-                            wid: cutlass.Constexpr = self.inj * self.n
-                            r0 = cq * 4
-                            # Every lane has loaded its partials before any lane
-                            # overwrites the slot.
-                            cute.arch.sync_warp()
-                            # (a) The unit's block output rounded to bf16, as
-                            # [row][column], into the slot.
-                            for e in cutlass.range_constexpr(4):
-                                _sts_bf16(ub + (e * 32 + ln) * 2, acc[e] * sc)
-                            cute.arch.sync_warp()
-                            # (b) Two items a lane; an item is 8 columns (16 bytes) of
-                            # one (row, stream): lane -> (column group g_, stream s_,
-                            # row pair).
-                            g_ = ln % 4
-                            s_ = (ln // 4) % nc
-                            col0 = n0 + w_ * 32 + g_ * 8
-                            sc0 = cutlass.Int64(s_) * self.n + cutlass.Int64(col0)
-                            ww = _ldg_v4(nw_base + sc0 * 2)
-                            xws = []
-                            gss = []
-                            els = []
-                            for h in cutlass.range_constexpr(2):
-                                rw = cutlass.Int64(r0 + ln // 16 + 2 * h)
-                                el = (rw * wid + sc0) * 2
-                                els.append(el)
-                                xws.append(_ldg_v4(hc_base + el))
-                                g_in = _ldg_bf16(inj_base + (rw * nc + cutlass.Int64(s_)) * 2)
-                                if const_expr(self.inj_logit):
-                                    g_in = _mul_rn(cutlass.Float32(2.0), _l49_sigmoid(g_in))
-                                gss.append(g_in)
-                            w1 = [
-                                _add_rn(_bf16_half(ww[i // 2], i % 2 == 1), cutlass.Float32(1.0))
-                                for i in range(8)
-                            ]
-                            for h in cutlass.range_constexpr(2):
-                                e_ = ln // 16 + 2 * h
-                                bw = _lds_v4(ub + (e_ * 32 + g_ * 8) * 2)
-                                hw = []
-                                yw = []
-                                sq = cutlass.Float32(0.0)
-                                for p in cutlass.range_constexpr(4):
-                                    x0 = _fma_rn(
-                                        gss[h],
-                                        _bf16_half(bw[p], False),
-                                        _bf16_half(xws[h][p], False),
-                                    )
-                                    x1 = _fma_rn(
-                                        gss[h], _bf16_half(bw[p], True), _bf16_half(xws[h][p], True)
-                                    )
-                                    wd = _bf16x2(x0, x1)
-                                    f0 = _bf16_half(wd, False)
-                                    f1 = _bf16_half(wd, True)
-                                    hw.append(wd)
-                                    yw.append(
-                                        _bf16x2(_mul_rn(f0, w1[2 * p]), _mul_rn(f1, w1[2 * p + 1]))
-                                    )
-                                    sq = _fma_rn(f0, f0, sq)
-                                    sq = _fma_rn(f1, f1, sq)
-                                _stg_v4(out_base + els[h], hw[0], hw[1], hw[2], hw[3])
-                                _stg_v4(y_base + els[h], yw[0], yw[1], yw[2], yw[3])
-                                _sts_f32(ub + 256 + ((e_ * nc + s_) * 4 + g_) * 4, sq)
-                            # Every lane's 8-column sums are in the slot before (c).
-                            cute.arch.sync_warp()
-                            # (c) One lane a (row, stream) sums its four 8-column
-                            # sums, ((g0 + g1) + (g2 + g3)).
-                            if ln < 4 * nc:
-                                p4 = _lds_v4f(ub + 256 + ln * 16)
-                                _stg_f32(
-                                    ss_base
-                                    + (
-                                        (cutlass.Int64(r0 + ln // nc) * nc + cutlass.Int64(ln % nc))
-                                        * (self.n // 32)
-                                        + cutlass.Int64(nt * 4 + w_)
-                                    )
-                                    * 4,
-                                    _add_rn(_add_rn(p4[0], p4[1]), _add_rn(p4[2], p4[3])),
-                                )
+                            v = v * s4[e]
+                        if cq * 4 + e < m:
+                            _stg_bf16(
+                                out_base
+                                + (cutlass.Int64(cq * 4 + e) * self.n + cutlass.Int64(n2))
+                                * 2,
+                                v,
+                            )
+                else:
+                    # Inject mode (module docstring): `out_base` is `hc'`; the
+                    # unit's first mailbox slot (512 bytes) is dead once every
+                    # lane has loaded its partials. Every lane of the warp runs
+                    # this (N is a multiple of BM), so the full-mask warp syncs
+                    # are safe; the row count is a multiple of 4 (no row guard).
+                    ub = mbox + (j * ks) * 512
+                    nc: cutlass.Constexpr = self.inj
+                    wid: cutlass.Constexpr = self.inj * self.n
+                    r0 = cq * 4
+                    # Every lane has loaded its partials before any lane
+                    # overwrites the slot.
+                    cute.arch.sync_warp()
+                    # (a) The unit's block output rounded to bf16, as
+                    # [row][column], into the slot.
+                    for e in cutlass.range_constexpr(4):
+                        _sts_bf16(ub + (e * 32 + ln) * 2, acc[e] * sc)
+                    cute.arch.sync_warp()
+                    # (b) Two items a lane; an item is 8 columns (16 bytes) of
+                    # one (row, stream): lane -> (column group g_, stream s_,
+                    # row pair).
+                    g_ = ln % 4
+                    s_ = (ln // 4) % nc
+                    col0 = n0 + w_ * 32 + g_ * 8
+                    sc0 = cutlass.Int64(s_) * self.n + cutlass.Int64(col0)
+                    ww = _ldg_v4(nw_base + sc0 * 2)
+                    xws = []
+                    gss = []
+                    els = []
+                    for h in cutlass.range_constexpr(2):
+                        rw = cutlass.Int64(r0 + ln // 16 + 2 * h)
+                        el = (rw * wid + sc0) * 2
+                        els.append(el)
+                        xws.append(_ldg_v4(hc_base + el))
+                        g_in = _ldg_bf16(inj_base + (rw * nc + cutlass.Int64(s_)) * 2)
+                        if const_expr(self.inj_logit):
+                            g_in = _mul_rn(cutlass.Float32(2.0), _l49_sigmoid(g_in))
+                        gss.append(g_in)
+                    w1 = [
+                        _add_rn(_bf16_half(ww[i // 2], i % 2 == 1), cutlass.Float32(1.0))
+                        for i in range(8)
+                    ]
+                    for h in cutlass.range_constexpr(2):
+                        e_ = ln // 16 + 2 * h
+                        bw = _lds_v4(ub + (e_ * 32 + g_ * 8) * 2)
+                        hw = []
+                        yw = []
+                        sq = cutlass.Float32(0.0)
+                        for p in cutlass.range_constexpr(4):
+                            x0 = _fma_rn(
+                                gss[h],
+                                _bf16_half(bw[p], False),
+                                _bf16_half(xws[h][p], False),
+                            )
+                            x1 = _fma_rn(
+                                gss[h], _bf16_half(bw[p], True), _bf16_half(xws[h][p], True)
+                            )
+                            wd = _bf16x2(x0, x1)
+                            f0 = _bf16_half(wd, False)
+                            f1 = _bf16_half(wd, True)
+                            hw.append(wd)
+                            yw.append(
+                                _bf16x2(_mul_rn(f0, w1[2 * p]), _mul_rn(f1, w1[2 * p + 1]))
+                            )
+                            sq = _fma_rn(f0, f0, sq)
+                            sq = _fma_rn(f1, f1, sq)
+                        _stg_v4(out_base + els[h], hw[0], hw[1], hw[2], hw[3])
+                        _stg_v4(y_base + els[h], yw[0], yw[1], yw[2], yw[3])
+                        _sts_f32(ub + 256 + ((e_ * nc + s_) * 4 + g_) * 4, sq)
+                    # Every lane's 8-column sums are in the slot before (c).
+                    cute.arch.sync_warp()
+                    # (c) One lane a (row, stream) sums its four 8-column
+                    # sums, ((g0 + g1) + (g2 + g3)).
+                    if ln < 4 * nc:
+                        p4 = _lds_v4f(ub + 256 + ln * 16)
+                        _stg_f32(
+                            ss_base
+                            + (
+                                (cutlass.Int64(r0 + ln // nc) * nc + cutlass.Int64(ln % nc))
+                                * (self.n // 32)
+                                + cutlass.Int64(nt * 4 + w_)
+                            )
+                            * 4,
+                            _add_rn(_add_rn(p4[0], p4[1]), _add_rn(p4[2], p4[3])),
+                        )
+
 
 
 # ------------------------------------------------------------------------------------------
@@ -1770,12 +1796,12 @@ def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, 
 #: Hidden columns of one inject-mode unit: the last dimension of `ss` is N / 32.
 INJECT_UNIT_COLS = 32
 #: HC3 (SGLANG_Q38_HC_FOLD_EPI_PRE=1): the inject epilogue's loads ahead of the mailbox wait (`_MidMm.inj_pre`).
-INJ_PRE = os.environ.get("SGLANG_Q38_HC_FOLD_EPI_PRE", "0") == "1"
+INJ_PRE = int(os.environ.get("SGLANG_Q38_HC_FOLD_EPI_PRE", "0"))  # 1: ahead of the mailbox wait; 2: under the mainloop
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled_mm_inject(n: int, k: int, plan: Plan, mpad: int, pdl: bool, hc: int, inj_logit: bool = False,
-                        inj_pre: bool = False):
+                        inj_pre: int = 0):
     """`_compiled_mm` for the bf16 split-K GEMM in inject mode (`inj` = `hc`)."""
     kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=False, w_mode=0, pdl=pdl, inj=hc, inj_logit=inj_logit,
                   inj_pre=inj_pre)
@@ -1815,7 +1841,7 @@ def mid_mm_inject(
     mpad: int | None = None,
     compile_only: bool = False,
     inject_logit: bool = False,
-    pre: bool | None = None,
+    pre: bool | int | None = None,
 ):
     """`x [M, K] @ w [N, K]^T` (bf16, both contiguous) on the split-K GEMM in inject mode, with
     the next hyper-connection site's operands: `hc [M, C N]` the residual, `inject [M, C]` the
@@ -1828,7 +1854,7 @@ def mid_mm_inject(
     c = inject.shape[1]
     mpad = mma_rows(m) if mpad is None else mpad
     pre = INJ_PRE if pre is None else pre
-    fn = _compiled_mm_inject(n, k, plan, mpad, bool(pdl and _env_pdl()), c, bool(inject_logit), bool(pre))
+    fn = _compiled_mm_inject(n, k, plan, mpad, bool(pdl and _env_pdl()), c, bool(inject_logit), int(pre))
     if compile_only:
         return None
     assert x.dtype == w.dtype == hc.dtype == inject.dtype == norm_w.dtype == torch.bfloat16
