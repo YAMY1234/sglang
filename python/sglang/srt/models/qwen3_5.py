@@ -1038,6 +1038,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         output, _ = self.out_proj(core_attn_out)
         return output
 
+    def _q38_fuse_out_request(self, backend, hidden_states):
+        """GDN2 R1 (SGLANG_Q38_MK_GDN_FUSE_OUT, read per call): hand the MK core this layer's out_proj (weight + output
+        buffer, allocated as RowParallelLinear allocates its output). Returns the output buffer, or None (out_proj runs)."""
+        from sglang.kernels.ops.attention.q38_mkgdn import fuse_out_groups
+
+        g = fuse_out_groups()
+        op = self.out_proj
+        w = op.weight
+        if (not g or self.attn_tp_size != 4 or hidden_states.shape[0] not in (4, 8, 12)
+                or w.dtype != torch.bfloat16 or tuple(w.shape) != (2560, 1536) or w.stride(1) != 1
+                or getattr(op, "bias", None) is not None or op.reduce_results or op.use_decode_attn_tp
+                or get_forward().sp_active):
+            return None
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import use_symmetric_memory
+        from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+        if op.use_dp_attention_reduce:
+            ctx = use_symmetric_memory(get_parallel().attn_tp_group)
+        else:
+            ctx = use_symmetric_memory(get_parallel().tp_group, disabled=not is_allocation_symmetric())
+        with ctx:
+            y = torch.empty((hidden_states.shape[0], 2560), dtype=torch.bfloat16, device=hidden_states.device)
+        backend._q38_fo_req = (w, y, None, g)
+        return y
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1074,10 +1099,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if backend.q38_inproj_conv_supported(forward_batch):
                 if _g4.admits(hidden_states.shape[0]):
                     _g4.maybe_check(self, hidden_states, forward_batch, backend)
+                fo_y = self._q38_fuse_out_request(backend, hidden_states)
                 normalized, _ = backend.forward_inproj_conv(
                     self.attn, forward_batch, hidden_states, self._fused_in_proj_weight,
                     norm_weight=self.norm.weight, norm_eps=self.norm.eps,
                 )
+                if fo_y is not None:
+                    # GDN2 R1: the core launch already ran out_proj (same local TP contribution)
+                    if backend.__dict__.pop("_q38_fo_req", None) is not None:
+                        raise RuntimeError("MK_GDN FUSE_OUT request was not consumed by the core")
+                    return fo_y
                 # out_proj returns a local TP contribution. The enclosing stage
                 # retains native all-reduce completion before HC combine.
                 return self.out_proj(normalized.reshape(hidden_states.shape[0], -1))[0]
