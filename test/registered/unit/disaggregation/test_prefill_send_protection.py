@@ -1,5 +1,6 @@
 """Keep chunked KV transfers alive across radix-cache checkpoints."""
 
+import itertools
 import unittest
 from array import array
 from types import MethodType, SimpleNamespace
@@ -8,14 +9,16 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.decode import hit_prefix_landing_enabled
 from sglang.srt.disaggregation.prefill import (
     HitPrefixReleaseStats,
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
     _hit_prefix_release_enabled,
 )
+from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -29,6 +32,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -568,8 +572,9 @@ class TestPrefillSendProtection(CustomTestCase):
             self.assertEqual(announced, [{"released_prefix_len": 9}] * 4)
 
     def test_release_switch_takes_only_configurations_that_can_land(self):
-        """Off by default; on, it needs prefill_complete, no staging, no
-        write-through cache and at most one window."""
+        """Off by default; on, it needs prefill_complete, no write-through
+        cache, full attention and SWA windows only, and at most one window; a
+        staging buffer is fine."""
         cache = SimpleNamespace(window_sub_pools=lambda: (("swa", 4),))
         manager = SimpleNamespace(kv_args=SimpleNamespace(state_types=[StateType.SWA]))
         disagg = SimpleNamespace(
@@ -588,11 +593,75 @@ class TestPrefillSendProtection(CustomTestCase):
         with envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.override(True):
             self.assertTrue(enabled())
             self.assertTrue(enabled(state_types=()))
+            with envs.SGLANG_DISAGG_STAGING_BUFFER.override(True):
+                self.assertTrue(enabled())
             self.assertFalse(enabled(windows=2))
             self.assertFalse(enabled(state_types=(StateType.SWA, StateType.MAMBA)))
             self.assertFalse(enabled(state_types=(StateType.DSA,)))
             disagg.disaggregation_decode_allocation_policy = "early"
             self.assertFalse(enabled())
+
+    def test_release_and_landing_take_the_muse_spark_pd_layout(self):
+        """A hybrid full/SWA target whose DFLASH draft keeps its KV in the
+        target's SWA slots registers one more SWA entry and no full-attention
+        buffer. Prefill stages with and without the draft, staging on, release;
+        an attention-TP decode without staging, radix, host receive or a
+        unified pool lands."""
+        with get_context().override_server_args(page_size=1):
+            pool, allocator, cache = _pools("python")
+            draft = SWAKVPool(
+                size=256,
+                size_swa=128,
+                page_size=1,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=8,
+                swa_attention_layer_ids=[0, 1],
+                full_attention_layer_ids=[],
+                device="cpu",
+            )
+            draft.dflash_draft_window = True
+            draft.dflash_draft_window_total_kv_heads = 1
+            stages = {}
+            for name, draft_pool in (("without draft", None), ("with draft", draft)):
+                stages[name] = kv_args = KVArgs()
+                setup_state_kv_args(
+                    kv_args,
+                    kv_storage_of(pool, allocator),
+                    draft_pool,
+                    2,
+                    window_tails={"swa": 4},
+                )
+        self.assertEqual(stages["with draft"].state_types, [StateType.SWA] * 2)
+        # No draft KV rides the full-attention pages of [0, K).
+        self.assertEqual(draft.get_contiguous_buf_infos()[0], [])
+        disagg = SimpleNamespace(
+            disaggregation_decode_allocation_policy="prefill_complete",
+            disaggregation_decode_enable_radix_cache=False,
+            disaggregation_decode_host_receive_threshold=1.0,
+        )
+        decode = "sglang.srt.disaggregation.decode"
+        with (
+            envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.override(True),
+            patch("sglang.srt.disaggregation.prefill.get_disagg", return_value=disagg),
+            patch(f"{decode}.get_disagg", return_value=disagg),
+            patch(
+                f"{decode}.get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=4, attn_cp_size=1, pp_size=1),
+            ),
+            patch(
+                f"{decode}.get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+        ):
+            with envs.SGLANG_DISAGG_STAGING_BUFFER.override(True):
+                for name, kv_args in stages.items():
+                    with self.subTest(name):
+                        manager = SimpleNamespace(kv_args=kv_args)
+                        self.assertTrue(_hit_prefix_release_enabled(cache, manager))
+            self.assertTrue(
+                hit_prefix_landing_enabled(state_types=stages["with draft"].state_types)
+            )
 
     def test_send_fails_when_decode_asks_below_the_released_prefix(self):
         """Prefill never reads pages of a released prefix: a decode that asks
@@ -636,10 +705,13 @@ class TestPrefillSendProtection(CustomTestCase):
     def test_last_send_starts_past_the_released_prefix(self):
         """A last send built before decode's transfer info, as every PP stage
         may build one, starts at the released K like one built from decode's
-        prefix K; with nothing released it starts at decode's prefix."""
-        for released, eager in ((8, True), (8, False), (0, True), (0, False)):
+        prefix K; with nothing released it starts at decode's prefix. A staging
+        prefill splits it on 8-token slots based at that start."""
+        for released, eager, staging in itertools.product(
+            (8, 4, 0), (True, False), (False, True)
+        ):
             with (
-                self.subTest(released=released, eager=eager),
+                self.subTest(released=released, eager=eager, staging=staging),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
                 req = Req("eager", None, array("q", range(24)), SamplingParams())
@@ -659,6 +731,7 @@ class TestPrefillSendProtection(CustomTestCase):
                     ),
                     SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
                 )
+                scheduler.enable_staging = staging
                 queue = scheduler.disagg_prefill_bootstrap_queue
                 queue.scheduler = scheduler
                 for name in ("init_sender", "_num_pages_to_send"):
@@ -669,8 +742,13 @@ class TestPrefillSendProtection(CustomTestCase):
                 else:
                     queue.init_sender(req, released)
                     scheduler.send_kv(req)
-                pages = [p for send in sender.sends for p in send]
-                self.assertEqual(pages, list(range(released // 4, 6)))
+                pages = list(range(released // 4, 6))
+                expected = (
+                    [pages[i : i + 2] for i in range(0, len(pages), 2)]
+                    if staging
+                    else [pages]
+                )
+                self.assertEqual(sender.sends, expected)
                 self.assertEqual(sender.num_pages, 6 - released // 4)
                 self.assertFalse(sender.aborted)
 

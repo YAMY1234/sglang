@@ -188,9 +188,10 @@ def _hit_prefix_release_enabled(
 ) -> bool:
     if not envs.SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE.get():
         return False
+    # A staging buffer here only splits sends on a grid based at the decode
+    # prefix, K once released; a decode that stages does not land (its gate).
     eligible = (
         get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
-        and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         and not _uses_write_through_cache(tree_cache)
         # Decode lands full-attention pages only; a window keeps its own pages
         # and is sent whole (hit_prefix_landing_enabled).
@@ -200,7 +201,7 @@ def _hit_prefix_release_enabled(
     if not eligible:
         logger.warning(
             "SGLANG_DISAGG_HIT_PREFIX_FROM_SOURCE is off on prefill: it needs the "
-            "prefill_complete policy, no staging buffer, no write-through cache, "
+            "prefill_complete policy, no write-through cache, "
             "no layer group other than full attention and SWA windows, and at "
             "most one window"
         )
