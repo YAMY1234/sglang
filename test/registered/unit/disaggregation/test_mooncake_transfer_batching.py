@@ -763,9 +763,14 @@ class TestMooncakeEarlySend(CustomTestCase):
             validate_aux_buffers=MagicMock(),
             bootstrap_port=8998,
             note_send_finished=MagicMock(),
+            _direct_store_writer=None,
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_flush_direct_store",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 

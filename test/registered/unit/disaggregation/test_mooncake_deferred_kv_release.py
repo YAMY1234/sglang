@@ -43,6 +43,7 @@ def _manager(
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
+    manager._direct_store_writer = None
     manager.failure_records = {}
     manager.failure_lock = threading.Lock()
     manager.check_status = lambda room: manager.request_status[room]

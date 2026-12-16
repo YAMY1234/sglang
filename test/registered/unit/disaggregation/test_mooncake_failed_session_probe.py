@@ -58,6 +58,7 @@ def _request_blacklisted_session(manager, now: float) -> None:
     manager.enable_custom_mem_pool = False
     manager.max_transfer_batch_indices = 0
     manager.enable_trace = manager.enable_staging = False
+    manager._direct_store_writer = None
     manager.bootstrap_port = 1234
     manager.failure_lock = threading.Lock()
     manager.failure_records = {}

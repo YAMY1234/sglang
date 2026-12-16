@@ -133,6 +133,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1
                     manager.attn_tp_rank = manager.attn_cp_rank = manager.pp_rank = 0
                     manager.enable_trace = manager.enable_staging = False
+                    manager._direct_store_writer = None
                     manager.enable_custom_mem_pool = False
                     manager.max_transfer_batch_indices = 0
                     manager.bootstrap_port = 1234
@@ -704,6 +705,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
         manager.enable_trace = manager.enable_staging = False
+        manager._direct_store_writer = None
         manager.bootstrap_port = 1234
         manager.session_lock = threading.Lock()
         manager.failure_lock = threading.Lock()
@@ -962,6 +964,7 @@ class TestDisaggregationWire(unittest.TestCase):
             kv_data_ptrs=[0x2000],
         )
         manager.enable_trace = manager.enable_staging = False
+        manager._direct_store_writer = None
         manager.enable_deferred_decode_kv_release = False
         manager.bootstrap_port = 1234
         manager.failure_lock = manager.session_lock = threading.Lock()
@@ -1190,6 +1193,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.pp_size, prefill.pp_rank = 1, 0
         prefill.enable_deferred_decode_kv_release = False
         prefill.enable_trace = prefill.enable_staging = False
+        prefill._direct_store_writer = None
         prefill.enable_custom_mem_pool = False
         prefill.max_transfer_batch_indices = 0
         prefill.bootstrap_port = 1234
