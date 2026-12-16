@@ -2287,11 +2287,22 @@ def _l44_check_thread(dev):
                 m = _L44_STATE["chk_max"].item()
                 wm = _L44_STATE["chk_wmax"].item()
                 l2 = _L44_STATE["chk_l2"].tolist()
+                nf = _L44_STATE["chk_nf"].tolist()
             logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
-                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g out_rel_l2=%.3g (thread)", c[0], c[1], c[2], c[3],
-                        c[4], c[5], m, wm, (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0)
+                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g out_rel_l2=%.3g nonfinite_rows mine_only=%d "
+                        "ref_only=%d both=%d (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm,
+                        (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0, nf[0], nf[1], nf[2])
 
     threading.Thread(target=loop, daemon=True, name="l44-check").start()
+
+
+def _l44_chk_out(a, b):
+    """Finalized rows: non-finite rows by side (mine only / ref only / both); max abs and rel L2 over rows finite on both."""
+    fa, fb = a.isfinite().all(dim=1), b.isfinite().all(dim=1)
+    _L44_STATE["chk_nf"] += torch.stack([(~fa & fb).sum(), (fa & ~fb).sum(), (~fa & ~fb).sum()])
+    d = torch.where((fa & fb).unsqueeze(1), a - b, 0.0)
+    torch.maximum(_L44_STATE["chk_max"], d.abs().max(), out=_L44_STATE["chk_max"])
+    _L44_STATE["chk_l2"] += torch.stack([d.double().square().sum(), torch.where(fb.unsqueeze(1), b, 0.0).double().square().sum()])
 
 
 def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
@@ -2301,6 +2312,7 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=logits.device)
+        _L44_STATE["chk_nf"] = torch.zeros(3, dtype=torch.int64, device=logits.device)
         _l44_check_thread(logits.device)
     cnt = _L44_STATE["chk"]
     _L44_PIN.append([tile, config])
@@ -2329,8 +2341,7 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         0, rid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
     cnt += torch.stack([torch.ones((), dtype=torch.int64, device=logits.device), torch.full((), rows, dtype=torch.int64, device=logits.device),
                         ids_bad.sum(), w_bad.sum(), out_bad.sum(), (act_f != act_r).long()])
-    torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
-    _L44_STATE["chk_l2"] += torch.stack([(a - b).double().square().sum(), b.double().square().sum()])
+    _l44_chk_out(a, b)
 
 
 def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
@@ -2342,6 +2353,7 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=tw.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=tw.device)
         _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=tw.device)
+        _L44_STATE["chk_nf"] = torch.zeros(3, dtype=torch.int64, device=tw.device)
         _l44_check_thread(tw.device)
     _L44_PIN.append([tile, config])
     try:
@@ -2359,9 +2371,8 @@ def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
     a, b = fin(gemm2, tw, e2p), fin(ref[0], rw, ref[2])
     one = torch.ones((), dtype=torch.int64, device=tw.device)
     _L44_STATE["chk"] += torch.stack([one, one * rows, one * 0, wd.gt(0).any(dim=1).sum(), (a != b).any(dim=1).sum(), one * 0])
-    torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
+    _l44_chk_out(a, b)
     torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
-    _L44_STATE["chk_l2"] += torch.stack([(a - b).double().square().sum(), b.double().square().sum()])
 
 
 def _l44_front_moe(form, rows_set, tac, kw, src, orig):
