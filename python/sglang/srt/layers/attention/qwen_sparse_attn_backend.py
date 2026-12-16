@@ -3818,10 +3818,39 @@ class QwenSparseMultiStepDraftBackend:
             backend.set_mtp_shared_sparse_indices(state)
 
     def init_forward_metadata(self, forward_batch):
+        num_padding = 0
+        if (
+            forward_batch.global_num_tokens_cpu is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            # The eager draft forward is DP-padded after this plan; plan the padded
+            # rows here as the graph replay does (pool row 0, slot 0, length 1).
+            bs = forward_batch.batch_size
+            padded_bs = (
+                forward_batch.mlp_sync_padded_num_tokens(self.model_runner) // self.topk
+            )
+            num_padding = padded_bs - bs
+            if num_padding > 0:
+                forward_batch = self._pad_plan_batch(forward_batch, padded_bs)
         for step, backend in enumerate(self.attn_backends):
             backend.init_forward_metadata(
-                self._make_step_forward_batch(forward_batch, step)
+                self._make_step_forward_batch(forward_batch, step, num_padding)
             )
+
+    def _pad_plan_batch(self, forward_batch, padded_bs: int):
+        """A planning copy padded with the values prepare_mlp_sync_batch appends."""
+        bs = forward_batch.batch_size
+        pad = forward_batch._pad_tensor_to_size
+        plan = copy(forward_batch)
+        plan.batch_size = padded_bs
+        plan.req_pool_indices = pad(forward_batch.req_pool_indices, padded_bs)
+        plan.seq_lens = pad(forward_batch.seq_lens, padded_bs, value=1)
+        if forward_batch.seq_lens_cpu is not None:
+            plan.seq_lens_cpu = pad(forward_batch.seq_lens_cpu, padded_bs, value=1)
+        plan.positions = pad(forward_batch.positions, padded_bs * self.topk)
+        width = forward_batch.out_cache_loc.numel() // bs
+        plan.out_cache_loc = pad(forward_batch.out_cache_loc, padded_bs * width)
+        return plan
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         self._draft_graph_metadata_args = {}
