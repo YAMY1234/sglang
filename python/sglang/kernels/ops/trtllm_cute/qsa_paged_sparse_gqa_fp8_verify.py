@@ -424,7 +424,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.pws = _PWS
         self.tabld = _TABLD
         self.abx = _ABX
-        assert not self.abx or (self.tab_mode == 2 and blk_ib > 0)
+        assert not self.abx or (self.tab_mode == 2 and blk_ib > 0 and not (self.pws & 16) and not self.uscan)
         assert not self.tab_mode or (self.tab_addr and not pre and lay.tab_words + 1 <= self.tab_stride)
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -864,10 +864,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
         self._ustamp(tidx, 72)
-        n_ug = cutlass.Int32(0)
-        if const_expr(self.abx == 1 or self.abx == 2):
-            pass
-        elif const_expr(self.ugb):
+        if const_expr(self.ugb):
             n_ug = self._union_gb_scan(tidx, warp, lane, s_gb, s_scan, s_ug)
         elif const_expr(self.wide and self.uscan):
             n_ug = self._union_wide_scan_v(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
@@ -988,7 +985,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         cute.arch.sync_threads()
         self._ustamp(tidx, 64)
         hi_tok = cutlass.Int32(0)
-        for t in cutlass.range_constexpr(rpr if self.abx != 1 else 0):
+        for t in cutlass.range_constexpr(rpr):
             live_t = ((act >> t) & 1) != 0
             vbc = _lds1(s_scan + 96 + 4 * t)
             sl = lens[t]
@@ -1147,14 +1144,54 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
     @cute.jit
     def _abx_union(self, act, lead, r0, rows, sel_base, tidx, warp, lane, s_raw, s_scan, mBT, s_k16, s_v16, clr,
                    pos_base, len_base):
-        """QSAV5 `_ABX`: `_pass_tiles`' union up to phase `abx` (no resolve); its result is dropped."""
+        """QSAV5 `_ABX` (kb mode): `_union`'s phases up to `abx` (1 = block-id loads + valid counts, 2 = + bits,
+        3 = + scan; no resolve), results dropped. The served functions are called unchanged."""
+        rpr: cutlass.Constexpr = self.T
         s_bm = s_raw + self.u_bm
         s_bm2 = s_bm
         if const_expr(self.wide):
             s_bm = s_k16
             s_bm2 = s_v16
-        self._union(act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_raw + self.u_ug,
-                    s_raw + self.u_bt, mBT, clr, pos_base, len_base)
+        s_ug = s_raw + self.u_ug
+        if tidx == 0:
+            _sts1(s_scan + 124, cutlass.Int32(0))
+            for t in cutlass.range_constexpr(rpr):
+                _sts1(s_scan + 96 + 4 * t, cutlass.Int32(0))
+        cute.arch.sync_threads()
+        if const_expr(self.abx == 1):
+            ib: cutlass.Constexpr = self.blk_ib
+            n_b: cutlass.Constexpr = -(-ib // THREADS)
+            for t in cutlass.range_constexpr(rpr):
+                rr = cutlass.Int64(cutlass.min(r0 + t, rows - 1))
+                row_blk = sel_base + rr * (ib * 4)
+                cnt = cutlass.Int32(0)
+                for i in cutlass.range_constexpr(n_b):
+                    b = _ldg1(row_blk + cutlass.Int64(cutlass.min(tidx + i * THREADS, ib - 1) * 4))
+                    cnt = cnt + cutlass.Int32(
+                        cutlass.select_((tidx + i * THREADS < ib) & (b >= 0), cutlass.Int32(1), cutlass.Int32(0))
+                    )
+                cnt = cnt + cutlass.Int32(
+                    cutlass.select_(_ldg1(len_base + rr * 4) + _ldg1(pos_base + rr * 4) < 0, cutlass.Int32(1),
+                                    cutlass.Int32(0))
+                )
+                cnt = cute.arch.warp_reduction_sum(cnt)
+                if lane == 0:
+                    if cnt != 0:
+                        _red_add_shared(s_scan + 96 + 4 * t, cnt)
+            cute.arch.sync_threads()
+        else:
+            hi_tok = self._union_blk_bits(
+                act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_raw + self.u_bt, mBT,
+                pos_base, len_base, s_ug + self.u_gb,
+            )
+            if hi_tok != 0:
+                _red_max_shared(s_scan + 124, hi_tok)
+            cute.arch.sync_threads()
+            if const_expr(self.abx == 3):
+                if const_expr(self.wide):
+                    self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
+                else:
+                    self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
 
     @cute.jit
     def _pass_tiles(
