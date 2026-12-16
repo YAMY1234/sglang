@@ -5,6 +5,7 @@ In-server arm (target verify, FP8 index cache, 4 rows per request, SGLANG_QSA_VE
   SGLANG_Q38_QSAF_STAGE1_MIN_REQUESTS=13   ... for verify batches of MIN..MAX requests per rank
   SGLANG_Q38_QSAF_STAGE1_MAX_REQUESTS=64
   SGLANG_Q38_QSAF_STAGE1_STATS=1           count round-2 rows / scored rows; logged every 60 s per workspace
+  SGLANG_Q38_QSAF_STAGE1_KC_MULT=3          per-row candidates kept over the G CTAs = KC_MULT x 512 (KC per CTA, max 256)
 The selected set equals fast_topk's on the K21 logits in every row, ties included (positions in a different order).
 
 Kernel (v4: histogram radix select, deterministic round 2): fused QSA verify indexer score + exact top-512, one launch (CuTe DSL, tcgen05, SM10x).
@@ -1216,6 +1217,7 @@ ENABLED = os.environ.get("SGLANG_Q38_QSAF_STAGE1", "0") == "1"
 MIN_REQUESTS = int(os.environ.get("SGLANG_Q38_QSAF_STAGE1_MIN_REQUESTS", "13") or 13)
 MAX_REQUESTS = int(os.environ.get("SGLANG_Q38_QSAF_STAGE1_MAX_REQUESTS", "64") or 64)
 STATS = os.environ.get("SGLANG_Q38_QSAF_STAGE1_STATS", "0") == "1"
+KC_MULT = float(os.environ.get("SGLANG_Q38_QSAF_STAGE1_KC_MULT", "3") or 3)
 _SMEM_LIMIT = 227 * 1024  # opt-in dynamic shared memory per CTA on SM10x
 _PLANS: dict = {}
 _WS: dict = {}
@@ -1224,7 +1226,8 @@ _LOGGED: set = set()
 
 
 def kc_for(G: int) -> int:
-    return min(256, max(16, 2 ** math.ceil(math.log2(3 * _TOPK / G))))
+    # G * KC >= KC_MULT * 512 candidates per row; a CTA whose list overflows sends its row to round 2
+    return min(256, max(16, 2 ** math.ceil(math.log2(KC_MULT * _TOPK / G))))
 
 
 def plan(requests: int, width: int, sms: int):
