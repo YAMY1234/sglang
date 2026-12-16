@@ -107,15 +107,24 @@ _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 # output (see FloorPrefillTopK.__init__).
 _K19_APPEND = int(os.environ.get("SGLANG_QSA_K19_APPEND", "0"))
 _K19_RING = 128
-# Under the same-server A/B (layers/pk3_ab.py) the append and cfg keys are read per call.
+# SGLANG_QSA_K19_FBSKIP=1 (fused select only): the fused kernel counts the rows it sends to N2 on the device; the
+# compaction pack and N2 read that count and do nothing when it is 0 (no host sync; output unchanged).
+_K19_FBSKIP = os.environ.get("SGLANG_QSA_K19_FBSKIP", "0").strip() == "1"
+# SGLANG_QSA_K19_WIDE_MIN_ROWS=N (0 = off): calls with at least N query rows use cfg 32,4,4 (half the K traffic per
+# row; faster on 32K-row calls, slower on 16K-row ones). Same output at either cfg.
+_K19_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_QSA_K19_WIDE_MIN_ROWS", "0"))
+_K19_WIDE_CFG = (32, 4, 4)
+# Under the same-server A/B (layers/pk3_ab.py) the append, cfg, fbskip and wide keys are read per call.
 _K19_AB = bool(os.environ.get("SGLANG_PK3_AB_CTL", ""))
 
 
 def _k19_now():
     if not _K19_AB:
-        return _K19_APPEND, _K19_CFG
+        return _K19_APPEND, _K19_CFG, _K19_FBSKIP, _K19_WIDE_MIN_ROWS
     cfg = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_CFG", "16,4,4").split(","))
-    return int(os.environ.get("SGLANG_QSA_K19_APPEND", "0")), cfg
+    return (int(os.environ.get("SGLANG_QSA_K19_APPEND", "0")), cfg,
+            os.environ.get("SGLANG_QSA_K19_FBSKIP", "0").strip() == "1",
+            int(os.environ.get("SGLANG_QSA_K19_WIDE_MIN_ROWS", "0")))
 _K19_FALLBACK_CTAS = 32
 # SGLANG_QSA_K38_FB=1 launches the N2 skip-empty fallback with one CTA per SM (at most one per eight-row
 # window) instead of 32; SGLANG_QSA_K38_FB_CTAS=<n> overrides the count. The selection is unchanged.
@@ -328,11 +337,15 @@ class StreamPrefillTopK:
         skip_empty: bool = False,
         fallback_ctas: int = _K19_FALLBACK_CTAS,
         compact: bool = False,
+        count_slot: bool = False,
     ):
         self.debug_scores = debug_scores
         self.fallback_ctas = fallback_ctas
         # Compacted fallback rows; row_map[i] is compacted row i's original row (q read, selected written)
         self.compact = compact and skip_empty
+        # complete_blocks[rows] holds the flagged-row count (written by the previous kernel): 0 skips every window,
+        # and compacted rows bound the windows to the flagged ones
+        self.count_slot = count_slot and skip_empty
         # Fallback: only rows with complete > 0 are selected and written; a small
         # persistent grid walks the eight-row windows and skips windows without such rows.
         self.skip_empty = skip_empty
@@ -2207,7 +2220,15 @@ class StreamPrefillTopK:
             # per lane (four windows per warp) into window_flags, then only flagged windows run.
             grid_x, _, _ = cute.arch.grid_dim()
             lane = cute.arch.lane_idx()
-            num_windows = cute.ceil_div(query.shape[0], self.query_group)
+            num_windows = cutlass.Int32(cute.ceil_div(query.shape[0], self.query_group))
+            if cutlass.const_expr(self.count_slot):
+                flagged_rows = cute.make_tensor(complete_blocks.iterator + query.shape[0], cute.make_layout((1,)))[0]
+                if cutlass.const_expr(self.compact):
+                    flagged_rows = cutlass.min(flagged_rows, query.shape[0])
+                    num_windows = (flagged_rows + self.query_group - 1) // self.query_group
+                else:
+                    if flagged_rows == 0:
+                        num_windows = cutlass.Int32(0)
             n_mine = cutlass.Int32(0)
             if block_idx < num_windows:
                 n_mine = (num_windows - block_idx + grid_x - 1) // grid_x
@@ -3090,15 +3111,16 @@ def _operands(query: torch.Tensor, keys: torch.Tensor):
 
 def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
                   pipeline_config, enable_pdl: bool, debug: bool, skip_empty: bool = False,
-                  fallback_ctas: int = _K19_FALLBACK_CTAS, compact: bool = False):
+                  fallback_ctas: int = _K19_FALLBACK_CTAS, compact: bool = False, count_slot: bool = False):
     fp8 = query.dtype is torch.uint8
-    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty, fallback_ctas, compact)
+    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty, fallback_ctas, compact) + (
+        ("count_slot",) if count_slot else ())
     compiled = _COMPILED.get(key)
     if compiled is None:
         k_stages, stream_tile = pipeline_config
         op = StreamPrefillTopK(
             enable_pdl, "ragged", _QUERY_GROUP, k_stages, stream_tile, debug_scores=debug,
-            fp8=fp8, skip_empty=skip_empty, fallback_ctas=fallback_ctas, compact=compact,
+            fp8=fp8, skip_empty=skip_empty, fallback_ctas=fallback_ctas, compact=compact, count_slot=count_slot,
         )
         compiled = cute.compile(
             op,
@@ -3155,6 +3177,7 @@ def select_blocks(
     skip_empty: bool = False,
     fallback_ctas: int = _K19_FALLBACK_CTAS,
     row_map: torch.Tensor | None = None,
+    count_slot: bool = False,
 ) -> torch.Tensor:
     """Top-512 block ids per row, [rows, 512] int32 (-1 padded; any order).
 
@@ -3164,7 +3187,8 @@ def select_blocks(
     [rows] int32, the row's visible blocks (<= capacity). Ties at the boundary
     keep the smallest block ids. ``debug_out`` [rows, capacity] fp32 also
     receives every score of rows with more than 512 blocks (tests). With
-    ``skip_empty`` only rows with complete > 0 are selected and written (into ``out``).
+    ``skip_empty`` only rows with complete > 0 are selected and written (into ``out``); with ``count_slot``
+    also complete[rows] (one int32 past the rows) holds the number of such rows, and 0 skips every window.
     SGLANG_QSA_K19_FLOOR_SELECT=1 routes e4m3 calls to the floor selection."""
     rows = query.shape[0]
     if (
@@ -3199,6 +3223,7 @@ def select_blocks(
         skip_empty,
         fallback_ctas,
         row_map is not None,
+        count_slot,
     )
     compiled(
         query,
@@ -3460,6 +3485,9 @@ class FloorPrefillTopK:
         self.skip_sel = bool(append & 32)
         # 64 = no UMMA on the stream subtiles (the accumulator stages still cycle)
         self.skip_mma = bool(append & 64)
+        # 256 (fused select only): each row sent to N2 adds 1 to fallback[rows] (zeroed by the caller), which the
+        # pack and N2 read to skip their work when no row falls back (SGLANG_QSA_K19_FBSKIP)
+        self.fb_count = bool(append & 256) and fuse_select and mode == 5
         # pair: the epilogue takes two subtiles per step (four accumulator stages) for more ILP
         self.pair = pair
         self.acc_stages = 4 if pair else _K19_ACC_STAGES
@@ -3823,7 +3851,7 @@ class FloorPrefillTopK:
         return _k19_umin(floor16 << 16)
 
     @cute.jit
-    def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane):
+    def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane, rows):
         """CandidateSelect's exact top-512 for one row (one warp), on this CTA's just-written (L2-resident)
         candidates; 512 score bins of 2^-9 relative width over one octave above F (top bin open)."""
         lower = cute.arch.lanemask_lt()
@@ -3938,6 +3966,9 @@ class FloorPrefillTopK:
                 redo = blocks
         if lane == 0:
             fallback[row] = redo
+            if cutlass.const_expr(self.fb_count):
+                if redo > 0:
+                    cute.arch.atomic_add(fallback.iterator + rows, cutlass.Int32(1), sem="relaxed", scope="gpu")
 
     @cute.jit
     def _run_group(
@@ -4297,7 +4328,7 @@ class FloorPrefillTopK:
                         else:
                             self._select_row(cand, counts, row_base + r, row_completes[r], row_umins[r],
                                              selected, fallback, sel_hist, warp_idx * 528, sel_ties,
-                                             warp_idx * _K19_TIES, lane)
+                                             warp_idx * _K19_TIES, lane, query.shape[0])
 
 
 class CandidateSelect:
@@ -4570,18 +4601,21 @@ def k19_sample_stride(capacity: int) -> int:
 
 
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
-                      sample_cfg=None, fuse_select=None, compact=None, append=None):
+                      sample_cfg=None, fuse_select=None, compact=None, append=None, fbskip=None):
     """select_blocks' result via the floor selection: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
-    append_now, cfg_now = _k19_now()
+    append_now, cfg_now, fbskip_now, wide_min_rows = _k19_now()
+    if cfg is None and 0 < wide_min_rows <= query.shape[0]:
+        cfg = _K19_WIDE_CFG
     cfg = tuple(cfg or cfg_now)
     append = append_now if append is None else append
+    fbskip = fbskip_now if fbskip is None else fbskip
     if not _K19_LOGGED[0]:
         _K19_LOGGED[0] = True
         logger.info(
-            "QSA prefill K19 floor select: on (cfg=%s fused=%d fuse_select=%d pdl=%d append=%d), first call "
+            "QSA prefill K19 floor select: on (cfg=%s fused=%d fuse_select=%d pdl=%d append=%d fbskip=%d), first call "
             "rows=%d capacity=%d (SGLANG_QSA_K19_FLOOR_SELECT)",
-            cfg, _K19_FUSED, _K19_FUSE_SELECT, _K19_PDL, append, query.shape[0], capacity,
+            cfg, _K19_FUSED, _K19_FUSE_SELECT, _K19_PDL, append, fbskip, query.shape[0], capacity,
         )
     query_group, epi_wgs, k_stages = cfg[:3]
     pair = bool(cfg[3]) if len(cfg) > 3 else None
@@ -4593,10 +4627,17 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     counts = torch.empty((rows, _K19_SEGS), dtype=torch.int32, device=device)
     cand = torch.empty((rows, _K19_CAND), dtype=torch.int64, device=device)
     selected = torch.empty((rows, _TOPK), dtype=torch.int32, device=device)
-    fallback = torch.empty(rows, dtype=torch.int32, device=device)
+    fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
+    fbskip = fbskip and _K19_FUSED and sample_cfg is None and fuse_select
+    if fbskip:
+        # fallback[rows] counts the rows sent to N2 (append bit 256 in the fused kernel)
+        fallback = torch.empty(rows + 1, dtype=torch.int32, device=device)
+        fallback[rows:].zero_()
+        append |= 256
+    else:
+        fallback = torch.empty(rows, dtype=torch.int32, device=device)
     s0, s1 = int(q.stride(0)), int(q.stride(1))
     args = (q, k, request_starts, complete, floors, counts, cand, selected, fallback)
-    fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
     stats = (_K38_STATS or _K38_DUMP) and not torch.cuda.is_current_stream_capturing()
     if stats:
         events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
@@ -4615,13 +4656,16 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
             cand, counts, complete, floors, selected, fallback)
     if stats:
         events[1].record()
+    if fbskip:
+        fallback = fallback[:rows]
     if compact if compact is not None else _K38_COMPACT:
-        fb_starts, fb_complete, row_map = k38_compact_rows(request_starts, fallback)
+        fb_starts, fb_complete, row_map = k38_compact_rows(request_starts, fallback, counted=fbskip)
         select_blocks(query, keys, fb_starts, fb_complete, capacity, out=selected, skip_empty=True,
-                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), row_map=row_map)
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), row_map=row_map,
+                      count_slot=fbskip)
     else:
         select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True,
-                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device))
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), count_slot=fbskip)
     if stats:
         events[2].record()
         _k38_record(query, keys, request_starts, complete, capacity, stride, counts, fallback, selected, events)
@@ -4641,9 +4685,12 @@ def k19_warmup(device: torch.device) -> None:
     query_group, epi_wgs, k_stages = _K19_CFG[:3]
     sample_group, sample_wgs, sample_stages = _K19_SAMPLE_CFG
     args = (q, k, i32, i32, i32, counts, cand, selected, i32)
+    fbskip = _K19_FBSKIP and _K19_FUSED and _K19_FUSE_SELECT
     for stride in (16, 32, 64):
         if _K19_FUSED:
-            k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, fuse_select=_K19_FUSE_SELECT)
+            for cfg in ((_K19_CFG[:3],) + ((_K19_WIDE_CFG,) if _K19_WIDE_MIN_ROWS > 0 else ())):
+                k19_compiled(*args, *cfg, 5, stride, fuse_select=_K19_FUSE_SELECT,
+                             append=_K19_APPEND | (256 if fbskip else 0))
         else:
             k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)
     if not _K19_FUSED:
@@ -4652,21 +4699,67 @@ def k19_warmup(device: torch.device) -> None:
         k19_select_compiled(cand, counts, i32, i32, selected, i32)
     for capacity in (8192, 32768):
         _get_compiled(q, k, i32, i32, selected, _dummy_debug(device.index or 0),
-                      _overlap_pipeline(capacity), _K19_PDL, False, True, k38_fallback_ctas(device), _K38_COMPACT)
+                      _overlap_pipeline(capacity), _K19_PDL, False, True, k38_fallback_ctas(device), _K38_COMPACT,
+                      fbskip)
     if _K38_COMPACT:
         k38_compact_rows(i32, i32)
+        if fbskip:
+            k38_compact_rows(i32[:7], i32[:7], counted=True)
 
 
-def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor):
+def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor, counted: bool = False):
     """Flagged rows (fallback > 0) packed to the front in row order, without a host sync: (starts, complete, row_map)
-    of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program."""
+    of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program.
+    counted: fallback[rows] (one past the view) holds the flagged-row count; at 0 nothing is packed, and the count of
+    packed rows goes to complete[rows] for N2's count_slot either way."""
     rows = fallback.shape[0]
     # Row pitch padded to 32 so each output starts 128-B aligned: the select kernel is compiled with 16-B aligned
     # int32 operands (TVM-FFI rejects out[1] / out[2] at offsets 4 * rows / 8 * rows when rows % 4 != 0).
-    pitch = -(-rows // 32) * 32
+    pitch = -(-(rows + counted) // 32) * 32
     out = torch.empty((3, pitch), dtype=torch.int32, device=fallback.device)
-    _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
+    if counted:
+        _k38_pack_counted()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
+    else:
+        _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
     return out[0, :rows], out[1, :rows], out[2, :rows]
+
+
+@functools.lru_cache(maxsize=None)
+def _k38_pack_counted():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def pack_counted(fallback_ptr, starts_ptr, out_starts_ptr, out_complete_ptr, row_map_ptr, rows,
+                     BLOCK: tl.constexpr):
+        # _k38_pack's body, run only when the fused kernel counted a flagged row
+        flagged = tl.load(fallback_ptr + rows)
+        if flagged > 0:
+            offs = tl.arange(0, BLOCK)
+            carry = 0
+            for base in range(0, rows, BLOCK):
+                idx = base + offs
+                live = idx < rows
+                fb = tl.load(fallback_ptr + idx, mask=live, other=0)
+                flag = (fb > 0).to(tl.int32)
+                pos = carry + tl.cumsum(flag, 0) - flag
+                keep = live & (flag > 0)
+                tl.store(row_map_ptr + pos, idx, mask=keep)
+                tl.store(out_complete_ptr + pos, fb, mask=keep)
+                tl.store(out_starts_ptr + pos, tl.load(starts_ptr + idx, mask=keep, other=0), mask=keep)
+                carry += tl.sum(flag, 0)
+            first = tl.load(starts_ptr)
+            for base in range(0, rows, BLOCK):
+                idx = base + offs
+                tail = (idx < rows) & (idx >= carry)
+                tl.store(row_map_ptr + idx, tl.zeros_like(idx), mask=tail)
+                tl.store(out_complete_ptr + idx, tl.zeros_like(idx), mask=tail)
+                tl.store(out_starts_ptr + idx, tl.zeros_like(idx) + first, mask=tail)
+            tl.store(out_complete_ptr + rows, carry)
+        else:
+            tl.store(out_complete_ptr + rows, flagged)
+
+    return pack_counted
 
 
 @functools.lru_cache(maxsize=None)
