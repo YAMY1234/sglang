@@ -466,18 +466,14 @@ def _check_identity_translation(allocator) -> None:
 
 # ----------------------------------------------------------------------------------------------- decode side
 class _Entry:
-    __slots__ = ("slot", "gen", "key", "pages", "uses", "superseded", "parent", "child")
+    __slots__ = ("slot", "gen", "key", "pages", "uses", "superseded")
 
     def __init__(self, slot, gen, key, pages):
         self.slot, self.gen, self.key, self.pages, self.uses = slot, gen, key, pages, 0
-        # ATR6: a newer retained entry extends it (all its pages are that entry's too): it never moves down a tier
-        # (moving it would copy pages another entry already holds). ATR7: HBM entries keep their chain links, the
-        # entry they extended (parent) and the newer entry that extended them (child), to price them:
-        # the latest entry of a chain lives in PhorD.lru; its parent is the chain's hedge (PhorD.sup: the only state
-        # before a point where the chain's next prompt may diverge); an entry superseded twice, or a branch the chain
-        # left, is dead (PhorD.dead).
+        # ATR6: a newer retained entry extends it (all its pages are that entry's too). Lowest value: it lives in
+        # PhorD.sup / hsup, is dropped first when its tier needs room and never moves down a tier (moving it would
+        # copy pages another entry already holds).
         self.superseded = False
-        self.parent = self.child = None
 
 
 class _DReq:
@@ -511,8 +507,7 @@ class PhorD:
         self.ref = np.zeros(self.alloc.size // self.page + 2, dtype=np.int32)
         self.index = Index(self.page)
         self.lru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()
-        self.sup: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR7: hedges (see _Entry)
-        self.dead: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR7: dropped first
+        self.sup: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR6: superseded HBM entries
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
         self.quarantined_tokens = 0
@@ -715,8 +710,8 @@ class PhorD:
         src = []
 
         def accept(e):  # HBM entries map; the longest D-host entry it extends is kept as hsrc (no digest needed:
-            if e.slot in self.lru or e.slot in self.sup or e.slot in self.dead:  # a page-aligned entry's hash covers
-                return True  # its whole prompt, and a collision would only reorder host drops)
+            if e.slot in self.lru or e.slot in self.sup:  # a page-aligned entry's hash covers its whole prompt, and
+                return True  # a collision would only reorder host drops)
             if e.slot >= SLAB_SLOTS and not src:
                 src.append(e)
             return False
@@ -735,7 +730,7 @@ class PhorD:
         self.ref[pages] += 1
         e.uses += 1
         self.stats["d_map_superseded"] += e.superseded
-        self._cls(e).move_to_end(e.slot)
+        (self.sup if e.superseded else self.lru).move_to_end(e.slot)
         info = req.phor_d or _DReq()
         info.mapped, info.entry = pages, e
         req.phor_d = info
@@ -751,7 +746,7 @@ class PhorD:
             self._drop_refs(info.mapped)
             info.entry.uses -= 1
             info.mapped = info.entry = None
-        if deficit > 0 and (self.lru or self.sup or self.dead):
+        if deficit > 0 and (self.lru or self.sup):
             self.evict_until(self.alloc.available_size() + self.quarantined_tokens + deficit)
 
     # -- release (called from release_kv_cache before it frees the row)
@@ -821,11 +816,15 @@ class PhorD:
             info, key, host, _, own = self.pending.popleft()
             self.pending_pages -= own
             pages = (host.numpy() // self.page).astype(np.int64)
-            old = None
             if info.mapped is not None:
                 self.ref[info.mapped] -= 1
                 old = info.entry
                 old.uses -= 1
+                if self.lru.get(old.slot) is old:  # superseded: the new entry holds all its pages (O(1))
+                    del self.lru[old.slot]
+                    self.sup[old.slot] = old
+                    old.superseded = True
+                    self.stats["sup"] += 1
             he = info.hsrc
             if he is not None and self.hslots and self.hlru.get(he.slot) is he:  # a host entry it extends: superseded
                 del self.hlru[he.slot]
@@ -837,8 +836,6 @@ class PhorD:
             self.lru[e.slot] = e
             self.index.add(key, e)
             self.stats["retain"] += 1
-            if old is not None and self._cls(old) is not None:  # old maps until its last user retains (uses pin it)
-                self._link(old, e)
             self._publish(b"pub", (self.sid, e.slot, e.gen, key.L1, key.k, key.hk, key.tail, key.dig,
                                    pages.astype(np.int32).tobytes()))
         while self.bfree and self.bfree[0][0].query():
@@ -870,55 +867,14 @@ class PhorD:
                     len(self.hlru) + len(self.hsup), int(np.count_nonzero(self.hpref)) * self.page,
                     self.nhfree / self.hpages,
                     len(self.moving))
-            logger.info("PHOR D: entries %d (hedge %d, dead %d), retained %d tok, free %.3f, quarantined %d tok%s, %s",
-                        len(self.lru) + len(self.sup) + len(self.dead), len(self.sup), len(self.dead),
+            logger.info("PHOR D: entries %d, retained %d tok, free %.3f, quarantined %d tok%s, %s",
+                        len(self.lru) + len(self.sup),
                         int(np.count_nonzero(self.ref)) * self.page, self.alloc.available_size() / self.total_tokens,
                         self.quarantined_tokens, host, dict(self.stats))
 
-    # -- ATR7: value classes (O(1) per retain, maintain() only)
-    def _cls(self, e: _Entry):
-        """The HBM class dict holding e (identity: slots are reused), or None once e left HBM."""
-        for d in (self.lru, self.sup, self.dead):
-            if d.get(e.slot) is e:
-                return d
-        return None
-
-    def _to(self, e: _Entry, d) -> None:
-        cur = self._cls(e)
-        if cur is not None:
-            del cur[e.slot]
-        d[e.slot] = e
-        e.superseded = d is not self.lru
-
-    def _link(self, old: _Entry, new: _Entry) -> None:
-        """new extends old. old becomes new's hedge; old's earlier child (a branch the chain left: new diverged from
-        it) and old's own hedge (now superseded twice) are dead."""
-        c = old.child
-        if c is not None and self._cls(c) is not None:
-            self._to(c, self.dead)
-            self.stats["dead_branch"] += 1
-        old.child, new.parent = new, old
-        self._to(old, self.sup)
-        self.stats["sup"] += 1
-        h = old.parent
-        if h is not None and h.child is old and self._cls(h) is self.sup:
-            self._to(h, self.dead)
-            self.stats["dead_sup2"] += 1
-
-    def _frees_pages(self, e: _Entry) -> bool:
-        """A superseded entry frees no page while its child is in HBM (the child maps all of its pages)."""
-        return not e.superseded or e.child is None or self._cls(e.child) is None
-
     def _victims(self):
-        """Token-pressure order (ATR7): dead, then hedges, then the LRU; an entry that frees no page is skipped
-        (dropping it would only lose its state)."""
-        for e in itertools.chain(list(self.dead.values()), list(self.sup.values()), list(self.lru.values())):
-            if self._frees_pages(e):
-                yield e
-
-    def _slot_victims(self):
-        """Slot-pressure order (ATR7): every entry frees its slab slot: dead, then hedges, then the LRU."""
-        return itertools.chain(self.dead.values(), self.sup.values(), self.lru.values())
+        """Eviction order (ATR6): superseded entries first (lowest value, never moved), then the LRU."""
+        return itertools.chain(list(self.sup.values()), list(self.lru.values()))
 
     def evict_until(self, target_free: float) -> None:
         evicted = []
@@ -938,7 +894,7 @@ class PhorD:
         """Evict the n least recently used entries no running request maps (the slab's lazy buffer); with the host
         tier they move there instead."""
         victims = []
-        for e in self._slot_victims():
+        for e in itertools.chain(self.sup.values(), self.lru.values()):
             if len(victims) == n:
                 break
             if not e.uses:
@@ -1079,7 +1035,7 @@ class PhorD:
     def _slot_now(self) -> Optional[int]:
         """A slot for an admission arriving past the reserve (a burst): the LRU unused entry's. Its slab copy
         runs after the generation bump on the GPU (stream order); the host does not wait."""
-        e = next((e for e in self._slot_victims() if not e.uses), None)
+        e = next((e for e in itertools.chain(self.sup.values(), self.lru.values()) if not e.uses), None)
         if e is None:
             return None
         if self.hslots and not e.superseded:  # c1: the victim moves to host; its slot is rewritten after the copy
@@ -1094,10 +1050,11 @@ class PhorD:
         return e.slot
 
     def _evict(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
-        d = self._cls(e)
-        del d[e.slot]
-        if d is not self.lru:
-            self.stats["evict_dead" if d is self.dead else "evict_sup"] += 1
+        if self.sup.get(e.slot) is e:
+            del self.sup[e.slot]
+            self.stats["evict_sup"] += 1
+        else:
+            del self.lru[e.slot]
         self.index.remove(e.key, e)
         self.stats["evict"] += 1
         return self._bump_free(e, keep_slot)
