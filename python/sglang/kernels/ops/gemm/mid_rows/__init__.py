@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TensorRT-LLM's mid-rows bf16 GEMM (vendored from the qwen4_exp modeling_v2 ops) at TRT's DEP8 dispatch plans,
 for the 17..256-row decode GEMMs whose weight streams before griddepcontrol.wait. SGLANG_Q38_MID_ROWS_GEMM=1."""
+import dataclasses
 import os
 
 import torch
@@ -22,6 +23,17 @@ if os.environ.get("SGLANG_Q38_MID_ROWS_OUT_KS8", "0") == "1":
 # The post-wait stream is bound by ring bytes in flight, not by the MMAs (dres/A2-README.md).
 if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_DEEP", "0") == "1":
     _INPROJ = ((32, "op", Plan(1, 4, 11, 2, 16)), (64, "op", Plan(1, 4, 9, 2, 16))) + _INPROJ[1:]
+# SGLANG_Q38_MID_ROWS_INPROJ_CTA2=1: at 145-224 rows a CTA pair (cta_group::2, M = 256) shares the activation rows, so
+# each CTA ingests half of them; same k order, bitwise to the KS = 1 plan. DSTEP3 chain bench (VR200, real weights):
+# -0.2..-0.9 us/call at 160-224 rows (gdn and qsa), about -0.04 ms/step at 48 req/rank; no gain at 129-144 or 240-256.
+if os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_CTA2", "0") == "1":
+    _INPROJ = _INPROJ[:-1] + ((144, "fine", _INPROJ[-1][2]), (224, "fine32", Plan(1, 4, 7, 1, 16, 0, 1)), _INPROJ[-1])
+# SGLANG_Q38_MID_ROWS_NMW2=1 (DENSE3 E1): in_proj plans with two MMA-issuing warps (Plan.nmw 2; acc0 + acc1 in the
+# epilogue, a k-order change: Q2). SGLANG_Q38_MID_ROWS_NMW2_OUT=1 does the same for the out_proj table.
+if os.environ.get("SGLANG_Q38_MID_ROWS_NMW2", "0") == "1":
+    _INPROJ = tuple((hi, rule, p if p.cta2 else dataclasses.replace(p, nmw=2)) for hi, rule, p in _INPROJ)
+if os.environ.get("SGLANG_Q38_MID_ROWS_NMW2_OUT", "0") == "1":
+    _OUT = tuple((lo, hi, mp, dataclasses.replace(p, nmw=2)) for lo, hi, mp, p in _OUT)
 _INPROJ_N = (16480, 14080, 13312)  # GDN in; TRT attn in (qkv + index qk); SGLang attn qkv (index qk is separate)
 # in_proj rows up to which mid_rows runs (and the up kernel in front releases early).
 INPROJ_MAX_ROWS = int(os.environ.get("SGLANG_Q38_MID_ROWS_INPROJ_MAX_ROWS", "256"))
@@ -51,7 +63,8 @@ def mid_plan(m: int, n: int, k: int):
     if k == 2560 and n in _INPROJ_N and m <= INPROJ_MAX_ROWS:
         for hi, rule, p in _INPROJ:
             if m <= hi:
-                return (mma_rows(m) if rule == "op" else -(-m // 16) * 16), p
+                step = 32 if rule == "fine32" else 16  # cta2: mpad / 2 must be a multiple of 16
+                return (mma_rows(m) if rule == "op" else -(-m // step) * step), p
     if n == 2560 and k == 6144:
         for lo, hi, mp, p in _OUT:
             if lo <= m <= hi:
