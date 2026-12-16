@@ -2274,6 +2274,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
             _l44_elfold_once("cast", rows)
+        if _K14_MTP_POOL_DECODE and ("k14", rows) not in _l57_trts_logged:
+            _l57_trts_logged.add(("k14", rows))  # LLK3 I2b gate probe (one line per row count)
+            logger.info(
+                "LLK3_K14_GATE rows=%d decode=%s deferred=%s tp=%d sm100=%s prestored=%s width=%s q=%s kc=%s/%s admits=%s",
+                rows, mode.is_decode(), isinstance(indices, DeferredMtpSparseIndices), get_parallel().tp_size,
+                is_sm100_supported(), kv_prestored, width, q.dtype, kc.dtype, tuple(kc.shape),
+                qsa_pool_decode.k14_admits(rows, kc, q, width),
+            )
         if (
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
