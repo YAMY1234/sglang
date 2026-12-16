@@ -211,7 +211,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         store_warp: int = 0,
         lsu_red_rows: int = 0,
         n_split: int = 1,
-        early_scale: bool = False,
+        early_scale: int = 0,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -260,10 +260,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # The N tile count must be a multiple of n_split (checked by the caller). Same tiles, other order.
         self.n_split = int(n_split)
         assert self.n_split >= 1 and (self.n_split == 1 or not raster_along_m)
-        # early_scale (PMOE2, fused BF16 reduce on the early-index path): tile t+1's expanded index, router scale
-        # and alpha are loaded while tile t's reduces are issued, so the TMEM -> sC fill no longer waits on the
-        # dependent index -> scale global loads (pmoe2-s1: fill 3500 cycles vs ~1500 unfused). Same values.
-        self.early_scale = early_scale
+        # early_scale (PMOE2, fused BF16 reduce on the early-index path): software-pipelines the dependent
+        # index -> router-scale loads one phase apart: tile t+1's info, index and alpha at tile t's top, its scale at
+        # tile t's reduce issue, so no load is consumed less than a fill / issue phase (~1-2k cycles) after issue.
+        # early_scale=2: two tiles deep (tile t+2's info / index / alpha and tile t+1's scale at tile t's top), so no
+        # load is issued inside the reduce-issue burst (pmoe2-s3: es2's loop top stalls ~900 cycles there).
+        self.early_scale = int(early_scale)
+        self.es_depth2 = self.early_scale == 2
         assert not early_scale or (use_fused_finalize and row_local_sync and early_idx and not store_warp
                                    and not lsu_red_rows)
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
@@ -1688,6 +1691,25 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     if tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx < tile_info[4]:
                         nx_e = permuted_idx_to_expanded_idx[tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx]
                         nx_s = token_final_scales[(nx_e // self.topK, nx_e % self.topK)]
+            # early_scale=2: tile t+1's info / index / alpha ride one tile ahead of nx_*
+            n1_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+            n2_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+            n1_e = cutlass.Int32(-1)
+            n1_a = cutlass.Float32(0.0)
+            valid1 = cutlass.Boolean(0)
+            if cutlass.const_expr(self.es_depth2):
+                if is_valid_tile:
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(5, unroll_full=True):
+                        n1_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    valid1 = n1_info[3] == 1
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+                    if valid1:
+                        n1_a = alpha[n1_info[2]]
+                        if n1_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx < n1_info[4]:
+                            n1_e = permuted_idx_to_expanded_idx[n1_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx]
             while is_valid_tile:
                 cst = 0
                 if cutlass.const_expr(self.c_stages == 2):
@@ -1709,9 +1731,55 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 cur_lim = tile_info[4]
                 pre_e = cutlass.Int32(-1)
                 pre_s = self.final_scale_dtype(0.0)
-                if cutlass.const_expr(self.early_scale):
+                if cutlass.const_expr(self.es_depth2):
                     pre_e = nx_e
                     pre_s = nx_s
+                    # Tile t+1's scale (its index landed a tile ago), then tile t+2's info / index / alpha; rotate.
+                    n1_s = self.final_scale_dtype(0.0)
+                    if n1_e >= 0:
+                        n1_s = token_final_scales[(n1_e // self.topK, n1_e % self.topK)]
+                    valid2 = cutlass.Boolean(0)
+                    n2_e = cutlass.Int32(-1)
+                    n2_a = n1_a
+                    if valid1:
+                        tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                        for idx in cutlass.range(5, unroll_full=True):
+                            n2_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                        valid2 = n2_info[3] == 1
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                        tile_info_consumer_state.advance()
+                        if valid2:
+                            n2_a = alpha[n2_info[2]]
+                            if n2_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx < n2_info[4]:
+                                n2_e = permuted_idx_to_expanded_idx[n2_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx]
+                    for idx in cutlass.range(5, unroll_full=True):
+                        tile_info[idx] = n1_info[idx]
+                    is_valid_tile = valid1
+                    nx_a = n1_a
+                    nx_e = n1_e
+                    nx_s = n1_s
+                    for idx in cutlass.range(5, unroll_full=True):
+                        n1_info[idx] = n2_info[idx]
+                    valid1 = valid2
+                    n1_a = n2_a
+                    n1_e = n2_e
+                elif cutlass.const_expr(self.early_scale):
+                    pre_e = nx_e
+                    pre_s = nx_s
+                    # Next tile's info, index and alpha now; the scale load waits for the index until the reduce issue.
+                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                    for idx in cutlass.range(5, unroll_full=True):
+                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                    is_valid_tile = tile_info[3] == 1
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
+                    tile_info_consumer_state.advance()
+                    nx_e = cutlass.Int32(-1)
+                    if is_valid_tile:
+                        nx_a = alpha[tile_info[2]]
+                        if tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx < tile_info[4]:
+                            nx_e = permuted_idx_to_expanded_idx[tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx]
                 elif cutlass.const_expr(self.early_idx):
                     if tile_m_start + epi_tidx < tile_info[4]:
                         pre_e = permuted_idx_to_expanded_idx[tile_m_start + epi_tidx]
@@ -1755,7 +1823,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         expanded_idx = pre_e
                     else:
                         expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
-                    is_valid_row = permuted_row < tile_info[4]
+                    is_valid_row = permuted_row < cur_lim
 
                     # Compute token info and scaled alpha for this row
                     token_idx = cutlass.Int32(0)
@@ -1808,22 +1876,11 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     sw_pipeline.producer_commit(sw_prod_state)
                     sw_prod_state.advance()
                 else:
-                    if cutlass.const_expr(self.early_scale):
-                        # Next tile's info now, and its index / alpha loads ahead of this tile's reduce issue.
-                        tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                        for idx in cutlass.range(5, unroll_full=True):
-                            tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
-                        is_valid_tile = tile_info[3] == 1
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        tile_info_pipeline.consumer_release(tile_info_consumer_state)
-                        tile_info_consumer_state.advance()
-                        nx_e = cutlass.Int32(-1)
-                        if is_valid_tile:
-                            nx_a = alpha[tile_info[2]]
-                            if tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx < tile_info[4]:
-                                nx_e = permuted_idx_to_expanded_idx[
-                                    tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
-                                ]
+                    if cutlass.const_expr(self.early_scale and not self.es_depth2):
+                        # Next tile's router scale (its index was loaded at this tile's top, a fill phase ago).
+                        nx_s = self.final_scale_dtype(0.0)
+                        if nx_e >= 0:
+                            nx_s = token_final_scales[(nx_e // self.topK, nx_e % self.topK)]
                     # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
                     # Block reduce for all m-iterations
                     for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -1895,10 +1952,6 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                             cute.domain_offset((col,), sC[epi_tidx - lane + j, None, cst]),
                                         )
                         cute.arch.sync_warp()
-                    if cutlass.const_expr(self.early_scale):
-                        nx_s = self.final_scale_dtype(0.0)
-                        if nx_e >= 0:
-                            nx_s = token_final_scales[(nx_e // self.topK, nx_e % self.topK)]
                     # The next tile reuses sC. Finish the async reductions' reads
                     # before any epilogue thread overwrites its shared rows.
                     cute.arch.cp_async_bulk_commit_group()
@@ -1911,7 +1964,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 # END OF NEW CODE
                 # ============================================================
 
-                # Get next tile (5 elements); early_scale fetched it before the reduce issue
+                # Get next tile (5 elements); early_scale fetched it at the loop top
                 if cutlass.const_expr(not self.early_scale):
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     for idx in cutlass.range(5, unroll_full=True):

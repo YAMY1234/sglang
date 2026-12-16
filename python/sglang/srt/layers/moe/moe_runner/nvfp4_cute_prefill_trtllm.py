@@ -382,7 +382,7 @@ def fc2(
     store_warp: int = 0,
     lsu_red_rows: int = 0,
     n_split: int = 1,
-    early_scale: bool = False,
+    early_scale: int = 0,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -561,9 +561,9 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
                     # for the reduce (2 = all M tiles for N tiles 0-4, then 5-9).
                     n_split=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NSPLIT", "1")),
                     # SGLANG_Q38_MOE_PREFILL_FC2_ESCALE (default 0, read per call; PMOE2, BF16_SW=2 + FC2_NB +
-                    # FC2_EIDX): the next tile's index / router scale load during this tile's reduce issue.
-                    early_scale=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_ESCALE", "0") == "1" and bsw == "2"
-                    and nb and eidx and os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0") == "0")
+                    # FC2_EIDX): 1 / 2 = router-scale loads software-pipelined one / two tiles ahead of the fill.
+                    early_scale=int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_ESCALE", "0")) if bsw == "2"
+                    and nb and eidx and os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_LSU", "0") == "0" else 0)
                if (bsw := os.environ.get("SGLANG_Q38_MOE_PREFILL_BF16_SW", "0")) in ("1", "2") else {}),
             **tactic,
         )
