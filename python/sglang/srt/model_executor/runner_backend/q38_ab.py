@@ -176,6 +176,12 @@ KEYS = {
         "sglang.srt.models.qwen4_exp")] + [("sglang.kernels.ops.memory.spec_glue", "ENABLED", _b())],
     # MOEC1: trtllm-gen FC1 / FC2 PDL at MoE TP 1 (TEP4); the SM107 gate reads _EP at each capture
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm_pdl", "_EP", _b())],
+    # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
+    "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),
+                                     ("sglang.srt.model_executor.scalar_cache", "ENABLED", _b())],
+    # GLUE2: with SGLANG_PERFLL_RS_D1 booted on, "1" makes the round ignore the post-verify graph's extend inputs and
+    # publish (eager copy + publish, the "rsoff" path); the graph still writes them
+    "SGLANG_Q38_RS_D1_OFF": [("sglang.srt.speculative.eagle_worker_v2", "_RS_D1_OFF", _b())],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -183,7 +189,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
-            "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot"}
+            "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
 
 _cur = 0
 _round = 0
