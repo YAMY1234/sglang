@@ -76,11 +76,15 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _sts4,
 )
 
+from cutlass._mlir.dialects import llvm
+
 from .qsa_nvfp4_verify_ptx import (
     ctz,
     groups8,
+    instr_desc,
     popc,
     red_or_shared,
+    smem_desc_base,
     spread4,
     tcgen05_fence_after,
     tcgen05_fence_before,
@@ -152,7 +156,54 @@ _STAGGER = 0
 #: QSAV prologue probe (compile key): bit 0 = prewait sub-stamps (words 12-14, instead of the scan's); bit 1 = the
 #: request-row and scale loads issued first and consumed after the bitmap clear (same values: Q1); bit 2 = the
 #: CTA-uniform pass state (handled, lead, act) and the MMA warp's g / n_loc made warp-uniform (kb waterfall test).
+#: QSAV2: bit 3 (8) = no O = 0 in the prologue: the CTA's first PV MMA zero-initializes O (enable-input-d false), a
+#: CTA without tiles zeroes O before its epilogue, and the request-row / scale loads go first (as bit 1). Bit 4 (16)
+#: = group union bitmap (wide plan, block-id mode): the bits phase also sets one bit a four-token group in raw slot 0
+#: after the group list, and the scan reads one word a 128-token unit (lane-interleaved units, one block combine).
 _PWS = 0
+
+
+def _gemm_ts_z(op, acc_tmem, a_tmem, tCrA, tCrB, sB, zero):
+    """`gemm_ts` with a run-time zero init: the first K step overwrites acc when `zero` != 0 (QSAV2 `_PWS & 8`)."""
+    idesc = instr_desc(op)
+    k_major_b = op.b_major_mode == tcgen05.OperandMajorMode.K
+    base_b = smem_desc_base(
+        cute.recast_layout(128, op.b_dtype.width, sB.layout[0]), sB.iterator.type.swizzle_type, k_major_b
+    )
+    b_lo = base_b & 0xFFFFFFFF
+    b_hi = (base_b >> 32) & 0xFFFFFFFF
+    a_layout = cute.recast_layout(32, tCrA.element_type.width, tCrA.layout)
+    n_k = cute.size(tCrA.shape[2])
+    off_a = [cute.crd2idx((0, 0, k), a_layout) for k in range(n_k)]
+    off_b = [cute.crd2idx((0, 0, k), tCrB.layout) for k in range(n_k)]
+    start_b = Int32(b_lo) | Int32((sB[None, None, 0].iterator.toint() & 0x3FFFF) >> 4)
+    body = (
+        "{\n\t.reg .pred leader, acc0;\n\t.reg .b32 db_lo;\n\t.reg .b64 db;\n\t"
+        "setp.eq.u32 acc0, $3, 0;\n\telect.sync _|leader, -1;\n\t"
+    )
+    for k in range(n_k):
+        acc = "acc0" if k == 0 else "1"
+        body += (
+            f"add.u32 db_lo, $2, {hex(off_b[k])};\n\t"
+            f"mov.b64 db, {{db_lo, {hex(b_hi)}}};\n\t"
+            f"@leader tcgen05.mma.cta_group::1.kind::f16 [$0], [$1 + {hex(off_a[k])}], db, "
+            f"{hex(idesc)}, {acc};\n\t"
+        )
+    body += "}\n"
+    llvm.inline_asm(
+        None,
+        [
+            Int32(cute.arch.make_warp_uniform(acc_tmem)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(a_tmem)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(start_b)).ir_value(),
+            Int32(cute.arch.make_warp_uniform(zero)).ir_value(),
+        ],
+        body,
+        "r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
 
 
 @dsl_user_op
@@ -387,6 +438,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.u_ug = lay.u_ug
         self.u_bt = lay.u_bt
         self.wide, self.rows_k, self.rounds = lay.wide, lay.rows_k, lay.rounds
+        assert not (self.pws & 8) or (self.qsav == 0 and not (self.ko & 16)), "QSAV2 B on the served loop only"
+        # QSAV2 C: the group union bitmap (`ngw` words) in raw slot 0 after the group list (wide plan: u_ug = 0)
+        self.u_gb = -(-(lay.ug_max * 4) // 16) * 16
+        self.ugb = bool(self.pws & 16) and lay.wide and blk_ib > 0 and self.u_gb + lay.ngw * 4 <= RAW_BUF
+        assert not self.ugb or lay.u_ug == 0
         # q rows (bf16, 528-byte rows: conflict-free) in raw slot 1 until Q is in tensor memory
         self.u_q = RAW_BUF
         # tables (int32 words). Per group: K/V row offset and scale offset of its first token
@@ -589,6 +645,63 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         return cutlass.min(n_ug, self.ug_max)
 
     @cute.jit
+    def _union_gb_scan(self, tidx, warp, lane, s_gb, s_scan, s_ug):
+        """QSAV2 `_PWS & 16`: `_union_wide_scan`'s list from the group union bitmap (bit b of word u: group
+        32 u + b has a token of the pass), one word a 128-token unit; units laid out as `_union_wide_scan_v`."""
+        ngw: cutlass.Constexpr = self.ngw
+        R: cutlass.Constexpr = self.rounds
+        hi_tok = _lds1(s_scan + 124)
+        n_units = cutlass.min(cutlass.Int32(ngw), (hi_tok >> 7) + 1)
+        U = (n_units + THREADS - 1) // THREADS
+        ubase = warp * 32 * U + lane
+        gms = []
+        incls = []
+        cnts = []
+        wofs = []
+        wtot = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            gmv = cutlass.Int32(0)
+            if (k < U) & (unit < n_units):
+                gmv = _lds1(s_gb + unit * 4)
+            cnt = popc(gmv)
+            incl = cnt
+            for o in (1, 2, 4, 8, 16):
+                up = cute.arch.shuffle_sync_up(incl, offset=o)
+                if lane >= o:
+                    incl = incl + up
+            gms.append(gmv)
+            cnts.append(cnt)
+            incls.append(incl)
+            wofs.append(wtot)
+            wtot = wtot + cute.arch.shuffle_sync(incl, 31)
+        if lane == 31:
+            _sts1(s_scan + warp * 4, wtot)
+        cute.arch.sync_threads()
+        if const_expr(not (self.pws & 1)):
+            self._ustamp(tidx, 96)
+        wsum = cutlass.Int32(0)
+        tot = cutlass.Int32(0)
+        if lane < THREADS // 32:
+            wv = _lds1(s_scan + lane * 4)
+            tot = wv
+            if lane < warp:
+                wsum = wv
+        before = cute.arch.warp_reduction_sum(wsum)
+        n_ug = cute.arch.warp_reduction_sum(tot)
+        for k in cutlass.range_constexpr(R):
+            unit = ubase + 32 * k
+            excl = before + wofs[k] + incls[k] - cnts[k]
+            xm = gms[k]
+            for j in cutlass.range(cnts[k]):
+                b = ctz(xm)
+                if excl + j < self.ug_max:
+                    _sts1(s_ug + (excl + j) * 4, 32 * unit + b)
+                xm = xm & (xm - 1)
+        cute.arch.sync_threads()
+        return cutlass.min(n_ug, self.ug_max)
+
+    @cute.jit
     def _union_wide_scan(self, tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug):
         """The union's group list from the rows' bitmaps where the table has more 128-token
         units than the CTA has threads: `rounds` rounds of the one-round scan, ascending."""
@@ -680,6 +793,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 for t in cutlass.range_constexpr(rpr):
                     _sts1(s_scan + 96 + 4 * t, cutlass.Int32(0))
         cute.arch.sync_threads()
+        s_gb = s_ug + self.u_gb
         if const_expr(self.wide):
             if clr != 0:
                 for i in cutlass.range(-(-nw // THREADS)):
@@ -687,6 +801,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     if idx < nw:
                         for t in cutlass.range_constexpr(rpr):
                             _sts1(self._bm_row(s_bm, s_bm2, t) + idx * 4, cutlass.Int32(0))
+                if const_expr(self.ugb):
+                    for i in cutlass.range_constexpr(-(-self.ngw // THREADS)):
+                        idx = tidx + i * THREADS
+                        if idx < self.ngw:
+                            _sts1(s_gb + idx * 4, cutlass.Int32(0))
         else:
             if clr != 0:
                 for i in cutlass.range_constexpr(-(-(rpr * nw) // THREADS)):
@@ -696,7 +815,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if const_expr(self.blk_ib > 0):
             hi_tok = self._union_blk_bits(
                 act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT,
-                pos_base, len_base,
+                pos_base, len_base, s_gb,
             )
         else:
             hi_tok = self._union_tok_bits(act, lead, r0, rows, sel_base, tidx, s_bm, s_bm2, s_bt, mBT)
@@ -704,7 +823,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             _red_max_shared(s_scan + 124, hi_tok)
         cute.arch.sync_threads()
         self._ustamp(tidx, 72)
-        if const_expr(self.wide and self.uscan):
+        if const_expr(self.ugb):
+            n_ug = self._union_gb_scan(tidx, warp, lane, s_gb, s_scan, s_ug)
+        elif const_expr(self.wide and self.uscan):
             n_ug = self._union_wide_scan_v(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
         elif const_expr(self.wide):
             n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
@@ -785,7 +906,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 
     @cute.jit
     def _union_blk_bits(
-        self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base
+        self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base,
+        s_gb,
     ):
         """QSAF3: the rows' token bits straight from the top-k's block ids, with the expansion's rules
         (`_expand_qsa_block_indices_kernel`): column c's block b gives tokens 4b .. 4b + 3 below the row's
@@ -839,6 +961,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
                 if m != 0:
                     red_or_shared(self._bm_row(s_bm, s_bm2, t) + (b >> 3) * 4, m << ((b & 7) * 4))
+                    if const_expr(self.ugb):
+                        red_or_shared(s_gb + (b >> 5) * 4, cutlass.Int32(1) << (b & 31))
                     hi_tok = cutlass.max(hi_tok, tok0 + popc(m) - 1)
             if tidx == t:
                 vis = poss[t] + 1
@@ -856,6 +980,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
                 if mt != 0:
                     red_or_shared(self._bm_row(s_bm, s_bm2, t) + (ts >> 5) * 4, mt << (ts & 31))
+                    if const_expr(self.ugb):
+                        red_or_shared(s_gb + (ts >> 7) * 4, cutlass.Int32(1) << ((ts >> 2) & 31))
                     hi_tok = cutlass.max(hi_tok, ts + popc(mt) - 1)
         for i in cutlass.range_constexpr(n_bt):
             if tidx + i * THREADS < self.bt_width:
@@ -1102,7 +1228,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 
         xr_early = [cutlass.Int64(0)] * rpr
         gs_early = Float32(0.0)
-        if const_expr(self.pws & 2):
+        if const_expr(self.pws & (2 | 8)):
             for t in cutlass.range_constexpr(rpr):
                 xr_early[t] = cutlass.Int64(mReq[cutlass.min(r0 + t, rows - 1)])
             gs_early = mGs[1]
@@ -1232,13 +1358,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         if warp < SOFT_WARPS:
             # O = 0; this row's q copied into raw slot 1 now, into tensor memory (f16) after the
             # first pass's resolve. Dead rows stage zeros.
-            rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
-            rZ.fill(0.0)
-            for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
-                cute.copy(
-                    store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
-                )
-            cute.arch.fence_view_async_tmem_store()
+            if const_expr(not (self.pws & 8)):
+                rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
+                rZ.fill(0.0)
+                for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                    cute.copy(
+                        store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
+                    )
+                cute.arch.fence_view_async_tmem_store()
             if (m < self.rows_m) & (upper == 0):
                 qn = cutlass.Int32(cutlass.select_(live, cutlass.Int32(16), cutlass.Int32(0)))
                 for i in cutlass.range_constexpr(HEAD_DIM // 8):
@@ -1251,7 +1378,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         handled = cutlass.Int32(0)
         full = (1 << rpr) - 1
         scale_log2 = Float32(0.0)
-        if const_expr(not (self.pws & 2)):
+        if const_expr(not (self.pws & (2 | 8))):
             for t in cutlass.range_constexpr(rpr):
                 row = r0 + t
                 xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
@@ -1276,6 +1403,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                                 self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
                                 cutlass.Int32(0),
                             )
+                if const_expr(self.ugb):
+                    for i_gb in cutlass.range_constexpr(-(-self.ngw // THREADS)):
+                        idx_gb = tidx + i_gb * THREADS
+                        if idx_gb < self.ngw:
+                            _sts1(s_raw + self.u_gb + idx_gb * 4, cutlass.Int32(0))
             else:
                 for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
                     idx_pw = tidx + i_pw * THREADS
@@ -1284,7 +1416,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         # QSAF3 pre: the first pass's union + resolve before the PDL wait. The caller asks for it only when the launch
         # in front is the new-K/V write, which releases this launch after its own wait: the block ids, positions,
         # lengths, block table and request rows read here were all written before it.
-        if const_expr(self.pws & 2):
+        if const_expr(self.pws & (2 | 8)):
             for t in cutlass.range_constexpr(rpr):
                 row = r0 + t
                 xr = xr_early[t]
@@ -1442,7 +1574,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         if const_expr(self.pws & 4):
                             g_m = cute.arch.make_warp_uniform(g)
                             n_m = cute.arch.make_warp_uniform(n_loc)
-                        self.mma_tiles(
+                        mma_fn = self._mma_tiles_z if self.pws & 8 else self.mma_tiles
+                        mma_fn(
                             g_m,
                             n_m,
                             qk_mma,
@@ -1512,6 +1645,17 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                         _gstamp(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 32, 1)
                 handled = handled | act
 
+        if const_expr(self.pws & 8):
+            # QSAV2 B: a CTA that issued no PV never wrote O (its first PV zero-initializes it)
+            if g == 0:
+                if warp < SOFT_WARPS:
+                    rZ = cute.make_rmem_tensor(tLcO.shape, Float32)
+                    rZ.fill(0.0)
+                    for c in cutlass.range_constexpr(HEAD_DIM // CHUNK_COLS):
+                        cute.copy(
+                            store_o, rZ, cute.make_tensor(tStO.iterator + c * CHUNK_COLS, tStO.layout)
+                        )
+                    cute.arch.fence_view_async_tmem_store()
         if warp == MMA_WARP:
             with cute.arch.elect_one():
                 tcgen05.commit(o_final)
@@ -1556,6 +1700,77 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                 _stg1(cutlass.Int64(self.stamp) + cutlass.Int64(bidx) * 128 + 56, g)
         if warp == MMA_WARP:
             cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+
+    # ---- QSAV2 B: the base class's MMA loop, the CTA's first PV zero-initializing O ----------------
+    @cute.jit
+    def _mma_tiles_z(
+        self,
+        g,
+        n_loc,
+        qk_mma,
+        pv_mma_acc,
+        qk_thr,
+        pv_thr,
+        q_layout,
+        p_layout,
+        sK,
+        sV,
+        tmem_ptr,
+        q_full,
+        k_full,
+        k_empty,
+        v_full,
+        v_empty,
+        s_full,
+        p_full,
+        o_full,
+    ):
+        """`mma_tiles` with O never cleared: PV(gp) runs with enable-input-d false at gp == 0, the CTA's first PV
+        (g counts the CTA's tiles over its passes; rows outside a pass get P = 0, so O carries across passes)."""
+        tQ = cute.make_tensor(tmem_ptr + TMEM_Q, q_layout.outer)
+        tSrQ = qk_thr.make_fragment_A(tQ)[None, None, None, 0]
+        tSrQ = cute.make_tensor(cute.recast_ptr(tmem_ptr + TMEM_Q, dtype=F16), tSrQ.layout)
+        tSrK = qk_thr.make_fragment_B(sK)
+        tOrV = pv_thr.make_fragment_B(sV)
+        tP = cute.make_tensor(tmem_ptr + TMEM_S0, p_layout.outer)
+        tOrP = pv_thr.make_fragment_A(tP)[None, None, None, 0]
+        tOrP = cute.make_tensor(cute.recast_ptr(tmem_ptr + TMEM_S0, dtype=F16), tOrP.layout)
+        tbase = cutlass.Int32(tmem_ptr.toint())
+        qk_op = qk_mma.op
+        pv_op = pv_mma_acc.op
+        if n_loc > 0:
+            cute.arch.mbarrier_wait(q_full, 0)
+            cute.arch.mbarrier_wait(k_full + g % 2, _phase(g, 2))
+            tcgen05_fence_after()
+            self.issue_qk(qk_op, tbase, tSrQ, tSrK, sK, g % 2)
+            with cute.arch.elect_one():
+                tcgen05.commit(s_full + g % 2)
+                tcgen05.commit(k_empty + g % 2)
+            for j in cutlass.range(1, n_loc + 1, 1, unroll=1):
+                gj = g + j
+                if j < n_loc:
+                    cute.arch.mbarrier_wait(k_full + gj % 2, _phase(gj, 2))
+                    tcgen05_fence_after()
+                    self.issue_qk(qk_op, tbase, tSrQ, tSrK, sK, gj % 2)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_full + gj % 2)
+                        tcgen05.commit(k_empty + gj % 2)
+                gp = gj - 1
+                cute.arch.mbarrier_wait(v_full + gp % 2, _phase(gp, 2))
+                cute.arch.mbarrier_wait(p_full + gp % 2, _phase(gp, 2))
+                tcgen05_fence_after()
+                _gemm_ts_z(
+                    pv_op,
+                    tbase + TMEM_O,
+                    tbase + TMEM_S0 + (gp % 2) * BN,
+                    tOrP,
+                    tOrV[None, None, None, gp % 2],
+                    sV[None, None, None, gp % 2],
+                    cutlass.Int32(cutlass.select_(gp == 0, cutlass.Int32(1), cutlass.Int32(0))),
+                )
+                with cute.arch.elect_one():
+                    tcgen05.commit(v_empty + gp % 2)
+                    tcgen05.commit(o_full)
 
     # ---- QSAB probe: a pass's tables to / from global memory (single-pass launches only) --------
     @cute.jit
