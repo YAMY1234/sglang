@@ -92,6 +92,9 @@ KEYS = {
     # MIN_ROWS per call); below it the verify takes fused_kv_prepare + trtllm-gen.
     "SGLANG_QSA_FP8_POOL_VERIFY_MIN_ROWS": [("sglang.srt.layers.attention.qsa.pool_union_decode", "MIN_ROWS",
                                              lambda v: int(("64" if v is None else v) or 64))],
+    # QSAD2 Q8b: K14 MTP pool decode (draft decode straight from the FP8 pool) on attention-DP ranks of attention TP 1.
+    "SGLANG_QSAD_K14_DEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSAD_K14_DEP",
+                             lambda v: ("0" if v is None else v) == "1")],
     "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
     "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
     "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],

@@ -176,6 +176,17 @@ def _qsa_attn_tp1() -> bool:
     """TP1 attention: whole-model TP 1, or attention-DP ranks with attention TP 1 (SGLANG_Q38_QSA_GROUP_ATTN_TP)."""
     p = get_parallel()
     return (p.attn_tp_size if _QSA_GROUP_ATTN_TP else p.tp_size) == 1
+
+
+_QSAD_K14_DEP = os.environ.get("SGLANG_QSAD_K14_DEP", "0") == "1"
+
+
+def _k14_tp_ok() -> bool:
+    """K14 MTP pool decode needs TP1 attention: whole-model TP 1, or with SGLANG_QSAD_K14_DEP attention-DP ranks of
+    attention TP 1 (QSAD2 Q8b; read per call, a q38_ab key)."""
+    return get_parallel().tp_size == 1 or (_QSAD_K14_DEP and _qsa_attn_tp1())
+
+
 _L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
 _l57_check_done = []
 _l57_trts_logged = set()
@@ -2074,7 +2085,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 _L44_ELFOLD
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
-                and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
+                and not (_K14_MTP_POOL_DECODE and _k14_tp_ok())
             ),
         )
         if prefix is None:
@@ -2267,7 +2278,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 )
         if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
             _L44_KV_CAST_IN_PREPARE
-            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and get_parallel().tp_size == 1)
+            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and _k14_tp_ok())
             and k.stride(-1) == v.stride(-1) == 1
             and (k.dim() == 2 or k.stride(-2) == v.stride(-2) == kc.shape[-1])
         ):
@@ -2279,7 +2290,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
             and isinstance(indices, DeferredMtpSparseIndices)
-            and get_parallel().tp_size == 1
+            and _k14_tp_ok()
             and is_sm100_supported()
             and not kv_prestored
             and qsa_pool_decode.k14_admits(rows, kc, q, width)
