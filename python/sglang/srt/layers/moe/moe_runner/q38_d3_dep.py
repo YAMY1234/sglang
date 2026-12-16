@@ -8,6 +8,10 @@ allocator). D3 writes bf16 FC2 rows at the front's permuted positions, so the de
 unchanged. D3's FC1 accumulates in a different order from trtllm-gen (rare one-step FP4 code flips): nearly
 equivalent (Q2), not bitwise. SGLANG_Q38_D3_DEP_MIN_ROWS / _MAX_ROWS bound the gathered rows; SGLANG_Q38_D3_OPTS
 as for the TP1 D3 (grp=1, split=N, prew=1).
+
+SGLANG_Q38_D3_COMBINE_FLAGS=1 (MMOE2 design D): D3 also writes per-(tile, 256-column slice) FC2 done flags and
+releases its PDL dependents right after its wait; the rs_inject `fin` launch behind it takes `take_combine(g2)` and
+finalizes / publishes each row as its picks' flags arrive, instead of waiting for all of D3.
 """
 
 from __future__ import annotations
@@ -28,10 +32,13 @@ _OPTS = dict(kv.split("=") for kv in os.environ.get("SGLANG_Q38_D3_OPTS", "").sp
 _NSLOT = 64  # prew: one ctrl / flag slot per MoE layer (48 layers)
 _TENSORS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 
+FLAGS = os.environ.get("SGLANG_Q38_D3_COMBINE_FLAGS", "0") == "1"
+
 _layers: dict = {}  # w13 data_ptr -> layer (placed at load)
 _ok: dict = {}
 _slots: dict = {}
-_runner = None
+_runners: dict = {}  # FLAGS -> runner
+_combine = None  # (g2, (fl2, sync)) of the last flag launch, until an rs_inject launch takes it
 
 
 @functools.lru_cache(maxsize=None)
@@ -100,20 +107,28 @@ def _check(kw, nl) -> Optional[str]:
 
 
 def _get_runner(kw, nl, dev):
-    global _runner
-    if _runner is None:
+    r = _runners.get(FLAGS)
+    if r is None:
         from sglang.kernels.ops.moe import q38_tcg_moe as tk
         from sglang.srt.layers.moe.moe_runner.q38_d3_moe import _die_table
 
         prew = _OPTS.get("prew", "0") == "1"
         layer = _layers[kw["gemm1_weights"].data_ptr()]
-        _runner = tk.TcgRunner(dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
-                               layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
-                               split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl)
-        logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", _runner.info(), MIN_ROWS, MAX_ROWS)
-    if _runner.k.ne != nl:
-        raise RuntimeError(f"D3 DEP: runner built for {_runner.k.ne} local experts, layer has {nl}")
-    return _runner
+        r = _runners[FLAGS] = tk.TcgRunner(
+            dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
+            layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
+            split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl, flags=FLAGS)
+        logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", r.info(), MIN_ROWS, MAX_ROWS)
+    if r.k.ne != nl:
+        raise RuntimeError(f"D3 DEP: runner built for {r.k.ne} local experts, layer has {nl}")
+    return r
+
+
+def take_combine(g2):
+    """(fl2, sync) of the D3 flag launch that wrote `g2` (the last D3 launch), once; else None."""
+    global _combine
+    c, _combine = _combine, None
+    return c[1] if c is not None and c[0].data_ptr() == g2.data_ptr() else None
 
 
 def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
@@ -140,7 +155,8 @@ def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
         _ok[key] = reason is None
     if not _ok[key]:
         return False
-    if capturing and (_runner is None or _runner.compiled is None or key not in _runner.tmaps):
+    r = _runners.get(FLAGS)
+    if capturing and (r is None or r.compiled is None or key not in r.tmaps):
         _log_once("D3 DEP not taken: runner / layer descriptors not built before graph capture")
         return False
     if capturing and _OPTS.get("prew", "0") == "1" and key not in _slots:
@@ -149,7 +165,8 @@ def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
 
 
 def run(kw, md, rows: int, nl: int) -> torch.Tensor:
-    """FC1 + FC2 of the rank's local experts from the front's tile-32 tables `md`; the bf16 FC2 rows (all D3 rows)."""
+    """FC1 + FC2 of the rank's local experts from the front's tile-32 tables `md`; the bf16 FC2 rows (all D3 rows).
+    With FLAGS, `take_combine(g2)` then hands the launch's flags to the rs_inject `fin` launch that reads them."""
     w13 = kw["gemm1_weights"]
     key = w13.data_ptr()
     r = _get_runner(kw, nl, w13.device)
@@ -161,5 +178,7 @@ def run(kw, md, rows: int, nl: int) -> torch.Tensor:
     g2 = r(w13, kw["gemm1_weights_scale"], kw["gemm2_weights"], kw["gemm2_weights_scale"], kw["hidden_states"],
            kw["hidden_states_scale"], md, slot=slot, a1=kw["output1_scale_gate_scalar"], a2=kw["output2_scale_scalar"],
            norm=_layers[key].w2_input_scale_quant)
+    global _combine
+    _combine = (g2, r.combine_operands(slot)) if r.k.flags else None
     _log_once(f"D3 DEP engaged: rows={rows} local={nl} range {MIN_ROWS}-{MAX_ROWS} opts {_OPTS}")
     return g2

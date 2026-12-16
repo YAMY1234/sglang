@@ -18,7 +18,15 @@ Jobs of a die (virtual experts v of the die's routing tiles, experts 0-255 on di
 Weights stream through a smem ring of 128 x 640 stages (L2 evict-first); swapped operands: weight rows are M, the
 virtual expert's tokens (<= 32, rounded up to 8) are N. A CTA claims from its die's counter, then (steal) from the
 other die's; the last CTA to leave resets the counters and publishes the launch tag.
+
+MMOE2 design D (`flags`, env SGLANG_Q38_D3_COMBINE_FLAGS=1): the combine runs behind FC2. After its
+griddepcontrol.wait, CTA 0 release-stores the launch tag into `sync[GO]` and every CTA releases its PDL dependents;
+each FC2 job (v, p) release-stores the tag into `fl2[v * 10 + p]` once its 256 columns of G2 are stored. rs_inject's
+`fin` form (its FLAGS build) then spins on those flags per pick instead of griddepcontrol.wait. The tag is unique
+per launch of a slot, so a flag left by an earlier launch never matches.
 """
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -148,6 +156,21 @@ def _clock(*, loc=None, ip=None):
 
 
 TS_SLOTS = 16  # per CTA: globaltimer_lo [0, 16), %clock [16, 32) (9, 10, 14, 15: sums / counts; 30: smid)
+
+# MMOE2 design D: words of a slot's sync block (int32, one 128 B line each), both written by D3.
+SYNC_GO, SYNC_SEEN = 0, 32
+SYNC_WORDS = 128
+FLAGS_ENV = os.environ.get("SGLANG_Q38_D3_COMBINE_FLAGS", "0") == "1"
+
+
+@dsl_user_op
+def _nanosleep(ns, *, loc=None, ip=None):
+    _asm(None, [_i32(ns, loc, ip)], "nanosleep.u32 $0;", "r", loc, ip)
+
+
+@dsl_user_op
+def _fence_gpu(*, loc=None, ip=None):
+    _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc, ip)
 
 
 @dsl_user_op
@@ -368,8 +391,13 @@ class TcgMoE:
 
     def __init__(self, grid: int, smem_cap: int, epi: int = 0, steal: bool = True, evict_first: bool = True,
                  ts: bool = False, fv: int = -1, grp: bool = False, split: int = 0, prew: bool = False,
-                 n_exp: int = E):
+                 n_exp: int = E, flags: bool = False, jit: int = 0):
         self.G = grid
+        # MMOE2: per-(tile, 256-column slice) FC2 done flags + GO word + early PDL release (design D); `jit` (tests
+        # only): a pseudo-random quarter of the FC2 jobs sleep up to `jit` ns before their G2 stores
+        self.flags = flags
+        self.jit = jit
+        assert not (flags and split), "FC2 done flags need whole 256-column FC2 jobs (split=0)"
         # experts in the weight / alpha arrays (512, or a DEP rank's local experts); die split at n_exp / 2
         assert 2 <= n_exp <= E and n_exp % 2 == 0
         self.ne = n_exp
@@ -396,10 +424,11 @@ class TcgMoE:
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                  x: Int64, xsf: Int64, p2t: Int64, t_e: Int64, t_lim: Int64, ntiles: Int64, hq: Int64, hs: Int64,
-                 g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, stream: cuda.CUstream):
+                 g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, fl2: Int64, sync: Int64,
+                 stream: cuda.CUstream):
         self.kernel(tmap13, w13_sf, tmap2, w2_sf, a1, a2, norm, x, xsf, p2t, t_e, t_lim, ntiles, hq, hs, g2, wfl,
-                    ctrl, sm_die, dbg, tsb).launch(grid=[self.G, 1, 1], block=[THREADS, 1, 1], smem=self.L.smem, stream=stream,
-                                         use_pdl=True)
+                    ctrl, sm_die, dbg, tsb, fl2, sync).launch(grid=[self.G, 1, 1], block=[THREADS, 1, 1],
+                                                             smem=self.L.smem, stream=stream, use_pdl=True)
 
     def _misc(self, base):
         return _smem(base + self.L.misc, MISC_WORDS)
@@ -442,7 +471,7 @@ class TcgMoE:
     @cute.kernel
     def kernel(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                x: Int64, xsf: Int64, p2t: Int64, t_e: Int64, t_lim: Int64, ntiles: Int64, hq: Int64, hs: Int64,
-               g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64):
+               g2: Int64, wfl: Int64, ctrl: Int64, sm_die: Int64, dbg: Int64, tsb: Int64, fl2: Int64, sync: Int64):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -489,6 +518,16 @@ class TcgMoE:
         if cutlass.const_expr(not self.prew):
             if tidx == 0:
                 misc[_M_TAG] = _ldg(ctrl + C_TAG * 4, sem="relaxed", scope="gpu") + 1
+        if cutlass.const_expr(self.flags):
+            # Design D: rs_inject may start now. GO carries this launch's tag after the wait, so a consumer that
+            # acquires it also sees what the wait made visible (routing tables, activations); then the flags.
+            # SEEN = tag - 1 first: a flag launch nobody consumed cannot pass for this one (no consumer runs now).
+            if tidx == 0 and bidx == 0:
+                cute.arch.store(gptr(sync + SYNC_SEEN * 4), misc[_M_TAG] - 1, sem="relaxed", scope="gpu")
+                cute.arch.store(gptr(sync + SYNC_GO * 4), misc[_M_TAG], sem="release", scope="gpu")
+                _fence_gpu()
+            cute.arch.barrier()
+            cute.arch.griddepcontrol_launch_dependents()
         self._tables(t_e, t_lim, ntiles, base)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
@@ -496,7 +535,7 @@ class TcgMoE:
         nu = misc[_M_NV]
         nu0 = misc[_M_NU0]
         if warp < EPI_WARPS:
-            self._epilogue(a1, a2, norm, hq, hs, g2, wfl, base, nu, nu0, dbg, tsb)
+            self._epilogue(a1, a2, norm, hq, hs, g2, wfl, base, nu, nu0, dbg, tsb, fl2)
         if warp == MMA_WARP:
             self._mma(base, nu, nu0, tsb)
         if warp == STG_WARP or warp == STG_WARP + 1:
@@ -921,7 +960,7 @@ class TcgMoE:
             cute.arch.mbarrier_arrive(self._bar(base, 2 * self.L.nstages + NACC + ka % NACC))
 
     @cute.jit
-    def _epilogue(self, a1, a2, norm, hq, hs, g2, wfl, base, nu, nu0, dbg, tsb):
+    def _epilogue(self, a1, a2, norm, hq, hs, g2, wfl, base, nu, nu0, dbg, tsb, fl2):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
@@ -965,11 +1004,17 @@ class TcgMoE:
                     ka += 1
                 else:
                     u0, nn = self._fc2_job(nud, c - nud * FC1_JOBS)
-                    v, _ = self._fc2_unit(base, voff, u0)
+                    v, blk0 = self._fc2_unit(base, voff, u0)
                     e, start, cnt = self._info(base, v)
                     al = Float32(0.0)
                     if cutlass.const_expr(self.epi != 1):
                         al = _ldg(a2 + Int64(e) * 4, Float32)
+                    if cutlass.const_expr(self.jit > 0):
+                        hx = (v * FC2_JOBS + blk0 // FP) * 1000003 + tag * 7919
+                        hx = (hx ^ (hx >> 13)) * 1103515245
+                        hx = (hx >> 16) & 0x7FFF
+                        if (hx & 3) == 0:
+                            _nanosleep((hx >> 2) * 4 % self.jit)
                     for h in cutlass.range_constexpr(FP):
                         if h < nn:
                             _, blk = self._fc2_unit(base, voff, u0 + h)
@@ -982,6 +1027,12 @@ class TcgMoE:
                                 self._fc2_out(ta, cnt, start, blk, al, g2)
                             self._acc_free(base, ka)
                             ka += 1
+                    if cutlass.const_expr(self.flags):
+                        # every epilogue warp's G2 stores of this job, then one release of (tile v, slice blk0 / 2)
+                        cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=EPI_WARPS * 32)
+                        if tidx == 0:
+                            cute.arch.store(gptr(fl2 + (v * FC2_JOBS + blk0 // FP) * 4), tag, sem="release",
+                                            scope="gpu")
             k += 1
         if cutlass.const_expr(self.ts):
             if tidx == 0:
@@ -1142,10 +1193,11 @@ class TcgRunner:
     CTA parity). `a1` / `a2`: per-expert FC1 / FC2 alphas, `norm`: 1 / FC2 input global scale (fp32 [1])."""
 
     def __init__(self, dev, smid_die, a1, a2, norm, epi=0, steal=True, evict_first=True, grid=0, ts=False, fv=-1,
-                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E):
+                 c1=None, grp=False, split=0, prew=False, nslot=1, n_exp=E, flags=None, jit=0):
         props = torch.cuda.get_device_properties(dev)
+        flags = FLAGS_ENV if flags is None else bool(flags)
         self.k = TcgMoE(grid or props.multi_processor_count, props.shared_memory_per_block_optin, epi, steal,
-                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp)
+                        evict_first, ts, fv, grp=grp, split=split, prew=prew, n_exp=n_exp, flags=flags, jit=jit)
         self.nslot = nslot  # call sites with their own claim counters / FC1 flags (prew needs one per MoE layer)
         if fv >= 0 and fv_bits(fv)[0] >= 1:
             a1 = torch.cat([a1.reshape(-1).float(), c1.reshape(-1).float().to(a1.device)])
@@ -1155,6 +1207,10 @@ class TcgRunner:
         self.a1, self.a2, self.norm = (t.to(dev, torch.float32).contiguous() for t in (a1, a2, norm))
         self.ctrl = torch.zeros(nslot, C_WORDS, dtype=torch.int32, device=dev)
         self.wfl = torch.zeros(nslot, NVMAX * FC1_JOBS, dtype=torch.int32, device=dev)
+        # MMOE2 design D: FC2 done flags per (tile, 256-column slice) and the GO / SEEN words, per slot. An rs_inject
+        # FLAGS launch given `combine_operands(slot)` must follow (PDL) the flag launch whose G2 it reads.
+        self.fl2 = torch.zeros(nslot, NVMAX * FC2_JOBS, dtype=torch.int32, device=dev)
+        self.sync = torch.zeros(nslot, SYNC_WORDS, dtype=torch.int32, device=dev)
         self.hq = torch.zeros(NVMAX * TT, I // 2, dtype=torch.uint8, device=dev)
         self.hs = torch.zeros(NVMAX * TT, I // 16, dtype=torch.uint8, device=dev)
         self.g2 = torch.zeros(NVMAX * TT, H, dtype=torch.bfloat16, device=dev)
@@ -1165,7 +1221,11 @@ class TcgRunner:
         L = self.k.L
         return {"grid": self.k.G, "nstages": L.nstages, "stage_bytes": L.stage, "smem": L.smem, "epi": self.k.epi,
                 "steal": self.k.steal, "ts": self.k.ts, "fv": self.k.fv, "grp": self.k.grp, "split": self.k.split,
-                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne}
+                "prew": self.k.prew, "nslot": self.nslot, "n_exp": self.k.ne, "flags": self.k.flags, "jit": self.k.jit}
+
+    def combine_operands(self, slot=0):
+        """(fl2, sync) of `slot` for rs_inject's FLAGS launch (design D)."""
+        return self.fl2[slot], self.sync[slot]
 
     def __call__(self, w1, s1, w2, s2, x_fp4, x_sf, md, slot=0, a1=None, a2=None, norm=None):
         """w1 [n_exp, 1280, 1280 B], w2 [n_exp, 2560, 320 B] (trtllm-gen layout), their block scales s1 / s2; x_fp4 /
@@ -1181,7 +1241,7 @@ class TcgRunner:
         args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x_fp4), P(x_sf),
                 P(md.permuted_idx_to_token_idx), P(md.cta_idx_xy_to_batch_idx), P(md.cta_idx_xy_to_mn_limit),
                 P(md.num_non_exiting_ctas), P(self.hq), P(self.hs), P(self.g2), P(self.wfl[slot]), P(self.ctrl[slot]),
-                P(self.smid_die), P(self.dbg), P(self.tsb)]
+                P(self.smid_die), P(self.dbg), P(self.tsb), P(self.fl2[slot]), P(self.sync[slot])]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:
             self.compiled = cute.compile(self.k, *args, stream)

@@ -71,6 +71,8 @@ def _ready(group, mlp, rows):
         rs = _l42._STATE["rs"]
         for spp in sorted({spp for spp, _ in rs.layouts if rs.hc_count % spp == 0} | {rs.hc_count}):
             rs._fn(spp, True, _VAR)
+            if rs.flags:  # MMOE2 design D
+                rs._fn(spp, True, _VAR, rs.flags)
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
         logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS}")
     if id(mlp) not in _S["full"] and cap:
@@ -151,7 +153,8 @@ def _fused_combine(orig):
             if why is None:
                 _l42._STATE["pending"] = None
                 _once(("fin", rows), f"L47_FIN_ENGAGED rows={rows} w={w.dtype}")
-                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh=sh, hid=x, sgw=sgw)
+                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh=sh, hid=x, sgw=sgw,
+                                  combine=_l42.d3_combine(rs, g2))
             _once(("finref", why), f"L47_FIN_REFUSED {why}")
         _once(("late", hc.shape[0], torch.cuda.is_current_stream_capturing()), f"L47_SHARED_UNFUSED rows={hc.shape[0]} block={tuple(block.shape)} pend={_l42.pending_for(block)} "
               f"fin={p is not None and p[2] is not None} cap={torch.cuda.is_current_stream_capturing()}")

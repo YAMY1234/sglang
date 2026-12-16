@@ -247,6 +247,15 @@ def pending_for(block) -> bool:
     return p is not None and p[1].data_ptr() == block.data_ptr() and p[1].shape == block.shape
 
 
+def d3_combine(rs, g2):
+    """MMOE2 design D: the D3 flag launch's (fl2, sync) for `rs.run_fin(combine=...)`, or None."""
+    if not rs.flags:
+        return None
+    from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+    return q38_d3_dep.take_combine(g2)
+
+
 def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
     """`(hc_out, normed)` from the deferred RS of `block` + shared combine + inject + norm, or None
     (the RS is then flushed and the caller runs its own combine)."""
@@ -277,7 +286,8 @@ def fused_combine(block, hc, inject_logits, norm_weight, eps, shared):
             if why is None and not rsi._SHARED_DOT:
                 _STATE["pending"] = None
                 _once(("fin", rows), f"L42_RS_FIN_ENGAGED rows={rows} w={w.dtype} P={g2.shape[0]}")
-                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh, gate, sp=sp)
+                return rs.run_fin(g2, w, e2p, hc, inject_logits, norm_weight, eps, sh, gate, sp=sp,
+                                  combine=d3_combine(rs, g2) if sp is None else None)
             _once(("finref", why), f"L42_RS_FIN_REFUSED {why}")
             _finalize_into(partial, d)
             _STATE["pending"] = (partial, _STATE["pending"][1], None)

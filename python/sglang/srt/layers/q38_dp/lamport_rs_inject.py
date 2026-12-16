@@ -63,6 +63,19 @@ Slots, by the workspace's protocol (`DepRoundTrip.steps`):
   them, as the device-counter form does. The workspace's other host-index launches clean their own
   vectors and record 0. Every receive issues its first probe of every peer before it waits on any.
 
+MMOE2 design D (`run_fin(combine=(fl2, sync))`, env SGLANG_Q38_D3_COMBINE_FLAGS=1, the same key as D3's FC2 done
+flags): a `fin` launch behind the D3 MoE kernel finalizes and publishes while D3 still runs. D3 releases its PDL
+dependents right after its own griddepcontrol.wait, having written `sync[SEEN] = t - 1` and then `sync[GO] = t` (its
+launch tag). Thread 0 of every CTA here spins until GO differs from SEEN and takes `t`. Each warp then reads the FC2
+rows of a gathered row only after every valid pick's flag `fl2[(permuted position / 32) * 10 + warp]` carries `t`
+(relaxed polls of all picks at once, then one fence.acq_rel.gpu): warp `w` holds columns [256 w, 256 w + 256), D3's
+FC2 job of slice `w`. Before the wait only operands written ahead of D3 in stream order (routing tables, weights,
+hc, inject, norm weight) and the round trip's own buffers are touched; griddepcontrol.wait then precedes the shared
+expert's rows (a side stream joined in front of this launch) and every store to a caller-visible tensor (stream-
+ordered allocations may reuse memory D3 still reads). Same loads and arithmetic otherwise: bitwise. Deadlock-free:
+D3 never waits on this launch, and all of D3's CTAs are resident before any of these is launched. A D3 flag launch
+nobody consumes is harmless (the next one rewrites SEEN).
+
 Collective: every rank of the group launches a reduce-scatter (this one, its `fin` form or the
 plain one) at the same point with the same row count. The plain launch publishes from its `c == 0`
 CTAs, which come first in launch order, so a grid past its resident wave (`streams_per_cta`'s
@@ -121,6 +134,13 @@ _FIN_SP = __import__("os").environ.get("SGLANG_Q38_DP_RS_FINALIZE_SPLIT", "0") =
 #: own row. Same arithmetic per partial (bitwise); it shortens the dependent load chain in front of the
 #: publish. `build(pubf=...)` overrides it. Read once at import.
 _PUBFIRST = __import__("os").environ.get("SGLANG_Q38_DP_RS_FIN_PUBFIRST", "0") == "1"
+#: MMOE2 design D: `build` also compiles the `fin` forms that spin on D3's FC2 done flags, taken by
+#: `run_fin(combine=...)` (`build(flags=...)` overrides it). Read once at import.
+_FLAGS = __import__("os").environ.get("SGLANG_Q38_D3_COMBINE_FLAGS", "0") == "1"
+#: D3's sync block (q38_tcg_moe.SYNC_*): byte offsets of GO and SEEN.
+_GO_B, _SEEN_B = 0, 128
+#: Tests: ns of nanosleep between unready polls (0 = none).
+_SPIN_NS = int(__import__("os").environ.get("MMOE2_SPIN_NS", "0"))
 
 
 def _hidden_hex(hidden: int) -> str:
@@ -193,11 +213,64 @@ def _valid(slot, *, loc=None, ip=None):
     )
 
 
-def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base, spg_base, SP: bool, SPG: bool):
+@dsl_user_op
+def _epoch(sync_base, *, loc=None, ip=None):
+    """Thread 0 of a FLAGS CTA: D3's launch tag, once GO differs from SEEN (D3 writes SEEN = tag - 1 first, so a
+    flag launch nobody consumed cannot be taken for this one), acquired."""
+    return cutlass.Int32(
+        _hn._asm(
+            T.i32(),
+            [cutlass.Int64(sync_base)],
+            "{ .reg .b32 s, g; .reg .pred q; "
+            f"ld.acquire.gpu.global.b32 s, [$1+{_SEEN_B}]; "
+            "MMOE2_GO_${:uid}: "
+            f"ld.relaxed.gpu.global.b32 g, [$1+{_GO_B}]; setp.eq.s32 q, g, s; @q bra MMOE2_GO_${{:uid}}; "
+            "fence.acq_rel.gpu; mov.b32 $0, g; }",
+            "=r,l,~{memory}",
+            loc,
+            ip,
+            side_effects=True,
+        )
+    )
+
+
+@dsl_user_op
+def _spin_picks(fl_base, warp, tag, *slots, loc=None, ip=None):
+    """Spin until the FC2 flag of (tile slot / 32, slice `warp`) carries `tag` for every slot that is not -1:
+    each round polls every pick (relaxed, independent loads), then one fence.acq_rel.gpu (the acquire pattern)."""
+    n = len(slots)
+    t = ["{ .reg .pred d; .reg .pred p<%d>; .reg .b32 t; .reg .b32 v<%d>; .reg .b64 a<%d>;" % (n, n, n)]
+    for k in range(n):
+        t.append(f"setp.ne.s32 p{k}, ${4 + k}, -1; shr.s32 t, ${4 + k}, 5; mad.lo.s32 t, t, 10, $2; "
+                 f"mul.wide.s32 a{k}, t, 4; add.s64 a{k}, a{k}, $1;")
+    t.append("MMOE2_SPIN_${:uid}: setp.ne.s32 d, $3, $3;")
+    for k in range(n):
+        t.append(f"@p{k} ld.relaxed.gpu.global.b32 v{k}, [a{k}];")
+    for k in range(n):
+        t.append(f"@p{k} setp.ne.or.s32 d, v{k}, $3, d;")
+    if _SPIN_NS:
+        t.append(f"@d nanosleep.u32 {_SPIN_NS};")
+    t.append("@d bra MMOE2_SPIN_${:uid}; fence.acq_rel.gpu; mov.u32 $0, 0; }")
+    _hn._asm(
+        T.i32(),
+        [cutlass.Int64(fl_base), cutlass.Int32(warp), cutlass.Int32(tag)] + [cutlass.Int32(x) for x in slots],
+        " ".join(t),
+        "=r,l,r,r" + ",r" * n + ",~{memory}",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+def _finalized(g2_base, e2p_base, w_base, g, col, N: int, TOPK: int, sp_base, spg_base, SP: bool, SPG: bool,
+               fl=None):
     """The runner's finalize of gathered row `g` (Int64) at columns `[col, col + 8)` as a bf16
-    vector (traced inline: loops over constants only). Every load is issued before the chain."""
+    vector (traced inline: loops over constants only). Every load is issued before the chain.
+    `fl = (fl_base, warp, tag)`: the FC2 rows are read once their D3 flags carry `tag` (design D)."""
     slots = [_ld_s32(e2p_base + (g * TOPK + k) * 4) for k in range(TOPK)]
     weights = [_ld_bf16_f32(w_base + (g * TOPK + k) * 2) for k in range(TOPK)]
+    if fl is not None:
+        _spin_picks(*fl, *slots)
     rows = [
         _hn._ldg_v4(g2_base + (cutlass.Int64(slots[k]) * N + col) * 2, _valid(slots[k]))
         for k in range(TOPK)
@@ -281,6 +354,8 @@ def _rs_inject_kernel(
     hid_base: cutlass.Int64,
     sgw_base: cutlass.Int64,
     spg_base: cutlass.Int64,
+    fl_base: cutlass.Int64,
+    sync_base: cutlass.Int64,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
     WORLD_SIZE: cutlass.Constexpr[int],
@@ -297,10 +372,13 @@ def _rs_inject_kernel(
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
     PUBF: cutlass.Constexpr[bool] = False,
+    FLAGS: cutlass.Constexpr[int] = 0,
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
-    `[c * SPP, (c + 1) * SPP)` of the row."""
-    if cutlass.const_expr(PDL):
+    `[c * SPP, (c + 1) * SPP)` of the row. FLAGS (with FIN): 1 = design D (D3's GO / FC2 done flags; with PDL,
+    griddepcontrol.wait before the shared rows and the stores), 2 = tests' negative control (no FC2 flags),
+    3 = tests' bound (the wait at the very end: unsafe behind a side stream or with recycled outputs)."""
+    if cutlass.const_expr(PDL and not (FIN and FLAGS)):
         # A PDL launch waits for its predecessors before anything else: what it gains is its
         # launch and CTA ramp under the predecessor's tail. Keep it the first statement.
         cute.arch.griddepcontrol_wait()
@@ -311,6 +389,15 @@ def _rs_inject_kernel(
     # The launch's CTAs in launch order and their count (the last-arrival advance counts them).
     bidx = cta * grid_x + row
     grid_n = grid_x * grid_y
+    fl = None
+    if cutlass.const_expr(FIN and FLAGS):
+        # Design D: D3's tag (GO, acquired) before any operand load; warp w's FC2 rows wait on slice w's flags.
+        ebuf = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=_ALIGN)
+        if tidx == 0:
+            ebuf[0] = _epoch(sync_base)
+        cute.arch.sync_threads()
+        if cutlass.const_expr(FLAGS != 2):
+            fl = (fl_base, tidx // 32, ebuf[0])
     if cutlass.const_expr(FIN and PUBF):
         # The first peer partial of this CTA (ordinal cta + 1; a CTA past the last ordinal loads a row
         # and publishes nothing): its index / weight / shared-partial loads go out before the slot loads.
@@ -379,7 +466,7 @@ def _rs_inject_kernel(
         clear_vectors = cute.arch.load(clear_count_ptr, cutlass.Int32, sem="relaxed", scope="gpu")
     else:
         clear_vectors = cute.arch.load(clear_count_ptr, cutlass.Int32, sem="acquire", scope="gpu")
-    if cutlass.const_expr(FIN and PUBF):
+    if cutlass.const_expr(FIN and PUBF and not FLAGS):
         p_rows = [
             _hn._ldg_v4(g2_base + (cutlass.Int64(p_slots[k]) * N + p_col) * 2, _valid(p_slots[k]))
             for k in range(TOPK)
@@ -398,6 +485,14 @@ def _rs_inject_kernel(
                     neg_zero_vec,
                 )
         clear_vector_idx = clear_vector_idx + clear_stride
+    if cutlass.const_expr(FIN and PUBF and FLAGS):
+        # Design D: the re-arm pass ran while D3 works; now the first peer's FC2 rows, once flagged.
+        if cutlass.const_expr(FLAGS != 2):
+            _spin_picks(*fl, *p_slots)
+        p_rows = [
+            _hn._ldg_v4(g2_base + (cutlass.Int64(p_slots[k]) * N + p_col) * 2, _valid(p_slots[k]))
+            for k in range(TOPK)
+        ]
 
     base_idx_i64 = cutlass.Int64((row * bdim + tidx) * _VEC)
     write_offset = ping_base + cutlass.Int64(LOCAL_RANK) * workspace_numel_i64 + base_idx_i64
@@ -449,6 +544,7 @@ def _rs_inject_kernel(
                                     spg_base,
                                     SP,
                                     SPG,
+                                    fl,
                                 )
                             clean = _rt._sanitize(partial)
                             buffer_arrays[target_rank].store(
@@ -470,6 +566,7 @@ def _rs_inject_kernel(
                 spg_base,
                 SP,
                 SPG,
+                fl,
             )
         else:
             col = cutlass.Int64(tidx * _VEC)
@@ -485,6 +582,7 @@ def _rs_inject_kernel(
                 spg_base,
                 SP,
                 SPG,
+                fl,
             )
             for c in cutlass.range_constexpr(HC // SPP):
                 if cta == c:
@@ -503,6 +601,7 @@ def _rs_inject_kernel(
                                 spg_base,
                                 SP,
                                 SPG,
+                                fl,
                             )
                             clean = _rt._sanitize(partial)
                             buffer_arrays[target_rank].store(
@@ -536,6 +635,9 @@ def _rs_inject_kernel(
             # L42: SGLang's L1B mix hands the inject gate as a bf16 logit; gate = 2 * sigmoid(logit).
             g_in = _hn._mul(cutlass.Float32(2.0), _hn._sigmoid(g_in))
         gs.append(g_in)
+    if cutlass.const_expr(PDL and FIN and (FLAGS == 1 or FLAGS == 2)):
+        # Design D: D3 (and every other predecessor: the shared expert's side stream) complete from here on.
+        cute.arch.griddepcontrol_wait()
     if cutlass.const_expr(SH):
         shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, one)
         if cutlass.const_expr(DOT):
@@ -681,6 +783,8 @@ def _rs_inject_kernel(
             cutlass.Int32(active_numel) // cutlass.Int32(_VEC),
             grid_n,
         )
+    if cutlass.const_expr(PDL and FIN and FLAGS == 3):
+        cute.arch.griddepcontrol_wait()
 
 
 @cute.jit
@@ -708,6 +812,8 @@ def _rs_inject(
     hid_base: cutlass.Int64,
     sgw_base: cutlass.Int64,
     spg_base: cutlass.Int64,
+    fl_base: cutlass.Int64,
+    sync_base: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     LOCAL_RANK: cutlass.Constexpr[int],
@@ -725,6 +831,7 @@ def _rs_inject(
     SP: cutlass.Constexpr[bool],
     SPG: cutlass.Constexpr[bool],
     PUBF: cutlass.Constexpr[bool] = False,
+    FLAGS: cutlass.Constexpr[int] = 0,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -751,6 +858,8 @@ def _rs_inject(
         hid_base,
         sgw_base,
         spg_base,
+        fl_base,
+        sync_base,
         N,
         LOCAL_RANK,
         WORLD_SIZE,
@@ -767,6 +876,7 @@ def _rs_inject(
         SP,
         SPG,
         PUBF,
+        FLAGS,
     )
     kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
@@ -778,6 +888,7 @@ _COMPILED: dict = {}
 def _compile(key):
     rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, sh, dot, sp, spg = key[:15]
     pubf = bool(key[15]) if len(key) > 15 else False
+    flags = int(key[16]) if len(key) > 16 else 0
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -827,6 +938,8 @@ def _compile(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(p),
+        cutlass.Int64(p),
+        cutlass.Int64(p),
         make_fake_stream(),
         hidden,
         rank,
@@ -844,6 +957,7 @@ def _compile(key):
         bool(sp),
         bool(spg),
         pubf,
+        flags,
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -921,16 +1035,18 @@ class RsInject:
     step: bool = False
     fin: bool = False
     pubf: bool = False
+    #: MMOE2 design D: the FLAGS form `run_fin(combine=...)` launches (0: none built; 1 design D, 2 / 3 tests).
+    flags: int = 0
 
-    def _fn(self, spp: int, fin: bool, var: tuple):
-        """The launch for `(spp, fin, variant)`, compiled on first use (outside graph capture)."""
+    def _fn(self, spp: int, fin: bool, var: tuple, flags: int = 0):
+        """The launch for `(spp, fin, variant, flags)`, compiled on first use (outside graph capture)."""
         cache = self.fin_fns if fin else self.fns
-        key = (spp, var)
+        key = (spp, var, flags) if flags else (spp, var)
         fn = cache.get(key)
         if fn is None:
             assert not torch.cuda.is_current_stream_capturing(), f"rs_inject variant {var} fin={fin} not built before capture"
             fn = cache[key] = _compile((*self.base, spp, self.step, fin, self.topk, self.pdl if fin else False, *var,
-                                        *((True,) if fin and self.pubf else ())))
+                                        *((self.pubf, flags) if fin else ())))
         return fn
 
     def spp(self, rows: int) -> int:
@@ -1016,7 +1132,7 @@ class RsInject:
         return None
 
     def _launch(self, fn, src, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w, sp=None,
-                hid=None, sgw=None, spg=None):
+                hid=None, sgw=None, spg=None, combine=None):
         rows, width = hc.shape
         hc_out = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
         normed = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
@@ -1054,6 +1170,8 @@ class RsInject:
             0 if hid is None else hid.data_ptr(),
             0 if sgw is None else sgw.data_ptr(),
             0 if spg is None else spg.data_ptr(),
+            0 if combine is None else combine[0].data_ptr(),
+            0 if combine is None else combine[1].data_ptr(),
             stream,
         )
         if trip.steps is not None and index is None:
@@ -1078,7 +1196,7 @@ class RsInject:
                             hid=hid, sgw=sgw)
 
     def run_fin(self, g2, w, e2p, hc, inject, norm_weight, eps: float, sh=None, gate=None, sp=None, *,
-                hid=None, sgw=None, sp_gate=None):
+                hid=None, sgw=None, sp_gate=None, combine=None):
         """`run` over the runner's unfinalized output of the group's `W * R` gathered rows (`g2` its
         permuted FC2 rows, `w` the routing weights, `e2p` the expanded -> permuted map): the same
         `(hc_out, normed)`. The variant is the set of optional operands given:
@@ -1087,7 +1205,10 @@ class RsInject:
           Without `sh` the routed sum goes on unchanged (bitwise pkgd's zero shared + zero gate).
         - `sp` [W * R, H]: a shared partial per gathered row added to the fp32 finalize accumulator
           before its one rounding; with `sp_gate` [W * R] logits it is added as `sigmoid(sp_gate) * sp`.
-        All bf16, contiguous."""
+        All bf16, contiguous.
+        - `combine = (fl2, sync)` (design D, a build with `flags`): the D3 runner slot's `combine_operands(slot)`
+          of the flag launch that wrote `g2`, which this launch follows in stream order (PDL); without `sp`."""
+        assert combine is None or (self.flags and sp is None), "combine needs a FLAGS build and no sp"
         rows = hc.shape[0]
         m = self.trip.world * rows
         bf = torch.bfloat16
@@ -1107,10 +1228,11 @@ class RsInject:
         var = (sh is not None, hid is not None, sp is not None, sp_gate is not None)
         if not _SMS:
             _SMS.append(torch.cuda.get_device_properties(self.trip.buffer.device).multi_processor_count)
-        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var)
+        fn = self._fn(fin_spp(rows, self.hc_count, self.layouts, _SMS[0]), True, var,
+                      self.flags if combine is not None else 0)
         g_in = hid[:, 0] if hid is not None else gate
         return self._launch(fn, g2, hc, inject, norm_weight, eps, sh, g_in, e2p, w, sp,
-                            hid=hid, sgw=sgw, spg=sp_gate)
+                            hid=hid, sgw=sgw, spg=sp_gate, combine=combine)
 
 
 #: The `fin` variant T6s's `sgl.py` launches: sh + gate, plus sp under `SGLANG_Q38_DP_RS_FINALIZE_SPLIT=1` (arm D).
@@ -1118,7 +1240,7 @@ _ENV_FIN_VARIANT = (True, False, True, False) if _FIN_SP else (True, False, Fals
 
 
 def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False,
-          fin_variants=None, pubf=None):
+          fin_variants=None, pubf=None, flags=None):
     """Compile this rank's fused launches over `trip` (a `dep_lamport_round_trip.DepRoundTrip`):
     one a layout `streams_per_cta` can pick, and with `fin` the finalize forms too (`pdl`: those
     launch with programmatic dependent launch). Rank-local: it allocates nothing shared and
@@ -1139,6 +1261,7 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
         step=step,
         fin=bool(fin),
         pubf=bool(fin and (_PUBFIRST if pubf is None else pubf)),
+        flags=int(fin) * int(_FLAGS if flags is None else flags),
     )
     # Every layout's plain launch, and with `fin` the listed variants (default: the env's), up front:
     # a variant first asked for inside graph capture fails rather than compiling there.
@@ -1149,6 +1272,8 @@ def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: 
         if fin:
             for var in fin_variants or (_ENV_FIN_VARIANT,):
                 rs._fn(spp, True, tuple(bool(v) for v in var))
+                if rs.flags and not var[2]:
+                    rs._fn(spp, True, tuple(bool(v) for v in var), rs.flags)
     return rs
 
 
