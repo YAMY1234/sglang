@@ -388,6 +388,35 @@ def _add_rn(a, b, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _inj_pair(bw, xw, g, w1a, w1b, sq, *, loc=None, ip=None):
+    """HC3 (EPI_PRE pack bit 4): one column pair of the inject store with the scalar path's values:
+    hc' = bf16(fma(g, b, hc)), y = bf16(hc' * (1 + w)), sq += hc'^2 (low column first). The bf16x2
+    operands are widened by fma(bf16x2, 1, -0) (exact), the fma and the multiply run packed f32x2.
+    Returns (hc' word, y word, sq)."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.f32()]),
+        [cutlass.Int32(bw), cutlass.Int32(xw), cutlass.Float32(g), cutlass.Float32(w1a), cutlass.Float32(w1b),
+         cutlass.Float32(sq)],
+        "{ .reg .b64 one, nz, gg, t, x, f, w, y; .reg .f32 x0, x1, f0, f1, y0, y1, s; .reg .b32 h, v; "
+        "mov.b64 one, {0f3F800000, 0f3F800000}; mov.b64 nz, {0f80000000, 0f80000000}; "
+        "mov.b64 gg, {$5, $5}; mov.b64 w, {$6, $7}; "
+        "fma.rn.f32x2.bf16x2.f32x2.f32x2 t, $4, one, nz; "
+        "fma.rn.f32x2.bf16x2.f32x2.f32x2 x, $3, gg, t; "
+        "mov.b64 {x0, x1}, x; cvt.rn.bf16x2.f32 h, x1, x0; "
+        "fma.rn.f32x2.bf16x2.f32x2.f32x2 f, h, one, nz; "
+        "mul.rn.f32x2 y, f, w; mov.b64 {y0, y1}, y; cvt.rn.bf16x2.f32 v, y1, y0; "
+        "mov.b64 {f0, f1}, f; fma.rn.f32 s, f0, f0, $8; fma.rn.f32 $2, f1, f1, s; "
+        "mov.b32 $0, h; mov.b32 $1, v; }",
+        "=r,=r,=f,r,r,f,f,f,f",
+        loc,
+        ip,
+    )
+    return (cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+            cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+            cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)))
+
+
+@dsl_user_op
 def _bf16_half(w, hi: bool, *, loc=None, ip=None):
     """The low or high bf16 of a word, as fp32 (exact)."""
     return cutlass.Float32(
@@ -739,9 +768,14 @@ class _MidMm:
         # HC3 (SGLANG_Q38_HC_FOLD_EPI_PRE): the inject store loop's hc / inject / norm-weight loads (and the gate's
         # sigmoid, 1 + w) are issued before the mailbox wait, `inj_it` items a thread (the most units a rank owns,
         # ceil(mpad / KS), x 32 lanes over the 8 epilogue warps); same arithmetic, so the same bits.
+        # Bit 4 of EPI_PRE (with 1 or 2): the store's column pairs on packed f32x2 math (`_inj_pair`), same bits.
+        inj_pre = int(inj_pre)
+        self.inj_pack = bool(inj_pre & 4) and bool(self.inj)
+        inj_pre &= 3
         self.inj_pre = bool(inj_pre) and bool(self.inj)
+        assert self.inj_pre or not self.inj_pack, "EPI_PRE bit 4: with the preload (1 or 2)"
         # HC3 (EPI_PRE=2): the same loads at the epilogue warps' start, under the mainloop (`_inj_preload`).
-        self.inj_early = self.inj_pre and int(inj_pre) == 2
+        self.inj_early = self.inj_pre and inj_pre == 2
         self.inj_it = -(-(-(-mpad // plan.ks) * 32) // 256) if self.inj_pre else 0
         # `conv` = (conv_dim, rows a request, pad slot id) or None (`mid_mm_conv_bf16`).
         # `conv_items`: the (request, 8 channels) items an epilogue thread of a conv tile holds
@@ -1583,7 +1617,12 @@ class _MidMm:
                         q_hw = []
                         q_yw = []
                         q_sq = cutlass.Float32(0.0)
-                        for q_p in cutlass.range_constexpr(4):
+                        for q_p in cutlass.range_constexpr(4 if self.inj_pack else 0):
+                            q_wd, q_yv, q_sq = _inj_pair(q_bw[q_p], q_xws[q_h][q_p], q_gss[q_h], q_w1[2 * q_p],
+                                                         q_w1[2 * q_p + 1], q_sq)
+                            q_hw.append(q_wd)
+                            q_yw.append(q_yv)
+                        for q_p in cutlass.range_constexpr(0 if self.inj_pack else 4):
                             q_x0 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], False), _bf16_half(q_xws[q_h][q_p], False))
                             q_x1 = _fma_rn(q_gss[q_h], _bf16_half(q_bw[q_p], True), _bf16_half(q_xws[q_h][q_p], True))
                             q_wd = _bf16x2(q_x0, q_x1)
