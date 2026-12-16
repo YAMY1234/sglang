@@ -385,10 +385,10 @@ def _ple_conv_tail_kernel(
     if I32 and tl.min(offset_raw, axis=0) >= STATE_LEN:
         # No row of this tile reads the state (every tap is a token row of its own sequence): int32 offsets.
         for k in tl.static_range(KSIZE):
-            token_off = ((t + (k * DILATION - STATE_LEN)) * CHANNELS)[:, None] + c[None, :]
-            v = tl.load(x_ptr + token_off, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(weight_ptr + c * KSIZE + k, mask=c_mask, other=0.0).to(tl.float32)
-            acc = _fma_rn_f32(tl.broadcast_to(w[None, :], (BLOCK_T, BLOCK_C)), v, acc)
+            off32 = ((t + (k * DILATION - STATE_LEN)) * CHANNELS)[:, None] + c[None, :]
+            v32 = tl.load(x_ptr + off32, mask=mask, other=0.0).to(tl.float32)
+            w32 = tl.load(weight_ptr + c * KSIZE + k, mask=c_mask, other=0.0).to(tl.float32)
+            acc = _fma_rn_f32(tl.broadcast_to(w32[None, :], (BLOCK_T, BLOCK_C)), v32, acc)
     else:
         req = tl.load(req_ptr + t, mask=t_mask, other=0).to(tl.int64)
         offset = offset_raw.to(tl.int64)

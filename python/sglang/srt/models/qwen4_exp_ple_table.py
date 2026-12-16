@@ -113,7 +113,8 @@ _PINNED_HUGEPAGE = os.environ.get("SGLANG_PLE_PINNED_HUGEPAGE", "0").strip().low
     "on",
 )
 # SGLANG_Q38_PLE_TABLE_NUMA (PKERN6, default "0", read at allocation): "1" puts the pinned huge-page table on the
-# GPU's host NUMA node (mbind MPOL_PREFERRED before cudaHostRegister faults it in), "log" only reports where it is.
+# GPU's host NUMA node (mbind MPOL_PREFERRED before cudaHostRegister faults it in), "log" only reports where it is,
+# "node:N" forces node N and "far" another CPU node than the GPU's (A/B controls).
 # Otherwise the pages land on the socket the registering thread happens to run on, and a far-socket table caps the
 # GPU's random row gather near 35 GB/s vs 112-322 GB/s local (PKERN6 mb2, VR200).
 _TABLE_NUMA = os.environ.get("SGLANG_Q38_PLE_TABLE_NUMA", "0")
@@ -1012,7 +1013,7 @@ def _pinned_hugepage_table(
         offset = -base % _HUGEPAGE_ALIGN
         if not _madvise(base + offset, nbytes, _MADV_HUGEPAGE):
             raise OSError("madvise(MADV_HUGEPAGE) failed")
-        node = _prefer_gpu_node(base + offset, nbytes) if _TABLE_NUMA == "1" else None
+        node = _prefer_gpu_node(base + offset, nbytes) if _TABLE_NUMA in ("1", "far") or _TABLE_NUMA.startswith("node:") else None
         storage = torch.frombuffer(raw, dtype=torch.uint8, count=nbytes, offset=offset)
         rc = int(torch.cuda.cudart().cudaHostRegister(base + offset, nbytes, 0))
         if rc != 0:
@@ -1033,7 +1034,7 @@ def _pinned_hugepage_table(
         dtype,
         _anon_huge_pages(),
     )
-    if _TABLE_NUMA in ("1", "log"):
+    if _TABLE_NUMA in ("1", "far", "log") or _TABLE_NUMA.startswith("node:"):
         logger.info(
             "SGLANG_Q38_PLE_TABLE_NUMA=%s: GPU host node %s, preferred %s, sampled pages per node %s",
             _TABLE_NUMA, _gpu_host_numa_node(), node, _page_nodes(base + offset, nbytes),
@@ -1057,8 +1058,15 @@ def _gpu_host_numa_node() -> Optional[int]:
 
 
 def _prefer_gpu_node(ptr: int, nbytes: int) -> Optional[int]:
-    """mbind(MPOL_PREFERRED) the range to the GPU's host node before its first touch."""
-    node, libc = _gpu_host_numa_node(), _libc()
+    """mbind(MPOL_PREFERRED) the range to the GPU's host node (or "node:N", an A/B control) before its first touch."""
+    node = int(_TABLE_NUMA[5:]) if _TABLE_NUMA.startswith("node:") else _gpu_host_numa_node()
+    if _TABLE_NUMA == "far" and node is not None:
+        cpu_nodes = [
+            int(n[4:]) for n in sorted(os.listdir("/sys/devices/system/node"))
+            if re.fullmatch(r"node\d+", n) and open(f"/sys/devices/system/node/{n}/cpulist").read().strip()
+        ]
+        node = next((n for n in cpu_nodes if n != node), None)
+    libc = _libc()
     if node is None or libc is None:
         logger.warning("SGLANG_Q38_PLE_TABLE_NUMA: no GPU host node (%s) or libc; table left unplaced", node)
         return None
