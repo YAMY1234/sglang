@@ -411,7 +411,9 @@ def _round_trip_kernel(
             if cutlass.const_expr(IDS15):
                 # int64 ids as bf16 lanes: published as 15-bit chunks, stored here as they are.
                 clean = _ids15_encode(values)
-                own = values
+                own = cutlass.Array(cutlass.BFloat16, _VEC, alignment=_ALIGN)
+                for lane in cutlass.range_constexpr(_VEC):
+                    own[lane] = values[lane]
             else:
                 clean = _sanitize(values)
                 own = clean
