@@ -512,9 +512,8 @@ class TestPrefillSendProtection(CustomTestCase):
     def test_hit_prefix_is_kept_unless_decode_can_land_it(self):
         """Prefill keeps the loaded prefix of a request that may still insert
         it into its tree, shares it with the tree, cannot be recomputed from
-        token ids, is the recompute after a failed landing, or whose decode
-        already asked for another prefix (the room failed); and with the switch
-        off it never looks."""
+        token ids, or is the recompute after a failed landing; and with the
+        switch off it never looks."""
         cases = {
             "tree insert": lambda req, s: setattr(
                 req, "skip_radix_cache_insert", False
@@ -523,9 +522,6 @@ class TestPrefillSendProtection(CustomTestCase):
             "multimodal": lambda req, s: setattr(req, "multimodal_inputs", object()),
             "landing retry": lambda req, s: setattr(
                 req, "disagg_keep_hit_prefix", True
-            ),
-            "decode asked otherwise": lambda req, s: setattr(
-                req.disagg_kv_sender.claim_released_prefix, "return_value", False
             ),
             "switch off": lambda req, s: setattr(
                 s, "disagg_release_hit_prefix", False

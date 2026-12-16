@@ -932,8 +932,9 @@ class SchedulerDisaggregationPrefillMixin:
         if req.disagg_keep_hit_prefix:
             stats.kept_reqs += 1
             return 0
-        if not req.disagg_kv_sender.claim_released_prefix(released):
-            return 0
+        # Before any send starts at K; a decode that asks for another prefix
+        # fails the room, wherever its transfer info is in flight.
+        req.disagg_kv_sender.claim_released_prefix(released)
         self.tree_cache.free_kv_row(kv, [(0, released)])
         kv.release_prefix(released)
         stats.released_reqs += 1

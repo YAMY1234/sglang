@@ -237,10 +237,9 @@ class BaseKVSender(ABC):
         ``released_prefix_len``: the hit prefix freed, which decode lands itself."""
         raise NotImplementedError
 
-    def claim_released_prefix(self, released_prefix_len: int) -> bool:
-        """Record that [0, released_prefix_len) is freed for decode to land;
-        False when decode already asked for another prefix (the room failed)."""
-        return True
+    def claim_released_prefix(self, released_prefix_len: int) -> None:
+        """Record that [0, released_prefix_len) is freed for decode to land; a
+        decode that asks for another prefix fails the room."""
 
     def pop_decode_prefix_len(self) -> int:
         return 0

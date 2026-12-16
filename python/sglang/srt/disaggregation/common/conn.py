@@ -2860,10 +2860,10 @@ class CommonKVSender(BaseKVSender):
                 ),
             )
 
-    def claim_released_prefix(self, released_prefix_len: int) -> bool:
+    def claim_released_prefix(self, released_prefix_len: int) -> None:
         """Record that this stage frees [0, released_prefix_len) for decode to
         land. Decode's transfer info is checked against it when it arrives, or
-        here if it came first; False when the room failed on a mismatch."""
+        here if it came first; a mismatch fails the room."""
         room = self.bootstrap_room
         claims = self.kv_mgr.released_prefix_claims
         # Written before reading decode's prefix, which the bootstrap thread
@@ -2871,12 +2871,10 @@ class CommonKVSender(BaseKVSender):
         claims[room] = released_prefix_len
         asked = self.kv_mgr.req_to_decode_prefix_len.get(room)
         if asked is None:
-            return True
+            return
         claims.pop(room, None)
-        if asked == released_prefix_len:
-            return True
-        self.kv_mgr.refuse_decode_prefix(room, asked, released_prefix_len)
-        return False
+        if asked != released_prefix_len:
+            self.kv_mgr.refuse_decode_prefix(room, asked, released_prefix_len)
 
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
