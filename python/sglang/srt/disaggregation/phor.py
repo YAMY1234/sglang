@@ -468,6 +468,8 @@ class PhorD:
     def on_transferred(self, reqs) -> None:
         copied = False
         for req in reqs:
+            if len(req.origin_input_ids) < MIN_PREFIX:  # P never reads a prompt this short
+                continue
             if not self.free_slots:
                 self._evict_for_slot()
             if not self.free_slots:
@@ -543,7 +545,8 @@ class PhorD:
         ev = torch.cuda.Event()
         ev.record()
         key = Key(tokens_np(req.origin_input_ids)[:L1].copy(), self.page)
-        own = keep_end // self.page - (0 if info.mapped is None else len(info.mapped))
+        # pages of row[:keep_end] (the last one may be partial) that no entry refcounts yet
+        own = -(-keep_end // self.page) - (0 if info.mapped is None else len(info.mapped))
         self.pending_pages += own
         self.pending.append((info, key, host, ev, own))
 
