@@ -52,6 +52,26 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _SPEC_GLUE = not _is_npu and os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+# GLUE1 SGLANG_Q38_EMBED_REPL: with the key 1 at load, every vocab-sharded token-embedding table also keeps a full
+# (replicated) device copy, shared by the target and the MTP draft; forward reads the key per call (q38_ab) and, when
+# on, gathers from the copy with no all-reduce. A row equals the all-reduce of its owner row and zeros, -0.0 -> +0.0.
+_REPL_BOOT = os.environ.get("SGLANG_Q38_EMBED_REPL", "0") == "1"
+_REPL_MAX_ROWS = 1 << 20
+_repl_tables: list = []
+_repl_by_ptr: dict = {}  # shard weight data_ptr -> full table (an MTP draft that shares the target's shard)
+
+
+def _repl_table(loaded_weight: torch.Tensor, device) -> torch.Tensor:
+    """The device copy of a full checkpoint table, one per distinct table."""
+    for t in _repl_tables:
+        if t.shape == loaded_weight.shape and t.dtype == loaded_weight.dtype and t.device == device:
+            if torch.equal(t, loaded_weight.to(device, non_blocking=False)):
+                return t
+    t = loaded_weight.to(device=device, copy=True).contiguous()
+    _repl_tables.append(t)
+    logger.info("GLUE1 SGLANG_Q38_EMBED_REPL: replicated embedding table %s %s (%.2f GB)",
+                tuple(t.shape), t.dtype, t.numel() * t.element_size() / 1e9)
+    return t
 if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 
@@ -423,6 +443,22 @@ class VocabParallelEmbedding(torch.nn.Module):
         start_idx = self.shard_indices.org_vocab_start_index
         shard_size = self.shard_indices.org_vocab_end_index - start_idx
 
+        if (
+            _REPL_BOOT
+            and type(self) is VocabParallelEmbedding
+            and self.tp_size > 1
+            and not self.use_attn_tp_group
+            and not self.use_presharded_weights
+            and output_dim == 0
+            and packed_dim is None
+            and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
+            and loaded_weight.ndim == 2
+            and loaded_weight.shape[0] == self.org_vocab_size <= _REPL_MAX_ROWS
+            and loaded_weight.dtype in (torch.bfloat16, torch.float16)
+        ):
+            self._q38_full = _repl_table(loaded_weight, param.device)
+            _repl_by_ptr[param.data_ptr()] = self._q38_full
+
         # If param packed on the same dim we are sharding on, then
         # need to adjust offsets of loaded weight by pack_factor.
         if packed_dim is not None and packed_dim == output_dim:
@@ -527,6 +563,21 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        full = getattr(self, "_q38_full", None) if _REPL_BOOT else None
+        if _REPL_BOOT and full is None and self.tp_size > 1:
+            full = _repl_by_ptr.get(self.weight.data_ptr())
+        if (
+            full is not None
+            and os.environ.get("SGLANG_Q38_EMBED_REPL", "0") == "1"
+            and self.output_dtype is None
+            and input_.is_cuda
+            and not get_attn_tp_context().input_scattered
+        ):
+            from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
+                replicated_embedding,
+            )
+
+            return replicated_embedding(input_.contiguous(), full)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

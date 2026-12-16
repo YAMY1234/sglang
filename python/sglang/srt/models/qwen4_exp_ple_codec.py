@@ -49,6 +49,8 @@ CTAS = int(
     or 0
 ) or 64
 WARPS = int(os.environ.get("SGLANG_PLE_COMPRESS_WARPS", "4"))
+# GLUE1 multi-CTA gather: largest row count it takes (decode steps; prefill keeps the persistent gather).
+_MCTA_MAX_N = int(os.environ.get("SGLANG_Q38_PLE_MCTA_MAX_N", "1024"))
 # Decode the whole table through the gather after compressing and compare with the source (default on).
 VERIFY = _env_flag("SGLANG_PLE_COMPRESS_VERIFY", "1")
 CHUNK_ROWS = int(os.environ.get("SGLANG_PLE_COMPRESS_CHUNK_ROWS", str(1 << 22)))
@@ -250,6 +252,23 @@ class PleCompressedTable:
     ) -> None:
         from sglang.kernels.ops.embeddings import qwen4_ple_codec as ops
 
+        # GLUE1 SGLANG_Q38_PLE_MCTA (read per call, q38_ab key): decode-sized gathers on one-warp CTAs of
+        # SGLANG_Q38_PLE_MCTA_ROWS rows each instead of one CTA; same output bits.
+        if os.environ.get("SGLANG_Q38_PLE_MCTA", "0") == "1" and flat_ids.numel() <= _MCTA_MAX_N:
+            ops.gather2(
+                slots_ptr=self.slots.data_ptr(),
+                spill_ptr=self.spill.data_ptr(),
+                ids=flat_ids,
+                out=output.view(-1, ROW_BYTES),
+                lut=self.lut,
+                vocab_start=vocab_start,
+                vocab_end=vocab_end,
+                slot_words=self.slots.shape[1],
+                lmax=self.lmax,
+                rows=int(os.environ.get("SGLANG_Q38_PLE_MCTA_ROWS", "2")),
+                pdl=pdl,
+            )
+            return
         ops.gather(
             slots_ptr=self.slots.data_ptr(),
             spill_ptr=self.spill.data_ptr(),

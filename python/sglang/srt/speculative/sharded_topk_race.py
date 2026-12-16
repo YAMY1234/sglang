@@ -214,7 +214,7 @@ def _final_kernel(
     cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
     G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
     BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
-    fticket_ptr,
+    fticket_ptr, amax_ptr=None, AMAX: tl.constexpr = False,
 ):
     seed = tl.load(seed_ptr)
     pos = tl.arange(0, NK)
@@ -235,6 +235,9 @@ def _final_kernel(
         ks = tl.sort(kk, dim=1, descending=True)
         v = _key_val(ks)
         tid = 4294967295 - (ks & 4294967295)
+        if AMAX:
+            # GLUE1: column 0 of the row's merged keys is its argmax (larger value, then smaller id)
+            tl.store(amax_ptr + r, tl.sum(tl.where(pos[None, :] == 0, tid, 0), axis=1), mask=rm)
         t = tl.load(temp_ptr + r // W, mask=rm, other=1.0)
         tk = tl.minimum(tl.load(topk_ptr + r // W, mask=rm, other=K), K)
         tp = tl.load(topp_ptr + r // W, mask=rm, other=1.0)
@@ -276,7 +279,8 @@ def _final_kernel(
             tl.store(alen_ptr + b, (num + 1).to(tl.int32), mask=bm)
 
 
-def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4):
+def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4,
+          amax=None):
     """Per row: the global top-20 of keys [rows, G*KP] (or per-rank candidates cval/cid [G, rows, 20]), the
     top-k/top-p/T sample; with cand [bs, W] and outs (predict, accept_index, num, accept_lens) the linear
     chain accept. temps/topks/topps are per request ([rows // W])."""
@@ -295,7 +299,8 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
         z if validx else keys, cval if validx else z, cid if validx else z, rows, temps, topks, topps,
         state["seed"], target, cand if acc else z, p, a, n, al, bs,
         G=G, NK=nk, K=20, W=W, WB=triton.next_power_of_2(W), BR=br, BB=16,
-        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"], num_warps=4,
+        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"],
+        amax_ptr=amax if amax is not None else z, AMAX=amax is not None, num_warps=4,
     )
     return target
 
@@ -306,10 +311,11 @@ _gather = None  # KeyGather; False when unavailable
 _state = None
 
 
-def race_target_tokens(logits, shard, sampling_info, width, tp_group):
+def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None):
     """[rows] target tokens sampled with every request's T / top_k (<= 20) / top_p from the vocabulary
     shards, the same on every rank (exchanged top-20 keys, one shared device seed); None when the
-    exchange is unavailable (first call under a graph capture, no symmetric memory)."""
+    exchange is unavailable (first call under a graph capture, no symmetric memory). amax [rows] int64
+    (GLUE1): also written with each row's argmax over the whole vocabulary, from the same keys."""
     global _gather, _state
     rows, world = logits.shape[0], tp_group.world_size
     if not 0 < rows <= MAX_ROWS or world & (world - 1):
@@ -334,4 +340,4 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group):
         return None
     keys = shard_top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
-                 _state, keys=_gather(keys), G=tp_group.world_size, W=width)
+                 _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)

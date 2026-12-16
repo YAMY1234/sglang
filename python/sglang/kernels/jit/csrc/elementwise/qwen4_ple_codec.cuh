@@ -202,6 +202,140 @@ __global__ void __launch_bounds__(kWarps * 32) gather_kernel(const GatherParams 
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+// gather2 (GLUE1 SGLANG_Q38_PLE_MCTA, decode-sized n): one warp per CTA and kRows rows per CTA, so the rows' host
+// loads and decodes spread over n / kRows SMs. The constant LUT is staged before the PDL wait and the dependent is
+// released right after it. Per row the loads, decode and fp8 -> bf16 stores are gather_kernel's: same output bits.
+template <int kRows, bool kUsePDL>
+__global__ void __launch_bounds__(32) gather2_kernel(const GatherParams p) {
+  static_assert(kRows >= 1 && kRows <= 16, "kRows");
+  extern __shared__ uint32_t smem[];
+  uint16_t* lut = reinterpret_cast<uint16_t*>(smem);
+  uint32_t* cbuf = smem + kLutEntries / 2;
+  uint32_t* obuf = cbuf + kRows * kSmemRowWords;
+  const int lane = threadIdx.x;
+
+  const int lut_v4 = (1 << p.lmax) / 8;  // uint4 chunks of the u16 LUT (lmax >= 9)
+#pragma unroll 4
+  for (int i = lane; i < lut_v4; i += 32) reinterpret_cast<uint4*>(lut)[i] = reinterpret_cast<const uint4*>(p.lut)[i];
+  device::PDLWaitPrimary<kUsePDL>();
+  device::PDLTriggerSecondary<kUsePDL>();
+
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * kRows;
+  int64_t local = -1;
+  if (lane < kRows && base + lane < p.n) {
+    const int64_t id = p.ids[base + lane];
+    if (id >= p.vocab_start && id < p.vocab_end) local = id - p.vocab_start;
+  }
+  const uint32_t meta = local >= 0 ? (1u | (static_cast<uint32_t>(local & 1) << 1)) : 0u;
+  const uint64_t src = local >= 0 ? reinterpret_cast<uint64_t>(
+                                        p.slots + (local >> 1) * p.slot_words +
+                                        ((local & 1) ? (p.slot_words - kWinWords) : 0))
+                                  : 0ull;
+
+  constexpr int kLoads = (kRows * 10 + 31) / 32;
+  uint4 v[kLoads];
+#pragma unroll
+  for (int j = 0; j < kLoads; ++j) {
+    const int q = lane + 32 * j;
+    const int rr = q / 10;
+    const int part = q - rr * 10;
+    const uint64_t s = __shfl_sync(kFull, src, rr & 31);
+    v[j] = (rr < kRows && s) ? ld_nc_v4(reinterpret_cast<const uint4*>(s) + part) : make_uint4(0, 0, 0, 0);
+  }
+#pragma unroll
+  for (int j = 0; j < kLoads; ++j) {
+    const int q = lane + 32 * j;
+    const int rr = q / 10;
+    const int part = q - rr * 10;
+    const uint32_t m = __shfl_sync(kFull, meta, rr & 31);
+    if (rr < kRows) {
+      uint32_t* row = cbuf + rr * kSmemRowWords;
+      if (m & 2u) {
+        const int k = kWinWords - 1 - 4 * part;
+        row[k] = __brev(v[j].x);
+        row[k - 1] = __brev(v[j].y);
+        row[k - 2] = __brev(v[j].z);
+        row[k - 3] = __brev(v[j].w);
+      } else {
+        row[4 * part] = v[j].x;
+        row[4 * part + 1] = v[j].y;
+        row[4 * part + 2] = v[j].z;
+        row[4 * part + 3] = v[j].w;
+      }
+    }
+  }
+  __syncwarp();
+
+  if (lane < kRows) {
+    const uint32_t* my = cbuf + lane * kSmemRowWords;
+    uint32_t* mo = obuf + lane * kSmemRowWords;
+    const uint32_t lshift = 64 - p.lmax;
+    if (meta == 0) {
+#pragma unroll 8
+      for (int k = 0; k < kWinWords; ++k) mo[k] = 0;
+    } else {
+      const uint32_t w0 = my[0];
+      if (w0 & kSpillFlag) {
+        const int64_t spill_row = static_cast<int64_t>(w0 & ~kSpillFlag) * 2 + ((meta >> 1) & 1u);
+        const uint4* s = reinterpret_cast<const uint4*>(p.spill + spill_row * kRowBytes);
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+          const uint4 x = ld_nc_v4(s + j);
+          mo[4 * j] = x.x;
+          mo[4 * j + 1] = x.y;
+          mo[4 * j + 2] = x.z;
+          mo[4 * j + 3] = x.w;
+        }
+      } else {
+        uint64_t buf = ((static_cast<uint64_t>(w0) << 32) | my[1]) << 1;
+        int nb = 63;
+        int widx = 2;
+        for (int k = 0; k < kWinWords; ++k) {
+          uint32_t ow = 0;
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            if (nb < 32) {
+              buf |= static_cast<uint64_t>(my[min(widx, kWinWords)]) << (32 - nb);
+              nb += 32;
+              ++widx;
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+              const uint32_t e = lut[static_cast<uint32_t>(buf >> lshift)];
+              const uint32_t len = e >> 8;
+              ow |= (e & 0xffu) << (8 * (2 * h + s));
+              buf <<= len;
+              nb -= static_cast<int>(len);
+            }
+          }
+          mo[k] = ow;
+        }
+      }
+    }
+  }
+  __syncwarp();
+
+  constexpr int kStores = (kRows * 20 + 31) / 32;
+#pragma unroll
+  for (int j = 0; j < kStores; ++j) {
+    const int q = lane + 32 * j;
+    const int rr = q / 20;
+    const int part = q - rr * 20;
+    const int64_t row = base + rr;
+    if (rr < kRows && row < p.n) {
+      const uint32_t* o = obuf + rr * kSmemRowWords + 2 * part;
+      const uint32_t a = o[0];
+      const uint32_t b = o[1];
+      uint4 res;
+      res.x = fp8x2_to_bf16x2(a);
+      res.y = fp8x2_to_bf16x2(a >> 16);
+      res.z = fp8x2_to_bf16x2(b);
+      res.w = fp8x2_to_bf16x2(b >> 16);
+      p.out[row * 20 + part] = res;
+    }
+  }
+}
+
 // Byte histogram of a device buffer (16-byte multiple).
 __global__ void hist_kernel(const uint4* __restrict__ src, int64_t n16, unsigned long long* __restrict__ hist) {
   __shared__ uint32_t h[256];
@@ -428,6 +562,68 @@ struct Qwen4PleCodec {
     } else {
       RuntimeCheck(warps == 2, "qwen4_ple_codec: warps must be 2, 4 or 8");
       pdl ? launch_gather<2, true>(p, grid, d, s) : launch_gather<2, false>(p, grid, d, s);
+    }
+  }
+
+  template <int kRows, bool kUsePDL>
+  static void launch_gather2(const device::qwen4_ple_codec::GatherParams& p, DLDevice dl_device, cudaStream_t stream) {
+    using namespace host;
+    constexpr auto kernel = device::qwen4_ple_codec::gather2_kernel<kRows, kUsePDL>;
+    constexpr std::size_t smem = kGatherSmemFixed + kRows * 2 * device::qwen4_ple_codec::kSmemRowWords * 4;
+    runtime::set_max_dynamic_smem_per_device<kernel>(dl_device, smem);
+    const auto grid = static_cast<uint32_t>((p.n + kRows - 1) / kRows);
+    LaunchKernel(grid, 32, stream, smem).enable_pdl(kUsePDL)(kernel, p);
+  }
+
+  // gather with one warp per CTA and `rows` (1, 2, 4 or 8) rows per CTA; same output bits as gather.
+  static void gather2(
+      int64_t slots_ptr,
+      int64_t spill_ptr,
+      tvm::ffi::TensorView ids,
+      tvm::ffi::TensorView out,
+      tvm::ffi::TensorView lut,
+      int64_t vocab_start,
+      int64_t vocab_end,
+      int64_t slot_words,
+      int64_t lmax,
+      int64_t rows,
+      bool pdl,
+      int64_t stream) {
+    using namespace host;
+    auto N = SymbolicSize{"rows"};
+    auto dev = SymbolicDevice{};
+    TensorMatcher({N}).with_dtype<int64_t>().with_device<kDLCUDA>(dev).verify(ids);
+    TensorMatcher({N, device::qwen4_ple_codec::kRowBytes})
+        .with_dtype<bf16_t>()
+        .with_device<kDLCUDA>(dev)
+        .verify(out);
+    TensorMatcher({-1}).with_dtype<int16_t>().with_device<kDLCUDA>(dev).verify(lut);
+    RuntimeCheck(lmax >= 9 && lmax <= device::qwen4_ple_codec::kMaxCodeLen, "qwen4_ple_codec gather2: bad lmax");
+    RuntimeCheck(slot_words % 4 == 0 && slot_words >= device::qwen4_ple_codec::kWinWords, "bad slot_words");
+    RuntimeCheck((reinterpret_cast<uintptr_t>(out.data_ptr()) & 15) == 0, "output must be 16-byte aligned");
+    RuntimeCheck((reinterpret_cast<uintptr_t>(lut.data_ptr()) & 15) == 0, "lut must be 16-byte aligned");
+    const int64_t n = N.unwrap();
+    if (n == 0) return;
+    device::qwen4_ple_codec::GatherParams p{};
+    p.slots = reinterpret_cast<const uint32_t*>(slots_ptr);
+    p.spill = reinterpret_cast<const uint8_t*>(spill_ptr);
+    p.ids = static_cast<const int64_t*>(ids.data_ptr());
+    p.out = static_cast<uint4*>(out.data_ptr());
+    p.lut = static_cast<const uint16_t*>(lut.data_ptr());
+    p.n = n;
+    p.vocab_start = vocab_start;
+    p.vocab_end = vocab_end;
+    p.slot_words = slot_words;
+    p.lmax = static_cast<int>(lmax);
+    const auto s = reinterpret_cast<cudaStream_t>(stream);
+    const DLDevice d = dev.unwrap();
+    switch (rows) {
+      case 1: pdl ? launch_gather2<1, true>(p, d, s) : launch_gather2<1, false>(p, d, s); break;
+      case 2: pdl ? launch_gather2<2, true>(p, d, s) : launch_gather2<2, false>(p, d, s); break;
+      case 4: pdl ? launch_gather2<4, true>(p, d, s) : launch_gather2<4, false>(p, d, s); break;
+      default:
+        RuntimeCheck(rows == 8, "qwen4_ple_codec gather2: rows must be 1, 2, 4 or 8");
+        pdl ? launch_gather2<8, true>(p, d, s) : launch_gather2<8, false>(p, d, s);
     }
   }
 

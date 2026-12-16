@@ -94,3 +94,45 @@ def vocab_parallel_embedding(
         num_warps=8,
     )
     return output
+
+
+@triton.jit
+def _replicated_embedding_kernel(
+    input_ptr,
+    weight_ptr,
+    out_ptr,
+    hidden_dim: tl.constexpr,
+    weight_stride0: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    # GLUE1: a full-table row, with -0.0 stored as +0.0 (what the vocab-parallel all-reduce of
+    # the owner row and the other ranks' zero rows returns); 16-bit tables only
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_dim
+    token = tl.load(input_ptr + row).to(tl.int64)
+    bits = tl.load(weight_ptr + token * weight_stride0 + cols, mask=col_mask, other=0)
+    bits = tl.where(bits == -32768, 0, bits)
+    tl.store(out_ptr + row * hidden_dim + cols, bits, mask=col_mask)
+
+
+def replicated_embedding(input_: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """weight [vocab, hidden] (bf16/fp16, every row on this rank) gathered at input_ ids; the bits of the
+    vocab-parallel embedding's all-reduced output (signed zeros as +0.0)."""
+    assert weight.element_size() == 2 and weight.stride(1) == 1
+    hidden_dim = weight.shape[1]
+    output = torch.empty((*input_.shape, hidden_dim), dtype=weight.dtype, device=weight.device)
+    n_tokens = input_.numel()
+    if n_tokens == 0:
+        return output
+    block_h = min(1024, triton.next_power_of_2(hidden_dim))
+    _replicated_embedding_kernel[(n_tokens, triton.cdiv(hidden_dim, block_h))](
+        input_,
+        weight.view(torch.int16),
+        output.view(torch.int16),
+        hidden_dim,
+        weight.stride(0),
+        BLOCK_H=block_h,
+        num_warps=8,
+    )
+    return output

@@ -23,6 +23,7 @@ def _module() -> Module:
         cuda_files=["elementwise/qwen4_ple_codec.cuh"],
         cuda_wrappers=[
             ("gather", "&Qwen4PleCodec::gather"),
+            ("gather2", "&Qwen4PleCodec::gather2"),
             ("hist", "&Qwen4PleCodec::hist"),
             ("measure", "&Qwen4PleCodec::measure"),
             ("encode", "&Qwen4PleCodec::encode"),
@@ -57,6 +58,26 @@ def gather(
     _module().gather(
         slots_ptr, spill_ptr, ids, out, lut, vocab_start, vocab_end, slot_words, lmax, ctas, warps, pdl,
         _stream(ids),
+    )
+
+
+def gather2(
+    *,
+    slots_ptr: int,
+    spill_ptr: int,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    lut: torch.Tensor,
+    vocab_start: int,
+    vocab_end: int,
+    slot_words: int,
+    lmax: int,
+    rows: int,
+    pdl: bool,
+) -> None:
+    """gather on one-warp CTAs of `rows` (1, 2, 4, 8) rows each (decode-sized n); same output bits."""
+    _module().gather2(
+        slots_ptr, spill_ptr, ids, out, lut, vocab_start, vocab_end, slot_words, lmax, rows, pdl, _stream(ids),
     )
 
 
