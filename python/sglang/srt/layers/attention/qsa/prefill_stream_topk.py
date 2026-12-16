@@ -103,7 +103,8 @@ _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 # SGLANG_QSA_K19_APPEND (bit mask, 0 = production): 1 = the append epilogue stages each 128-key tile once per warp
 # (one ballot for all the thread's rows) in a shared-memory ring and compacts it into the same per-row segments in
 # batches (same candidates in the same order); 4 = the fused select issues each warp's eight candidate loads together
-# (same reads, same order). Both leave every output bit unchanged.
+# (same reads, same order). Both leave every output bit unchanged. 16 / 32 / 64 are timing probes with a wrong
+# output (see FloorPrefillTopK.__init__).
 _K19_APPEND = int(os.environ.get("SGLANG_QSA_K19_APPEND", "0"))
 _K19_RING = 128
 # Under the same-server A/B (layers/pk3_ab.py) the append and cfg keys are read per call.
@@ -3311,32 +3312,6 @@ def _k19_relu_sums(a0, a1, a2, a3, b0, b1, b2, b3, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _k19_relu_sums2(a0, a1, a2, a3, b0, b1, b2, b3, *, loc=None, ip=None):
-    """2 * _k19_relu_sums bit for bit, on the FMA pipe: x + |x| (add.ftz) is 2 * max.ftz(x, 0) exactly (a
-    denormal x flushes to 0 either way), and the same add tree on doubled terms is the doubled sum (sums of
-    non-negative normals are never denormal; scores are far from overflow)."""
-    result = _llvm.inline_asm(
-        cutlass.Uint64.mlir_type,
-        [v.ir_value(loc=loc, ip=ip) for v in (a0, a1, a2, a3, b0, b1, b2, b3)],
-        "{ .reg .f32 a0, a1, a2, a3, b0, b1, b2, b3, t; .reg .b64 p, q, r, s; "
-        "abs.ftz.f32 t, $1; add.ftz.f32 a0, $1, t; abs.ftz.f32 t, $2; add.ftz.f32 a1, $2, t; "
-        "abs.ftz.f32 t, $3; add.ftz.f32 a2, $3, t; abs.ftz.f32 t, $4; add.ftz.f32 a3, $4, t; "
-        "abs.ftz.f32 t, $5; add.ftz.f32 b0, $5, t; abs.ftz.f32 t, $6; add.ftz.f32 b1, $6, t; "
-        "abs.ftz.f32 t, $7; add.ftz.f32 b2, $7, t; abs.ftz.f32 t, $8; add.ftz.f32 b3, $8, t; "
-        "mov.b64 p, {a0, b0}; mov.b64 q, {a1, b1}; add.rn.ftz.f32x2 p, p, q; "
-        "mov.b64 r, {a2, b2}; mov.b64 s, {a3, b3}; add.rn.ftz.f32x2 r, r, s; "
-        "add.rn.ftz.f32x2 $0, p, r; }",
-        "=l,f,f,f,f,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=_llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Uint64(result)
-
-
-@dsl_user_op
 def _k19_mul_bits(bits: cutlass.Int32, factor_hex: str, *, loc=None, ip=None):
     """bits of mul.rn.f32(float(bits), factor)."""
     result = _llvm.inline_asm(
@@ -3476,7 +3451,7 @@ class FloorPrefillTopK:
                  fuse_select: bool = False, append: int = 0):
         assert query_group in (8, 16, 32)
         # append & 1 (mode 5 only): ring staging of any-row-kept keys, see _stage_rows / _flush_ring
-        self.append = append & 3 if mode == 5 and not pair else 0
+        self.append = append & 1 if mode == 5 and not pair else 0
         # append & 4: batched candidate loads in the fused select
         self.sel_batch = bool(append & 4)
         # timing-only probes (wrong output; ncu phase costs): 16 = main loop without the append work,
@@ -3485,18 +3460,9 @@ class FloorPrefillTopK:
         self.skip_sel = bool(append & 32)
         # 64 = no UMMA on the stream subtiles (the accumulator stages still cycle)
         self.skip_mma = bool(append & 64)
-        # append & 128: the select's first 256-candidate window of every segment is loaded at once (pass 1: four
-        # segments, pass 2: two at a time), so a row waits on three L2 round trips instead of eight
-        self.sel_wide = bool(append & 128)
-        # append 2 = append 1 with doubled relu-sums from _k19_relu_sums2 (compared with doubled u_min, halved
-        # before they are written)
-        self.relu2 = self.append == 2
-        self.relu_fn = _k19_relu_sums2 if self.relu2 else _k19_relu_sums
         # pair: the epilogue takes two subtiles per step (four accumulator stages) for more ILP
         self.pair = pair
-        self.acc_stages = 4 if pair or (self.append and append & 8) else _K19_ACC_STAGES
-        # append & 8 (with ring staging): each subtile's TMEM load is issued before the previous subtile is staged
-        self.prefetch = bool(self.append and append & 8)
+        self.acc_stages = 4 if pair else _K19_ACC_STAGES
         # mode 5 + fuse_select: the CTA selects its rows' top 512 after the stream (no CandidateSelect launch)
         self.fuse_select = fuse_select and mode == 5
         self.query_group = query_group
@@ -3730,7 +3696,7 @@ class FloorPrefillTopK:
         keep = cutlass.Boolean(False)
         for pair in cutlass.range_constexpr(self.ring_pairs):
             base = cutlass.const_expr(pair * 2 * _HEADS)
-            packed = self.relu_fn(
+            packed = _k19_relu_sums(
                 register_scores[base], register_scores[base + 1],
                 register_scores[base + 2], register_scores[base + 3],
                 register_scores[base + 4], register_scores[base + 5],
@@ -3754,21 +3720,6 @@ class FloorPrefillTopK:
                 ring_u[pair * (self.epi_warps * self.ring) + slot] = packs[pair]
             ring_w[slot] = block
         return n + cutlass.Int32(cute.arch.popc(mask))
-
-    @cute.jit
-    def _ring_step(self, register_scores, subtile, tail_start, key_row, umins, frontiers, lower, ring_u, ring_w,
-                   slot0, fill, row_counts, segments, lane):
-        index = subtile * _MMA_M + key_row
-        if (subtile + 1) * _MMA_M <= tail_start:
-            fill = self._stage_rows(register_scores, umins, frontiers, index, lower, ring_u, ring_w, slot0, fill,
-                                    False)
-        else:
-            fill = self._stage_rows(register_scores, umins, frontiers, index, lower, ring_u, ring_w, slot0, fill,
-                                    True)
-        if fill > self.ring - 32:
-            self._flush_ring(ring_u, ring_w, slot0, fill, umins, frontiers, row_counts, segments, lower, lane)
-            fill = cutlass.Int32(0)
-        return fill
 
     @cute.jit
     def _flush_ring(self, ring_u, ring_w, slot0, n, umins, frontiers, row_counts, segments, lower, lane):
@@ -3795,8 +3746,6 @@ class FloorPrefillTopK:
                     )
                     row_segment = segments[r]
                     if keep:
-                        if cutlass.const_expr(self.relu2):
-                            ubits = _k19_mul_bits(ubits, "0f3F000000")
                         row_segment[position] = (cutlass.Int64(ubits) << cutlass.Int64(32)) | cutlass.Int64(blk)
                     row_counts[r] += cutlass.Int32(cute.arch.popc(mask))
         cute.arch.sync_warp()
@@ -3874,33 +3823,6 @@ class FloorPrefillTopK:
         return _k19_umin(floor16 << 16)
 
     @cute.jit
-    def _sel_count(self, hi, valid, base, hist, hbase):
-        score_bits = _k19_mul_bits(hi, _K19_SCALE_HEX)
-        if valid:
-            b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(511))
-            cute.arch.atomic_add(hist.iterator + hbase + _k19_pad(b), cutlass.Int32(1), sem="relaxed", scope="cta")
-
-    @cute.jit
-    def _sel_take(self, v, valid, base, bsel, whole, selected, row, outpos, ties, tbase, tpos, lower):
-        """Pass 2 for one candidate per lane (same ballots and writes as the inline loop)."""
-        score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
-        blk = cutlass.Int32(v & cutlass.Int64(0xFFFFFFFF))
-        b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(511))
-        take = valid and (b > bsel or (whole and b == bsel))
-        tie = valid and not whole and b == bsel
-        m = cutlass.Uint32(cute.arch.vote_ballot_sync(take))
-        if take:
-            selected[row, outpos + cutlass.Int32(cute.arch.popc(m & lower))] = blk
-        outpos += cutlass.Int32(cute.arch.popc(m))
-        mt = cutlass.Uint32(cute.arch.vote_ballot_sync(tie))
-        if tie:
-            ties[tbase + tpos + cutlass.Int32(cute.arch.popc(mt & lower))] = (
-                cutlass.Int64(score_bits) << cutlass.Int64(32)
-            ) | cutlass.Int64(cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(blk))
-        tpos += cutlass.Int32(cute.arch.popc(mt))
-        return outpos, tpos
-
-    @cute.jit
     def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane):
         """CandidateSelect's exact top-512 for one row (one warp), on this CTA's just-written (L2-resident)
         candidates; 512 score bins of 2^-9 relative width over one octave above F (top bin open)."""
@@ -3933,26 +3855,15 @@ class FloorPrefillTopK:
             redo = blocks
         else:
             base = _k19_mul_bits(umin, _K19_SCALE_HEX)
-            if cutlass.const_expr(self.sel_wide):
-                wide_hi = cute.make_rmem_tensor((_K19_SEGS * 8,), cutlass.Int32)
-                for s in cutlass.range_constexpr(_K19_SEGS):
-                    last = cutlass.max(seg_counts[s] - 1, cutlass.Int32(0))
-                    for u in cutlass.range_constexpr(8):
-                        wide_hi[s * 8 + u] = _k19_ld_hi(segs[s].iterator + cutlass.min(u * 32 + lane, last))
             for j in cutlass.range_constexpr(nbins // 32):
                 hist[hbase + _k19_pad(lane * (nbins // 32) + j)] = cutlass.Int32(0)
             cute.arch.sync_warp()
             batch_hi = cute.make_rmem_tensor((8,), cutlass.Int32)
             batch_v = cute.make_rmem_tensor((8,), cutlass.Int64)
-            first = cutlass.const_expr(step if self.sel_wide else 0)
-            if cutlass.const_expr(self.sel_wide):
-                for s in cutlass.range_constexpr(_K19_SEGS):
-                    for u in cutlass.range_constexpr(8):
-                        self._sel_count(wide_hi[s * 8 + u], u * 32 + lane < seg_counts[s], base, hist, hbase)
             for s in cutlass.range_constexpr(_K19_SEGS):
                 c = seg_counts[s]
                 view = segs[s]
-                for i0 in cutlass.range(first, c, step):
+                for i0 in cutlass.range(0, c, step):
                     if cutlass.const_expr(self.sel_batch):
                         for u in cutlass.range_constexpr(8):
                             batch_hi[u] = _k19_ld_hi(view.iterator + cutlass.min(i0 + u * 32 + lane, c - 1))
@@ -3975,24 +3886,10 @@ class FloorPrefillTopK:
             if count <= _K19_TIES or whole:
                 outpos = cutlass.Int32(0)
                 tpos = cutlass.Int32(0)
-                if cutlass.const_expr(self.sel_wide):
-                    wide_v = cute.make_rmem_tensor((16,), cutlass.Int64)
                 for s in cutlass.range_constexpr(_K19_SEGS):
                     c = seg_counts[s]
                     view = segs[s]
-                    if cutlass.const_expr(self.sel_wide):
-                        h = cutlass.const_expr(s % 2)
-                        if cutlass.const_expr(h == 0):
-                            for hh in cutlass.range_constexpr(2):
-                                last = cutlass.max(seg_counts[s + hh] - 1, cutlass.Int32(0))
-                                for u in cutlass.range_constexpr(8):
-                                    wide_v[hh * 8 + u] = _k19_ld_u64(
-                                        segs[s + hh].iterator + cutlass.min(u * 32 + lane, last)
-                                    )
-                        for u in cutlass.range_constexpr(8):
-                            outpos, tpos = self._sel_take(wide_v[h * 8 + u], u * 32 + lane < c, base, bsel, whole,
-                                                          selected, row, outpos, ties, tbase, tpos, lower)
-                    for i0 in cutlass.range(first, c, step):
+                    for i0 in cutlass.range(0, c, step):
                         if cutlass.const_expr(self.sel_batch):
                             for u in cutlass.range_constexpr(8):
                                 batch_v[u] = _k19_ld_u64(view.iterator + cutlass.min(i0 + u * 32 + lane, c - 1))
@@ -4323,10 +4220,6 @@ class FloorPrefillTopK:
                         self._append_rows(second_scores, umins, frontiers, row_counts, index + _MMA_M, lower,
                                           segments, True)
                     subtile += 2
-            if cutlass.const_expr(self.relu2):
-                for r in cutlass.range_constexpr(self.rows_per_wg):
-                    if umins[r] != cutlass.Int32(0x7FFFFFFF):
-                        umins[r] = _k19_mul_bits(umins[r], "0f40000000")
             if cutlass.const_expr(self.append > 0):
                 ring_entries = cutlass.const_expr(self.epi_warps * self.ring)
                 ring_u = cute.make_tensor(
@@ -4339,43 +4232,6 @@ class FloorPrefillTopK:
                 )
                 slot0 = warp_idx * self.ring
                 fill = cutlass.Int32(0)
-                if cutlass.const_expr(self.prefetch):
-                    # ping-pong: subtile t + 1's TMEM load is in flight while t is staged
-                    second_scores = cute.make_rmem_tensor(tCoord.shape, cutlass.Float32)
-                    if subtile < full_subtiles:
-                        acc_handle = acc_consumer.wait_and_advance()
-                        cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
-                        cute.arch.fence_view_async_tmem_load()
-                        acc_handle.release()
-                        while subtile + 2 < full_subtiles:
-                            acc_handle = acc_consumer.wait_and_advance()
-                            cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], second_scores)
-                            fill = self._ring_step(register_scores, subtile, tail_start, key_row, umins, frontiers,
-                                                   lower, ring_u, ring_w, slot0, fill, row_counts, segments, lane)
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_handle.release()
-                            acc_handle = acc_consumer.wait_and_advance()
-                            cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
-                            fill = self._ring_step(second_scores, subtile + 1, tail_start, key_row, umins,
-                                                   frontiers, lower, ring_u, ring_w, slot0, fill, row_counts,
-                                                   segments, lane)
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_handle.release()
-                            subtile += 2
-                        if subtile + 1 < full_subtiles:
-                            acc_handle = acc_consumer.wait_and_advance()
-                            cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], second_scores)
-                            fill = self._ring_step(register_scores, subtile, tail_start, key_row, umins, frontiers,
-                                                   lower, ring_u, ring_w, slot0, fill, row_counts, segments, lane)
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_handle.release()
-                            fill = self._ring_step(second_scores, subtile + 1, tail_start, key_row, umins,
-                                                   frontiers, lower, ring_u, ring_w, slot0, fill, row_counts,
-                                                   segments, lane)
-                        else:
-                            fill = self._ring_step(register_scores, subtile, tail_start, key_row, umins, frontiers,
-                                                   lower, ring_u, ring_w, slot0, fill, row_counts, segments, lane)
-                    subtile = full_subtiles
                 while subtile < full_subtiles:
                     acc_handle = acc_consumer.wait_and_advance()
                     cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
