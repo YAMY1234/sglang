@@ -167,6 +167,14 @@ def take_blocks(indices):
     return blocks[r0:r0 + n], _int32(qpos, 0)[r0:r0 + n], _int32(seqlen, 1)[r0:r0 + n]
 
 
+# GB300 / Rubin prefill: a forward's layers pass the same cached row ranges, so their lengths,
+# zero starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
+_ROW_RANGE_INPUTS: list = [None]
+
+_STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
+_BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
+
+
 def _parse_config(text: str):
     parts = [p.strip() for p in text.split(",")]
     if len(parts) != 5:
