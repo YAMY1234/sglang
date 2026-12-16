@@ -99,7 +99,8 @@ KEYS = {
                                     ("sglang.srt.layers.quantization.unquant", "_HC_FOLD", _fold)],
     "SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS": [(_HF, "LO", lambda v: _fold_rows(v)[0]), (_HF, "HI", lambda v: _fold_rows(v)[1])],
     "SGLANG_Q38_HC_FOLD_L49R": [(_HF, "_L49R", _b())],
-    "SGLANG_Q38_HC_FOLD_EPI_PRE": [(f"{_MR}.mid_rows_mm", "INJ_PRE", _b())],
+    "SGLANG_Q38_HC_FOLD_EPI_PRE": [(f"{_MR}.mid_rows_mm", "INJ_PRE", lambda v: int(("0" if v is None else v) or 0))],
+    "SGLANG_Q38_HC_FOLD_EPI_PACKV": [(f"{_MR}.mid_rows_mm", "INJ_PACKV", lambda v: int(("1" if v is None else v) or 0))],
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
