@@ -187,6 +187,11 @@ def _k14_tp_ok() -> bool:
     return get_parallel().tp_size == 1 or (_QSAD_K14_DEP and _qsa_attn_tp1())
 
 
+# QSAD2 Q6: the target verify's q/k norm-rope launch also writes the new K/V into the E4M3 pool on Rubin DEP ranks of
+# attention TP 1 (any row count: below MIN_ROWS the trtllm path rewrites the same slots). Read per call, a q38_ab key.
+_QSAD_KV_FOLD_DEP = os.environ.get("SGLANG_QSAD_KV_FOLD_DEP", "0") == "1"
+
+
 _L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
 _l57_check_done = []
 _l57_trts_logged = set()
@@ -1922,10 +1927,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         """(k_cache, v_cache, loc) when the q/k norm-rope launch should also write the new K/V into
         the E4M3 pool (GB300 TEP target verify); None keeps the normal write."""
         if not (
-            is_sm103_tep()
+            ((is_sm103_tep() and rows <= _QSA_POOL_E4M3_MAX_ROWS)
+             or (_QSAD_KV_FOLD_DEP and is_sm107() and _qsa_attn_tp1()))
             and forward_batch.forward_mode.is_target_verify()
             and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
-            and rows <= _QSA_POOL_E4M3_MAX_ROWS
         ):
             return None
         loc = forward_batch.out_cache_loc

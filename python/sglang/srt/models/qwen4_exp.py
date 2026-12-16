@@ -127,6 +127,15 @@ _Q38_QSA_EARLY_INDEXER = get_bool_env_var("Q38_QSA_EARLY_INDEXER", "False")
 _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
+
+
+def _qsad_kv_fold_dep() -> bool:
+    """QSAD2 Q6 gate (SGLANG_QSAD_KV_FOLD_DEP, read per call from the QSA backend module: a q38_ab key)."""
+    from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsab_mod
+
+    return qsab_mod._QSAD_KV_FOLD_DEP
+
+
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
 # L41: index_qk_proj rows appended to qkv_proj's weight (TRT layout [qkv | index]); graph decode
 # runs one GEMM and the indexer reads the index plane strided off the fused rows.
@@ -2864,8 +2873,8 @@ class Qwen4ExpAttentionDecoderLayer(
                     )
 
         kv_fold = None
-        if l38_pro is None and self.is_qsa and self.attn_output_gate and is_sm103_tep():
-            # GB300 TEP verify: the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
+        if l38_pro is None and self.is_qsa and self.attn_output_gate and (is_sm103_tep() or _qsad_kv_fold_dep()):
+            # GB300 TEP verify (and Rubin DEP, QSAD2 Q6): the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
             from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
 
             kv_fold = resolve_qsa_sparse_backend(get_attn_backend()).rope_kv_write_target(
