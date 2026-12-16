@@ -29,6 +29,7 @@ u-cache tracks no decode-time state (gdn_ucache_track_snapshots).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Callable, Optional
 
 import msgspec
@@ -132,8 +133,6 @@ def gdn_ucache_fold_cadence(max_num_draft_tokens: int) -> int:
     # fold on a cadence step for any acceptance (K - 1 steps of <= T accepted tokens after a fold
     # stay below flush_min); a larger K is still correct, only less aligned. os.environ: a
     # measurement key, not in envs.
-    import os
-
     k = int(os.environ.get("SGLANG_GDN_UCACHE_FOLD_CADENCE", "0") or 0)
     if k < 0:
         raise ValueError(f"SGLANG_GDN_UCACHE_FOLD_CADENCE={k}")
@@ -144,7 +143,11 @@ def set_gdn_ucache_fold_cadence(*, buffers: GdnUcacheBuffers, forward_iter: Opti
     """FCAD: this step's forced-fold flag (stream-ordered, before the verify that reads it)."""
     global _cad_logged
     if buffers.cad_k <= 0:
+        if _CAD_ARM > 0 and not _cad_logged:
+            _cad_logged = 2
+            logger.warning("SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM=%d without a boot cadence: no-op", _CAD_ARM)
         return
+    k = buffers.cad_k if _CAD_ARM < 0 else _CAD_ARM
     if torch.cuda.is_current_stream_capturing():
         # graph capture (decode graphs, or a metadata glue graph, which would freeze the flag):
         # leave the cell alone; gather and commit read the same cell, so any value is correct.
@@ -152,12 +155,15 @@ def set_gdn_ucache_fold_cadence(*, buffers: GdnUcacheBuffers, forward_iter: Opti
     if _cad_logged < 2:
         _cad_logged += 1
         (logger.info if forward_iter is not None else logger.warning)(
-            "GDN u-cache FCAD: fold cadence %d, forward_iter %s", buffers.cad_k, forward_iter
+            "GDN u-cache FCAD: fold cadence %d, forward_iter %s", k, forward_iter
         )
-    buffers.cad_flag[:1].fill_(int(forward_iter is not None and forward_iter % buffers.cad_k == 0))
+    buffers.cad_flag[:1].fill_(int(k > 0 and forward_iter is not None and forward_iter % k == 0))
 
 
 _cad_logged = 0
+# q38_ab arm toggle (SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM, read per step; -1 = the boot cadence, 0 = no forced
+# folds): the gather / commit kernels and the replay build stay the boot's (FCAD on), only the flag changes.
+_CAD_ARM = int(os.environ.get("SGLANG_GDN_UCACHE_FOLD_CADENCE_ARM") or -1)
 
 
 def gdn_ucache_flush_min(max_num_draft_tokens: int) -> int:
