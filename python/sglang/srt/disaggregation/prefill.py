@@ -1966,18 +1966,15 @@ class SchedulerDisaggregationPrefillMixin:
             return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, unified memory may
-        move the rows a held send pins, and a DCP relayout bounds each send by
-        the pack buffer, which only decode's transfer info tells."""
+        """Unified memory may move the rows a held send pins, and a DCP relayout
+        bounds each send by the pack buffer, which only decode's transfer info
+        tells."""
         kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        # Under PP each stage queues its own layers' held send when decode's
+        # transfer info reaches it; only the bookkeeping waits for PP0's
+        # cross-stage poll (finish_bootstrap_after_send).
         return (
-            # Under PP each stage queues its own layers' held send when decode's
-            # transfer info reaches it, as with PP1; only the bookkeeping waits
-            # for the cross-stage poll (finish_bootstrap_after_send), which PP0
-            # decides for every stage. Without it, the send waits for that
-            # lagged poll: seconds per request when PP iterations are slow.
-            (get_parallel().pp_size == 1 or envs.SGLANG_DISAGG_PP_EAGER_SEND.get())
-            and not get_memory().enable_unified_memory
+            not get_memory().enable_unified_memory
             and kv_manager._dcp_pack_max_tokens is None
         )
 
