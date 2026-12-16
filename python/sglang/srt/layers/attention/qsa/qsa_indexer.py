@@ -29,6 +29,8 @@ _L38_TRT_TOPK = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_DECODE_TOPK", "0") == "1
 # its token selection rides on the block indices (._draft_extend_tokens) for the trts verify (SGLANG_Q38_QSA_TRT_SPLITK_GQA).
 _L57_TRT_TOPK = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK", "0") == "1"
 _L57_TRT_TOPK_MAX_ROWS = int(_l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK_MAX_ROWS", "37") or 37)
+# SGLANG_Q38_QSAF_STAGE1=1: target verify scores and selects the sampled top-512 in one launch (qsaf_stage1.py).
+_QSAF_STAGE1 = _l38_os.environ.get("SGLANG_Q38_QSAF_STAGE1", "0") == "1"
 # SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE: select_decode_tokens returns that expansion instead of expanding again (draft_extend_glue).
 _L57_DEXT_GLUE = _l38_os.environ.get("SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE", "0") == "1"
 _l57_topk_logged = set()
@@ -1107,6 +1109,32 @@ class QSAIndexer(MultiPlatformOp):
         elif q.shape[0] // rows_per_group > 16:
             _log_grouped_cap_once(q.shape[0] // rows_per_group)
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
+        if (
+            _QSAF_STAGE1
+            and sampled_verify_topk
+            and use_fast_topk
+            and score_q4_requests is None
+            and not return_logits
+            and not grouped4_only
+            and rows_per_group == 4
+            and self.index_n_heads == 4
+        ):
+            from sglang.srt.layers.attention.qsa import qsaf_stage1, verify_score_k21
+
+            fused = qsaf_stage1.select(
+                q, compressed_cache, compressed_page_table, compressed_lengths, max_model_len, self.block_topk,
+                verify_score_k21.EPI,
+            )
+            if fused is not None:
+                if defer_expansion:
+                    return fused
+                return expand_qsa_block_indices(
+                    fused,
+                    query_positions,
+                    sequence_lengths,
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
         if score_q4_requests is not None and not is_batch_invariant_mode_enabled():
             if use_mk:
                 from sglang.kernels.ops.attention.q38_mk_score import score_mk as score_q4
