@@ -50,6 +50,7 @@ CTA a (row tile, stream) also writes rstd `[rows, C]` for the up projection.
 
 from __future__ import annotations
 
+import os
 import struct
 
 import cuda.bindings.driver as cuda
@@ -265,6 +266,22 @@ def _bulk_s2c(dst, src, size, mbar, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _bulk_g2s(dst, src, size, mbar, *, loc=None, ip=None):
+    """HC3 ss TMA: one bulk copy of `size` bytes from global `src` into this CTA's shared memory `dst`, completing
+    `size` bytes on this CTA's mbarrier `mbar`."""
+    _asm(
+        T.i32(),
+        [cutlass.Int32(dst), cutlass.Int64(src), cutlass.Int32(size), cutlass.Int32(mbar)],
+        "{ cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$1], [$2], $3, [$4]; "
+        "mov.u32 $0, 0; }",
+        "=r,r,l,r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
 def _lds_f32(saddr, *, loc=None, ip=None):
     """HCK push: `ld.shared.f32` (volatile: stays behind the mbarrier wait)."""
     return cutlass.Float32(
@@ -326,7 +343,13 @@ class HcDecodeTcFirstKernel:
     """
 
     def __init__(self, bn, ks, hc, rank, n_cols, k, with_inject, epi_cols=16, tm=128, ss=None, inject_logit=False,
-                 stamp=False, push=False, kmul=4):
+                 stamp=False, push=False, kmul=4, ss_lanes=1, ss_tma=False):
+        # HC3 push ss: lanes per (row, stream) forming its rstd (1 = the pull form's order; L > 1: one batch of loads
+        # per lane and a butterfly add, another fp32 order).
+        self.ss_lanes = ss_lanes
+        # HC3 ss TMA (L > 1 only): the TMA warp bulk-copies the CTA's ss rows into sP first thing after the grid-
+        # dependency wait (ahead of the activation tiles); the lanes read shared memory. Same values, same bits.
+        self.ss_tma = bool(ss_tma) and ss_lanes > 1
         # HCK3: MMA instructions (K = 16 each) per pipeline stage; 4 = the 64-wide k-tile, 8 = a 128-wide k-tile
         # (half the stages, the same MMAs in the same K order: bitwise the 64-wide form).
         self.kmul = kmul
@@ -337,8 +360,10 @@ class HcDecodeTcFirstKernel:
         # rank); CTA j waits on one mbarrier for all KS slices and sums them from its own shared memory
         # in K-rank order, the order the pull form uses: outputs bitwise the pull form's. Replaces the
         # cluster barrier + remote loads + exit barrier with one early cluster sync and one late one.
+        # HC3 (L49R): push with the deferred-rstd form: CTA j forms the rstd of its R rows x C streams from `ss`
+        # while the MMAs run, and scales each stream's slice sum by it in the pull form's order (bitwise the pull
+        # ss form at the same K split).
         self.push = bool(push)
-        assert not (self.push and ss is not None), "push: the plain form"
         self.inject_logit = inject_logit  # L49: write the injection as its logit z
         assert tm in (64, 128)
         self.tm = tm
@@ -394,7 +419,7 @@ class HcDecodeTcFirstKernel:
             # 16-byte rows (bulk copies; conflict-free 16-byte row stores) and a receive buffer as large.
             assert self.tm % self.ks == 0
             self.p_stride = self.bn + 4
-            p_bytes = 2 * self.tm * self.p_stride * 4 + 256
+            p_bytes = 2 * self.tm * self.p_stride * 4 + 256 + (1024 if self.ss is not None else 0)
         self.num_ab_stage = max(2, min(self.k_tiles, (smem_capacity - 2048 - p_bytes) // ab_bytes))
         self.n_pre = min(self.num_ab_stage, self.k_tiles)
         self.a_smem_layout_staged = utils.sm100.make_smem_layout_a(
@@ -510,6 +535,7 @@ class HcDecodeTcFirstKernel:
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             tmem_dealloc_mbar: cutlass.Int64
             recv_mbar: cutlass.Int64
+            ss_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
         smem = utils.SmemAllocator()
@@ -550,6 +576,16 @@ class HcDecodeTcFirstKernel:
                 _mbar_init_tx(rmb, 1, self.tm * self.p_stride * 4)
             # Phase 1 of the cluster barrier: every peer's receive mbarrier is initialized.
             cute.arch.cluster_arrive_relaxed()
+        ssmb = cutlass.Int32(0)
+        ss_nv = cutlass.Int32(0)
+        if cutlass.const_expr(self.ss_tma):
+            # The CTA's rows [mt tm + kr R, +R) of `ss` (R C units fp32 each, contiguous), clamped to m.
+            ssmb = cutlass.Int32(storage.ss_mbar.ptr.toint())
+            ss_nv = cutlass.min(m - (mt * self.tm + kr * (self.tm // self.ks)), self.tm // self.ks)
+            if ss_nv < 0:
+                ss_nv = cutlass.Int32(0)
+            if tidx == 0:
+                _mbar_init_tx(ssmb, 1, ss_nv * (self.hc * self.ss[0] * 4))
 
         sA = smem.allocate_tensor(
             element_type=self.io_dtype,
@@ -640,6 +676,12 @@ class HcDecodeTcFirstKernel:
                 if tidx == 32 * self.tma_warp_id:
                     _stamp(st + 2 * 16)
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.ss_tma):
+                assert (self.tm // self.ks) * self.hc * self.ss[0] * 4 <= self.tm * self.p_stride * 4
+                if (tidx == 32 * self.tma_warp_id) & (ss_nv > 0):
+                    _bulk_g2s(cutlass.Int32(sP.iterator.toint()),
+                              ss_base + cutlass.Int64(mt * self.tm + kr * (self.tm // self.ks)) * (self.hc * self.ss[0] * 4),
+                              ss_nv * (self.hc * self.ss[0] * 4), ssmb)
             if cutlass.const_expr(self.stamp):
                 if tidx == 32 * self.tma_warp_id:
                     _stamp(st + 3 * 16)
@@ -728,7 +770,66 @@ class HcDecodeTcFirstKernel:
             tTR_rAcc = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-            if cutlass.const_expr(self.ss is not None):
+            if cutlass.const_expr(self.ss is not None and self.push):
+                # HC3 push ss: this CTA reduces rows [kr R, (kr + 1) R) of the tile; thread p < R C forms
+                # rstd[row kr R + p // C, stream p % C] in the pull form's order and keeps it in shared memory.
+                cute.arch.griddepcontrol_wait()
+                units, _, eps, hidden_hex = self.ss
+                r_rows: cutlass.Constexpr = self.tm // self.ks
+                rr = tidx // self.hc
+                sidx = tidx - rr * self.hc
+                arow = mt * self.tm + kr * r_rows + rr
+                if cutlass.const_expr(self.ss_lanes == 1):
+                    rv = cutlass.Float32(0.0)
+                    if (arow < m) & (tidx < r_rows * self.hc):
+                        sb = ss_base + (cutlass.Int64(arow) * self.hc + cutlass.Int64(sidx)) * (units * 4)
+                        tot = cutlass.Float32(0.0)
+                        for t4 in cutlass.range_constexpr(units // 4):
+                            v4 = _ldg_v4f(sb + t4 * 16)
+                            tot = _add_rn(tot, _add_rn(_add_rn(v4[0], v4[1]), _add_rn(v4[2], v4[3])))
+                        rv = _rstd(tot, cutlass.Float32(eps), hidden_hex)
+                        if nt == 0:
+                            _stg_f32(rstd_base + (cutlass.Int64(arow) * self.hc + cutlass.Int64(sidx)) * 4, rv)
+                    if tidx < r_rows * self.hc:
+                        _sts_f32(r_base + tidx * 4, rv)
+                else:
+                    # L lanes a (row, stream): lane q sums units [q U/L, (q+1) U/L) in one batch of loads, then a
+                    # butterfly add (all 128 epilogue lanes shuffle; rows past m and spare lanes carry 0).
+                    s_nl: cutlass.Constexpr = self.ss_lanes
+                    s_per: cutlass.Constexpr = units // 4 // self.ss_lanes
+                    s_pair = tidx // s_nl
+                    s_q = tidx - s_pair * s_nl
+                    s_rr = s_pair // self.hc
+                    s_sidx = s_pair - s_rr * self.hc
+                    s_arow = mt * self.tm + kr * r_rows + s_rr
+                    s_tot = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.ss_tma):
+                        _mbar_wait0(ssmb)
+                    if (s_arow < m) & (s_pair < r_rows * self.hc):
+                        if cutlass.const_expr(self.ss_tma):
+                            s_sa = (cutlass.Int32(sP.iterator.toint()) + s_pair * (units * 4) + s_q * (s_per * 16))
+                            s_v4s = [_lds_v4f(s_sa + t4 * 16) for t4 in range(s_per)]
+                        else:
+                            s_sb = (ss_base + (cutlass.Int64(s_arow) * self.hc + cutlass.Int64(s_sidx)) * (units * 4)
+                                    + cutlass.Int64(s_q) * (s_per * 16))
+                            s_v4s = [_ldg_v4f(s_sb + t4 * 16) for t4 in range(s_per)]
+                        for t4 in cutlass.range_constexpr(s_per):
+                            s_tot = _add_rn(s_tot, _add_rn(_add_rn(s_v4s[t4][0], s_v4s[t4][1]),
+                                                           _add_rn(s_v4s[t4][2], s_v4s[t4][3])))
+                    for s_sh in cutlass.range_constexpr(s_nl.bit_length() - 1):
+                        s_tot = _add_rn(s_tot, _shfl_bfly_f32(s_tot, 1 << s_sh))
+                    s_rv = cutlass.Float32(0.0)
+                    if (s_arow < m) & (s_pair < r_rows * self.hc):
+                        s_rv = _rstd(s_tot, cutlass.Float32(eps), hidden_hex)
+                        if (nt == 0) & (s_q == 0):
+                            _stg_f32(rstd_base + (cutlass.Int64(s_arow) * self.hc + cutlass.Int64(s_sidx)) * 4, s_rv)
+                    if (s_pair < r_rows * self.hc) & (s_q == 0):
+                        _sts_f32(r_base + s_pair * 4, s_rv)
+                    if cutlass.const_expr(self.ss_tma):
+                        # Every lane's sP reads are done before any partial overwrites sP.
+                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id,
+                                          number_of_threads=32 * len(self.epilogue_warp_id))
+            if cutlass.const_expr(self.ss is not None and not self.push):
                 # Deferred rstd: this CTA's K slice lies in one stream; its epilogue threads
                 # form that stream's rstd of the tile's rows from the producer's partial sums
                 # of squares (read after the grid-dependency wait: the producer wrote them),
@@ -781,7 +882,7 @@ class HcDecodeTcFirstKernel:
             tmem.free(tmem_ptr)
 
         if cutlass.const_expr(self.push):
-            self._push_reduce(tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, cutlass.Int32(sP.iterator.toint()), st)
+            self._push_reduce(tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, cutlass.Int32(sP.iterator.toint()), st, r_base)
         else:
             # Release / acquire at cluster scope, every thread of every CTA: after it, each
             # CTA reads all `KS` partials of its column tile out of its peers' shared memory.
@@ -877,7 +978,7 @@ class HcDecodeTcFirstKernel:
                     _stamp(st + 12 * 16)
 
     @cute.jit
-    def _push_reduce(self, tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, pb, st):
+    def _push_reduce(self, tidx, kr, nt, mt, m, mLow, mInj, rmb, rcv, pb, st, r_base):
         R: cutlass.Constexpr = self.tm // self.ks
         row_b: cutlass.Constexpr = self.p_stride * 4
         chunk: cutlass.Constexpr = R * self.p_stride * 4
@@ -894,6 +995,9 @@ class HcDecodeTcFirstKernel:
         # Phase 2 arrive: every slice this CTA receives has landed. The wait at exit then also covers the
         # bulk copies that read this CTA's partial (each lands in a peer that arrived after it).
         cute.arch.cluster_arrive_relaxed()
+        if cutlass.const_expr(self.ss is not None):
+            # The epilogue threads' rstd stores are visible to every thread of the CTA.
+            cute.arch.barrier(barrier_id=3, number_of_threads=self.threads_per_cta)
         if cutlass.const_expr(self.stamp):
             if tidx == 0:
                 _stamp(st + 10 * 16)
@@ -910,8 +1014,21 @@ class HcDecodeTcFirstKernel:
                 off = rcv + rr * row_b + col * 4
                 vals = [_lds_f32(off + j * chunk) for j in range(self.ks)]
                 acc = vals[0]
-                for j in cutlass.range_constexpr(1, self.ks):
-                    acc = acc + vals[j]
+                if cutlass.const_expr(self.ss is None):
+                    for j in cutlass.range_constexpr(1, self.ks):
+                        acc = acc + vals[j]
+                else:
+                    # The pull ss form's order: a stream's slices in slice order, times its rstd, streams in order.
+                    qs: cutlass.Constexpr = self.ks // self.hc
+                    for s in cutlass.range_constexpr(self.hc):
+                        part = vals[s * qs]
+                        for j in cutlass.range_constexpr(1, qs):
+                            part = _add_rn(part, vals[s * qs + j])
+                        term = _mul_rn(part, _lds_f32(r_base + (rr * self.hc + s) * 4))
+                        if cutlass.const_expr(s == 0):
+                            acc = term
+                        else:
+                            acc = _add_rn(acc, term)
                 z = acc * inv_hc
                 sg = cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-z))
                 if n < self.rank:
@@ -1877,6 +1994,62 @@ def hc_first_ss(y, ss, first, rank, hc_count, eps, plan, compile_only=False, inj
     ptrs = (y.data_ptr(), first.data_ptr(), low, inject.data_ptr(), ss.data_ptr(), rstd.data_ptr())
     key = (int(ss.shape[2]), hidden, float(eps))
     fn = _launcher_ss(kind, bn, ks, hc_count, rank, k, tm, key, ptrs, inject_logit)
+    if not compile_only and rows > 0:
+        fn(rows, *ptrs)
+    return low, inject, rstd
+
+
+def ss_push_plan(rows: int) -> tuple:
+    """HC3 (L49R): `(bn, ks, kmul)` of the push plan the plain form serves at `rows` (HCK3 / HCF, 64-row M tiles):
+    `_TILE64` to 64 rows, `_TILE64X2` with 128-wide k-tiles at 65..128, MIDW_T64's 48x8 / 80x8 above."""
+    if rows <= TILE64_MAX_ROWS:
+        return (*_TILE64, 4)
+    if rows <= 128:
+        return (*_TILE64X2, 8)
+    return (48 if rows <= 192 else 80, 8, 4)
+
+
+def _launcher_ss_push(bn, ks, kmul, hc, rank, k, ss, ptrs, inject_logit=False, ss_lanes=1, ss_tma=False):
+    key = ("push", bn, ks, kmul, hc, rank, k, ss, inject_logit, ss_lanes, ss_tma)
+    fn = _COMPILED_SS.get(key)
+    if fn is None:
+        assert ss_lanes == 1 or (ss[0] // 4 % ss_lanes == 0 and 64 // ks * hc * ss_lanes <= 128), (ss, ks, ss_lanes)
+        kern = HcDecodeTcFirstKernel(bn, ks, hc, rank, rank + hc, k, True, tm=64, ss=ss, inject_logit=inject_logit,
+                                     push=True, kmul=kmul, ss_lanes=ss_lanes, ss_tma=ss_tma)
+        gmem = cute.AddressSpace.gmem
+        cptrs = [
+            make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
+            make_ptr(cutlass.BFloat16, ptrs[1], gmem, assumed_align=16),
+            from_dlpack(ptrs[2], assumed_align=16).mark_layout_dynamic(leading_dim=1),
+            make_ptr(cutlass.BFloat16, ptrs[3], gmem, assumed_align=2),
+            make_ptr(cutlass.Float32, ptrs[4], gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, ptrs[5], gmem, assumed_align=16),
+        ]
+        fn = cute.compile(kern, MAX_ROWS, *cptrs,
+                          stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                          options="--opt-level 2 --enable-tvm-ffi")
+        _COMPILED_SS[key] = fn
+    return fn
+
+
+SS_PUSH_LANES = int(os.environ.get("SGLANG_Q38_HC_SS_PUSH_LANES", "1"))
+SS_PUSH_TMA = os.environ.get("SGLANG_Q38_HC_SS_PUSH_TMA", "0") == "1"
+
+
+def hc_first_ss_push(y, ss, first, rank, hc_count, eps, inject_logit=False, compile_only=False, ss_lanes=None,
+                     ss_tma=None):
+    """`hc_first_ss` on the push plans (`ss_push_plan`): same contract and outputs; bitwise `hc_first_ss` where the
+    K split matches (`_TILE64`, to 64 rows)."""
+    rows, k = y.shape
+    bn, ks, kmul = ss_push_plan(rows)
+    hidden = k // hc_count
+    dev, dt = y.device, y.dtype
+    low = torch.empty((rows, rank), dtype=dt, device=dev)
+    inject = torch.empty((rows, hc_count), dtype=dt, device=dev)
+    rstd = torch.empty((-(-rows // 128) * 128, hc_count), dtype=torch.float32, device=dev)
+    ptrs = (y.data_ptr(), first.data_ptr(), low, inject.data_ptr(), ss.data_ptr(), rstd.data_ptr())
+    fn = _launcher_ss_push(bn, ks, kmul, hc_count, rank, k, (int(ss.shape[2]), hidden, float(eps)), ptrs, inject_logit,
+                           SS_PUSH_LANES if ss_lanes is None else ss_lanes, SS_PUSH_TMA if ss_tma is None else ss_tma)
     if not compile_only and rows > 0:
         fn(rows, *ptrs)
     return low, inject, rstd
