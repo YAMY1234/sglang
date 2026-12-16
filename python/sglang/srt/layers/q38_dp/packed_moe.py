@@ -23,7 +23,7 @@ OWNK = os.environ.get("SGLANG_Q38_DP_OWNER_TOPK", "0") == "1"
 MAX_ROWS = int(os.environ.get("SGLANG_Q38_DP_PACKED_GATHER_MAX_ROWS", "144"))
 SHARED_FIRST = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FIRST", "0") == "1"  # L41: fork the shared expert before router+pack (TRT order)
 _VAR = (True, True, False, False)  # fin variant: sh + hid/sgw (gate dot in kernel)
-_S = {"pack": None, "armed": None, "stash": None, "shared": None, "full": {}, "logged": set()}
+_S = {"pack": None, "pack_px": None, "armed": None, "stash": None, "shared": None, "full": {}, "logged": set()}
 
 
 def _once(tag, msg):
@@ -72,7 +72,10 @@ def _ready(group, mlp, rows):
         for spp in sorted({spp for spp, _ in rs.layouts if rs.hc_count % spp == 0} | {rs.hc_count}):
             rs._fn(spp, True, _VAR)
         _S["pack"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK)
-        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS}")
+        if _pg.PX and _S["pack"].pdl:
+            _S["pack_px"] = _pg.PackGather(trip, trip.hidden, mlp.num_experts, ownk=OWNK, pdl=True, px=True)
+        logger.warning(f"L47_PACK_BUILT ownk={OWNK} vpr={_S['pack'].vpr} max_rows={MAX_ROWS} "
+                       f"pdl={_S['pack'].pdl} px={_S['pack_px'] is not None}")
     if id(mlp) not in _S["full"] and cap:
         return None
     _full_shared(mlp, group)
@@ -101,7 +104,18 @@ def install():
                     gu, dn = _S["full"][id(mlp)]
                     _S["sh_pre"] = F.linear(mlp.shared_expert.act_fn(F.linear(input, gu)), dn)
                 _once(("sf", rows), f"L41_SHARED_FIRST_PACK_ENGAGED rows={rows}")
+            px = _S["pack_px"]
+            if px is not None:
+                from sglang.kernels.ops.gemm import mid_rows as _mr
+
+                _mr.LATE_OUT = None
             logits = mlp.gate(input)[0].contiguous()
+            if px is not None:
+                # PX only behind a late-release router that read `input` itself (no temporary the pack could
+                # be allocated over while the router still reads it).
+                ok = input.is_contiguous() and _mr.LATE_OUT == (logits.data_ptr(), tuple(logits.shape))
+                _once(("px", rows, ok), f"PX_PACK_ENGAGED rows={rows} px={ok}")
+                pack = px if ok else pack
             xq, xsf, lg = pack(input, logits, mlp.experts.w13_input_scale_quant.reshape(1))
             _S["stash"] = (input, xq, xsf, lg)
             _once(("eng", rows), f"L47_PACK_ENGAGED rows={rows} ownk={OWNK}")

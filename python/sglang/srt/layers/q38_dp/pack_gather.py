@@ -71,6 +71,25 @@ _raw_stream = torch._C._cuda_getCurrentRawStream
 #: F4 (DPOVH): launch the pack with programmatic dependent launch; it waits for its predecessor
 #: (the router GEMM) right after releasing its own dependents, before it reads anything.
 _PDL = os.environ.get("SGLANG_Q38_DP_PACK_PDL", "0") == "1"
+#: PX (MOED2): with PDL, only the logit / routing units wait; the code units load the rows, quantize and send them
+#: (and the launch re-arms its clear slot) while the router runs. Needs a router that releases its dependents after
+#: its own wait (`mid_rows.mid_gemm` under the same key), so the rows' producer has completed when this grid starts.
+PX = os.environ.get("SGLANG_Q38_DP_PACK_PX", "0") == "1"
+
+
+@dsl_user_op
+def _ld_x(addr: Int64, rlx: bool, *, loc=None, ip=None):
+    """16 bytes as four words; `rlx` (trace-time bool): a gpu-scope relaxed load (no stale L1 line before the
+    grid's wait), else `_mdf._ld_v4`'s weak load."""
+    out = _mdf._asm(
+        _mdf._struct(4),
+        [_mdf._i64(addr, loc, ip)],
+        ("ld.relaxed.gpu.global.v4.b32" if rlx else "ld.global.v4.b32") + " {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+    return _mdf._unpack(out, 4, loc, ip)
 
 
 @dsl_user_op
@@ -241,6 +260,7 @@ def _pack_kernel(
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    PX: cutlass.Constexpr[bool] = False,
 ):
     """One CTA a row: warps [0, s0 / 32) code units (thread u < H / 32), then scale receivers,
     then logit units (E / 8 lanes), or with `OWNK` one routing warp (its lanes 0..2 the routing
@@ -252,7 +272,7 @@ def _pack_kernel(
     # The routing front behind it may be scheduled now; its own wait holds it until this grid has
     # completed. Without PDL this grid is no PDL launch: everything before it has completed.
     cute.arch.griddepcontrol_launch_dependents()
-    if const_expr(PDL):
+    if const_expr(PDL and not PX):
         # Every CTA of this grid is resident (the release above counts them all); nothing is read
         # before the predecessor has completed.
         cute.arch.griddepcontrol_wait()
@@ -291,10 +311,10 @@ def _pack_kernel(
     s16 = Int32(0)
     if u < Int32(cv):
         src = x_ptr + (Int64(row) * Int64(a_stride) + Int64(u) * Int64(32)) * Int64(2)
-        a0, a1, a2, a3 = _mdf._ld_v4(src)
-        a4, a5, a6, a7 = _mdf._ld_v4(src + Int64(16))
-        e0, e1, e2, e3 = _mdf._ld_v4(src + Int64(32))
-        e4, e5, e6, e7 = _mdf._ld_v4(src + Int64(48))
+        a0, a1, a2, a3 = _ld_x(src, PX)
+        a4, a5, a6, a7 = _ld_x(src + Int64(16), PX)
+        e0, e1, e2, e3 = _ld_x(src + Int64(32), PX)
+        e4, e5, e6, e7 = _ld_x(src + Int64(48), PX)
         # The route front quantizes the gathered rows, whose -0.0 lanes travel as +0.0.
         lo0, hi0, sf0 = _mdf._nvfp4_block(
             _clean(a0),
@@ -324,6 +344,10 @@ def _pack_kernel(
         c3 = _clean(hi1)
         s16 = sf0 | (sf1 << Int32(8))
     elif (u >= Int32(l0)) & (u < Int32(l0 + (32 if OWNK else lv))):
+        if const_expr(PX):
+            # PX: the router's logits (the predecessor's output) only after the grid-dependency wait; these
+            # threads are the grid's waiters, so it completes only after the router has.
+            cute.arch.griddepcontrol_wait()
         if const_expr(OWNK):
             # The whole warp routes the owner's row over its sanitized logits (16 a lane).
             src = lg_ptr + (Int64(row) * Int64(EXPERTS) + Int64(lane_id) * Int64(16)) * Int64(2)
@@ -504,6 +528,7 @@ def _pack_launch(
     OWNK: cutlass.Constexpr[bool],
     PACKED: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool] = False,
+    PX: cutlass.Constexpr[bool] = False,
 ) -> None:
     _pack_kernel(
         x_ptr,
@@ -525,6 +550,7 @@ def _pack_launch(
         OWNK,
         PACKED,
         PDL,
+        PX,
     ).launch(grid=(rows, 1, 1), block=(threads(HIDDEN, EXPERTS, OWNK), 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -551,7 +577,7 @@ class PackGather:
     build; outside graph capture."""
 
     def __init__(self, trip, hidden: int, experts: int, ownk: bool = False, packed: bool = True,
-                 pdl: bool = _PDL) -> None:
+                 pdl: bool = _PDL, px: bool = False) -> None:
         assert trip.steps is not None, "the packed gather serves the host-index workspace"
         assert hidden % 256 == 0 and experts % 8 == 0, (hidden, experts)
         assert not ownk or experts == 512, "the owner's top-k is the route front's (512 experts)"
@@ -560,7 +586,10 @@ class PackGather:
         self.vpr = vectors_a_row(hidden, experts, ownk)
         dev = trip.buffer.device.index
         self.pdl = bool(pdl)
-        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed) + ((True,) if self.pdl else ())
+        self.px = bool(px)
+        assert not self.px or self.pdl, "PX is a PDL launch"
+        key = (trip.rank, trip.world, dev, hidden, experts, self.ownk, self.packed) + ((True,) if self.pdl else ()) + (
+            ("px",) if self.px else ())
         fn = _COMPILED.get(key)
         if fn is None:
             cutlass.cuda.initialize_cuda_context(dev)
@@ -601,6 +630,7 @@ class PackGather:
                 self.ownk,
                 self.packed,
                 self.pdl,
+                self.px,
                 options="--enable-tvm-ffi",
             )
             _COMPILED[key] = fn

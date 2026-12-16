@@ -36,6 +36,11 @@ _MID_ROUTER_NS = tuple(int(v) for v in os.environ.get("SGLANG_Q38_MID_ROWS_ROUTE
 # SGLANG_Q38_MID_ROWS_ROUTER_RT=R (ROUTER1): the MoE router (N 512) at R+1..256 rows on 32-row tiles (`mid_mm_rt`,
 # Plan(8,4,5,0): cuBLAS's 8 x 320 K cut), so a CTA's split-K partial stays 16 KB at any M. 0: off.
 _MID_ROUTER_RT = int(os.environ.get("SGLANG_Q38_MID_ROWS_ROUTER_RT", "0"))
+# SGLANG_Q38_DP_PACK_PX=1 (MOED2): the MoE router (N 512, K 2560) releases its dependents after its grid-dependency
+# wait, so the packed gather behind it may quantize and send its rows before its own wait (q38_dp/pack_gather.py).
+PX = os.environ.get("SGLANG_Q38_DP_PACK_PX", "0") == "1"
+#: (data_ptr, shape) of the last late-release router output; the pack takes the PX form only for that tensor.
+LATE_OUT = None
 
 
 def mid_plan(m: int, n: int, k: int):
@@ -60,6 +65,12 @@ def mid_plan(m: int, n: int, k: int):
 
 
 def mid_gemm(x: torch.Tensor, w: torch.Tensor, mp_plan) -> torch.Tensor:
+    global LATE_OUT
+    late = PX and w.shape[0] == 512 and w.shape[1] == 2560
     if len(mp_plan) == 3:
-        return mid_mm_rt(x, w, mp_plan[1], mtile=mp_plan[0], pdl=True)
-    return mid_mm_raw(x, w, mp_plan[1], mpad=mp_plan[0], pdl=True)
+        out = mid_mm_rt(x, w, mp_plan[1], mtile=mp_plan[0], pdl=True, late=late)
+    else:
+        out = mid_mm_raw(x, w, mp_plan[1], mpad=mp_plan[0], pdl=True, late=late)
+    if late:
+        LATE_OUT = (out.data_ptr(), tuple(out.shape))
+    return out

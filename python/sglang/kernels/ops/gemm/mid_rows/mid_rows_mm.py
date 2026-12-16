@@ -404,6 +404,27 @@ def _bf16_half(w, hi: bool, *, loc=None, ip=None):
     )
 
 
+#: PX late release: named barrier of the TMA warp's arrive and the other nine warps' sync (ids 1, 2 are taken).
+_LATE_BAR = 3
+
+
+@dsl_user_op
+def _fence_release_dependents(*, loc=None, ip=None):
+    """A gpu-scope release fence, then `griddepcontrol.launch_dependents` (the fenced trigger)."""
+    _asm(T.i32(), [], "{ fence.acq_rel.gpu; griddepcontrol.launch_dependents; mov.u32 $0, 0; }", "=r,~{memory}",
+         loc, ip, True)
+
+
+@dsl_user_op
+def _bar_arrive_late(nthreads: int, *, loc=None, ip=None):
+    _asm(T.i32(), [], f"{{ bar.arrive {_LATE_BAR}, {nthreads}; mov.u32 $0, 0; }}", "=r,~{memory}", loc, ip, True)
+
+
+@dsl_user_op
+def _bar_sync_late(nthreads: int, *, loc=None, ip=None):
+    _asm(T.i32(), [], f"{{ bar.sync {_LATE_BAR}, {nthreads}; mov.u32 $0, 0; }}", "=r,~{memory}", loc, ip, True)
+
+
 @dsl_user_op
 def _mapa(addr, rank, *, loc=None, ip=None):
     """This CTA's shared-memory address `addr` in cluster CTA `rank`'s window."""
@@ -724,10 +745,15 @@ class _MidMm:
     the weight-scale mode (0 none / 1 one fp32 / 2 one a weight row). Runtime: the row count
     (<= mpad) and the pointers."""
 
-    def __init__(self, *, n, k, plan: Plan, mpad, fp8, w_mode, pdl, inj=0, conv=None, inj_logit=False, rtile=False):
+    def __init__(self, *, n, k, plan: Plan, mpad, fp8, w_mode, pdl, inj=0, conv=None, inj_logit=False, rtile=False,
+                 late=False):
         # ROUTER1 row tiles (`mid_mm_rt`): grid z walks `mpad`-row tiles of the activation, so a CTA's
         # split-K partial stays BM x mpad whatever M is; plain GEMM only.
         self.rtile = bool(rtile)
+        # PX (MOED2): dependents are released after the grid-dependency wait (fenced trigger in every warp), so a
+        # dependent may read what this kernel's predecessors wrote before its own wait. Plain bf16 GEMM only.
+        self.late = bool(late)
+        assert not self.late or (pdl and not fp8 and not inj and conv is None), "late release: plain bf16 PDL GEMM"
         assert not (self.rtile and (inj or conv is not None)), "row tiles: the plain GEMM only"
         self.inj_logit = bool(inj_logit)  # L49: the injection operand is a logit z, g = 2 * sigmoid(z)
         # `inj`: the stream count C of the folded injection (`mid_mm_inject`); 0: the plain GEMM.
@@ -956,7 +982,7 @@ class _MidMm:
         xrow_base: cutlass.Int64,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if const_expr(self.pdl):
+        if const_expr(self.pdl and not self.late):
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -1130,6 +1156,11 @@ class _MidMm:
                     cute.prefetch(tma_atom_a, tAgA_slice[(None, k0 + kk)])
             if const_expr(self.pdl):
                 cute.arch.griddepcontrol_wait()
+            if const_expr(self.late):
+                # PX: the predecessors are complete; release the dependents now (fenced), then let the
+                # other warps release theirs (they cannot run ahead of this wait).
+                _fence_release_dependents()
+                _bar_arrive_late(self.threads)
             for kk in cutlass.range_constexpr(self.n_pre):
                 handle = pre[kk]
                 cute.copy(
@@ -1161,6 +1192,9 @@ class _MidMm:
                 cute.arch.cluster_wait()
         if warp_idx == self.mma_warp_id:
             tmem.wait_for_alloc()
+            if const_expr(self.late):
+                _bar_sync_late(self.threads)
+                _fence_release_dependents()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             tCtAcc = tCtAcc_base[(None, None, None, 0)]
@@ -1215,6 +1249,9 @@ class _MidMm:
                 if tidx < m:
                     _sts_f32(sx_s + tidx * 4, _ldg_f32(sx_base + cutlass.Int64(tidx) * 4))
             tmem.wait_for_alloc()
+            if const_expr(self.late):
+                _bar_sync_late(self.threads)
+                _fence_release_dependents()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
@@ -1647,8 +1684,9 @@ def _compiled_quant(k: int, pdl: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool = False):
-    kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl, rtile=rtile)
+def _compiled_mm(n: int, k: int, plan: Plan, mpad: int, fp8: bool, w_mode: int, pdl: bool, rtile: bool = False,
+                 late: bool = False):
+    kern = _MidMm(n=n, k=k, plan=plan, mpad=mpad, fp8=fp8, w_mode=w_mode, pdl=pdl, rtile=rtile, late=late)
     assert kern.smem_bytes() <= _SMEM_CAP, (plan, kern.smem_bytes())
     dev = "cuda"
     dt = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
@@ -1778,6 +1816,7 @@ def mid_mm_raw(
     sw: torch.Tensor | None = None,
     pdl: bool = True,
     mpad: int | None = None,
+    late: bool = False,
 ) -> torch.Tensor:
     """The GEMM alone: `x [M, K]` (e4m3 with `sx [M]`, or bf16) contiguous, `w [N, K]` of the
     same dtype contiguous, `sw` None / fp32 [1] / fp32 [N]. Returns a fresh bf16 `[M, N]`.
@@ -1794,7 +1833,8 @@ def mid_mm_raw(
     assert m <= mpad <= MAX_ROWS and mpad % 16 == 0, (m, mpad)
     w_mode = 0 if sw is None else (1 if sw.numel() == 1 else 2)
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    fn = _compiled_mm(n, k, plan, mpad, fp8, w_mode, bool(pdl and _env_pdl()))
+    pdl = bool(pdl and _env_pdl())
+    fn = _compiled_mm(n, k, plan, mpad, fp8, w_mode, pdl, False, bool(late and pdl))
     dummy = out.data_ptr()
     fn(
         m,
@@ -1813,7 +1853,8 @@ def mid_mm_raw(
     return out
 
 
-def mid_mm_rt(x: torch.Tensor, w: torch.Tensor, plan: Plan, mtile: int = 64, pdl: bool = True) -> torch.Tensor:
+def mid_mm_rt(x: torch.Tensor, w: torch.Tensor, plan: Plan, mtile: int = 64, pdl: bool = True,
+              late: bool = False) -> torch.Tensor:
     """ROUTER1: `mid_mm_raw` (bf16) over `mtile`-row tiles of `x` in one launch (grid z = row tiles).
     Each tile is the untiled kernel on its rows (a row's output depends on that row alone), so the
     bits equal `mid_mm_raw(x, w, plan)`; the split-K partial a CTA pushes stays BM x `mtile` fp32
@@ -1823,7 +1864,8 @@ def mid_mm_rt(x: torch.Tensor, w: torch.Tensor, plan: Plan, mtile: int = 64, pdl
     assert x.dtype == w.dtype == torch.bfloat16 and w.shape[1] == k and x.is_contiguous() and w.is_contiguous()
     assert m >= 1 and n % 16 == 0 and mtile in (32, 64, 128)
     out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    fn = _compiled_mm(n, k, plan, mtile, False, 0, bool(pdl and _env_pdl()), True)
+    pdl = bool(pdl and _env_pdl())
+    fn = _compiled_mm(n, k, plan, mtile, False, 0, pdl, True, bool(late and pdl))
     dummy = out.data_ptr()
     fn(m, x.data_ptr(), w.data_ptr(), out, dummy, dummy, dummy, dummy, dummy, dummy, dummy, *_NO_CONV)
     return out
