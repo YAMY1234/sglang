@@ -326,7 +326,10 @@ class HcDecodeTcFirstKernel:
     """
 
     def __init__(self, bn, ks, hc, rank, n_cols, k, with_inject, epi_cols=16, tm=128, ss=None, inject_logit=False,
-                 stamp=False, push=False):
+                 stamp=False, push=False, kmul=4):
+        # HCK3: MMA instructions (K = 16 each) per pipeline stage; 4 = the 64-wide k-tile, 8 = a 128-wide k-tile
+        # (half the stages, the same MMAs in the same K order: bitwise the 64-wide form).
+        self.kmul = kmul
         # HCK: per-phase %globaltimer / %clock64 stamps, 16 slots x 16 B a CTA at the `ss` pointer (plain form).
         self.stamp = bool(stamp)
         # HCK push (SGLANG_Q38_HC_TC_PUSH): the K-slice reduce as a push. Each CTA bulk-copies rows
@@ -370,7 +373,7 @@ class HcDecodeTcFirstKernel:
             self.io_dtype, a_major, b_major, self.acc_dtype, self.cta_group, self.mma_tiler[:2]
         )
         inst_k = cute.size(tiled_mma.shape_mnk, mode=[2])
-        self.mma_tiler = (self.mma_tiler[0], self.mma_tiler[1], inst_k * 4)
+        self.mma_tiler = (self.mma_tiler[0], self.mma_tiler[1], inst_k * self.kmul)
         self.cta_tile_shape_mnk = self.mma_tiler
         self.cluster_layout_vmnk = cute.tiled_divide(
             cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
@@ -383,6 +386,7 @@ class HcDecodeTcFirstKernel:
         )
         smem_capacity = utils.get_smem_capacity_in_bytes()
         self.k_tiles = self.k // self.mma_tiler[2] // self.ks
+        assert self.k_tiles * self.mma_tiler[2] * self.ks == self.k
         # The fp32 partial, one padded row per accumulator row (conflict-free row stores).
         self.p_stride = self.bn + 1
         p_bytes = self.tm * self.p_stride * 4 + (1024 if self.ss is not None else 0)

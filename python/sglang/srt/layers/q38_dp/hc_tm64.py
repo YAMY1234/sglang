@@ -58,18 +58,26 @@ _MIDW_TILE = (48, 8)
 MIDW_T64 = os.environ.get("SGLANG_Q38_HC_MIDW_T64", "0") == "1"
 
 
+# HCK3 (SGLANG_Q38_HC_K3=1, default off; acts where TM64 / TM64X2 run, 5..128 rows): TC first as the push form of
+# the same plan (5..64: 48x16 tm64; 65..128: 48x8 tm64 with 128-wide k-tiles, 8 MMAs a stage) and, at 65..128 rows, the
+# up/mean as the 128-row `wide` kernel (80 CTAs a tile instead of 160). Same K split, MMA K order, sum order and
+# epilogue statements: bitwise the default (hck/README.md §HCK3: -0.6..-0.8 us/site at 48..128 rows).
+K3 = os.environ.get("SGLANG_Q38_HC_K3", "0") == "1"
+K3_X2_KMUL = int(os.environ.get("SGLANG_Q38_HC_K3_X2_KMUL", "8"))
+
+
 def takes_midw(rows: int) -> bool:
     return MIDW and MIDW_LO <= rows <= MIDW_HI
 
 
-def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, tm=64, push=None):
+def _launcher(hc, rank, n_cols, k, inject_logit, ptrs, tile=None, stamp=False, tm=64, push=None, kmul=4):
     bn, ks = tile or _tc._TILE64
     push = PUSH if push is None else push
-    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm)
+    key = (bn, ks, hc, rank, n_cols, k, inject_logit, stamp, push, tm, kmul)
     fn = _COMPILED.get(key)
     if fn is None:
         kern = _tc.HcDecodeTcFirstKernel(bn, ks, hc, rank, n_cols, k, True, tm=tm, inject_logit=inject_logit,
-                                         stamp=stamp, push=push)
+                                         stamp=stamp, push=push, kmul=kmul)
         gmem = cute.AddressSpace.gmem
         cptrs = [
             make_ptr(cutlass.BFloat16, ptrs[0], gmem, assumed_align=16),
@@ -94,8 +102,18 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
     first = w_cat.t()
     ptrs = (normed.data_ptr(), first.data_ptr(), low, inject.data_ptr())
     tile = _tc._TILE64X2 if x2 else None
-    if x2 and X2_BN32_MIN_ROWS and rows >= X2_BN32_MIN_ROWS:
+    if x2 and X2_BN32_MIN_ROWS and rows >= X2_BN32_MIN_ROWS and not K3:
         tile = (32, _tc._TILE64X2[1])
+    if K3 and stamp is None:
+        kmul = K3_X2_KMUL if x2 else 4
+        _launcher(hc_count, rank, rank + hc_count, k, inject_logit, ptrs, tile, push=True, kmul=kmul)(
+            rows, *ptrs, ptrs[1], ptrs[1])
+        if rows not in _logged:
+            _logged.add(rows)
+            __import__("logging").getLogger("sglang._l42ext.l42_hc.tm64").warning(
+                f"HCK3_HC_ENGAGED rows={rows} tc={(tile or _tc._TILE64)[0]}x{(tile or _tc._TILE64)[1]}t64p"
+                f"k{16 * kmul} up={'bh32w_t128' if x2 else 'bh32_t64'}")
+        return low, inject
     if stamp is not None:  # HCK: stamp buffer on the (unused in the plain form) `ss` pointer
         sp = stamp.data_ptr()
         _launcher(hc_count, rank, rank + hc_count, k, inject_logit, (*ptrs, sp), tile, True)(rows, *ptrs, sp, ptrs[1])
@@ -113,7 +131,9 @@ def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, x2=False, stamp=N
 
 def up_gate_mean(low, w_up, normed, hc_count, block_h, release_early=False, stamp=None):
     """sglang.srt.layers.q38_dp.hc_up_gate_mean's contract on the 64-row tile (mixed is a [:rows] view of whole 64-row tiles)."""
-    if UP_BH16_MIN_ROWS and low.shape[0] >= UP_BH16_MIN_ROWS:
+    if K3 and stamp is None and low.shape[0] > HI:  # HCK3: TM64X2 rows on the 128-row `wide` kernel (80 CTAs a tile)
+        return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, 32, wide=True, release_early=release_early, tm=128)
+    if UP_BH16_MIN_ROWS and low.shape[0] >= UP_BH16_MIN_ROWS and not K3:
         block_h = 16
     kw = {} if stamp is None else {"stamp": stamp}  # HCK bench only (the stamped up/mean kernel lives in hck/files)
     return _ug.hc_up_gate_mean(low, w_up.t(), normed, hc_count, block_h, release_early=release_early, tm=64, **kw)
