@@ -33,11 +33,12 @@ _NSLOT = 64  # prew: one ctrl / flag slot per MoE layer (48 layers)
 _TENSORS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 
 FLAGS = os.environ.get("SGLANG_Q38_D3_COMBINE_FLAGS", "0") == "1"
+JIT = int(_OPTS.get("jit", 0))  # tests: FC2 jobs sleep up to JIT ns before their stores (q38_tcg_moe `jit`)
 
 _layers: dict = {}  # w13 data_ptr -> layer (placed at load)
 _ok: dict = {}
 _slots: dict = {}
-_runners: dict = {}  # FLAGS -> runner
+_runners: dict = {}  # (FLAGS, JIT) -> runner
 _combine = None  # (g2, (fl2, sync)) of the last flag launch, until an rs_inject launch takes it
 
 
@@ -107,17 +108,18 @@ def _check(kw, nl) -> Optional[str]:
 
 
 def _get_runner(kw, nl, dev):
-    r = _runners.get(FLAGS)
+    r = _runners.get((FLAGS, JIT))
     if r is None:
         from sglang.kernels.ops.moe import q38_tcg_moe as tk
         from sglang.srt.layers.moe.moe_runner.q38_d3_moe import _die_table
 
         prew = _OPTS.get("prew", "0") == "1"
         layer = _layers[kw["gemm1_weights"].data_ptr()]
-        r = _runners[FLAGS] = tk.TcgRunner(
+        r = _runners[FLAGS, JIT] = tk.TcgRunner(
             dev, _die_table(dev), kw["output1_scale_gate_scalar"], kw["output2_scale_scalar"],
             layer.w2_input_scale_quant.reshape(1), grp=_OPTS.get("grp", "0") == "1",
-            split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl, flags=FLAGS)
+            split=int(_OPTS.get("split", 0)), prew=prew, nslot=_NSLOT if prew else 1, n_exp=nl, flags=FLAGS,
+            jit=JIT)
         logger.info("D3 DEP: runner %s rows %d-%d (SGLANG_Q38_D3_DEP)", r.info(), MIN_ROWS, MAX_ROWS)
     if r.k.ne != nl:
         raise RuntimeError(f"D3 DEP: runner built for {r.k.ne} local experts, layer has {nl}")
@@ -155,7 +157,7 @@ def ready(kw, rows: int, nl: int, max_tiles: int) -> bool:
         _ok[key] = reason is None
     if not _ok[key]:
         return False
-    r = _runners.get(FLAGS)
+    r = _runners.get((FLAGS, JIT))
     if capturing and (r is None or r.compiled is None or key not in r.tmaps):
         _log_once("D3 DEP not taken: runner / layer descriptors not built before graph capture")
         return False
