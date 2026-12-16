@@ -300,10 +300,11 @@ def _bit_below(x: cutlass.Int32, b: cutlass.Int32, *, loc=None, ip=None):
 class TopK512RS:
     """Kernel object; `stamps` adds %globaltimer phase stamps (slots 0-9) and diagnostics (10-15) per row."""
 
-    def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True):
+    def __init__(self, stamps: bool = False, pdl: bool = True, v2: bool = True, v3: bool = False):
         self.stamps = stamps
         self.pdl = pdl
-        self.v2 = v2  # TK2: immediate-offset predicated loads, one-asm ballot+store, no tie prefix without ties
+        self.v3 = v3  # TK3: the first 32 chunks (ids < 32768) stay in registers from the max pass to the ballot pass
+        self.v2 = v2 or v3  # TK2: immediate-offset predicated loads, one-asm ballot+store, no tie prefix without ties
 
     @cute.jit
     def __call__(self, logits: cute.Tensor, lengths: cute.Tensor, out: cute.Tensor, stamps: cute.Tensor,
@@ -376,7 +377,19 @@ class TopK512RS:
             nb = (n + 32767) // 32768
             # ---- A: thread max over registers
             m = cutlass.Float32(float("-inf"))
-            if cutlass.const_expr(self.v2):
+            vals0 = []
+            if cutlass.const_expr(self.v3):
+                rb0 = base + cutlass.Int64(t * 4)
+                jn0 = (n - t + 1023) >> 10
+                vals0 = [_ldj(rb0, jn0, j) for j in range(32)]
+                for j in cutlass.range_constexpr(32):
+                    m = _fmaxn(m, vals0[j])
+                if nb == 2:
+                    rb1 = base + cutlass.Int64((32768 + t) * 4)
+                    jn1 = (n - 32768 - t + 1023) >> 10
+                    for j in cutlass.range_constexpr(32):
+                        m = _fmaxn(m, _ldj(rb1, jn1, j))
+            elif cutlass.const_expr(self.v2):
                 for b in cutlass.range(nb, unroll=1):
                     rb = base + cutlass.Int64((b * 32768 + t) * 4)
                     jn = (n - b * 32768 - t + 1023) >> 10
@@ -418,7 +431,18 @@ class TopK512RS:
             C = cutlass.Int32(0)
             if generic == 0:
                 # ---- D: candidate bitmap, one ballot per 32 ids
-                if cutlass.const_expr(self.v2):
+                if cutlass.const_expr(self.v3):
+                    l0 = cutlass.Int32(lane == 0)
+                    aw0 = cutlass.Int32(aC + cutlass.Int64(warp * 4))
+                    for j in cutlass.range_constexpr(32):
+                        _dball(vals0[j], F, aw0, l0, j)
+                    if nb == 2:
+                        rb1 = base + cutlass.Int64((32768 + t) * 4)
+                        jn1 = (n - 32768 - t + 1023) >> 10
+                        aw1 = cutlass.Int32(aC + cutlass.Int64((1024 + warp) * 4))
+                        for j in cutlass.range_constexpr(32):
+                            _dball(_ldj(rb1, jn1, j), F, aw1, l0, j)
+                elif cutlass.const_expr(self.v2):
                     l0 = cutlass.Int32(lane == 0)
                     for b in cutlass.range(nb, unroll=1):
                         rb = base + cutlass.Int64((b * 32768 + t) * 4)
@@ -675,7 +699,7 @@ def _meta(tensor, leading_dim: int):
     return from_dlpack(tensor, assumed_align=4).mark_layout_dynamic(leading_dim=leading_dim)
 
 
-def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True):
+def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True, v3: bool = True):
     """out[r, :] <- fast_topk(logits[r, :lengths[r]], 512) for decode rows (row start 0). logits fp32 [rows, width]
     with unit column stride and width <= 65536; lengths int32 [rows]; out int32 [rows, 512]."""
     import torch
@@ -686,10 +710,10 @@ def topk512(logits, lengths, out, stamps=None, pdl: bool = True, v2: bool = True
     st = stamps is not None
     if stamps is None:
         stamps = _dummy_stamps(logits.device)
-    key = (logits.device.index, st, pdl, v2)
+    key = (logits.device.index, st, pdl, v2, v3)
     fn = _COMPILED.get(key)
     if fn is None:
-        op = TopK512RS(stamps=st, pdl=pdl, v2=v2)
+        op = TopK512RS(stamps=st, pdl=pdl, v2=v2, v3=v3)
         fn = cute.compile(op, _meta(logits, 1), _meta(lengths, 0), _meta(out, 1), _meta(stamps, 1), 1, 1,
                           cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                           options="--enable-tvm-ffi --opt-level 3")
