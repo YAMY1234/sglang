@@ -800,6 +800,10 @@ class _PrefillAdmission:
     replay_len: int
 
 
+# PHOR5: set by phor.PhorP (cache-less P): truncated prefill cuts land on this grid.
+_PHOR_CHUNK_GRID = 0
+
+
 def mamba_prefill_chunk_grid() -> int:
     """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
 
@@ -810,6 +814,8 @@ def mamba_prefill_chunk_grid() -> int:
     only drop up to one grid of prefill budget. A PrefillAdder built before
     the server config is published, as in unit tests, also leaves the cut.
     """
+    if _PHOR_CHUNK_GRID:  # PHOR5: P's boundary snapshot needs chunk starts on the kernel chunk grid
+        return _PHOR_CHUNK_GRID
     ctx = get_context()
     if not (
         ctx.is_config_namespace_published("exec")

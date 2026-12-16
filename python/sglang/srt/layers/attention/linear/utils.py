@@ -6,11 +6,20 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_exec, get_memory
+from sglang.srt.runtime_context import get_disagg, get_exec, get_memory
 from sglang.srt.utils.common import rank0_log
 
 if TYPE_CHECKING:
     pass
+
+
+def phor_p_tracks() -> bool:
+    """PHOR5: a cache-less prefill server tracks one page-boundary state per prompt (phor.PhorP.track)."""
+    return bool(
+        envs.SGLANG_PHOR.get()
+        and get_disagg().disaggregation_mode == "prefill"
+        and get_memory().disable_radix_cache
+    )
 
 
 def pp_spec_stable_rows_enabled() -> bool:
