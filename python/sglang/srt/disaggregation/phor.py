@@ -401,6 +401,10 @@ def warmup(dev) -> None:
     torch.cuda.synchronize(dev)
 
 
+def _same(a: torch.Tensor, b: Optional[torch.Tensor]) -> bool:
+    return b is not None and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+
+
 def _state_slot(alloc, table, row_slice) -> torch.Tensor:
     """The request's Mamba slot id on device (the PD transfer's _mamba_payload, without .cpu())."""
     ids = alloc.state_ids(table.state_sub_pool).ids(table.req_index_to_mamba_index_mapping[row_slice])
@@ -818,7 +822,7 @@ class _DPeer:
 
 
 class _Read:
-    __slots__ = ("peer", "slot", "gen", "L1", "ev", "t0", "t1", "out", "host", "keep", "failed")
+    __slots__ = ("peer", "slot", "gen", "L1", "ev", "t0", "t1", "out", "host", "keep", "failed", "fast", "prev_end")
 
 
 class PhorP:
@@ -838,6 +842,7 @@ class PhorP:
         self.kv_mgr._phor_inbox = self.inbox
         self.stream = torch.cuda.Stream()
         self.events: List[torch.cuda.Event] = []
+        self.batch_reads: List[_Read] = []
         self.zero = torch.zeros(1, dtype=torch.int64, device=self.dev)
         self.stats = collections.Counter()
         self.n_reads = 0
@@ -867,9 +872,47 @@ class PhorP:
             sb._PHOR_TRACK_HOOK = self.track
             sp._PHOR_CHUNK_GRID = self.chunk
             mc._PHOR_P_RELEASE_HOOK = self.on_release
+        # A read's own inputs are its fresh pages and its fresh state slot. Their ids are slices of the allocators'
+        # free lists, which only change by reassignment (slice, cat, sort, arange; never in place). So if the free
+        # list a read takes from is the storage that existed at the last mark (Scheduler._apply_war_barrier, before
+        # the schedule stream waits on the forward just launched), its ids are produced once the mark event is.
+        from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        st = self.alloc.state
+        self.slots = None if st is None else st.slots
+        self.fast = (type(self.alloc).alloc is PagedTokenToKVPoolAllocator.alloc
+                     and self.slots is not None and type(self.slots).alloc is MambaSlotAllocator.alloc
+                     and self.alloc.state_ids(self.sub).write is None)
+        if self.fast:
+            # StateStorage.acquire writes these for a fresh row / slot on the schedule stream, behind the barrier;
+            # the read (now unordered with them) must not write any of them.
+            pool = st.pool
+            acq = [pool.gdn_ucache.hist_len if pool.gdn_ucache is not None else None, pool.replayssm_write_pos]
+            if pool.replayssm_spec_write_pos is not None:
+                acq += [pool.replayssm_spec_write_pos, pool.replayssm_cache_base, pool.replayssm_is_flush]
+            kv = self.kv_mgr.kv_args
+            item = [(int(p), int(n)) for t, ptrs, lens in zip(kv.state_types, kv.state_data_ptrs, kv.state_data_lens)
+                    if t.value in ITEM_STATES for p, n in zip(ptrs, lens)]
+            hit = [a for a in acq if a is not None and any(
+                p < a.data_ptr() + a.nbytes and a.data_ptr() < p + n for p, n in item)]
+            self.fast = not hit
+            if hit:
+                logger.warning("PHOR P: read stays behind the forward: %d acquire-written tensors share read targets",
+                               len(hit))
+        self.mark_ev = self.mark_pages = self.mark_slots = None
         warmup(self.dev)
-        logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d, boundary chunk %d", len(self.mine["page"]),
-                    len(self.mine["item"]), READ_CTAS, self.chunk)
+        logger.info("PHOR P: %d page buffers, %d item buffers, read CTAs %d, boundary chunk %d, read under the "
+                    "previous forward %s", len(self.mine["page"]), len(self.mine["item"]), READ_CTAS, self.chunk,
+                    "on" if self.fast else "off (%s)" % type(self.alloc).__name__)
+
+    def mark(self) -> None:
+        """Scheduler._apply_war_barrier, before the schedule stream waits on the forward just launched."""
+        if not self.fast:
+            return
+        self.mark_ev = torch.cuda.Event()
+        self.mark_ev.record(self.s.schedule_stream)
+        self.mark_pages, self.mark_slots = self.alloc.free_pages, self.slots.free_slots
 
     def drain(self) -> None:
         while self.inbox:
@@ -959,8 +1002,14 @@ class PhorP:
         key, (sid, slot, gen, dpages), need = plan
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
+        n = need // self.page
+        fp = self.alloc.free_pages if self.fast else None
+        fast = (fp is not None and self.mark_ev is not None and fp.dtype == torch.int64 and n <= len(fp)
+                and _same(fp, self.mark_pages))
         loc = self.alloc.alloc(need)
         assert loc is not None, "PHOR: prefix pages not allocatable after the budget check"
+        # alloc took exactly fp[:n] (no merge): its page ids are those of the marked storage
+        fast = fast and self.alloc.free_pages.data_ptr() == fp.data_ptr() + n * fp.element_size()
         rows = kv_storage_of(self.table, self.alloc).acquire([req])
         assert rows is not None, "PHOR: no request row after the adder admitted the request"
         row = int(req.kv.req_pool_idx)
@@ -968,17 +1017,31 @@ class PhorP:
         self.table.req_to_token[row, : key.L1] = loc[: key.L1].to(self.table.req_to_token.dtype)
         req.kv.kv_allocated_len = key.L1
         req.kv.kv_committed_len = key.L1
+        ms = req.kv.mamba_pool_idx
+        # a slot freed under a pending late-join commit is handed out behind a stream wait the read would skip
+        fast = (fast and ms.dtype == torch.int64 and _same(ms, self.mark_slots)
+                and self.slots._late_join_guard.marker is None)
         peer = self.peers[sid]
         r = _Read()
-        r.peer, r.slot, r.gen, r.L1, r.failed = sid, slot, gen, key.L1, False
-        sp = _h2d(dpages[: need // self.page], self.dev)
-        dp = (loc[:: self.page] // self.page).to(torch.int64)
-        mslot = _state_slot(self.alloc, self.table, slice(row, row + 1))
+        r.peer, r.slot, r.gen, r.L1, r.failed, r.fast, r.prev_end = sid, slot, gen, key.L1, False, fast, None
         r.out = torch.empty(1, dtype=torch.int64, device=self.dev)
         r.host = torch.empty(1, dtype=torch.int64, pin_memory=True)
         r.t0, r.t1, r.ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), torch.cuda.Event()
-        cur = torch.cuda.current_stream()
-        self.stream.wait_stream(cur)  # the row/slot writes above, and the H2D of the page lists
+        if fast:
+            # Race-free by construction: the pages and the slot were free at pick, so no forward in flight reads or
+            # writes them, and P frees pages and slots only after the forward and the transfer that used them are
+            # done. The read waits only for its ids (mark event), not for the forward in flight.
+            self.stream.wait_event(self.mark_ev)
+            with torch.cuda.stream(self.stream):
+                sp = _h2d(dpages[:n], self.dev)
+            dp = fp[:n]
+            mslot = ms.reshape(1)
+            self.stats["read_under_fwd"] += 1
+        else:
+            sp = _h2d(dpages[:n], self.dev)
+            dp = (loc[:: self.page] // self.page).to(torch.int64)
+            mslot = _state_slot(self.alloc, self.table, slice(row, row + 1))
+            self.stream.wait_stream(torch.cuda.current_stream())  # the row/slot writes above, and the H2D
         with torch.cuda.stream(self.stream):
             r.t0.record()
             launch_pages(peer.p_src, peer.p_dst, peer.p_words, sp, dp)
@@ -990,6 +1053,7 @@ class PhorP:
         r.keep = (sp, dp, mslot, loc)
         req.phor_read = r
         self.events.append(r.ev)
+        self.batch_reads.append(r)
         self.stats["read"] += 1
         self.stats["read_tokens"] += key.L1
         if key.L1 % self.group:
@@ -998,9 +1062,16 @@ class PhorP:
     def join(self, stream) -> None:
         """Forward stream waits on this batch's reads (no host sync), then snapshots the boundary states that
         equal a request's state before this forward (Lp == its extend start)."""
+        if self.events:
+            # Done when everything queued before this forward on its stream is: the previous forward's end.
+            end = torch.cuda.Event(enable_timing=True)
+            end.record(stream)
+            for r in self.batch_reads:
+                r.prev_end = end
         for ev in self.events:
             stream.wait_event(ev)
         self.events.clear()
+        self.batch_reads.clear()
         if self.pre_copies:
             # track() made these indices on the scheduler stream, and the forward stream joins it only after this
             # call: order the copy behind it, and keep the inputs alive until the forward stream has read them.
@@ -1072,7 +1143,9 @@ class PhorP:
         if TEST_FAIL_EVERY and self.n_reads % TEST_FAIL_EVERY == 0:
             ok = False
         ms = r.t0.elapsed_time(r.t1)
+        # under = read time before the previous forward ended (> 0: the read ran under it; = ms: fully hidden)
+        under = -1.0 if r.prev_end is None else max(0.0, min(ms, r.t0.elapsed_time(r.prev_end)))
         self.stats["read_ok" if ok else "read_fail"] += 1
-        logger.info("PHOR read rid=%s L1=%d slot=%d gen=%d/%d %.3f ms ok=%s", req.rid, r.L1, r.slot, r.gen,
-                    int(r.host[0]), ms, ok)
+        logger.info("PHOR read rid=%s L1=%d slot=%d gen=%d/%d %.3f ms ok=%s under %.3f fast=%d", req.rid, r.L1,
+                    r.slot, r.gen, int(r.host[0]), ms, ok, under, r.fast)
         return ok
