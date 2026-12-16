@@ -402,6 +402,7 @@ class PhorD:
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
         self.quarantined_tokens = 0
+        self.pending_pages = 0  # pages of finished prompts kept but not yet refcounted (maintain() adds them)
         self.bump_stream = torch.cuda.Stream(priority=-1)
         self.stats = collections.Counter()
         self._last_log = time.monotonic()
@@ -542,7 +543,14 @@ class PhorD:
         ev = torch.cuda.Event()
         ev.record()
         key = Key(tokens_np(req.origin_input_ids)[:L1].copy(), self.page)
-        self.pending.append((info, key, host, ev))
+        own = keep_end // self.page - (0 if info.mapped is None else len(info.mapped))
+        self.pending_pages += own
+        self.pending.append((info, key, host, ev, own))
+
+    def held_tokens(self) -> int:
+        """Pool tokens held as cache outside the tree and request rows: refcounted entry pages (incl. those a
+        running request maps), finished prompts not yet refcounted, and quarantined pages (pool leak check)."""
+        return (int(np.count_nonzero(self.ref)) + self.pending_pages) * self.page + self.quarantined_tokens
 
     def _drop_refs(self, pages: np.ndarray) -> None:
         self.ref[pages] -= 1
@@ -559,7 +567,8 @@ class PhorD:
     # -- every scheduler iteration: finalize entries, release quarantine, lazy watermark eviction
     def maintain(self) -> None:
         while self.pending and self.pending[0][3].query():
-            info, key, host, _ = self.pending.popleft()
+            info, key, host, _, own = self.pending.popleft()
+            self.pending_pages -= own
             pages = (host.numpy() // self.page).astype(np.int64)
             if info.mapped is not None:
                 self.ref[info.mapped] -= 1
