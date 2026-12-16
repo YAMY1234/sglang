@@ -618,6 +618,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and get_spec().speculative_algorithm != "NGRAM"
             and not self.model_config.use_engram
             and not self.model_config.use_ngram_embedding
+            and not envs.SGLANG_PHOR.get()  # PHOR D keys its retained prompts on the ids
         )
         logger.info(f"Decode prompt-id elision: {self._elide_prompt_ids}")
         self.is_generation = self.model_config.is_generation
