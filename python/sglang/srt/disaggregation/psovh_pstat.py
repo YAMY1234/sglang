@@ -5,14 +5,24 @@ loop stage since the previous launch, the batch's shape (sequences, new tokens, 
 prefix tokens incl. continuation chunks, waiting and inflight queues), and two
 forward-stream CUDA events around run_batch: GPU gap before the batch, span, period.
 Events are harvested once complete (no sync). Per-thread CPU time every 10 s.
+
+Diagnosis only (default off): SGLANG_PSOVH_SAMPLE=<period_us>:<first_fct>:<last_fct>
+samples the scheduler thread's Python stack from a daemon thread over those batches
+(time between samples is charged to the stack seen); SGLANG_PSOVH_SYNCDBG=<first_fct>:<last_fct> turns on torch sync-debug
+warnings for those batches and counts each synchronizing call by stack;
+SGLANG_PSOVH_HOST_SPIN_MS=<ms> busy-spins (GIL held) after each launch, standing in for
+the served P's post-launch host work on a rig.
 """
 
 from __future__ import annotations
 
 import os
 import socket
+import sys
 import threading
 import time
+import traceback
+import warnings
 from typing import List, Optional
 
 import torch
@@ -41,6 +51,32 @@ class PrefillStat:
         self.prev_b = None
         self.free_ev: List[torch.cuda.Event] = []
         self.thr_prev = {}
+        self.base = base
+        self.spin_ns = int(float(os.environ.get("SGLANG_PSOVH_HOST_SPIN_MS", "0") or 0) * 1e6)
+        sp = os.environ.get("SGLANG_PSOVH_SAMPLE", "")
+        self.sp_range = tuple(int(x) for x in sp.split(":")[1:]) if sp else None
+        self.sampler = None
+        if sp:
+            self.sampler = _Sampler(base, int(sp.split(":")[0]) * 1e-6, threading.get_ident())
+            self.sampler.start()
+        sd = os.environ.get("SGLANG_PSOVH_SYNCDBG", "")
+        self.sd_range = tuple(int(x) for x in sd.split(":")) if sd else None
+        self.sd_on = False
+        self.sd_acc = {}
+        if self.sd_range:
+            warnings.filterwarnings("always", message=".*synchroniz.*")
+            orig = warnings.showwarning
+
+            def show(message, category, filename, lineno, file=None, line=None):
+                if "synchroniz" not in str(message):
+                    return orig(message, category, filename, lineno, file, line)
+                st = traceback.StackSummary.extract(
+                    traceback.walk_stack(sys._getframe(1)), limit=40, lookup_lines=False
+                )
+                key = _key(reversed(st))
+                self.sd_acc[key] = self.sd_acc.get(key, 0) + 1
+
+            warnings.showwarning = show
 
     def mark(self, key: str) -> None:
         t = _now()
@@ -72,11 +108,26 @@ class PrefillStat:
         )
         for k in r:
             r[k] = 0
+        if self.sampler is not None:
+            self.sampler.on = self.sp_range[0] <= sched.forward_ct < self.sp_range[1]
+        if self.sd_range:
+            on = self.sd_range[0] <= sched.forward_ct < self.sd_range[1]
+            if on != self.sd_on:
+                self.sd_on = on
+                torch.cuda.set_sync_debug_mode(1 if on else 0)
+                if not on:
+                    with open(self.base + ".sync.txt", "w") as fh:
+                        for k, n in sorted(self.sd_acc.items(), key=lambda x: -x[1]):
+                            fh.write(f"{n} {k}\n")
         self._harvest()
         now = _now()
         if now - self.last_flush > 10_000_000_000:
             self.last_flush = now
             self._flush(now)
+        if self.spin_ns:
+            end = _now() + self.spin_ns
+            while _now() < end:
+                pass
 
     def _harvest(self) -> None:
         while self.pending and self.pending[0][2] is not None and self.pending[0][2].query():
@@ -119,6 +170,78 @@ class PrefillStat:
         if out:
             self.ft.write("\n".join(out) + "\n")
             self.ft.flush()
+
+
+def _key(frames) -> str:
+    return ";".join(
+        f"{f.filename.rsplit('/sglang/', 1)[-1]}:{f.lineno}:{f.name}" for f in frames
+    )
+
+
+class _Sampler(threading.Thread):
+    """Charge wall time between samples to the scheduler thread's stack (root..leaf)."""
+
+    def __init__(self, base: str, period: float, ident: int):
+        super().__init__(daemon=True, name="psovh-sampler")
+        self.base, self.period, self.main = base, period, ident
+        self.acc = {}
+        self.on = False
+
+    def run(self) -> None:
+        last = last_dump = _now()
+        stop = ("run_batch", "event_loop_overlap_disagg_prefill")
+        while True:
+            time.sleep(self.period)
+            now = _now()
+            dt, last = now - last, now
+            if not self.on:
+                if now - last_dump > 30_000_000_000 and self.acc:
+                    last_dump = now
+                    self.dump(now)
+                continue
+            f = sys._current_frames().get(self.main)
+            stk = []
+            while f is not None and len(stk) < 48:
+                c = f.f_code
+                stk.append(
+                    f"{c.co_filename.rsplit('/sglang/', 1)[-1]}:{f.f_lineno}:{c.co_name}"
+                )
+                if c.co_name in stop:
+                    break
+                f = f.f_back
+            f = None
+            key = ";".join(reversed(stk))
+            a = self.acc.get(key)
+            if a is None:
+                self.acc[key] = [dt, 1]
+            else:
+                a[0] += dt
+                a[1] += 1
+            if now - last_dump > 30_000_000_000:
+                last_dump = now
+                self.dump(now)
+
+    def dump(self, now: int) -> None:
+        items = sorted(self.acc.items(), key=lambda x: -x[1][0])
+        leaf = {}
+        for k, (ns, n) in items:
+            rb = k.split(";", 1)[0].endswith(":run_batch")
+            v = leaf.setdefault(("RB|" if rb else "LP|") + k.rsplit(";", 1)[-1], [0, 0])
+            v[0] += ns
+            v[1] += n
+        tmp = self.base + ".stk.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(f"# t_ms {(now - _T0) / 1e6:.0f} keys {len(items)}\n")
+            fh.write("# by leaf: ms samples leaf\n")
+            for lk, (ns, n) in sorted(leaf.items(), key=lambda x: -x[1][0])[:200]:
+                fh.write(f"L {ns / 1e6:.1f} {n} {lk}\n")
+            fh.write("# by stack: ms samples stack(root..leaf)\n")
+            for k, (ns, n) in items[:600]:
+                fh.write(f"S {ns / 1e6:.1f} {n} {k}\n")
+        os.replace(tmp, self.base + ".stk.txt")
+
+
+_T0 = _now()
 
 
 def init() -> Optional[PrefillStat]:
