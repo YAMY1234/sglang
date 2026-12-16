@@ -35,6 +35,7 @@ import collections
 import concurrent.futures
 import ctypes
 import hashlib
+import itertools
 import logging
 import os
 import pickle
@@ -688,7 +689,10 @@ class _Entry:
 
     def __init__(self, slot, gen, key, pages):
         self.slot, self.gen, self.key, self.pages, self.uses = slot, gen, key, pages, 0
-        self.superseded = False  # a newer retained prompt extends it (stats only: how often old turns still hit)
+        # ATR6: a newer retained entry extends it (all its pages are that entry's too). Lowest value: it lives in
+        # PhorD.sup / hsup, is dropped first when its tier needs room and never moves down a tier (moving it would
+        # copy pages another entry already holds).
+        self.superseded = False
 
 
 class _DReq:
@@ -729,6 +733,7 @@ class PhorD:
         self.total_tokens = scheduler.max_total_num_tokens
         self.ref = np.zeros(self.alloc.size // self.page + 2, dtype=np.int32)
         self.lru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()
+        self.sup: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR6: superseded HBM entries
         self.pending: collections.deque = collections.deque()  # (req info, key, host pages, event)
         self.quarantine: collections.deque = collections.deque()  # (event, page ids np, slot or None)
         self.quarantined_tokens = 0
@@ -823,6 +828,7 @@ class PhorD:
         self.nhfree = self.hpages
         self.hfree_slots = list(range(self.hslots - 1, -1, -1))
         self.hlru: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # gid -> entry (host pages)
+        self.hsup: "collections.OrderedDict[int, _Entry]" = collections.OrderedDict()  # ATR6: superseded host entries
         # Host pages are shared like HBM pages: a session's entries form a chain whose prefixes share pages, so a
         # page already copied for one entry is reused by the next (h_of: HBM page -> host copy while both live).
         self.hpref = np.zeros(self.hpages, dtype=np.int32)
@@ -960,7 +966,7 @@ class PhorD:
                 continue
             room, slot, gen, k, ip, port = pickle.loads(body)
             req = rooms.get(room)
-            e = self.lru.get(slot)
+            e = self.lru.get(slot) or self.sup.get(slot)
             info = None if req is None else req.phor_d
             ok = (req is not None and e is not None and e.gen == gen and 0 < k <= len(e.pages)
                   and (info is None or (info.pin is None and info.mapped is None)))
@@ -968,7 +974,7 @@ class PhorD:
                 pages = e.pages[:k]
                 self.ref[pages] += 1
                 e.uses += 1
-                self.lru.move_to_end(slot)
+                (self.sup if e.superseded else self.lru).move_to_end(slot)
                 if info is None:
                     info = req.phor_d = _DReq()
                 info.pin = (e, pages)
@@ -1011,7 +1017,7 @@ class PhorD:
 
     def on_no_fit(self, req, deficit: int) -> None:
         """Admission did not fit: evict (LRU) what the request was short of."""
-        if deficit > 0 and self.lru:
+        if deficit > 0 and (self.lru or self.sup):
             self.evict_until(self.alloc.available_size() + self.quarantined_tokens + deficit)
 
     # -- release (called from release_kv_cache before it frees the row)
@@ -1088,8 +1094,13 @@ class PhorD:
             pages = (host.numpy() // self.page).astype(np.int64)
             if info.mapped is not None:
                 self.ref[info.mapped] -= 1
-                info.entry.uses -= 1
-                info.entry.superseded = True
+                old = info.entry
+                old.uses -= 1
+                if self.lru.get(old.slot) is old:  # superseded: the new entry holds all its pages (O(1))
+                    del self.lru[old.slot]
+                    self.sup[old.slot] = old
+                    old.superseded = True
+                    self.stats["sup"] += 1
             self.ref[pages] += 1
             e = _Entry(info.slot, int(self.gen_cpu[info.slot]), key, pages)
             self.lru[e.slot] = e
@@ -1122,19 +1133,24 @@ class PhorD:
             host = ""
             if self.hslots:
                 host = ", host entries %d, host %d tok, host free %.3f, moving %d" % (
-                    len(self.hlru), int(np.count_nonzero(self.hpref)) * self.page, self.nhfree / self.hpages,
+                    len(self.hlru) + len(self.hsup), int(np.count_nonzero(self.hpref)) * self.page,
+                    self.nhfree / self.hpages,
                     len(self.moving))
-            logger.info("PHOR D: entries %d, retained %d tok, free %.3f, quarantined %d tok%s, %s", len(self.lru),
+            logger.info("PHOR D: entries %d, retained %d tok, free %.3f, quarantined %d tok%s, %s",
+                        len(self.lru) + len(self.sup),
                         int(np.count_nonzero(self.ref)) * self.page, self.alloc.available_size() / self.total_tokens,
                         self.quarantined_tokens, host, dict(self.stats))
 
+    def _victims(self):
+        """Eviction order (ATR6): superseded entries first (lowest value, never moved), then the LRU."""
+        return itertools.chain(list(self.sup.values()), list(self.lru.values()))
+
     def evict_until(self, target_free: float) -> None:
         evicted = []
-        for slot in list(self.lru.keys()):
+        for e in self._victims():
             # pages of entries on their way to host count as free: they return within a few iterations
             if self.alloc.available_size() + self.quarantined_tokens + self.moving_tokens >= target_free:
                 break
-            e = self.lru[slot]
             if e.uses:
                 continue
             self._evict(e)
@@ -1147,14 +1163,14 @@ class PhorD:
         """Evict the n least recently used entries no running request maps (the slab's lazy buffer); with the host
         tier they move there instead."""
         victims = []
-        for e in self.lru.values():
+        for e in itertools.chain(self.sup.values(), self.lru.values()):
             if len(victims) == n:
                 break
             if not e.uses:
                 victims.append(e)
         dropped = []
         for e in victims:
-            if self.hslots and self._move(e):
+            if self.hslots and not e.superseded and self._move(e):
                 continue
             self._evict(e)
             dropped.append((e.slot, e.gen))
@@ -1167,15 +1183,17 @@ class PhorD:
         """Below LOW_WM: LRU entries no running request maps move to the host tier. An entry is dropped instead only
         when the host has no room this iteration and HBM is under half the low watermark."""
         dropped = []
-        for slot in list(self.lru.keys()):
+        for e in self._victims():
             free = self.alloc.available_size() + self.quarantined_tokens + self.moving_tokens
             if free >= target_free:
                 break
-            e = self.lru[slot]
-            if e.uses or self._move(e):
+            if e.uses:
                 continue
-            if free >= 0.5 * LOW_WM * self.total_tokens:
-                break
+            if not e.superseded:  # a superseded entry is dropped, never moved
+                if self._move(e):
+                    continue
+                if free >= 0.5 * LOW_WM * self.total_tokens:
+                    break
             self._evict(e)
             dropped.append((e.slot, e.gen))
         if dropped:
@@ -1220,7 +1238,11 @@ class PhorD:
 
     def _hdrop(self, he: _Entry) -> Tuple[int, int]:
         """Drop a host entry (host LRU buffer): bump its generation; its pages and slot are reused after the bump."""
-        del self.hlru[he.slot]
+        if self.hsup.get(he.slot) is he:
+            del self.hsup[he.slot]
+            self.stats["hdrop_sup"] += 1
+        else:
+            del self.hlru[he.slot]
         self.gen_cpu[he.slot] += 1
         with torch.cuda.stream(self.bump_stream):
             self.gen[he.slot : he.slot + 1].fill_(int(self.gen_cpu[he.slot]))
@@ -1245,7 +1267,6 @@ class PhorD:
             self.moving_slots -= not steal
             g = SLAB_SLOTS + hs
             he = _Entry(g, int(self.gen_cpu[g]), e.key, hp)
-            he.superseded = e.superseded
             self.hlru[g] = he
             k = e.key
             self._publish(b"move", (self.sid, e.slot, e.gen, g, he.gen, k.L1, k.k, k.hk, k.tail, k.dig,
@@ -1270,7 +1291,7 @@ class PhorD:
 
         if not room(HOST_BUF_LO):
             dropped = []
-            for he in list(self.hlru.values()):
+            for he in itertools.chain(list(self.hsup.values()), list(self.hlru.values())):
                 if room(HOST_BUF_HI):
                     break
                 dropped.append(self._hdrop(he))
@@ -1280,10 +1301,10 @@ class PhorD:
     def _slot_now(self) -> Optional[int]:
         """A slot for an admission arriving past the reserve (a burst): the LRU unused entry's. Its slab copy
         runs after the generation bump on the GPU (stream order); the host does not wait."""
-        e = next((e for e in self.lru.values() if not e.uses), None)
+        e = next((e for e in itertools.chain(self.sup.values(), self.lru.values()) if not e.uses), None)
         if e is None:
             return None
-        if self.hslots:  # c1: the victim moves to host; its slab slot is rewritten only after the copy (GPU order)
+        if self.hslots and not e.superseded:  # c1: the victim moves to host; its slot is rewritten after the copy
             ev = self._move(e, steal=True)
             if ev is not None:
                 torch.cuda.current_stream().wait_event(ev)
@@ -1295,7 +1316,11 @@ class PhorD:
         return e.slot
 
     def _evict(self, e: _Entry, keep_slot: bool = False) -> torch.cuda.Event:
-        del self.lru[e.slot]
+        if self.sup.get(e.slot) is e:
+            del self.sup[e.slot]
+            self.stats["evict_sup"] += 1
+        else:
+            del self.lru[e.slot]
         self.stats["evict"] += 1
         return self._bump_free(e, keep_slot)
 
