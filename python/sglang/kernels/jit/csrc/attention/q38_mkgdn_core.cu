@@ -56,6 +56,18 @@ typedef unsigned int u32;
 #ifndef LMP_D
 #define LMP_D 0  // GDN6: LMP without the cluster; a per-key-head ticket picks the group's last CTA to reset q / k
 #endif
+#ifndef LMP_Q
+#define LMP_Q 0  // GDN7: quiet wait (warp 0 probes one word per input tile and row with nanosleep backoff, then one full pass)
+#endif
+#ifndef LMP_NS
+#define LMP_NS 64  // GDN7 LMP_Q: first backoff (ns), doubled up to LMP_NS_MAX
+#endif
+#ifndef LMP_NS_MAX
+#define LMP_NS_MAX 128
+#endif
+#if LMP_Q && !LMP
+#error LMP_Q needs LMP
+#endif
 #if LMP_D && !LMP
 #error LMP_D needs LMP
 #endif
@@ -435,6 +447,28 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   {
     const long long t_lim = clock64();
     for (;;) {
+#if LMP_Q
+      // GDN7: until warp 0's probes see no sentinel, the other warps sleep at the barrier and warp 0 issues one 16 B load
+      // a lane: lane = 4 j + t probes row t of input tile j (q, k, v, z halves: the half's last 16 B); lanes < TT also a / b.
+      // Every element is still checked by the full pass below, so the probe choice only sets how often that pass runs.
+      if (warp == 0) {
+        const int pj = lane >> 2, pt = lane & 3;
+        const u16* pp = pj < 6 ? p.x + (row0 + (pt < TT ? pt : 0)) * p.x_stride +
+                                     (pj < 2 ? hk * KD : pj < 4 ? HK * KD + hk * KD : 2 * HK * KD + hv * VD) + 64 * (pj & 1) + 56
+                               : p.z + (row0 + (pt < TT ? pt : 0)) * p.z_stride + hv * VD + 64 * (pj & 1) + 56;
+        unsigned ns = LMP_NS;
+        for (;;) {
+          bool s = pt < TT && sent16(ldv16(pp));
+          if (lane < TT) s |= ldv2(p.a + (row0 + lane) * p.ab_stride + hv) == 0xffff ||
+                              ldv2(p.b + (row0 + lane) * p.ab_stride + hv) == 0xffff;
+          if (!__any_sync(0xffffffffu, s)) break;
+          __nanosleep(ns);
+          ns = ns * 2 > LMP_NS_MAX ? LMP_NS_MAX : ns * 2;
+          if (clock64() - t_lim > (1ll << 33)) __trap();
+        }
+      }
+      __syncthreads();
+#endif
       bool bad = false;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -464,7 +498,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       for (int m = 0; m < MT; ++m)
 #pragma unroll
         for (int i = 0; i < 4; ++i) bad |= vr[m][i] == 0xffff || zr[m][i] == 0xffff;
+#if LMP_Q
+      if (!__syncthreads_or(bad)) break;
+#else
       if (!bad) break;
+#endif
       if (clock64() - t_lim > (1ll << 33)) __trap();  // ~3.5 s: a front that never stores is a bug, not a wait
     }
   }

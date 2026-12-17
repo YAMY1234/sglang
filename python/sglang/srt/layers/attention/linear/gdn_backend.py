@@ -154,7 +154,8 @@ _mk_gdn_logged: set[str] = set()
 def _log_gdn5_once(rows, mode=1):
     if not getattr(_log_gdn5_once, "done", set()) >= {mode}:
         _log_gdn5_once.done = getattr(_log_gdn5_once, "done", set()) | {mode}
-        form = "core cluster 3" if mode == 1 else "GDN6 LMP_D: no cluster, per-key-head ticket"
+        form = ("core cluster 3" if mode in (1, 3) else "GDN6 LMP_D: no cluster, per-key-head ticket") + (
+            ", GDN7 quiet wait" if mode in (3, 4) else "")
         logger.info("GDN5_LMP_ENGAGED mode=%d rows=%d (front -> core by Lamport slots, %s)", mode, rows, form)
         print(f"GDN5_LMP_ENGAGED mode={mode} rows={rows}", flush=True)
 
@@ -2284,9 +2285,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # GDN5 LMP (read per call, q38_ab key; same bits): the front writes per-layer Lamport slots that the core
         # polls instead of waiting on the front's grid; the core puts them back to 0xFFFF before it ends.
         # GDN6: SGLANG_GDN5_LMP=2 is LMP_D (no cluster; the group's last CTA by ticket resets q / k)
+        # GDN7: 3 / 4 = 1 / 2 with the quiet wait (warp 0 probes with nanosleep backoff, then one full pass)
         lmp = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
-               and {"1": 1, "2": 2}.get(os.environ.get("SGLANG_GDN5_LMP", "0"), 0))
-        self._gdn6_lmp_cnt = self._gdn5_lmp_slots(layer.layer_id, x, 0, 0, cnt=True) if lmp == 2 else None
+               and {"1": 1, "2": 2, "3": 3, "4": 4}.get(os.environ.get("SGLANG_GDN5_LMP", "0"), 0))
+        self._gdn6_lmp_cnt = self._gdn5_lmp_slots(layer.layer_id, x, 0, 0, cnt=True) if lmp in (2, 4) else None
         packed, convolved = run(
             x, weight, layer.conv_weights, layer.bias,
             params.conv[0], meta.mamba_cache_indices[:batch],
@@ -3430,7 +3432,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp,
-                lmp_cnt=self._gdn6_lmp_cnt if gdn5_lmp == 2 else None,
+                lmp_cnt=self._gdn6_lmp_cnt if gdn5_lmp in (2, 4) else None,
             )
             if gdn5_lmp:
                 self._gdn5_lmp_core = True

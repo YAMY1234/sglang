@@ -74,8 +74,10 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if lmp:
         defs["LMP"] = 1
-    if lmp == 2:
+    if lmp in (2, 4):
         defs["LMP_D"] = 1  # GDN6: no cluster; per-key-head ticket for the q / k reset
+    if lmp in (3, 4):
+        defs["LMP_Q"] = 1  # GDN7: quiet wait (warp 0 probes with nanosleep backoff, then one full pass)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -111,6 +113,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     lmp (GDN5): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet written); the core polls them
     instead of waiting on the front's grid and puts them back to 0xFFFF when it ends. Rows 4, fused norm only.
     lmp=2 (GDN6 LMP_D): the same without the cluster; lmp_cnt is an int32 [hk] counter, zero between launches.
+    lmp=3 / 4 (GDN7): lmp 1 / 2 with the quiet wait (LMP_Q).
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -143,8 +146,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused norm needs z and norm_weight")
     if lmp and (not fused or rows != 4 or vrows != 128):
         raise ValueError("GDN5 LMP needs rows 4 and the fused norm")
-    if (lmp == 2) != (lmp_cnt is not None) or (lmp_cnt is not None and lmp_cnt.numel() < hk):
-        raise ValueError("GDN6 LMP_D (lmp=2) needs an [hk] ticket counter, other modes none")
+    if (lmp in (2, 4)) != (lmp_cnt is not None) or (lmp_cnt is not None and lmp_cnt.numel() < hk):
+        raise ValueError("GDN6 LMP_D (lmp=2 / 4) needs an [hk] ticket counter, other modes none")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -176,7 +179,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
     attrs = [attr]
-    if lmp == 1:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
+    if lmp in (1, 3):  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
         cl = cu.CUlaunchAttribute()
         cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
         cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv // hk, 1, 1
