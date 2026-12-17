@@ -19,6 +19,7 @@ rings' slot bases in rank order, the byte offset of this rank's shared source)."
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.cute.math as cute_math
 import torch
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
@@ -48,6 +49,12 @@ _QX_BAR = 5                   # MOEC11 tq: warp 0 (quant acquired, tag, x copy) 
 _SHW_BAR = 6                  # MOEC14 shw: warps 4-7's pair partials -> warps 0-3's sums (256 threads)
 TK_REPS = 8                   # MOEC11 tr: staging replicas (rows 4 r + m of the front's [32, 512] buffer; 0 = router)
 C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
+# MOEC19 hs (head-span mock, rig only): the first CTAs to claim ctrl word C_HS run one HC up' fold tile each (tile t:
+# permuted up rows [128 t, 128 t + 128), x columns [32 t, 32 t + 32)), then set relp flag t; claim word in misc[_M_HS]
+C_HS, _M_HS = 120, 7
+HS_TILES, HS_K, HS_KP, HS_ROW = 80, 320, 384, 10240   # tiles, real K, padded row length (elements), y_w row
+HS_COL, HS_GT = 496, 9        # TMEM accumulator columns 496..503 (unused by the engine); gate tile pitch (f32)
+HS_IDESC = (1 << 4) | (1 << 7) | (1 << 10) | ((8 >> 3) << 17) | ((128 >> 4) << 24)   # kind::f16 bf16 -> f32, M128 N8
 
 
 @dsl_user_op
@@ -250,11 +257,57 @@ def _lsb(x, *, loc=None, ip=None):
 def _gdc_wait_asm(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.wait;", "~{memory}", loc, ip)
 
+
+@dsl_user_op
+def _cp_async16(dst, src, *, loc=None, ip=None):
+    _asm(None, [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+         "cp.async.cg.shared.global [$0], [$1], 16;", "r,l,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    _asm(None, [], "cp.async.wait_all;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _fence_proxy_async_smem(*, loc=None, ip=None):
+    _asm(None, [], "fence.proxy.async.shared::cta;", "~{memory}", loc, ip)
+
+
+def _hs_ptx() -> str:
+    """MOEC19 hs: the up' tile's 20 K16 UMMAs (kind::f16, M128 N8, K order as the served HC up' fold) and the commit;
+    one elected thread. A / B no-swizzle K-major: A [kc][128 rows][16 B] (LBO 2048, SBO 128), B [kc][8 rows][16 B]
+    (LBO 128). Operands: A smem, B smem, accumulator TMEM, instruction descriptor, commit mbarrier."""
+    ab = d3.desc_bits(2048, 128, d3.SW_NONE)
+    bb = d3.desc_bits(128, 128, d3.SW_NONE)
+    t = ["{ .reg .pred e, p, q; .reg .b32 l; .reg .b64 dA, dB, da, db;",
+         "elect.sync l|e, 0xffffffff; setp.ne.b32 p, $3, $3; setp.eq.b32 q, $3, $3;",
+         "cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; cvt.u64.u32 dB, $1; shr.u64 dB, dB, 4;"]
+    for kb in range(HS_K // 16):
+        t.append(f"add.s64 da, dA, {ab + kb * 4096 // 16}; add.s64 db, dB, {bb + kb * 256 // 16};"
+                 f" @e tcgen05.mma.cta_group::1.kind::f16 [$2], da, db, $3, {'p' if kb == 0 else 'q'};")
+    t.append("@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$4]; }")
+    return " ".join(t)
+
+
+_HS_PTX = _hs_ptx()
+
+
+@dsl_user_op
+def _hs_issue(a, b, acc, idesc, bar, *, loc=None, ip=None):
+    _asm(None, [Int32(v).ir_value(loc=loc, ip=ip) for v in (a, b, acc, idesc, bar)], _HS_PTX, "r,r,r,r,r,~{memory}",
+         loc, ip)
+
+
+def _hs_sig(v):
+    return cute_math.rcp(cute_math.exp(v * -1.0) + 1.0)   # hcpf_splitk._sigmoid_f32 (the served gate epilogue)
+
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw", "sbo", "tkw", "ub", "relp", "pdl",
+         "hs")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -373,6 +426,16 @@ class FceFront(fe.FceTep):
         self.tq = "tq" in self.opts
         self.tr = "tr" in self.opts
         assert not (self.tq or self.tr) or (self.tk and not self.tkc)
+        # MOEC19 hs (head-span mock, needs tkw + relp; see C_HS): the tsb argument carries the layer's int64 [4] table
+        # (permuted up weight [10240, 384], t_pad [8+, 384], y_w [M, 10240], rstd [M, 4]); the tile writes x at x / xrow
+        self.hs = "hs" in self.opts
+        if self.hs:
+            assert self.tkw and self.relp and not (self.ts or self.shd or self.pdl) and M <= 8
+            assert self.L.a1 + HS_K // 8 * 2048 <= self.L.sfa1 and HS_K // 8 * 128 <= 4 * fe.SFA_STAGE
+            assert 128 * HS_GT * 4 <= fe.A2_BYTES and fe.SF2 + 80 <= HS_COL
+            self.L.hsbar = d3._round_up(self.L.smem, 8)
+            self.L.smem = d3._round_up(self.L.hsbar + 8, 16)
+            assert self.L.smem <= 232448, self.L.smem
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -414,6 +477,9 @@ class FceFront(fe.FceTep):
                 cute.arch.mbarrier_init(self._bsf(base), 1)
             if cutlass.const_expr(self.shd):
                 cute.arch.mbarrier_init(sptr(base + L.wbar, Int64, 8), 1)
+            if cutlass.const_expr(self.hs):
+                cute.arch.mbarrier_init(sptr(base + L.hsbar, Int64, 8), 1)
+                misc[_M_HS] = cute.arch.atomic_add(gptr(ctrl + C_HS * 4), Int32(1), sem="relaxed", scope="gpu")
             if cutlass.const_expr(self.fs):
                 for g in cutlass.range_constexpr(20):
                     cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
@@ -481,6 +547,9 @@ class FceFront(fe.FceTep):
         _fence_before()
         cute.arch.barrier()
         _fence_after()
+        if cutlass.const_expr(self.hs):
+            if misc[_M_HS] < Int32(HS_TILES):
+                self._hs_tile(x, xrow, tsb, p2t, base, misc[_M_HS])
         if cutlass.const_expr(self.shd):   # static weights: before any wait
             if bidx < SHD and tidx == 0:
                 s0 = bidx * NPT // SHD
@@ -851,6 +920,83 @@ class FceFront(fe.FceTep):
         bar_arrive(_QX_BAR, 160)
 
     @cute.jit
+    def _hs_tile(self, x, xrow, tsb, p2t, base, t):
+        """MOEC19 hs, all 256 threads of a CTA that claimed tile t: the served HC up' fold's tile (split 1) in place.
+        A (static weight rows) cp.async before the grid wait; after it B (t_pad), y_w, rstd; 20 UMMAs into TMEM columns
+        HS_COL..; warps 0-3 load them, sigmoid (the served expression), gate tile to smem (the a2 region); thread
+        m * 32 + j: x[m, 32 t + j] = bf16(0.25 * sum_g sig[4 j + g, m] * (fp32(y_w[m, 2560 g + 32 t + j]) * rstd[m, g])),
+        the served gate epilogue's order; then relp flag t (st.release.gpu, as HC up' rel mode 2)."""
+        L = self.L
+        tidx, _, _ = cute.arch.thread_idx()
+        warp = self._warp(tidx)
+        lane = cute.arch.lane_idx()
+        misc = self._misc(base)
+        upp = _ldg(tsb, Int64)
+        tpad = _ldg(tsb + Int64(8), Int64)
+        yw = _ldg(tsb + Int64(16), Int64)
+        rstd = _ldg(tsb + Int64(24), Int64)
+        nkc = HS_K // 8
+        for i in cutlass.range_constexpr(128 * nkc // THREADS):
+            c = tidx + THREADS * i
+            r = c // nkc
+            kc = c - r * nkc
+            _cp_async16(base + L.a1 + kc * 2048 + r * 16, upp + (Int64(t * 128 + r) * HS_KP + Int64(kc * 8)) * 2)
+        _gdc_wait_asm()   # HC down' (this grid's PDL primary) wrote t_pad and rstd
+        for i in cutlass.range_constexpr((8 * nkc + THREADS - 1) // THREADS):
+            c = tidx + THREADS * i
+            if c < 8 * nkc:
+                r = c // nkc
+                kc = c - r * nkc
+                _cp_async16(base + L.sfa1 + kc * 128 + r * 16, tpad + (Int64(r) * HS_KP + Int64(kc * 8)) * 2)
+        m = tidx // 32
+        jg = t * 32 + lane
+        xv = cute.make_rmem_tensor((4,), Float32)
+        for g in cutlass.range_constexpr(4):
+            xv[g] = Float32(1.0)
+        if tidx < 32 * self.M:
+            ywt = cute.make_tensor(gptr(yw, cutlass.BFloat16, 2), cute.make_layout(self.M * HS_ROW))
+            rst = cute.make_tensor(gptr(rstd, Float32, 4), cute.make_layout(self.M * 4))
+            for g in cutlass.range_constexpr(4):
+                xg = ywt[m * HS_ROW + g * H + jg].to(Float32)
+                xv[g] = xg * rst[m * 4 + g]
+        _cp_async_wait_all()
+        _fence_proxy_async_smem()
+        cute.arch.barrier()
+        hbar = sptr(base + L.hsbar, Int64, 8)
+        if warp == MMA_WARP:
+            _fence_after()
+            _hs_issue(base + L.a1, base + L.sfa1, misc[d3._M_TMEM] + HS_COL, Int32(HS_IDESC), base + L.hsbar)
+        gt = _smem(base + L.a2, 128 * HS_GT, Float32)
+        if warp < EPI_WARPS:
+            t0 = d3._gtimer()
+            while Int32(cute.arch.mbarrier_try_wait(hbar, 0)) == 0:
+                if d3._gtimer() - t0 > Int32(SPIN_NS):
+                    _trap()
+            _fence_after()
+            vv = d3.ld_acc(misc[d3._M_TMEM] + ((warp * 32) << 16) + HS_COL, 8)
+            ra = cute.make_rmem_tensor((8,), Float32)
+            for n in cutlass.range_constexpr(8):
+                ra[n] = d3.as_f32(vv[n])
+            rs = cute.make_rmem_tensor((8,), Float32)
+            rs.store(_hs_sig(ra.load()))
+            for n in cutlass.range_constexpr(8):
+                gt[(warp * 32 + lane) * HS_GT + n] = rs[n]
+        _fence_before()
+        cute.arch.barrier()
+        if tidx < 32 * self.M:
+            gated = Float32(0.0)
+            for g in cutlass.range_constexpr(4):
+                sig = gt[(lane * 4 + g) * HS_GT + m]
+                gated = gated + sig * xv[g]
+            xo = cute.make_tensor(gptr(x, cutlass.BFloat16, 2), cute.make_layout(self.M * H * 8))
+            xo[m * xrow + jg] = (gated * 0.25).to(cutlass.BFloat16)
+        _fence_proxy_async_smem()   # the gate tile's generic accesses before the a2 region's later TMA writes
+        cute.arch.barrier()
+        if tidx == 0:
+            aux = p2t + Int64(self.aux_off)
+            cute.arch.store(gptr(aux + Int64(RELP_OFF + t) * 4), Int32(-(1 << 31)), sem="release", scope="gpu")
+
+    @cute.jit
     def _tk_tail(self, p2t, stage, ctrl, base):
         """MOEC10 TKE, warp 6 after the tables: the router's LL header, then count / last-CTA clear, then trigger."""
         lane = cute.arch.lane_idx()
@@ -872,6 +1018,9 @@ class FceFront(fe.FceTep):
                 for i in cutlass.range_constexpr(3):
                     if lane + Int32(32 * i) < Int32(RELP_N):
                         cute.arch.store(gptr(aux + Int64(RELP_OFF + 32 * i + lane) * 4), z, sem="relaxed", scope="gpu")
+            if cutlass.const_expr(self.hs):
+                if lane == 0:
+                    cute.arch.store(gptr(ctrl + C_HS * 4), z, sem="relaxed", scope="gpu")
             nrow = (TK_REPS if self.tr else 1) * self.M
             for i in cutlass.range_constexpr(nrow * 512 // 128):
                 _st_v4(stage + Int64(i * 128 + lane * 4) * 4, z, z, z, z)
