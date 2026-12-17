@@ -488,7 +488,7 @@ class FceFront(fe.FceTep):
                     fe.st_global_u16(sh + (Int64(lane) * H + hr) * 2, fe.bf16_bits_from_f32(sel))
         if cutlass.const_expr(self.ts):
             if tidx == 0:
-                self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
+                self._tsv(tsb, TS_SLOTS + 4, fe._gtimer())   # sdown end over first_tma's clock (fc2_w_seen's raced)
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):
