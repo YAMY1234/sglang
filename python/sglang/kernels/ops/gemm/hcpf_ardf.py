@@ -420,7 +420,7 @@ class SplitKArdFKernel(A.SplitKArd2Kernel):
         A._mbarrier_wait_acquire_cluster(bar_px, Int32(0))
         ys = []
         for i in cutlass.range_constexpr(nv):
-            v = tid + Int32(pt * i)
+            v = cutlass.select_(oks[i], tid + Int32(pt * i), Int32(0))  # idle threads stay inside pbuf
             pr = []
             for r in cutlass.range_constexpr(4):
                 lw = _ld_shared_v4_b32(px0 + (Int32(r * fr * 80) + v) * Int32(16))
