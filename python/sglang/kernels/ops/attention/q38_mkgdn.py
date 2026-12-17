@@ -64,11 +64,11 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, tt=4):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
-    defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
+    defs = dict(TT=tt, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if variant:
@@ -98,7 +98,7 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128):
+         normalized=None, eps=1e-6, vrows=128, tokens_per_req=4):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
@@ -107,7 +107,16 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
     rows = qkv.shape[0]
-    if ((hk,hv) not in ((4,12),(16,48)) or (
+    # DRAFTK2 (SGLANG_DK2_GDN): MTP k4-k6 verify, one request of TT = 5..7 rows (TP4, B1); the kernel holds up to 8
+    # tokens a request (m16n8 token tiles, 8x8 A / F), rows past TT read as zero.
+    tt = tokens_per_req
+    dk2 = (tt in (5, 6, 7) and rows == tt and (hk, hv) == (4, 12)
+           and os.environ.get("SGLANG_DK2_GDN", "0") == "1")
+    if tt != 4 and not dk2:
+        raise ValueError(f"MK_GDN: {tt} rows a request needs SGLANG_DK2_GDN (TP4, one request)")
+    if dk2:
+        pass
+    elif ((hk,hv) not in ((4,12),(16,48)) or (
             rows not in (4,8,12) and not (
                 rows == 16 and (hk,hv) == (4,12)
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not (
@@ -153,9 +162,9 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o, tt)
     cfg = cu.CUlaunchConfig()
-    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
+    cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//tt*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
     cfg.sharedMemBytes = 0
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)

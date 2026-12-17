@@ -1057,6 +1057,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and forward_batch.forward_mode.is_target_verify()
             and hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2
             and (hidden_states.shape[0] in (4, 8, 12) or (
+                # DRAFTK2 (SGLANG_DK2_GDN): MTP k4-k6 verify of one request, TP4
+                hidden_states.shape[0] in (5, 6, 7) and self.attn_tp_size == 4
+                and forward_batch.batch_size == 1
+                and os.environ.get("SGLANG_DK2_GDN", "0") == "1") or (
                 hidden_states.shape[0] == 16 and self.attn_tp_size == 4
                 and forward_batch.batch_size >= 2
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") or (

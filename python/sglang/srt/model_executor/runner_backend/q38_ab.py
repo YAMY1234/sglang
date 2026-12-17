@@ -210,6 +210,12 @@ KEYS = {
     "SGLANG_Q38_RS_D1_OFF": [("sglang.srt.speculative.eagle_worker_v2", "_RS_D1_OFF", _b())],
     # GLUE2: N3B's verify track-index reuse under the lazy spec track plan (prepare_mamba_track_for_verify, per call)
     "SGLANG_Q38_N3B_LAZY": [("sglang.srt.speculative.spec_utils", "_N3B_LAZY", _b())],
+    # DRAFTK2: verify rows 5-7 fast paths (k4-k6), read per call through os.environ; GEMM split-K precompiles
+    # its 5-7 row tactics only when booted at 1
+    "SGLANG_DK2_GEMM": [],
+    "SGLANG_DK2_MOE": [],
+    "SGLANG_DK2_GDN": [],
+    "SGLANG_DK2_QSA": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -219,7 +225,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
-            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot",
+            "SGLANG_DK2_GEMM": "the split-K 5-7 row tactics are precompiled at boot only when on"}
 
 _cur = 0
 _round = 0

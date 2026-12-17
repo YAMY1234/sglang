@@ -224,6 +224,9 @@ class MkGdnFront:
         # GDN1 CP: the conv epilogue's inputs (indices, conv state rows, taps) are loaded at epilogue entry, before
         # the PDL wait, instead of after the split-K reduce; the caller sets it (same values, same arithmetic).
         self.conv_preload = False
+        # DRAFTK2: verify rows a request (MTP draft tokens); the caller sets it. Rows other than 4 run one request
+        # in one N tile (rows <= cta_n), so a request never spans two tiles.
+        self.tokens_per_req = 4
         if split_k > 1:
             values_per_thread = cta_m * cta_n // 128
             if use_2cta or has_bias or values_per_thread % 4:
@@ -239,6 +242,7 @@ class MkGdnFront:
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
             f"{'_cp1' if self.conv_preload else ''}"
+            f"{f'_t{self.tokens_per_req}' if self.tokens_per_req != 4 else ''}"
         )
 
     @cute.experimental.jit
@@ -955,12 +959,12 @@ class MkGdnFront:
                 pre_lane = epi_tid % 64
             pre_channel = cutlass.min(cute.arch.block_idx()[0] * 64 + pre_lane,
                                       cutlass.Int32(self.qkv_channels - 1))
-            for pre_h in cutlass.range_constexpr(self.cta_n // 4 // pre_halves):
+            for pre_h in cutlass.range_constexpr(self.cta_n // self.tokens_per_req // pre_halves):
                 pre_local = pre_h
                 if cutlass.const_expr(pre_halves == 2):
                     pre_local = (epi_tid // 64) * (self.cta_n // 8) + pre_h
-                pre_req = cutlass.min(n_idx * (self.cta_n // 4) + pre_local,
-                                      cutlass.Int32(self.verify_rows // 4 - 1))
+                pre_req = cutlass.min(n_idx * (self.cta_n // self.tokens_per_req) + pre_local,
+                                      cutlass.Int32(self.verify_rows // self.tokens_per_req - 1))
                 pre_slot = cutlass.Int64(state_indices[pre_req])
                 pre_inter = cutlass.Int64(intermediate_indices[pre_req])
                 pre_slot_c = cutlass.max(pre_slot, cutlass.Int64(0))
@@ -1178,12 +1182,12 @@ class MkGdnFront:
                 lane = epi_tid
                 if cutlass.const_expr(halves == 2):
                     lane = epi_tid % 64
-                for half_request in cutlass.range_constexpr(self.cta_n // 4 // halves):
+                for half_request in cutlass.range_constexpr(self.cta_n // self.tokens_per_req // halves):
                     local_request = half_request
                     if cutlass.const_expr(halves == 2):
                         local_request = (epi_tid // 64) * (self.cta_n // 8) + half_request
-                    request = n_idx * (self.cta_n // 4) + local_request
-                    if request < self.verify_rows // 4:
+                    request = n_idx * (self.cta_n // self.tokens_per_req) + local_request
+                    if request < self.verify_rows // self.tokens_per_req:
                         if epi_tid < 64 * halves:
                             channel = feature_base + lane
                             if cutlass.const_expr(self.conv_preload):
@@ -1213,8 +1217,8 @@ class MkGdnFront:
                                     bias_value = cutlass.Float32(0.0)
                                     if cutlass.const_expr(self.conv_has_bias):
                                         bias_value = cutlass.Float32(conv_bias[channel])
-                                for token in cutlass.range_constexpr(4):
-                                    xt = sE[lane, local_request * 4 + token]
+                                for token in cutlass.range_constexpr(self.tokens_per_req):
+                                    xt = sE[lane, local_request * self.tokens_per_req + token]
                                     # Native Triton BF16*BF16 products round to BF16 before
                                     # accumulation into its FP32 accumulator (no FMA).
                                     acc = _add_product(bias_value, c0, w0)
@@ -1227,7 +1231,7 @@ class MkGdnFront:
                                     window[inter, token, channel, 0] = c0
                                     window[inter, token, channel, 1] = c1
                                     window[inter, token, channel, 2] = c2
-                                    conv_out[request * 4 + token, channel] = cutlass.BFloat16(_silu(acc))
+                                    conv_out[request * self.tokens_per_req + token, channel] = cutlass.BFloat16(_silu(acc))
                                 # effective state_len=3; no acceptance-offset/tree path.
                                 conv_state[slot, channel, 0] = c0
                                 conv_state[slot, channel, 1] = c1
