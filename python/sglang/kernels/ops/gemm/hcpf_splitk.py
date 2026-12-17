@@ -610,7 +610,7 @@ class SplitKDenseGemmKernel:
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
-        # load, 8 no UPF loads.
+        # load, 8 no UPF loads; 64 (HCX5, SS path) only the first half of each k-tile's MMAs.
         self.ko = ko
         if ko and fold not in ("down", "up"):
             raise ValueError("HCX1 ko needs fold down or up")
@@ -1291,7 +1291,8 @@ class SplitKDenseGemmKernel:
                         else:
                             _tc_mma_ts(tb, ta, bd, idesc, acc)
             elif cutlass.const_expr(not (self.ko & 1)):
-                for k_block in range(mma_inst_tile_k):
+                # HCX5 KO 64 (rig only, timing): issue the first half of each k-tile's MMAs (D-K32 chain proxy)
+                for k_block in range(mma_inst_tile_k >> ((self.ko >> 6) & 1)):
                     if k_block == 0:
                         mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
                     else:
