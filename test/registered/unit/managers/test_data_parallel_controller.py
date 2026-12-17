@@ -10,7 +10,8 @@ inject only the attrs the schedulers read (`workers`, `_active_workers`, `_drain
 attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock. The
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
 those. The abort-route test also sets `control_message_step` and builds the real
-dispatch table with `init_dispatcher`.
+dispatch table with `init_dispatcher`. The bind-at-landing tests also set `landing`,
+`context`, `_prefill_sockets` and `recv_from_prefill`.
 """
 
 import importlib
@@ -23,6 +24,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -40,11 +42,16 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.dp_decode_placement import (
     DecodePlacementBudget,
     DecodeRebind,
+    LandingBinder,
+    landing_placement_from_env,
     rebind_endpoint,
+    step_pick,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    DecodeBootstrapEndpointsReq,
+    DecodeRoomRelayReq,
     TokenizedGenerateReqInput,
     msgpack_decode,
     msgpack_encode,
@@ -769,6 +776,362 @@ class TestDecodeRebind(CustomTestCase):
         self.assertIs(ctl.workers[2].send_pyobj.call_args.args[0], req)
         ctl.workers[0].send_pyobj.assert_not_called()
         self.assertEqual(ctl.decode_placement.reqs[2], 1)
+
+
+class TestDecodeBindAtLanding(CustomTestCase):
+    """Bind at landing: the controller sends a decode room's BOOTSTRAP, holds the
+    request and places it by step_pick when the prefill reports it ready."""
+
+    ENDPOINTS = [("10.0.0.1", 9001), ("10.0.0.2", 9002)]
+
+    @classmethod
+    def _endpoints(cls):
+        """Prefill p0:8998, DP rank 1 of 2, rooms follow the bootstrap room."""
+        return DecodeBootstrapEndpointsReq(
+            bootstrap_addr="p0:8998",
+            prefill_dp_rank=1,
+            endpoints=list(cls.ENDPOINTS),
+            fan_in=2,
+            dp_size=2,
+            follow_bootstrap_room=True,
+        )
+
+    @staticmethod
+    def _binder(now, timeout_s=30.0):
+        return LandingBinder(("10.0.0.9", 7000), timeout_s, clock=lambda: now[0])
+
+    @staticmethod
+    def _gen(room, rid="r", **fields):
+        return TokenizedGenerateReqInput(
+            rid=rid,
+            input_text="",
+            input_ids=[0] * 50,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_host="p0",
+            bootstrap_port=8998,
+            bootstrap_room=room,
+            **fields,
+        )
+
+    def _controller(self, now):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.decode_placement = TestDecodeRebind._placement(2, now)
+        ctl.refresh_load_budget = MagicMock()
+        ctl.landing = self._binder(now)
+        ctl.landing.learn(self._endpoints())
+        ctl.context = MagicMock(name="context")
+        ctl._prefill_sockets = {}
+        ctl.recv_from_prefill = MagicMock()
+        return ctl
+
+    def test_step_pick_weighs_the_busiest_count_against_the_busiest_context(self):
+        # J(r) = w * max_k n'_k + max_k c'_k: rank 0 900, rank 1 300 + 550 = 850.
+        self.assertEqual(
+            step_pick([0, 1], [100, 500], [3, 1], [0, 0], [0, 0], 50, 100), 1
+        )
+        tokens, reqs, caps = [100, 1000], [5, 1], [0, 0]
+        # w = 1000: a 6th request on rank 0 costs 7000; 1200 tokens on rank 1, 6200.
+        self.assertEqual(step_pick([0, 1], tokens, reqs, caps, caps, 200, 1000), 1)
+        # w = 1: rank 0 costs 6 + 1000 = 1006; rank 1, 5 + 1200 = 1205.
+        self.assertEqual(step_pick([0, 1], tokens, reqs, caps, caps, 200, 1), 0)
+
+    def test_step_pick_ties_go_to_the_least_own_load_then_the_lower_rank(self):
+        caps = [0, 0, 0]
+        # Ranks 1 and 2 both leave J = 50 + 1000; rank 2's own load 190 < 280.
+        self.assertEqual(
+            step_pick([0, 1, 2], [1000, 200, 100], [5, 2, 3], caps, caps, 50, 10), 2
+        )
+        self.assertEqual(
+            step_pick([2, 1], [1000, 100, 100], [5, 2, 2], caps, caps, 50, 10), 1
+        )
+
+    def test_step_pick_uses_a_rank_that_does_not_fit_only_when_none_fits(self):
+        args = ([0, 1], [100, 500], [3, 1])
+        # Rank 1, the objective's pick, would hold 550 tokens and a 2nd request.
+        self.assertEqual(step_pick(*args, [0, 550], [0, 0], 50, 100), 1)
+        self.assertEqual(step_pick(*args, [0, 520], [0, 0], 50, 100), 0)
+        self.assertEqual(step_pick(*args, [0, 0], [0, 1], 50, 100), 0)
+        # Rank 0 is full too: back to the objective.
+        self.assertEqual(step_pick(*args, [120, 520], [0, 0], 50, 100), 1)
+        self.assertEqual(step_pick(*args, [0, 0], [3, 1], 50, 100), 1)
+
+    def test_place_at_landing_records_each_pick_in_the_ledger(self):
+        budget = TestDecodeRebind._placement(2, [10.0])
+        # Idle ranks tie to rank 0; the ledger then makes rank 1 the cheaper step.
+        self.assertEqual(budget.place_at_landing([0, 1], 50), 0)
+        self.assertEqual(budget.place_at_landing([0, 1], 50), 1)
+        self.assertEqual((budget.reqs, budget.tokens), ([1, 1], [50, 50]))
+        self.assertEqual(list(budget.inflight[1]), [(10.0, 50)])
+
+    def test_hold_waits_until_a_rank_told_the_prefills_endpoints(self):
+        binder = self._binder([100.0])
+        req = self._gen(7)
+        self.assertIsNone(binder.hold(req))
+        self.assertIsNone(req.disagg_prefill_dp_rank)
+        binder.learn(self._endpoints())
+        self.assertEqual(binder.hold(req), (self.ENDPOINTS, 2))
+        self.assertEqual(req.disagg_prefill_dp_rank, 1)  # room 7 % dp_size 2
+        # Already held; prefill DP rank 0 (room 8) is unknown; no room at all.
+        self.assertIsNone(binder.hold(self._gen(7)))
+        self.assertIsNone(binder.hold(self._gen(8)))
+        self.assertIsNone(binder.hold(self._gen(None)))
+        # A prefill DP rank the frontend named wins over the room.
+        self.assertIsNotNone(binder.hold(self._gen(8, disagg_prefill_dp_rank=1)))
+
+    def test_plain_ready_lands_and_any_other_message_bootstraps(self):
+        now = [100.0]
+        binder = self._binder(now)
+        binder.learn(self._endpoints())
+        land, failed, keyed = self._gen(7), self._gen(9), self._gen(11)
+        for req in (land, failed, keyed):
+            binder.hold(req)
+        now[0] = 104.0
+
+        self.assertEqual(binder.on_message([b"7", b"2", b"0", b""]), ("land", land))
+        self.assertEqual(
+            binder.on_message([b"9", b"0", b"0", b"boom"]), ("bootstrapped", failed)
+        )
+        ready_with_key = [b"11", b"2", b"0", b"WINDOW_KEY", b"k"]
+        self.assertEqual(binder.on_message(ready_with_key), ("bootstrapped", keyed))
+
+        self.assertEqual(
+            (land.disagg_bootstrap_by, land.disagg_bootstrap_age_s, land.disagg_landed),
+            ("10.0.0.9:7000", 4.0, True),
+        )
+        for req in (failed, keyed):
+            self.assertEqual(
+                (req.disagg_bootstrap_by, req.disagg_landed), ("10.0.0.9:7000", False)
+            )
+        self.assertEqual((binder.held, binder.held_rid), ({}, {}))
+
+    def test_dispatched_room_relays_to_its_rank_and_drops_a_later_ready(self):
+        binder = self._binder([100.0])
+        binder.learn(self._endpoints())
+        binder.hold(self._gen(7))
+        binder.on_message([b"7", b"2", b"0"])
+        binder.bound(7, 3)
+
+        self.assertIsNone(binder.on_message([b"7", b"2", b"1"]))
+        self.assertEqual(binder.on_message([b"7", b"4", b"0"]), ("relay", 3))
+        self.assertEqual(
+            binder.on_message([b"ABORT_ACK", b"7", b"8", b"REQUEST"]), ("relay", 3)
+        )
+        # Unknown rooms and malformed messages are dropped.
+        self.assertIsNone(binder.on_message([b"8", b"0", b"0"]))
+        self.assertIsNone(binder.on_message([b"BOOTSTRAP"]))
+        counts = binder.counts
+        self.assertEqual((counts["land"], counts["relay"], counts["dropped"]), (1, 2, 2))
+
+    def test_expired_releases_rooms_held_past_the_waiting_timeout(self):
+        now = [100.0]
+        binder = self._binder(now, timeout_s=30.0)
+        binder.learn(self._endpoints())
+        late, landed = self._gen(7), self._gen(9)
+        binder.hold(late)
+        binder.hold(landed)
+        binder.on_message([b"9", b"2", b"0"])
+        now[0] = 120.0
+        again = self._gen(9)  # the landed room, held again
+        binder.hold(again)
+
+        now[0] = 129.0
+        self.assertEqual(binder.expired(), [])
+        now[0] = 130.0
+        self.assertEqual(binder.expired(), [late])
+        self.assertEqual(
+            (late.disagg_bootstrap_age_s, late.disagg_landed), (30.0, False)
+        )
+        now[0] = 150.0
+        self.assertEqual(binder.expired(), [again])
+
+    def test_take_releases_held_requests_an_abort_names(self):
+        binder = self._binder([100.0])
+        binder.learn(self._endpoints())
+        a1, a2, b1 = (
+            self._gen(7, rid="a-1"),
+            self._gen(9, rid="a-2"),
+            self._gen(11, rid="b-1"),
+        )
+        for req in (a1, a2, b1):
+            binder.hold(req)
+
+        self.assertEqual(binder.take(AbortReq(rid="a-")), [a1, a2])
+        self.assertEqual(binder.take(AbortReq(rid="a-")), [])
+        self.assertEqual(binder.take(AbortReq(abort_all=True)), [b1])
+        self.assertEqual(
+            [(r.disagg_bootstrap_by, r.disagg_landed) for r in (a1, b1)],
+            [("10.0.0.9:7000", False)] * 2,
+        )
+        self.assertEqual((binder.held, binder.held_rid), ({}, {}))
+
+    def test_bound_rooms_relay_for_two_waiting_timeouts(self):
+        now = [100.0]
+        binder = self._binder(now, timeout_s=30.0)
+        binder.bound(7, 3)
+        now[0] = 159.0
+        binder.bound(9, 1)
+        self.assertEqual(binder.on_message([b"7", b"4", b"0"]), ("relay", 3))
+        now[0] = 160.0
+        binder.bound(11, 0)
+        self.assertIsNone(binder.on_message([b"7", b"4", b"0"]))
+        self.assertEqual(binder.on_message([b"9", b"4", b"0"]), ("relay", 1))
+
+    def test_scheduler_bootstraps_at_the_controller_whatever_the_pin(self):
+        ctl = self._controller([100.0])
+        socks = {}
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.get_zmq_socket",
+            side_effect=lambda ctx, kind, ep, bind: socks.setdefault(ep, MagicMock()),
+        ) as connect:
+            ctl.total_tokens_scheduler(self._gen(7, routed_dp_rank=0))
+            ctl.total_tokens_scheduler(self._gen(9, routed_dp_rank=0))
+
+        # One PUSH socket per prefill endpoint, kept across rooms.
+        self.assertEqual(connect.call_count, 2)
+        connect.assert_any_call(ctl.context, zmq.PUSH, "tcp://10.0.0.1:9001", False)
+        for endpoint in ("tcp://10.0.0.1:9001", "tcp://10.0.0.2:9002"):
+            self.assertEqual(
+                [c.args[0] for c in socks[endpoint].send_multipart.call_args_list],
+                [
+                    [b"BOOTSTRAP", room, b"10.0.0.9", b"7000", b"2"]
+                    for room in (b"7", b"9")
+                ],
+            )
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_not_called()
+        self.assertEqual(list(ctl.landing.held), [7, 9])
+
+    def test_scheduler_places_at_arrival_until_a_rank_tells_the_endpoints(self):
+        ctl = self._controller([100.0])
+        # Prefill DP rank 0 (room 8) has no endpoints yet; the pin is ignored.
+        req = self._gen(8, routed_dp_rank=1)
+        ctl.total_tokens_scheduler(req)
+
+        ctl.refresh_load_budget.assert_called_once_with()
+        ctl.workers[0].send_pyobj.assert_called_once()
+        self.assertIs(ctl.workers[0].send_pyobj.call_args.args[0], req)
+        ctl.workers[1].send_pyobj.assert_not_called()
+        self.assertEqual((ctl.decode_placement.reqs, ctl.landing.held), ([1, 0], {}))
+
+    def test_poll_lands_bootstraps_relays_and_expires(self):
+        now = [100.0]
+        ctl = self._controller(now)
+        land, failed, late = self._gen(7), self._gen(9), self._gen(11)
+        for req in (land, failed, late):
+            ctl.landing.hold(req)
+        now[0] = 130.0  # past the waiting timeout of every held room
+        failure, success = [b"9", b"0", b"0", b"boom"], [b"7", b"4", b"0"]
+        ctl.recv_from_prefill.recv_multipart.side_effect = [
+            [b"7", b"2", b"0"],
+            failure,
+            success,
+            zmq.Again(),
+        ]
+
+        ctl.poll_prefill_messages()
+
+        sent = [[c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers]
+        # Rank 0, then rank 1 (the cheaper step), then the tie again; each relay
+        # follows its request on the same rank.
+        self.assertEqual(sent[0], [land, DecodeRoomRelayReq(frames=success), late])
+        self.assertEqual(sent[1], [failed, DecodeRoomRelayReq(frames=failure)])
+        self.assertEqual(
+            [r.disagg_landed for r in (land, failed, late)], [True, False, False]
+        )
+        self.assertEqual(
+            {room: owner[0] for room, owner in ctl.landing.owner.items()},
+            {7: 0, 9: 1, 11: 0},
+        )
+
+    def test_poll_aborts_a_held_request_no_rank_can_take(self):
+        ctl = self._controller([100.0])
+        req = self._gen(7)
+        ctl.landing.hold(req)
+        ctl._active_workers = []
+        ctl._abort_undispatchable = MagicMock()
+        ctl.recv_from_prefill.recv_multipart.side_effect = [
+            [b"7", b"0", b"0", b"boom"],
+            zmq.Again(),
+        ]
+
+        ctl.poll_prefill_messages()
+
+        ctl._abort_undispatchable.assert_called_once_with(
+            req, "No active DP workers are available for routing."
+        )
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_not_called()
+        self.assertEqual(ctl.landing.owner, {})
+
+    def test_abort_dispatches_held_requests_before_forwarding(self):
+        ctl = self._controller([100.0])
+        ctl.control_message_step = 1
+        ctl.init_dispatcher()
+        victim, other = self._gen(7, rid="victim"), self._gen(9, rid="other")
+        ctl.landing.hold(victim)
+        ctl.landing.hold(other)
+        abort = AbortReq(rid="victim")
+
+        ctl._request_dispatcher(abort)
+
+        sent = [[c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers]
+        self.assertEqual(sent, [[victim, abort], [abort]])
+        self.assertFalse(victim.disagg_landed)
+        self.assertEqual(list(ctl.landing.held), [9])
+
+    def test_event_loop_hands_prefill_endpoints_to_the_binder(self):
+        now = [100.0]
+        ctl = self._controller(now)
+        ctl.landing = self._binder(now)  # nothing learned yet
+        ctl.soft_watchdog = MagicMock()
+        ctl.recv_from_tokenizer = MagicMock()
+        ctl.recv_from_tokenizer.recv_pyobj.side_effect = zmq.Again()
+        ctl.recv_rebound = MagicMock()
+        ctl.recv_rebound.recv_pyobj.side_effect = [self._endpoints(), zmq.Again()]
+        ctl.dispatch_rebound = MagicMock()
+        ctl.poll_prefill_messages = MagicMock(side_effect=RuntimeError("end of loop"))
+
+        with self.assertRaisesRegex(RuntimeError, "end of loop"):
+            ctl.event_loop()
+
+        ctl.dispatch_rebound.assert_not_called()
+        self.assertEqual(ctl.landing.targets, {("p0:8998", 1): (self.ENDPOINTS, 2)})
+        self.assertEqual(ctl.landing.prefills, {"p0:8998": (2, True)})
+
+    def test_landing_placement_from_env_rejects_what_it_cannot_serve(self):
+        ok = ("prefill_complete", 1, 1, "mooncake")
+        on = {
+            "SGLANG_DP_DECODE_BIND_AT_LANDING": "1",
+            "SGLANG_DP_DECODE_PLACEMENT": "1",
+            "SGLANG_DP_DECODE_REBIND": "0",
+        }
+        with patch.dict("os.environ", {"SGLANG_DP_DECODE_BIND_AT_LANDING": "0"}):
+            self.assertFalse(landing_placement_from_env("early", 2, 2, "nixl"))
+        with patch.dict("os.environ", on):
+            self.assertTrue(landing_placement_from_env(*ok))
+            for config in (
+                ("early", 1, 1, "mooncake"),
+                ("prefill_complete", 2, 1, "mooncake"),
+                ("prefill_complete", 1, 2, "mooncake"),
+                ("prefill_complete", 1, 1, "nixl"),
+            ):
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    landing_placement_from_env(*config)
+            for env in (
+                {"SGLANG_DP_DECODE_REBIND": "1"},
+                {"SGLANG_DP_DECODE_PLACEMENT": "0"},
+            ):
+                with self.subTest(env=env), patch.dict("os.environ", env):
+                    with self.assertRaises(ValueError):
+                        landing_placement_from_env(*ok)
 
 
 _RECEIVER = "sglang.srt.managers.scheduler_components.request_receiver."
