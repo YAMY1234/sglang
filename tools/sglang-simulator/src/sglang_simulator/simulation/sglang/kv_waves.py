@@ -24,7 +24,7 @@ _UINT64_MASK = (1 << 64) - 1
 
 
 def room_transfer_queue(room: int, transfer_queues: int) -> int:
-    """Mirror Mooncake's ``_mix_room_id(room) % len(transfer_queues)``."""
+    """The SplitMix64 hash of ``room`` modulo ``transfer_queues``."""
     mixed = (room + 0x9E3779B97F4A7C15) & _UINT64_MASK
     mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
     mixed = ((mixed ^ (mixed >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK

@@ -137,7 +137,6 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
-        mgr.enable_room_queue_sharding = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
         mgr._staging_lock = threading.Lock()
@@ -673,11 +672,9 @@ class TestAllocationIntegration(CustomTestCase):
         puts = []
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.enable_all_cp_ranks_for_transfer = False
-        mgr.transfer_queues = [
-            SimpleNamespace(
-                put=lambda chunk: puts.append((chunk, threading.current_thread()))
-            )
-        ]
+        mgr._transfer_scheduler = SimpleNamespace(
+            put=lambda chunk: puts.append((chunk, threading.current_thread()))
+        )
         return puts
 
     def scheduler_with_parked_req(self, sender):
@@ -1377,11 +1374,11 @@ class TestAllocationIntegration(CustomTestCase):
         stage.disaggregation_mode = DisaggregationMode.PREFILL
         # A destination and a queue, so only the Failed status drops the chunk.
         stage.transfer_infos[1] = {"decode:1234": Mock()}
-        stage.transfer_queues = [Mock()]
+        stage._transfer_scheduler = Mock()
         stage.record_failure(1, "decode session failed")
         stage.update_status(1, KVPoll.Failed)
         stage.add_transfer_request(1, [], slice(0, 0), True, aux_index=0)
-        stage.transfer_queues[0].put.assert_not_called()
+        stage._transfer_scheduler.put.assert_not_called()
         self.abort_on_every_stage(stages, senders)
         self.assertEqual(senders[0].poll_pp_release(), KVPoll.Failed)
 

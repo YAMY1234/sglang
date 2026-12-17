@@ -276,6 +276,9 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
             def get(self):
                 return SimpleNamespace(room=9)
 
+            def done(self, chunk, *, requeue):
+                pass
+
         # A worker whose send raises (here: whatever it reads first is
         # missing, as a timed-out aux send raises out of the same body).
         worker = SimpleNamespace(

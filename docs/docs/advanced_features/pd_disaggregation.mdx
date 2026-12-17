@@ -334,13 +334,8 @@ The `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` environment variable enables the custom me
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`SGLANG_DISAGGREGATION_QUEUE_SIZE`**</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Sets the number of parallel transfer queues. KV cache transfers are sharded into these queues by destination decode instance, so transfers to different decode instances can share the threads and the transfer bandwidth at the same time. With <code>SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING</code> on, Mooncake shards them by bootstrap room instead, so a value greater than 1 also helps with a single decode instance. If it is set to <code>1</code>, requests are transferred one by one in FCFS order.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With Mooncake, sets how many requests one decode instance can have in transfer at once. Mooncake runs twice this many transfer threads, shared by all decode instances, so a decode instance whose transfers hang holds at most this many threads and the rest keep serving the other decode instances. Each thread gets <code>SGLANG_DISAGGREGATION_THREAD_POOL_SIZE / SGLANG_DISAGGREGATION_QUEUE_SIZE</code> executor threads. With NIXL, sets the number of parallel transfer queues, sharded by destination decode instance. If it is set to <code>1</code>, the requests to one decode instance are transferred one by one in FCFS order.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`4`</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING`**</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Spread one decode's rooms over all Mooncake transfer queues (#42163). Off by default: a dead decode then stalls only one transfer worker for one <code>MC_TRANSFER_TIMEOUT</code>. On: higher transfer throughput, but a single dead decode stalls every transfer worker on the prefill rank for about one timeout.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES`**</td>

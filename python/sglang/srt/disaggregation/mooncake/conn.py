@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -60,8 +60,8 @@ from sglang.srt.disaggregation.common.staging_handler import (
 )
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
-    FastQueue,
     TransferKVChunk,
+    TransferScheduler,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     contiguous_runs,
@@ -150,16 +150,6 @@ FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
     "Number of mooncake_session_ids un-blacklisted via probe.",
 )
-
-_UINT64_MASK = (1 << 64) - 1
-
-
-def _mix_room_id(room: int) -> int:
-    """Return the SplitMix64 hash of an integer room ID."""
-    mixed = (room + 0x9E3779B97F4A7C15) & _UINT64_MASK
-    mixed = ((mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
-    mixed = ((mixed ^ (mixed >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
-    return (mixed ^ (mixed >> 31)) & _UINT64_MASK
 
 
 @dataclasses.dataclass
@@ -300,9 +290,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
-        self.enable_room_queue_sharding = (
-            envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
-        )
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -360,34 +347,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
-            transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
-            self.transfer_queues: List[FastQueue] = [
-                FastQueue() for _ in range(transfer_queue_size)
-            ]
-            assert transfer_thread_pool_size >= transfer_queue_size, (
+            max_inflight_per_decode = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
+            assert transfer_thread_pool_size >= max_inflight_per_decode, (
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
-                f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={transfer_queue_size}."
+                f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={max_inflight_per_decode}."
             )
+            self._transfer_scheduler = TransferScheduler(
+                max_inflight_per_target=max_inflight_per_decode,
+                target_of=self._transfer_target,
+            )
+            # Twice the per-decode cap: a decode whose sends hang leaves half
+            # of the workers to the other decodes.
             self.executors = [
                 concurrent.futures.ThreadPoolExecutor(
-                    transfer_thread_pool_size // transfer_queue_size,
+                    transfer_thread_pool_size // max_inflight_per_decode,
                     initializer=bind_thread_to_device,
                     initargs=(self.kv_args.gpu_id,),
                 )
-                for _ in range(transfer_queue_size)
+                for _ in range(2 * max_inflight_per_decode)
             ]
             self.enable_custom_mem_pool, self.custom_mem_pool_type = (
                 check_mooncake_custom_mem_pool_enabled()
             )
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
-                self._init_staging_buffers(len(self.transfer_queues))
-            for i, (queue, executor) in enumerate(
-                zip(self.transfer_queues, self.executors)
-            ):
+                self._init_staging_buffers(len(self.executors))
+            for i, executor in enumerate(self.executors):
                 # Track the thread so teardown() can join it: otherwise every
                 # P->D->P flip that re-enters PREFILL leaks threads
-                # (each parked forever in FastQueue.get()).
+                # (each parked forever in TransferScheduler.get()).
                 # transfer_worker makes device calls (wait_event.synchronize());
                 # a thread without a current device would run them on device 0
                 # and open a second context on another rank's GPU.
@@ -396,7 +384,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     args=(
                         self.kv_args.gpu_id,
                         self.transfer_worker,
-                        queue,
+                        self._transfer_scheduler,
                         executor,
                         (
                             self._staging_ctx.buffers[i]
@@ -481,16 +469,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if heartbeat_shutdown is not None:
             heartbeat_shutdown.set()
 
-        # Transfer workers (PREFILL role) park in FastQueue.get(), which has no
-        # timeout; push a None sentinel per shard to wake and stop them so the
-        # join below returns instead of leaking the thread.
-        for queue in getattr(self, "transfer_queues", []):
-            try:
-                queue.put(None)
-            except Exception:
-                logger.exception(
-                    "Failed to signal mooncake transfer worker on teardown"
-                )
+        # Transfer workers (PREFILL role) park in TransferScheduler.get(), which
+        # has no timeout; close it to wake and stop them so the join below
+        # returns instead of leaking the threads.
+        transfer_scheduler = getattr(self, "_transfer_scheduler", None)
+        if transfer_scheduler is not None:
+            transfer_scheduler.close()
 
         # Shutdown thread pool executors (PREFILL role).
         for executor in getattr(self, "executors", []):
@@ -509,8 +493,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             t.join(timeout=3.0)
         self._worker_threads = []
 
-        # Drop the queues so their buffered tasks/senders are released too.
-        self.transfer_queues = []
+        # Drop the scheduler so its buffered tasks/senders are released too.
+        self._transfer_scheduler = None
 
         # Close cached PUSH sockets (used by _connect for status sync).
         with self._socket_lock:
@@ -612,7 +596,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         target_info,
         chunked_dst_kv_indice,
         executor,
-        queue,
     ):
         """Execute staging transfer for one chunk. Returns (ret, deferred).
 
@@ -638,12 +621,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "reduce chunked_prefill_size."
                 )
                 return (-1, False)
-            # Not ready yet: wait (bounded) for a watermark advance, then
-            # re-enqueue to retry. A plain block-until-ready would head-of-line
-            # block other rooms on this single worker thread.
+            # Not ready yet: wait (bounded) for a watermark advance, then let
+            # the caller re-enqueue to retry. A plain block-until-ready would
+            # keep this worker from the other rooms.
             with self._staging_ctx.watermark_cv:
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
-            queue.put(kv_chunk)
             return (-1, True)
 
         ret = staging_strategy.transfer(
@@ -3232,7 +3214,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def transfer_worker(
         self,
-        queue: FastQueue,
+        transfer_scheduler: TransferScheduler,
         executor: concurrent.futures.ThreadPoolExecutor,
         staging_buffer=None,
         worker_index=0,
@@ -3247,11 +3229,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
+            # When staging transfer is not yet ready (watermark/allocation pending),
+            # the chunk is re-enqueued and we break out of the req loop to retry later.
+            staging_deferred = False
             try:
-                kv_chunk = queue.get()
-                # teardown() pushes a None sentinel to unblock get() and stop
-                # the worker: FastQueue.get() blocks indefinitely, so checking
-                # _stopped alone can never wake a parked worker during a role switch.
+                kv_chunk = transfer_scheduler.get()
+                # teardown() closes the scheduler to unblock get() and stop the
+                # worker: get() blocks indefinitely, so checking _stopped alone
+                # can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
                 if self.enable_trace:
@@ -3319,9 +3304,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 polls = []
                 dst_ranks_infos = []
-                # When staging transfer is not yet ready (watermark/allocation pending),
-                # the chunk is re-enqueued and we break out of the req loop to retry later.
-                staging_deferred = False
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
@@ -3521,11 +3503,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info,
                                 chunked_dst_kv_indice,
                                 executor,
-                                queue,
                             )
                             if deferred:
                                 staging_deferred = True
-                                # Chunk re-enqueued; stop processing remaining reqs for this chunk
+                                # Chunk re-enqueued below; stop processing remaining reqs for this chunk
                                 break
                         else:
                             ret = self.send_kvcache_slice(
@@ -3717,6 +3698,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise RuntimeError(
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
+            finally:
+                # Also when this worker dies, so the other workers can still
+                # serve the room and its target.
+                if kv_chunk is not None:
+                    transfer_scheduler.done(kv_chunk, requeue=staging_deferred)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
@@ -4071,20 +4057,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        if self.enable_room_queue_sharding:
-            # DP attention routes a room to rank bootstrap_room % dp_size,
-            # so rooms on one rank share a residue; mix all bits first.
-            shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
-        else:
-            # NOTE(shangming): sharding according to the dst_infos to make sure
-            # requests with the same dst_sessions will be added into the same
-            # queue, which enables early abort with failed sessions.
-            dst_infos = self.transfer_infos.get(kv_chunk.room, {})
-            session_port_sum = sum(
-                int(session.rsplit(":", 1)[1]) for session in dst_infos
-            )
-            shard_idx = session_port_sum % len(self.transfer_queues)
-        self.transfer_queues[shard_idx].put(kv_chunk)
+        self._transfer_scheduler.put(kv_chunk)
+
+    def _transfer_target(self, kv_chunk: TransferKVChunk) -> FrozenSet[str]:
+        """The decode sessions of the chunk's room, which the transfer scheduler
+        caps as one target. Complete once the room has left Bootstrapping, which
+        is before its first chunk is queued."""
+        return frozenset(self.transfer_infos.get(kv_chunk.room, ()))
+
+    def _num_transfer_workers(self) -> int:
+        return len(self.executors)
 
     def get_session_id(self):
         return self.transport.session_id

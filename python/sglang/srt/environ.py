@@ -886,6 +886,8 @@ class Envs:
     # NOTE: For SGLANG_DISAGGREGATION_THREAD_POOL_SIZE, the effective default is
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
+    # Mooncake: rooms of one decode in flight at once, on twice as many shared
+    # transfer threads. NIXL: number of transfer queues.
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
@@ -1052,12 +1054,6 @@ class Envs:
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
-    # Spread one decode's rooms over all Mooncake transfer queues (#42163).
-    # Off by default: a dead decode then stalls only one transfer worker for
-    # one MC_TRANSFER_TIMEOUT. On: higher transfer throughput, but a single
-    # dead decode stalls every transfer worker on the prefill rank for about
-    # one timeout.
-    SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
@@ -3108,6 +3104,11 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    "SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING": _DeprecatedEnv(
+        note="Mooncake transfer threads are shared by all decode instances and "
+        "SGLANG_DISAGGREGATION_QUEUE_SIZE caps the rooms one decode has in "
+        "flight; the variable has no effect."
     ),
 }
 

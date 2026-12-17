@@ -1,9 +1,21 @@
 import ctypes
 import dataclasses
+import heapq
+import itertools
 import struct
 import threading
 from collections import deque
-from typing import List, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    Hashable,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import numpy.typing as npt
@@ -110,6 +122,114 @@ class FastQueue:
             while not self._buf:
                 self._cond.wait()
             return self._buf.popleft()
+
+
+class _RoomSends:
+    """A room's queued chunks as (put order, chunk); busy while a worker holds one."""
+
+    __slots__ = ("target", "chunks", "busy")
+
+    def __init__(self, target: Hashable) -> None:
+        self.target = target
+        self.chunks: Deque[Tuple[int, Any]] = deque()
+        self.busy = False
+
+
+class TransferScheduler:
+    """Hands queued chunks (items with a ``room``) to a pool of transfer workers.
+
+    A room's chunks go out one at a time, in put order. At most
+    ``max_inflight_per_target`` rooms of one target are held by workers at once,
+    so a target whose sends hang ties up at most that many workers. Within a
+    target the oldest queued chunk goes first; targets take turns.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_inflight_per_target: int,
+        target_of: Callable[[Any], Hashable],
+    ):
+        self._max_inflight = max_inflight_per_target
+        # Called for a room's first chunk, when nothing of it is queued or held.
+        self._target_of = target_of
+        self._cond = threading.Condition()
+        self._put_order = itertools.count()
+        self._rooms: Dict[int, _RoomSends] = {}
+        # Per target, a heap of (put order of the head chunk, room) of the rooms
+        # with a queued chunk and none held.
+        self._ready: Dict[Hashable, List[Tuple[int, int]]] = {}
+        self._inflight: Dict[Hashable, int] = {}
+        # Targets with a ready room and under the cap, each listed once.
+        self._servable: Deque[Hashable] = deque()
+        self._closed = False
+
+    def put(self, chunk) -> None:
+        with self._cond:
+            room = self._rooms.get(chunk.room)
+            if room is None:
+                room = self._rooms[chunk.room] = _RoomSends(self._target_of(chunk))
+            room.chunks.append((next(self._put_order), chunk))
+            if not room.busy and len(room.chunks) == 1:
+                self._make_ready(chunk.room, room)
+
+    def get(self):
+        """Block for the next chunk; None once closed with nothing to hand out."""
+        with self._cond:
+            while not self._servable:
+                if self._closed:
+                    return None
+                self._cond.wait()
+            target = self._servable.popleft()
+            ready = self._ready[target]
+            _, room_id = heapq.heappop(ready)
+            room = self._rooms[room_id]
+            room.busy = True
+            inflight = self._inflight.get(target, 0) + 1
+            self._inflight[target] = inflight
+            if not ready:
+                del self._ready[target]
+            elif inflight < self._max_inflight:
+                self._servable.append(target)
+            if self._servable:
+                self._cond.notify()
+            return room.chunks.popleft()[1]
+
+    def done(self, chunk, *, requeue: bool = False) -> None:
+        """Release a chunk taken by get(). With requeue, put it back at the head
+        of its room, behind every chunk now queued for its target."""
+        with self._cond:
+            room = self._rooms[chunk.room]
+            room.busy = False
+            if requeue:
+                room.chunks.appendleft((next(self._put_order), chunk))
+            target = room.target
+            inflight = self._inflight.pop(target) - 1
+            if inflight:
+                self._inflight[target] = inflight
+            if inflight == self._max_inflight - 1 and target in self._ready:
+                self._servable.append(target)
+                self._cond.notify()
+            # After close, handing a retried chunk out again would keep its
+            # worker alive; the room stays parked instead.
+            if room.chunks and not (requeue and self._closed):
+                self._make_ready(chunk.room, room)
+            elif not room.chunks:
+                del self._rooms[chunk.room]
+
+    def close(self) -> None:
+        """Wake every worker: get() returns None once nothing is left to hand out."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def _make_ready(self, room_id: int, room: _RoomSends) -> None:
+        ready = self._ready.setdefault(room.target, [])
+        heapq.heappush(ready, (room.chunks[0][0], room_id))
+        if self._inflight.get(room.target, 0) < self._max_inflight:
+            if len(ready) == 1:
+                self._servable.append(room.target)
+            self._cond.notify()
 
 
 class AuxDataCodec:

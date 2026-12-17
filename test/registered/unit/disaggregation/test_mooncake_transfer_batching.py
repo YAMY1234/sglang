@@ -1,10 +1,10 @@
 import concurrent.futures
 import ctypes
+import time
 import unittest
 from collections import defaultdict
 from functools import partial
-from queue import SimpleQueue
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +14,7 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
+    TransferScheduler,
     contiguous_units,
     group_concurrent_contiguous,
 )
@@ -24,7 +25,6 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -34,97 +34,231 @@ FOREGROUND = TransferIntent.FOREGROUND
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
-class TestMooncakeTransferQueueSharding(CustomTestCase):
-    @staticmethod
-    def _make_manager(rooms, queue_count=4):
-        queued_rooms = [[] for _ in range(queue_count)]
-        queues = [
-            SimpleNamespace(
-                put=lambda chunk, queue_index=queue_index: queued_rooms[
-                    queue_index
-                ].append(chunk.room)
+def _closed_scheduler(*chunks):
+    """A one-decode scheduler holding ``chunks``, closed so that a transfer
+    worker returns once it has sent them."""
+    queue = TransferScheduler(max_inflight_per_target=1, target_of=lambda chunk: None)
+    for chunk in chunks:
+        queue.put(chunk)
+    queue.close()
+    return queue
+
+
+def _start_workers(manager, queue, count):
+    workers = [
+        Thread(
+            target=MooncakeKVManager.transfer_worker,
+            args=(manager, queue, MagicMock()),
+            daemon=True,
+        )
+        for _ in range(count)
+    ]
+    for worker in workers:
+        worker.start()
+    return workers
+
+
+class TestMooncakeTransferScheduler(CustomTestCase):
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not met")
+            time.sleep(0.01)
+
+    def test_one_room_in_flight_per_decode_keeps_put_order(self):
+        """At SGLANG_DISAGGREGATION_QUEUE_SIZE=1 one decode's chunks go out in
+        put order, as from the single FCFS queue."""
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: "decode"
+        )
+        put, taken = [], []
+
+        def put_chunk(room):
+            put.append(SimpleNamespace(room=room))
+            queue.put(put[-1])
+
+        def send_next():
+            taken.append(queue.get())
+            queue.done(taken[-1])
+
+        # Room 1's second chunk is queued before room 2's first one, and its
+        # third one while the second still waits.
+        for room in (1, 1, 2):
+            put_chunk(room)
+        send_next()
+        put_chunk(1)
+        put_chunk(3)
+        for _ in range(4):
+            send_next()
+
+        self.assertEqual(taken, put)
+        self.assertEqual((queue._rooms, queue._ready, queue._inflight), ({}, {}, {}))
+
+    def test_a_retried_chunk_keeps_its_room_order_and_lets_other_rooms_go(self):
+        """A staging chunk that is not ready yet goes back to the head of its
+        room: the room's later chunk cannot overtake it, and while it waits the
+        decode's other room takes the slot."""
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: "decode"
+        )
+        first, second, other = (SimpleNamespace(room=room) for room in (1, 1, 2))
+        for chunk in (first, second, other):
+            queue.put(chunk)
+
+        self.assertIs(queue.get(), first)
+        queue.done(first, requeue=True)
+        taken = []
+        for _ in range(3):
+            taken.append(queue.get())
+            queue.done(taken[-1])
+
+        self.assertEqual(taken, [other, first, second])
+
+    def test_a_hung_decode_holds_at_most_k_workers(self):
+        """A decode whose sends never return ties up at most K of the 2K
+        workers, however many of its rooms are queued; the other decode's rooms
+        all go out meanwhile."""
+        k = 2
+        hung, healthy = range(20), range(100, 105)
+        manager, _ = TestMooncakeEarlySend._worker(None, rooms=(*hung, *healthy))
+        peer = manager.transfer_infos[hung[0]]["peer"]
+        for room in healthy:
+            manager.transfer_infos[room] = {
+                "healthy": SimpleNamespace(
+                    **{**vars(peer), "mooncake_session_id": "healthy"}
+                )
+            }
+        manager.decode_kv_args_table["healthy"] = manager.decode_kv_args_table["peer"]
+        lock, release = Lock(), Event()
+        in_flight, most_in_flight, healthy_sent = [0], [0], [0]
+
+        def send(session, *args, **kwargs):
+            with lock:
+                if session == "healthy":
+                    healthy_sent[0] += 1
+                    return 0
+                in_flight[0] += 1
+                most_in_flight[0] = max(most_in_flight[0], in_flight[0])
+            release.wait()
+            with lock:
+                in_flight[0] -= 1
+            return 0
+
+        manager.send_kvcache.side_effect = send
+        queue = TransferScheduler(
+            max_inflight_per_target=k,
+            target_of=partial(MooncakeKVManager._transfer_target, manager),
+        )
+        for room in (*hung, *healthy):
+            queue.put(TransferKVChunk(room, [0], slice(0, 1), False, None, None))
+        workers = _start_workers(manager, queue, 2 * k)
+        try:
+            self.wait_until(
+                lambda: healthy_sent[0] == len(healthy) and in_flight[0] == k
             )
-            for queue_index in range(queue_count)
-        ]
-        sessions = {
-            f"decode-host:{port}": object() for port in (15001, 15002, 15003, 15004)
-        }
-        manager = SimpleNamespace(
+        finally:
+            release.set()
+            queue.close()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual(most_in_flight[0], k)
+
+    def test_a_room_sends_one_chunk_at_a_time_in_put_order(self):
+        """No worker takes a room's next chunk before the previous one is done:
+        each finishes, and is counted finished, in put order, and the last one
+        concludes after all of them."""
+        manager, _ = TestMooncakeEarlySend._worker(None)
+        queue = TransferScheduler(
+            max_inflight_per_target=2,
+            target_of=partial(MooncakeKVManager._transfer_target, manager),
+        )
+        vars(manager.transfer_infos[1]["peer"]).update(
+            room=1, required_dst_info_num=1, dst_kv_indices=[10, 11, 12]
+        )
+        vars(manager.decode_kv_args_table["peer"]).update(dst_tp_rank=0)
+        events, sending, release = [], Event(), Event()
+
+        def send(session, indices, *args, **kwargs):
+            events.append(("send", int(indices[0])))
+            if indices[0] == 0:
+                sending.set()
+                self.assertTrue(release.wait(10))
+            events.append(("sent", int(indices[0])))
+            return 0
+
+        manager.send_kvcache.side_effect = send
+        vars(manager).update(
             disaggregation_mode=DisaggregationMode.PREFILL,
-            request_status={room: KVPoll.WaitingForInput for room in rooms},
-            transfer_infos={room: sessions for room in rooms},
-            transfer_queues=queues,
-            send_record=MagicMock(),
-            _send_records={},
-            note_send_enqueued=MagicMock(),
-            # Read as __init__ reads it, so these cases still cover the env var.
-            enable_room_queue_sharding=(
-                envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
+            _transfer_scheduler=queue,
+            _send_records=None,
+            kv_shard_state_peer_only=False,
+            _is_aux_writer=lambda **kwargs: True,
+            send_aux=MagicMock(return_value=0),
+            conclude_transfer=MagicMock(
+                side_effect=lambda **kwargs: events.append("conclude")
             ),
         )
-        manager.check_status = lambda room: manager.request_status[room]
-        manager._hold_until_transfer_info = partial(
-            MooncakeKVManager._hold_until_transfer_info, manager
+        for name in (
+            "_hold_until_transfer_info",
+            "_queue_transfer_chunk",
+            "send_record",
+            "note_send_enqueued",
+            "note_send_finished",
+            "send_counts",
+        ):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+        workers = _start_workers(manager, queue, 2)
+        for start in range(3):
+            MooncakeKVManager.add_transfer_request(
+                manager,
+                bootstrap_room=1,
+                kv_indices=np.array([start], dtype=np.int32),
+                index_slice=slice(start, start + 1),
+                is_last_chunk=start == 2,
+                aux_index=0,
+            )
+        try:
+            self.assertTrue(sending.wait(10))
+            # Closed, get() returns at once: None means nothing is servable.
+            queue.close()
+            self.assertIsNone(queue.get())
+            self.assertEqual(manager.send_counts(1), (3, 0))
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual(
+            events,
+            [
+                *(("send", 0), ("sent", 0), ("send", 1), ("sent", 1)),
+                *(("send", 2), ("sent", 2), "conclude"),
+            ],
         )
-        manager._queue_transfer_chunk = partial(
-            MooncakeKVManager._queue_transfer_chunk, manager
-        )
-        return manager, queued_rooms
+        self.assertEqual(manager.send_counts(1), (3, 3))
 
-    @staticmethod
-    def _enqueue(manager, room):
-        MooncakeKVManager.add_transfer_request(
-            manager,
-            bootstrap_room=room,
-            kv_indices=np.array([room], dtype=np.int32),
-            index_slice=slice(None),
-            is_last_chunk=False,
-        )
+    def test_a_worker_that_raises_frees_its_decode(self):
+        """A worker that dies on one room releases the room's decode, so another
+        worker still sends that decode's next room."""
+        manager, queue = TestMooncakeEarlySend._worker(None, rooms=(1, 2))
+        queue.put(TransferKVChunk(2, [0], slice(0, 1), False, None, None))
+        manager.record_failure = manager.update_status = MagicMock()
+        manager.send_kvcache.side_effect = [RuntimeError("send raised"), 0]
 
-    def test_room_queue_sharding_is_off_by_default(self):
-        self.assertIs(envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get(), False)
+        with self.assertRaisesRegex(RuntimeError, "Transfer thread failed"):
+            MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
-    def test_without_room_queue_sharding_same_sessions_share_one_queue(self):
-        # Off by default: the dst sessions' port sum picks the queue.
-        rooms = range(100, 132)
-        manager, queued_rooms = self._make_manager(rooms)
-
-        for room in rooms:
-            self._enqueue(manager, room)
-
-        expected = [[] for _ in queued_rooms]
-        expected[(15001 + 15002 + 15003 + 15004) % len(expected)] = list(rooms)
-        self.assertEqual(queued_rooms, expected)
-
-    def test_congruent_rooms_distribute_across_queues(self):
-        room_count = 32
-        queue_count = 4
-        # These rooms model one DP shard: their low queue bits are identical.
-        rooms = range(100, 100 + room_count * queue_count, queue_count)
-
-        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
-            manager, queued_rooms = self._make_manager(rooms, queue_count)
-            for room in rooms:
-                self._enqueue(manager, room)
-
-        used_queues = [items for items in queued_rooms if items]
-        self.assertEqual(len(used_queues), min(room_count, queue_count))
-
-    def test_chunks_from_same_room_stay_on_one_queue(self):
-        room = 100
-
-        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
-            manager, queued_rooms = self._make_manager([room])
-            self._enqueue(manager, room)
-            self._enqueue(manager, room)
-
-        used_queues = [items for items in queued_rooms if items]
-        self.assertEqual(len(used_queues), 1)
-        self.assertEqual(used_queues[0], [room, room])
+        self.assertEqual(manager.send_kvcache.call_count, 2)
 
     def test_room_torn_down_before_the_queue_pick_does_not_raise(self):
         room = 100
-        manager, queued_rooms = self._make_manager([room])
+        manager = SimpleNamespace(transfer_infos={})
+        manager._transfer_scheduler = TransferScheduler(
+            max_inflight_per_target=1,
+            target_of=partial(MooncakeKVManager._transfer_target, manager),
+        )
         chunk = TransferKVChunk(
             room=room,
             prefill_kv_indices=np.array([room], dtype=np.int32),
@@ -133,24 +267,22 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             prefill_aux_index=None,
             state_indices=None,
         )
-        manager.transfer_infos.pop(room)
 
-        manager._queue_transfer_chunk(chunk)
+        MooncakeKVManager._queue_transfer_chunk(manager, chunk)
 
-        self.assertEqual([items for items in queued_rooms if items], [[room]])
+        manager._transfer_scheduler.close()
+        self.assertIs(manager._transfer_scheduler.get(), chunk)
 
-    def test_failed_session_skips_chunk_from_another_queue(self):
+    def test_failed_session_skips_chunk_from_another_worker(self):
         """A session failed by one worker must be skipped by every other worker."""
         rooms = (101, 202)
-        manager, first_queue = TestMooncakeEarlySend._worker(None, rooms)
+        manager, queue = TestMooncakeEarlySend._worker(None, rooms)
         manager.send_kvcache.side_effect = [17, 0]
-        second_queue = SimpleQueue()
-        second_queue.put(TransferKVChunk(rooms[1], [0], slice(0, 1), False, None, None))
-        second_queue.put(None)
 
-        MooncakeKVManager.transfer_worker(manager, first_queue, MagicMock())
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
         self.assertIn("peer", manager.failed_sessions)
-        MooncakeKVManager.transfer_worker(manager, second_queue, MagicMock())
+        queue.put(TransferKVChunk(rooms[1], [0], slice(0, 1), False, None, None))
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
         manager.send_kvcache.assert_called_once()
 
@@ -969,13 +1101,12 @@ class TestMooncakeEarlySend(CustomTestCase):
                 self.assertIsNone(kwargs["indices_event"])
 
     @staticmethod
-    def _worker(event, rooms=(1,)):
+    def _worker(event, rooms=(1,), **chunk_fields):
         chunk = TransferKVChunk(
             rooms[0], [0], slice(0, 1), False, None, None, wait_event=event
         )
-        queue = SimpleQueue()
-        queue.put(chunk)
-        queue.put(None)
+        vars(chunk).update(chunk_fields)
+        queue = _closed_scheduler(chunk)
         peer = SimpleNamespace(
             is_dummy=False,
             endpoint="127.0.0.1",
@@ -1040,15 +1171,12 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager.send_kvcache.assert_called_once()
 
     def test_worker_sends_indices_after_copy_completes(self):
-        manager, queue = self._worker(None)
-        chunk = queue.get_nowait()
         host_indices = torch.full((1,), -1, dtype=torch.int32)
-        chunk.prefill_kv_indices = host_indices
-        chunk.indices_event = MagicMock()
-        chunk.indices_event.synchronize.side_effect = lambda: host_indices.fill_(7)
-        queue.get_nowait()  # Replace the stop sentinel after the updated chunk.
-        queue.put(chunk)
-        queue.put(None)
+        indices_event = MagicMock()
+        indices_event.synchronize.side_effect = lambda: host_indices.fill_(7)
+        manager, queue = self._worker(
+            None, prefill_kv_indices=host_indices, indices_event=indices_event
+        )
         sent_indices = []
 
         def transfer(session, indices, *args, **kwargs):
@@ -1103,20 +1231,52 @@ class TestMooncakeEarlySend(CustomTestCase):
             )
         self.assertEqual(order, ["wait", "gather"])
 
+    def test_unready_staging_chunk_is_retried(self):
+        """A staging chunk whose decode buffer is not ready yet is sent again
+        later, and counted finished once, instead of being dropped."""
+        manager, _ = self._worker(None)
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
+        queue.put(TransferKVChunk(1, [0], slice(0, 1), False, None, None))
+        vars(manager.decode_kv_args_table["peer"]).update(
+            staging_base_ptr=1, staging_total_size=0
+        )
+        manager.kv_args.main_kv_page_row = False
+
+        def stage(*args):
+            if manager._do_staging_transfer.call_count == 1:
+                return (-1, True)
+            queue.close()
+            return (0, False)
+
+        vars(manager).update(
+            enable_staging=True,
+            is_mla_backend=False,
+            is_hybrid_mla_backend=False,
+            attn_tp_size=2,
+            _try_create_staging_strategy=lambda staging_buffer: object(),
+            _do_staging_transfer=MagicMock(side_effect=stage),
+        )
+        MooncakeKVManager.transfer_worker(
+            manager, queue, MagicMock(), staging_buffer=object()
+        )
+
+        self.assertEqual(manager._do_staging_transfer.call_count, 2)
+        manager.note_send_finished.assert_called_once()
+
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
     def test_failed_window_fails_the_last_chunk(self):
-        manager, queue = TestMooncakeEarlySend._worker(None)
-        chunk = queue.get_nowait()
-        queue.get_nowait()
         # Request pages 2-4 hold 10 tokens; a window holds 2 pages.
-        chunk.prefill_kv_indices = np.array([7, 8, 9])
-        chunk.index_slice = slice(2, 5)
-        chunk.is_last_chunk = True
-        chunk.num_kv_tokens = 10
-        chunk.state_indices = [[3]]
-        queue.put(chunk)
-        queue.put(None)
+        manager, queue = TestMooncakeEarlySend._worker(
+            None,
+            prefill_kv_indices=np.array([7, 8, 9]),
+            index_slice=slice(2, 5),
+            is_last_chunk=True,
+            num_kv_tokens=10,
+            state_indices=[[3]],
+        )
         vars(manager.transfer_infos[1]["peer"]).update(
             decode_prefix_len=8, endpoint="127.0.0.1", dst_port=1
         )

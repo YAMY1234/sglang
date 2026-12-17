@@ -350,7 +350,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND` | Send each PP prefill stage's last KV chunk when its forward ends on verified Mooncake layouts with UnifiedRadixCache. Enabled by default; set to `0` as a kill switch. If any PP stage disables it or uses an unsupported layout, all stages keep the regular send path. | `true` |
 | `SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT` | Maximum total time (seconds) per scheduler pass to wait for transfer workers to stop reading failed or aborted prefill requests before freeing their KV. These waits always run; after the limit, KV is freed without further waiting. Keep it well below `SGLANG_HEALTH_CHECK_TIMEOUT`. | `5.0` |
 | `SGLANG_DISAGGREGATION_THREAD_POOL_SIZE` | Thread-pool size for KV transfers. Defaults to a value computed from the CPU count at runtime. | Not set (computed at runtime) |
-| `SGLANG_DISAGGREGATION_QUEUE_SIZE` | Disaggregation transfer queue size. | `4` |
+| `SGLANG_DISAGGREGATION_QUEUE_SIZE` | Mooncake: how many requests one decode instance can have in transfer at once, on twice as many transfer threads shared by all decode instances. NIXL: number of transfer queues. | `4` |
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` | Timeout (seconds) for the disaggregation bootstrap handshake. | `300` |
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG` | TCP listen backlog requested by the Python PD bootstrap server at startup. The operating system caps the effective value. | `4096` |
 | `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` | Timeout (seconds) for a request waiting on KV transfer. | `300` |
@@ -371,7 +371,6 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` | Path to the HiCache Mooncake store config file. | Not set |
 | `SGLANG_HICACHE_MOONCAKE_REUSE_TE` | Reuse the Mooncake transfer engine across HiCache operations. | `true` |
 | `SGLANG_MOONCAKE_SEND_AUX_TCP` | Send Mooncake AUX data over TCP. | `false` |
-| `SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING` | Spread one decode's rooms over all Mooncake transfer queues (#42163). Off by default: a dead decode then stalls only one transfer worker for one `MC_TRANSFER_TIMEOUT`. On: higher transfer throughput, but a single dead decode stalls every transfer worker on the prefill rank for about one timeout. | `false` |
 | `SGLANG_ENABLE_FAILED_SESSION_PROBE` | Periodically probe blacklisted Mooncake sessions and un-blacklist the ones that answer. Probes run on their own thread, off the KV transfer path. | `true` |
 | `SGLANG_FAILED_SESSION_PROBE_INTERVAL_S` | How often (seconds) the probe loop runs, and the first retry interval of a failing session. | `30.0` |
 | `SGLANG_FAILED_SESSION_PROBE_MAX_INTERVAL_S` | Cap (seconds) on a session's probe interval, which doubles after each failed probe. | `300.0` |
