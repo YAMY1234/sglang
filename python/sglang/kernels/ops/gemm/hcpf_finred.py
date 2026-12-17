@@ -107,10 +107,9 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
 #pragma unroll
   for (uint32_t b = 0; b < kHc; ++b) w1v[b].load(p.hc.norm_weight + b * kHiddenDim, hvec);
 
-  PDLWaitPrimary<kUsePDL>();
-  // Early trigger: the down' prologue streams its weights under the poll (its wait still covers this grid).
-  PDLTriggerSecondary<kUsePDL>();
-
+  // Everything read before the PDL wait was written before this grid could launch: R, the gate partials and the
+  // front's ids / weights precede the FC engine's own wait (it triggers after it), the shared gate joins by a full
+  // graph edge. The ring is self-validating (marker lanes). Nothing global but the own ring is written before the wait.
   StageVec res[kHc];
 #pragma unroll
   for (uint32_t b = 0; b < kHc; ++b) {
@@ -199,28 +198,35 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
     Lamport::clear_pos_zero(part_r[r].data());  // as the push: every rank's partial goes out remapped
   }
   StageVec red = reduce_vec(part_r);
-  red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
 
+  StageVec comb[kHc], ywv[kHc];
   float sq[kHc];
 #pragma unroll
   for (uint32_t b = 0; b < kHc; ++b) {
     const float gate = gate_e[b];
-    StageVec comb, ywv;
     float a2 = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
       const auto [rx, ry] = cast<fp32x2_t>(res[b][j]);
       const auto [yx, yy] = cast<fp32x2_t>(red[j]);
-      comb[j] = cast<bf16x2_t>(fp32x2_t{rx + gate * yx, ry + gate * yy});
-      const auto [cx, cy] = cast<fp32x2_t>(comb[j]);
+      comb[b][j] = cast<bf16x2_t>(fp32x2_t{rx + gate * yx, ry + gate * yy});
+      const auto [cx, cy] = cast<fp32x2_t>(comb[b][j]);
       a2 = fmaf(cx, cx, a2);
       a2 = fmaf(cy, cy, a2);
       const auto [wlo, whi] = cast<fp32x2_t>(w1v[b][j]);
-      ywv[j] = cast<bf16x2_t>(fp32x2_t{__fmul_rn(cx, 1.0f + wlo), __fmul_rn(cy, 1.0f + whi)});
+      ywv[b][j] = cast<bf16x2_t>(fp32x2_t{__fmul_rn(cx, 1.0f + wlo), __fmul_rn(cy, 1.0f + whi)});
     }
-    comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
-    ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
     sq[b] = warp::reduce_sum(a2);
+  }
+
+  // The predecessor (the FC engine) may still be running: its buffers may alias ours until it completes.
+  PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
+  red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
+#pragma unroll
+  for (uint32_t b = 0; b < kHc; ++b) {
+    comb[b].store(p.hc.combined + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
+    ywv[b].store(p.hc.yw + (static_cast<int64_t>(row) * kHc + b) * kHiddenDim, hvec);
   }
   if (tx % kWarpThreads == 0) {
     reinterpret_cast<fp32x4_t*>(p.hc.ss)[row * kNpp + crank * kNumWarps + tx / kWarpThreads] =
