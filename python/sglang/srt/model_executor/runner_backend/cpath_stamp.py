@@ -173,7 +173,8 @@ def _load(r: int, loc=None, ip=None):
     from cutlass.cutlass_dsl import T
 
     alloc()
-    return llvm.inline_asm(T.i64(), [], "ld.global.cg.u64 $0, [%d];" % (_base + 8 * W + 8 * r), "=l,~{memory}",
+    return llvm.inline_asm(T.i64(), [], "{\n.reg .u64 cp1d;\nmov.u64 cp1d, %d;\nld.global.cg.u64 $0, [cp1d];\n}\n"
+                           % (_base + 8 * W + 8 * r), "=l,~{memory}",
                            has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
