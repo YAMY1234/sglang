@@ -17,7 +17,7 @@ one 128-row W13 block, MMA rows at their own row groups, the block's scale atoms
 2 FC2 units (early = issued under FC1 into a2, late = after the CTA's FC1 MMAs commit, into the FC1 area). Each
 CTA loads its table words before the PDL wait. One code path for every table nv: dynamic loops, one call site per
 body, one stage text with a run-time A pitch, warp-uniform role index (code size and ptxas uniformity both cost
-microseconds per layer at 212 CTAs). the PDL wait. Routed rows are computed by the same UMMAs and epilogue as E4, so they stay bitwise."""
+microseconds per layer at 212 CTAs). Routed rows are computed by the same UMMAs and epilogue as E4, so they stay bitwise."""
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
