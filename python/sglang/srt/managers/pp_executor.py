@@ -168,16 +168,29 @@ class _ProxyEdges:
     """
 
     def __init__(self, sched: "Scheduler"):
+        from sglang.srt.distributed.parallel_state import get_world_group
+
         pg = sched.pp_group
         k, n = pg.rank_in_group, pg.world_size
         self.k, self.R = k, 2 * sched.pp_loop_size
         self.src = pg.ranks[k - 1] if k > 0 else None
         self.dst = pg.ranks[k + 1] if k < n - 1 else None
-        edge = lambda a, b: torch.distributed.new_group(
-            [pg.ranks[a], pg.ranks[b]], backend="nccl", use_local_synchronization=True
-        )
-        self.recv_pg = edge(k - 1, k) if k > 0 else None
-        self.send_pg = edge(k, k + 1) if k < n - 1 else None
+        # new_group names a group by each rank's own creation count, so every rank creates
+        # every edge of every PP group in one order; device_id connects NCCL here, not in a forward.
+        wg = get_world_group()
+        all_pp = [None] * wg.world_size
+        torch.distributed.all_gather_object(all_pp, pg.ranks, group=wg.cpu_group)
+        dev = torch.device("cuda", torch.cuda.current_device())
+        edges = {}
+        for e in range(1, n):
+            for g in sorted(set(map(tuple, all_pp))):
+                h = torch.distributed.new_group(
+                    [g[e - 1], g[e]], backend="nccl", device_id=dev
+                )
+                if list(g) == list(pg.ranks):
+                    edges[e] = h
+        self.recv_pg = edges.get(k)  # edge k-1 -> k
+        self.send_pg = edges.get(k + 1)
         self.ev = [
             torch.cuda.Event(interprocess=True)
             for _ in range(self.R if self.dst is not None else 0)
