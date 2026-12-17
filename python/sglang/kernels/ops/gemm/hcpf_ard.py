@@ -2276,6 +2276,11 @@ def _add_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _bar_arrive_n(bar_id: int, n: int, *, loc=None, ip=None) -> None:
+    _fasm(None, [], f"bar.arrive {bar_id}, {n};", "", loc, ip)
+
+
+@dsl_user_op
 def _warp_sync(*, loc=None, ip=None) -> None:
     _fasm(None, [], "bar.warp.sync -1;", "", loc, ip)
 
@@ -2834,9 +2839,12 @@ class SplitKArd2Kernel(SplitKArdKernel):
         # HCK7 PE: warps 8-11 load the raw MMA partial and ship it to the owner as soon as the MMA is done; each branch's
         # chunk-0 CTA ships its rstd; the owner scales and sums them in the served order (bitwise), so the DSMEM hop
         # and the sum overlap the rstd lane instead of following it
+        # PE 2 (PEG): also the gate dots of bidx-0 CTAs, rows split over warps 8.. (HCK6 GS, bitwise), formed while the
+        # MMA runs; warp 3 forms none
         self.pe = pe
-        if pe and (warps < 12 or acc_k != 1 or self.rs != 1 or ko & 7):
-            raise ValueError("ARD v2 PE: warps >= 12, ACC 1, RS 1, KO 0 or 8")
+        if pe and (pe not in (1, 2) or warps < 12 or acc_k != 1 or self.rs != 1 or ko & 7 or (pe == 2 and self.ge != 2)):
+            raise ValueError("ARD v2 PE: 1 or 2 (2 needs GE2), warps >= 12, ACC 1, RS 1, KO 0 or 8")
+        self.gs_n = min(4, self.fold_rows) if pe == 2 else 1
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
         self.acc_k = acc_k
@@ -2997,11 +3005,12 @@ class SplitKArd2Kernel(SplitKArdKernel):
             self.ard2_mma(bar_full, bar_empty, bar_mma_epilog, bar_tmem_alloc, tiled_mma, sA, sB, tmem_base_ptr,
                           acc_layout, self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]))
         elif warp_idx == 3:
-            if bidx == 0:
-                if cutlass.const_expr(self.ge == 2):
-                    self.ard2_gate_warp(fold_rstd, mRstd, mPart, mYw, sB, sinj, bar_inj, split_rank, n_idx)
-                else:
-                    self.ard_gate_warp(fold_rstd, mRstd, mInj, mPart, mYw, split_rank, n_idx)
+            if cutlass.const_expr(self.pe != 2):
+                if bidx == 0:
+                    if cutlass.const_expr(self.ge == 2):
+                        self.ard2_gate_warp(fold_rstd, mRstd, mPart, mYw, sB, sinj, bar_inj, split_rank, n_idx)
+                    else:
+                        self.ard_gate_warp(fold_rstd, mRstd, mInj, mPart, mYw, split_rank, n_idx)
         elif warp_idx < 8:
             epi_tid = tid - 128
             self.ard2_rstd(epi_tid, leaf, ssw, bar_ss, fold_rstd, mYw, bidx, split_rank)
@@ -3040,10 +3049,16 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if cutlass.const_expr(self.pe != 0):
             if warp_idx >= 8:
                 if warp_idx < 12:
-                    self.pe_partial(tid - 256, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout,
-                                    cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)), mC.element_type,
-                                    utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, rsm, bar_rs, split_rank,
-                                    bidx, n_idx, mRstd)
+                    if cutlass.const_expr(self.pe == 2):
+                        self.pe_partial(tid - 256, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout,
+                                        cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)), mC.element_type,
+                                        utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, rsm, bar_rs,
+                                        split_rank, bidx, n_idx, mRstd, fold_rstd, mPart, mYw, sB, sinj, bar_inj)
+                    else:
+                        self.pe_partial(tid - 256, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout,
+                                        cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)), mC.element_type,
+                                        utils.LayoutEnum.from_tensor(mC), mailbox, bar_reduce, rsm, bar_rs,
+                                        split_rank, bidx, n_idx, mRstd, fold_rstd, mRstd, mRstd, sB, sB, bar_full)
 
     @cute.experimental.jit
     def ard2_gate_warp(self, fold_rstd, mRstd: cute.Tensor, mPart: cute.Tensor, mYw: cute.Tensor, sB: cute.Tensor,
@@ -3372,7 +3387,10 @@ class SplitKArd2Kernel(SplitKArdKernel):
             if epi_tid == Int32(0):
                 self._st(5)
         if bidx == 0:
-            _bar_arrive_g()
+            if cutlass.const_expr(self.pe == 2):
+                _bar_arrive_n(_ARD_BAR_G, 128 + 32 * self.gs_n)
+            else:
+                _bar_arrive_g()
 
     @cute.experimental.jit
     def pe_rstd_tail(self, epi_tid, fold_rstd, rsm, bar_rs, split_rank):
@@ -3394,7 +3412,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
     @cute.experimental.jit
     def pe_partial(self, ptid, bar_mma_epilog, bar_tmem_alloc, tmem_base_ptr, acc_layout: cutlass.Constexpr,
                    gD_tile: cute.Tensor, c_dtype: cutlass.Constexpr, d_layout: cutlass.Constexpr, mailbox, bar_reduce,
-                   rsm, bar_rs, split_rank, bidx, n_idx, mRstd: cute.Tensor):
+                   rsm, bar_rs, split_rank, bidx, n_idx, mRstd: cute.Tensor, fold_rstd, mPart: cute.Tensor,
+                   mYw: cute.Tensor, sB: cute.Tensor, sinj, bar_inj):
         """HCK7 PE, warps 8-11 (TMEM quadrants 0-3): the raw split partial as soon as the MMA is done. Thread (warp q,
         lane l) of the 16dp256b load holds (m, n), (m, n + 1), (m + 8, n), (m + 8, n + 1), m = 16 q + l // 4,
         n = 2 (l % 4); it is live when n < fold_rows. Peers ship it unscaled (one v4); the owner forms
@@ -3404,6 +3423,11 @@ class SplitKArd2Kernel(SplitKArdKernel):
         nc = cutlass.const_expr((fr + 1) // 2)  # live lanes per row of 4: l % 4 < nc
         nl = cutlass.const_expr(32 * nc)  # live threads per CTA
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        gd = Float32(0.0)
+        if cutlass.const_expr(self.pe == 2):
+            if bidx == 0:
+                if ptid < Int32(32 * self.gs_n):
+                    gd = self.peg_dots(mYw, sB, sinj, bar_inj, ptid // Int32(32))
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         _tcgen05_fence(before=False)
         acc_view = cute.make_tensor(cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
@@ -3421,7 +3445,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
         lane = ptid % Int32(32)
         q = ptid // Int32(32)
         c = lane % Int32(4)
-        li = q * Int32(8 * nc) + (lane // Int32(4)) * Int32(nc) + c  # live lanes of a quarter warp: adjacent slots
+        # live lanes of a quarter warp read adjacent slots; dead lanes (c >= nc) read the slot of lane c = nc - 1
+        li = q * Int32(8 * nc) + (lane // Int32(4)) * Int32(nc) + cutlass.select_(c < Int32(nc), c, Int32(nc - 1))
         mb0 = mailbox.iterator.toint()
         rows = cute.size(mRstd, mode=[0])
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
@@ -3448,21 +3473,29 @@ class SplitKArd2Kernel(SplitKArdKernel):
                     if ptid == Int32(0):
                         self._st(9)
                         self._st(11)
+            if cutlass.const_expr(self.pe == 2):
+                if bidx == 0:
+                    if ptid < Int32(32 * self.gs_n):
+                        self.peg_store(gd, fold_rstd, mRstd, mPart, mYw, split_rank, n_idx, ptid // Int32(32))
         else:
             if ptid == Int32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * nl * 16)
+            _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+            if cutlass.const_expr(self.stamp != 0):
+                if ptid == Int32(0):
+                    self._st(8)
+            pv = []
+            for sp in cutlass.range_constexpr(1, self.split_k):
+                pv.append(_ld_shared_v4_f32(mb0 + ((Int32((sp - 1) * nl) + li) * Int32(16))))
+            if cutlass.const_expr(self.pe == 2):
+                if bidx == 0:
+                    if ptid < Int32(32 * self.gs_n):
+                        self.peg_store(gd, fold_rstd, mRstd, mPart, mYw, split_rank, n_idx, ptid // Int32(32))
+            _mbarrier_wait_acquire_cluster(bar_rs, Int32(0))
+            if cutlass.const_expr(self.stamp != 0):
+                if ptid == Int32(0):
+                    self._st(9)
             if c < Int32(nc):
-                _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
-                if cutlass.const_expr(self.stamp != 0):
-                    if ptid == Int32(0):
-                        self._st(8)
-                pv = []
-                for sp in cutlass.range_constexpr(1, self.split_k):
-                    pv.append(_ld_shared_v4_f32(mb0 + ((Int32((sp - 1) * nl) + li) * Int32(16))))
-                _mbarrier_wait_acquire_cluster(bar_rs, Int32(0))
-                if cutlass.const_expr(self.stamp != 0):
-                    if ptid == Int32(0):
-                        self._st(9)
                 n0 = c * Int32(2)
                 rv = []
                 for b in cutlass.range_constexpr(_FOLD_HC):
@@ -3494,6 +3527,96 @@ class SplitKArd2Kernel(SplitKArdKernel):
                     if split_rank == 0:
                         if ptid == Int32(0):
                             _hk_red_add(Int64(self.hk_ctr), Int32(1))
+
+    @cute.experimental.jit
+    def peg_dots(self, mYw: cute.Tensor, sB: cute.Tensor, sinj: cute.Tensor, bar_inj, gw: cutlass.Int32):
+        """HCK7 PEG: HCK6 GS's dot half (ard2_gate_split up to the butterfly) on gate warp gw of gs_n; rows gw,
+        gw + gs_n, ... Each (row, c) dot keeps its per-lane chain and lane tree: bitwise the one-warp gate."""
+        ng = cutlass.const_expr(self.gs_n)
+        rpw = cutlass.const_expr(self.fold_rows // ng)
+        lane = cute.arch.lane_idx()
+        span_vecs = cutlass.const_expr(_FOLD_HC * _FOLD_HIDDEN // self.split_k // 8)
+        nlv = cutlass.const_expr((span_vecs + 31) // 32)
+        tail = cutlass.const_expr(span_vecs % 32)
+        vecs = []
+        for vi in cutlass.range_constexpr(nlv):
+            if cutlass.const_expr(vi == nlv - 1 and tail != 0):
+                vecs.append(cutlass.select_(lane < tail, lane + 32 * vi, lane))
+            else:
+                vecs.append(lane + 32 * vi)
+        wl = cutlass.select_(lane < tail, Float32(1.0), Float32(0.0)) if tail != 0 else Float32(1.0)
+        cute.arch.mbarrier_wait(bar_inj, Int32(0))
+        si0 = sinj.iterator.toint()
+        sb0 = sB.iterator.toint()
+        inj = []
+        for c in cutlass.range_constexpr(_FOLD_HC):
+            for vi in cutlass.range_constexpr(nlv):
+                inj.append(_ld_shared_v4_b32(si0 + Int32(c * 1280) + vecs[vi] * Int32(16)))
+        yws = []
+        for tr in cutlass.range_constexpr(rpw):
+            jr = gw + Int32(tr * ng)
+            for vi in cutlass.range_constexpr(nlv):
+                kv = vecs[vi]
+                boff = ((kv // Int32(16)) * Int32(_ARD_STAGE_BYTES) + ((kv % Int32(16)) // Int32(8)) * Int32(1024)
+                        + jr * Int32(128) + ((kv % Int32(8)) ^ jr) * Int32(16))
+                yws.append(_ld_shared_v4_b32(sb0 + boff))
+        live = cutlass.const_expr(rpw * _FOLD_HC)
+        d = [Float32(0.0)] * live
+        for tr in cutlass.range_constexpr(rpw if not self.ko & 8 else 0):
+            for vi in cutlass.range_constexpr(nlv):
+                for q in cutlass.range_constexpr(4):
+                    y_lo, y_hi = _bf16x2_f32(yws[tr * nlv + vi][q])
+                    if cutlass.const_expr(vi == nlv - 1 and tail != 0):
+                        y_lo = y_lo * wl
+                        y_hi = y_hi * wl
+                    for c in cutlass.range_constexpr(_FOLD_HC):
+                        i_lo, i_hi = _bf16x2_f32(inj[c * nlv + vi][q])
+                        d[tr * _FOLD_HC + c] = d[tr * _FOLD_HC + c] + y_lo * i_lo
+                        d[tr * _FOLD_HC + c] = d[tr * _FOLD_HC + c] + y_hi * i_hi
+        for lvl in cutlass.range_constexpr(5):
+            o = cutlass.const_expr(16 >> lvl)
+            if cutlass.const_expr(o >= live):
+                for i in cutlass.range_constexpr(live):
+                    d[i] = d[i] + cute.arch.shuffle_sync_bfly(d[i], offset=o)
+            else:
+                up = (lane & o) != 0
+                for i in cutlass.range_constexpr(o):
+                    send = cutlass.select_(up, d[i], d[i + o])
+                    keep = cutlass.select_(up, d[i + o], d[i])
+                    d[i] = keep + cute.arch.shuffle_sync_bfly(send, offset=o)
+        return d[0]
+
+    @cute.experimental.jit
+    def peg_store(self, d0, fold_rstd, mRstd: cute.Tensor, mPart: cute.Tensor, mYw: cute.Tensor, split_rank, n_idx,
+                  gw: cutlass.Int32):
+        """HCK7 PEG: HCK6 GS's store half: wait for rstd (_ARD_BAR_G), then rstd (gate warp 0 of chunk-0 CTAs) and the
+        gate partials part = rstd * dot."""
+        ng = cutlass.const_expr(self.gs_n)
+        live = cutlass.const_expr((self.fold_rows // ng) * _FOLD_HC)
+        lane = cute.arch.lane_idx()
+        rows = cute.size(mYw, mode=[0])
+        spb = self.split_k // _FOLD_HC
+        branch = split_rank // spb
+        _bar_sync_n(_ARD_BAR_G, 128 + 32 * ng)
+        rstd = fold_rstd[lane % self.cta_n]
+        if gw == Int32(0):
+            if split_rank % spb == 0:
+                row_l = n_idx * self.cta_n + lane % self.cta_n
+                if lane < self.cta_n:
+                    if row_l < rows:
+                        mRstd[row_l, branch] = rstd
+        jl = gw + ((lane % live) // _FOLD_HC) * Int32(ng)
+        row_s = n_idx * self.cta_n + jl
+        r_s = cute.arch.shuffle_sync(rstd, jl)
+        if lane < live:
+            if row_s < rows:
+                _st_f32(mPart.iterator.toint() + (Int64(row_s) * Int64(self.fold_slots * _FOLD_HC)
+                                                  + Int64(split_rank * _FOLD_HC + lane % _FOLD_HC)) * Int64(4),
+                        r_s * d0)
+        if cutlass.const_expr(self.hk != 0):
+            if lane == 0:
+                if gw == Int32(0):
+                    self._st(12)
 
     @cute.experimental.jit
     def _silu4(self, a0, a1, a2, a3):
@@ -3589,7 +3712,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
                int(os.environ.get("SGLANG_HCK6_PW", "0")), int(os.environ.get("SGLANG_HCK7_PE", "0")),
                int(os.environ.get("SGLANG_HCK7_KO", "0")))
         if v2x[5]:
-            nw = max(nw, 12)
+            nw = max(nw, 12)  # PE / PEG: warps 8-11
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            HK_RING if ver != 1 else 0, v2x)
     compiled = _ARD_COMPILE_CACHE.get(key)
