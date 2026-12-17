@@ -545,8 +545,8 @@ class SplitKDenseGemmKernel:
 
     # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
     launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
-    # HCK7 SGLANG_HCK7_KO (rig diagnosis only, wrong results): 1 owner skips the peer sum, 2 no DSMEM exchange (peers
-    # send nothing, owner does not wait), 3 owner stores scale * sum without the silu
+    # HCK7 SGLANG_HCK7_KO (rig diagnosis only, wrong results), bit mask: 1 owner skips the peer sum, 2 no DSMEM exchange
+    # (peers send nothing, owner does not wait), 4 owner stores scale * sum without the silu, 8 gate warp skips its dots
     ko = 0
 
     def __init__(
@@ -1488,7 +1488,7 @@ class SplitKDenseGemmKernel:
             nsend = cutlass.const_expr(live if self.rs == 1 else self.epilog_threads)
             if split_rank != OWNER_RANK:
                 if epi_tid < nsend:
-                    for vi in cutlass.range_constexpr(0, vpt if self.ko != 2 else 0, 4):
+                    for vi in cutlass.range_constexpr(0, vpt if not self.ko & 2 else 0, 4):
                         _store_shared_remote_v4(
                             vals[vi], vals[vi + 1], vals[vi + 2], vals[vi + 3],
                             mailbox.iterator + (split_rank - Int32(1)) * values_per_peer + epi_tid * vpt + vi,
@@ -1501,15 +1501,15 @@ class SplitKDenseGemmKernel:
                         self._st(11)
             else:
                 if epi_tid == 0:
-                    if cutlass.const_expr(self.ko != 2):
+                    if cutlass.const_expr(not self.ko & 2):
                         cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * nsend * vpt * 4)
                 if epi_tid < nsend:
-                    if cutlass.const_expr(self.ko != 2):
+                    if cutlass.const_expr(not self.ko & 2):
                         _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(9)
-                    for peer in cutlass.range_constexpr(self.split_k - 1 if self.ko == 0 or self.ko == 3 else 0):
+                    for peer in cutlass.range_constexpr(self.split_k - 1 if not self.ko & 3 else 0):
                         for vi in cutlass.range_constexpr(vpt):
                             vals[vi] = vals[vi] + mailbox[peer * values_per_peer + epi_tid * vpt + vi]
                     if cutlass.const_expr(self.stamp != 0):
@@ -1543,7 +1543,7 @@ class SplitKDenseGemmKernel:
         x1 = a1 * self.epilogue_scale
         x2 = a2 * self.epilogue_scale
         x3 = a3 * self.epilogue_scale
-        if cutlass.const_expr(self.ko == 3):
+        if cutlass.const_expr(self.ko & 4):
             s0 = s1 = s2 = s3 = Float32(1.0)
         elif cutlass.const_expr(self.sgf):
             d0 = cute_math.exp(x0 * -1.0) + 1.0
@@ -2835,8 +2835,8 @@ class SplitKArd2Kernel(SplitKArdKernel):
         # chunk-0 CTA ships its rstd; the owner scales and sums them in the served order (bitwise), so the DSMEM hop
         # and the sum overlap the rstd lane instead of following it
         self.pe = pe
-        if pe and (warps < 12 or acc_k != 1 or self.rs != 1 or ko):
-            raise ValueError("ARD v2 PE: warps >= 12, ACC 1, RS 1, no KO")
+        if pe and (warps < 12 or acc_k != 1 or self.rs != 1 or ko & 7):
+            raise ValueError("ARD v2 PE: warps >= 12, ACC 1, RS 1, KO 0 or 8")
         if acc_k not in (1, 2, 4, 8):
             raise ValueError("ARD v2 ACC: 1, 2, 4 or 8 accumulators")
         self.acc_k = acc_k
@@ -3084,7 +3084,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         row_ok = row_l < rows
         live = cutlass.const_expr(self.fold_rows * _FOLD_HC)
         d = [Float32(0.0)] * live
-        for j in cutlass.range_constexpr(self.fold_rows):
+        for j in cutlass.range_constexpr(self.fold_rows if not self.ko & 8 else 0):
             for vi in cutlass.range_constexpr(nlv):
                 for q in cutlass.range_constexpr(4):
                     y_lo, y_hi = _bf16x2_f32(yws[j * nlv + vi][q])

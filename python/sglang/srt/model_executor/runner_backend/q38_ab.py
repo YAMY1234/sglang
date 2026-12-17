@@ -224,6 +224,8 @@ KEYS = {
     "SGLANG_HCK6_GE": [],
     "SGLANG_HCK5_ACC": [],
     "SGLANG_HCK6_PW": [],
+    # HCK7 ARD v2 PE: raw partials shipped at MMA done, owner scales by the branch rstds (bitwise; 12 warps at rows 4)
+    "SGLANG_HCK7_PE": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
     "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
         "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",
