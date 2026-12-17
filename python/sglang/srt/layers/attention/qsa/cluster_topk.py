@@ -17,6 +17,8 @@ _SPLIT_WIDTH = 32768
 _TOPK1 = os.environ.get("SGLANG_TOPK1_FAST", "0") == "1"
 #: QSA8 build bits for the SBI kernel (q38_ab key): 2 = BX bulk cluster exchange, 4 = NW one-warp narrows.
 _TOPK1_OPT = int(os.environ.get("SGLANG_TOPK1_OPT", "0") or 0)
+#: SBI1 (q38_ab key): with opt 2, the SBI kernel with the one-round selection (qsa_topk_sbi1r); same ids.
+_SBI1R = os.environ.get("SGLANG_SBI1R", "0") == "1"
 _TOPK1_LOGGED: set = set()
 logger = logging.getLogger(__name__)
 
@@ -28,11 +30,18 @@ def _topk1(logits, lens, k):
         return None
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)
     out = torch.empty(logits.shape[0], k, dtype=torch.int32, device=logits.device)
-    _fast.launch(logits, n, out, opt=_TOPK1_OPT)
-    key = (tuple(logits.shape), _TOPK1_OPT)
+    s1r = _SBI1R and _TOPK1_OPT == 2
+    if s1r:
+        from sglang.kernels.ops.trtllm_cute import qsa_topk_sbi1r
+
+        qsa_topk_sbi1r.launch(logits, n, out)
+    else:
+        _fast.launch(logits, n, out, opt=_TOPK1_OPT)
+    key = (tuple(logits.shape), _TOPK1_OPT, s1r)
     if key not in _TOPK1_LOGGED:
         _TOPK1_LOGGED.add(key)
-        logger.info("TOPK1 fast top-k engaged rows=%d width=%d opt=%d", logits.shape[0], logits.shape[1], _TOPK1_OPT)
+        logger.info("TOPK1 fast top-k engaged rows=%d width=%d opt=%d sbi1r=%d", logits.shape[0], logits.shape[1],
+                    _TOPK1_OPT, s1r)
     return out
 
 
