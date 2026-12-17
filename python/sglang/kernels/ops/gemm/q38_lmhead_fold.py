@@ -59,6 +59,8 @@ class FoldSpec:
     col_base: int  # first column of this launch's slice (0, or the die-local split N0)
     total: int  # CTAs of all launches of this GEMM (= ceil(ld / 32))
     rows: int
+    # TSEL4 F_epi (rig only): False compiles the epilogue alone (keys, ticket), no select / push
+    select: bool = True
 
 
 def _a(x, loc, ip):
@@ -537,6 +539,8 @@ class WskFoldKernel(W.CpAsyncWarpSplitKKernel):
 
         _bar_all()
         frow, gen = _ticket_split(_lds64(s0 + Int32(_S_TICKET)), sp.total, sp.rows)
+        if const_expr(not sp.select):
+            frow = Int32(-1)
         if frow >= Int32(0):
             # one of the last `rows` arrivals: select row frow once every CTA of the launch pair has arrived
             if tidx == 0:
