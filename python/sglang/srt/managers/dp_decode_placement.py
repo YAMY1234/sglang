@@ -370,6 +370,9 @@ class LandingBinder:
         self.order = deque()  # (time, room) in BOOTSTRAP order, for the waiting timeout
         self.owner = {}  # room -> rank it was dispatched to, while the prefill may still message the room
         self.owned = deque()  # (time, room) in dispatch order
+        # Totals logged once a minute: how each request was placed and what was relayed.
+        self.counts = dict.fromkeys(("land", "bootstrapped", "relay", "dropped", "expired", "arrival", "moved"), 0)
+        self.next_report = clock() + 60.0
 
     def learn(self, msg) -> None:
         """A decode rank resolved a prefill's stage endpoints (DecodeBootstrapEndpointsReq)."""
@@ -422,11 +425,15 @@ class LandingBinder:
             return None
         ready = _is_plain_ready(frames, self.status_tag)
         if room in self.held:
-            return ("land", self._release(room, True)) if ready else ("bootstrapped", self._release(room, False))
+            kind = "land" if ready else "bootstrapped"
+            self.counts[kind] += 1
+            return kind, self._release(room, ready)
         owner = self.owner.get(room)
         if owner is None or ready:
             # Each PP stage reports readiness; the first one placed the room.
+            self.counts["dropped"] += 1
             return None
+        self.counts["relay"] += 1
         return "relay", owner[0]
 
     def take(self, abort):
@@ -440,12 +447,18 @@ class LandingBinder:
     def expired(self):
         """Held requests whose prefill has not completed within the waiting timeout, released as bootstrapped
         (their rank's own timeout then fires)."""
-        horizon, out = self.clock() - self.waiting_timeout_s, []
+        now = self.clock()
+        horizon, out = now - self.waiting_timeout_s, []
         while self.order and self.order[0][0] <= horizon:
             t0, room = self.order.popleft()
             held = self.held.get(room)
             if held is not None and held[1] == t0:
                 out.append(self._release(room, False))
+        self.counts["expired"] += len(out)
+        if now >= self.next_report:
+            self.next_report = now + 60.0
+            logger.info("[DPC] bind at landing: %s held=%d",
+                        " ".join(f"{k}={v}" for k, v in self.counts.items()), len(self.held))
         return out
 
     def bound(self, room, rank) -> None:

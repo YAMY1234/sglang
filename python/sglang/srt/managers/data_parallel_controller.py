@@ -1047,6 +1047,7 @@ class DataParallelController:
             # Bind at landing: the decode places it, whatever rank the frontend named;
             # at arrival only until a rank has told the prefill's endpoints.
             if not self._bootstrap_at_controller(req):
+                self.landing.counts["arrival"] += 1
                 self._send_placed(req, estimated_tokens)
             return
         if self.maybe_external_dp_rank_routing(req):
@@ -1122,13 +1123,17 @@ class DataParallelController:
         stats = req.time_stats
         req.time_stats = wrap_as_pickle(stats)
         try:
-            target = self._send_placed(req, len(req.input_ids))
+            target = self._send_placed(
+                req, len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
+            )
         except DPRoutingUnavailable as exc:
             logger.warning("[DPC] %s (held rid=%s)", exc, req.rid)
             self._abort_undispatchable(req, str(exc))
             return None
         req.time_stats = stats
         self.landing.bound(req.bootstrap_room, target)
+        if req.routed_dp_rank is not None and req.routed_dp_rank != target:
+            self.landing.counts["moved"] += 1
         return target
 
     def poll_prefill_messages(self) -> None:
