@@ -8,6 +8,10 @@ record of the mamba-commit event -> the draft extend's QSA metadata (captured on
 Structure variants (the value of SGLANG_GLUE5_COMPOSE): 1 that chain; 2 the commit-event record as a leaf beside
 the chain; 3 the mamba-commit graph itself as a branch beside the chain (no side stream); at the draft extend instead
 of the post-verify launch: 4 QSA metadata -> merged graph, 6 the merged graph alone as a child (wrapping cost).
+GLUE6 diagnostics (same key): 4h / 1h as 4 / 1 with the metadata captured on a greatest-priority stream; 4z a 1-kernel
+child in place of the metadata; 7 the metadata graph replayed as its own launch, then the merged graph's own launch.
+SGLANG_GLUE6_LATE_COMMIT=1 (q38_ab key, read per round) launches the post-verify mamba commit at the join (after the
+draft extend) instead of beside it, for rounds without a post-verify composition.
 """
 
 from __future__ import annotations
@@ -29,13 +33,51 @@ def mode() -> str:
 
 def enabled() -> bool:
     """Compose at the post-verify launch this round."""
-    return mode() in ("1", "2", "3")
+    return mode() in ("1", "2", "3", "1h")
 
 
 def at_extend() -> str:
-    """Compose at the draft extend this round ("" when not)."""
+    """Compose (or, mode 7, launch the metadata graph) at the draft extend this round ("" when not)."""
     m = mode()
-    return m if m in ("4", "6") else ""
+    return m if m in ("4", "6", "4h", "4z", "7") else ""
+
+
+def late_commit() -> bool:
+    return KEEP and os.environ.get("SGLANG_GLUE6_LATE_COMMIT", "0") == "1"
+
+
+def node_prios(raw) -> dict:
+    """{kernel-node priority attribute: count} of a cudaGraph_t (GLUE6 diagnostics; {"?": n} if unreadable)."""
+    from cuda.bindings import runtime as rt
+
+    g = rt.cudaGraph_t(init_value=int(raw))
+    n = int(rt.cudaGraphGetNodes(g, 0)[-1])
+    out = {}
+    try:
+        for node in rt.cudaGraphGetNodes(g, n)[1]:
+            t = int(_ok(rt.cudaGraphNodeGetType(node)))
+            if t == int(rt.cudaGraphNodeType.cudaGraphNodeTypeKernel):
+                ids = getattr(rt, "cudaLaunchAttributeID", None) or rt.cudaKernelNodeAttrID
+                v = _ok(rt.cudaGraphKernelNodeGetAttribute(node, ids.cudaLaunchAttributePriority))
+                k = int(v.priority)
+            elif t == int(rt.cudaGraphNodeType.cudaGraphNodeTypeGraph):
+                k = "child"
+            else:
+                k = f"t{t}"
+            out[k] = out.get(k, 0) + 1
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        out["?" + type(e).__name__] = n
+    return out
+
+
+def dot(raw, path: str) -> None:
+    """GLUE6: write a cudaGraph_t as a verbose DOT file (diagnostics)."""
+    from cuda.bindings import runtime as rt
+
+    try:
+        _ok(rt.cudaGraphDebugDotPrint(rt.cudaGraph_t(init_value=int(raw)), path.encode(), 1)[:1] + (None,))
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        logger.warning("GLUE6 dot %s failed: %s", path, e)
 
 
 def _ok(ret):

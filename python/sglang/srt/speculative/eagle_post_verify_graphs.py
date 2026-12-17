@@ -491,6 +491,8 @@ class _PostVerifyGraphs:
         self.presize: Optional[Callable] = None
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
+        # GLUE6 SGLANG_GLUE6_LATE_COMMIT: the slot whose commit launches at the next join
+        self._g6_late = None
         # The host runs up to ~2 rounds ahead; a pinned slot is rewritten only after
         # the event behind its last copy has completed.
         self._sim_host: list[torch.Tensor] = []
@@ -567,18 +569,31 @@ class _PostVerifyGraphs:
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PE)
         if composed is None:
+            from sglang.srt.speculative import g5_compose
+
+            if g5_compose.late_commit():
+                # GLUE6 diagnostic: the commit leaves the post-verify -> draft extend window (launched at the join)
+                self._g6_late = slot
+                return slot.outputs[:6]
             self._main_done.record()
         elif composed.has_commit:
             # GLUE5 mode 3: the commit graph ran as a branch of the composed graph
             return slot.outputs[:6]
+        self._launch_commit(slot)
+        return slot.outputs[:6]
+
+    def _launch_commit(self, slot) -> None:
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):
             slot.commit_graph.replay()
         self._commit_done.record(self._side_stream)
         self._commit_pending = True
-        return slot.outputs[:6]
 
     def join(self) -> None:
+        if self._g6_late is not None:
+            slot, self._g6_late = self._g6_late, None
+            self._main_done.record()
+            self._launch_commit(slot)
         if self._commit_pending:
             torch.cuda.current_stream().wait_event(self._commit_done)
             self._commit_pending = False
@@ -686,6 +701,14 @@ class _PostVerifyGraphs:
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
+        if _G5_KEEP:
+            from sglang.srt.speculative import g5_compose
+
+            logger.info(
+                "GLUE6 post-verify prios pv=%s commit=%s streams: current=%d side=%d",
+                g5_compose.node_prios(graph.raw_cuda_graph()), g5_compose.node_prios(commit_graph.raw_cuda_graph()),
+                torch.cuda.current_stream().priority, self._side_stream.priority,
+            )
 
 
 def _check_lengths_outlive(slot: SimpleNamespace, seq_lens: torch.Tensor) -> None:

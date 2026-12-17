@@ -248,6 +248,8 @@ KEYS = {
     # pv1 -> extend -> next draft composed launch (needs SGLANG_GLUE5_KEEP=1 booted)
     "SGLANG_GLUE5_RSD1": [],
     "SGLANG_GLUE5_COMPOSE": [],
+    # GLUE6: the post-verify mamba commit launches at the join instead of beside the draft extend (diagnostic)
+    "SGLANG_GLUE6_LATE_COMMIT": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
