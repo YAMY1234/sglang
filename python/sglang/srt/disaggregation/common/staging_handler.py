@@ -786,7 +786,7 @@ class PrefillStagingStrategy:
     ) -> int:
         """Execute staged transfer (gather + RDMA).
 
-        Returns 0 on success, -1 to signal fallback to slice path.
+        Returns 0 on success; non-zero fails the room.
         """
         try:
             return self.kv_manager.send_kvcache_staged(

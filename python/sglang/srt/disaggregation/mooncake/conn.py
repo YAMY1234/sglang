@@ -679,15 +679,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             target_info.staging_total_size - c_offset,
             target_info,
         )
-        if ret == -1:
-            # Doesn't fit the ring: fail this room (caller's ret != 0 path), do
-            # not fall back to the slice path (leaks the decode-side allocation).
-            logger.warning_once(
-                "[Staging] a chunk does not fit the staging ring; failing affected "
-                "requests. Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB or "
-                "reduce chunked_prefill_size."
-            )
-            return (-1, False)
         if ret == 0:
             logger.info_once("[Staging] Sending KV through the decode staging buffer")
             self.send_chunk_ready(
@@ -833,13 +824,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         if not staging_buffer.fits(local_bytes):
             logger.warning(
-                f"Prefill staging too small for {local_bytes} bytes, falling back"
+                f"Prefill staging too small for {local_bytes} bytes; failing the request"
             )
             return -1
         if dst_staging_size < total_staging_needed:
             logger.warning(
                 f"Decode staging too small: need {total_staging_needed} bytes "
-                f"for {dst_num_layers} layers, have {dst_staging_size}, falling back"
+                f"for {dst_num_layers} layers, have {dst_staging_size}; failing the "
+                "request. Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB or reduce "
+                "chunked_prefill_size."
             )
             return -1
 
@@ -876,7 +869,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 for src_idx, dst_idx in pairs
             ]
-        ret = self._transfer_copies(
+        return self._transfer_copies(
             mooncake_session_id,
             [
                 Copy(
@@ -886,14 +879,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ],
         )
-        if ret != 0:
-            raise RuntimeError(
-                f"[Staging] Bulk RDMA transfer failed with ret={ret}. "
-                f"src_ptr=0x{staging_buffer.get_ptr():x}, "
-                f"dst_ptr=0x{dst_staging_ptr + rank_offset:x}, size={local_bytes}. "
-                f"The decode staging buffer may not be properly registered."
-            )
-        return ret
 
     def _transfer_copies(self, mooncake_session_id: str, copies: List[Copy]) -> int:
         """Write `copies` to a decode peer through the transport; 0 on success."""
