@@ -3421,7 +3421,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         lane = ptid % Int32(32)
         q = ptid // Int32(32)
         c = lane % Int32(4)
-        li = q * Int32(8 * nc) + c * Int32(8) + lane // Int32(4)
+        li = q * Int32(8 * nc) + (lane // Int32(4)) * Int32(nc) + c  # live lanes of a quarter warp: adjacent slots
         mb0 = mailbox.iterator.toint()
         rows = cute.size(mRstd, mode=[0])
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
