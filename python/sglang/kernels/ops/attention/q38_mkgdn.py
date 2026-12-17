@@ -127,8 +127,8 @@ def fuse_out_groups():
     if not v:
         return 0
     g = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT_G", "8") or 8)
-    if g not in (8, 10, 16, 20):
-        raise ValueError(f"SGLANG_Q38_MK_GDN_FUSE_OUT_G={g}: 8, 10, 16 or 20")
+    if g not in (4, 5, 8, 10, 16, 20):
+        raise ValueError(f"SGLANG_Q38_MK_GDN_FUSE_OUT_G={g}: 4, 5, 8, 10, 16 or 20")
     return g
 
 
@@ -172,8 +172,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused norm needs z and norm_weight")
     if out_weight is not None:
         # GDN2 R1: out_proj in this launch; returns y_out [rows, OUT_N] instead of the normalized rows
-        if not fused or rows != 4 * (rows // 4) or y_out is None or fo_g not in (8, 10, 16, 20):
-            raise ValueError("MK_GDN FUSE_OUT needs the fused norm, y_out and G in 8/10/16/20")
+        if not fused or rows != 4 * (rows // 4) or y_out is None or fo_g not in (4, 5, 8, 10, 16, 20):
+            raise ValueError("MK_GDN FUSE_OUT needs the fused norm, y_out and G in 4/5/8/10/16/20")
         if (out_weight.dtype != torch.bfloat16 or out_weight.shape != (2560, hv * 128) or out_weight.stride(1) != 1
                 or y_out.shape != (rows, 2560) or y_out.stride(1) != 1 or y_out.dtype != torch.bfloat16):
             raise ValueError("MK_GDN FUSE_OUT: BF16 W_out [2560, HV*128] and y_out [rows, 2560]")
