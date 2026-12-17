@@ -80,7 +80,18 @@ def _hk_loop(dev, ctr, bufs, d, rank):
     torch.cuda.set_device(dev)
     st = torch.cuda.Stream(dev)
     hc = torch.empty(16, dtype=torch.int32, pin_memory=True)
-    hosts = [torch.empty(b.numel(), dtype=b.dtype, pin_memory=True) for _, b in bufs]
+    if os.environ.get("SGLANG_HCK4_SLIM", "0") == "1":  # globaltimer of ARD wait / poll / start and up' wait / ends only
+        (_, ard), (_, up), fin = bufs
+        ia = torch.tensor([0, 1, 15], device=dev)
+        iu = torch.tensor([2, 11, 13, 14], device=dev)
+        n = ard.numel() // (80 * 16 * 2)
+        bufs = (("ards", lambda: ard.view(n, 80, 16, 2)[:, :, :, 0].index_select(2, ia)),
+                ("ups", lambda: up.view(n, 80, 16, 2)[:, :, :, 0].index_select(2, iu)), fin)
+        hosts = [torch.empty(n * 80 * 3, dtype=torch.int64, pin_memory=True),
+                 torch.empty(n * 80 * 4, dtype=torch.int64, pin_memory=True),
+                 torch.empty(fin[1].numel(), dtype=fin[1].dtype, pin_memory=True)]
+    else:
+        hosts = [torch.empty(b.numel(), dtype=b.dtype, pin_memory=True) for _, b in bufs]
     start = int(os.environ.get("SGLANG_HCK4_START", "20000"))
     ndump = int(os.environ.get("SGLANG_HCK4_DUMPS", "4"))
     period = float(os.environ.get("SGLANG_HCK4_PERIOD", "4"))
@@ -99,7 +110,7 @@ def _hk_loop(dev, ctr, bufs, d, rank):
             continue
         with torch.cuda.stream(st):
             for h, (_, b) in zip(hosts, bufs):
-                h.copy_(b, non_blocking=True)
+                h.copy_((b() if callable(b) else b).reshape(-1), non_blocking=True)
             hc.copy_(ctr, non_blocking=True)
         st.synchronize()
         c1 = hc.tolist()
