@@ -3054,7 +3054,7 @@ class CommonKVManager(BaseKVManager):
 
     def _fence_prefill(self, session_id: str) -> int:
         """Stop every write from a dead prefill rank's engine session to this
-        decode: >= 0 once none can land, -1 if this backend cannot fence."""
+        decode: the connections retired, or -1 if this backend cannot fence."""
         return -1
 
     def _confirm_prefill_dead(self, endpoint: str, disconnected_at: float) -> None:
@@ -3071,8 +3071,9 @@ class CommonKVManager(BaseKVManager):
             session = self._prefill_sessions.get(endpoint)
             # A dead rank's posted writes land until its QPs die; this decode's
             # fence of its own QPs to that session ends them when it returns.
+            # 0 retired may be a session name that matched nothing: not proof.
             fenced = -1 if session is None else self._fence_prefill(session)
-            if fenced >= 0:
+            if fenced > 0:
                 self._prefill_fenced[endpoint] = (session, refused_at)
             logger.warning(
                 "Prefill rank %s is dead: disconnected, and a connection %.0f ms "
@@ -3082,7 +3083,7 @@ class CommonKVManager(BaseKVManager):
                 (refused_at - disconnected_at) * 1000,
                 session,
                 fenced,
-                "release now" if fenced >= 0 else "wait for acks or the deadline",
+                "release now" if fenced > 0 else "wait for acks or the deadline",
             )
         except OSError as e:
             logger.info(

@@ -321,7 +321,7 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def fence_peer(self, peer_session_id: str) -> int:
         """Moves every QP to the peer's NICs to ERR, on all local NICs; -1
-        without an RDMA transport or without the engine API."""
+        unless RDMA is the only transport, or without the engine API."""
         if not self._has_fence_peer:
             return -1
         return self.engine.fence_peer(peer_session_id)
