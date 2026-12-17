@@ -204,7 +204,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
          "pub", "tk", "tkb", "tkc", "tq", "tr", "g1",
-         "fs1", "ea", "tp", "hd")    # MOEF1 rig opts (bitwise; see __init__)                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "fs1", "ea", "tp", "hd", "lpa", "lpp")    # MOEF1 rig opts (bitwise; see __init__)                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -272,6 +272,12 @@ class FceFront(fe.FceTep):
         self.ea = "ea" in self.opts
         self.tp = "tp" in self.opts
         self.hd = "hd" in self.opts
+        # MOEF1 lpa / lpp: the last ~68 CTAs enter only after the front's GEMM CTAs leave their SMs, so their FC1 jobs
+        # land last; CTA c < lp0 L2-prefetches job lp0 + c (< G) for them, from the MMA warp at the tables (lpa) or
+        # from warp 7 right after its own first job (lpp).
+        self.lpa = "lpa" in self.opts
+        self.lpp = "lpp" in self.opts
+        self.lp0 = self.G - 72
         assert not (self.ea or self.tp or self.hd) or (self.tk and not self.tkc)
         if self.fs1:
             self.L.fst = d3._round_up(self.L.smem, 16)
@@ -421,6 +427,8 @@ class FceFront(fe.FceTep):
                 if warp == STG_WARP + 1:
                     self._tk_tail(p2t, cte, ctrl, base)
             if warp == MMA_WARP:
+                if cutlass.const_expr(self.lpa):
+                    self._lp_issue(tmap13, w13_sf, base, nv)
                 self._e_mma(base, nv, tsb)
             if warp == STG_WARP:
                 self._e_stage_x(xq, xsf, base, nv)
@@ -711,6 +719,16 @@ class FceFront(fe.FceTep):
                     self._ts(tsb, 4)
 
     @cute.jit
+    def _lp_issue(self, tmap13, w13_sf, base, nv):
+        """MOEF1 lpa / lpp: L2 prefetch of the FC1 job of a late-entering CTA (job lp0 + bidx, from the tables)."""
+        bidx, _, _ = cute.arch.block_idx()
+        j = bidx + Int32(self.lp0)
+        if bidx < Int32(self.lp0):
+            if j < nv * J1E:
+                if j < Int32(self.G):
+                    self._issue_fc1(j, tmap13, w13_sf, base, Int32(1))
+
+    @cute.jit
     def _fc1_src(self, j, e, w13_sf):
         """FC1 job j of local expert e: its first W13 row and the 128-row block's scale atoms (FceTep._issue_fc1's map;
         a subclass with another job map overrides this)."""
@@ -764,7 +782,7 @@ class FceFront(fe.FceTep):
     def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """FceTep._e_produce; under the MOEF1 opts fs1 / ea the first FC1 job goes through _issue_fc1_e (ea: it was
         issued in _front_tables_tk already). Everything after the first job is FceTep's code."""
-        if cutlass.const_expr(not (self.fs1 or self.ea)):
+        if cutlass.const_expr(not (self.fs1 or self.ea or self.lpp)):
             fe.FceTep._e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
         else:
             bidx, _, _ = cute.arch.block_idx()
@@ -773,11 +791,16 @@ class FceFront(fe.FceTep):
             f2 = self._f2(bidx)
             if cutlass.const_expr(not self.ea):
                 if bidx < j1n:
-                    e = _smem(base + self.L.vinfo, NLOC)[bidx // J1E] & 511
-                    self._issue_fc1_e(bidx, e, tmap13, w13_sf, base, _smem(base + self.L.fst, 8))
+                    if cutlass.const_expr(self.fs1):
+                        e = _smem(base + self.L.vinfo, NLOC)[bidx // J1E] & 511
+                        self._issue_fc1_e(bidx, e, tmap13, w13_sf, base, _smem(base + self.L.fst, 8))
+                    else:
+                        self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
                     if cutlass.const_expr(self.ts):
                         if cute.arch.lane_idx() == 0:
                             self._ts(tsb, 4)
+            if cutlass.const_expr(self.lpp):
+                self._lp_issue(tmap13, w13_sf, base, nv)
             if cutlass.const_expr(self.w2l < 0):
                 if f2 < j2n:
                     self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
