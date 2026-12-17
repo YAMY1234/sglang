@@ -3381,6 +3381,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # GDN2 R1: the layer handed over its out_proj (weight, output, publish views, groups); the core launch
             # writes out_proj's output and the returned rows are unused
             fo = self.__dict__.pop("_q38_fo_req", None) if normalized is not None and seq_len in (4, 8, 12) else None
+            if fo is not None and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2"):
+                # AR1 SR: the fused launch publishes y to the peers' slot of the layer's next TP sum (as out_proj would)
+                from sglang.srt.distributed.device_communicators import tep_tp_sum
+                from sglang.srt.distributed.parallel_state import get_tp_group
+
+                views = tep_tp_sum.take_publish(fo[1]) if tep_tp_sum.arm_publish(get_tp_group()) else None
+                fo = (fo[0], fo[1], None if views is None else views[0], fo[3])
             result = core(
                 packed_qkv, a, b, layer.A_log, layer.dt_bias,
                 layer_cache.temporal, d_cache, layer_cache.replayssm_k,
