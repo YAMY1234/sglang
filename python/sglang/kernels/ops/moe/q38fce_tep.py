@@ -275,6 +275,9 @@ class FceTep(itp.IslTep):
         self.sfh = "sfh" in self.opts
         self.sf4 = "sf4" in self.opts   # sfh variant: the SFA atoms as four 5 KB bulks
         self.sfb = "sfb" in self.opts and not self.sfh   # FC1: only the 4 stages' SFB cps once stage 0 lands
+        # sbx: FC1 SFB (x scales: the same for every job of the CTA) copied to TMEM once, right after x staging, before
+        # any FC1 stage lands; every stage then issues only its SFA cps + UMMAs (no SFB recopy for overflow jobs)
+        self.sbx = "sbx" in self.opts and not self.sfh and not self.sfb
         self.s2a = self.sfh or "s2a" in self.opts          # FC2: SFA cps once the W2 unit lands (sfh's FC2 half)
         # fs: FC2 UMMA kk (K 64 = FC1 blocks 4kk..4kk+3) issued, in K order, once its 4M LL lines are in (one mbarrier
         # per slot and kk, one arrive per line), so the UMMA chain overlaps the hop instead of following it
@@ -755,6 +758,12 @@ class FceTep(itp.IslTep):
         j2n = nv * J2E
         if bidx < j1n:
             self._wait(self._fb(base, BBX), 0)
+            if cutlass.const_expr(self.sbx):
+                _fence_after()
+                for qq in cutlass.range_constexpr(4):
+                    _issue(Int32(0), Int32(0), taddr + SF1 + 80 * qq, taddr + SF1 + 80 * qq + 40, Int32(0), idesc,
+                           base + L.sfa1 + qq * SFA_STAGE, Int32(0), base + L.sfb1 + qq * 1280, Int32(0),
+                           text=self.tcpb)
         i = Int32(0)
         j = bidx
         while j < j1n:
@@ -789,7 +798,7 @@ class FceTep(itp.IslTep):
                     cb = base + L.bar + (BAC1 + i) * 8
                 _issue(ab + q * A1_STAGE, taddr + ACC1 + 8 * i, taddr + SF1 + 80 * q, taddr + SF1 + 80 * q + 40,
                        Int32(1 if q > 0 else 0), idesc, base + L.sfa1 + q * SFA_STAGE, base + L.b1 + q * 2560,
-                       base + L.sfb1 + q * 1280, cb, text=self.t1m if self.sfh else (self.t1a if self.sfb else self.t1))
+                       base + L.sfb1 + q * 1280, cb, text=self.t1m if self.sfh else (self.t1a if (self.sfb or self.sbx) else self.t1))
             i += 1
             j += self.G
         i = Int32(0)

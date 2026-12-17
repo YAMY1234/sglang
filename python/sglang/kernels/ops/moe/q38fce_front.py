@@ -117,7 +117,7 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
                               # pub: MOEC8 F form (see the module docstring)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
-M12OPTS = ("pg", "sfh", "sf4", "sfb", "s2a", "fs", "fsw", "fsn", "ps",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
+M12OPTS = ("pg", "sfh", "sf4", "sfb", "sbx", "s2a", "fs", "fsw", "fsn", "ps",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
            "xsd", "xpb",      # MOEC12 timing probes (outputs not valid): xsd = no shared down at all (no S spin, act
                               # load, dot or store); xpb = shared down computed, its stores skipped
            "xnx", "xnc",      # xnx = pair CTAs skip the x bulk copy (stale smem x); xnc = pairs skip the gate_up dot
