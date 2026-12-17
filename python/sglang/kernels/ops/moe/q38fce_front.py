@@ -94,7 +94,8 @@ def _gdc_wait_asm(*, loc=None, ip=None):
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu")  # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu", "rb")  # rb: MOEB1 rank-balanced MoE (the front's tiles carry
+                              # global expert ids, weights / alphas span all 512 experts, LL expert field 9 bits); ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -120,10 +121,13 @@ class FceFront(fe.FceTep):
         self.ll = "ll" in self.opts
         self.llw = self.ll and "llw" in self.opts
         self.wu = "wu" in self.opts
+        self.rb = "rb" in self.opts
+        self.esh = 9 if self.rb else 7          # LL tile word: expert field bits; token m's (k + 1) at esh + 4 m
+        self.emask = (1 << self.esh) - 1
         # LL words: the front's aux area, (maxt + 1) * TILE + 2 maxt + 2 + 64 words past p2t; its quant CTAs
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
-        assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
+        assert not self.ll or (M <= (5 if self.rb else 6) and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -318,11 +322,11 @@ class FceFront(fe.FceTep):
             if lane >= 1 and lane <= 30:
                 y0 = 2 * lane - 2
                 if y0 < nv:
-                    vinfo[y0] = w0 & Int32(0x7F)
-                    mask[w0 & Int32(0x7F)] = self._ll_mask(w0)
+                    vinfo[y0] = w0 & Int32(self.emask)
+                    mask[w0 & Int32(self.emask)] = self._ll_mask(w0)
                 if y0 + 1 < nv:
-                    vinfo[y0 + 1] = w1 & Int32(0x7F)
-                    mask[w1 & Int32(0x7F)] = self._ll_mask(w1)
+                    vinfo[y0 + 1] = w1 & Int32(self.emask)
+                    mask[w1 & Int32(self.emask)] = self._ll_mask(w1)
             if lane == 0:
                 misc[d3._M_NV] = nv
                 misc[d3._M_TAG] = w1 & Int32(0x7FFFFFFF)
@@ -358,7 +362,7 @@ class FceFront(fe.FceTep):
         """Token mask of an LL tile word: bit m set when token m's (k + 1) nibble is non-zero."""
         mk = Int32(0)
         for m in cutlass.range_constexpr(self.M):
-            if ((w >> (7 + 4 * m)) & Int32(0xF)) != Int32(0):
+            if ((w >> (self.esh + 4 * m)) & Int32(0xF)) != Int32(0):
                 mk = mk | Int32(1 << m)
         return mk
 
@@ -557,11 +561,12 @@ class FceFrontRunner:
         return self.compiled is not None and w1.data_ptr() in self.tmaps
 
     def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0):
-        """w1 / s1 / w2 / s2: the rank's 128 local experts (trtllm-gen layout); a1 / a2: per local expert alphas (fp32);
+        """w1 / s1 / w2 / s2: the rank's 128 local experts, or (rb) all 512 (trtllm-gen layout); a1 / a2: their alphas;
         norm: the FC2 input scale (fp32 [1]); x [M, 2560] bf16 rows (row stride x.stride(0)); wgu [320, 2560],
         wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x."""
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
-        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
+        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == (E if self.k.rb else NLOC)
+        assert a1.numel() == w1.shape[0] and a2.numel() == w1.shape[0]
         key = w1.data_ptr()
         if key not in self.tmaps:
             self.tmaps[key] = (d3.tensor_map(w1.view(torch.uint8).reshape(-1, H // 2), 64, 5),
