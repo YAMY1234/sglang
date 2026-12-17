@@ -54,9 +54,40 @@ def on() -> bool:
     return mode() > 0
 
 
-def _fi_build() -> str:
+def _so_state(path: str):
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _fi_src(path: str, built: bool):
+    """(src, key) for the MTPENG2_FI_MODULE line: build = ninja (re)built the .so in this process; seed = the .so bytes
+    equal a stamp lane tool bin/fiseed.py wrote when it installed an exact-keyed seed (origin=seed); cache = found up
+    to date otherwise (an earlier build on this node, or a stamp of origin=local)."""
+    if built:
+        return "build", "-"
+    import hashlib
+    import json
+
+    try:
+        stamp = json.loads(open(os.path.join(os.path.dirname(path), ".q38fi-stamp.json")).read())
+    except (OSError, ValueError):
+        return "cache", "-"
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    if stamp.get("so_sha256") != h.hexdigest():
+        return "cache", "-"
+    return ("seed" if stamp.get("origin") == "seed" else "cache"), str(stamp.get("key", "-"))[:16]
+
+
+def _fi_build():
     """fi_build.py's module from the image's own FlashInfer sources (same JitSpec, name, patched text and flags), kept
-    in FlashInfer's JIT cache: the first process on a node compiles it, later ones find ninja up to date."""
+    in FlashInfer's JIT cache: the first process on a node compiles it, later ones find ninja up to date. Returns
+    (path, built): built is True when ninja wrote the .so in this call."""
     import dataclasses
     import hashlib
     from pathlib import Path
@@ -87,8 +118,10 @@ def _fi_build() -> str:
         if not dst.exists() or dst.read_text() != new:  # rewriting an equal file would make ninja rebuild
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(new)
+        before = _so_state(str(spec2.jit_library_path))
         spec2.build()
-    return str(spec2.jit_library_path)
+        after = _so_state(str(spec2.jit_library_path))
+    return str(spec2.jit_library_path), before is None or before != after
 
 
 def _fi_op():
@@ -102,13 +135,15 @@ def _fi_op():
 
         t0 = time.time()
         path = os.environ.get("SGLANG_MTPENG2_FI_SO", "")
-        how = "env" if path else "build"
-        path = path or _fi_build()
+        how, key = "env", "-"
+        if not path:
+            path, built = _fi_build()
+            how, key = _fi_src(path, built)
         op = tvm_ffi.load_module(path)
         setup_cubin_loader(path)
         _STATE["fi_op"], _STATE["fi_path"] = op, path
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info("MTPENG2_FI_MODULE rank=%d src=%s path=%s (%.1f s)", rank, how, path, time.time() - t0)
+        logger.info("MTPENG2_FI_MODULE rank=%d src=%s path=%s key=%s (%.1f s)", rank, how, path, key, time.time() - t0)
     return _STATE["fi_op"]
 
 
