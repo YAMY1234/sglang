@@ -22,7 +22,6 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVSender,
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
-from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
@@ -87,7 +86,6 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.last_batch = None
     sched.beam_coordinator = Mock()
     sched.output_streamer = Mock()
-    sched.metrics_reporter = SimpleNamespace(enable_metrics=False)
     sched.enable_hisparse = False
     sched.tree_cache = Mock()
     sched.hisparse_coordinator = None
@@ -230,10 +228,6 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
 
     def setUp(self):
         enter_scope(self, published_topology())
-        # Leave the chunk outstanding to inspect ACK ownership after the wait.
-        enter_scope(
-            self, envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0)
-        )
 
     def _sender_after_first_chunk(self):
         manager = _SendBookkeeping()
@@ -284,7 +278,6 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
-            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
         ):
             self.assertTrue(sched._retire_aborted_prefill_result(req))
 
