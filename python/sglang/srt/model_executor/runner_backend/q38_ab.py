@@ -20,6 +20,11 @@ from dataclasses import replace
 
 logger = logging.getLogger(__name__)
 
+# CPATH1 probe (measurement only; off unless SGLANG_CPATH1_STAMP=<dir>): stamp every CuTe DSL kernel traced from here on
+from sglang.srt.model_executor.runner_backend import cpath_stamp as _cp  # noqa: E402
+
+_cp.install()
+
 _ARMS = [dict(a) for a in json.loads(os.environ.get("SGLANG_Q38_AB_ARMS") or "[]")]
 ACTIVE = bool(_ARMS)
 BLOCK = int(os.environ.get("SGLANG_Q38_AB_BLOCK") or 40)
@@ -406,6 +411,8 @@ def apply(i: int) -> None:
 
 def capture_arms(runner, shape_key):
     """Arms to capture this shape for: every arm for a decode-phase runner (prefill graphs keep arm 0)."""
+    if _cp.DIR:
+        _cp.alloc()  # CPATH1: the stamp ring exists before any graph capture
     if not ACTIVE or shape_key.ab or not any(c.__name__ == "DecodeCudaGraphRunner" for c in type(runner).__mro__):
         return None
     assert not getattr(runner, "ragged_verify_mode", False), "q38_ab counts rounds on the static verify path only"
@@ -464,6 +471,7 @@ def tick(bs: int) -> None:
     if _blk is not None and (gap > _GAP_S or bs != _blk[1] or want != _cur):
         _close()
     if want != _cur:
+        _cp.on_switch(_cur, bs, _round)  # CPATH1: the ring holds the block that just ended (no-op when off)
         apply(want)
         _switch_round = _round
     if _blk is None:
