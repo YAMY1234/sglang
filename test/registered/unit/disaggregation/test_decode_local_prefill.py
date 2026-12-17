@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.decode import (
+    DecodeLocalPrefillBudget,
     DecodePreallocQueue,
     is_decode_local_prefill,
 )
@@ -48,7 +49,26 @@ def _prealloc_queue(scheduler):
     )
     queue.add = MagicMock()
     queue._local_prefill_fits = MagicMock(return_value=False)
+    queue.local_prefill_budget = MagicMock()
+    queue.local_prefill_budget.chunk.side_effect = lambda cap: cap
     return queue
+
+
+GIB, KIB = 1 << 30, 1 << 10
+
+
+def _cuda(allocated=0, peak=0, free=0, reserved=0):
+    """Patch the allocator counters the budget reads (no GPU in this test)."""
+    cuda = MagicMock()
+    cuda.memory_allocated.return_value = allocated
+    cuda.max_memory_allocated.return_value = peak
+    cuda.mem_get_info.return_value = (free, 0)
+    cuda.memory_reserved.return_value = reserved
+    return patch("sglang.srt.disaggregation.decode.torch.cuda", cuda)
+
+
+def _step(global_num_tokens):
+    return SimpleNamespace(global_num_tokens=global_num_tokens, extend_num_tokens=0)
 
 
 def _scheduler():
@@ -155,6 +175,87 @@ class TestDecodeLocalPrefill(CustomTestCase):
             (scheduler.chunked_prefill_size, scheduler.max_prefill_tokens), (64, 128)
         )
         queue._local_prefill_fits.assert_called_once_with(101, 32)
+
+    def test_budget_bounds_the_chunk_below_the_cap(self):
+        scheduler = _scheduler()
+        queue = scheduler.disagg_decode_prealloc_queue
+        move([_req(input_len=100)], queue.local_prefill_queue)
+        queue.local_prefill_budget.chunk.side_effect = lambda cap: min(cap, 16)
+        running = SimpleNamespace(is_empty=lambda: True)
+        seen = []
+        batch = object()
+
+        def prefill(running_batch):
+            seen.append((scheduler.chunked_prefill_size, scheduler.max_prefill_tokens))
+            return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
+
+        scheduler.get_new_batch_prefill = prefill
+        with envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.override(32):
+            scheduler.get_new_local_prefill_batch(running)
+        self.assertEqual(seen, [(16, 16)])
+        queue.local_prefill_budget.chunk.assert_called_once_with(32)
+        # The step that runs is measured at the next pass.
+        queue.local_prefill_budget.started.assert_called_once_with(batch)
+
+    def test_budget_is_the_room_over_the_dp_ranks(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
+        dp_tokens = int(15 * GIB * 0.9 / (1.5 * (1 << 20)))
+        self.assertEqual(budget.per_rank_tokens(), dp_tokens // 16 // 128 * 128)
+        self.assertEqual(budget.chunk(8192), budget.per_rank_tokens())
+        self.assertEqual(budget.chunk(256), 256)
+
+    def test_a_room_without_a_page_per_rank_fails_at_boot(self):
+        with self.assertRaisesRegex(RuntimeError, "cannot hold one page per DP rank"):
+            DecodeLocalPrefillBudget(1 * GIB, dp_size=16, page_size=128)
+
+    def test_measure_reads_free_and_cached_memory(self):
+        with _cuda(allocated=200 * GIB, free=10 * GIB, reserved=205 * GIB):
+            budget = DecodeLocalPrefillBudget.measure(None, dp_size=4, page_size=128)
+        self.assertEqual(budget.room_bytes, 15 * GIB)
+
+    def test_a_measured_step_sets_the_per_token_cost(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
+        prior_tokens = budget.per_rank_tokens()
+        gathered = 16 * prior_tokens
+        with _cuda(allocated=100 * GIB, peak=100 * GIB + gathered * 256 * KIB):
+            budget.started(_step([prior_tokens] * 16))
+            chunk = budget.chunk(1 << 20)
+        self.assertEqual(budget.bytes_per_token, 256 * KIB)
+        self.assertEqual(chunk, int(15 * GIB * 0.9 / (256 * KIB)) // 16 // 128 * 128)
+        self.assertGreater(chunk, prior_tokens)
+
+    def test_a_smaller_step_keeps_the_larger_measurement(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
+        with _cuda(allocated=0, peak=8192 * 300 * KIB):
+            budget.started(_step([2048] * 4))
+            budget.chunk(1 << 20)
+        with _cuda(allocated=0, peak=1024 * 900 * KIB):
+            budget.started(_step([1024, 0, 0, 0]))
+            budget.chunk(1 << 20)
+        self.assertEqual(budget.bytes_per_token, 300 * KIB)
+        self.assertEqual(budget.measured_tokens, 8192)
+
+    def test_every_rank_full_never_exceeds_the_room(self):
+        # The DEP16 crash shape: 14.97 GiB room, MoE launcher ~192 KiB per gathered
+        # token plus a fixed 384 MiB (256 experts x 64-row tiles); every rank full.
+        room, fixed, per_token = int(14.97 * GIB), 384 << 20, 240 * KIB
+        budget = DecodeLocalPrefillBudget(room, dp_size=16, page_size=128)
+        gathered = 16 * budget.chunk(8192)
+        for _ in range(4):
+            self.assertLessEqual(fixed + gathered * per_token, room)
+            with _cuda(allocated=0, peak=fixed + gathered * per_token):
+                budget.started(_step([gathered // 16] * 16))
+                gathered = 16 * budget.chunk(8192)
+        self.assertLessEqual(fixed + gathered * per_token, room)
+        self.assertLess(gathered, 131_072)
+        self.assertGreaterEqual(gathered, 32_768)
+
+    def test_a_step_that_cannot_fit_a_page_per_rank_raises(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
+        with _cuda(allocated=0, peak=15 * GIB):
+            budget.started(_step([128] * 16))
+            with self.assertRaisesRegex(RuntimeError, r"cannot\s+hold one page"):
+                budget.chunk(8192)
 
     def test_takes_turns_with_a_running_decode_batch(self):
         scheduler = _scheduler()

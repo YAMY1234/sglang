@@ -216,6 +216,90 @@ def is_decode_local_prefill(req: Req) -> bool:
     )
 
 
+# Bytes per token a local prefill step is assumed to need before one is measured:
+# the activation slope of SGLang's own memory plan (pre_capture_activation_reserve_mb).
+_LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN = 1.5 * (1 << 20)
+# Share of the activation room a local prefill step may use (allocator packing).
+_LOCAL_PREFILL_ROOM_SHARE = 0.9
+
+
+class DecodeLocalPrefillBudget:
+    """Per-rank chunk of a decode-local prefill (`is_decode_local_prefill`).
+
+    Under DP attention every rank's MoE runs on the DP-gathered tokens, so a
+    step's memory is the sum of all ranks' chunks times the per-token peak. Each
+    rank takes an equal share of what the activation room (after the KV pool and
+    graphs, minimum over ranks) holds at the peak measured on the largest local
+    step so far.
+    """
+
+    def __init__(self, room_bytes: int, dp_size: int, page_size: int):
+        self.room_bytes = room_bytes
+        self.dp_size = dp_size
+        self.page_size = page_size
+        self.bytes_per_token = _LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN
+        self.measured_tokens = 0
+        self._pending: Optional[Tuple[ScheduleBatch, int]] = None
+        if self.per_rank_tokens() < page_size:
+            raise RuntimeError(
+                f"SGLANG_DISAGG_DECODE_LOCAL_PREFILL: the activation room "
+                f"({room_bytes / (1 << 30):.2f} GiB, minimum over {dp_size} DP "
+                f"ranks) cannot hold one page per DP rank at "
+                f"{self.bytes_per_token / (1 << 10):.0f} KiB per gathered token; "
+                f"lower --mem-fraction-static or turn the local prefill off."
+            )
+
+    @classmethod
+    def measure(cls, cpu_group, dp_size: int, page_size: int):
+        """Collective over ``cpu_group``: every rank calls it at init."""
+        free, _ = torch.cuda.mem_get_info()
+        room = free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        room = torch.tensor([room], dtype=torch.int64)
+        if cpu_group is not None and dist.get_world_size(group=cpu_group) > 1:
+            dist.all_reduce(room, op=dist.ReduceOp.MIN, group=cpu_group)
+        return cls(int(room.item()), dp_size, page_size)
+
+    def per_rank_tokens(self) -> int:
+        dp_tokens = self.room_bytes * _LOCAL_PREFILL_ROOM_SHARE / self.bytes_per_token
+        return int(dp_tokens) // self.dp_size // self.page_size * self.page_size
+
+    def chunk(self, cap: int) -> int:
+        """This rank's chunk for the next local step, after reading the last one."""
+        if self._pending is not None:
+            batch, base = self._pending
+            self._pending = None
+            gathered = sum(batch.global_num_tokens or [batch.extend_num_tokens])
+            peak = torch.cuda.max_memory_allocated() - base
+            if gathered >= self.measured_tokens and peak > 0:
+                before = self.per_rank_tokens()
+                self.measured_tokens = gathered
+                self.bytes_per_token = peak / gathered
+                if self.per_rank_tokens() < self.page_size:
+                    raise RuntimeError(
+                        f"decode local prefill: {gathered} gathered tokens peaked at "
+                        f"{self.bytes_per_token / (1 << 10):.0f} KiB per token; the "
+                        f"activation room {self.room_bytes / (1 << 30):.2f} GiB cannot "
+                        f"hold one page per DP rank."
+                    )
+                if self.per_rank_tokens() != before:
+                    logger.info(
+                        "Decode local prefill budget: %d gathered tokens peaked at "
+                        "%.0f KiB/token; room %.2f GiB -> %d tokens per DP rank (cap %d).",
+                        gathered,
+                        self.bytes_per_token / (1 << 10),
+                        self.room_bytes / (1 << 30),
+                        self.per_rank_tokens(),
+                        cap,
+                    )
+        return min(cap, self.per_rank_tokens())
+
+    def started(self, batch: ScheduleBatch) -> None:
+        """A local step is about to run: its peak is read at the next ``chunk``."""
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        self._pending = (batch, base)
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -617,6 +701,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Prefill-only requests prefilled here (`is_decode_local_prefill`).
         self.local_prefill_queue = IndexedReqList(
             ListKind.PD_LOCAL_PREFILL, abort=self._abort_local_prefill
+        )
+        self.local_prefill_budget = (
+            DecodeLocalPrefillBudget.measure(
+                scheduler.tp_cpu_group, parallel.attn_dp_size, scheduler.page_size
+            )
+            if envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL.get()
+            else None
         )
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
@@ -4805,8 +4896,9 @@ class SchedulerDisaggregationDecodeMixin:
                 self.stash_chunked_request(self.chunked_req)
         # The aggregated pass reads self.waiting_queue, which on a decode
         # server holds landed requests: point it at the local queue for it,
-        # and bound its chunk by the local chunk size.
-        chunk = (
+        # and bound its chunk by this rank's share of the DP-wide budget.
+        budget = self.disagg_decode_prealloc_queue.local_prefill_budget
+        chunk = budget.chunk(
             envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.get()
             or self.chunked_prefill_size
         )
@@ -4820,7 +4912,9 @@ class SchedulerDisaggregationDecodeMixin:
             self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens = (
                 saved
             )
-        if plan.batch_to_run is None and self.chunked_req is None and local_queue:
+        if plan.batch_to_run is not None:
+            budget.started(plan.batch_to_run)
+        elif self.chunked_req is None and local_queue:
             req = local_queue[0]
             full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
             window = min(full, chunk)
