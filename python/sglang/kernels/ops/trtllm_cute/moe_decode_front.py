@@ -514,8 +514,9 @@ def _nvfp4_block(
     return _unpack(out, 3, loc, ip)
 
 
-# MTPENG2: the served quant's 448 / amax under --use_fast_math (-prec-div=false); a list so a check can trace variants.
-FP8_DIV = ["div.full.ftz.f32"]
+# MTPENG2: the served quant's 448 / amax under --use_fast_math is div.approx.ftz (d2a1 sweep: bitwise on all 32639
+# positive BF16 amax; div.full differs at amax >= 2^126, div.rn on 1086 groups). A list so a check can trace variants.
+FP8_DIV = ["div.approx.ftz.f32"]
 
 
 @dsl_user_op
