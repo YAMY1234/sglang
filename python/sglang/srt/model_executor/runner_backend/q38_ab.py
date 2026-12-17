@@ -88,6 +88,8 @@ KEYS = {
                                     lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
     "SGLANG_QSA4_FS": [(_QI, "_QSA4_FS", _b())],  # QSA4: fold + rows4 score in one launch (TEP verify)
+    "SGLANG_QSA11_FG": [(_QI, "_QSA11_FG", _b())],  # QSA11: FS on a fixed grid (fold_score_fg.py)
+    "SGLANG_QSA11_FG_CTAS": [(_QI, "_QSA11_FG_CTAS", lambda v: int(("56" if v is None else v) or 56))],
     # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
     "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
     "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],
