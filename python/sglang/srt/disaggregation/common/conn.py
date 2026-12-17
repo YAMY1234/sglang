@@ -729,6 +729,10 @@ class CommonKVManager(BaseKVManager):
             f"{type(self).__name__} does not support staging memory registration"
         )
 
+    def _num_transfer_workers(self) -> int:
+        """Transfer worker threads; each owns one DCP pack buffer."""
+        return len(self.transfer_queues)
+
     def _init_dcp_pack_buffers_once(
         self, dcp_size: int, *, include_draft: bool = False
     ) -> None:
@@ -743,7 +747,7 @@ class CommonKVManager(BaseKVManager):
         self._dcp_pack_buffers = init_dcp_pack_buffers(
             self._register_staging_memory,
             self.kv_args,
-            len(self.transfer_queues),
+            self._num_transfer_workers(),
             dcp_size,
             max_tokens,
             device_type=get_device().device,

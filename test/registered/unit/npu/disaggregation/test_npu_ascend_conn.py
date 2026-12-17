@@ -99,7 +99,7 @@ class TestDcpRelayout(CustomTestCase):
     def test_token_pack_buffers_are_initialized_once(self):
         manager = _manager(
             kv_args=SimpleNamespace(kv_item_lens=[256, 32], page_size=128),
-            transfer_queues=[None, None],
+            executors=[None, None],
             _dcp_pack_buffers=None,
         )
         buffers = [object(), object()]
