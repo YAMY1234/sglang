@@ -61,15 +61,16 @@ struct FinRedParams {
 
 // SKEW2 probe (kStamp, finred_w only): one record of kFrRec u64 per call in ring[seq % n]. Header: [0] entry, [1] PDL
 // wait return (block (0, 0)), [2] rows | slot << 8, [3] seq, [4] clock64 at entry; [8, 28) the top-k ids (int32
-// [4][10]); per (row < 4, group g): 20 words at 28 + (row * 10 + g) * 20: [k] poll round in which lane 0 first saw
+// [4][10]); per (row < 4, group g): 24 words at 28 + (row * 10 + g) * 24: [k] poll round in which lane 0 first saw
 // source k complete (k < 10 routed slot, 10 + w shared partial of rank w), [14 + w] warp w poll exit, [18] all sources
-// (after __syncthreads), [19] warp 0 poll start (thread 0). All %globaltimer.
+// (after __syncthreads), [19] warp 0 poll start (thread 0), [20] the seq the block read, [21] block entry. Times are
+// %globaltimer.
 struct FinRedStampP {
   uint64_t* ring;
-  uint32_t* ctr;  // [0] call seq, [1] blocks finished in the current call
+  uint32_t* ctr;  // [0] call seq
   uint32_t n;     // records (power of two)
 };
-constexpr uint32_t kFrRec = 832;
+constexpr uint32_t kFrRec = 992;
 
 SGL_DEVICE uint64_t fr_gtimer() {
   uint64_t t;
@@ -328,10 +329,14 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   const uint32_t hvec = g * 32 + lane;
   uint64_t st_entry = 0, st_c0 = 0;
   uint64_t* st_rec = nullptr;
-  if constexpr (kStamp) {
+  uint32_t st_seq = 0;
+  int32_t st_tid = 0;
+  if constexpr (kStamp) {  // everything here is read before the poll (hidden under it in-server)
     st_entry = fr_gtimer();
     asm volatile("mov.u64 %0, %%clock64;" : "=l"(st_c0));
-    st_rec = sp_.ring + static_cast<uint64_t>(fr_ld_relaxed_u32(sp_.ctr) & (sp_.n - 1)) * kFrRec;
+    st_seq = fr_ld_relaxed_u32(sp_.ctr);
+    st_rec = sp_.ring + static_cast<uint64_t>(st_seq & (sp_.n - 1)) * kFrRec;
+    if (g == 0 && w == 0 && lane < kTopK && row < 4) st_tid = __ldcg(p.tids + row * kTopK + lane);
   }
 
   StageVec w1v;
@@ -418,7 +423,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     __syncwarp();
     const uint64_t tx = fr_gtimer();
     if (lane == 0 && row < 4) {
-      uint64_t* b = st_rec + 28 + (row * 10 + g) * 20;
+      uint64_t* b = st_rec + 28 + (row * 10 + g) * 24;
 #pragma unroll
       for (uint32_t k = 0; k < kTopK; ++k) {
         if ((mine >> k) & 1u) b[k] = st_rdy[k];
@@ -430,10 +435,13 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   sp[w][lane] = pr;
   __syncthreads();
   if constexpr (kStamp) {
+    if (g == 0 && w == 0 && lane < kTopK && row < 4) reinterpret_cast<int32_t*>(st_rec + 8)[row * kTopK + lane] = st_tid;
     if (threadIdx.x == 0 && row < 4) {
-      uint64_t* b = st_rec + 28 + (row * 10 + g) * 20;
+      uint64_t* b = st_rec + 28 + (row * 10 + g) * 24;
       b[18] = fr_gtimer();
       b[19] = t0;  // poll start: a source seen in the first round arrived before it (censored)
+      b[20] = st_seq;  // the seq this block read: an entry counts only where it equals the header's
+      b[21] = st_entry;
     }
   }
   StageVec parts[kWorld];
@@ -471,23 +479,15 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   }
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
   if constexpr (kStamp) {
-    if (threadIdx.x == 0) {
-      if (row == 0 && g == 0) {
-        st_rec[0] = st_entry;
-        st_rec[1] = st_wait;
-        st_rec[2] = p.num_tokens | (p.slot << 8);
-        st_rec[3] = fr_ld_relaxed_u32(sp_.ctr);
-        st_rec[4] = st_c0;
-        int32_t* ti = reinterpret_cast<int32_t*>(st_rec + 8);
-        const uint32_t nr = p.num_tokens < 4 ? p.num_tokens : 4;
-        for (uint32_t q = 0; q < nr * kTopK; ++q) ti[q] = p.tids[q];
-      }
-      __threadfence();
-      const uint32_t nb = gridDim.x * gridDim.y;
-      if (atomicAdd(sp_.ctr + 1, 1u) == nb - 1) {  // the call's last block: next call's records go to the next slot
-        atomicExch(sp_.ctr + 1, 0u);
-        atomicAdd(sp_.ctr, 1u);
-      }
+    if (threadIdx.x == 0 && row == 0 && g == 0) {
+      st_rec[0] = st_entry;
+      st_rec[1] = st_wait;
+      st_rec[2] = p.num_tokens | (p.slot << 8);
+      st_rec[3] = st_seq;
+      st_rec[4] = st_c0;
+      // the next call's records go to the next slot (fire-and-forget; a block of this call that read the counter
+      // after this add would tag its entry with the next seq, which the reader drops)
+      asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(sp_.ctr) : "memory");
     }
   }
 }
@@ -663,7 +663,7 @@ def warm(npins=(8, 16), ges=(False, True)):
 #: SKEW2 probe: (record ring int64 [n * STAMP_REC], counters int32 [4]) once set up (q38_skew2); SGLANG_SKEW2_ON=1
 #: (read per call, q38_ab key) then runs the stamped finred_w. Unstamped calls pass the ring tensors as unused dummies.
 STAMP = None
-STAMP_REC = 832
+STAMP_REC = 992
 
 
 def stamp_on() -> bool:
