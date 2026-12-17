@@ -793,7 +793,11 @@ def eagle_sample(
             )
         ):
             # SAMP1 K1: the race's poll + final + chain_accept(verify) in one launch
-            s1_outs = _verify_outputs(
+            from sglang.srt.speculative.sharded_topk_race import tsel1_nosel_outputs
+
+            s1_outs = tsel1_nosel_outputs(  # TSEL1 NOSEL bit 1 (measurement only): K1's outputs, K1 not run
+                next_token_logits.shape[0], bs, verify_input.max_tree_depth, device
+            ) or _verify_outputs(
                 rows=next_token_logits.shape[0],
                 bs=bs,
                 depth=verify_input.max_tree_depth,

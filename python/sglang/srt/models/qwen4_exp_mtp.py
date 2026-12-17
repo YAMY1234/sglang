@@ -44,6 +44,27 @@ from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a  # noqa: E
 _I1A_LOGGED: set = set()
 
 
+_tsel1_rows: dict = {}
+
+
+def _tsel1_embed(rows: int, weight: torch.Tensor) -> torch.Tensor:
+    """TSEL1 NOSEL bit 4 (measurement only, numerics void, never served): a draft decode pass reads a fixed, rank-
+    identical embedding row block instead of the vocab-parallel lookup and its TP all-reduce (no kernel, no collective)."""
+    buf = _tsel1_rows.get("buf")
+    if buf is None or buf.shape[0] < rows:
+        cap = torch.cuda.is_current_stream_capturing()
+        if cap:
+            print("TSEL1_NOSEL WARN demb rows made under capture", flush=True)
+        d = weight.shape[1]
+        row = ((torch.arange(d, device=weight.device) % 7).float() - 3.0) * 0.01
+        buf = _tsel1_rows["buf"] = row.to(weight.dtype)[None, :].repeat(max(rows, 16), 1)
+    cap = int(torch.cuda.is_current_stream_capturing())
+    if (rows, cap) not in _tsel1_rows:
+        _tsel1_rows[(rows, cap)] = True
+        print(f"TSEL1_NOSEL_ENGAGED site=demb rows={rows} capturing={cap}", flush=True)
+    return buf[:rows]
+
+
 def _mtp_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     if _MTP_FC_ROUTE:
         from sglang.srt.layers.quantization import sm107_bf16_smallm
@@ -266,6 +287,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 input_ids[last_indices]
             )
         if input_embeds is None:
+            if int(os.environ.get("SGLANG_TSEL1_NOSEL", "0") or 0) & 4 and forward_batch.forward_mode.is_decode():
+                return _tsel1_embed(input_ids.shape[0], self.model.embed_tokens.weight)
             input_embeds = self.model.embed_tokens(input_ids)
         return input_embeds
 

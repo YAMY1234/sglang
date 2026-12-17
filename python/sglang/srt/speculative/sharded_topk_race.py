@@ -940,6 +940,36 @@ def _s1_log(what, **kw):
         logging.getLogger(__name__).info("SAMP1_FUSE %s %s", what, " ".join(f"{k}={v}" for k, v in kw.items()))
 
 
+_tsel1_bufs: dict = {}
+
+
+def tsel1_nosel_outputs(rows, bs, depth, device):
+    """TSEL1 NOSEL bit 1 (measurement only, numerics void, never served; one request under synthetic acceptance):
+    persistent (predict, accept_index, num_correct_drafts, None, target) that K1 would have written, set once when
+    first made (accept index 0 = the root, the rest -1). K2 v3 under synthetic acceptance reads only accept_index[0]
+    and rewrites predict and num. None when the key is off or the shape is not SAMP1's."""
+    if not int(os.environ.get("SGLANG_TSEL1_NOSEL", "0") or 0) & 1 or bs != 1:
+        return None
+    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
+
+    assert SIMULATE_ACC_LEN > 0, "SGLANG_TSEL1_NOSEL bit 1 needs synthetic acceptance"
+    key = (rows, bs, depth)
+    b = _tsel1_bufs.get(key)
+    if b is None:
+        if torch.cuda.is_current_stream_capturing():
+            print("TSEL1_NOSEL WARN tgt buffers made under capture", flush=True)
+        acc = torch.full((bs, depth), -1, dtype=torch.int32, device=device)
+        acc[:, 0] = 0
+        b = _tsel1_bufs[key] = (
+            torch.full((rows,), 1000, dtype=torch.int32, device=device),
+            acc,
+            torch.zeros((bs,), dtype=torch.int32, device=device),
+            None,
+            torch.full((rows,), 1000, dtype=torch.int64, device=device),
+        )
+    return b[:4]
+
+
 def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept, amax=None):
     """SAMP1 (SGLANG_SAMP1_FUSE): race_target_tokens for one request whose select kernels push the keys and whose
     K1 polls them, runs final's body and chain_accept(verify) into accept = (predict, accept_index,
@@ -964,6 +994,11 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
         _s1_log("K1 SKIP", rows=rows)
         return race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=amax), False
     pk = _gather
+    if tsel1_nosel_outputs(rows, 1, width, logits.device) is not None:
+        # TSEL1 NOSEL bit 1 (measurement only): no select push and no K1; the caller passed tsel1_nosel_outputs()
+        cap = int(torch.cuda.is_current_stream_capturing())
+        _s1_log("TSEL1_NOSEL_ENGAGED site=tgt", rows=rows, capturing=cap)
+        return _tsel1_bufs[(rows, 1, width)][4], True
     if SAMP1_CHECK:
         seed0 = st["seed"].clone()
     tail1_top20(x, shard.start, st, push=pk)

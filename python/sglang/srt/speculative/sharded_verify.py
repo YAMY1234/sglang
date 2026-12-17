@@ -863,6 +863,29 @@ def sharded_target_tokens(
     return keys_to_tokens(gathered, tp_group.world_size, splits)
 
 
+_tsel1 = {"ids": None, "k": 0}
+
+
+def _tsel1_ids(rows: int, device) -> torch.Tensor:
+    """TSEL1 NOSEL bit 2 (measurement only, numerics void, never served): no draft key kernel and no key exchange;
+    the call reads fixed token ids from a persistent table (row k % 8 per call, so consecutive draft picks differ).
+    Same ids on every rank, so the ranks stay in lockstep."""
+    st = _tsel1
+    if st["ids"] is None:
+        if torch.cuda.is_current_stream_capturing():
+            print("TSEL1_NOSEL WARN dkey table made under capture", flush=True)
+        st["ids"] = (
+            torch.arange(1, 9, dtype=torch.int64, device=device)[:, None] * 7919 + 1000
+        ).repeat(1, _LL_MAX_ROWS)
+    k = st["k"]
+    st["k"] = k + 1
+    cap = int(torch.cuda.is_current_stream_capturing())
+    if ("dkey", rows, cap) not in _tsel1:
+        _tsel1[("dkey", rows, cap)] = True
+        print(f"TSEL1_NOSEL_ENGAGED site=dkey rows={rows} capturing={cap}", flush=True)
+    return st["ids"][k % 8, :rows]
+
+
 def sharded_top1_tokens(
     logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int
 ) -> torch.Tensor:
@@ -870,6 +893,8 @@ def sharded_top1_tokens(
     vocabulary from every rank's lm-head shard, equal to the argmax of the gathered FP32 logits: ties take the
     smaller token id, -0.0 ties +0.0; nan_mode 1 reads NaN as -1e30 (draft_topk1_postprocess), 2 lets the first
     NaN win (torch.argmax). Up to 64 rows exchange through the LL keys, more through an NCCL key gather."""
+    if int(os.environ.get("SGLANG_TSEL1_NOSEL", "0") or 0) & 2:
+        return _tsel1_ids(logits.shape[0], logits.device)
     fuse = os.environ.get("SGLANG_Q38_G3_LLFUSE", "0")
     if (
         fuse in ("1", "2", "3")

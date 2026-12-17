@@ -255,6 +255,9 @@ KEYS = {
     "SGLANG_Q38_HCPF_VHEAD": [],
     # SAMP1: race select pushes keys, K1 (poll + final + accept), K2 (finish + commit + window); read per call
     "SGLANG_SAMP1_FUSE": [],
+    # TSEL1 NOSEL (measurement only, never served): bit 1 target select + K1, bit 2 draft keys, bit 4 draft-decode
+    # embedding + its AR; read per call (draft / extend graphs per arm, post-verify graph key)
+    "SGLANG_TSEL1_NOSEL": [],
     # SAMP2 7030a2f1: race verify skips the redundant VerifyTreeGreedy after K1; RERUN=1 restores it (read per call)
     "SGLANG_SAMP2_VTG_RERUN": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import

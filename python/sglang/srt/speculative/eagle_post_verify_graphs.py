@@ -245,6 +245,7 @@ class EaglePostVerifyGraphs:
             # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
             os.environ.get("SGLANG_GLUE5_RSD1", "1"),
             os.environ.get("SGLANG_SAMP1_FUSE", "0"),
+            os.environ.get("SGLANG_TSEL1_NOSEL", "0"),  # TSEL1: a NOSEL arm captures its own post-verify graphs
         )
 
     def _make_slot(
