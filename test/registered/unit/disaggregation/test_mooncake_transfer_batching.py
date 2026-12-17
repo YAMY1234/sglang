@@ -198,6 +198,62 @@ class TestMooncakeTransferScheduler(CustomTestCase):
 
         self.assertEqual(most_in_flight[0], k)
 
+    def test_a_dummy_room_does_not_wait_for_a_hung_decode(self):
+        """A room whose every transfer info here is dummy writes nothing to the
+        decode, so it concludes while the decode's only slot hangs. A skip_kv
+        room still writes state, so it waits for the slot, then concludes."""
+        hung, dummy, skip_kv = 1, 2, 3
+        manager, _ = TestMooncakeEarlySend._worker(None, rooms=(hung, dummy, skip_kv))
+        peer = manager.transfer_infos[hung]["peer"]
+        for room in (hung, dummy, skip_kv):
+            manager.transfer_infos[room] = {
+                "peer": SimpleNamespace(
+                    **{**vars(peer), "room": room, "is_dummy": room == dummy},
+                    required_dst_info_num=1,
+                )
+            }
+        sending, release, sent_state, concluded = Event(), Event(), [], []
+
+        def send_state(req, *args):
+            sent_state.append(req.room)
+            if req.room == hung:
+                sending.set()
+                self.assertTrue(release.wait(10))
+            return 0
+
+        vars(manager).update(
+            kv_shard_state_peer_only=False,
+            _get_dsa_cache_transfer_skip_flags=lambda reg: (True, False),
+            maybe_send_extra=MagicMock(side_effect=send_state),
+            update_status=MagicMock(),
+            conclude_transfer=MagicMock(
+                side_effect=lambda **kwargs: concluded.append(
+                    (kwargs["bootstrap_room"], kwargs["status"])
+                )
+            ),
+        )
+        queue = TransferScheduler(
+            max_inflight_per_target=1,
+            target_of=partial(MooncakeKVManager._transfer_target, manager),
+        )
+        for room in (hung, dummy, skip_kv):
+            queue.put(TransferKVChunk(room, [room], slice(0, 1), True, None, [5]))
+        workers = _start_workers(manager, queue, 2)
+        try:
+            self.assertTrue(sending.wait(10))
+            self.wait_until(lambda: manager.update_status.called)
+            manager.update_status.assert_called_once_with(dummy, KVPoll.Success)
+            self.assertEqual((sent_state, concluded), ([hung], []))
+        finally:
+            release.set()
+            queue.close()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual(sent_state, [hung, skip_kv])
+        self.assertEqual(concluded, [(hung, KVPoll.Success), (skip_kv, KVPoll.Success)])
+        manager.send_kvcache.assert_not_called()
+
     def test_a_room_sends_one_chunk_at_a_time_in_put_order(self):
         """No worker takes a room's next chunk before the previous one is done:
         each finishes, and is counted finished, in put order, and the last one
@@ -1268,21 +1324,35 @@ class TestMooncakeEarlySend(CustomTestCase):
 
     def test_unready_staging_chunk_is_retried(self):
         """A staging chunk whose decode buffer is not ready yet is sent again
-        later, and counted finished once, instead of being dropped."""
-        manager, _ = self._worker(None)
+        later, and counted finished once, instead of being dropped. Meanwhile
+        the decode's next room goes first, but not its own room's next chunk."""
+        manager, _ = self._worker(None, rooms=(1, 2))
         queue = TransferScheduler(
             max_inflight_per_target=1, target_of=lambda chunk: None
         )
-        queue.put(TransferKVChunk(1, [0], slice(0, 1), False, None, None))
+        for room, start in ((1, 0), (1, 1), (2, 0)):
+            queue.put(
+                TransferKVChunk(
+                    room, [start], slice(start, start + 1), False, None, None
+                )
+            )
+        vars(manager.transfer_infos[1]["peer"]).update(dst_kv_indices=[10, 11])
         vars(manager.decode_kv_args_table["peer"]).update(
             staging_base_ptr=1, staging_total_size=0
         )
         manager.kv_args.main_kv_page_row = False
+        deferred, sent = [], []
 
-        def stage(*args):
-            if manager._do_staging_transfer.call_count == 1:
+        def stage(strategy, kv_chunk, *args):
+            # Room 1's buffer becomes ready once room 2 has gone.
+            if kv_chunk.room == 1 and not sent:
+                deferred.append(kv_chunk.index_slice.start)
+                if len(deferred) > 1:
+                    queue.close()  # Retried before room 2 went: stop, do not spin.
                 return (-1, True)
-            queue.close()
+            sent.append((kv_chunk.room, kv_chunk.index_slice.start))
+            if len(sent) == 3:
+                queue.close()
             return (0, False)
 
         vars(manager).update(
@@ -1297,8 +1367,8 @@ class TestMooncakeEarlySend(CustomTestCase):
             manager, queue, MagicMock(), staging_buffer=object()
         )
 
-        self.assertEqual(manager._do_staging_transfer.call_count, 2)
-        manager.note_send_finished.assert_called_once()
+        self.assertEqual((deferred, sent), ([0], [(2, 0), (1, 0), (1, 1)]))
+        self.assertEqual(manager.note_send_finished.call_count, 3)
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
