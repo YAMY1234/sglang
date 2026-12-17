@@ -7,11 +7,13 @@ CTAs that are resident late, or whose chain is long, finish it after the produce
 
 FG: C CTAs (C <= the SMs the GEMMs leave free) per group; CTA c scores the 128-key subtiles c, c + C, c + 2C, ...
 (at most SMAX = ceil(512 / C); built for <= 65536 keys = 262k context, longer page tables fall back to fold_score).
-Before the wait, loads go out level by level so the chains overlap: (1) lengths, write slots, page-table entries
-(no length dependence: the subtile set is fixed by C), compress / q_prep inputs; (2) every key as 16 B cp.async
-chunks into shared memory (SW128 K-major, the layout of the index-Q operand), ring rows, positions, q cos/sin;
-(3) k cos/sin. A key whose physical slot is this step's write slot is found before the wait and patched from the
-CTA's own k_compress after it, as in the served kernel. After the wait, q_prep issues its eight loads first (HQ).
+Before the wait, every thread stalls only on loads that depend on no other load (lengths, write slots, page-table
+entries: no length dependence, the subtile set is fixed by C; compress / q_prep inputs), then issues the next level
+without consuming it: every key as 16 B cp.async chunks into shared memory (SW128 K-major, the layout of the index-Q
+operand), ring rows, positions, q cos/sin, and the page-table entries of the NF newest keys (PV bit 0). After the wait,
+those keys are checked against this step's write slots and patched from the CTA's own k_compress (as in the served
+kernel), cos/sin are rounded, and the k cos/sin loads go out with the inserted rows (PV bit 1); q_prep issues its
+eight loads first (HQ). PV 0 = rig2's v2 (full patch scan and cos/sin rounding before the wait).
 The MMA is the served instruction (kind::f8f6f4, M128 N16, two K halves of 64 into a zeroed D) with the keys read
 from shared memory (rig1: bitwise to the served TS form); NT threads (4 warpgroups at 512) share the epilogues.
 q_prep, k_compress, the side stores and the epilogue are the served kernel's ops.
@@ -35,6 +37,8 @@ from sglang.srt.layers.attention.qsa.fold_score import (
 
 C_DEFAULT = 56
 NT_DEFAULT = 512
+PV_DEFAULT = 3  # bit 0: patch scan over the NF newest keys after the wait; bit 1: cos / sin consumed after the wait
+NF = 4  # keys fresh .. fresh + 3 (fresh = L[0] - 2; a 4-row group's lengths differ by <= 1, so glen - fresh <= 3)
 KEYS_MAX = 65536  # 262144-token context at compress ratio 4; longer page tables fall back to fold_score
 SMAX_CAP = 13  # 13 x 16 KB key subtiles + 4 KB fit in 227 KB
 SUB = BN * D  # bytes of one 128-key subtile
@@ -69,15 +73,18 @@ def t_mma_ss(dt, adesc, bdesc):
        "r,l,l,r", [I32(dt), I64(adesc), I64(bdesc), I32(IDESC)])
 
 
-def rope_cs_ax(cs, ax, pos3, lane, on):
-    """fold_score.rope_cs with the axis_map words (ldv4 at (lane % 8) * 4) already loaded; on includes lane < 16."""
+def rope_cs_ax(cs, ax, pos3, lane, on, cvt=True):
+    """fold_score.rope_cs with the axis_map words (ldv4 at (lane % 8) * 4) already loaded; on includes lane < 16.
+    cvt False: the raw f32 loads (bf16 rounding left to the caller, so the loads stay in flight)."""
     p0 = (lane % 8) * 4
     cc, ss = [], []
     for i in range(4):
         pos = sel(ax[i] == 0, pos3[0], sel(ax[i] == 1, pos3[1], pos3[2]))
         row = cs + pos * (RD * 4)
-        cc.append(rbf(ldf(row + I64(p0 + i) * 4, on)))
-        ss.append(rbf(ldf(row + I64(RD // 2 + p0 + i) * 4, on)))
+        cc.append(ldf(row + I64(p0 + i) * 4, on))
+        ss.append(ldf(row + I64(RD // 2 + p0 + i) * 4, on))
+    if cvt:
+        return [rbf(v) for v in cc], [rbf(v) for v in ss]
     return cc, ss
 
 
@@ -93,8 +100,11 @@ def _fg_kernel(
     C: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], NAX: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool], SMAX: cutlass.Constexpr[int], NT: cutlass.Constexpr[int],
     HQ: cutlass.Constexpr[bool], NCOL: cutlass.Constexpr[int], TS: cutlass.Constexpr[bool],
+    PV: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
+    PS = (PV & 1) != 0  # patch scan over the <= NF newest keys only, decided after the wait
+    DF = (PV & 2) != 0  # cos / sin rounding and the k cos / sin loads after the wait (no pre-wait stall on them)
     g, cta, _ = cute.arch.block_idx()
     NG = NT // 128  # warpgroups: subtile j's epilogue belongs to warpgroup j % NG
     CPT = 1024 // NT  # 16 B chunks of a subtile per thread
@@ -167,15 +177,13 @@ def _fg_kernel(
             locs.append(lrs[r])
         for r in cutlass.range_constexpr(RATIO):
             rk.append(ldv2(ring + (I64(locs[r]) * D + I64(lane * 4)) * 2, live_c & (match[r] < 0)))
-        pos0 = []
+        pas, pbs = [], []
         for a in cutlass.range_constexpr(3):
             ax = a if a < NAX else 0
-            pa = ld64(posp + (I64(ax) * I64(pos_sr) + I64(match[0])) * 8, live_c & (match[0] >= 0))
-            pb = ld64(ropeb + (I64(locs[0]) * 3 + a) * 8, live_c & (match[0] < 0))
-            pos0.append(sel(match[0] >= 0, pa, pb))
-        qcc, qss = rope_cs_ax(cs, axq, posq, lane, is_q & (lane < 16))
+            pas.append(ld64(posp + (I64(ax) * I64(pos_sr) + I64(match[0])) * 8, live_c & (match[0] >= 0)))
+            pbs.append(ld64(ropeb + (I64(locs[0]) * 3 + a) * 8, live_c & (match[0] < 0)))
+        qcc, qss = rope_cs_ax(cs, axq, posq, lane, is_q & (lane < 16), not DF)
         # keys: cp.async into shared memory; the newest keys whose slot is a live write slot are patched later
-        pjA, dA, pjB, dB = I32(-1), I32(0), I32(-1), I32(0)
         for j in cutlass.range_constexpr(SMAX):
             if score_on & (cnt > j):
                 for i in cutlass.range_constexpr(CPT):
@@ -183,31 +191,54 @@ def _fg_kernel(
                     kv = col < glen  # page-table entries past the row's length are not read
                     src = kc + I64(sel(kv, pids[CPT * j + i], I32(0))) * 2048 + I64(col % 16) * 128 + I64(qc * 16)
                     cpa16(bA + j * SUB + i * RSTEP * 128 + swz, src, sel(kv, I32(16), I32(0)))
-        for j in cutlass.range_constexpr(SMAX):
-            for i in cutlass.range_constexpr(CPT):
-                col = (cta + j * C) * BN + mk + RSTEP * i
-                on = score_on & (cnt > j) & (col >= fresh) & (col < glen)
-                ph = I64(pids[CPT * j + i]) * 16 + I64(col % 16)
-                pj = I32(-1)
-                for q in cutlass.range_constexpr(4):
-                    hit = on & (wl[q] != 0) & (ph == I64(wl[q])) & (pj < 0)
-                    pj = sel(hit, I32(q), pj)
-                dst = bA + j * SUB + i * RSTEP * 128 + swz
-                take_b = (pj >= 0) & (pjA >= 0)
-                take_a = (pj >= 0) & (pjA < 0)
-                pjB = sel(take_b, pj, pjB)
-                dB = sel(take_b, dst, dB)
-                pjA = sel(take_a, pj, pjA)
-                dA = sel(take_a, dst, dA)
+        pjA, dA, pjB, dB = I32(-1), I32(0), I32(-1), I32(0)
+        fpid, fown, fdst, fcol = [], [], [], []
+        if cutlass.const_expr(PS):
+            # only keys at or past fresh can sit in a live write slot: this thread's chunk of key fresh + f, if any
+            for f in cutlass.range_constexpr(NF):
+                col = fresh + f
+                sf = col // BN
+                rw = col % BN
+                own = score_on & (col >= 0) & (col < glen) & ((sf % C) == cta) & ((rw % RSTEP) == mk)
+                fpid.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(col // 16)) * 4, own))
+                fown.append(own)
+                fcol.append(col)
+                fdst.append(bA + (sf // C) * SUB + (rw // RSTEP) * (RSTEP * 128) + swz)
+        else:
+            for j in cutlass.range_constexpr(SMAX):
+                for i in cutlass.range_constexpr(CPT):
+                    col = (cta + j * C) * BN + mk + RSTEP * i
+                    on = score_on & (cnt > j) & (col >= fresh) & (col < glen)
+                    ph = I64(pids[CPT * j + i]) * 16 + I64(col % 16)
+                    pj = I32(-1)
+                    for q in cutlass.range_constexpr(4):
+                        hit = on & (wl[q] != 0) & (ph == I64(wl[q])) & (pj < 0)
+                        pj = sel(hit, I32(q), pj)
+                    dst = bA + j * SUB + i * RSTEP * 128 + swz
+                    take_b = (pj >= 0) & (pjA >= 0)
+                    take_a = (pj >= 0) & (pjA < 0)
+                    pjB = sel(take_b, pj, pjB)
+                    dB = sel(take_b, dst, dB)
+                    pjA = sel(take_a, pj, pjA)
+                    dA = sel(take_a, dst, dA)
         # ------------------------------------------------ level 3
-        kcc, kss = rope_cs_ax(cs, axc, pos0, lane, live_c & (lane < 16))
+        if cutlass.const_expr(not DF):
+            pos0 = [sel(match[0] >= 0, pas[a], pbs[a]) for a in range(3)]
+            kcc, kss = rope_cs_ax(cs, axc, pos0, lane, live_c & (lane < 16))
         if score_on:
             if tidx == 0:
                 mbar_init(bM)
-        tail = bar_or(pjA >= 0)
+        if cutlass.const_expr(TS):
+            if tidx == 0:
+                st64(tsa + 56, gtime(), tidx >= 0)
+        if cutlass.const_expr(PS):
+            bar()
+            need_c = live_c | side  # patched keys are known only after the wait: every scoring CTA compresses
+        else:
+            tail = bar_or(pjA >= 0)
+            need_c = (tail != 0) | side
         taddr = cute.arch.make_warp_uniform(lds32(bW))
         loff = (warp % 4) * (32 << 16)  # this warp's 32 TMEM lanes
-        need_c = (tail != 0) | side
         if score_on:
             if warp == 0:
                 t_relinquish()
@@ -234,6 +265,9 @@ def _fg_kernel(
                     xss.append(ldv4(qrow + I64(h * D + lane * 8) * 2, score_on & (lane < 16)))
             kr = ldv2(qrow + I64(4 * D + lane * 4) * 2, side)
             if score_on:
+                if cutlass.const_expr(DF):
+                    qcc = [rbf(v) for v in qcc]
+                    qss = [rbf(v) for v in qss]
                 n0 = (warp - 4) * 4
                 for h in cutlass.range_constexpr(4):
                     if cutlass.const_expr(HQ):
@@ -256,11 +290,21 @@ def _fg_kernel(
                     st64(ropeb + (clq * 3 + aq) * 8, posq[aq], lane == aq)
         if is_c:
             if live_c & need_c:
+                inss = []
+                for rr in cutlass.range_constexpr(RATIO):
+                    mr = match[rr]
+                    inss.append(ldv2(qk + (I64(cutlass.max(mr, I32(0))) * I64(qk_sr) + I64(4 * D + lane * 4)) * 2,
+                                     mr >= 0))
+                if cutlass.const_expr(DF):  # k cos / sin loads in flight with the inserted rows
+                    pos0 = [sel(match[0] >= 0, pas[a], pbs[a]) for a in range(3)]
+                    kcc, kss = rope_cs_ax(cs, axc, pos0, lane, live_c & (lane < 16), False)
                 rv = []
                 for rr in cutlass.range_constexpr(RATIO):
                     mr = match[rr]
-                    ins = ldv2(qk + (I64(cutlass.max(mr, I32(0))) * I64(qk_sr) + I64(4 * D + lane * 4)) * 2, mr >= 0)
-                    rv.append([sel(mr >= 0, ins[0], rk[rr][0]), sel(mr >= 0, ins[1], rk[rr][1])])
+                    rv.append([sel(mr >= 0, inss[rr][0], rk[rr][0]), sel(mr >= 0, inss[rr][1], rk[rr][1])])
+                if cutlass.const_expr(DF):
+                    kcc = [rbf(v) for v in kcc]
+                    kss = [rbf(v) for v in kss]
                 acc = bf4(rv[0])
                 for rr in cutlass.range_constexpr(1, RATIO):
                     fk = bf4(rv[rr])
@@ -281,7 +325,22 @@ def _fg_kernel(
             cpa_wait_all()
             fence_proxy_async()
             t_fence_before()
-            bar()
+            if cutlass.const_expr(PS):
+                for f in cutlass.range_constexpr(NF):
+                    ph = I64(fpid[f]) * 16 + I64(fcol[f] % 16)
+                    pj = I32(-1)
+                    for q in cutlass.range_constexpr(4):
+                        hit = fown[f] & (wl[q] != 0) & (ph == I64(wl[q])) & (pj < 0)
+                        pj = sel(hit, I32(q), pj)
+                    take_b = (pj >= 0) & (pjA >= 0)
+                    take_a = (pj >= 0) & (pjA < 0)
+                    pjB = sel(take_b, pj, pjB)
+                    dB = sel(take_b, fdst[f], dB)
+                    pjA = sel(take_a, pj, pjA)
+                    dA = sel(take_a, fdst[f], dA)
+                tail = bar_or(pjA >= 0)
+            else:
+                bar()
             if tail != 0:
                 if pjA >= 0:
                     stsv4(dA, ldsv4(bC + pjA * 128 + qc * 16))
@@ -302,6 +361,9 @@ def _fg_kernel(
                         t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16) + 4, bdesc + 4)
                 t_commit(bM)
             mbar_wait(bM, I32(0))
+            if cutlass.const_expr(TS):
+                if tidx == 0:
+                    st64(tsa + 40, gtime(), tidx >= 0)
             for jr in cutlass.range_constexpr((SMAX + NG - 1) // NG):
                 jj = jr * NG + wg
                 if jj < cnt:
@@ -329,22 +391,23 @@ def _fg_launch(
     C: cutlass.Constexpr[int], PDL: cutlass.Constexpr[bool], NAX: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool], SMAX: cutlass.Constexpr[int], NT: cutlass.Constexpr[int],
     HQ: cutlass.Constexpr[bool], NCOL: cutlass.Constexpr[int], TS: cutlass.Constexpr[bool],
+    PV: cutlass.Constexpr[int],
 ):
     _fg_kernel(qk, cs, amap, posp, cloc, ring, ropeb, qwp, kwp, glocs, wlocs, ckb, kc, pt, lenp, outp, dbgq, dbgk,
                tsp, scale, qeps, keps, qk_sr, pos_sr, pt_sr, o_sr, max_pages, min_scored, n_tok, n_grp,
-               C, PDL, NAX, DBG, SMAX, NT, HQ, NCOL, TS).launch(
+               C, PDL, NAX, DBG, SMAX, NT, HQ, NCOL, TS, PV).launch(
         grid=(n_tok // 4, C, 1), block=(NT, 1, 1), smem=SMAX * SUB + 4096, stream=stream, use_pdl=PDL)
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled(device_index: int, C: int, pdl: bool, nax: int, dbg: bool, nt: int, hq: bool, ts: bool):
+def _compiled(device_index: int, C: int, pdl: bool, nax: int, dbg: bool, nt: int, hq: bool, ts: bool, pv: int):
     cutlass.cuda.initialize_cuda_context(device_index)
     smax = smax_for(C)
     p = I64(1 << 20)
     i = I32(1)
     f = cutlass.Float32(1.0)
     return cute.compile(_fg_launch, *([p] * 19), f, f, f, *([i] * 8), make_fake_stream(), C, pdl, nax, dbg, smax,
-                        nt, hq, _ncol(smax), ts, options="--enable-tvm-ffi")
+                        nt, hq, _ncol(smax), ts, pv, options="--enable-tvm-ffi")
 
 
 def fits(ctas: int, max_pages: int, nt: int = NT_DEFAULT) -> bool:
@@ -353,25 +416,25 @@ def fits(ctas: int, max_pages: int, nt: int = NT_DEFAULT) -> bool:
             and nt in (256, 512))
 
 
-def warm(device_index: int, ctas: int = C_DEFAULT, nt: int = NT_DEFAULT, hq: bool = True):
+def warm(device_index: int, ctas: int = C_DEFAULT, nt: int = NT_DEFAULT, hq: bool = True, pv: int = PV_DEFAULT):
     """Compile the served variants (1-axis and 3-axis RoPE positions) ahead of graph capture."""
     for nax in (1, 3):
-        _compiled(device_index, int(ctas), True, nax, False, int(nt), bool(hq), False)
+        _compiled(device_index, int(ctas), True, nax, False, int(nt), bool(hq), False, int(pv))
 
 
 def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_state_buffer,
                rope_position_buffer, q_eps, group_locs, k_weight, write_locs, compressed_k_buffer, k_eps,
                k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=True, ctas=C_DEFAULT,
-               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True):
+               dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT):
     """fold_score.fold_score's contract (same arguments, logits and stores bit for bit), C = ctas CTAs per group.
     ts: optional int64 [requests * ctas * 8] per-CTA %globaltimer marks (entry, before the wait, after the wait,
-    before the MMA, after the epilogue; slot 6 = %smid)."""
+    before the MMA, after the epilogue, MMA done (slot 5), %smid (slot 6), before the pre-wait barrier (slot 7))."""
     n = qk.shape[0]
     if positions.dim() == 1:
         positions = positions.unsqueeze(0)
     dbg = dbg_q is not None
     fn = _compiled(qk.device.index, int(ctas), bool(pdl), int(positions.shape[0]), dbg, int(nt), bool(hq),
-                   ts is not None)
+                   ts is not None, int(pv))
     fn(qk.data_ptr(), cos_sin_cache.data_ptr(), axis_map.data_ptr(), positions.data_ptr(), cache_loc.data_ptr(),
        key_state_buffer.data_ptr(), rope_position_buffer.data_ptr(), q_weight.data_ptr(), k_weight.data_ptr(),
        group_locs.data_ptr(), write_locs.data_ptr(), compressed_k_buffer.data_ptr(), k_cache.data_ptr(),
