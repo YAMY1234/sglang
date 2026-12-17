@@ -295,6 +295,8 @@ KEYS = {
     # GLUE3 (q38fn-rubin-glue3): read per call through os.environ inside the captured draft / draft-extend forwards
     "SGLANG_Q38_G3_FIN_FOLD": [],
     "SGLANG_Q38_G3_LLFUSE": [],
+    # Q10B1 H1 SDS (q38fn-rubin-q10b1): read per call in LogitsProcessor._draft_shard_top1 (captured draft forwards)
+    "SGLANG_Q10_SDS": [],
     "SGLANG_Q38_G3_SEL": [],
     "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
     # GLUE4 (q38fn-rubin-glue4): read at the draft-extend runner's capture, per arm (merged extend + next draft graph)

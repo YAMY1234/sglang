@@ -131,6 +131,15 @@ _head_shard_peer = None
 # in place of the logits all-gather + cast + split argmax. Off by default.
 _DRAFT_SHARD_TOP1 = os.environ.get("SGLANG_Q38_DRAFT_SHARD_TOP1", "0") == "1"
 _draft_shard_top1_seen = set()
+# Q10B1 capture probe (SGLANG_Q10_SDS_DUMP=<dir>, measurement only): ring of this rank's draft shard logits, saved by
+# the draft worker (q10_sds.dump_harvest)
+_Q10_SDS_DUMP = os.environ.get("SGLANG_Q10_SDS_DUMP", "")
+
+
+def q10_sds_dump(logits, nan_mode):
+    from sglang.srt.speculative import q10_sds
+
+    q10_sds.dump_record(logits, nan_mode)
 
 
 def _get_head_shard_peer(dim: int):
@@ -327,6 +336,9 @@ class LogitsProcessorOutput:
     # SGLANG_Q38_HEAD_SHARD: next_token_logits is then the exact merged top-K values
     # [#seq, K] (descending) and this holds their token ids [#seq, K].
     next_token_topk_ids: Optional[torch.Tensor] = None
+    # Q10B1 SDS under rejection sampling: (q(X) [#seq] fp32, logZ [#seq] fp32) of the sampled draft token in
+    # next_token_topk_ids; next_token_logits then holds the draft distribution q [#seq, vocab] fp32, not logits.
+    q10_sds: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -481,6 +493,8 @@ class LogitsMetadata:
     q38c_native_top1: bool = False
     # LLK3 I1b mode 2: the draft-extend full-input tail reads the head's BF16 logits directly.
     q38_extend_bf16: bool = False
+    # Q10B1 SDS: the draft point's q10_sds.SdsArgs under rejection sampling (set by the draft worker), else None.
+    q10_sds_args: Optional[Any] = None
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -525,6 +539,7 @@ class LogitsMetadata:
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
             q38c_native_top1=getattr(forward_batch, "_q38c_native_top1", False),
             q38_extend_bf16=getattr(forward_batch, "_q38_extend_bf16", False),
+            q10_sds_args=getattr(forward_batch, "_q10_sds_args", None),
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -804,6 +819,7 @@ class LogitsProcessor(nn.Module):
                 return LogitsProcessorOutput(
                     next_token_logits=draft_top1[0],
                     next_token_topk_ids=draft_top1[1],
+                    q10_sds=draft_top1[2] if len(draft_top1) > 2 else None,
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -945,6 +961,11 @@ class LogitsProcessor(nn.Module):
         rank: the row count, the mode and static config."""
         mode = logits_metadata.forward_mode
         rows = pruned_states.shape[0]
+        # Q10B1 SDS (read per call, q38_ab key): the same sharded selection also serves rejection sampling, when the
+        # draft worker hands this point its sampling inputs (q10_sds_args); otherwise RS keeps the stock gather.
+        sds_on = os.environ.get("SGLANG_Q10_SDS", "0") == "1"
+        rs = get_spec().speculative_use_rejection_sampling
+        sds_args = logits_metadata.q10_sds_args if (sds_on and rs) else None
         if not (
             self.draft_shard_top1
             and getattr(self, "_q38_is_draft_lm_head", False)
@@ -954,7 +975,7 @@ class LogitsProcessor(nn.Module):
             and lm_head.shard_indices.num_added_elements_padded == 0
             and (get_spec().speculative_eagle_topk or 1) == 1
             and get_spec().speculative_token_map is None
-            and not get_spec().speculative_use_rejection_sampling
+            and (not rs or sds_args is not None)
         ):
             return None
         from sglang.srt.speculative import sharded_verify as sv
@@ -967,7 +988,28 @@ class LogitsProcessor(nn.Module):
         )
         nan_mode = 1 if mode.is_decode() else 2  # draft_topk1_postprocess / torch.argmax NaN order
         logits = self._get_shard_logits(pruned_states, lm_head)
-        ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
+        if _Q10_SDS_DUMP:
+            q10_sds_dump(logits, nan_mode)
+        if sds_on:
+            from sglang.srt.speculative import q10_sds
+
+            mname = "decode" if nan_mode == 1 else "extend"
+            got = q10_sds.sds_select(logits, shard, get_parallel().tp_group, nan_mode, sds_args)
+            if got is None:
+                q10_sds.capture_miss(mname, rows, rs, "sds_select refused (rows / parts / multicast)")
+                if rs:
+                    return None
+                ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
+            else:
+                q10_sds.engaged(mname, rows, rs, q10_sds.splits_for(logits.shape[-1]), get_parallel().tp_rank)
+                ids = got[0].view(rows, 1)
+                if rs:
+                    # the stock RS verify still reads the full draft q (H4 would read the shards in place): built
+                    # here, in the draft graph, instead of the worker's softmax over gathered FP32 logits
+                    q = q10_sds.gather_q(logits, shard, get_parallel().tp_group, sds_args.temperatures, got[2])
+                    return q, ids, (got[1], got[2])
+        else:
+            ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
         # Graph warmups run eagerly before each capture, so the zeros are written before any graph reads them.
         values = self._draft_top1_values
         if values is None or values.shape[0] < rows:
