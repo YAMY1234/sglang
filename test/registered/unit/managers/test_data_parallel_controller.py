@@ -863,6 +863,36 @@ class TestDecodeBindAtLanding(CustomTestCase):
         self.assertEqual(step_pick(*args, [120, 520], [0, 0], 50, 100), 1)
         self.assertEqual(step_pick(*args, [0, 0], [3, 1], 50, 100), 1)
 
+    def test_step_pick_among_equal_steps_keeps_the_fullest_pool_from_growing(self):
+        caps = [0, 0, 0, 0]
+        idle = ([0, 1, 2, 3], [0, 0, 0, 0], [0, 0, 0, 0], caps, caps, 50, 100)
+        # Equal steps: rank 0's held pages make it the fullest pool; rank 2 holds the least.
+        self.assertEqual(step_pick(*idle, [900, 300, 0, 100]), 2)
+        # The step still decides first: rank 0, the fullest pool, is the only cheaper step.
+        self.assertEqual(
+            step_pick([0, 1], [0, 0], [0, 4], caps[:2], caps[:2], 50, 100, [900, 0]), 0
+        )
+
+    def test_idle_landings_fill_every_pool_before_any_reaches_its_limit(self):
+        """Prefill-only requests (one output token) leave each rank idle at every
+        landing and their KV held: placement by pool, not by rank index."""
+        budget = TestDecodeRebind._placement(4, [10.0])
+        held = [0] * 4
+        for i in range(40):
+            budget.update_budget(
+                [
+                    _load(
+                        dp_rank=r,
+                        timestamp=11.0 + i,
+                        num_context_tokens=0,
+                        num_total_tokens=held[r],
+                    )
+                    for r in range(4)
+                ]
+            )
+            held[budget.place_at_landing([0, 1, 2, 3], 90)] += 90
+        self.assertEqual(held, [900] * 4)
+
     def test_place_at_landing_records_each_pick_in_the_ledger(self):
         budget = TestDecodeRebind._placement(2, [10.0])
         # Idle ranks tie to rank 0; the ledger then makes rank 1 the cheaper step.
