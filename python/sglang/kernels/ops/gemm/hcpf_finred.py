@@ -79,13 +79,8 @@ SGL_DEVICE void fr_st_volatile(void* p, uint4 v) {
 
 // 1 when any 16-bit lane of the 4 words is bf16 -0.0 (not yet written)
 SGL_DEVICE uint32_t fr_has_marker(uint4 v) {
-  uint32_t m = 0;
-  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-  for (uint32_t i = 0; i < 4; ++i) {
-    m |= ((w[i] & 0xFFFFu) == 0x8000u) | ((w[i] >> 16) == 0x8000u);
-  }
-  return m;
+  constexpr uint32_t kMk = 0x80008000u;
+  return __vcmpeq2(v.x, kMk) | __vcmpeq2(v.y, kMk) | __vcmpeq2(v.z, kMk) | __vcmpeq2(v.w, kMk);
 }
 
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kGateEarly>
@@ -165,33 +160,30 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
     if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
   }
 
-  // Each rank's routed combine, slot order (finalize_vec's FMA with bf16 operands); the owner is block-uniform.
-  fp32x2_t acc[kWorld][4];
-#pragma unroll
-  for (uint32_t r = 0; r < kWorld; ++r)
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) acc[r][j] = fp32x2_t{0.0f, 0.0f};
-#pragma unroll
-  for (uint32_t k = 0; k < kTopK; ++k) {
-    const auto in = *reinterpret_cast<const StageVec*>(&v[k]);
-#pragma unroll
-    for (uint32_t r = 0; r < kWorld; ++r) {
-      if (own[k] == static_cast<int32_t>(r)) {
-#pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-          acc[r][j].x = math::fma_f32_bf16(in[j].x, wk[k], acc[r][j].x);
-          acc[r][j].y = math::fma_f32_bf16(in[j].y, wk[k], acc[r][j].y);
-        }
-      }
-    }
-  }
+  // Each rank's partial as that rank's finalize_vec builds it: its experts' rows in slot order (FMA with bf16
+  // operands), bf16, then the gated shared partial. Rank-outer so one accumulator set stays in registers (a
+  // rank-indexed accumulator array went to the stack); the owner test is block-uniform.
   StageVec part_r[kWorld];
 #pragma unroll
   for (uint32_t r = 0; r < kWorld; ++r) {
+    fp32x2_t acc[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) acc[j] = fp32x2_t{0.0f, 0.0f};
+#pragma unroll
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      if (own[k] == static_cast<int32_t>(r)) {
+        const auto in = *reinterpret_cast<const StageVec*>(&v[k]);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          acc[j].x = math::fma_f32_bf16(in[j].x, wk[k], acc[j].x);
+          acc[j].y = math::fma_f32_bf16(in[j].y, wk[k], acc[j].y);
+        }
+      }
+    }
     const auto sh_in = *reinterpret_cast<const StageVec*>(&v[kTopK + r]);
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
-      const auto routed = cast<fp32x2_t>(cast<bf16x2_t>(acc[r][j]));
+      const auto routed = cast<fp32x2_t>(cast<bf16x2_t>(acc[j]));
       const auto sh = cast<fp32x2_t>(sh_in[j]);
       part_r[r][j] = cast<bf16x2_t>(fp32x2_t{fmaf(sgate, sh.x, routed.x), fmaf(sgate, sh.y, routed.y)});
     }
