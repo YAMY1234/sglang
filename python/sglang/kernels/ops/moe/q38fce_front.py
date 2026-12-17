@@ -11,11 +11,13 @@ Shared expert (this rank's TP4 shard): gate_up pairs on warps 0-3 of CTAs 0-39 (
 (sh only feeds the finalize). The shared gate (sigmoid(x . wg)) stays the served kernel.
 Roles otherwise as FceTep: warps 4 UMMA, 5 x staging + poll, 6 poll, 7 TMA producer. Spins bounded (trap).
 
-MOEC6 opt bal (byte-balanced job map, nv in [NVB0, NVB1]; other nv keep E4's j % G map): a host table JM[cta][nv]
-(bal_jobmap) gives each CTA up to 2 FC1 pieces (n = 1..3 adjacent 32-row quarters of one 128-row W13 block, MMA rows
-at their own row groups, the block's scale atoms, epilogue warp = quarter) and up to 2 FC2 units (early = issued
-under FC1 into a2, late = after the CTA's FC1 MMAs commit, into the FC1 area). Each CTA loads its table words before
-the PDL wait. Routed rows are computed by the same UMMAs and epilogue as E4, so they stay bitwise."""
+MOEC6 opt bal (byte-balanced job map; nv <= NVB1 = 14, nv >= 15 keeps E4's j % G map): a host table JM[cta][nv]
+(bal_jobmap; for nv <= 10 it is E4's map) gives each CTA up to 2 FC1 pieces (n = 1..3 adjacent 32-row quarters of
+one 128-row W13 block, MMA rows at their own row groups, the block's scale atoms, epilogue warp = quarter) and up to
+2 FC2 units (early = issued under FC1 into a2, late = after the CTA's FC1 MMAs commit, into the FC1 area). Each
+CTA loads its table words before the PDL wait. One code path for every table nv: dynamic loops, one call site per
+body, one stage text with a run-time A pitch, warp-uniform role index (code size and ptxas uniformity both cost
+microseconds per layer at 212 CTAs). the PDL wait. Routed rows are computed by the same UMMAs and epilogue as E4, so they stay bitwise."""
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -138,6 +140,38 @@ def bal_check(jm, G, nv0, nv1):
         assert len(u) == 20 * nv and set(u.values()) == {1}, nv
 
 
+def _fce_stage_ptx_p(nkk: int) -> str:
+    """fe._fce_stage_ptx with the A chunk pitch as operand $10 (bytes) instead of an immediate: one text serves FC1
+    pieces of 1-3 quarters (pitch 2048 n). Descriptor of A chunk kk: (A + ab) + (kk // 2) (pitch >> 4) + 2 (kk % 2)."""
+    cpb = fe.desc_bits(0, 128, fe.SW_NONE)
+    ab = fe.desc_bits(16, 512, fe.SW_64B)
+    bb = fe.desc_bits(16 * 8, 128, fe.SW_NONE)
+    t = ["{ .reg .pred e, p, q, r; .reg .b32 l, ta, tb; .reg .b64 dA, dSA, dB, dSB, da, db, dP;",
+         "elect.sync l|e, 0xffffffff; setp.ne.b32 p, $4, 0; setp.eq.b32 q, $4, $4; setp.ne.and.b32 r, $9, 0, e;",
+         f"cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; add.s64 dA, dA, {ab}; cvt.u64.u32 dSA, $6; shr.u64 dSA, dSA, 4;",
+         "cvt.u64.u32 dB, $7; shr.u64 dB, dB, 4; cvt.u64.u32 dSB, $8; shr.u64 dSB, dSB, 4;",
+         "cvt.u64.u32 dP, $10; shr.u64 dP, dP, 4;"]
+    cp = "tcgen05.cp.cta_group::1.32x128b.warpx4"
+    for c in range(nkk):
+        t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;"
+                 f" add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
+    mma = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+    for kk in range(nkk):
+        t.append(f"mad.lo.u64 da, dP, {kk // 2}, dA;" + (" add.s64 da, da, 2;" if kk % 2 else "") +
+                 f" add.s64 db, dB, {bb + (kk * 256) // 16};"
+                 f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {4 * kk};"
+                 f" @e {mma} [$1], da, db, $5, [ta], [tb], {'p' if kk == 0 else 'q'};")
+    commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64"
+    t.append(f"@r {commit} [$9]; }}")
+    return " ".join(t)
+
+
+@fe.dsl_user_op
+def _issue_p(a, acc, sfa_t, sfb_t, acc0, idesc, sfa_s, b_s, sfb_s, cbar, pitch, *, text: str, loc=None, ip=None):
+    fe._asm(None, [fe._i32(v, loc, ip) for v in (a, acc, sfa_t, sfb_t, acc0, idesc, sfa_s, b_s, sfb_s, cbar, pitch)],
+            text, ",".join(["r"] * 11) + ",~{memory}", loc, ip)
+
+
 class FceFront(fe.FceTep):
     """Engine E4 behind the served front. maxt: the front's table capacity (cta -> expert / limit entries)."""
 
@@ -154,9 +188,9 @@ class FceFront(fe.FceTep):
         assert self.p0 >= 0
         self.bal = "bal" in self.opts
         self.wu = "wu" in self.opts
-        self.nvb0 = grid // J1E + 1                             # first nv whose 64-row jobs overflow the grid
-        self.nvb1 = self.nvb0 + 3
-        self.nbw = 2 * (self.nvb1 - self.nvb0 + 1)              # table words per CTA (8)
+        self.nvb0 = 1                                           # table for every nv <= nvb1 (one code path)
+        self.nvb1 = grid // J1E + 4                             # E4's 64-row jobs overflow the grid from nv 11
+        self.nbw = 2 * (self.nvb1 - self.nvb0 + 1)              # table words per CTA (28)
         L = self.L
         if self.bal:
             L.bar2 = d3._round_up(L.smem, 8)
@@ -164,8 +198,8 @@ class FceFront(fe.FceTep):
             L.smem = d3._round_up(L.jm + self.nbw * 4, 16)
             assert L.smem <= 232448, L.smem
         assert self.L.a2 - self.L.a1 == 4 * fe.A1_STAGE + 4 * SFA_STAGE and self.L.b2 - self.L.a1 == UNION
-        self.tq = fe._fce_stage_ptx(10, 2048)
-        self.tt = fe._fce_stage_ptx(10, 6144)
+        self.tp = _fce_stage_ptx_p(10)
+        assert not self.bal or self.w2l >= 0, "bal issues the early FC2 unit after FC1 stage w2l (w2mid / w2late)"
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -451,7 +485,10 @@ class FceFront(fe.FceTep):
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):
-        """Warps 0-3: FC1 jobs -> LL lines; this CTA's shared-down rows; FC2 units -> g2 rows (FceTep._e_epi)."""
+        """Warps 0-3: FC1 jobs -> LL lines; this CTA's shared-down rows; FC2 units -> g2 rows (FceTep._e_epi).
+        bal: one loop over this CTA's FC1 items (table pieces, or E4's jobs when nv is outside the table) and one over
+        its FC2 units, so the build keeps a single copy of each epilogue body (code size: the engine's working set
+        must stay in the SM's instruction cache)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -462,87 +499,108 @@ class FceFront(fe.FceTep):
         tb = base + L.tbuf + warp * (32 * (self.nb + 1) * 4)
         vinfo = _smem(base + L.vinfo, NLOC)
         mask = _smem(base + L.mask, E)
-        ub = Int32(0)
-        w0 = Int32(0)
-        w1 = Int32(0)
         if cutlass.const_expr(self.bal):
             ub, w0, w1 = self._b_words(base, nv)
-        j1n = nv * J1E
-        j2n = nv * J2E
-        if cutlass.const_expr(self.bal):
-            if ub != 0:
-                j1n = Int32(0)
-                j2n = Int32(0)
-        if cutlass.const_expr(self.bal):
-            for p in cutlass.range_constexpr(2):       # bal: this CTA's FC1 pieces, warp = quarter (none if ub = 0)
-                f = (w0 >> (16 * p)) & 0xFFFF
-                n = (f >> 13) & 3
-                q0 = (f >> 11) & 3
-                if n != 0 and warp >= q0 and warp < q0 + n:
+            f2 = self._f2(bidx)
+            n1 = self._b_count(w0)
+            n2 = self._b_count(w1)
+            if ub == 0:
+                n1 = self._b_jobs(bidx, nv * J1E)
+                n2 = self._b_jobs(f2, nv * J2E)
+            i = Int32(0)
+            while i < n1:
+                v = Int32(0)
+                jb = Int32(0)
+                q0 = Int32(0)
+                n = Int32(2)
+                if ub != 0:
+                    f = (w0 >> (16 * i)) & 0xFFFF
                     v = f & 127
+                    jb = (f >> 7) & 15
+                    q0 = (f >> 11) & 3
+                    n = (f >> 13) & 3
+                else:
+                    j = bidx + i * self.G
+                    v = j // J1E
+                    r = j - v * J1E
+                    jb = r >> 1
+                    q0 = (r & 1) * 2
+                if warp >= q0 and warp < q0 + n:
                     e = vinfo[v] & 511
-                    self._wait(self._fb(base, BAC1 + p), 0)
+                    self._wait(self._fb(base, BAC1 + i), 0)
                     _fence_after()
-                    if cutlass.const_expr(self.ts and p == 0):
-                        if lane == 0 and warp == q0:
+                    if cutlass.const_expr(self.ts):
+                        if i == 0 and lane == 0 and warp == q0:
                             self._ts(tsb, 6)
-                    blk = ((f >> 7) & 15) * 4 + warp
-                    self._fc1_ll(tl + fe.ACC1 + 8 * p, _ldg(a1 + Int64(e) * 4, Float32), nc, tb,
+                    self._fc1_ll(tl + fe.ACC1 + 8 * i, _ldg(a1 + Int64(e) * 4, Float32), nc, tb,
+                                 lines + Int64((v * NBLK + jb * 4 + warp) * self.M) * 32, tag)
+                    if cutlass.const_expr(self.ts):
+                        if lane == 0:
+                            self._ts(tsb, 7)
+                i += 1
+        else:
+            i = Int32(0)
+            j = bidx
+            j1n = nv * J1E
+            while j < j1n:
+                v = j // J1E
+                r = j - v * J1E
+                if (warp >> 1) == (r & 1):
+                    e = vinfo[v] & 511
+                    self._wait(self._fb(base, BAC1 + i), 0)
+                    _fence_after()
+                    if cutlass.const_expr(self.ts):
+                        if i == 0 and lane == 0 and (warp & 1) == 0:
+                            self._ts(tsb, 6)
+                    blk = (r >> 1) * 4 + warp
+                    self._fc1_ll(tl + fe.ACC1 + 8 * i, _ldg(a1 + Int64(e) * 4, Float32), nc, tb,
                                  lines + Int64((v * NBLK + blk) * self.M) * 32, tag)
                     if cutlass.const_expr(self.ts):
                         if lane == 0:
                             self._ts(tsb, 7)
-        i = Int32(0)
-        j = bidx
-        while j < j1n:
-            v = j // J1E
-            r = j - v * J1E
-            if (warp >> 1) == (r & 1):
-                e = vinfo[v] & 511
-                self._wait(self._fb(base, BAC1 + i), 0)
-                _fence_after()
-                if cutlass.const_expr(self.ts):
-                    if i == 0 and lane == 0 and (warp & 1) == 0:
-                        self._ts(tsb, 6)
-                blk = (r >> 1) * 4 + warp
-                self._fc1_ll(tl + fe.ACC1 + 8 * i, _ldg(a1 + Int64(e) * 4, Float32), nc, tb,
-                             lines + Int64((v * NBLK + blk) * self.M) * 32, tag)
-                if cutlass.const_expr(self.ts):
-                    if lane == 0:
-                        self._ts(tsb, 7)
-            i += 1
-            j += self.G
+                i += 1
+                j += self.G
         if cutlass.const_expr(self.pl and not self.np):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
         if cutlass.const_expr(not self.np):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
         if cutlass.const_expr(self.bal):
-            for s_ in cutlass.range_constexpr(2):      # bal: this CTA's FC2 units (none if ub = 0)
-                g = (w1 >> (16 * s_)) & 0xFFFF
-                if (g & 0x2000) != 0:
+            i = Int32(0)
+            while i < n2:
+                v = Int32(0)
+                u = Int32(0)
+                if ub != 0:
+                    g = (w1 >> (16 * i)) & 0xFFFF
                     v = g & 127
-                    e = vinfo[v] & 511
-                    self._wait(self._fb(base, BAC2 + s_), 0)
-                    _fence_after()
-                    if cutlass.const_expr(self.ts and s_ == 0):
-                        if tidx == 0:
-                            self._ts(tsb, 8)
-                    self._fc2_g2(tl + fe.ACC2 + 8 * s_, (g >> 7) & 31, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e],
-                                 g2)
-        i = Int32(0)
-        j = self._f2(bidx)
-        while j < j2n:
-            v = j // J2E
-            u = j - v * J2E
-            e = vinfo[v] & 511
-            self._wait(self._fb(base, BAC2 + i), 0)
-            _fence_after()
-            if cutlass.const_expr(self.ts):
-                if i == 0 and tidx == 0:
-                    self._ts(tsb, 8)
-            self._fc2_g2(tl + fe.ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
-            i += 1
-            j += self.G
+                    u = (g >> 7) & 31
+                else:
+                    j = f2 + i * self.G
+                    v = j // J2E
+                    u = j - v * J2E
+                e = vinfo[v] & 511
+                self._wait(self._fb(base, BAC2 + i), 0)
+                _fence_after()
+                if cutlass.const_expr(self.ts):
+                    if i == 0 and tidx == 0:
+                        self._ts(tsb, 8)
+                self._fc2_g2(tl + fe.ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
+                i += 1
+        else:
+            i = Int32(0)
+            j = self._f2(bidx)
+            j2n = nv * J2E
+            while j < j2n:
+                v = j // J2E
+                u = j - v * J2E
+                e = vinfo[v] & 511
+                self._wait(self._fb(base, BAC2 + i), 0)
+                _fence_after()
+                if cutlass.const_expr(self.ts):
+                    if i == 0 and tidx == 0:
+                        self._ts(tsb, 8)
+                self._fc2_g2(tl + fe.ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
+                i += 1
+                j += self.G
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 12)
@@ -570,13 +628,16 @@ class FceFront(fe.FceTep):
             self._e_produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
 
     # --------------------------------------------------------------------------------------------- bal (MOEC6)
+    # Table words: w0 = FC1 pieces 0 / 1 at bits 0 / 16 (v | jb << 7 | q0 << 11 | n << 13; n = 0: none), w1 = FC2
+    # units 0 / 1 (v | u << 7 | late << 12 | 1 << 13). Pieces and units are packed from slot 0. Every loop below is a
+    # dynamic loop with one call site per body (see _e_epi_f).
     @cute.jit
     def _fb2(self, base, i):
         return sptr(base + self.L.bar2 + i * 8, Int64, 8)
 
     @cute.jit
     def _b_words(self, base, nv):
-        """(1 if nv uses the balanced map, this CTA's piece word, unit word); words 0 otherwise."""
+        """(1 if nv uses the table, this CTA's piece word, unit word); words 0 otherwise."""
         ix = cutlass.min(cutlass.max(nv - self.nvb0, Int32(0)), Int32(self.nvb1 - self.nvb0))
         jw = _smem(base + self.L.jm, self.nbw)
         ub = Int32(0)
@@ -589,12 +650,45 @@ class FceFront(fe.FceTep):
         return ub, w0, w1
 
     @cute.jit
+    def _b_count(self, w):
+        """Entries in a table word (piece n != 0 at bits 13-14 / 29-30; unit valid at bits 13 / 29)."""
+        c = Int32(0)
+        if (w & 0x6000) != 0:
+            c = Int32(1)
+            if (w & 0x60000000) != 0:
+                c = Int32(2)
+        return c
+
+    @cute.jit
+    def _b_jobs(self, j0, jn):
+        """E4's jobs / units of a CTA whose first is j0: j0 + i G < jn."""
+        c = Int32(0)
+        if j0 < jn:
+            c = (jn - j0 + self.G - 1) // self.G
+        return c
+
+    @cute.jit
+    def _b_sbar(self, base, p, q: cutlass.Constexpr):
+        """Stage q mbarrier of piece p: BF1 + q for piece 0, bar2[q] for piece 1."""
+        off = self.L.bar + (BF1 + q) * 8
+        if p != 0:
+            off = self.L.bar2 + q * 8
+        return sptr(base + off, Int64, 8)
+
+    @cute.jit
+    def _b_ubar(self, base, s):
+        """Weights mbarrier of FC2 unit s: BF2 for unit 0, bar2[4] for unit 1."""
+        off = self.L.bar + BF2 * 8
+        if s != 0:
+            off = self.L.bar2 + 4 * 8
+        return sptr(base + off, Int64, 8)
+
+    @cute.jit
     def _b_paddr(self, base, w0, p):
         """Smem A and scale-atom addresses of FC1 piece p (piece 0 at a1, piece 1 after piece 0's atoms)."""
-        n0 = (w0 >> 13) & 3
         ap = base + self.L.a1
-        if cutlass.const_expr(p == 1):
-            ap = ap + n0 * (4 * QST) + 4 * SFA_STAGE
+        if p != 0:
+            ap = ap + ((w0 >> 13) & 3) * (4 * QST) + 4 * SFA_STAGE
         n = (w0 >> (16 * p + 13)) & 3
         return ap, ap + n * (4 * QST)
 
@@ -605,7 +699,7 @@ class FceFront(fe.FceTep):
         ad = base + self.L.a2
         if (g & 0x1000) != 0:
             k = Int32(0)
-            if cutlass.const_expr(s == 1):
+            if s != 0:
                 k = (w1 >> 12) & 1
             ad = base + self.L.a1 + k * U2
         return ad
@@ -629,9 +723,7 @@ class FceFront(fe.FceTep):
             tm = tmt
         if cute.arch.lane_idx() == 0:
             for q in cutlass.range_constexpr(4):
-                bar = self._fb(base, BF1 + q)
-                if cutlass.const_expr(p == 1):
-                    bar = self._fb2(base, q)
+                bar = self._b_sbar(base, p, q)
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, n * QST + SFA_STAGE)
                 d3.tma_3d(ap + q * (n * QST), tm, Int32(0), row0, Int32(5 * q), bar.toint(), True)
                 d3.bulk_g2s(sp + q * SFA_STAGE, sfsrc + q * SFA_STAGE, SFA_STAGE, bar.toint(), True)
@@ -651,9 +743,7 @@ class FceFront(fe.FceTep):
                 fe.tma_prefetch_3d(tmap2, Int32(0), row0, Int32(0))
                 fe.bulk_prefetch(sfsrc, Int32(SFA_STAGE))
             else:
-                bar = self._fb(base, BF2)
-                if cutlass.const_expr(s == 1):
-                    bar = self._fb2(base, 4)
+                bar = self._b_ubar(base, s)
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, A2_BYTES + SFA_STAGE)
                 d3.tma_3d(ad, tmap2, Int32(0), row0, Int32(0), bar.toint(), True)
                 d3.bulk_g2s(ad + A2_BYTES, sfsrc, SFA_STAGE, bar.toint(), True)
@@ -661,43 +751,48 @@ class FceFront(fe.FceTep):
 
     @cute.jit
     def _b_produce(self, tmap13, tmq, tmt, w13_sf, tmap2, w2_sf, ctrl, base, w0, w1, tag, tsb):
-        """Warp 7: both FC1 pieces at once, early FC2 unit under FC1 (w2mid / w2late as E4), late units' L2
-        prefetch, trigger + exit count, then the late units once the CTA's last FC1 piece has committed."""
-        n0 = (w0 >> 13) & 3
-        n1 = (w0 >> 29) & 3
-        for p in cutlass.range_constexpr(2):
-            if ((w0 >> (16 * p + 13)) & 3) != 0:
-                self._b_issue_fc1(w0, p, tmap13, tmq, tmt, w13_sf, base)
-                if cutlass.const_expr(self.ts and p == 0):
+        """Warp 7: every FC1 piece at once, late units' L2 prefetch, trigger + exit count; then the early FC2 unit
+        (after FC1 stage w2l lands, as E4's w2mid) and the late units (after the CTA's last FC1 piece commits)."""
+        npc = self._b_count(w0)
+        nun = self._b_count(w1)
+        p = Int32(0)
+        while p < npc:
+            self._b_issue_fc1(w0, p, tmap13, tmq, tmt, w13_sf, base)
+            if cutlass.const_expr(self.ts):
+                if p == 0 and cute.arch.lane_idx() == 0:
+                    self._ts(tsb, 4)
+            p += 1
+        # phase 0: late units' L2 prefetch; phase 1: early unit; phase 2: late units (one call site)
+        ph = Int32(0)
+        while ph < 3:
+            if ph == 1:
+                if cutlass.const_expr(self.ts):
                     if cute.arch.lane_idx() == 0:
-                        self._ts(tsb, 4)
-        for s in cutlass.range_constexpr(2):
-            g = (w1 >> (16 * s)) & 0xFFFF
-            if (g & 0x3000) == 0x3000:
-                self._b_issue_fc2(w1, s, tmap2, w2_sf, base, Int32(1))
-        if cutlass.const_expr(self.w2l < 0):
-            for s in cutlass.range_constexpr(2):
-                if ((w1 >> (16 * s)) & 0x3000) == 0x2000:
-                    self._b_issue_fc2(w1, s, tmap2, w2_sf, base, Int32(0))
-        if cutlass.const_expr(self.ts):
-            if cute.arch.lane_idx() == 0:
-                self._ts(tsb, 11)
-        cute.arch.griddepcontrol_launch_dependents()
-        self._exit(ctrl, tag)
-        if cutlass.const_expr(self.w2l >= 0):
-            for s in cutlass.range_constexpr(2):
-                if ((w1 >> (16 * s)) & 0x3000) == 0x2000:
-                    if n0 != 0:
+                        self._ts(tsb, 11)
+                cute.arch.griddepcontrol_launch_dependents()
+                self._exit(ctrl, tag)
+            s = Int32(0)
+            while s < nun:
+                late = (w1 >> (16 * s + 12)) & 1
+                go = Int32(0)
+                if ph == 0 and late != 0:
+                    go = Int32(1)
+                if ph == 1 and late == 0:
+                    if npc != 0:
                         self._wait(self._fb(base, BF1 + self.w2l), 0)
-                    self._b_issue_fc2(w1, s, tmap2, w2_sf, base, Int32(0))
-        if (w1 & 0x10001000) != 0:
-            if n1 != 0:
-                self._wait(self._fb(base, BAC1 + 1), 0)
-            elif n0 != 0:
-                self._wait(self._fb(base, BAC1), 0)
-            for s in cutlass.range_constexpr(2):
-                if ((w1 >> (16 * s)) & 0x3000) == 0x3000:
-                    self._b_issue_fc2(w1, s, tmap2, w2_sf, base, Int32(0))
+                    go = Int32(1)
+                if ph == 2 and late != 0:
+                    go = Int32(1)
+                if go != 0:
+                    pre = Int32(0)
+                    if ph == 0:
+                        pre = Int32(1)
+                    self._b_issue_fc2(w1, s, tmap2, w2_sf, base, pre)
+                s += 1
+            if ph == 1:
+                if (w1 & 0x10001000) != 0 and npc != 0:
+                    self._wait(self._fb(base, BAC1 + npc - 1), 0)
+            ph += 1
 
     @cute.jit
     def _b_stage_x(self, xq, xsf, base):
@@ -712,98 +807,91 @@ class FceFront(fe.FceTep):
     def _b_poll(self, lines, base, w1, tag):
         """Warps 5-6: per FC2 unit s, the LL lines of its tile into B operand slot s."""
         lane = cute.arch.lane_idx()
-        pl = (cute.arch.thread_idx()[0] // 32 - STG_WARP) * 32 + lane
-        for s in cutlass.range_constexpr(2):
-            g = (w1 >> (16 * s)) & 0xFFFF
-            if (g & 0x2000) != 0:
-                v = g & 127
-                lb = lines + Int64(v * self.nu) * 32
-                b2s = base + self.L.b2 + s * B2SLOT
-                sfs = b2s + B2_BYTES
-                pend = Int32(0)
+        pl = (self._warp(cute.arch.thread_idx()[0]) - STG_WARP) * 32 + lane
+        nun = self._b_count(w1)
+        s = Int32(0)
+        while s < nun:
+            v = (w1 >> (16 * s)) & 127
+            lb = lines + Int64(v * self.nu) * 32
+            b2s = base + self.L.b2 + s * B2SLOT
+            sfs = b2s + B2_BYTES
+            pend = Int32(0)
+            for k in cutlass.range_constexpr(self.ku):
+                if pl + 64 * k < self.nu:
+                    pend = pend | Int32(1 << k)
+            t0 = fe._gtimer()
+            while pend != 0:
                 for k in cutlass.range_constexpr(self.ku):
-                    if pl + 64 * k < self.nu:
-                        pend = pend | Int32(1 << k)
-                t0 = fe._gtimer()
-                while pend != 0:
-                    for k in cutlass.range_constexpr(self.ku):
-                        if ((pend >> k) & 1) != 0:
-                            u = pl + 64 * k
-                            d = fe.ld_ll(lb + Int64(u) * 32, tag)
-                            if d[3] != 0:
-                                blk = u // self.M
-                                m = u - blk * self.M
-                                fe.st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
-                                fe.st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
-                                pend = pend & Int32(~(1 << k))
-                    if pend != 0:
-                        if cutlass.const_expr(self.ps):
-                            fe.nanosleep(64)
-                        if fe._gtimer() - t0 > Int32(isl.SPIN_NS):
-                            fe._trap()
-                cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_warp()
-                if lane == 0:
-                    cute.arch.mbarrier_arrive(self._fb(base, BB2 + s))
+                    if ((pend >> k) & 1) != 0:
+                        u = pl + 64 * k
+                        d = fe.ld_ll(lb + Int64(u) * 32, tag)
+                        if d[3] != 0:
+                            blk = u // self.M
+                            m = u - blk * self.M
+                            fe.st_shared_v2(b2s + (blk >> 1) * 128 + m * 16 + (blk & 1) * 8, d[0], d[1])
+                            fe.st_shared_u8(sfs + (blk >> 2) * 128 + m * 16 + (blk & 3), d[2])
+                            pend = pend & Int32(~(1 << k))
+                if pend != 0:
+                    if cutlass.const_expr(self.ps):
+                        fe.nanosleep(64)
+                    if fe._gtimer() - t0 > Int32(isl.SPIN_NS):
+                        fe._trap()
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
+            if lane == 0:
+                cute.arch.mbarrier_arrive(self._fb(base, BB2 + s))
+            s += 1
 
     @cute.jit
     def _b_mma(self, base, w0, w1, tsb):
-        """Warp 4: FC1 pieces (4 stages of 10 UMMAs each, A start shifted so quarter q sits at MMA rows 32 q;
-        commit BAC1 + p), then FC2 units (commit BAC2 + s). Piece 1 reuses the stage SF columns: MMA metadata reads
-        -> later tcgen05.cp writes are pipelined (PTX 9.7.18.6.2 pair 2)."""
+        """Warp 4: FC1 pieces (4 stages of 10 UMMAs each, A start shifted so quarter q sits at MMA rows 32 q, A chunk
+        pitch 2048 n passed at run time: one stage text; commit BAC1 + p), then FC2 units (commit BAC2 + s). Piece 1
+        reuses the stage SF columns: MMA metadata reads -> later tcgen05.cp writes are pipelined (PTX 9.7.18.6.2)."""
         L = self.L
         taddr = self._misc(base)[d3._M_TMEM]
         idesc = Int32(d3.instr_desc_nvf4(8))
-        if (w0 & 0x6000) != 0:
+        npc = self._b_count(w0)
+        nun = self._b_count(w1)
+        if npc != 0:
             self._wait(self._fb(base, BBX), 0)
-        for p in cutlass.range_constexpr(2):
+        p = Int32(0)
+        while p < npc:
             f = (w0 >> (16 * p)) & 0xFFFF
             n = (f >> 13) & 3
-            if n != 0:
-                ap, sp = self._b_paddr(base, w0, p)
-                ab = ap - ((f >> 11) & 3) * 2048
-                for q in cutlass.range_constexpr(4):
-                    bar = self._fb(base, BF1 + q)
-                    if cutlass.const_expr(p == 1):
-                        bar = self._fb2(base, q)
-                    self._wait(bar, 0)
-                    if cutlass.const_expr(self.ts and p == 0):
-                        if cute.arch.lane_idx() == 0:
-                            if cutlass.const_expr(q == 0):
-                                self._ts(tsb, 5)
-                            if cutlass.const_expr(q == 3):
-                                self._ts(tsb, TS_FC1DATA)
-                    _fence_after()
-                    cb = Int32(0)
-                    if cutlass.const_expr(q == 3):
-                        cb = base + L.bar + (BAC1 + p) * 8
-                    args = (ab + q * (n * QST), taddr + fe.ACC1 + 8 * p, taddr + fe.SF1 + 80 * q,
-                            taddr + fe.SF1 + 80 * q + 40, Int32(1 if q > 0 else 0), idesc, sp + q * SFA_STAGE,
-                            base + L.b1 + q * 2560, base + L.sfb1 + q * 1280, cb)
-                    if n == 1:
-                        fe._issue(*args, text=self.tq)
-                    elif n == 2:
-                        fe._issue(*args, text=self.t1)
-                    else:
-                        fe._issue(*args, text=self.tt)
-        for s in cutlass.range_constexpr(2):
-            if ((w1 >> (16 * s)) & 0x2000) != 0:
-                bar = self._fb(base, BF2)
-                if cutlass.const_expr(s == 1):
-                    bar = self._fb2(base, 4)
-                self._wait(bar, 0)
-                if cutlass.const_expr(self.ts and s == 0):
-                    if cute.arch.lane_idx() == 0:
-                        self._ts(tsb, TS_FC2W)
-                self._wait(self._fb(base, BB2 + s), 0)
-                if cutlass.const_expr(self.ts and s == 0):
-                    if cute.arch.lane_idx() == 0:
-                        self._ts(tsb, TS_POLL)
+            ap, sp = self._b_paddr(base, w0, p)
+            ab = ap - ((f >> 11) & 3) * 2048
+            for q in cutlass.range_constexpr(4):
+                self._wait(self._b_sbar(base, p, q), 0)
+                if cutlass.const_expr(self.ts):
+                    if p == 0 and cute.arch.lane_idx() == 0:
+                        if cutlass.const_expr(q == 0):
+                            self._ts(tsb, 5)
+                        if cutlass.const_expr(q == 3):
+                            self._ts(tsb, TS_FC1DATA)
                 _fence_after()
-                ad = self._b_uaddr(base, w1, s)
-                b2s = base + L.b2 + s * B2SLOT
-                fe._issue(ad, taddr + fe.ACC2 + 8 * s, taddr + fe.SF2, taddr + fe.SF2 + 40, Int32(0), idesc,
-                          ad + A2_BYTES, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + s) * 8, text=self.t2)
+                cb = Int32(0)
+                if cutlass.const_expr(q == 3):
+                    cb = base + L.bar + (BAC1 + p) * 8
+                _issue_p(ab + q * (n * QST), taddr + fe.ACC1 + 8 * p, taddr + fe.SF1 + 80 * q,
+                         taddr + fe.SF1 + 80 * q + 40, Int32(1 if q > 0 else 0), idesc, sp + q * SFA_STAGE,
+                         base + L.b1 + q * 2560, base + L.sfb1 + q * 1280, cb, n * 2048, text=self.tp)
+            p += 1
+        s = Int32(0)
+        while s < nun:
+            self._wait(self._b_ubar(base, s), 0)
+            if cutlass.const_expr(self.ts):
+                if s == 0 and cute.arch.lane_idx() == 0:
+                    self._ts(tsb, TS_FC2W)
+            self._wait(self._fb(base, BB2 + s), 0)
+            if cutlass.const_expr(self.ts):
+                if s == 0 and cute.arch.lane_idx() == 0:
+                    self._ts(tsb, TS_POLL)
+            _fence_after()
+            ad = self._b_uaddr(base, w1, s)
+            b2s = base + L.b2 + s * B2SLOT
+            fe._issue(ad, taddr + fe.ACC2 + 8 * s, taddr + fe.SF2, taddr + fe.SF2 + 40, Int32(0), idesc,
+                      ad + A2_BYTES, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + s) * 8, text=self.t2)
+            s += 1
 
 
 class FceFrontRunner:
