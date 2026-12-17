@@ -84,12 +84,13 @@ SGL_DEVICE uint32_t fr_has_marker(uint4 v) {
 }
 
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kGateEarly,
-          bool kWait, uint32_t kSleepNs>
+          bool kWait, uint32_t kSleepNs, bool kProbe4>
 __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
   constexpr uint32_t kWorld = 4;
   constexpr uint32_t kSrc = kTopK + kWorld;
+  constexpr uint32_t kS0 = kProbe4 ? kTopK : 0;  // kProbe4 (rig only): poll / clean the 4 shared sources, no combine
   constexpr uint32_t kBlock = 64;
   constexpr uint32_t kNumWarps = 2;
   constexpr uint32_t kNpp = 5 * kNumWarps;
@@ -154,9 +155,9 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   while (true) {
     uint32_t bad = 0;
 #pragma unroll
-    for (uint32_t s = 0; s < kSrc; ++s) v[s] = fr_ld_volatile(base + s * kSrcStride);
+    for (uint32_t s = kS0; s < kSrc; ++s) v[s] = fr_ld_volatile(base + s * kSrcStride);
 #pragma unroll
-    for (uint32_t s = 0; s < kSrc; ++s) bad |= fr_has_marker(v[s]);
+    for (uint32_t s = kS0; s < kSrc; ++s) bad |= fr_has_marker(v[s]);
     if (!bad) break;
     if constexpr (kSleepNs > 0) __nanosleep(kSleepNs);
     if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
@@ -167,7 +168,12 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   // rank-indexed accumulator array went to the stack); the owner test is block-uniform.
   StageVec part_r[kWorld];
 #pragma unroll
-  for (uint32_t r = 0; r < kWorld; ++r) {
+  for (uint32_t r = 0; r < kWorld && kProbe4; ++r) {
+    part_r[r] = *reinterpret_cast<const StageVec*>(&v[kTopK + r]);
+    Lamport::clear_pos_zero(part_r[r].data());
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kWorld && !kProbe4; ++r) {
     fp32x2_t acc[4];
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) acc[j] = fp32x2_t{0.0f, 0.0f};
@@ -229,10 +235,10 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   // this thread is the one reader of its 14 vectors: back to the marker
   const uint4 mk = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
 #pragma unroll
-  for (uint32_t s = 0; s < kSrc; ++s) fr_st_volatile(const_cast<bf16_t*>(base + s * kSrcStride), mk);
+  for (uint32_t s = kS0; s < kSrc; ++s) fr_st_volatile(const_cast<bf16_t*>(base + s * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kGateEarly, bool kWait, uint32_t kSleepNs>
+template <uint32_t kNpin, bool kUsePDL, bool kGateEarly, bool kWait, uint32_t kSleepNs, bool kProbe4>
 struct HcpfFinRed {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -273,7 +279,7 @@ struct HcpfFinRed {
             static_cast<float*>(ss.data_ptr()),
         }};
     LaunchKernel(dim3(num_tokens, 5), 64, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly, kWait, kSleepNs>, p);
+        .enable_pdl(kUsePDL)(hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly, kWait, kSleepNs, kProbe4>, p);
   }
 };
 
@@ -351,13 +357,13 @@ def _source_path() -> str:
 _MOD: dict = {}
 
 
-def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0):
-    key = (npin, ge, wait, sleep_ns)
+def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: bool = False):
+    key = (npin, ge, wait, sleep_ns, probe4)
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), ge, wait, sleep_ns)
+        args = make_cpp_args(npin, is_arch_support_pdl(), ge, wait, sleep_ns, probe4)
         mod = load_jit("hcpf_finred", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRed<{args}>::run")])
         _MOD[key] = mod
@@ -381,7 +387,7 @@ def warm(npins=(8, 16), ges=(False, True)):
             _module(n, g)
 
 
-def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0):
+def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
@@ -389,7 +395,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
-    _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns).run(
+    _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4).run(
         y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
 
