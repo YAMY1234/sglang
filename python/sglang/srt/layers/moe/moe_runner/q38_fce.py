@@ -4,7 +4,8 @@ expert (gate_up, SiLU-mul, down) in one FC engine launch behind the served MoeDe
 qwen4_decode_moe arms the call (shared weights, FC2 input scale) and keeps only the shared gate on the side stream;
 decode_front.run launches the engine (q38fce_front.FceFront) right after the front instead of the trtllm-gen FC1 / FC2
 body and leaves the engine's shared partial here for the finalize all-reduce. Rows 4-6 (k3-k5 verify), tile 8,
-NVFP4 experts; anything else (eager calls before the first compile, other rows or tiles) keeps the served path."""
+NVFP4 experts; anything else (eager calls before the first compile, other rows or tiles) keeps the served path.
+ROWS8 (SGLANG_Q38_FCE_R8=1, q38_ab key, default off): also rows 8 (B2 verify); there ll only with tk."""
 from __future__ import annotations
 
 import logging
@@ -18,7 +19,8 @@ from sglang.srt.layers.moe.moe_runner import q38_fin_f
 logger = logging.getLogger(__name__)
 
 _FCE = os.environ.get("SGLANG_Q38_FCE", "0") == "1"
-ROWS = (4, 5, 6)
+_R8 = os.environ.get("SGLANG_Q38_FCE_R8", "0") == "1"
+ROWS = (4, 5, 6) + ((8,) if _R8 else ())
 # The front's PDL trigger while the engine is armed (MoeDecodeFrontKernel early: 2 = every CTA at its start): the
 # engine's prologue (weights into registers, TMEM, barriers) then runs under the front. Its pre-wait part reads only
 # weights and tensor maps.
@@ -33,11 +35,17 @@ _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
 # logits from the front's staging buffer and runs the front's top-10 itself (q38fce_front opt tk), so FC1 no longer
 # waits for the router CTA's tables and a second hop.
 _TK = os.environ.get("SGLANG_Q38_FCE_TK", "0") == "1"
-TK_ROWS = (4,)
+TK_ROWS = (4,) + ((8,) if _R8 else ())
 # MOEC11 TKE v2 (bitwise): tq = quant acquire in warp 0, tr = the engine polls one of 8 staging replicas (the front
 # writes them: decode_front passes tkr = TK_REPS)
 TK_OPTS = ("tk", "tq", "tr")   # g1 (grid SMs - 1) killed in rig r4b: +0.063 us/layer vs tq.tr
 TK_REPS = 8
+
+
+def tk_reps(rows):
+    """ROWS8: staging replicas the front writes for the tk engine (tkr * rows <= 32: 8 at rows 4, 4 at rows 8)."""
+    return min(TK_REPS, 32 // rows)
+
 # TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
 # lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
@@ -95,14 +103,20 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False, vp=False):
+def _xo(rows=4):
+    """MOEC14's rig-opt tails (shd, pg): validated at rows 4 only; ROWS8 leaves them off above 6 rows."""
+    if rows > 6:
+        return ()
+    return (("shd",) if _SHD else ()) + (("pg",) if _PG else ())
+
+
+def _opts(ll, pub=False, tk=False, vp=False, rows=4):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
+            + (("vp", "vs") if pub and vp else ()) + _xo(rows))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
+    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ()) + _xo(rows))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -110,7 +124,7 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key, rows))
     return _R[key]
 
 
@@ -128,7 +142,8 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
-    ll = _LL
+    ll = _LL and (rows <= 6 or (_TK and rows in TK_ROWS))   # ROWS8: above 6 rows ll only with tk
+    tko = rows > 6   # ROWS8: only tk engines above 6 rows
     capturing = torch.cuda.is_current_stream_capturing()
     # MOEC13: the gate runner is the non-pub runner of the family this call launches (under tk the warmup never builds
     # the plain one, so gating on it sent every tk capture to the served FC1 / FC2)
@@ -139,9 +154,10 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
     pub = ll and q38_fin_f.prepare(rows, quant_info)
     if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
-        _runner(x.device, rows, maxt, ll, True).precompile(quant_info.w13_weight, quant_info.w2_weight, x.stride(0))
+        _runner(x.device, rows, maxt, ll, True, tko).precompile(quant_info.w13_weight, quant_info.w2_weight,
+                                                                x.stride(0))
     if pub:
-        rp = _R.get(_key(x.device.index, rows, maxt, ll, True))
+        rp = _R.get(_key(x.device.index, rows, maxt, ll, True, tko))
         pub = rp is not None and rp.ready(quant_info.w13_weight)
     tk = ll and rows in TK_ROWS
     if tk and _TK and not capturing:  # both tk engines (pub or not) compile in the warmup
@@ -201,12 +217,15 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                    ctx="rows=%d tile=%d maxt=%d %s" % (rows, tile, maxt, r.info()))
         if pub and _VP:
             _q38e.site("SGLANG_Q38_FCE_VPUB", "on", ctx="rows=%d tk=%d opts=%s" % (rows, tk, ",".join(sorted(r.k.opts))))
-        if _PG:
+        if _PG and rows <= 6:
             _q38e.site("SGLANG_Q38_FCE_PG", "pub" if pub else "nonpub", ctx="rows=%d tk=%d opts=%s" % (
                 rows, tk, ",".join(sorted(r.k.opts))))
-        if _SHD:
+        if _SHD and rows <= 6:
             _q38e.site("SGLANG_Q38_FCE_SHD", "pub" if pub else "nonpub", ctx="rows=%d tk=%d opts=%s" % (
                 rows, tk, ",".join(sorted(r.k.opts))))
+        if _R8 and rows > 6:
+            _q38e.site("SGLANG_Q38_FCE_R8", "pub" if pub else "nonpub", *(("tk",) if tk else ()), ctx="rows=%d opts=%s" % (
+                rows, ",".join(sorted(r.k.opts))))
     return g2
 
 

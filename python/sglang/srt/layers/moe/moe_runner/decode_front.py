@@ -147,7 +147,7 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     early = q38_fce.front_early(plan)
     fn = _compile(rows, hidden_states.stride(0), nl, tile, early=early,
                   ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
-                  tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
+                  tkr=q38_fce.tk_reps(rows) if q38_fce.front_tk(plan) else 1)
     if fn is None:
         log_captured("Q38_DECODE_FRONT_FALLBACK", ("compile", rows, tile), "why=compile rows=%d tile=%d", rows, tile)
         return fallback()

@@ -19,7 +19,7 @@ from sglang.kernels.ops import q38_engaged as _q38e
 logger = logging.getLogger(__name__)
 
 _F = os.environ.get("SGLANG_Q38_FIN_F", "0") == "1"
-ROWS = (4, 5, 6)
+ROWS = (4, 5, 6) + ((8,) if os.environ.get("SGLANG_Q38_FCE_R8", "0") == "1" else ())   # ROWS8: B2 verify rows
 _ring = None
 _slot: dict = {}  # engine weight pointer -> ring slot (first-seen layer order, mod SLOTS: the same on every rank)
 _pend = None  # (ring, slot, tids) of the engine call that published, until its finalize takes it
