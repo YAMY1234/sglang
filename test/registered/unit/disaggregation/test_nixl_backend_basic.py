@@ -1792,7 +1792,8 @@ class TestNixlLegacyControlMessages(CustomTestCase):
 
 
 class TestNixlPrefillComplete(CustomTestCase):
-    def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
+    @staticmethod
+    def _prefill_manager(put):
         mgr = object.__new__(NixlKVManager)
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
@@ -1800,12 +1801,14 @@ class TestNixlPrefillComplete(CustomTestCase):
         mgr.req_to_decode_prefix_len = {}
         mgr.is_mla_backend = False
         mgr.enable_staging = False
+        mgr.transfer_queues = [SimpleNamespace(put=put)]
+        return mgr
+
+    def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
         puts = []
-        mgr.transfer_queues = [
-            SimpleNamespace(
-                put=lambda chunk: puts.append((chunk, threading.current_thread()))
-            )
-        ]
+        mgr = self._prefill_manager(
+            put=lambda chunk: puts.append((chunk, threading.current_thread()))
+        )
         mgr.deferred_bootstrap = DeferredBootstrap(8)
         owner = object()
         mgr.deferred_bootstrap.open(1, owner)
@@ -1860,6 +1863,48 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(len(puts), 2)
         self.assertIs(puts[1][1], threading.current_thread())
         self.assertEqual(mgr.send_counts(2), (1, 0))
+
+    def test_a_send_built_while_held_sends_are_queued_lands_after_them(self):
+        """A send the scheduler builds while the bootstrap thread is still queuing
+        the room's held sends must not land between them, or the room's last
+        send could conclude before an earlier one is written."""
+        puts, queuing, resume = [], threading.Event(), threading.Event()
+
+        def put(chunk):
+            puts.append(chunk.index_slice.start)
+            if len(puts) == 1:
+                queuing.set()
+                self.assertTrue(resume.wait(10))
+
+        mgr = self._prefill_manager(put=put)
+
+        def send(start, *, last=False):
+            mgr.add_transfer_request(
+                1, np.array([start], np.int32), slice(start, start + 1), last, 0
+            )
+
+        send(0)
+        send(1)
+        mgr.transfer_infos[1] = {"agent": SimpleNamespace(dst_port=7)}
+
+        def on_transfer_info():
+            # The tail of _on_transfer_info_ready on the bootstrap thread.
+            mgr.update_status(1, KVPoll.WaitingForInput)
+            mgr._queue_held_sends(1)
+
+        bootstrap = threading.Thread(target=on_transfer_info)
+        bootstrap.start()
+        self.assertTrue(queuing.wait(10))
+        scheduler = threading.Thread(target=send, args=(2,), kwargs={"last": True})
+        scheduler.start()
+        # Long enough for an unordered send to land; an ordered one waits.
+        scheduler.join(0.5)
+        resume.set()
+        bootstrap.join(10)
+        scheduler.join(10)
+
+        self.assertEqual(puts, [0, 1, 2])
+        self.assertEqual(mgr.send_counts(1), (3, 0))
 
 
 if __name__ == "__main__":
