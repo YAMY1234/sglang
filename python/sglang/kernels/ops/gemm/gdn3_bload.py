@@ -10,8 +10,6 @@ per-stage TMA issue loop."""
 
 from __future__ import annotations
 
-import cutlass
-import cutlass.cute as cute
 from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
@@ -47,8 +45,8 @@ def fill_b(s_base, g_base, row_stride_bytes, rows_valid, lane, stages: int, cta_
     loff = (lane >> 4) * 2048 + ((lane >> 3) & 1) * 1024
     s0 = s_base + loff
     gl = Int64(g_base) + Int64(lane) * 16
-    for j in cutlass.range_constexpr(stages // 2):
-        for r in cutlass.range_constexpr(cta_n):
+    for j in range(stages // 2):  # plain Python: unrolled at trace time (not a jit function)
+        for r in range(cta_n):
             _cp16(s0 + (j * 4096 + r * 128) + ((ch ^ r) << 4), gl + Int64(row_stride_bytes) * r + j * 512,
                   gl + j * 512, Int32(r), rows_valid)
     _cp_wait_fence()
