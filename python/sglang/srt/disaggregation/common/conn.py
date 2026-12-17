@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import socket
 import threading
 import time
 from collections import defaultdict
@@ -14,6 +15,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -26,6 +28,7 @@ import requests
 import torch.distributed as dist
 import zmq
 from aiohttp import web
+from zmq.utils.monitor import parse_monitor_message
 
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
@@ -254,6 +257,18 @@ class PrefillRankInfo:
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    # The notified prefill ranks' endpoints, the i-th told generation + i, so an
+    # ack names its sender.
+    endpoints: List[str] = []
+    acked_endpoints: Set[str] = set()
+
+
+# A held room's pages wait this long after its last unacked prefill rank is
+# confirmed dead; to be set from the dead-writer microbenchmark (1.0 s for now).
+PREFILL_DEAD_SETTLE_S = 1.0
+# Arbitrary: only a refused connection proves a rank dead, so a probe that times
+# out proves nothing at any length.
+PREFILL_PROBE_TIMEOUT_S = 5.0
 
 
 class SendRecord:
@@ -277,10 +292,18 @@ class PeerDisconnectWatcher:
     # Arbitrary; bounds how long stop() and a newly handed-in monitor wait.
     POLL_MS = 100
 
-    def __init__(self, *, on_disconnect: Callable[[str, float], None]):
+    def __init__(
+        self,
+        *,
+        on_disconnect: Callable[[str, float], None],
+        on_connect: Optional[Callable[[str, float], None]] = None,
+    ):
         # Runs on the watcher thread with the endpoint and the monotonic time of
         # the drop; it must not block, as the other endpoints wait meanwhile.
         self._on_disconnect = on_disconnect
+        # Given for sockets that reconnect by themselves: their monitors then
+        # stay open and also report connects, until the socket closes.
+        self._on_connect = on_connect
         self._lock = threading.Lock()
         self._handed_in: Dict[str, zmq.Socket] = {}
         self._dropped: Set[str] = set()
@@ -315,7 +338,18 @@ class PeerDisconnectWatcher:
                 poller.register(monitor, zmq.POLLIN)
                 endpoints[monitor] = endpoint
             for monitor, _ in poller.poll(self.POLL_MS):
-                dropped_at = time.monotonic()
+                event_at = time.monotonic()
+                if self._on_connect is not None:
+                    event = parse_monitor_message(monitor.recv_multipart())["event"]
+                    if event == zmq.EVENT_CONNECTED:
+                        self._on_connect(endpoints[monitor], event_at)
+                    elif event == zmq.EVENT_DISCONNECTED:
+                        self._on_disconnect(endpoints[monitor], event_at)
+                    else:  # EVENT_MONITOR_STOPPED: its socket closed.
+                        poller.unregister(monitor)
+                        monitor.close()
+                        del endpoints[monitor]
+                    continue
                 # DISCONNECTED is the only event subscribed, and the socket
                 # never reconnects (RECONNECT_IVL -1): the monitor is done.
                 monitor.recv_multipart()
@@ -324,7 +358,7 @@ class PeerDisconnectWatcher:
                 endpoint = endpoints.pop(monitor)
                 with self._lock:
                     self._dropped.add(endpoint)
-                self._on_disconnect(endpoint, dropped_at)
+                self._on_disconnect(endpoint, event_at)
         for monitor in endpoints:
             monitor.close()
 
@@ -588,6 +622,10 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
+            # Prefill rank endpoint -> monotonic time a connection to it was
+            # refused after a drop, and time the decode's socket last connected.
+            self._prefill_dead_at: Dict[str, float] = {}
+            self._prefill_connected_at: Dict[str, float] = {}
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -1673,13 +1711,17 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int) -> int:
-        """Arm a new generation for a held room and return its wire id."""
-        self._deferred_abort_generation += 1
-        generation = self._deferred_abort_generation
+    def register_deferred_abort_room(
+        self, bootstrap_room: int, endpoints: Sequence[str] = ()
+    ) -> int:
+        """Arm a new generation for a held room and return its wire id; the
+        i-th of the notified prefill ``endpoints`` is told generation + i."""
+        generation = self._deferred_abort_generation + 1
+        self._deferred_abort_generation += max(len(endpoints), 1)
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            endpoints=list(endpoints),
         )
         return generation
 
@@ -1688,8 +1730,13 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Record an ACK only for the generation currently holding the room."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
-        if state is not None and state.generation == generation:
+        if state is None:
+            return
+        i = generation - state.generation
+        if 0 <= i < max(len(state.endpoints), 1):
             state.prefill_ranks.add(prefill_rank)
+            if state.endpoints:
+                state.acked_endpoints.add(state.endpoints[i])
 
     def on_abort_ack(self, ack: AbortAck) -> None:
         """Record an ABORT_ACK for an armed decode room."""
@@ -1708,6 +1755,26 @@ class CommonKVManager(BaseKVManager):
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         acks = state.prefill_ranks if state is not None else ()
         return len(acks) >= required_acks
+
+    def abort_peers_dead(self, bootstrap_room: int, *, now: float) -> bool:
+        """True once every notified prefill rank that has not acked is confirmed
+        dead and settled, so none of them can still write these pages."""
+        state = self._deferred_abort_ack_tracker.get(bootstrap_room)
+        if state is None:
+            return False
+        unacked = [e for e in state.endpoints if e not in state.acked_endpoints]
+        return bool(unacked) and all(
+            self._prefill_dead(endpoint=e, now=now) for e in unacked
+        )
+
+    def _prefill_dead(self, *, endpoint: str, now: float) -> bool:
+        dead_at = self._prefill_dead_at.get(endpoint)
+        # A connect after the refusal means some process listens there again.
+        return (
+            dead_at is not None
+            and dead_at > self._prefill_connected_at.get(endpoint, float("-inf"))
+            and now >= dead_at + PREFILL_DEAD_SETTLE_S
+        )
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
@@ -2934,6 +3001,46 @@ class CommonKVManager(BaseKVManager):
             f"{len(affected_rooms)} requests affected"
         )
 
+    def _on_prefill_connected(self, endpoint: str, connected_at: float) -> None:
+        self._prefill_connected_at[endpoint] = connected_at
+
+    def _on_prefill_disconnected(self, endpoint: str, disconnected_at: float) -> None:
+        # A probe of an unreachable host waits out its timeout: keep it off the
+        # watcher thread, which must still see other prefill ranks drop.
+        threading.Thread(
+            target=self._confirm_prefill_dead,
+            args=(endpoint, disconnected_at),
+            name="KVPrefillDisconnectProbe",
+            daemon=True,
+        ).start()
+
+    def _confirm_prefill_dead(self, endpoint: str, disconnected_at: float) -> None:
+        """Mark the prefill rank at endpoint dead only if a fresh connection is
+        refused; a timeout or an unreachable host may hide a rank still writing."""
+        host, _, port = endpoint[len("tcp://") :].rpartition(":")
+        try:
+            socket.create_connection(
+                (host.strip("[]"), int(port)), timeout=PREFILL_PROBE_TIMEOUT_S
+            ).close()
+        except ConnectionRefusedError:
+            self._prefill_dead_at[endpoint] = time.monotonic()
+            logger.warning(
+                "Prefill rank %s is dead: disconnected, and a connection %.0f ms "
+                "later was refused; rooms it has not acked release after %.1f s",
+                endpoint,
+                (time.monotonic() - disconnected_at) * 1000,
+                PREFILL_DEAD_SETTLE_S,
+            )
+        except OSError as e:
+            logger.info(
+                "Prefill rank %s disconnected and a probe failed without a "
+                "refusal (%s); its rooms keep waiting for acks",
+                endpoint,
+                e,
+            )
+        else:
+            logger.debug("Prefill rank %s disconnected but answers", endpoint)
+
 
 class CommonKVSender(BaseKVSender):
     def __init__(
@@ -3392,6 +3499,9 @@ class CommonKVReceiver(BaseKVReceiver):
     _socket_cache = {}
     _socket_locks = {}
     _global_lock = threading.Lock()
+    # Set by a decode manager that tracks its prefill ranks' connections; it
+    # then owns the monitor of each new socket.
+    _disconnect_watcher: Optional[PeerDisconnectWatcher] = None
 
     def __init__(
         self,
@@ -3685,6 +3795,16 @@ class CommonKVReceiver(BaseKVReceiver):
                     zmq.SNDTIMEO,
                     envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000,
                 )
+                if cls._disconnect_watcher is not None:
+                    # Before connect(), so that the first connect is reported too.
+                    cls._disconnect_watcher.watch(
+                        endpoint,
+                        sock.get_monitor_socket(
+                            zmq.EVENT_CONNECTED
+                            | zmq.EVENT_DISCONNECTED
+                            | zmq.EVENT_MONITOR_STOPPED
+                        ),
+                    )
                 sock.connect(endpoint)
                 cls._socket_cache[endpoint] = sock
                 cls._socket_locks[endpoint] = threading.Lock()
@@ -3939,9 +4059,13 @@ class CommonKVReceiver(BaseKVReceiver):
             force_arm or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
-                self.bootstrap_room
+                self.bootstrap_room,
+                endpoints=[
+                    NetworkAddress(info["rank_ip"], info["rank_port"]).to_tcp()
+                    for info in self.bootstrap_infos
+                ],
             )
-        for bootstrap_info in self.bootstrap_infos:
+        for i, bootstrap_info in enumerate(self.bootstrap_infos):
             # Best-effort notification to prefill side that this request was aborted.
             try:
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
@@ -3952,7 +4076,11 @@ class CommonKVReceiver(BaseKVReceiver):
                                 room=self.bootstrap_room,
                                 decode_ip=self.kv_mgr.local_ip,
                                 decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
+                                generation=(
+                                    None
+                                    if self._abort_generation is None
+                                    else self._abort_generation + i
+                                ),
                             )
                         )
                     )

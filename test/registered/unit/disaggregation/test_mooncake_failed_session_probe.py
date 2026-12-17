@@ -1,6 +1,9 @@
 """Mooncake failed sessions: blacklisting a decode whose connection drops, and
-the probe loop's backoff and idle pruning."""
+the probe loop's backoff and idle pruning; on the decode, confirming a prefill
+rank dead."""
 
+import errno
+import socket
 import threading
 import time
 import unittest
@@ -12,7 +15,11 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import PeerDisconnectWatcher
+from sglang.srt.disaggregation.common.conn import (
+    PREFILL_DEAD_SETTLE_S,
+    CommonKVReceiver,
+    PeerDisconnectWatcher,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
@@ -274,6 +281,128 @@ class TestMooncakeDecodeDisconnect(CustomTestCase):
         self.assertFalse(self.manager.failed_sessions)
         self.assertFalse(self.manager.session_failures)
         self.assertIsNot(self.manager._connect(endpoint), sock)
+
+
+class TestDecodePrefillRankDeath(CustomTestCase):
+    """A decode counts a prefill rank dead for its held rooms only when its
+    socket to the rank drops and a fresh connection is then refused; real ZMQ
+    sockets, watcher and probe threads."""
+
+    def setUp(self):
+        manager = self.manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager._deferred_abort_ack_tracker = {}
+        manager._deferred_abort_generation = 0
+        manager._prefill_dead_at = {}
+        manager._prefill_connected_at = {}
+        self.watcher = PeerDisconnectWatcher(
+            on_disconnect=manager._on_prefill_disconnected,
+            on_connect=manager._on_prefill_connected,
+        )
+        self.watcher.thread.start()
+        CommonKVReceiver._disconnect_watcher = self.watcher
+        self.ctx = zmq.Context()
+        self.prefill = self.ctx.socket(zmq.PULL)
+        self.port = self.prefill.bind_to_random_port("tcp://127.0.0.1")
+        self.endpoint = NetworkAddress("127.0.0.1", self.port).to_tcp()
+        manager.register_deferred_abort_room(ROOM, endpoints=[self.endpoint])
+
+    def tearDown(self):
+        CommonKVReceiver._disconnect_watcher = None
+        CommonKVReceiver.disconnect_endpoint(self.endpoint)
+        self.watcher.stop()
+        self.watcher.thread.join(5)
+        self.prefill.close(linger=0)
+        self.ctx.destroy(linger=0)
+
+    def _wait_for(self, condition, what: str) -> None:
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.01)
+
+    def _connect_decode(self) -> None:
+        sock, lock = CommonKVReceiver._connect(self.endpoint)
+        with lock:
+            sock.send_multipart([b"bootstrap"])
+        self.assertTrue(self.prefill.poll(5000))
+        self.prefill.recv_multipart()
+        self._wait_for(
+            lambda: self.endpoint in self.manager._prefill_connected_at, "no connect"
+        )
+
+    def _released(self) -> bool:
+        """Whether the held room may release once the settle delay has passed."""
+        return self.manager.abort_peers_dead(
+            ROOM, now=time.monotonic() + PREFILL_DEAD_SETTLE_S
+        )
+
+    def _probe(self) -> None:
+        self.manager._on_prefill_disconnected(self.endpoint, time.monotonic())
+        self._join_probes()
+
+    def _join_probes(self) -> None:
+        for thread in threading.enumerate():
+            if thread.name == "KVPrefillDisconnectProbe":
+                thread.join(10)
+
+    def test_a_drop_then_a_refused_connection_releases_the_room(self):
+        self._connect_decode()
+        self.assertFalse(self._released())
+
+        with self.assertLogs("sglang.srt.disaggregation.common.conn") as logs:
+            self.prefill.close(linger=0)
+            self._wait_for(
+                lambda: self.endpoint in self.manager._prefill_dead_at,
+                "no death after the drop",
+            )
+            self._join_probes()
+
+        self.assertTrue(self._released())
+        self.assertTrue(any("is dead" in line for line in logs.output))
+        self.assertFalse(
+            self.manager.abort_peers_dead(ROOM, now=time.monotonic()),
+            "released before the settle delay",
+        )
+
+    def test_a_new_listener_at_the_endpoint_revokes_the_death(self):
+        self.test_a_drop_then_a_refused_connection_releases_the_room()
+        self.prefill = self.ctx.socket(zmq.PULL)
+        self._wait_for(self._bind_again, "port not free again")
+
+        self._wait_for(lambda: not self._released(), "no reconnect after a rebind")
+
+    def _bind_again(self) -> bool:
+        try:
+            self.prefill.bind(f"tcp://127.0.0.1:{self.port}")
+        except zmq.ZMQError:
+            return False
+        return True
+
+    def test_a_rank_that_accepts_a_connection_is_not_dead(self):
+        """A drop alone may be a network blip."""
+        self._probe()
+
+        self.assertEqual(self.manager._prefill_dead_at, {})
+        self.assertFalse(self._released())
+
+    def test_a_probe_that_times_out_or_cannot_reach_the_host_proves_nothing(self):
+        """The rank may be alive behind a partition and write again."""
+        self.prefill.close(linger=0)
+        for error in (
+            socket.timeout("timed out"),
+            OSError(errno.EHOSTUNREACH, "No route to host"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.socket.create_connection",
+                    side_effect=error,
+                ),
+            ):
+                self._probe()
+
+            self.assertEqual(self.manager._prefill_dead_at, {})
+            self.assertFalse(self._released())
 
 
 if __name__ == "__main__":

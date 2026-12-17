@@ -472,6 +472,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             probe_shutdown.set()
         if self._disconnect_watcher is not None:
             self._disconnect_watcher.stop()
+            if CommonKVReceiver._disconnect_watcher is self._disconnect_watcher:
+                CommonKVReceiver._disconnect_watcher = None
 
         # Stop the heartbeat checker thread (DECODE role) if running.
         heartbeat_shutdown = getattr(self, "_heartbeat_shutdown", None)
@@ -3962,6 +3964,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
 
     def start_decode_thread(self):
+        if self.enable_deferred_decode_kv_release:
+            # A held room's pages free once its unacked prefill ranks are dead;
+            # the receivers' sockets to prefill ranks report their drops.
+            self._disconnect_watcher = PeerDisconnectWatcher(
+                on_disconnect=self._on_prefill_disconnected,
+                on_connect=self._on_prefill_connected,
+            )
+            self._disconnect_watcher.thread.start()
+            self._worker_threads.append(self._disconnect_watcher.thread)
+            CommonKVReceiver._disconnect_watcher = self._disconnect_watcher
         t = threading.Thread(
             target=self._serve_control_messages,
             args=(
