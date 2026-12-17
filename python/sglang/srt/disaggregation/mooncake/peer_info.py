@@ -66,3 +66,6 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    # The same on every rank of one decode launch and new on each launch; None
+    # from a decode that predates it or speaks legacy frames or tv1.
+    decode_instance_id: Optional[str] = None
