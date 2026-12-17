@@ -15,6 +15,7 @@ import torch
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_sm107_tep
+from sglang.srt.speculative import graph1_compose as _g1
 from sglang.srt.speculative import perfll_step2, post_verify_late_join
 from sglang.srt.utils import host_trace
 
@@ -74,6 +75,8 @@ class EaglePostVerifyGraphs:
         self._rs_d1: Optional[SimpleNamespace] = None
         # GLUE5 (worker-set): (batch, slot, main_done) -> composed launch for this round, or None
         self.g5_hook: Optional[Callable] = None
+        # GRAPH1 (worker-set): (batch, slot, inputs, sim_len) -> graph1 Plan for this round (deferred verify), or None
+        self.g1_hook: Optional[Callable] = None
         if _BONUS_DTYPE is torch.int64:
             logger.info(
                 "PERF-LL step5a: the post-verify graph writes the bonus tokens as int64"
@@ -151,6 +154,7 @@ class EaglePostVerifyGraphs:
             ),
             sim_max_len=verify_input.max_tree_depth,
             g5=None if self.g5_hook is None else (lambda slot, done: self.g5_hook(batch, slot, done)),
+            g1=None if self.g1_hook is None else (lambda slot, inputs, sim: self.g1_hook(batch, slot, inputs, sim)),
         )
         if outputs is not None:
             self.next_draft = self._graphs.last_slot.next_draft
@@ -528,7 +532,7 @@ class _PostVerifyGraphs:
         self.last_slot: Optional[SimpleNamespace] = None
 
     def run(
-        self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int, g5=None
+        self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int, g5=None, g1=None
     ) -> Optional[tuple]:
         state = self._states.get(key)
         if state is None:
@@ -557,9 +561,20 @@ class _PostVerifyGraphs:
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
-        self._load(slot, inputs, sim_len)
-        if sim_len is not None:
-            self._record_sim_done(sim_turn)
+        # GRAPH1: the deferred target verify launches in a parent graph with this graph (plan.parent), or alone in a
+        # parent ahead of the stock load and replay (plan.verify_only); anything else replays it here, as stock
+        plan = None
+        if g1 is not None and _g1.pending() is not None and slot.graph is not None:
+            plan = g1(slot, inputs, sim_len)
+        if plan is not None and plan.verify_only:
+            plan.parent.launch()
+            plan = None
+        if plan is None:
+            _g1.flush()
+        if plan is None or not plan.load_in_parent:
+            self._load(slot, inputs, sim_len)
+            if sim_len is not None:
+                self._record_sim_done(sim_turn)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVC)
         self.last_slot = slot
@@ -580,10 +595,17 @@ class _PostVerifyGraphs:
             )
             slot.replay_attested = True
         # GLUE5: this graph, the commit event, the draft extend and the next draft as one launch
-        composed = None if g5 is None else g5(slot, self._main_done)
+        composed = None if g5 is None or plan is not None else g5(slot, self._main_done)
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PB)
-        if composed is None:
+        if plan is not None:
+            plan.parent.launch()
+            if plan.load_in_parent and sim_len is not None:
+                self._record_sim_done(sim_turn)
+            if plan.parent.has_commit:
+                # GRAPH1 F: the commit graph ran as a branch of the parent graph
+                return slot.outputs[:6]
+        elif composed is None:
             slot.graph.replay()
         else:
             composed.launch()

@@ -25,6 +25,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     PPProxyTensors,
 )
 from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.speculative import graph1_compose as _g1
 from sglang.srt.speculative import perfll_step2
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import (
@@ -723,12 +724,23 @@ def run_eagle_verify(
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
     # (post-pad).
-    forward_batch_output = target_worker.forward_batch_generation(
-        batch=None,
-        forward_batch=verify_forward_batch,
-        is_verify=True,
-        pp_proxy_tensors=pp_proxy_tensors,
+    # GRAPH1: the target-verify graph may defer its replay to the post-verify parent launch (graph1_compose)
+    g1 = (
+        post_verify_graphs is not None
+        and post_verify_graphs.g1_hook is not None
+        and after_target_forward is None
+        and not batch.forward_mode.is_idle()
     )
+    _g1.open_window(g1)
+    try:
+        forward_batch_output = target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
+    finally:
+        _g1.open_window(False)
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VF1)
     logits_output = forward_batch_output.logits_output
@@ -751,6 +763,7 @@ def run_eagle_verify(
             max_top_k=uno_target_max_top_k,
         )
     )
+    _g1.flush()
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens = post[:5]
         if batch.return_logprob:

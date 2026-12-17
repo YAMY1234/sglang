@@ -1857,6 +1857,44 @@ class EAGLEWorkerV2(BaseSpecWorker):
             logger.info("Composed graphs: hit %d miss %d", n, g5_compose.STATS["miss"])
         return comp
 
+    def _g1_hook(self, batch: ScheduleBatch, slot, inputs, sim_len):
+        """GRAPH1 SGLANG_GRAPH1_COMPOSE, at the post-verify replay with this round's target verify deferred: the parent
+        graph plan (graph1_compose.plan), or None (the verify replays now and the round runs stock). F also takes the
+        GLUE5 mode-3 tail, under the same conditions as _g5_hook."""
+        from sglang.srt.speculative import graph1_compose as g1
+
+        m = g1.mode()
+        if m == "0" or len(batch.reqs) != 1:
+            return None
+        tail = None
+        if m == "F":
+            extend = self.draft_worker.cuda_graph_runner_for_draft_extend
+            mkey = None
+            if not (
+                extend is None
+                or slot.extend_inputs is None
+                or self._rs_d1_published is None
+                or self._g4_next_draft(batch, slot.next_draft) is None
+            ):
+                mkey = extend.g5_key()
+            if mkey is None:
+                g1.STATS["refused"] += 1
+                return None
+            tail = (slot.commit_graph, extend._g5_meta, extend.backend._graphs[mkey])
+        dsts = [slot.staged[name] for name in inputs]
+        srcs = list(inputs.values())
+        if sim_len is not None:
+            dsts.append(slot.staged["sim_accept_len"])
+            srcs.append(sim_len)
+        plan = g1.plan(m, slot, dsts, srcs, tail)
+        if plan is None:
+            return None
+        if tail is not None:
+            # the parent runs this round's draft extend and the next draft (GLUE5's hand-off to the extend runner)
+            self.draft_worker.g5_pending = mkey
+        g1.engaged(m)
+        return plan
+
     def take_staged_seq_lens(self, batch: ScheduleBatch) -> Optional[torch.Tensor]:
         """SGLANG_PERFLL_STEP5A_SEQ_LENS, before the scheduler resolves a decode pass's lengths:
         for a pass that takes its staged draft inputs (STEP2=3), the lengths the previous pass
@@ -1953,6 +1991,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         if g5_compose.KEEP:
             self._post_verify_graphs.g5_hook = self._g5_hook
+            self._post_verify_graphs.g1_hook = self._g1_hook
             logger.info("Graph composition: post-verify and decode graphs keep their raw graphs")
         if post_verify_late_join.LATE_JOIN:
             refusal = post_verify_late_join.late_join_refusal()
