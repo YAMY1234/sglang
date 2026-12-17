@@ -62,6 +62,7 @@ class _FailedReceiver:
         self.kv_mgr = SimpleNamespace(
             enable_deferred_decode_kv_release=True,
             is_abort_release_safe=lambda room, acks: False,
+            abort_peers_dead=lambda room, now: False,
         )
 
     def poll(self):

@@ -391,7 +391,9 @@ class _Receiver(CommonKVReceiver):
         self.init_time = None  # as after a send that failed partway
         self.abort_notified = False
         self._abort_generation = None
-        self.bootstrap_infos = [{"rank": r} for r in range(n_peers)]
+        self.bootstrap_infos = [
+            {"rank_ip": "10.0.0.2", "rank_port": 7000 + r} for r in range(n_peers)
+        ]
         self.sent = []
         sock = SimpleNamespace(send_multipart=self.sent.append)
         self._connect_to_bootstrap_server = lambda info: (sock, threading.Lock())
@@ -426,6 +428,8 @@ class TestReceiveCompletion(CustomTestCase):
         manager = CommonKVManager.__new__(CommonKVManager)
         manager._deferred_abort_ack_tracker = {}
         manager._deferred_abort_generation = 0
+        manager._prefill_dead_at = {}
+        manager._prefill_connected_at = {}
         manager.enable_deferred_decode_kv_release = deferred
         manager.local_ip, manager.rank_port = "10.0.0.1", 6000
         receiver = _Receiver(manager, self.ROOM, n_peers)
