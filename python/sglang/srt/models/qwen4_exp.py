@@ -3019,8 +3019,11 @@ class Qwen4ExpAttentionDecoderLayer(
             if kv_fold is not None:
                 attention_kwargs["q38_kv_prestored"] = True
         qkf = None
-        if kv_fold is not None and not _Q38_QSA_KV_PRESTORE and os.environ.get("SGLANG_QSA12_QKF", "0") == "1":
+        qkf_mode = os.environ.get("SGLANG_QSA12_QKF", "0")
+        if (kv_fold is not None and not _Q38_QSA_KV_PRESTORE
+                and (qkf_mode == "all" or (qkf_mode == "1" and forward_batch.forward_mode.is_decode()))):
             # QSA12 QKF: the attention's split-K does the q/k norm-rope and the new-K/V store (no separate launch).
+            # "1" = MTP draft decode only (rows 1; verify / draft extend at rows 4 are slower folded, CLOSED.md).
             q, k, v, gate, qkf = self._qsa12_prepare(positions, hidden_states, kv_fold)
             if qkf is not None:
                 attention_kwargs["q38_qkf"] = qkf
