@@ -41,6 +41,12 @@ _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else tor
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TOPX1 hang hunt (k3 real-verify warmup hang): log each new post-verify key state and each capture per rank
 _PV_DEBUG = os.environ.get("SGLANG_Q38_PV_DEBUG", "0") == "1"
+# GLUE9 probe: SGLANG_GLUE9_COMMIT_DELAYS "us,us,..." captures one more side commit graph per value that starts with a
+# spin of that many us; SGLANG_GLUE9_COMMIT_DELAY (read per round, q38_ab key) picks one (0 = the plain commit graph).
+_G9_DELAYS = sorted({int(x) for x in os.environ.get("SGLANG_GLUE9_COMMIT_DELAYS", "").split(",") if x.strip()} - {0})
+_G9_DELAY = int(os.environ.get("SGLANG_GLUE9_COMMIT_DELAY", "0") or 0)
+_G9_CYCLES_PER_US = 1900  # loaded SM clock 1.8-2.0 GHz
+_G9_LOGGED: set = set()
 _S1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
 
 
@@ -668,8 +674,16 @@ class _PostVerifyGraphs:
             # GLUE5 mode 3: the commit graph ran as a branch of the composed graph
             return slot.outputs[:6]
         self._side_stream.wait_event(self._main_done)
+        commit_graph = slot.commit_graph
+        if _G9_DELAY:
+            delayed = slot.commit_delayed.get(_G9_DELAY)
+            if delayed is not None:
+                commit_graph = delayed
+                if _G9_DELAY not in _G9_LOGGED:
+                    _G9_LOGGED.add(_G9_DELAY)
+                    logger.info("GLUE9_COMMIT_DELAY engaged us=%d bs=%d", _G9_DELAY, slot.num_requests)
         with torch.cuda.stream(self._side_stream):
-            slot.commit_graph.replay()
+            commit_graph.replay()
         self._commit_done.record(self._side_stream)
         self._commit_pending = True
         return slot.outputs[:6]
@@ -777,6 +791,25 @@ class _PostVerifyGraphs:
         ):
             self._commit(slot, outputs)
         torch.cuda.current_stream().wait_stream(self._side_stream)
+        slot.commit_delayed = {}
+        for delay in _G9_DELAYS:
+            delayed = torch.cuda.CUDAGraph(keep_graph=_G5_KEEP)
+            self._side_stream.wait_stream(torch.cuda.current_stream())
+            with (
+                torch.cuda.graph(
+                    delayed,
+                    pool=self._pool,
+                    stream=self._side_stream,
+                    capture_error_mode="thread_local",
+                ),
+                post_verify_late_join.side_commit_tiling(),
+            ):
+                torch.cuda._sleep(delay * _G9_CYCLES_PER_US)
+                self._commit(slot, outputs)
+            torch.cuda.current_stream().wait_stream(self._side_stream)
+            slot.commit_delayed[delay] = delayed
+        if _G9_DELAYS:
+            logger.info("GLUE9_COMMIT_DELAY captured us=%s bs=%d", _G9_DELAYS, slot.num_requests)
         slot.graph, slot.commit_graph, slot.outputs = graph, commit_graph, outputs
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",

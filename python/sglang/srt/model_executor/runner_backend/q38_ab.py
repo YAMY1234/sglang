@@ -77,6 +77,9 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # GLUE9 probe: start delay (us) of the post-verify side commit graph (needs SGLANG_GLUE9_COMMIT_DELAYS at boot)
+    "SGLANG_GLUE9_COMMIT_DELAY": [("sglang.srt.speculative.eagle_post_verify_graphs", "_G9_DELAY",
+                                   lambda v: int(("0" if v is None else v) or 0))],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],
