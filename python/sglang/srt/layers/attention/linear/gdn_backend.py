@@ -151,6 +151,13 @@ def _log_split_conv_once(path: str, num_tokens: int) -> None:
 _mk_gdn_logged: set[str] = set()
 
 
+def _log_gdn5_once(rows):
+    if not getattr(_log_gdn5_once, "done", False):
+        _log_gdn5_once.done = True
+        logger.info("GDN5_LMP_ENGAGED rows=%d (front -> core by Lamport slots, core cluster 3)", rows)
+        print(f"GDN5_LMP_ENGAGED rows={rows}", flush=True)
+
+
 def _log_mk_gdn_once(rows: int, fused_norm: bool) -> None:
     variant = "conv+norm" if fused_norm else "conv"
     if variant in _mk_gdn_logged:
@@ -2273,23 +2280,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 or getattr(pool, "replayssm_spec_fold", False)
                 or getattr(pool, "replayssm_is_kda", False)):
                 raise ValueError("MK_GDN fused norm requires the BF16 circular ReplaySSM path")
+        # GDN5 LMP (read per call, q38_ab key; same bits): the front writes per-layer Lamport slots that the core
+        # polls instead of waiting on the front's grid; the core puts them back to 0xFFFF before it ends.
+        lmp = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_GDN5_LMP", "0") == "1"
+               and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1")
         packed, convolved = run(
             x, weight, layer.conv_weights, layer.bias,
             params.conv[0], meta.mamba_cache_indices[:batch],
             params.intermediate_conv_window[0],
             self.verify_intermediate_state_indices[:batch], pad_slot=PAD_SLOT_ID,
+            **({"out": self._gdn5_lmp_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0])}
+               if lmp else {}),
         )
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
         z_end = qkv_dim + layer.v_dim
         z = packed[:, qkv_dim:z_end].view(rows, layer.num_v_heads, 128)
         b = packed[:, z_end:z_end + layer.num_v_heads]
         a = packed[:, z_end + layer.num_v_heads:]
+        self._gdn5_lmp_core = False
         core = self.forward_extend(
             layer, forward_batch, convolved, a, b, q38_conv_applied=True,
             q38_mk_z=z if norm_weight is not None else None,
-            q38_mk_norm_weight=norm_weight, q38_mk_norm_eps=norm_eps,
+            q38_mk_norm_weight=norm_weight, q38_mk_norm_eps=norm_eps, q38_gdn5_lmp=lmp,
         )
-        return core, z
+        if lmp and not self._gdn5_lmp_core:
+            # a front that wrote the slots with no polling core would leave them non-sentinel for the next step
+            raise RuntimeError("SGLANG_GDN5_LMP: the MK core did not take the slots")
+        if lmp:
+            _log_gdn5_once(rows)
+        return core, None if lmp else z
+
+    def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels):
+        """Per-layer Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free."""
+        slots = self.__dict__.setdefault("_gdn5_slots", {})
+        key = (layer_id, x.device.index)
+        if key not in slots:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("SGLANG_GDN5_LMP: slots are allocated by an eager verify before graph capture")
+            slots[key] = tuple(torch.full((4, n), -1, dtype=torch.int16, device=x.device).view(torch.bfloat16)
+                               for n in (packed_width, channels))
+        return slots[key]
 
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
@@ -2567,6 +2597,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         norm_weight=kwargs.get("q38_mk_norm_weight"),
                         norm_eps=kwargs.get("q38_mk_norm_eps", 1e-6),
                         return_normalized=kwargs.get("q38_m32_return_normalized", False),
+                        gdn5_lmp=kwargs.get("q38_gdn5_lmp", False),
                     )
                 else:
                     # The recurrent fallback needs the per-draft snapshots, which
@@ -2942,6 +2973,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         norm_weight=kwargs.get("q38_mk_norm_weight"),
                         norm_eps=kwargs.get("q38_mk_norm_eps", 1e-6),
                         return_normalized=kwargs.get("q38_m32_return_normalized", False),
+                        gdn5_lmp=kwargs.get("q38_gdn5_lmp", False),
                     )
                 else:
                     # The recurrent fallback needs the per-draft snapshots, which
@@ -3324,6 +3356,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         norm_weight: Optional[torch.Tensor] = None,
         norm_eps: float = 1e-6,
         return_normalized: bool = False,
+        gdn5_lmp: bool = False,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -3388,8 +3421,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer_cache.replayssm_rawk, cache_indices, replay_indices,
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
-                z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps,
+                z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp,
             )
+            if gdn5_lmp:
+                self._gdn5_lmp_core = True
             if seq_len == 32 and return_normalized and normalized is not None:
                 return result.reshape(value.shape), True
             return result.reshape(value.shape)
