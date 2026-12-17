@@ -493,10 +493,19 @@ _GATE_BARRIER_ID = 7
 # MOEC15 rel: aux words of the MoE layer's table buffer (decode_front tab + off_aux): the LL quant flag the engine
 # acquires before reading x (moe_decode_front LL_QF / LL_V), and a spare arrival counter (last aux word).
 REL_FLAG, REL_CNT, REL_V = 62, 127, -(1 << 31)
+# MOEC17 relp (rel mode 2): one x-ready flag per CTA at aux word RELP_OFF + CTA id (the rig's aux buffer carries 128
+# extra words); the engine (q38fce_front relp) polls RELP_N flags and its LL last-CTA clear zeroes them.
+RELP_OFF, RELP_N = 128, 80
 
 
 def _gptr32(addr):
     return cute.make_ptr(Int32, addr, cute.AddressSpace.gmem, assumed_align=4)
+
+
+@dsl_user_op
+def _trap_now(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [], "trap;", "", has_side_effects=True, is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -536,14 +545,15 @@ class SplitKDenseGemmKernel:
         bld: int = 0,
         padk: int = 0,
         ts: int = 0,
-        rel: bool = False,
+        rel: int = 0,
     ) -> None:
         # MOEC15 rel (fold up only): after the gate epilogue's x stores each CTA counts itself on aux word REL_CNT of
         # the MoE layer's table buffer (passed in the dead mSS slot); the last one clears it and sets the LL quant
         # flag word, so the MoE engine's x acquire waits on this grid's end (front-less MoE hop).
+        # MOEC17 relp (rel 2): each CTA sets its own flag word (st.release.gpu after the barrier), no counter.
         if rel and fold != "up":
             raise ValueError("rel needs fold up")
-        self.rel = rel
+        self.rel = int(rel)
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -1537,7 +1547,18 @@ class SplitKDenseGemmKernel:
                             self._st(14)
                         if epi_tid == 127:
                             self._st(13)
-                    if cutlass.const_expr(self.rel):
+                    if cutlass.const_expr(self.rel == 2):
+                        cute.arch.barrier(barrier_id=_GATE_BARRIER_ID, number_of_threads=self.epilog_threads)
+                        if epi_tid == 0:
+                            gdx, gdy, gdz = cute.arch.grid_dim()
+                            bx, by, bz = cute.arch.block_idx()
+                            if gdx * gdy * gdz != Int32(RELP_N):
+                                _trap_now()
+                            rp = mSS.iterator.toint()
+                            cid = bx + gdx * (by + gdy * bz)
+                            cute.arch.store(_gptr32(rp + Int64(RELP_OFF + cid) * 4), Int32(REL_V), sem="release",
+                                            scope="gpu")
+                    if cutlass.const_expr(self.rel == 1):
                         cute.arch.barrier(barrier_id=_GATE_BARRIER_ID, number_of_threads=self.epilog_threads)
                         if epi_tid == 0:
                             gdx, gdy, gdz = cute.arch.grid_dim()
@@ -2007,7 +2028,7 @@ def _get_compiled_splitk_kernel(
     fold_rows: int = 8,
     bld_ok: bool = False,
     fold_kreal: int = 0,
-    rel: bool = False,
+    rel: int = 0,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -2337,7 +2358,7 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
 
 
 def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
-                               k_real: int = 0, rel=None):
+                               k_real: int = 0, rel=None, rel_mode: int = 1):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
     columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs). rel (MOEC15, int32 [128] = the MoE layer's
     table aux words): release the engine's x acquire from this grid's end (REL_FLAG / REL_CNT)."""
@@ -2358,7 +2379,7 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         fold="up",
         bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
         fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
-        rel=rel is not None,
+        rel=0 if rel is None else rel_mode,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     extra = () if rel is None else (_from_dlpack_dynamic(rel, 0, 4),)

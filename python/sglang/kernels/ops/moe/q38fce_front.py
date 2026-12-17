@@ -43,6 +43,7 @@ from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, 
 # aux offset: [0] tiles | V, [1] launch tag | V, [2 + y] local expert | (k + 1) of token m << (7 + 4 m) | V (0: not
 # routed; M <= 6), [62 + q] quant CTA q done.
 LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
+RELP_OFF, RELP_N = 128, 80     # MOEC17 relp: HC up' per-CTA x-ready flags at aux + 128 (rig buffers only)
 _QX_BAR = 5                   # MOEC11 tq: warp 0 (quant acquired, tag, x copy) -> warps 4-7 (160 threads)
 _SHW_BAR = 6                  # MOEC14 shw: warps 4-7's pair partials -> warps 0-3's sums (256 threads)
 TK_REPS = 8                   # MOEC11 tr: staging replicas (rows 4 r + m of the front's [32, 512] buffer; 0 = router)
@@ -166,6 +167,33 @@ def _tk_poll_v(addr, need, *, loc=None, ip=None):
                       "bra.uni TKV_${:uid};\n"
                       "TKW_${:uid}:\n"
                       "}", "=r,l,r,~{memory}", loc, ip))
+
+
+@dsl_user_op
+def _tk_poll_relp(addr, need3, *, loc=None, ip=None):
+    """MOEC17 relp: this lane's flag words at addr, addr + 128 and (need3 != 0) addr + 256 (ld.relaxed.gpu, all three
+    per pass) until every one in the warp is valid (bit 31). One asm loop, exit on vote.all with bra.uni. Bounded."""
+    _asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Int32(need3).ir_value(loc=loc, ip=ip)],
+         "{ .reg .pred p, q, r; .reg .b32 v0, v1, v2, t0, t1;\n"
+         "mov.u32 t0, %globaltimer_lo;\n"
+         "setp.ne.u32 r, $1, 0;\n"
+         "TKR_${:uid}:\n"
+         "ld.relaxed.gpu.global.b32 v0, [$0];\n"
+         "ld.relaxed.gpu.global.b32 v1, [$0+128];\n"
+         "mov.b32 v2, -1;\n"
+         "@r ld.relaxed.gpu.global.b32 v2, [$0+256];\n"
+         "and.b32 v0, v0, v1;\n"
+         "and.b32 v0, v0, v2;\n"
+         "setp.lt.s32 p, v0, 0;\n"
+         "vote.sync.all.pred p, p, 0xffffffff;\n"
+         "@p bra.uni TKS_${:uid};\n"
+         "mov.u32 t1, %globaltimer_lo;\n"
+         "sub.u32 t1, t1, t0;\n"
+         f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+         "@q trap;\n"
+         "bra.uni TKR_${:uid};\n"
+         "TKS_${:uid}:\n"
+         "}", "l,r,~{memory}", loc, ip)
 
 
 @dsl_user_op
@@ -327,6 +355,10 @@ class FceFront(fe.FceTep):
         # top-k / tables start no earlier than x is ready (as in the front-less MoE, where the logits follow HC up')
         self.tkw = "tkw" in self.opts
         assert not self.tkw or "tq" in self.opts, "tkw needs tq"
+        # MOEC17 relp (u_mfl reopen rig, needs tq): warp 0 acquires x from HC up's 80 per-CTA flags (aux words
+        # RELP_OFF.., pr4 fob rel mode 2) instead of the quant flag; the LL last-CTA clear also zeroes them
+        self.relp = "relp" in self.opts
+        assert not self.relp or "tq" in self.opts, "relp needs tq"
         # MOEC14 sbo (bitwise, poll timing only): 128 ns backoff in every CTA's shared-down spin on the act-ready counter
         # C_S (212 pollers on the line the 160 pair CTAs' release atomics hit)
         self.sbo = 128 if "sbo" in self.opts else 0
@@ -788,8 +820,11 @@ class FceFront(fe.FceTep):
         aux = p2t + Int64(self.aux_off)
         misc = self._misc(base)
         tkt = _smem(base + L.tkt, 8)
-        ql = cutlass.min(lane, Int32(self.nq - 1))
-        _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
+        if cutlass.const_expr(self.relp):
+            _tk_poll_relp(aux + Int64(RELP_OFF + lane) * 4, ((lane - Int32(RELP_N - 64)) >> 31) & Int32(1))
+        else:
+            ql = cutlass.min(lane, Int32(self.nq - 1))
+            _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[7] = _gtimer()
@@ -826,6 +861,10 @@ class FceFront(fe.FceTep):
         if old == Int32(self.G - 1):
             isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
             z = Int32(0)
+            if cutlass.const_expr(self.relp):
+                for i in cutlass.range_constexpr(3):
+                    if lane + Int32(32 * i) < Int32(RELP_N):
+                        cute.arch.store(gptr(aux + Int64(RELP_OFF + 32 * i + lane) * 4), z, sem="relaxed", scope="gpu")
             nrow = (TK_REPS if self.tr else 1) * self.M
             for i in cutlass.range_constexpr(nrow * 512 // 128):
                 _st_v4(stage + Int64(i * 128 + lane * 4) * 4, z, z, z, z)
