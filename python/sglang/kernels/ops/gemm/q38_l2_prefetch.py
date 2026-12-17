@@ -54,3 +54,14 @@ class L2PrefetchKernel:
 def compile_prefetch(ctas: int, stream):
     """The compiled launcher: fn(Int64(base), Int32(nlines), stream)."""
     return cute.compile(L2PrefetchKernel(ctas), Int64(0), Int32(0), stream)
+
+
+def q38_preflight():
+    """ovlpre hook (GPU 0, before the 4-GPU boot): compile and run the kernel once over a 1 MB buffer."""
+    import cuda.bindings.driver as _cuda
+    import torch
+
+    s = _cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    buf = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
+    compile_prefetch(128, s)(Int64(buf.data_ptr()), Int32(buf.numel() // LINE), s)
+    torch.cuda.synchronize()
