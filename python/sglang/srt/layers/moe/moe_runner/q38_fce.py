@@ -27,6 +27,7 @@ ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 # FC1 pieces (boot-only).
 _BAL = os.environ.get("SGLANG_Q38_FCE_BAL", "0") == "1"
 BAL_RESERVE = int(os.environ.get("SGLANG_Q38_FCE_BAL_RESERVE", "0"))
+BAL_ALT = ("alt",) if os.environ.get("SGLANG_Q38_FCE_BAL_ALT", "0") == "1" else ()  # boot-only: SS quarters on 2 warps
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -80,7 +81,7 @@ def _runner(dev, rows, maxt):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=ENGINE_OPTS + (("bal",) if _BAL else ()),
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=ENGINE_OPTS + (("bal",) + BAL_ALT if _BAL else ()),
                                  bal_reserve=BAL_RESERVE)
     return _R[key]
 
