@@ -408,6 +408,28 @@ def _div_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_v4_cg(addr: Int64, *, loc=None, ip=None):
+    res = _fasm(llvm.StructType.get_literal([T.i32()] * 4), [addr.ir_value(loc=loc, ip=ip)],
+                "ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,l", loc, ip)
+    return tuple(Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _st_shared_v4_b32(addr: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
+    _fasm(None, [x.ir_value(loc=loc, ip=ip) for x in (addr, a, b, c, d)], "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+          "r,r,r,r,r", loc, ip)
+
+
+@dsl_user_op
+def _fence_async_smem(*, loc=None, ip=None) -> None:
+    _fasm(None, [], "fence.proxy.async.shared::cta;", "", loc, ip)
+
+
+#: HCX1 BLD: B stage bytes (8 rows x 128 bf16, two 128B-swizzle atoms along K; the ARD v2 sB layout)
+_BLD_STAGE_BYTES = 2048
+
+
+@dsl_user_op
 def _ko_clamp1(v: Float32, *, loc=None, ip=None) -> Float32:
     """HCX1 rig: clamp to [-1, 1] (NaN -> -1), keeping the data dependency on v (knocked-out MMA leaves TMEM stale)."""
     return Float32(_fasm(T.f32(), [v.ir_value(loc=loc, ip=ip)],
@@ -483,7 +505,19 @@ class SplitKDenseGemmKernel:
         sgf: int = 0,
         stamp: int = 0,
         ko: int = 0,
+        bld: int = 0,
+        padk: int = 0,
     ) -> None:
+        # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
+        # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
+        self.bld = bld
+        if bld and not (tactic.mma_n == 8 and ((fold == "up" and tactic.split_k == 1 and tactic.ab_stages >= 3)
+                                               or (fold == "down" and tactic.split_k == 16 and tactic.ab_stages >= 5))):
+            raise ValueError("HCX1 bld needs mma_n 8 and fold up (split_k 1, >= 3 stages) or down (split_k 16, >= 5)")
+        self.bld_kt = 3 if fold == "up" else 5
+        # HCX1 PADK (bitwise: the pad columns of t and of the up weight are zero): the last k-tile issues only its
+        # first padk MMAs (K real = 320 -> 4 of 8); 0 = all.
+        self.padk = padk
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
@@ -779,17 +813,20 @@ class SplitKDenseGemmKernel:
                 True,
             )
         elif warp_idx == 1:
-            self.dma_warp(
-                bar_full,
-                bar_empty,
-                bar_tma_epilog,
-                cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
-                sB,
-                cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
-                k_tile_start,
-                k_tile_count,
-                False,
-            )
+            if cutlass.const_expr(self.bld != 0):
+                self.bld_b_warp(mB, sB, bar_full, bar_empty, n_idx, k_tile_start, k_tile_count)
+            else:
+                self.dma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_tma_epilog,
+                    cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
+                    sB,
+                    cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                    k_tile_start,
+                    k_tile_count,
+                    False,
+                )
         elif warp_idx == 2:
             self.mma_warp(
                 bar_full,
@@ -993,6 +1030,48 @@ class SplitKDenseGemmKernel:
         self._drain_producer(bar_empty, empty_phase, k_tile_count)
 
     @cute.experimental.jit
+    def bld_b_warp(self, mB: cute.Tensor, sB: cute.Tensor, bar_full, bar_empty, n_idx: cutlass.Int32,
+                   k_tile_start: cutlass.Int32, k_tile_count: cutlass.Int32):
+        """HCX1 BLD B producer: after the grid wait, every lane issues all of its 16-byte loads of the tile's 8 rows x
+        (bld_kt * 128) columns (rows past the end read the last row, stored as zero: the TMA's OOB fill), writes them
+        to the B stages (8 rows x 128 bf16 per stage, 128B swizzle), then arrives on every stage."""
+        lane = cute.arch.lane_idx()
+        rows = cute.size(mB, mode=[0])
+        kdim = cute.size(mB, mode=[1])
+        # lane = (row, l4): 4 lanes per row, lane covers 16-byte vectors kv = 4c + l4 (c < 4 * bld_kt), so the
+        # global address is lane base + 64c and the 128B-swizzled smem offset is one of two lane bases + const(c)
+        row = lane // Int32(4)
+        l4 = lane % Int32(4)
+        rg = n_idx * Int32(self.cta_n) + row
+        ok = rg < rows
+        rc = cutlass.select_(ok, rg, rows - 1)
+        gl = (mB.iterator.toint() + Int64(k_tile_start) * Int64(self.cta_k * 2)
+              + (Int64(rc) * Int64(kdim) + Int64(l4 * Int32(8))) * Int64(2))
+        sr = sB.iterator.toint() + row * Int32(128)
+        s0 = sr + (l4 ^ row) * Int32(16)
+        s1 = sr + ((l4 ^ row) ^ Int32(4)) * Int32(16)
+        if cutlass.const_expr(self.use_pdl and not (self.ko & 16)):
+            cute.arch.griddepcontrol_wait()
+        nc = cutlass.const_expr(4 * self.bld_kt)
+        got = []
+        if cutlass.const_expr(self.padk != 0):  # vectors c cover columns 32c..32c+31; the MMAs skip the last tile's pad
+            nc = cutlass.const_expr(min(nc, 4 * (self.bld_kt - 1) + (self.padk * 16 + 31) // 32))
+        for c in cutlass.range_constexpr(nc):
+            got.append(_ld_v4_cg(gl + Int64(64 * c)))
+        zero = Int32(0)
+        for c in cutlass.range_constexpr(nc):
+            w = got[c]
+            so = (s1 if c % 2 else s0) + Int32((c // 4) * _BLD_STAGE_BYTES + ((c % 4) // 2) * 1024)
+            _st_shared_v4_b32(so, cutlass.select_(ok, w[0], zero), cutlass.select_(ok, w[1], zero),
+                              cutlass.select_(ok, w[2], zero), cutlass.select_(ok, w[3], zero))
+        _fence_async_smem()
+        cute.arch.sync_warp()
+        if lane == Int32(0):
+            for st in cutlass.range_constexpr(self.bld_kt):
+                cute.arch.mbarrier_arrive(bar_full + st)
+        self._drain_producer(bar_empty, Int32(1), k_tile_count)
+
+    @cute.experimental.jit
     def _drain_producer(
         self,
         bar_empty,
@@ -1046,12 +1125,21 @@ class SplitKDenseGemmKernel:
                         mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
                     else:
                         mma_atom.set(tcgen05.Field.ACCUMULATE, True)
-                    cute_ext.dot(
-                        mma_atom,
-                        cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
-                        cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
-                        accumulator,
-                    )
+                    if cutlass.const_expr(self.padk != 0):
+                        if k_block < self.padk or k_tile != k_tile_count - 1:
+                            cute_ext.dot(
+                                mma_atom,
+                                cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                                cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                                accumulator,
+                            )
+                    else:
+                        cute_ext.dot(
+                            mma_atom,
+                            cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                            cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                            accumulator,
+                        )
             with cute.arch.elect_one():
                 tcgen05.commit(bar_empty + stage, None, self.cta_group)
             if stage == self.num_ab_stage - 1:
@@ -1784,6 +1872,8 @@ def _get_compiled_splitk_kernel(
     fold_eps: float = 1e-6,
     fold_slots: int = 16,
     fold_rows: int = 8,
+    bld_ok: bool = False,
+    fold_kreal: int = 0,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -1796,8 +1886,18 @@ def _get_compiled_splitk_kernel(
     stamp = STAMP_BASE if fold in ("down", "up") else 0
     # HCX1 rig knockouts, read per call (down: SGLANG_HCX1_KOD, up: SGLANG_HCX1_KOU); 0 = served code.
     ko = int(os.environ.get("SGLANG_HCX1_KOD" if fold == "down" else "SGLANG_HCX1_KOU", "0")) if fold in ("down", "up") else 0
+    # HCX1 BLD (bitwise): B stages written by warp 1 from plain loads instead of the TMA; read per call (q38_ab key).
+    # The wrapper sets bld_ok for the shapes it covers (t / y_w row-major, <= 8 rows, K = 3 / 16 x 5 k-tiles).
+    bld = int(os.environ.get("SGLANG_HCX1_BLD", "0")) if bld_ok and tactic.mma_n == 8 and (
+        (fold == "up" and tactic.split_k == 1 and tactic.ab_stages >= 3)
+        or (fold == "down" and tactic.split_k == 16 and tactic.ab_stages >= 5)) else 0
+    # HCX1 PADK: the up wrapper passes fold_kreal (the real K, pad columns zero) when only the last k-tile is padded.
+    padk = (fold_kreal % _CTA_K) // 16 if (fold == "up" and fold_kreal and fold_kreal % 16 == 0
+                                           and os.environ.get("SGLANG_HCX1_PADK", "0") != "0") else 0
     key = (
         ko,
+        bld,
+        padk,
         real_smem,
         upf,
         rs,
@@ -1843,6 +1943,8 @@ def _get_compiled_splitk_kernel(
         sgf=sgf,
         stamp=stamp,
         ko=ko,
+        bld=bld,
+        padk=padk,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
@@ -2080,6 +2182,7 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_eps=eps,
         fold_slots=slots,
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
+        bld_ok=a.stride(0) == k and m <= 8 and k == tactic.split_k * 5 * _CTA_K,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(ss, 1, 16), _from_dlpack_dynamic(rstd, 1, 16),
@@ -2087,8 +2190,10 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
     return out
 
 
-def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd):
-    """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w)."""
+def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, scale: float, group: int, rstd,
+                               k_real: int = 0):
+    """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
+    columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs)."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
     validate_tactic(tactic, m, n, k)
     hs = n // group
@@ -2104,6 +2209,8 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         epilogue_scale=scale,
         epilogue_group=group,
         fold="up",
+        bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
+        fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(x, 1), _from_dlpack_dynamic(out, 1),
