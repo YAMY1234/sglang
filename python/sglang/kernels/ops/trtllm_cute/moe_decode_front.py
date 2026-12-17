@@ -727,6 +727,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tk: bool = False,
         tkc: bool = False,
         tkr: int = 1,
+        fdl: int = 0,
+        fdq: int = 0,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -786,6 +788,12 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.tkr = tkr
         if tkr > 1 and not (tk and not tkc and tkr * num_rows <= 32):
             raise ValueError("tkr needs tk (not tkc) and tkr * rows <= 32")
+        # MOEC15 fd1 rig probe (default 0 = codegen unchanged): spin fdl ns before the GEMM CTAs' logit / staging
+        # stores and fdq ns before the quant CTAs' x stores, to price the front's place on the MoE critical path
+        if not (0 <= fdl <= 5000 and 0 <= fdq <= 5000):
+            raise ValueError(f"fdl={fdl} fdq={fdq} must be in [0, 5000] ns")
+        self.fdl = fdl
+        self.fdq = fdq
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -906,6 +914,15 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             self._quant_cta(gA16, gs_ptr, xq_ptr, xsf_ptr, tidx, bidx - self.quant_cta0, tab_ptr)
 
     @cute.jit
+    def _spin_ns(self, ns: cutlass.Constexpr) -> None:
+        """MOEC15 fd1 probe: busy-wait ~ns ns on clock64 at 2.4 clk/ns (VR200 globaltimer ticks are too coarse)."""
+        t0 = cute.arch.clock64()
+        done = Int32(0)
+        while done == Int32(0):
+            if cute.arch.clock64() - t0 >= Int64(ns * 12 // 5):
+                done = Int32(1)
+
+    @cute.jit
     def _stp(self, tab_ptr: Int64, slot: cutlass.Constexpr, mode: cutlass.Constexpr) -> None:
         """MOEC7 probe stamp: mode 0 store, 1 max, 2 min (stored as ~t, max-reduced)."""
         if const_expr(self.ts):
@@ -981,6 +998,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             red[warp, 16 * t + r + 8, col] = acc[t, 2]
             red[warp, 16 * t + r + 8, col + 1] = acc[t, 3]
         cute.arch.sync_threads()
+        if const_expr(self.fdl > 0):
+            self._spin_ns(self.fdl)
         if const_expr(self.tkr == 1):
             for idx in cutlass.range(tidx, num_rows * N_TILE, 32 * k_warps):
                 out_row = idx // N_TILE
@@ -1371,6 +1390,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if const_expr(self.ts):
             if tidx == 0:
                 self._stp(tab_ptr, 13, 1)
+        if const_expr(self.fdq > 0):
+            self._spin_ns(self.fdq)
         b = qcta * self.threads + tidx
         if b < self.num_rows * bpr:
             row = b // bpr
