@@ -86,6 +86,7 @@ def try_prepare_verify_layout(input_ids, forward_batch, mode, pool, *,
     if not enabled():
         return None
     from sglang.srt.layers.cp.utils import is_cp_active
+    from sglang.srt.layers.dp_attention import is_tep8h
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
     from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -98,7 +99,7 @@ def try_prepare_verify_layout(input_ids, forward_batch, mode, pool, *,
         mode.is_target_verify()
         and forward_batch.forward_mode.is_target_verify()
         and not is_in_breakable_cuda_graph()
-        and parallel.tp_size in (1, 4) and parallel.pp_size == 1
+        and (parallel.tp_size in (1, 4) or (is_tep8h() and parallel.attn_tp_size == 4)) and parallel.pp_size == 1
         and not is_cp_active(forward_batch)
         and input_ids.is_cuda and input_ids.dtype == torch.int64
         and input_ids.numel() == processed_tokens == 4
