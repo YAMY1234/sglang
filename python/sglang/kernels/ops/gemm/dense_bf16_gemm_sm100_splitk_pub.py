@@ -18,6 +18,7 @@ served TP sum), stores the sum over the output in place and writes the marker ba
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -26,11 +27,14 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Float32, Int32, Int64
 from cutlass.cute import experimental as cute_ext
+from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
 from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk as _base
+from sglang.kernels.ops.gemm import gdn3_bload as _gb
+from sglang.kernels.ops.gemm import gdn3_stamp as _gs
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _AB_BUFFER_ALIGN_BYTES,
     _MAILBOX_ALIGN_BYTES,
@@ -55,10 +59,23 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
 
-    def __init__(self, *, fuse: bool = False, rank: int = 0, **kw) -> None:
+    def __init__(self, *, fuse: bool = False, rank: int = 0, stamp=None, out_b: bool = False, mu: bool = False,
+                 dacc: bool = False, **kw) -> None:
         super().__init__(**kw)
+        # GDN3 R4 (SGLANG_GDN3_OUT_B=1): B (activations) by one warp's cp.async after the PDL wait, not one TMA
+        # per k-tile stage; needs every k tile resident at once (k tiles per CTA == stages, even) and mma_n 8.
+        self.out_b = bool(out_b)
+        # GDN3 MU (SGLANG_GDN3_MMA_U=1): the MMA warp's stage and k-block loops unrolled at compile time (every k tile
+        # resident: k tiles per CTA == stages); same tcgen05.mma sequence, constant operand descriptors.
+        self.mu = bool(mu)
+        # GDN3 DA (SGLANG_GDN3_DACC=1): even k-blocks accumulate into TMEM accumulator 0, odd into 1 (two independent
+        # MMA chains), the epilogue adds them in fp32: an accumulation reorder, not bitwise.
+        self.dacc = bool(dacc)
         self.fuse = bool(fuse)
         self.rank = int(rank)
+        # GDN3 rung 0: (ring, counter) device addresses of gdn3_stamp family 0, or None (no stamp code).
+        self.stamp = stamp is not None
+        self.stamp_addrs = stamp
         if self.fuse:
             assert self.cta_m % 8 == 0 and self.cta_n * (self.cta_m // 8) <= self.epilog_threads
 
@@ -162,7 +179,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         )
 
         acc_layout = cute_ext.make_tmem_layout_acc(
-            tiled_mma, self.mma_tiler_mn, acc_stage=1
+            tiled_mma, self.mma_tiler_mn, acc_stage=2 if self.dacc else 1
         )
         c_tiler_mn = (self.cta_m, self.cta_n)
 
@@ -262,31 +279,72 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 True,
             )
         elif warp_idx == 1:
-            self.dma_warp(
-                bar_full,
-                bar_empty,
-                bar_tma_epilog,
-                cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
-                sB,
-                cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
-                k_tile_start,
-                k_tile_count,
-                False,
-            )
+            if cutlass.const_expr(self.out_b):
+                self.dma_b_cp(
+                    bar_full,
+                    bar_empty,
+                    Int32(sB.iterator.toint()),
+                    Int64(mB.iterator.toint())
+                    + (Int64(n_idx * self.cta_n) * Int64(cute.crd2idx((1, 0, 0), mB.layout))
+                       + Int64(k_tile_start * self.cta_k)) * 2,
+                    Int64(cute.crd2idx((1, 0, 0), mB.layout)) * 2,
+                    cute.size(mB, mode=[0]) - n_idx * self.cta_n,
+                    k_tile_count,
+                    bidx + block_idx[1] * Int32(2560 // self.cta_m),
+                )
+            elif cutlass.const_expr(self.stamp):
+                self.dma_b_st(
+                    bar_full,
+                    bar_empty,
+                    cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
+                    sB,
+                    cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                    k_tile_start,
+                    k_tile_count,
+                    bidx + block_idx[1] * Int32(2560 // self.cta_m),
+                )
+            else:
+                self.dma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_tma_epilog,
+                    cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
+                    sB,
+                    cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                    k_tile_start,
+                    k_tile_count,
+                    False,
+                )
         elif warp_idx == 2:
-            self.mma_warp(
-                bar_full,
-                bar_empty,
-                bar_mma_epilog,
-                bar_tmem_alloc,
-                tiled_mma,
-                sA,
-                sB,
-                tmem_base_ptr,
-                acc_layout,
-                self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
-                k_tile_count,
-            )
+            if cutlass.const_expr(self.stamp or self.mu or self.dacc):
+                self.mma_st(
+                    bar_full,
+                    bar_empty,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tiled_mma,
+                    sA,
+                    sB,
+                    tmem_base_ptr,
+                    acc_layout,
+                    self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
+                    k_tile_count,
+                    bidx + block_idx[1] * Int32(2560 // self.cta_m),
+                )
+            else:
+                self.mma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_mma_epilog,
+                    bar_tmem_alloc,
+                    tiled_mma,
+                    sA,
+                    sB,
+                    tmem_base_ptr,
+                    acc_layout,
+                    self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
+                    k_tile_count,
+                )
         elif warp_idx >= 4:
             self.epilog_warp_pub(
                 bar_tma_epilog,
@@ -312,7 +370,201 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 mL0.iterator.toint(),
                 mL1.iterator.toint(),
                 mL2.iterator.toint(),
+                bidx + block_idx[1] * Int32(2560 // self.cta_m),
             )
+
+    @cute.experimental.jit
+    def dma_b_cp(
+        self,
+        bar_full,
+        bar_empty,
+        s_base: cutlass.Int32,
+        g_base: cutlass.Int64,
+        row_stride: cutlass.Int64,
+        rows_valid: cutlass.Int32,
+        k_tile_count: cutlass.Int32,
+        cta: cutlass.Int32,
+    ):
+        """GDN3 R4: every B stage by cp.async from this warp (one L2 round trip), then one plain arrival per stage on
+        bar_full (the A arrival carries the TMA bytes). Same smem bytes as the TMA path. Optional rung-0 stamps."""
+        lane = cute.arch.lane_idx()
+        if cutlass.const_expr(self.stamp):
+            g0 = _gs.gt()
+            c0 = _gs.clk()
+            slot = _gs.take(self.stamp_addrs, cta, 0, lane)
+        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.stamp):
+            g1 = _gs.gt()
+            c1 = _gs.clk()
+        _gb.fill_b(s_base, g_base, row_stride, rows_valid, lane, self.num_ab_stage)
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            for stage in cutlass.range_constexpr(self.num_ab_stage):
+                cute.arch.mbarrier_arrive(bar_full + stage)
+        if cutlass.const_expr(self.stamp):
+            _gs.put_row(self.stamp_addrs, 0, cta, slot, {0: g0, 1: c0, 2: g1, 3: c1, 4: _gs.clk()}, lane)
+        self._drain_producer(bar_empty, cutlass.Int32(0), k_tile_count)
+
+    @cute.experimental.jit
+    def dma_b_st(
+        self,
+        bar_full,
+        bar_empty,
+        g_tile: cute.Tensor,
+        s_tile: cute.Tensor,
+        cta_v_map: cute.Layout,
+        k_tile_start: cutlass.Int32,
+        k_tile_count: cutlass.Int32,
+        cta: cutlass.Int32,
+    ):
+        """GDN3 rung 0: the base B-operand dma_warp (PDL, no bias) with stamps (role 0: start, W, B issued)."""
+        stages = self.num_ab_stage
+        lane = cute.arch.lane_idx()
+        g0 = _gs.gt()
+        c0 = _gs.clk()
+        slot = _gs.take(self.stamp_addrs, cta, 0, lane)
+        cute.arch.griddepcontrol_wait()
+        g1 = _gs.gt()
+        c1 = _gs.clk()
+        empty_phase = cutlass.Int32(1)
+        for k_tile in cutlass.range(k_tile_count, unroll=1):
+            stage = k_tile % stages
+            cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    bar_full + stage,
+                    cute.size_in_bytes(
+                        s_tile.element_type,
+                        cute.slice_(s_tile.layout, (None, None, None, 0)),
+                    ),
+                )
+            cute_ext.tma_load(
+                g_tile[None, None, k_tile_start + k_tile],
+                s_tile[None, None, None, stage],
+                (bar_full + stage).value,
+                cta_v_map=cta_v_map,
+                tma_operation_type=self.tma_op,
+                update_expect_tx=False,
+            )
+            if stage == stages - 1:
+                empty_phase = empty_phase ^ 1
+        c2 = _gs.clk()
+        _gs.put_row(self.stamp_addrs, 0, cta, slot, {0: g0, 1: c0, 2: g1, 3: c1, 4: c2}, lane)
+        self._drain_producer(bar_empty, empty_phase, k_tile_count)
+
+    @cute.experimental.jit
+    def mma_st(
+        self,
+        bar_full,
+        bar_empty,
+        bar_mma_epilog,
+        bar_tmem_alloc,
+        tiled_mma: cute.TiledMma,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        tmem_base_ptr,
+        acc_layout: cutlass.Constexpr,
+        mma_inst_tile_k: cutlass.Constexpr,
+        k_tile_count: cutlass.Int32,
+        cta: cutlass.Int32,
+    ):
+        """GDN3: the base mma_warp, with rung-0 stamps (role 1: first / last stage full, final commit issued) and/or
+        the MU static unroll."""
+        if cutlass.const_expr(self.stamp):
+            lane = cute.arch.lane_idx()
+            slot = _gs.take(self.stamp_addrs, cta, 1, lane)
+        num_tmem_cols = 256
+        cute.arch.alloc_tmem(num_tmem_cols, tmem_base_ptr, is_two_cta=False)
+        _tcgen05_fence(before=True)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
+        accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
+        mma_atom = cute.make_mma_atom(tiled_mma.op)
+        full_phase = cutlass.Int32(0)
+        if cutlass.const_expr(self.stamp):
+            cute.arch.mbarrier_wait(bar_full, full_phase)
+            c_first = _gs.clk()
+            c_last = c_first
+        if cutlass.const_expr(self.dacc):
+            accumulator1 = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 1]
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = k_tile % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                if cutlass.const_expr(self.stamp):
+                    c_last = _gs.clk()
+                _tcgen05_fence(before=False)
+                for kb2 in range(mma_inst_tile_k // 2):
+                    if kb2 == 0:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                    else:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, True)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, 2 * kb2, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, 2 * kb2, stage], up_to_rank=3),
+                        accumulator,
+                    )
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, 2 * kb2 + 1, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, 2 * kb2 + 1, stage], up_to_rank=3),
+                        accumulator1,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + stage, None, self.cta_group)
+                if stage == self.num_ab_stage - 1:
+                    full_phase = full_phase ^ 1
+        elif cutlass.const_expr(self.mu):
+            for k_tile in cutlass.range_constexpr(self.num_ab_stage):
+                cute.arch.mbarrier_wait(bar_full + k_tile, 0)
+                if cutlass.const_expr(self.stamp):
+                    c_last = _gs.clk()
+                _tcgen05_fence(before=False)
+                for k_block in cutlass.range_constexpr(mma_inst_tile_k):
+                    mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0 or k_block != 0)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, k_block, k_tile], up_to_rank=3),
+                        cute.append_ones(sB[None, None, k_block, k_tile], up_to_rank=3),
+                        accumulator,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + k_tile, None, self.cta_group)
+        else:
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = k_tile % self.num_ab_stage
+                cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+                if cutlass.const_expr(self.stamp):
+                    c_last = _gs.clk()
+                _tcgen05_fence(before=False)
+                for k_block in range(mma_inst_tile_k):
+                    if k_block == 0:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, k_tile != 0)
+                    else:
+                        mma_atom.set(tcgen05.Field.ACCUMULATE, True)
+                    cute_ext.dot(
+                        mma_atom,
+                        cute.append_ones(sA[None, None, k_block, stage], up_to_rank=3),
+                        cute.append_ones(sB[None, None, k_block, stage], up_to_rank=3),
+                        accumulator,
+                    )
+                with cute.arch.elect_one():
+                    tcgen05.commit(bar_empty + stage, None, self.cta_group)
+                if stage == self.num_ab_stage - 1:
+                    full_phase = full_phase ^ 1
+
+        with cute.arch.elect_one():
+            tcgen05.commit(bar_mma_epilog, None, self.cta_group)
+        if cutlass.const_expr(self.stamp):
+            c_commit = _gs.clk()
+            _gs.put_row(self.stamp_addrs, 0, cta, slot, {5: c_first, 6: c_last, 7: c_commit}, lane)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
+        cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
+        _tcgen05_fence(before=False)
+        cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
     @cute.experimental.jit
     def epilog_warp_pub(
@@ -340,7 +592,10 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         own0: cutlass.Int64,
         own1: cutlass.Int64,
         own2: cutlass.Int64,
+        cta: cutlass.Int32,
     ):
+        if cutlass.const_expr(self.stamp):
+            slot = _gs.take(self.stamp_addrs, cta, 2, epi_tid)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -350,6 +605,11 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
             acc_layout,
         )[((None, None), 0, 0, 0)]
+        if cutlass.const_expr(self.dacc):
+            acc_view1 = cute.make_tensor(
+                cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr),
+                acc_layout,
+            )[((None, None), 0, 0, 1)]
 
         epi_tile = (self.cta_m, self.cta_n)
         tiled_copy_t2r = cute.nvgpu.tcgen05.make_tmem_copy(
@@ -407,13 +667,29 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
+        if cutlass.const_expr(self.dacc):
+            rAcc1 = cute_ext.allocate(
+                self.acc_dtype,
+                cute.AddressSpace.rmem,
+                rmem_layout,
+                alignment=32,
+            )
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        if cutlass.const_expr(self.stamp):
+            c_mma = _gs.clk()
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
+        if cutlass.const_expr(self.dacc):
+            cute_ext.partition_and_copy(thr_t2r, acc_view1, rAcc1)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        if cutlass.const_expr(self.dacc):
+            for value_idx in cutlass.range_constexpr(cute.size(rmem_layout)):
+                rAcc[value_idx] = rAcc[value_idx] + rAcc1[value_idx]
+        if cutlass.const_expr(self.stamp):
+            c_tmem = _gs.clk()
 
         # Peers publish FP32 partials; only rank 0 reduces and stores.
         if cutlass.const_expr(self.split_k > 1):
@@ -454,6 +730,10 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                                 + value_idx
                             ]
                         )
+        if cutlass.const_expr(self.stamp):
+            c_red = _gs.clk()
+            c_out = c_red
+            c_pub = c_red
 
         if split_rank == OWNER_RANK:
             if cutlass.const_expr(self.has_bias):
@@ -462,6 +742,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            if cutlass.const_expr(self.stamp):
+                c_out = _gs.clk()
             # AR1 PUB1: the same bf16 values to the three peers' TP-sum slot, -0.0 as +0.0 (the not-ready
             # marker); f32(bf16) is exact and x + 0.0 changes only -0.0.
             rP = cute_ext.allocate(
@@ -474,6 +756,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP0, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP1, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP2, epi_tile)[None, None, 0, 0])
+            if cutlass.const_expr(self.stamp):
+                c_pub = _gs.clk()
             if cutlass.const_expr(self.fuse):
                 # AR1 F: every epilogue thread's output stores land before any thread reads its vector back.
                 _bar_epilog()
@@ -485,6 +769,9 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                         self.fused_reduce(row, col, out_base, (own0, own1, own2))
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
+        if cutlass.const_expr(self.stamp):
+            _gs.put_row(self.stamp_addrs, 0, cta, slot, {8: c_mma, 9: c_tmem, 10: c_red, 11: c_out, 12: c_pub,
+                                                         13: _gs.gt(), 14: split_rank, 15: slot}, epi_tid)
 
 
 @cute.experimental.jit
@@ -533,16 +820,25 @@ def _get_compiled_pub(
     early_trigger: bool = False,
     fuse: bool = False,
     rank: int = 0,
+    stamp: bool = False,
+    out_b: bool = False,
+    mu: bool = False,
+    dacc: bool = False,
 ):
     import torch
 
     with torch.cuda.device(device_index):
+        st = _gs.addrs(device_index, 0) if stamp else None
+        if out_b or mu or dacc:
+            print(f"GDN3_PUB_COMPILE tactic={tactic!r} out_b={int(out_b)} mu={int(mu)} dacc={int(dacc)} pdl={int(use_pdl)} "
+                  f"fuse={int(fuse)} stamp={int(stamp)}", flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
+                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
+                stamp=st, out_b=out_b, mu=mu, dacc=dacc,
             ),
             a,
             b,
@@ -556,11 +852,35 @@ def _swap_c(t):
     return t.unsqueeze(0).transpose(-2, -1)
 
 
+def _out_b(tactic: SplitKTactic, k: int) -> bool:
+    """GDN3 R4 (SGLANG_GDN3_OUT_B=1, read per call, q38_ab key): cp.async B when all k tiles fit the stages."""
+    tiles = k // 128 // tactic.split_k
+    return (os.environ.get("SGLANG_GDN3_OUT_B", "0") == "1" and tactic.mma_n == 8 and tiles == tactic.ab_stages
+            and tiles % 2 == 0)
+
+
+def _mu(tactic: SplitKTactic, k: int) -> bool:
+    """GDN3 MU (SGLANG_GDN3_MMA_U=1, read per call, q38_ab key): static MMA loops when all k tiles fit the stages."""
+    return os.environ.get("SGLANG_GDN3_MMA_U", "0") == "1" and k // 128 // tactic.split_k == tactic.ab_stages
+
+
+def _dacc() -> bool:
+    """GDN3 DA (SGLANG_GDN3_DACC=1, read per call, q38_ab key): two TMEM accumulators (accumulation reorder)."""
+    return os.environ.get("SGLANG_GDN3_DACC", "0") == "1"
+
+
+def _stamp(a, b, tactic: SplitKTactic) -> bool:
+    """GDN3 rung 0: stamp the GDN out_proj (K 1536 -> N 2560) launches when SGLANG_GDN3_STAMP=1 (ring: 80 CTAs)."""
+    return (_gs.ON and tuple(b.shape) == (1536, 2560) and a.shape[0] <= 8
+            and 2560 // tactic.mma_m * tactic.split_k <= _gs.CTAS[0])
+
+
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank),
+        _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]), _dacc(),
     )
 
 
@@ -581,7 +901,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, _stamp(a, b, tactic), _out_b(tactic, a.shape[1]), _mu(tactic, a.shape[1]), _dacc(),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]

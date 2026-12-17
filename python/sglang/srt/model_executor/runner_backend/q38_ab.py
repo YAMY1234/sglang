@@ -145,6 +145,7 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_CONV_PRE": [],
     "SGLANG_GDN3_OUT_TACTIC": [],  # GDN3: GDN out_proj split-K tactic (unquant dispatch, per call)
     "SGLANG_GDN3_OUT_TACTIC_M": [],  # GDN4: rows m the GDN3 tactic applies to (comma list; unset = all m <= 8)
+    "SGLANG_GDN3_DACC": [],  # GDN3 DA (GLUE7 port): two TMEM accumulators in the out_proj publish GEMM (compile key)
     "SGLANG_Q38_MK_GDN_EARLY_HIST": [],
     "SGLANG_Q38_MK_GDN_NO_O": [],
     # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,
