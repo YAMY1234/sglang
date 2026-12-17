@@ -84,7 +84,7 @@ SGL_DEVICE uint32_t fr_has_marker(uint4 v) {
 }
 
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kGateEarly,
-          bool kWait, uint32_t kSleepNs, bool kProbe4>
+          bool kWait, uint32_t kSleepNs, bool kProbe4, bool kTrigLate>
 __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
@@ -104,6 +104,8 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
 #pragma unroll
   for (uint32_t b = 0; b < kHc; ++b) w1v[b].load(p.hc.norm_weight + b * kHiddenDim, hvec);
 
+  // Early trigger: the down' prologue streams its weights under the poll (its own wait still covers this grid).
+  if constexpr (!kTrigLate) PDLTriggerSecondary<kUsePDL>();
   // Everything read before the PDL wait was written before this grid could launch: R, the gate partials and the
   // front's ids / weights precede the FC engine's own wait (it triggers after it), the shared gate joins by a full
   // graph edge. The ring is self-validating (marker lanes). Nothing global but the own ring is written before the wait.
@@ -221,7 +223,7 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
 
   // The predecessor (the FC engine) may still be running: its buffers may alias ours until it completes.
   if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // kWait = false: rig probe only (no aliasing there)
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();  // rig probe
   red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
 #pragma unroll
   for (uint32_t b = 0; b < kHc; ++b) {
@@ -238,7 +240,8 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   for (uint32_t s = kS0; s < kSrc; ++s) fr_st_volatile(const_cast<bf16_t*>(base + s * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kGateEarly, bool kWait, uint32_t kSleepNs, bool kProbe4>
+template <uint32_t kNpin, bool kUsePDL, bool kGateEarly, bool kWait, uint32_t kSleepNs, bool kProbe4,
+          bool kTrigLate>
 struct HcpfFinRed {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -279,7 +282,173 @@ struct HcpfFinRed {
             static_cast<float*>(ss.data_ptr()),
         }};
     LaunchKernel(dim3(num_tokens, 5), 64, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly, kWait, kSleepNs, kProbe4>, p);
+        .enable_pdl(kUsePDL)(
+            hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly, kWait, kSleepNs, kProbe4, kTrigLate>, p);
+  }
+};
+
+// ---------------------------------------------------------------- v2: one warp per rank, then one warp per branch
+// Block (row, g) owns the 256 columns of the served kernel's (cluster rank g / 2, warp g % 2) slot; lane l has the
+// 8 columns of hvec = 32 g + l. Warp w rebuilds rank w's partial from only the top-k slots that rank owns (a uniform
+// branch, ~2.5 sources instead of 10), the 4 partials meet in smem, every warp sums them in rank order (reduce_vec),
+// then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
+template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
+          bool kTrigLate>
+__global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
+  using namespace device;
+  constexpr uint32_t kHc = 4;
+  constexpr uint32_t kWorld = 4;
+  constexpr uint32_t kSrc = kTopK + kWorld;
+  constexpr uint32_t kNpp = 10;
+  static_assert(kHiddenDim == 2560, "10 groups of 32 lanes x 8 columns");
+  __shared__ StageVec sp[kWorld][32];
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t w = threadIdx.x / 32;  // the rank of the combine, the HC branch of the fold
+  const uint32_t row = blockIdx.x;
+  const uint32_t g = blockIdx.y;
+  const uint32_t hvec = g * 32 + lane;
+
+  StageVec w1v;
+  w1v.load(p.hc.norm_weight + w * kHiddenDim, hvec);
+  if constexpr (!kTrigLate) PDLTriggerSecondary<kUsePDL>();  // the down' prologue streams its weights under the poll
+  // Read before the PDL wait: written before this grid could launch (see hcpf_finred_kernel).
+  StageVec res;
+  res.load(p.hc.residual + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
+  float tot = 0.0f;
+#pragma unroll
+  for (uint32_t s = 0; s < kNpin; ++s) tot += p.hc.part[(row * kNpin + s) * kHc + w];
+  const float gate = 2.0f / (1.0f + math::exp(-tot / kHc));  // the served gate, slots in order
+  uint32_t mine = 0;
+  bf16_t wk[kTopK];
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    mine |= static_cast<uint32_t>((p.tids[row * kTopK + k] >> 7) == static_cast<int32_t>(w)) << k;
+    wk[k] = p.weights[row * kTopK + k];
+  }
+  const float sgate = p.shared_gate[row];
+
+  const bf16_t* base = p.ring + (static_cast<int64_t>(p.slot) * kSrc * kMaxRows + row) * kHiddenDim + hvec * 8;
+  constexpr int64_t kSrcStride = static_cast<int64_t>(kMaxRows) * kHiddenDim;
+  uint4 v[kTopK];
+  uint4 vs;
+  const uint64_t t0 = fr_gtimer();
+  uint32_t spins = 0;
+  while (true) {
+    uint32_t bad = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      if ((mine >> k) & 1u) {
+        v[k] = fr_ld_volatile(base + k * kSrcStride);
+        bad |= fr_has_marker(v[k]);
+      }
+    }
+    vs = fr_ld_volatile(base + (kTopK + w) * kSrcStride);
+    bad |= fr_has_marker(vs);
+    if (!bad) break;
+    if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
+  }
+
+  fp32x2_t acc[4];
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) acc[j] = fp32x2_t{0.0f, 0.0f};
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    if ((mine >> k) & 1u) {
+      const auto in = *reinterpret_cast<const StageVec*>(&v[k]);
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        acc[j].x = math::fma_f32_bf16(in[j].x, wk[k], acc[j].x);
+        acc[j].y = math::fma_f32_bf16(in[j].y, wk[k], acc[j].y);
+      }
+    }
+  }
+  StageVec pr;
+  const auto sh_in = *reinterpret_cast<const StageVec*>(&vs);
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const auto routed = cast<fp32x2_t>(cast<bf16x2_t>(acc[j]));
+    const auto sh = cast<fp32x2_t>(sh_in[j]);
+    pr[j] = cast<bf16x2_t>(fp32x2_t{fmaf(sgate, sh.x, routed.x), fmaf(sgate, sh.y, routed.y)});
+  }
+  Lamport::clear_pos_zero(pr.data());  // as the served push
+  sp[w][lane] = pr;
+  __syncthreads();
+  StageVec parts[kWorld];
+#pragma unroll
+  for (uint32_t r = 0; r < kWorld; ++r) parts[r] = sp[r][lane];
+  StageVec red = reduce_vec(parts);
+
+  StageVec comb, ywv;
+  float a2 = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    const auto [rx, ry] = cast<fp32x2_t>(res[j]);
+    const auto [yx, yy] = cast<fp32x2_t>(red[j]);
+    comb[j] = cast<bf16x2_t>(fp32x2_t{rx + gate * yx, ry + gate * yy});
+    const auto [cx, cy] = cast<fp32x2_t>(comb[j]);
+    a2 = fmaf(cx, cx, a2);
+    a2 = fmaf(cy, cy, a2);
+    const auto [wlo, whi] = cast<fp32x2_t>(w1v[j]);
+    ywv[j] = cast<bf16x2_t>(fp32x2_t{__fmul_rn(cx, 1.0f + wlo), __fmul_rn(cy, 1.0f + whi)});
+  }
+  const float sq = warp::reduce_sum(a2);
+
+  if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // the FC engine's buffers may alias ours until it completes
+  if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();
+  if (w == 0) red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
+  comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
+  ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
+  if (lane == 0) p.hc.ss[(row * kNpp + g) * kHc + w] = sq;
+  const uint4 mk = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    if ((mine >> k) & 1u) fr_st_volatile(const_cast<bf16_t*>(base + k * kSrcStride), mk);
+  }
+  fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
+}
+
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate>
+struct HcpfFinRedW {
+  using TensorView = tvm::ffi::TensorView;
+  static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
+                  TensorView shared_gate, TensorView residual, TensorView part, TensorView norm_weight,
+                  TensorView combined, TensorView yw, TensorView ss) {
+    using namespace host;
+    constexpr uint32_t H = 2560;
+    auto T = SymbolicSize{"num_tokens"};
+    SymbolicDevice device;
+    device.set_options<kDLCUDA>();
+    TensorMatcher({T, H}).with_strides({H, 1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(out);
+    TensorMatcher({T, 10}).with_strides({10, 1}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(tids);
+    TensorMatcher({T, 10}).with_strides({10, 1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(weights);
+    TensorMatcher({T}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(shared_gate);
+    TensorMatcher({T, 4 * H}).with_strides({4 * H, 1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device)
+        .verify(residual).verify(combined).verify(yw);
+    TensorMatcher({T, kNpin * 4}).with_strides({kNpin * 4, 1}).with_dtype<fp32_t>().with_device<kDLCUDA>(device)
+        .verify(part);
+    TensorMatcher({T, 40}).with_strides({40, 1}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(ss);
+    TensorMatcher({4 * H}).with_strides({1}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(norm_weight);
+    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+    CHECK_HOST(num_tokens > 0 && num_tokens <= 8) << "finred: 1..8 rows";
+    CHECK_HOST(slot >= 0 && slot < 3) << "finred: slot";
+    const FinRedParams p{
+        static_cast<bf16_t*>(out.data_ptr()),
+        static_cast<const bf16_t*>(ring.data_ptr()),
+        static_cast<const int32_t*>(tids.data_ptr()),
+        static_cast<const bf16_t*>(weights.data_ptr()),
+        static_cast<const float*>(shared_gate.data_ptr()),
+        static_cast<uint32_t>(slot),
+        num_tokens,
+        FinRedFold{
+            static_cast<const bf16_t*>(residual.data_ptr()),
+            static_cast<const float*>(part.data_ptr()),
+            static_cast<const bf16_t*>(norm_weight.data_ptr()),
+            static_cast<bf16_t*>(combined.data_ptr()),
+            static_cast<bf16_t*>(yw.data_ptr()),
+            static_cast<float*>(ss.data_ptr()),
+        }};
+    LaunchKernel(dim3(num_tokens, 10), 128, out.device())
+        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate>, p);
   }
 };
 
@@ -357,15 +526,28 @@ def _source_path() -> str:
 _MOD: dict = {}
 
 
-def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: bool = False):
-    key = (npin, ge, wait, sleep_ns, probe4)
+def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: bool = False, trig_late: bool = False):
+    key = (npin, ge, wait, sleep_ns, probe4, trig_late)
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), ge, wait, sleep_ns, probe4)
+        args = make_cpp_args(npin, is_arch_support_pdl(), ge, wait, sleep_ns, probe4, trig_late)
         mod = load_jit("hcpf_finred", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRed<{args}>::run")])
+        _MOD[key] = mod
+    return mod
+
+
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False):
+    key = ("w", npin, wait, trig_late)
+    mod = _MOD.get(key)
+    if mod is None:
+        from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
+
+        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late)
+        mod = load_jit("hcpf_finred_w", *args, cuda_files=[_source_path()],
+                       cuda_wrappers=[("run", f"HcpfFinRedW<{args}>::run")])
         _MOD[key] = mod
     return mod
 
@@ -383,11 +565,13 @@ def _stand_module():
 
 def warm(npins=(8, 16), ges=(False, True)):
     for n in npins:
+        _module_w(n)
         for g in ges:
             _module(n, g)
 
 
-def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False):
+def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
+           impl="w"):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
@@ -395,8 +579,12 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
-    _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4).run(
-        y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
+    if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
+        mod = _module_w(part.shape[1] // HC, wait, trig_late)
+    else:
+        mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
+                      trig_late)
+    mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
 
 
