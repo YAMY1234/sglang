@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.utils import FastQueue, TransferKVChunk
+from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -85,7 +85,14 @@ def _request_blacklisted_session(manager, now: float) -> None:
     }
     manager._send_multipart_locked = Mock()
     manager._transfer_copies = Mock(return_value=0)
-    queue = FastQueue()
+    _send_chunk(manager, now)
+    assert manager.request_status[ROOM] == KVPoll.Failed
+    manager._transfer_copies.assert_not_called()
+
+
+def _send_chunk(manager, now: float) -> None:
+    """Run one chunk of ROOM through transfer_worker."""
+    queue = TransferScheduler(max_inflight_per_target=1, target_of=lambda chunk: None)
     queue.put(
         TransferKVChunk(
             room=ROOM,
@@ -96,11 +103,9 @@ def _request_blacklisted_session(manager, now: float) -> None:
             state_indices=None,
         )
     )
-    queue.put(None)
+    queue.close()
     with patch(CLOCK, return_value=now):
         manager.transfer_worker(queue, executor=None)
-    assert manager.request_status[ROOM] == KVPoll.Failed
-    manager._transfer_copies.assert_not_called()
 
 
 class TestMooncakeFailedSessionProbe(CustomTestCase):
@@ -158,6 +163,24 @@ class TestMooncakeFailedSessionProbe(CustomTestCase):
         with patch(CLOCK, return_value=1190):
             manager._run_one_probe_pass()
         self.assertFalse(manager.failed_sessions)
+
+    def test_recovered_session_is_sent_again(self):
+        """Once a probe un-blacklists a session, the worker that takes its next
+        room sends it instead of failing it."""
+        manager = _manager(probe_rc=0)
+        _request_blacklisted_session(manager, now=0)
+        with patch(CLOCK, return_value=0):
+            manager._run_one_probe_pass()
+        self.assertFalse(manager.failed_sessions)
+
+        manager.request_status[ROOM] = KVPoll.Transferring
+        manager.exchange_aux_item_lens = False
+        manager.decode_kv_args_table[SESSION] = SimpleNamespace(
+            requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+        )
+        _send_chunk(manager, now=1)
+
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Transferring)
 
 
 if __name__ == "__main__":

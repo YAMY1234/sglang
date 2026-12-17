@@ -273,7 +273,7 @@ import zmq  # noqa: E402
 
 try:
     from sglang.srt.disaggregation.common.utils import (  # noqa: E402,F811
-        FastQueue as _FQ,
+        TransferScheduler,
     )
     from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager  # noqa: E402
 
@@ -298,7 +298,9 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._stopped = False
         m.enable_trace = False
         m._worker_threads = []
-        m.transfer_queues = [_FQ() for _ in range(3)]
+        m._transfer_scheduler = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
         m.executors = [concurrent.futures.ThreadPoolExecutor(1) for _ in range(3)]
         m.server_socket = MagicMock()
         m._zmq_ctx = MagicMock()
@@ -312,14 +314,16 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         from sglang.srt.disaggregation.base.conn import KVArgs
 
         m.kv_args = SimpleNamespace(**{name: [] for name in KVArgs.__annotations__})
-        for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
+        for i, ex in enumerate(m.executors):
             t = threading.Thread(
-                target=m.transfer_worker, args=(q, ex, None, i), daemon=True
+                target=m.transfer_worker,
+                args=(m._transfer_scheduler, ex, None, i),
+                daemon=True,
             )
             t.start()
             m._worker_threads.append(t)
         started = list(m._worker_threads)
-        time.sleep(0.05)  # let workers park in FastQueue.get()
+        time.sleep(0.05)  # let workers park in TransferScheduler.get()
         for t in started:
             self.assertTrue(t.is_alive())
 
@@ -328,7 +332,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         for t in started:
             self.assertFalse(t.is_alive(), "transfer worker survived teardown (leak)")
         self.assertEqual(m._worker_threads, [])
-        self.assertEqual(m.transfer_queues, [])
+        self.assertIsNone(m._transfer_scheduler)
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
 

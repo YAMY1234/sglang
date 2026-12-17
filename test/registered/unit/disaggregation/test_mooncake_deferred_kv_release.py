@@ -22,7 +22,7 @@ from test_deferred_decode_kv_release import (
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.messages import AckTarget
-from sglang.srt.disaggregation.common.utils import FastQueue, TransferKVChunk
+from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
@@ -47,7 +47,6 @@ def _manager(
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
     manager.enable_deferred_decode_kv_release = enabled
-    manager.enable_room_queue_sharding = False
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
@@ -283,6 +282,47 @@ class TestMooncakeAbortNotification(
                 manager.send_aux.assert_called_once()
                 self.assertEqual(manager._sent, [])
 
+    def test_abort_behind_a_chunk_in_flight_acks_once_after_it(self):
+        """An ABORT for a room with one chunk in flight and the next one still
+        queued acks once, after the write in flight returns; no other worker
+        takes the queued chunk meanwhile, and it is then dropped."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        events, sending, release = [], threading.Event(), threading.Event()
+
+        def send(*args, **kwargs):
+            sending.set()
+            self.assertTrue(release.wait(10))
+            events.append("write returned")
+            return 0
+
+        manager.send_kvcache.side_effect = send
+        manager._send_abort_ack = lambda *args: events.append("ack")
+        queue = TransferScheduler(
+            max_inflight_per_target=2, target_of=lambda chunk: None
+        )
+        workers = [
+            threading.Thread(target=manager.transfer_worker, args=(queue, MagicMock()))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        queue.put(_chunk())
+        queue.put(_chunk())
+        try:
+            self.assertTrue(sending.wait(10))
+            self._dispatch_abort(manager)
+            # Closed, get() returns at once: None means nothing is servable.
+            queue.close()
+            self.assertIsNone(queue.get())
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(10)
+
+        self.assertEqual(events, ["write returned", "ack"])
+        manager.send_kvcache.assert_called_once()
+
 
 class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     """A PP prefill stage that sends its last chunk before its first token
@@ -293,7 +333,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         TestMooncakeAbortNotification._prepare_worker(self, manager)
         manager.pp_size = 2
         manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.transfer_queues = [MagicMock()]
+        manager._transfer_scheduler = MagicMock()
         manager.send_record = MagicMock()
         manager.note_send_enqueued = MagicMock()
         (info,) = manager.transfer_infos[ROOM].values()
@@ -306,7 +346,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
             aux_index=None,
             state_indices=[[1]],
         )
-        chunk = manager.transfer_queues[0].put.call_args.args[0]
+        chunk = manager._transfer_scheduler.put.call_args.args[0]
         self.assertIsNone(chunk.prefill_aux_index)
 
         manager.transfer_infos[ROOM] = {(DECODE_IP, DECODE_PORT): info}
@@ -367,7 +407,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 manager = _manager()
                 TestMooncakeAbortNotification._prepare_worker(self, manager)
                 manager.disaggregation_mode = DisaggregationMode.PREFILL
-                manager.transfer_queues = [MagicMock()]
+                manager._transfer_scheduler = MagicMock()
                 manager.send_record = MagicMock()
                 manager.note_send_enqueued = MagicMock()
                 (info,) = manager.transfer_infos[ROOM].values()
@@ -380,7 +420,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                     aux_index=3,
                     state_indices=[[1]],
                 )
-                chunk = manager.transfer_queues[0].put.call_args.args[0]
+                chunk = manager._transfer_scheduler.put.call_args.args[0]
                 self.assertEqual(chunk.prefill_aux_index, 3)
 
                 manager.transfer_infos[ROOM] = {(DECODE_IP, DECODE_PORT): info}
@@ -420,9 +460,12 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
                 return 0
 
             manager.send_kvcache.side_effect = send
-            queue = FastQueue()
-            for item in (_chunk(), _chunk(), None):
-                queue.put(item)
+            queue = TransferScheduler(
+                max_inflight_per_target=1, target_of=lambda chunk: None
+            )
+            for chunk in (_chunk(), _chunk()):
+                queue.put(chunk)
+            queue.close()
             worker = threading.Thread(
                 target=manager.transfer_worker, args=(queue, MagicMock())
             )

@@ -48,8 +48,8 @@ from sglang.srt.disaggregation.common.staging_handler import (
     handle_staging_req,
 )
 from sglang.srt.disaggregation.common.utils import (
-    FastQueue,
     TransferKVChunk,
+    TransferScheduler,
     contiguous_runs,
     group_concurrent_contiguous,
 )
@@ -197,7 +197,9 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.req_to_decode_prefix_len = {42: 0, 43: 0}
                     manager.transfer_infos = {}
                     manager.decode_kv_args_table = {}
-                    queue = FastQueue()
+                    queue = TransferScheduler(
+                        max_inflight_per_target=1, target_of=lambda chunk: None
+                    )
                     for room in (42, 43):
                         req = TransferInfo(
                             room=room,
@@ -241,7 +243,7 @@ class TestDisaggregationWire(unittest.TestCase):
                                 state_indices=[[2], [2]],
                             )
                         )
-                    queue.put(None)
+                    queue.close()
 
                     def send_status(endpoint, parts, **kwargs):
                         if outcome == "cleared" and parts[0] == b"42":
@@ -768,7 +770,9 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.decode_kv_args_table = {}
         manager._send_multipart_locked = Mock()
         manager._transfer_copies = Mock(return_value=0)
-        queue = FastQueue()
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
         queue.put(
             TransferKVChunk(
                 room=42,
@@ -779,7 +783,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 state_indices=[[2]],
             )
         )
-        queue.put(None)
+        queue.close()
         manager.transfer_worker(queue, executor=None)
 
         self.assertEqual(manager.request_status[42], KVPoll.Failed)
@@ -1242,7 +1246,8 @@ class TestDisaggregationWire(unittest.TestCase):
             disaggregation_enable_kv_checksum=False
         ):
             manager.transfer_worker(
-                SimpleNamespace(get=Mock(side_effect=[*chunks, None])), None
+                SimpleNamespace(get=Mock(side_effect=[*chunks, None]), done=Mock()),
+                None,
             )
 
         self.assertEqual(manager.request_status[21], KVPoll.Failed)
@@ -1465,7 +1470,9 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
             )
             # What the bootstrap thread does with each TransferInfo.
             prefill._reject_decode_without_fan_in(session, required_dst_info_num)
-        queue = FastQueue()
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
         queue.put(
             TransferKVChunk(
                 room=42,
@@ -1476,7 +1483,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                 state_indices=[[2]],
             )
         )
-        queue.put(None)
+        queue.close()
         prefill._send_multipart_locked = Mock()
         writes = Mock(return_value=0)
         attach_mooncake_transport(
