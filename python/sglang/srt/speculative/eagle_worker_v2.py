@@ -140,7 +140,7 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     spec_stage_span,
 )
-from sglang.srt.utils import host_trace, perfll_host
+from sglang.srt.utils import g6stamp, host_trace, perfll_host
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -852,6 +852,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and self.cuda_graph_runner.raw_bs == self.cuda_graph_runner.bs == 1
         )
 
+        if g6stamp.ACTIVE:
+            g6stamp.mark(0)
         verify_input = build_eagle_verify_input(
             batch,
             draft_input,
@@ -866,6 +868,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
         )
+        if g6stamp.ACTIVE:
+            g6stamp.mark(1)
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
             verify_input.iteration_ids = iteration_ids

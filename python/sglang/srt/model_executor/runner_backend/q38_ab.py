@@ -250,6 +250,8 @@ KEYS = {
     "SGLANG_GLUE5_COMPOSE": [],
     # GLUE6: the post-verify mamba commit launches at the join instead of beside the draft extend (diagnostic)
     "SGLANG_GLUE6_LATE_COMMIT": [],
+    # GLUE6: pre-verify %globaltimer stamps (utils/g6stamp.py, needs SGLANG_GLUE6_STAMP=<dir> booted), read per round
+    "SGLANG_GLUE6_STAMP_ON": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

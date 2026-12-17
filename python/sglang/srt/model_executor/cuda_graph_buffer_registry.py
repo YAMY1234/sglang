@@ -41,6 +41,7 @@ from sglang.srt.model_executor.input_buffers import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import g6stamp
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -558,6 +559,8 @@ class CudaGraphBufferRegistry:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in zip(cpu_dsts, cpu_srcs):
             dst.copy_(src)
+        if g6stamp.ACTIVE:
+            g6stamp.mark(2)
 
         # Phase 3: post-fill hooks (compute-then-write slots).
         if _eager2.active() and any(
@@ -576,6 +579,8 @@ class CudaGraphBufferRegistry:
             ):
                 continue
             slot.post_fill(slot.buffer, forward_batch, ctx)
+        if g6stamp.ACTIVE:
+            g6stamp.mark(3)
 
     def _l44_pairs(self, forward_batch, ctx, skip_slots, dsts, srcs) -> set:
         """Append the constant-source copies that stand in for post_fill hooks;

@@ -133,6 +133,7 @@ from sglang.srt.utils import (
     require_attn_tp_gather,
     require_mlp_tp_gather,
 )
+from sglang.srt.utils import g6stamp
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.profile_utils import (
     export_cuda_graph_capture_trace,
@@ -2118,6 +2119,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
+            if g6stamp.ACTIVE:
+                g6stamp.mark(6)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 
