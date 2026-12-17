@@ -4,27 +4,34 @@ TRT-style loop for the PP prefill server: stage 0 is the only scheduler (it
 ranks the queue); stages 1..pp-1 replay its decision, and every stage launches
 its forward first and does its host work while the GPU runs.
 
-Per micro-batch slot, on every stage:
+Per loop iteration (slot s = iteration mod L), on every stage:
 
+  results (in launch order, at the same logical point on every stage):
+    stage 0 processes every in-flight result whose output is already back
+    (non-blocking) and blocks only if slot s still holds an unprocessed batch
+    (at most L batches in flight); the count it has processed rides in its
+    decision ("done"). Stage k>0 receives the decision first and processes
+    exactly through "done". When no launch is allowed (pause), every stage
+    drains all in-flight results.
   pre-launch (critical path):
-    1. chunk bookkeeping / pending chunk aborts / hicache events (as before)
+    1. chunk bookkeeping / pending chunk aborts / hicache events
     2. schedule: stage 0 ranks (SPF order from matches refreshed at the end
        of the previous iteration, no radix mutation) + admits; stage k>0
-       receives stage 0's decision (perm + admitted (rid, prefix_len,
-       extend_end) + seq), forwards it at once, adopts the order without any
-       ranking match, admits on its own pool (its own KV slots) and checks the
-       result against stage 0's
+       adopts stage 0's order, admits on its own pool and checks the result
+       against stage 0's
     3. stage k>0: receive the proxy (activation) dict metadata, post the NCCL
        recv
-    4. launch the forward
+    4. launch the forward; send its proxy to the next stage at once; the last
+       stage copies its output dict to host on its own stream and a sender
+       thread writes it, when the copy is done, to a shm ring per other stage
+       (pp_shm_handoff.PPOutputFanout): outputs never share the proxy stream,
+       the NCCL group or a loop position
   post-launch (overlaps the forward):
-    5. send the proxy to the next stage (the decision went at step 2)
-    6. ingest this iteration's new requests (stage 0: tokenizer; k>0: relay
+    5. ingest this iteration's new requests (stage 0: tokenizer; k>0: relay
        from k-1) and relay them on; they are ranked from the next iteration
        on, so their unpickling is off the critical path
-    7. bootstrapped queue (PP consensus), output exchange, result processing,
-       transfer queue, verdicts, flush
-    8. ranking-match refresh on every stage, same point, same queue: new
+    6. bootstrapped queue (PP consensus), transfer queue, verdicts, flush
+    7. ranking-match refresh on every stage, same point, same queue: new
        arrivals' first match + the mw2 throttled refresh. All radix mutations
        of the ranking happen here, identically on every stage, so the trees
        stay mirrored and stage 0's ranking at the next iteration is a pure
@@ -37,7 +44,8 @@ _pp_recv_typed_dict, which posts NCCL recvs in the sender's order.
 
 Flag off: maybe_run_pp_executor_loop returns False and the stock loop runs.
 Unsupported configs (not shortest-prefill-first, load scaling, prefill
-delayer, dllm, attention DP, pp_size 1) log a warning and run the stock loop.
+delayer, dllm, attention DP, pp_size 1, no SGLANG_PP_SHM_HANDOFF) log a
+warning and run the stock loop.
 Desync: the replay check (strict by default, SGLANG_PP_REPLAY_STRICT) raises
 with both stages' iteration counters and the first differing rid.
 SGLANG_PP_EX_STATS_S (30): [pp-ex] host ms per phase per stage.
@@ -48,7 +56,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -118,6 +126,8 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     reason = PPScheduleReplay._unsupported(sched)
     if reason is None and get_parallel().pp_async_batch_depth < 1:
         reason = "--pp-async-batch-depth 0 (executor mode needs >= 1 slot of slack)"
+    if reason is None and sched._pp_shm_handoff is None:
+        reason = "no SGLANG_PP_SHM_HANDOFF (the output return rides its shm rings)"
     if reason is not None:
         logger.warning("SGLANG_PP_EXECUTOR_MODE ignored: %s; stock PP loop", reason)
         return False
@@ -129,6 +139,9 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     sched._pp_replay = PPScheduleReplay(
         sched, replay=True, timing=_env_on("SGLANG_PP_SCHED_TIMING"), ex=True
     )
+    from sglang.srt.managers.pp_shm_handoff import open_output_fanout
+
+    sched._pp_out_fanout = open_output_fanout(sched, sched._pp_shm_handoff)
     logger.info(
         "PP executor mode on: pp_rank=%d loop slots=%d (pp %d + depth %d); stage 0 "
         "schedules, stages 1..%d replay; launch first, host work after",
@@ -142,83 +155,81 @@ def maybe_run_pp_executor_loop(sched: "Scheduler") -> bool:
     return True
 
 
-def _ex_exchange(self: "Scheduler", s: int, next_first_rank_mb_id: int, tr, st):
-    """Output ring for slot s, at the start of the iteration that reuses it.
+class _InFlight:
+    __slots__ = ("seq", "slot", "host", "copy_done")
 
-    Every rank receives the outputs of the micro-batch in slot s (launched L
-    iterations ago) from the previous rank and, if it is not the last rank,
-    relays the same dict at once (same iteration), so rank k+1's iteration i
-    needs only rank k's iteration i. The last rank sends its own outputs for
-    slot (i + pp) % L (= micro-batch i - depth) to rank 0, which receives them
-    at its iteration i + pp, as in the stock loop. The result is then
-    processed (_ex_process) before this iteration's schedule, at the same
-    logical point on every stage. This only enqueues; the caller queues the
-    previous proxy send behind the output recv before waiting on it.
-    """
+    def __init__(self, seq: int, slot: int, host, copy_done):
+        self.seq = seq
+        self.slot = slot
+        self.host = host  # last stage: its own output dict on host (None: no dict)
+        self.copy_done = copy_done
+
+
+def _ex_has_output(batch) -> bool:
     from sglang.srt.managers.scheduler_pp_mixin import _pp_can_skip_output_comm
+
+    return not batch.forward_mode.is_prebuilt() and not _pp_can_skip_output_comm(batch)
+
+
+def _ex_output_to_host(self: "Scheduler", stream, ready_event, tensors: dict):
+    """Last stage: copy the output dict to host on the fan-out stream, behind the
+    forward (and its row copies)."""
+    host = {}
+    with self.device_module.stream(stream):
+        stream.wait_event(ready_event)
+        for k, v in tensors.items():
+            if torch.is_tensor(v) and not v.is_cpu:
+                v.record_stream(stream)
+                host[k] = v.to("cpu", non_blocking=True)
+            else:
+                host[k] = v
+        copy_done = self.device_module.Event()
+        copy_done.record(stream)
+    host["__msg_type__"] = "output"
+    return host, copy_done
+
+
+def _ex_process_one(self: "Scheduler", e: _InFlight, fo, is_last: bool) -> None:
+    """Prepare and process the result of the oldest in-flight micro-batch."""
+    from sglang.srt.managers.utils import pp_output_rows_to_lists
     from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
+    s = e.slot
     target = self.mbs[s]
-    is_last = self.pp_group.is_last_rank
-    # Commit (lazily under lz) the previous iteration's output send works.
-    self._pp_commit_comm_work(work=self.send_output_work)
-    send_work = []
-    next_pp_outputs = None
-    batch_result = None
-    d2h_event = None
-    if target is not None and not target.forward_mode.is_prebuilt():
-        if _pp_can_skip_output_comm(target):
-            next_pp_outputs, batch_result, d2h_event = (
-                self._pp_make_skip_output_result(target, self.mb_metadata[s])
-            )
-        else:
-            tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
-            next_pp_outputs = PPProxyTensors(tensor_dict)
-            if not is_last:
-                send_work += self._pp_send_dict_to_next_stage(
-                    next_pp_outputs.tensors, async_send=True, msg_type="output"
-                )
-            with self.copy_stream_ctx:
-                self.copy_stream.wait_stream(self.schedule_stream)
-                if output_recv_event is not None:
-                    self.copy_stream.wait_event(output_recv_event)
-                batch_result = self._pp_prep_batch_result(
-                    target, self.mb_metadata[s], next_pp_outputs
-                )
-                d2h_event = self._pp_result_done_event(self.mb_metadata[s])
-                if (
-                    batch_result.logits_output is not None
-                    and batch_result.logits_output.sampling_mask_output is not None
-                ):
-                    batch_result.copy_done = d2h_event
-                    batch_result.copy_to_cpu(
-                        return_logprob=target.return_logprob,
-                        return_hidden_states=False,
-                    )
+    md = self.mb_metadata[s]
     if is_last:
-        send_work += self._pp_send_output_to_next_stage(
-            next_first_rank_mb_id, self.mbs, self.last_rank_comm_queue, None
-        )
-    self.send_output_work = send_work
-    if tr is not None:
-        tr.mark("xch")
-    st.lap("exchange")
-    return target, batch_result, d2h_event
-
-
-def _ex_process(self: "Scheduler", s: int, state, tr, st) -> None:
-    target, batch_result, d2h_event = state
-    if target is not None:
-        d2h_event.synchronize()
-        if tr is not None:
-            tr.mark("d2h")
-        st.lap("d2h_wait")
-        self._pp_process_batch_result(target, batch_result)
-        self.last_mbs[s] = target
-        self.mbs[s] = None
-        if tr is not None:
-            tr.mark("prc")
-        st.lap("process")
+        host = e.host
+        if host is not None:
+            pp_output_rows_to_lists(host, e.copy_done)
+            e.copy_done.synchronize()
+    else:
+        host = fo.recv(e.seq)
+    if host is None:
+        _, batch_result, d2h_event = self._pp_make_skip_output_result(target, md)
+    else:
+        with self.copy_stream_ctx:
+            self.copy_stream.wait_stream(self.schedule_stream)
+            outputs = PPProxyTensors(
+                {
+                    k: v.to(self.device, non_blocking=True) if torch.is_tensor(v) else v
+                    for k, v in host.items()
+                }
+            )
+            batch_result = self._pp_prep_batch_result(target, md, outputs)
+            d2h_event = self._pp_result_done_event(md)
+            if (
+                batch_result.logits_output is not None
+                and batch_result.logits_output.sampling_mask_output is not None
+            ):
+                batch_result.copy_done = d2h_event
+                batch_result.copy_to_cpu(
+                    return_logprob=target.return_logprob,
+                    return_hidden_states=False,
+                )
+    d2h_event.synchronize()
+    self._pp_process_batch_result(target, batch_result)
+    self.last_mbs[s] = target
+    self.mbs[s] = None
 
 
 _PRE_SUB_CALLS = (
@@ -269,16 +280,22 @@ def _install_pre_subs(sched, tr) -> None:
 
 
 def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
+    from collections import deque
+
     from sglang.srt.managers.scheduler_components.state_check import CheckPhase
     from sglang.srt.runtime_context import get_parallel
 
     pp = get_parallel()
+    is_first = self.pp_group.is_first_rank
     is_last = self.pp_group.is_last_rank
     rp = self._pp_replay
     tr = self._pp_trace
+    fo = self._pp_out_fanout
+    out_stream = self.device_module.Stream() if is_last else None
     st = _PhaseStats(pp.pp_rank)
     L = self.pp_loop_size
-    pending_proxy = None  # (result) of the previous launch, sent next iteration
+    inflight = deque()  # _InFlight, launch order
+    n_launched = n_done = 0
     _install_pre_subs(self, tr)
 
     while True:
@@ -288,25 +305,43 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                 tr.begin(mb_id)
             st.start()
             self.increment_scheduler_iterations()
-            next_first_rank_mb_id = (mb_id + pp.pp_size) % L
+            fo.check()
 
-            # ---------------- pre-launch ----------------
-            # 1. outputs of the micro-batch that held this slot (enqueue)
-            xstate = _ex_exchange(self, mb_id, next_first_rank_mb_id, tr, st)
-            # 2. proxy of the previous launch: queued on the PP comm stream
-            # after this iteration's output recv, so that recv is not stuck
-            # behind a send that waits for the previous forward.
-            if pending_proxy is not None:
-                self._pp_send_proxy_to_next_stage(pending_proxy)
-                pending_proxy = None
+            # ---------------- results ----------------
+            may_launch = self.pause_state.may_launch()
+            upto = None  # process through this count (None: as on stage 0)
+            if not may_launch:
+                upto = n_done + len(inflight)
+            elif not is_first:
+                upto = rp.recv_early(self)["done"]
             if tr is not None:
+                tr.mark("xch")
                 tr.mark("snd")
-            st.lap("send_proxy")
-            # 3. its result, before this slot is scheduled again
-            _ex_process(self, mb_id, xstate, tr, st)
+            if upto is None:
+                while inflight and fo.ready():
+                    _ex_process_one(self, inflight.popleft(), fo, is_last)
+                    n_done += 1
+                while self.mbs[mb_id] is not None:
+                    _ex_process_one(self, inflight.popleft(), fo, is_last)
+                    n_done += 1
+                rp.done = n_done
+            else:
+                while n_done < upto:
+                    _ex_process_one(self, inflight.popleft(), fo, is_last)
+                    n_done += 1
+                if may_launch and self.mbs[mb_id] is not None:
+                    raise RuntimeError(
+                        f"PP executor: pp_rank {pp.pp_rank} slot {mb_id} still holds an "
+                        f"unprocessed batch after processing through stage 0's done={upto}"
+                    )
+            if tr is not None:
+                tr.mark("d2h")
+                tr.mark("prc")
+            st.lap("results")
             self.running_batch = self.running_mbs[mb_id]
             self.last_batch = self.last_mbs[mb_id]
 
+            # ---------------- pre-launch ----------------
             self.process_pending_chunked_abort()
             self.process_prefill_chunk(
                 last_batch=self.last_batch, running_batch=self.running_batch
@@ -317,7 +352,7 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
             st.lap("pre")
 
             batch = None
-            if self.pause_state.may_launch():
+            if may_launch:
                 plan = self.get_new_batch_prefill(self.running_batch)
                 batch = plan.batch_to_run
                 self.running_batch = plan.running_batch
@@ -351,8 +386,19 @@ def _event_loop_pp_disagg_prefill_ex(self: "Scheduler") -> None:
                     self.mb_metadata,
                     self.last_rank_comm_queue,
                 )
-                if not is_last:
-                    pending_proxy = result
+                n_launched += 1
+                host = copy_done = None
+                if is_last:
+                    ready_event, outputs = self.last_rank_comm_queue.popleft()
+                    copy_done = ready_event
+                    if _ex_has_output(cur_batch):
+                        host, copy_done = _ex_output_to_host(
+                            self, out_stream, ready_event, outputs.tensors
+                        )
+                    fo.push(n_launched, copy_done, None if host is None else dict(host))
+                else:
+                    self._pp_send_proxy_to_next_stage(result)
+                inflight.append(_InFlight(n_launched, mb_id, host, copy_done))
             if tr is not None:
                 tr.mark("lau")
             st.lap("launch")

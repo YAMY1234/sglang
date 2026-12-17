@@ -72,6 +72,10 @@ class PPScheduleReplay:
         self._perm: Optional[List[int]] = None
         self._reached_rank = False
         self._seq = 0
+        # Executor mode: results stage 0 had processed when it scheduled (carried
+        # as "done"), and a decision a stage k>0 received before its processing.
+        self.done = 0
+        self._early: Optional[Dict[str, Any]] = None
         # stats
         self.n_pass = 0
         self.n_checked = 0
@@ -153,6 +157,14 @@ class PPScheduleReplay:
         self.t_wait += time.perf_counter() - t0
         return decision
 
+    def recv_early(self, sched: "Scheduler") -> Dict[str, Any]:
+        """Stage k>0, executor mode: take this iteration's decision before result
+        processing (it says how many results to process) and forward it at once."""
+        d = self._recv(sched)
+        self._send(sched, d)
+        self._early = d
+        return d
+
     # ------------------------------------------------------------ hooks
     def before_schedule(self, sched: "Scheduler") -> None:
         self._t0 = time.perf_counter()
@@ -165,12 +177,15 @@ class PPScheduleReplay:
             if self._hit_wait is not None:
                 self._hit_wait.begin_pass()
             return
-        d = self._recv(sched)
+        if self._early is not None:
+            d, self._early = self._early, None
+        else:
+            d = self._recv(sched)
+            # Forward at once: the next stage needs it before its own scheduling.
+            self._send(sched, d)
         self._decision = d
         if self._hit_wait is not None:
             self._hit_wait.set_remote(d.get("pw"))
-        # Forward at once: the next stage needs it before its own scheduling.
-        self._send(sched, d)
 
     def calc_priority(self, sched: "Scheduler", waiting, **kwargs):
         """Called in place of policy.calc_priority when replay is on."""
@@ -214,6 +229,7 @@ class PPScheduleReplay:
                         "perm": self._perm,
                         "qlen": len(self._perm) if self._perm is not None else -1,
                         "adm": adm,
+                        "done": self.done,
                         # w15 hit-wait: rids stage 0 kept waiting this pass.
                         "pw": (
                             list(self._hit_wait.pass_waits)
