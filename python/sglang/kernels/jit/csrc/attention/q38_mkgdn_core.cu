@@ -144,8 +144,36 @@ __device__ __forceinline__ void kred(float (&acc)[4], const U4 (&A)[4], const U4
     for (int e = 0; e < 2; ++e)
       mma16816(acc, word(A[c], 2 * e), 0u, word(A[c], 2 * e + 1), 0u, word(B[c], 2 * e), word(B[c], 2 * e + 1));
 }
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+// CPATH1 (measurement only, off unless the host passes CPATH1_BASE): profiler-off %globaltimer stamps into the
+// cpath_stamp ring slot of this launch (%gridid mod 2^CPATH1_LOG2N, 16 x u64; fields as cpath_stamp.py).
+#ifdef CPATH1_BASE
+template <int FMIN, int FMAX>
+__device__ __forceinline__ void cp1_stamp() {
+  asm volatile(
+      "{\n.reg .pred cp1p;\n.reg .u32 cp1l;\n.reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
+      "mov.u32 cp1l, %%laneid;\nsetp.eq.u32 cp1p, cp1l, 0;\nmov.u64 cp1g, %%gridid;\nmov.u64 cp1t, %%globaltimer;\n"
+      "and.b64 cp1t, cp1t, 1099511627775;\nshr.u64 cp1e, cp1g, %2;\nand.b64 cp1e, cp1e, 16777215;\n"
+      "shl.b64 cp1e, cp1e, 40;\nand.b64 cp1s, cp1g, %3;\nshl.b64 cp1s, cp1s, 7;\nadd.u64 cp1a, %4, cp1s;\n"
+      "or.b64 cp1v, cp1e, cp1t;\n@cp1p red.global.max.u64 [cp1a+%1], cp1v;\n"
+      "sub.u64 cp1v, 1099511627775, cp1t;\nor.b64 cp1v, cp1e, cp1v;\n@cp1p red.global.max.u64 [cp1a+%0], cp1v;\n"
+      "or.b64 cp1v, cp1e, %5;\n@cp1p red.global.max.u64 [cp1a+8], cp1v;\n@cp1p red.global.max.u64 [cp1a], cp1g;\n}\n"
+      ::"n"(8 * FMIN), "n"(8 * FMAX), "n"(CPATH1_LOG2N), "n"((1 << CPATH1_LOG2N) - 1),
+      "l"((unsigned long long)CPATH1_BASE), "n"(CPATH1_CID)
+      : "memory");
+}
+#define CP1(a, b) cp1_stamp<a, b>()
+#define CP1D(a, b, dep) do { asm volatile("" ::"f"((float)(dep))); cp1_stamp<a, b>(); } while (0)
+struct Cp1Exit {
+  __device__ __forceinline__ ~Cp1Exit() { cp1_stamp<10, 11>(); }
+};
+#define CP1_ENTRY() cp1_stamp<8, 9>(); Cp1Exit cp1_exit_
+#else
+#define CP1(a, b) do { } while (0)
+#define CP1D(a, b, dep) do { } while (0)
+#define CP1_ENTRY() do { } while (0)
+#endif
+__device__ __forceinline__ void pdl_wait() { CP1(2, 3); asm volatile("griddepcontrol.wait;" ::: "memory"); CP1(4, 5); }
+__device__ __forceinline__ void pdl_launch() { CP1(6, 7); asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
 // Holds the loads that `dep` reads (one word of each) ahead of griddepcontrol.wait, which ptxas may otherwise sink
 // them below; `never` is a launch constant that is never 0.
@@ -213,6 +241,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   __shared__ u32 s_sc[2][2][32]; // history scores (q / k, history tile) as BF16 B fragments
   __shared__ float s_norm[NW][8];
 
+  CP1_ENTRY();
 #if PROF
   long long st_[8];
   st_[0] = prof_time();
@@ -346,6 +375,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
 
   STAMP(1, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
+  CP1D(12, 13, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
   // ---------------- the wait: the step's activations from here on ----------------
   pdl_wait();
   STAMP(2, 0.f);
@@ -411,6 +441,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   }
   const float km0 = __shfl_sync(FULL, kmul, 4 * t0), km1 = __shfl_sync(FULL, kmul, 4 * t1);
   STAMP(3, km0 + bflo(QN[3].w));
+  CP1D(14, 15, km0 + bflo(QN[3].w));
   // gates of token = lane, cumulative log-decay by an 8-lane scan
   float gl = 0.f, beta = 0.f;
   if (lane < TT) {

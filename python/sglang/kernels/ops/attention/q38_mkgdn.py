@@ -71,6 +71,9 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
+    # CPATH1 probe (default off): profiler-off stamps into cpath_stamp's ring (measurement only)
+    from sglang.srt.model_executor.runner_backend import cpath_stamp
+    defs.update(cpath_stamp.cuda_defs("q38_mkgdn_core.cu", "hk=%d hv=%d vrows=%d fused=%d" % (hk, hv, vrows, int(fused_norm))))
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
