@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -44,6 +47,32 @@ from sglang.srt.utils import get_bool_env_var, host_trace
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _MOE_LOWM_FC2 = get_bool_env_var("SGLANG_Q38_MOE_LOWM_FC2")
+
+# GENT1 probe SGLANG_GENT1_GSTAMP=<dir> (read at capture, TP0 only): a %globaltimer stamp kernel as each graph's first
+# and last node, kept in a per-backend device ring [first, last] x _GS_N + counter; replay() copies the ring to <dir>
+# every _GS_EVERY replays. Measures profiler-off graph entry / inter-graph gaps (Kineto inflates graph entry).
+_GS_N = 512
+_GS_EVERY = 256
+
+
+@triton.jit
+def _gent1_gstamp_kernel(ring, N: tl.constexpr, COL: tl.constexpr, BUMP: tl.constexpr):
+    t = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;",
+        "=l,l",
+        [tl.zeros([1], dtype=tl.int64)],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+    i = tl.load(ring + 2 * N)
+    tl.store(ring + 2 * (i % N) + COL + tl.arange(0, 1), t)
+    if BUMP:
+        tl.store(ring + 2 * N, i + 1)
+
+
+def _gent1_gstamp(ring: torch.Tensor, col: int) -> None:
+    _gent1_gstamp_kernel[(1,)](ring, N=_GS_N, COL=col, BUMP=col == 1, num_warps=1)
 
 
 def _l44_fi():
@@ -131,6 +160,9 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
         self._g3_root: Optional[torch.Tensor] = None
+        self._gs_ring: Optional[torch.Tensor] = None
+        self._gs_pend = None
+        self._gs_n = 0
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -233,10 +265,26 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         rootk = os.environ.get("SGLANG_Q38_G3_ROOTK", "0") == "1"
         if rootk and self._g3_root is None:
             self._g3_root = torch.zeros(1, dtype=torch.int32, device=self._device_module.current_device())
+        gstamp = os.environ.get("SGLANG_GENT1_GSTAMP", "") if get_parallel().tp_rank == 0 else ""
+        if gstamp and self._gs_ring is None:
+            self._gs_dir = gstamp
+            self._gs_tag = f"{type(runner).__name__}-pid{os.getpid()}-{id(self) % 100000}"
+            self._gs_ring = torch.zeros(
+                2 * _GS_N + 1, dtype=torch.int64, device=self._device_module.current_device()
+            )
+            self._gs_host = [
+                torch.empty(2 * _GS_N + 1, dtype=torch.int64, pin_memory=True)
+                for _ in range(2)
+            ]
+            for col in (0, 1):  # JIT both variants outside capture
+                _gent1_gstamp(self._gs_ring, col)
+            os.makedirs(gstamp, exist_ok=True)
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
         ):
+            if gstamp:
+                _gent1_gstamp(self._gs_ring, 0)
             if rootk:
                 self._g3_root.add_(1)
             self._precarve.mint()
@@ -248,6 +296,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
+            if gstamp:
+                _gent1_gstamp(self._gs_ring, 1)
 
         if gdump:
             os.makedirs(gdump, exist_ok=True)
@@ -281,7 +331,24 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._graphs[shape_key].replay()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.GE)
+        if self._gs_ring is not None:
+            self._gs_n += 1
+            if self._gs_n % _GS_EVERY == 0:
+                self._gent1_gs_dump()
         return self._outputs[shape_key]
+
+    def _gent1_gs_dump(self) -> None:
+        # write the copy queued at the previous dump (long finished), then queue a copy of the ring as it is now
+        if self._gs_pend is not None:
+            ev, buf, seq, t = self._gs_pend
+            ev.synchronize()
+            buf.numpy().tofile(os.path.join(self._gs_dir, f"gs-{self._gs_tag}-{seq:05d}-{t:.3f}.bin"))
+        seq = self._gs_n // _GS_EVERY
+        buf = self._gs_host[seq % 2]
+        buf.copy_(self._gs_ring, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self._gs_pend = (ev, buf, seq, time.time())
 
     def cleanup(self) -> None:
         for graph in self._graphs.values():
