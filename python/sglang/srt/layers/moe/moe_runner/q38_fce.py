@@ -31,6 +31,7 @@ _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
 # free of FC1 pieces (boot-only).
 _BAL = os.environ.get("SGLANG_Q38_FCE_BAL", "0") == "1"
 BAL_RESERVE = int(os.environ.get("SGLANG_Q38_FCE_BAL_RESERVE", "0"))
+BAL_ALT = ("alt",) if os.environ.get("SGLANG_Q38_FCE_BAL_ALT", "0") == "1" else ()  # boot-only: SS quarters on 2 warps
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -80,7 +81,7 @@ def disarm():
 
 
 def _opts(ll, bal):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("bal",) if bal else ())
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("bal",) + BAL_ALT if bal else ())
 
 
 def _runner(dev, rows, maxt, ll, bal):

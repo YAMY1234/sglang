@@ -103,9 +103,10 @@ def _gdc_wait_asm(*, loc=None, ip=None):
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu", "bal")  # ll: MOEC7 2a-LL hand-off (poll the front's LL words,
-                              # PDL wait at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu =
-                              # warp-uniform role index without ll; bal: MOEC6 byte-balanced job map at nv 11-14;
+XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu", "bal", "alt")  # ll: MOEC7 2a-LL hand-off (poll the front's LL
+                              # words, PDL wait at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept,
+                              # wu = warp-uniform role index without ll; bal: MOEC6 byte-balanced job map at nv 11-14;
+                              # alt: bal_jobmap(alt=True) (host table only);
                               # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
@@ -122,12 +123,13 @@ def _piece_area(n):
     return 4 * n * QST + 4 * SFA_STAGE
 
 
-def bal_jobmap(G, nv0, nv1, reserve=0):
+def bal_jobmap(G, nv0, nv1, reserve=0, alt=False):
     """JM[cta][nv - nv0] = (w0, w1) for nv in [nv0, nv1]. w0: FC1 pieces 0 / 1 at bits 0 / 16 (v 7 b, 128-row block
     jb 4 b, first quarter q0 2 b, quarters n 2 b; n = 0: none). w1: FC2 units 0 / 1 at bits 0 / 16 (v 7 b, 128-row
     W2 block u 5 b, late 1 b, valid 1 b). k = 40 nv - 4 (G - reserve) blocks split 3 + 1 quarters (T piece + S piece,
     S pieces paired two per CTA), the rest 2 + 2 (E4's 64-row jobs); split blocks are the last experts', and their FC2
-    units go late onto the T / SS CTAs (the last to finish FC1). The top `reserve` CTAs get no FC1 piece."""
+    units go late onto the T / SS CTAs (the last to finish FC1). The top `reserve` CTAs get no FC1 piece. alt: every
+    other split block is S (q0 0) + T (q0 1), so an SS CTA's two quarters sit on epilogue warps 3 and 0 (in parallel)."""
     out = []
     for nv in range(nv0, nv1 + 1):
         Gf = G - reserve
@@ -141,6 +143,9 @@ def bal_jobmap(G, nv0, nv1, reserve=0):
             v, jb = divmod(b, 10)
             if b < B - k:
                 H_ += [(v, jb, 0, 2), (v, jb, 2, 2)]
+            elif alt and (b - (B - k)) & 1:
+                T_.append((v, jb, 1, 3))
+                S_.append((v, jb, 0, 1))
             else:
                 T_.append((v, jb, 0, 3))
                 S_.append((v, jb, 3, 1))
@@ -1067,7 +1072,7 @@ class FceFrontRunner:
         self.tmaps = {}
         self.compiled = None
         k = self.k
-        jm = bal_jobmap(k.G, k.nvb0, k.nvb1, reserve=bal_reserve) if k.bal else [[(0, 0)] * (k.nbw // 2)] * k.G
+        jm = bal_jobmap(k.G, k.nvb0, k.nvb1, reserve=bal_reserve, alt="alt" in k.opts) if k.bal else [[(0, 0)] * (k.nbw // 2)] * k.G
         self.jm = torch.tensor([[w for e in row for w in e] for row in jm], dtype=torch.int32, device=dev).contiguous()
         self.reserve = bal_reserve
 
