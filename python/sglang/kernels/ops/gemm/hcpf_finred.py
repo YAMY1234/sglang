@@ -298,7 +298,7 @@ struct HcpfFinRed {
 // kWorld 8 (TEP8H hybrid, experts [64 r, 64 r + 64) on rank r): 8 warps, warp w rebuilds rank w's partial; warps
 // 0-3 fold the 4 HC branches. kOwnClean (1-GPU rig only): warp 0 alone cleans its sources (peers' stay pre-filled).
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate, uint32_t kWorld, bool kOwnClean>
+          bool kTrigLate, uint32_t kWorld, bool kOwnClean, uint32_t kSleepNs = 0>
 __global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
@@ -356,6 +356,7 @@ __global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid
     vs = fr_ld_volatile(base + (kTopK + w) * kSrcStride);
     bad |= fr_has_marker(vs);
     if (!bad) break;
+    if constexpr (kSleepNs > 0) __nanosleep(kSleepNs);  // rig probe: poll backoff (co-resident beside the FC engine)
     if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
   }
 
@@ -421,7 +422,8 @@ __global__ __launch_bounds__(kWorld * 32) void hcpf_finred_w_kernel(const __grid
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kWorld, bool kOwnClean>
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kWorld, bool kOwnClean,
+          uint32_t kSleepNs = 0>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -464,7 +466,7 @@ struct HcpfFinRedW {
             static_cast<float*>(ss.data_ptr()),
         }};
     LaunchKernel(dim3(num_tokens, 10), kWorld * 32, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kWorld, kOwnClean>, p);
+        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kWorld, kOwnClean, kSleepNs>, p);
   }
 };
 
@@ -555,13 +557,15 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
     return mod
 
 
-def _module_w(npin: int, wait: bool = True, trig_late: bool = False, world: int = WORLD, own_clean: bool = False):
-    key = ("w", npin, wait, trig_late, world, own_clean)
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False, world: int = WORLD, own_clean: bool = False,
+              sleep_ns: int = 0):
+    key = ("w", npin, wait, trig_late, world, own_clean) + ((sleep_ns,) if sleep_ns else ())
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, world, own_clean)
+        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, world, own_clean,
+                             *((sleep_ns,) if sleep_ns else ()))
         mod = load_jit("hcpf_finred_w", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRedW<{args}>::run")])
         _MOD[key] = mod
@@ -598,7 +602,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late, world, own_clean)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, world, own_clean, sleep_ns)
     else:
         assert world == WORLD and not own_clean
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,

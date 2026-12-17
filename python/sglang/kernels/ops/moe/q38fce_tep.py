@@ -255,6 +255,7 @@ class FceTep(itp.IslTep):
         self.w2l = 3 if "w2late" in self.opts else (1 if "w2mid" in self.opts else -1)
         self.spread = "spread" in self.opts
         self.xu = "xu" in self.opts
+        self.ntr = "ntr" in self.opts  # rig probe: no early PDL trigger (dependents launch at completion)
         self.L = _FceLayout(M, nb)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
         self.t1 = _fce_stage_ptx(10, 4096)
@@ -526,7 +527,8 @@ class FceTep(itp.IslTep):
         if cutlass.const_expr(self.ts):
             if cute.arch.lane_idx() == 0:
                 self._ts(tsb, 11)
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.ntr):
+            cute.arch.griddepcontrol_launch_dependents()
         self._exit(ctrl, tag)
         if cutlass.const_expr(self.w2l >= 0):
             if f2 < j2n:
