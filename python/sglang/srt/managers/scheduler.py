@@ -2455,11 +2455,16 @@ class Scheduler(
         now = time.monotonic()
         last = getattr(self, "_probe_pass_t0", 0.0)
         if last and now - last >= _PROBE_PASS_GAP_S:
+            # drain: the scheduler no longer waits for sends to drain; held:
+            # failed requests the transfer queue holds for a chunk in flight.
             logger.warning(
-                "PROBE_SCHED_PASS gap=%.3f drain=%.3f wall=%.3f",
+                "PROBE_SCHED_PASS gap=%.3f drain=0.000 wall=%.3f held=%d",
                 now - last,
-                getattr(self, "disagg_prefill_release_waited", 0.0),
                 time.time(),
+                sum(
+                    getattr(req.disagg_kv_sender, "held_since", None) is not None
+                    for req in getattr(self, "disagg_prefill_transfer_queue", ())
+                ),
             )
         self._probe_pass_t0 = now
         if get_observability().enable_metrics:
