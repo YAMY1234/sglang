@@ -659,6 +659,127 @@ def _s1_k2_kernel(
         )
 
 
+@triton.jit
+def _s1_k2v3_kernel(
+    predict, accept_index, num_correct_drafts, accept_lens, sim_accept_index, candidates, bonus_target,
+    simulated_acc_len,
+    c_accept_index, seq_lens, new_seq_lens, bonus, BS, PREDICT_SIZE, last_steps, track_steps, correct, select, ids,
+    prefix, extend, post_lens, positions, start_locs, mrope, MROPE_STRIDE,
+    req_pool_indices, req_to_token, w_seq_lens_out, w_positions, w_mrope, w_draft_locs, w_window_locs,
+    w_mrope_stride, w_fill,
+    c_req_pool_indices, runner_write_window, track_indices, num_accept_tokens, runner_req_pool_indices,
+    runner_out_cache_loc, runner_track_indices, published_seq_lens,
+    W: tl.constexpr, WB: tl.constexpr, SIMULATE: tl.constexpr, REAL_DRAFT_TOKENS: tl.constexpr,
+    PREDICT_STRIDE: tl.constexpr, INDEX_STRIDE_0: tl.constexpr, INDEX_STRIDE_1: tl.constexpr,
+    ACCEPT_STRIDE: tl.constexpr, SEQ_STRIDE: tl.constexpr, CBLOCK: tl.constexpr, DRAFT_WIDTH: tl.constexpr,
+    TRACK_INTERVAL: tl.constexpr, EXTEND_LAYOUT: tl.constexpr, EXTEND_MROPE: tl.constexpr,
+    WINDOW_ON: tl.constexpr, POOL_LEN: tl.constexpr, STEPS: tl.constexpr, WINDOW: tl.constexpr,
+    WBLOCK: tl.constexpr, WRITE_SEQ_LENS: tl.constexpr, WRITE_POSITIONS: tl.constexpr, WRITE_MROPE: tl.constexpr,
+    WRITE_DRAFT: tl.constexpr, WRITE_WINDOW: tl.constexpr,
+    RUNNER_INPUTS: tl.constexpr = False, RUNNER_TRACK: tl.constexpr = False,
+):
+    # SAMP2 v3 (SGLANG_SAMP1_FUSE=2): the values of _s1_k2_kernel's three bodies for one request, integer only. Every
+    # input is loaded up front; accept_lens / the accept index / new_seq_lens / predict stay in registers instead of
+    # being stored and re-read across barriers, so the only dependent load is the req_to_token window.
+    cols = tl.arange(0, WB)
+    in_row = cols < W
+    pred = tl.load(predict + cols * PREDICT_STRIDE, mask=in_row, other=0).to(tl.int64)
+    acc = tl.load(accept_index + cols, mask=in_row, other=0).to(tl.int64)
+    length0 = tl.load(seq_lens).to(tl.int64)
+    if SIMULATE:
+        slen = tl.load(simulated_acc_len).to(tl.int64)
+        if REAL_DRAFT_TOKENS:
+            drafted = tl.load(candidates + tl.minimum(cols + 1, W - 1), mask=in_row, other=0)
+            bt = tl.load(bonus_target + cols, mask=in_row, other=0)
+    else:
+        num0 = tl.load(num_correct_drafts).to(tl.int64)
+    if RUNNER_INPUTS:
+        req_c = tl.load(c_req_pool_indices).to(tl.int64)
+        wwin = tl.load(runner_write_window + cols, mask=in_row, other=0).to(tl.int64)
+        if RUNNER_TRACK:
+            trk = tl.load(track_indices)
+    if WINDOW_ON:
+        req_w = tl.load(req_pool_indices).to(tl.int64)
+    # chain_accept(finish)
+    if SIMULATE:
+        first = tl.sum(tl.where(cols == 0, acc, 0))
+        sim = tl.where(cols < slen, first + cols, -1)
+        tl.store(sim_accept_index + cols, sim.to(tl.int32), mask=in_row)
+        num = slen - 1
+        if REAL_DRAFT_TOKENS:
+            pred = tl.where(
+                cols < slen - 1,
+                drafted.to(tl.int32).to(tl.int64),
+                tl.where(cols == slen - 1, bt.to(tl.int32).to(tl.int64), pred),
+            )
+        else:
+            pred = tl.full([WB], 100, dtype=tl.int64)
+        tl.store(predict + cols * PREDICT_STRIDE, pred.to(tl.int32), mask=in_row)
+        tl.store(num_correct_drafts, num.to(tl.int32))
+        cacc = sim.to(tl.int32).to(tl.int64)
+    else:
+        num = num0
+        cacc = acc
+    accepted = (num + 1).to(tl.int32).to(tl.int64)
+    tl.store(accept_lens, accepted.to(tl.int32))
+    pred = pred.to(tl.int32).to(tl.int64)  # the int32 predict the commit body reads
+    # prepare_verify_commit_outputs, row 0 and its W token rows
+    idx = tl.sum(tl.where(cols == accepted - 1, cacc, 0))
+    if DRAFT_WIDTH > 0:
+        tl.store(last_steps, idx)
+        tl.store(correct, accepted - 1)
+        tl.store(select, accepted - 1)
+        tl.store(ids + cols, pred, mask=cols < PREDICT_SIZE)
+        if TRACK_INTERVAL > 0:
+            post = length0 + accepted
+            crossing = length0 // TRACK_INTERVAL != post // TRACK_INTERVAL
+            tp = tl.maximum(post // TRACK_INTERVAL * TRACK_INTERVAL - length0 - 1, 0)
+            track = tl.sum(tl.where(cols == tp, cacc, 0))
+            tl.store(track_steps, tl.where(crossing, track, -1))
+    if EXTEND_LAYOUT:
+        tl.store(prefix, tl.maximum(length0, 0))
+        tl.store(extend, tl.full([], DRAFT_WIDTH, tl.int32))
+        tl.store(post_lens, length0 + DRAFT_WIDTH)
+        tl.store(start_locs, tl.zeros([], tl.int64))
+        tokens = cols < W
+        position = tl.maximum(length0, 0).to(tl.int32) + cols.to(tl.int32)
+        tl.store(positions + cols, position.to(tl.int64), tokens)
+        if EXTEND_MROPE:
+            for axis in tl.static_range(3):
+                tl.store(mrope + axis * MROPE_STRIDE + cols, position.to(tl.int64), tokens)
+    new_len = length0 + accepted
+    if RUNNER_INPUTS:
+        tl.store(num_accept_tokens, accepted)
+        tl.store(runner_req_pool_indices, req_c)
+        tl.store(published_seq_lens + req_c, new_len)
+        if RUNNER_TRACK:
+            tl.store(runner_track_indices, trk)
+        tl.store(runner_out_cache_loc + cols, wwin, in_row)
+    idx = tl.where(idx < 0, idx + PREDICT_SIZE, idx)
+    token = tl.sum(tl.where(cols == idx, pred, 0))
+    tl.store(new_seq_lens, new_len)
+    tl.store(bonus, token.to(bonus.dtype.element_ty))
+    # prepare_draft_window, row 0
+    if WINDOW_ON:
+        wl = new_len.to(new_seq_lens.dtype.element_ty).to(tl.int64)  # the stored length the window body reads
+        valid = (req_w >= 0) & (wl > 0) & (wl + WINDOW <= POOL_LEN)
+        wc = tl.arange(0, WBLOCK)
+        in_window = wc < WINDOW
+        locs = tl.load(req_to_token + req_w * POOL_LEN + wl + wc, in_window & valid, other=0).to(tl.int64)
+        if WRITE_WINDOW:
+            tl.store(w_window_locs + wc, locs, in_window)
+        if WRITE_DRAFT:
+            tl.store(w_draft_locs + wc, locs, wc < STEPS)
+        wpos = tl.where(valid, wl, 0)
+        if WRITE_SEQ_LENS:
+            tl.store(w_seq_lens_out, tl.where(valid, wl, w_fill))
+        if WRITE_POSITIONS:
+            tl.store(w_positions, wpos)
+        if WRITE_MROPE:
+            for axis in tl.static_range(3):
+                tl.store(w_mrope + axis * w_mrope_stride, wpos)
+
+
 _S1_RUNNER_ARGS = (
     "req_pool_indices", "runner_write_window", "track_indices", "num_accept_tokens", "runner_req_pool_indices",
     "runner_out_cache_loc", "runner_track_indices", "published_seq_lens",
@@ -672,7 +793,7 @@ def s1_k2_outputs(pending):
     return accept_lens, (torch.empty_like(acc) if pending["simulated_acc_len"] is not None else acc)
 
 
-def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
+def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch, v3=None):
     """SAMP1 K2: pending = eagle_sample's deferred chain_accept(finish) (one request), writing accept_lens /
     out_index (s1_k2_outputs); commit_launch / window_launch = the (args, kwargs) prepare_verify_commit_outputs /
     prepare_draft_window would launch with."""
@@ -680,6 +801,8 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
     acc = p["accept_index"]
     sim = p["simulated_acc_len"]
     sim_index = out_index if sim is not None else acc
+    if v3 is None:
+        v3 = os.environ.get("SGLANG_SAMP1_FUSE", "0") == "2"
     ca, ck = commit_launch
     (c_pred, c_idx, c_lens, seq_lens, new_seq_lens, bonus, bs, psize, pstride, is0, is1, astride, sstride) = ca
     assert c_pred is p["predict"] and c_idx is out_index and c_lens is accept_lens and bs == 1
@@ -689,7 +812,9 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
         wa, wk = w
         (w_req, w_r2t, w_seq, w_out, w_pos, w_mrope, w_draft, w_win, w_mstride, w_fill) = wa
         assert w_seq is new_seq_lens
-    _s1_k2_kernel[(1,)](
+    # v3 addresses one contiguous request row; anything else keeps the v2 body
+    v3 = v3 and psize == acc.shape[1] and is0 == acc.shape[1] and is1 == 1 and acc.stride(1) == 1
+    (_s1_k2v3_kernel if v3 else _s1_k2_kernel)[(1,)](
         p["predict"], acc, p["num_correct_drafts"], accept_lens, sim_index, p["candidates"],
         p["bonus_target"] if p["bonus_target"] is not None else dummy, sim if sim is not None else dummy,
         out_index, seq_lens, new_seq_lens, bonus, bs, psize, ck["last_steps"],
@@ -717,7 +842,7 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch):
            if w is not None else dict(POOL_LEN=1, STEPS=1, WINDOW=1, WBLOCK=1, WRITE_SEQ_LENS=False,
                                       WRITE_POSITIONS=False, WRITE_MROPE=False, WRITE_DRAFT=False,
                                       WRITE_WINDOW=False)),
-        num_warps=4,
+        num_warps=1 if v3 else 4,
     )
 
 
@@ -790,7 +915,7 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
 
 
 def samp1_on():
-    return os.environ.get("SGLANG_SAMP1_FUSE", "0") == "1"
+    return os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")  # 2: K2 v3 body
 
 
 SAMP1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"

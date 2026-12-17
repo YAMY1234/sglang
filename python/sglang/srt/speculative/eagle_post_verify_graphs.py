@@ -358,7 +358,7 @@ class EaglePostVerifyGraphs:
             if slot.num_requests == 1
             and slot.tokens_per_request
             and self._extend_layout
-            and os.environ.get("SGLANG_SAMP1_FUSE", "0") == "1"
+            and os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")
             else None
         )
         predict, accept_lens, accept_index = _sample(slot, pending)
