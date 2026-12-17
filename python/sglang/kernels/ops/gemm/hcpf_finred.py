@@ -293,7 +293,7 @@ struct HcpfFinRed {
 // branch, ~2.5 sources instead of 10), the 4 partials meet in smem, every warp sums them in rank order (reduce_vec),
 // then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate>
+          bool kTrigLate, uint32_t kDlyClk>
 __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
@@ -397,6 +397,11 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
 
   if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // the FC engine's buffers may alias ours until it completes
   if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();
+  if constexpr (kDlyClk > 0) {  // MOEC15 #6 delay probe: SM-clock spin before the stores (timing only)
+    const long long t0 = clock64();
+    while (clock64() - t0 < static_cast<long long>(kDlyClk)) {
+    }
+  }
   if (w == 0) red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
   comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
   ywv.store(p.hc.yw + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
@@ -409,7 +414,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate>
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kDlyClk>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -450,7 +455,7 @@ struct HcpfFinRedW {
             static_cast<float*>(ss.data_ptr()),
         }};
     LaunchKernel(dim3(num_tokens, 10), 128, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate>, p);
+        .enable_pdl(kUsePDL)(hcpf_finred_w_kernel<H, 10, kNpin, kUsePDL, 8, kWait, kTrigLate, kDlyClk>, p);
   }
 };
 
@@ -541,13 +546,13 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
     return mod
 
 
-def _module_w(npin: int, wait: bool = True, trig_late: bool = False):
-    key = ("w", npin, wait, trig_late)
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False, dly_clk: int = 0):
+    key = ("w", npin, wait, trig_late, dly_clk)
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late)
+        args = make_cpp_args(npin, is_arch_support_pdl(), wait, trig_late, dly_clk)
         mod = load_jit("hcpf_finred_w", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRedW<{args}>::run")])
         _MOD[key] = mod
@@ -573,7 +578,7 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w"):
+           impl="w", dly_clk=0):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
     False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
@@ -582,7 +587,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        mod = _module_w(part.shape[1] // HC, wait, trig_late)
+        mod = _module_w(part.shape[1] // HC, wait, trig_late, dly_clk)
     else:
         mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
                       trig_late)

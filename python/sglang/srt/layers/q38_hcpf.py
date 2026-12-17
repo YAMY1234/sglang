@@ -25,6 +25,8 @@ import os
 import torch
 
 from sglang.kernels.ops.gemm import hcpf_kern as K
+# MOEC15 #6 probe (q38_ab key, timing only): SM-clock spin in hcpf_finred_w before its stores
+_FINRED_DLY = int(os.environ.get("SGLANG_Q38_FINRED_DLY", "0") or 0)
 from sglang.kernels.ops.gemm import hcpf_splitk as FK
 
 LO, HI = (int(v) for v in os.environ.get("SGLANG_Q38_HC_PFOLD_ROWS", "1:8").split(":"))
@@ -270,7 +272,11 @@ def finalize_f(fin, weights, gate):
 
     (_, rows, R, part, nxt), _arm = _arm, None
     ring, slot, tids = fin
-    y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data)
+    y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data,
+                                dly_clk=_FINRED_DLY)
+    if _FINRED_DLY:
+        from sglang.kernels.ops.q38_engaged import log_captured
+        log_captured("SGLANG_Q38_FINRED_DLY", (rows, _FINRED_DLY), "clk=%d rows=%d", _FINRED_DLY, rows)
     _out = (y, comb, yw, ss, nxt)
     _say("ffn-f", rows)
     return y
