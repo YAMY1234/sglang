@@ -789,7 +789,7 @@ class FceFrontRunner:
     """Buffers and the compiled FceFront for one device, M rows and front table capacity. Outputs: g2 [maxt * 8, 2560]
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
-    def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
+    def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS, bal_reserve=0):
         assert all(o in OPTS + XOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
         self.k = FceFront(props.multi_processor_count, M, maxt, ts=ts, opts=opts)
