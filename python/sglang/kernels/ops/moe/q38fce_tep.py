@@ -287,6 +287,7 @@ class FceTep(itp.IslTep):
         self.w2l = 3 if "w2late" in self.opts else (1 if "w2mid" in self.opts else -1)
         self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
         self.spread = "spread" in self.opts
+        self.D = 0   # MOEC14 shd (q38fce_front): CTAs 0 .. D - 1 run the shared gate_up only, routed jobs on D .. G - 1
         self.xu = "xu" in self.opts
         # MOEC12 rig opts (bitwise by construction): pg = the FC1->FC2 line poll starts once this CTA's own first FC1
         # accumulator is ready (its lines are among the 20 jobs its FC2 needs); sfh = scale-factor copies off the MMA
@@ -627,7 +628,7 @@ class FceTep(itp.IslTep):
     def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """Warp 7: this CTA's first FC1 job and first FC2 unit at once (w2mid / w2late: the FC2 unit after FC1 stage
         1 / 3 lands), L2 prefetch of the rest, trigger + exit count, then the overflow jobs / units as slots free up."""
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         j1n = nv * J1E
         j2n = nv * J2E
         f2 = self._f2(bidx)
@@ -639,14 +640,14 @@ class FceTep(itp.IslTep):
         if cutlass.const_expr(self.w2l < 0):
             if f2 < j2n:
                 self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
-        j = bidx + self.G
+        j = bidx + self.Gr
         while j < j1n:
             self._issue_fc1(j, tmap13, w13_sf, base, Int32(1))
-            j += self.G
-        j = f2 + self.G
+            j += self.Gr
+        j = f2 + self.Gr
         while j < j2n:
             self._issue_fc2(j, tmap2, w2_sf, base, Int32(1))
-            j += self.G
+            j += self.Gr
         if cutlass.const_expr(self.ts):
             if cute.arch.lane_idx() == 0:
                 self._ts(tsb, 11)
@@ -659,29 +660,42 @@ class FceTep(itp.IslTep):
                     self._wait(self._fb(base, BF1 + self.w2l), 0)
                 self._issue_fc2(f2, tmap2, w2_sf, base, Int32(0))
         i = Int32(1)
-        j = bidx + self.G
+        j = bidx + self.Gr
         while j < j1n:
             self._wait(self._fb(base, BAC1 + i - 1), 0)
             self._issue_fc1(j, tmap13, w13_sf, base, Int32(0))
             i += 1
-            j += self.G
+            j += self.Gr
         i = Int32(1)
-        j = f2 + self.G
+        j = f2 + self.Gr
         while j < j2n:
             self._wait(self._fb(base, BAC2 + i - 1), 0)
             self._issue_fc2(j, tmap2, w2_sf, base, Int32(0))
             i += 1
-            j += self.G
+            j += self.Gr
 
     def _f2(self, bidx):
-        """First FC2 unit of this CTA (spread: G - 1 - bidx)."""
-        return (self.G - 1 - bidx) if self.spread else bidx
+        """First FC2 unit of this CTA (spread: Gr - 1 - bidx; bidx is the routed index)."""
+        return (self.Gr - 1 - bidx) if self.spread else bidx
+
+    @property
+    def Gr(self):
+        """Routed CTAs (MOEC14 shd: CTAs 0 .. D - 1 hold no routed job; D = 0 otherwise)."""
+        return self.G - self.D
+
+    def _rb(self):
+        """This CTA's routed index: block index - D, or (CTAs below D) a sentinel past every job."""
+        bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.D > 0):
+            bidx = bidx - Int32(self.D)
+            bidx = bidx + ((bidx >> 31) & Int32(1 << 20))
+        return bidx
 
     @cute.jit
     def _e_stage_x(self, xq, xsf, base, nv):
         """Warp 5: all M rows of x (NVFP4 + scales, written by this launch's quant) -> the FC1 B operand (xu: every
         load issued before the first smem store)."""
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         lane = cute.arch.lane_idx()
         if bidx < nv * J1E:
             if cutlass.const_expr(self.xu):
@@ -709,7 +723,7 @@ class FceTep(itp.IslTep):
     @cute.jit
     def _e_poll(self, lines, base, nv, tag):
         """Warps 5-6: per FC2 unit, poll the LL lines of its expert into the B operand slot (i % 2)."""
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         lane = cute.arch.lane_idx()
         pl = (cute.arch.thread_idx()[0] // 32 - STG_WARP) * 32 + lane
         j2n = nv * J2E
@@ -775,12 +789,12 @@ class FceTep(itp.IslTep):
                 if lane == 0:
                     cute.arch.mbarrier_arrive(self._fb(base, BB2 + slot))
             i += 1
-            j += self.G
+            j += self.Gr
 
     @cute.jit
     def _e_mma(self, base, nv, tsb):
         """Warp 4: FC1 jobs (4 stages of 10 UMMAs, commit on the last), then FC2 units (10 UMMAs, commit)."""
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         taddr = self._misc(base)[d3._M_TMEM]
         L = self.L
         idesc = Int32(instr_desc_nvf4(8))
@@ -845,7 +859,7 @@ class FceTep(itp.IslTep):
                            base + L.sfb1 + q * 1280, cb,
                            text=self.t1m if self.sfh else (self.t1a if (self.sfb or self.sbx) else self.t1))
             i += 1
-            j += self.G
+            j += self.Gr
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
@@ -888,14 +902,14 @@ class FceTep(itp.IslTep):
                        base + L.sfa2, b2s, b2s + B2_BYTES, base + L.bar + (BAC2 + i) * 8,
                        text=self.t2b if self.s2a else self.t2)
             i += 1
-            j += self.G
+            j += self.Gr
 
     @cute.jit
     def _e_epi(self, a1, a2, norm, lines, g2, base, nv, tag, tsb):
         """Warps 0-3: every FC1 job of this CTA (warps 2h, 2h+1) -> LL lines; then every FC2 unit -> g2 rows."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         warp = tidx // 32
         lane = cute.arch.lane_idx()
         tl = self._misc(base)[d3._M_TMEM] + ((warp * 32) << 16)
@@ -924,7 +938,7 @@ class FceTep(itp.IslTep):
                     if lane == 0:
                         self._ts(tsb, 7)
             i += 1
-            j += self.G
+            j += self.Gr
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
@@ -938,7 +952,7 @@ class FceTep(itp.IslTep):
                     self._ts(tsb, 8)
             self._fc2_g2(tl + ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
             i += 1
-            j += self.G
+            j += self.Gr
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 12)
