@@ -26,6 +26,8 @@ from sglang.kernels.ops.trtllm_cute.utils import make_ptr
 KPT = 4
 _PASSES = ((19, 12), (8, 11), (0, 8))
 _HIST = 1 << 12
+#: QSA9 LG: rows of at least this many keys (~112k context at ratio 4) cut their local candidates on 13-bit bins.
+LG_N0 = 28000
 MAX_ROWS = 12
 MIN_WIDTH = 4096 + KPT
 MAX_WIDTH = (8192 + 128) * 32 // 4
@@ -674,6 +676,34 @@ class _SbiKernel(_Tk1Kernel):
         #: BX block: 4 header words (b_s, cnt_s, 0, 0), then CPS (key, id) pairs; 16-byte multiple.
         self.bxw = 4 + 2 * self.cps
         assert (self.bxw * 4) % 16 == 0
+        #: opt & 4096 (QSA9 LG): rows of >= LG_N0 keys build the step-2 local histogram on 13-bit bins (12-bit below),
+        #: so a dense 12-bit bin at the cut no longer leaves U short of keys; b_s and the completeness compare are in
+        #: 13-bit units. Needs BX (opt & 2).
+        self.lgate = bool(self.opt & 4096)
+        assert not self.lgate or (self.opt & 2 and not self.opt & 4)
+        self.bsh = 18 if self.lgate else 19
+        #: QSA13 opt & 32768: cluster 16 (launch()).
+        #: QSA13 opt & 65536 (G8P): 8-key units dealt round robin (unit u = groups 2u, 2u + 1 to CTA u % C), the two
+        #: groups of a unit on adjacent lanes, so each 32 B sector a warp loads is used whole by one CTA (the 4-key deal
+        #: leaves half of every sector to the neighbouring CTA, so the cluster reads each row from L2 twice).
+        self.pair = bool(self.opt & 65536)
+        if self.pair:
+            units = -(-(-(-width // KPT)) // 2)
+            self.groups = max(self.groups, -(-(-(-units // cluster)) // (self.threads // 2)))
+
+    def _gidx(self, j, tidx, rank):
+        if self.pair:
+            return ((j * (self.threads // 2) + (tidx >> 1)) * self.C + rank) * 2 + (tidx & 1)
+        return (j * self.threads + tidx) * self.C + rank
+
+    @cute.jit
+    def _hist(self, hist, keys, shift: cutlass.Constexpr):
+        G: cutlass.Constexpr = self.groups
+        for j in cutlass.range_constexpr(G):
+            for c in cutlass.range_constexpr(KPT):
+                kv = keys[c, j]
+                if kv >= 0:
+                    cute.arch.atomic_add(hist.iterator + (kv >> shift), cutlass.Int32(1), scope="cta")
 
     def smem_bytes(self) -> int:
         words = (3 * _HIST + 2048 + 2 * 256 + self.nb + 2 * self.C * self.cps + 32 + 64 + self.threads
@@ -682,6 +712,8 @@ class _SbiKernel(_Tk1Kernel):
             words += self.bxw * (self.C + 1) + 2
         if self.opt & 4:
             words += 64
+        if self.lgate:
+            words += _HIST
         return words * 4 + 24 * 128
 
     @cute.jit
@@ -798,7 +830,7 @@ class _SbiKernel(_Tk1Kernel):
         def buf(n):
             return smem.allocate_tensor(cutlass.Int32, cute.make_layout((n,), stride=(1,)), byte_alignment=128)
 
-        hist = buf(_HIST)
+        hist = buf(2 * _HIST if self.lgate else _HIST)
         uh1 = buf(_HIST)
         merged0 = buf(_HIST)
         merged1 = buf(1 << _PASSES[1][1])
@@ -842,6 +874,8 @@ class _SbiKernel(_Tk1Kernel):
                 hist[tidx + b * nt] = cutlass.Int32(0)
                 uh1[tidx + b * nt] = cutlass.Int32(0)
                 merged0[tidx + b * nt] = cutlass.Int32(0)
+                if const_expr(self.lgate):
+                    hist[_HIST + tidx + b * nt] = cutlass.Int32(0)
         for b in cutlass.range_constexpr(-(-(1 << _PASSES[1][1]) // nt)):
             if tidx + b * nt < (1 << _PASSES[1][1]):
                 merged1[tidx + b * nt] = cutlass.Int32(0)
@@ -882,7 +916,7 @@ class _SbiKernel(_Tk1Kernel):
         keys = cute.make_rmem_tensor(cute.make_layout((KPT, G), stride=(1, KPT)), cutlass.Int32)
         keys.fill(-1)
         for j in cutlass.range_constexpr(G):
-            gi = (j * nt + tidx) * C + rank
+            gi = self._gidx(j, tidx, rank)
             if gi < n4:
                 cute.copy(ld_keys, gK[row, (None, gi)], keys[None, j])
             for c in cutlass.range_constexpr(KPT):
@@ -914,27 +948,49 @@ class _SbiKernel(_Tk1Kernel):
         CPS: cutlass.Constexpr = self.cps
         NB: cutlass.Constexpr = self.nb
         WPT: cutlass.Constexpr = self.wpt
-        # 2. Local 12-bit histogram; b_s above the bin of this CTA's (CPS + 1)-th key (0: it has <= CPS keys).
-        for j in cutlass.range_constexpr(G):
-            for c in cutlass.range_constexpr(KPT):
-                kv = keys[c, j]
-                if kv >= 0:
-                    cute.arch.atomic_add(hist.iterator + (kv >> 19), cutlass.Int32(1), scope="cta")
-        cute.arch.sync_threads()
-        if const_expr(self.opt & 4):
-            self._narrow_w12(hist, cw, tidx, lane, stc, 19)
+        # 2. Local 12-bit histogram (LG: 13-bit for rows of >= LG_N0 keys); b_s above the bin of this CTA's
+        # (CPS + 1)-th key (0: it has <= CPS keys).
+        wide = cutlass.Int32(0)
+        if const_expr(self.lgate):
+            wide = cutlass.Int32(cutlass.select_(n >= LG_N0, 1, 0))
+        if wide == 1:
+            self._hist(hist, keys, 18)
+            cute.arch.sync_threads()
+            self._narrow(hist, tidx, warp, lane, wsum, stc, 18, 13)
         else:
-            self._narrow(hist, tidx, warp, lane, wsum, stc, 19, 12)
+            self._hist(hist, keys, 19)
+            cute.arch.sync_threads()
+            if const_expr(self.opt & 4):
+                self._narrow_w12(hist, cw, tidx, lane, stc, 19)
+            else:
+                self._narrow(hist, tidx, warp, lane, wsum, stc, 19, 12)
         ng = cutlass.Int32(0)
-        if n4 > rank:
-            ng = (n4 - rank + (C - 1)) // C
-        cnt_s = ng * KPT
-        if ng > 0:
-            if (n4 - 1) % C == rank:
-                cnt_s = cnt_s - (n4 * KPT - n)
+        cnt_s = cutlass.Int32(0)
+        if const_expr(self.pair):
+            nU = (n4 + 1) // 2
+            if nU > rank:
+                ng = 2 * ((nU - rank + (C - 1)) // C)
+                if (n4 % 2 == 1) & ((nU - 1) % C == rank):
+                    ng = ng - 1
+            cnt_s = ng * KPT
+            if ng > 0:
+                if ((n4 - 1) // 2) % C == rank:
+                    cnt_s = cnt_s - (n4 * KPT - n)
+        else:
+            if n4 > rank:
+                ng = (n4 - rank + (C - 1)) // C
+            cnt_s = ng * KPT
+            if ng > 0:
+                if (n4 - 1) % C == rank:
+                    cnt_s = cnt_s - (n4 * KPT - n)
         b_s = cutlass.Int32(0)
         if stc[3] >= 0:
-            b_s = (stc[0] >> 19) + 1
+            if wide == 1:
+                b_s = (stc[0] >> 18) + 1
+            else:
+                b_s = (stc[0] >> 19) + 1
+                if const_expr(self.lgate):
+                    b_s = b_s << 1
             cnt_s = CPS + 1 - stc[2]
         if const_expr(self.stop == 2):
             if tidx == 0:
@@ -947,7 +1003,7 @@ class _SbiKernel(_Tk1Kernel):
                 for c in cutlass.range_constexpr(KPT):
                     kv = keys[c, j]
                     if kv >= 0:
-                        if (kv >> 19) >= b_s:
+                        if (kv >> self.bsh) >= b_s:
                             own = own + 1
             incl = own
             for d in (1, 2, 4, 8, 16):
@@ -963,11 +1019,11 @@ class _SbiKernel(_Tk1Kernel):
                 # every CTA waits only for its own C blocks (no cluster barrier on the path).
                 if own > 0:
                     for j in cutlass.range_constexpr(G):
-                        gi = (j * nt + tidx) * C + rank
+                        gi = self._gidx(j, tidx, rank)
                         for c in cutlass.range_constexpr(KPT):
                             kv = keys[c, j]
                             if kv >= 0:
-                                if (kv >> 19) >= b_s:
+                                if (kv >> self.bsh) >= b_s:
                                     sbx[4 + 2 * slot] = kv
                                     sbx[5 + 2 * slot] = gi * KPT + c
                                     slot = slot + 1
@@ -992,11 +1048,11 @@ class _SbiKernel(_Tk1Kernel):
                     for r in cutlass.range_constexpr(C):
                         pb[r] = _dsmem(cv.iterator, r)
                     for j in cutlass.range_constexpr(G):
-                        gi = (j * nt + tidx) * C + rank
+                        gi = self._gidx(j, tidx, rank)
                         for c in cutlass.range_constexpr(KPT):
                             kv = keys[c, j]
                             if kv >= 0:
-                                if (kv >> 19) >= b_s:
+                                if (kv >> self.bsh) >= b_s:
                                     o = (rank * CPS + slot) * 8
                                     for r in cutlass.range_constexpr(C):
                                         _tk1_st_cluster_v2(pb[r] + o, kv, gi * KPT + c)
@@ -1069,8 +1125,14 @@ class _SbiKernel(_Tk1Kernel):
         m1 = stu[1]
         complete = cutlass.Int32(0)
         if usz >= kk:
-            if (p1 >> 19) >= maxb:
+            if ((p1 >> self.bsh) | ((1 << (19 - self.bsh)) - 1)) >= maxb:
                 complete = cutlass.Int32(1)
+        if const_expr(self.lgate):
+            # U's whole threshold bin taken: every key of the row in that 12-bit bin must be in U.
+            if complete == 1:
+                if stu[4] != 0:
+                    if (p1 >> self.bsh) < maxb:
+                        complete = cutlass.Int32(0)
         vt = p1
         idt = cutlass.Int32(-1)
         if const_expr(self.stop == 4):
@@ -1092,6 +1154,9 @@ class _SbiKernel(_Tk1Kernel):
                     p2 = stu[0]
                     m2 = stu[1]
                     vt = p2
+                    if const_expr(self.lgate):
+                        if (p2 >> self.bsh) < maxb:
+                            complete = cutlass.Int32(0)
                     if stu[4] == 0:
                         if v >= 0:
                             if (v & m2) == p2:
@@ -1323,7 +1388,7 @@ def launch(scores, row_ends, topk_indices, cluster=0, threads=0, cap_per=128, st
     if rows == 0:
         return topk_indices
     k = topk_indices.shape[1]
-    C = int(cluster) or cluster_for(rows)
+    C = int(cluster) or (16 if int(opt) & 32768 else cluster_for(rows))
     keys = scores.view(torch.int32)
     key = (algo, width, scores.stride(0), k, C, int(threads), int(cap_per), int(stop), int(opt))
     fn = _COMPILED.get(key)
