@@ -381,13 +381,15 @@ class K1:
                 off = Int64(kq0 + 64 * s + 16 * c)
                 wa.append(ldg_nc16(w0 + off))
                 wa.append(ldg_nc16(w1 + off))
+            rb = r0 // 128
+            # scales issued with the weights: loaded inside the K loop they cost one round trip per K block
+            wsc = [ldg_ncf(pS + (Int64(e) * 200 + Int64(rb * 20 + 5 * q + kbl)) * 4) for kbl in range(5)]
             if cutlass.const_expr(not self.v2):
                 if tid < 160:
                     xquant(pX, t, tid, aq, sa, self.fast)
             cute.arch.sync_threads()
             acc0 = Float32(0.0)
             acc2 = Float32(0.0)
-            rb = r0 // 128
             for kbl in cutlass.range_constexpr(5):
                 kb = 5 * q + kbl
                 cc = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -399,7 +401,7 @@ class K1:
                     A1 = wa[2 * s + 1]
                     cc = mma_e4m3(A0[0], A1[0], A0[1], A1[1], b[0], b[1], cc[0], cc[1], cc[2], cc[3])
                     cc = mma_e4m3(A0[2], A1[2], A0[3], A1[3], b[2], b[3], cc[0], cc[1], cc[2], cc[3])
-                sc = sa[kb] * ldg_ncf(pS + (Int64(e) * 200 + Int64(rb * 20 + kb)) * 4)
+                sc = sa[kb] * wsc[kbl]
                 acc0 = fma_rn(cc[0], sc, acc0)
                 acc2 = fma_rn(cc[2], sc, acc2)
             if c == 0:
@@ -457,17 +459,19 @@ class K1:
 
 
 class K2:
-    def __init__(self, tokens, deferred, v2=False, fast=1):
+    def __init__(self, tokens, deferred, v2=False, fast=1, zg=1):
         self.T = tokens
         self.deferred = deferred
         self.v2 = v2  # route from the logits and L2-prefetch the FC2 rows before griddepcontrol.wait (v1: after it)
         self.fast = fast
+        self.zg = zg  # deferred only: CTA group z takes local slots 4z..4z+3 (1: one CTA loops over all of them)
 
     @cute.jit
     def __call__(self, pL: Int64, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64,
                  pOut: Int64, loff: Int32, stream: cuda.CUstream):
         self.kernel(pL, pEid, pWt, pIq, pIs, pW, pS, pOut, loff).launch(
-            grid=[self.T * (H // K2_ROWS), 1, 1], block=[256, 1, 1], smem=K2_SMEM, stream=stream, use_pdl=True)
+            grid=[self.T * (H // K2_ROWS) * self.zg, 1, 1], block=[256, 1, 1], smem=K2_SMEM, stream=stream,
+            use_pdl=True)
 
     @cute.kernel
     def kernel(self, pL: Int64, pEid: Int64, pWt: Int64, pIq: Int64, pIs: Int64, pW: Int64, pS: Int64,
@@ -477,7 +481,8 @@ class K2:
         warp = tid // 32
         lane = tid % 32
         cb = bid % (H // K2_ROWS)
-        t = bid // (H // K2_ROWS)
+        t = (bid // (H // K2_ROWS)) % self.T
+        z = bid // (H // K2_ROWS * self.T)
         smem = cutlass.utils.SmemAllocator()
         sE = smem.allocate_tensor(Int32, cute.make_layout(16), 16)
         sW = smem.allocate_tensor(Float32, cute.make_layout(16), 16)
@@ -521,7 +526,7 @@ class K2:
         n = Int32(0)
         for kk in cutlass.range_constexpr(TOPK):
             e = sE[kk]
-            mine = (e >= 0) & ((n % 4) == sw)
+            mine = (e >= 0) & ((n % 4) == sw) & ((n // 4) % self.zg == z)
             n = n + sel(e >= 0, Int32(1), Int32(0))
             if mine:
                 w0 = pW + (Int64(e) * H + Int64(r0)) * I
@@ -534,6 +539,8 @@ class K2:
                     wa.append(ldg_nc16(w0 + off))
                     wa.append(ldg_nc16(w1 + off))
                     bq.append(ldg_cg16(pIq + Int64(slot * I) + off))
+                isc = [ldg_cgf(pIs + Int64((slot * 5 + kb) * 4)) for kb in range(5)]
+                wsc = [ldg_ncf(pS + (Int64(e) * 100 + Int64(rb * 5 + kb)) * 4) for kb in range(5)]
                 acc0 = Float32(0.0)
                 acc2 = Float32(0.0)
                 for kb in cutlass.range_constexpr(5):
@@ -545,8 +552,7 @@ class K2:
                         A1 = wa[2 * s + 1]
                         cc = mma_e4m3(A0[0], A1[0], A0[1], A1[1], b[0], b[1], cc[0], cc[1], cc[2], cc[3])
                         cc = mma_e4m3(A0[2], A1[2], A0[3], A1[3], b[2], b[3], cc[0], cc[1], cc[2], cc[3])
-                    sc = ldg_cgf(pIs + Int64((slot * 5 + kb) * 4)) * ldg_ncf(
-                        pS + (Int64(e) * 100 + Int64(rb * 5 + kb)) * 4)
+                    sc = isc[kb] * wsc[kb]
                     acc0 = fma_rn(cc[0], sc, acc0)
                     acc2 = fma_rn(cc[2], sc, acc2)
                 if c == 0:
@@ -587,7 +593,7 @@ class DraftP1Moe:
         self.fn = {}
 
     def ready(self, tokens, deferred, ver=1):
-        return ("k1", tokens, ver) in self.fn and ("k2", tokens, bool(deferred), ver == 2) in self.fn
+        return ("k1", tokens, ver) in self.fn and ("k2", tokens, bool(deferred), ver) in self.fn
 
     def _compiled(self, key, make):
         if key not in self.fn:
@@ -599,9 +605,10 @@ class DraftP1Moe:
 
     def kernels(self, T_, deferred, ver):
         """ver 1: as built; 2: x quant beside the top-10, K2 routes and prefetches before its wait; 3: ver 1 with K1
-        launched without PDL and triggering K2 at its end."""
-        k1 = self._compiled(("k1", T_, ver), lambda: (K1(T_, self.fast, ver == 2, ver == 3), 12, 1))
-        k2 = self._compiled(("k2", T_, deferred, ver == 2), lambda: (K2(T_, deferred, ver == 2, self.fast), 8, 1))
+        launched without PDL and triggering K2 at its end; 4: ver 3 with deferred K2 in 3 slot groups."""
+        k1 = self._compiled(("k1", T_, ver), lambda: (K1(T_, self.fast, ver == 2, ver >= 3), 12, 1))
+        zg = 3 if ver == 4 and deferred else 1
+        k2 = self._compiled(("k2", T_, deferred, ver), lambda: (K2(T_, deferred, ver == 2, self.fast, zg), 8, 1))
         return k1, k2
 
     def __call__(self, logits, x, w13, s13, w2, s2, local_offset, out=None, deferred=False, ver=1):
@@ -610,7 +617,7 @@ class DraftP1Moe:
         assert 1 <= T_ <= MAX_T and logits.dtype == torch.bfloat16 and x.dtype == torch.bfloat16
         assert logits.is_contiguous() and x.is_contiguous() and tuple(logits.shape) == (T_, E)
         if not torch.cuda.is_current_stream_capturing():  # every version, so a q38_ab arm can switch at capture
-            for v in (1, 2, 3):
+            for v in (1, 2, 3, 4):
                 self.kernels(T_, deferred, v)
         k1, k2 = self.kernels(T_, deferred, ver)
         st = cuda.CUstream(torch.cuda.current_stream(self.dev).cuda_stream)
@@ -638,9 +645,9 @@ def runner(device, fast=1):
 
 
 def q38_preflight():
-    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4-6, finalized and deferred, ver 1-3)."""
+    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4-6, finalized and deferred, ver 1-4)."""
     r = runner(torch.cuda.current_device())
     for t in (1, 4, 5, 6):
         for d in (False, True):
-            for v in (1, 2, 3):
+            for v in (1, 2, 3, 4):
                 r.kernels(t, d, v)
