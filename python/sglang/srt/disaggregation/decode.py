@@ -544,6 +544,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     _defer_publish: bool = False
     # dp_decode_placement.DecodeRebind when the landing re-bind is on.
     rebind = None
+    # dp_decode_placement.DecodeLanding when the controller binds at landing.
+    landing = None
 
     def __init__(
         self,
@@ -1343,6 +1345,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.rebind is not None and req.disagg_rebound_from is not None:
             # Its prefill completed while another rank held it.
             kv_receiver.landed = True
+        elif self.landing is not None and req.disagg_bootstrap is not None:
+            if not is_rebootstrap:
+                # The DP controller bootstrapped the room (bind at landing).
+                endpoint, age_s, landed = req.disagg_bootstrap
+                kv_receiver.bootstrapped_by = (endpoint, age_s)
+                kv_receiver.landed = landed
+            req.disagg_bootstrap = None
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1568,6 +1577,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
+        if self.landing is not None:
+            self.landing.publish(decode_req.kv_receiver, prefill_dp_rank)
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
@@ -1577,6 +1588,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # source ready. Keep the existing leader election and error path.
             if decode_req.is_rebootstrap:
                 self._submit_prefill_recompute(decode_req)
+
+    def relay_prefill_message(self, frames: List[bytes]) -> None:
+        """Bind at landing: a prefill message the DP controller relayed for a room
+        it bootstrapped, fed to this rank's KV manager input as if sent here."""
+        na = NetworkAddress(self.kv_manager.local_ip, self.kv_manager.rank_port)
+        self.kv_manager._send_multipart_locked(
+            na.to_tcp(), list(frames), is_ipv6=na.is_ipv6
+        )
 
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.

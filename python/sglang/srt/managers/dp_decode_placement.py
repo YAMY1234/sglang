@@ -15,12 +15,24 @@ Re-bind at landing (``SGLANG_DP_DECODE_REBIND=1`` on top, prefill_complete alloc
 when its prefill completes, not when it arrives, so a rank that receives WaitingForInput while the last MLP-sync gather
 shows a rank that would carry less with the request drops its receiver without an ABORT and hands the request to the
 controller, which places it by those gathered loads; the new rank sends no BOOTSTRAP and sends the TransferInfo.
+
+Bind at landing (``SGLANG_DP_DECODE_BIND_AT_LANDING=1`` on top, prefill_complete, decode PP1 and attention TP1): the
+controller is each decode request's bootstrap endpoint. It sends the BOOTSTRAP for the room itself and holds the
+request until the prefill reports it complete, then places it once by ``step_pick`` on the ranks' landed loads and
+dispatches it marked landed: the rank sends no BOOTSTRAP and allocates and sends the TransferInfo at once, so the KV
+goes straight to that rank and no rank holds a request before its KV lands. Any other prefill message for a held room
+(a failure, an eager-recompute control), its waiting timeout or a client abort dispatches it at once as bootstrapped
+(the rank acts as if it had sent the BOOTSTRAP) with the message relayed behind it; later messages for a dispatched
+room are relayed to its rank. A prefill's stage endpoints come from the first rank that resolves them; until then its
+requests are placed at arrival.
 """
 
 import logging
 import os
 import time
 from collections import deque
+
+from sglang.srt.disaggregation.base.conn import KVPoll
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +42,8 @@ MARGIN_ENV = "SGLANG_DP_DECODE_INFLIGHT_MARGIN_S"
 # Re-bind at landing: a decode rank hands a request whose KV is about to land to the DP controller when another rank
 # carries less work (prefill_complete only: the KV has no rank until the decode allocates it).
 REBIND_ENV = "SGLANG_DP_DECODE_REBIND"
+# Bind at landing: the controller is the decode request's bootstrap endpoint and places it when its prefill completes.
+BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
@@ -46,6 +60,15 @@ def placement_enabled() -> bool:
 
 def rebind_enabled() -> bool:
     return os.environ.get(REBIND_ENV, "0") == "1"
+
+
+def bind_at_landing_enabled() -> bool:
+    return os.environ.get(BIND_AT_LANDING_ENV, "0") == "1"
+
+
+def rank_input_enabled() -> bool:
+    """Whether decode ranks push to the controller's port_base + 2 input (re-binds, prefill endpoints)."""
+    return rebind_enabled() or bind_at_landing_enabled()
 
 
 def gathered_loads(num_reqs, context_tokens, req_cost_tokens):
@@ -103,6 +126,43 @@ def connect_rebind_send(tokenizer_ipc_name: str):
     return lambda recv_req: sock_send(socket, recv_req)
 
 
+class DecodeLanding:
+    """A decode rank's side of bind at landing: it tells the controller each prefill's stage endpoints once, from the
+    first receiver it bootstraps itself to that prefill (the requests the controller placed at arrival)."""
+
+    def __init__(self, send):
+        # Sends a DecodeBootstrapEndpointsReq to the controller; None on ranks that do not talk to it.
+        self.send = send
+        self.published = set()
+
+    def publish(self, receiver, prefill_dp_rank) -> None:
+        key = (receiver.bootstrap_addr, prefill_dp_rank)
+        if self.send is None or key in self.published or receiver.bootstrapped_by is not None or receiver.landed:
+            return
+        infos = getattr(receiver, "bootstrap_infos", None)
+        info = getattr(receiver, "prefill_info", None)
+        if not infos or info is None or receiver.conclude_state is not None:
+            return
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.io_struct import DecodeBootstrapEndpointsReq
+
+        self.published.add(key)
+        self.send(DecodeBootstrapEndpointsReq(
+            bootstrap_addr=receiver.bootstrap_addr,
+            prefill_dp_rank=prefill_dp_rank,
+            endpoints=[(i["rank_ip"], int(i["rank_port"])) for i in infos],
+            fan_in=receiver.required_dst_info_num,
+            dp_size=info.dp_size,
+            follow_bootstrap_room=info.follow_bootstrap_room
+            and not envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get(),
+        ))
+
+
+def decode_landing_from_env(send=None):
+    """The decode rank's side of bind at landing, or None when off."""
+    return DecodeLanding(send) if bind_at_landing_enabled() else None
+
+
 def decode_rebind_from_env(dp_rank, allocation_policy, pp_size, send=None):
     """The decode rank's re-bind, or None when off."""
     if not rebind_enabled():
@@ -133,6 +193,22 @@ def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_co
             cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r]
         )
         key = (not fits, tokens[r] + req_cost_tokens * reqs[r], reqs[r], r)
+        if best_key is None or key < best_key:
+            best, best_key = r, key
+    return best
+
+
+def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
+    """The candidate that leaves the lockstep step cheapest once it holds the request: ``req_cost_tokens *
+    max(requests) + max(context tokens)`` over every rank, since the step pays the padded batch at the busiest
+    request count and attention at the busiest context separately. Ties to the least own load, then the lower rank;
+    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere. A cap of 0 is unknown."""
+    max_reqs, max_tokens = max(reqs), max(tokens)
+    best, best_key = -1, None
+    for r in candidates:
+        n, c = reqs[r] + 1, tokens[r] + new_tokens
+        fits = (cap_tokens[r] <= 0 or c <= cap_tokens[r]) and (cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r])
+        key = (not fits, req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), req_cost_tokens * n + c, r)
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
@@ -198,6 +274,14 @@ class DecodePlacementBudget:
         self.record(rank, new_tokens)
         return rank
 
+    def place_at_landing(self, candidates, new_tokens) -> int:
+        """A request whose prefill just completed: ``step_pick`` on the snapshot loads plus the in-flight ledger
+        (under bind at landing every request a rank holds has landed)."""
+        rank = step_pick(candidates, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens,
+                         self.req_cost_tokens)
+        self.record(rank, new_tokens)
+        return rank
+
     def place_rebound(self, candidates, loads, origin, new_tokens) -> int:
         """A request handed back by ``origin`` as its KV is about to land: the rank with the least gathered load
         (``loads``, from the origin's last MLP-sync gather) plus the re-binds sent to it within ``rebind_horizon_s``,
@@ -239,3 +323,139 @@ def decode_placement_from_env(num_dp_ranks, load_balance_method, disaggregation_
     logger.info("decode placement over %d DP ranks: req_cost_tokens=%s margin_s=%s", num_dp_ranks,
                 budget.req_cost_tokens, budget.margin_s)
     return budget
+
+
+def landing_placement_from_env(allocation_policy, pp_size, attn_tp_size, transfer_backend):
+    """Whether the controller binds decode requests at landing; raises on a server it cannot serve."""
+    if not bind_at_landing_enabled():
+        return False
+    if (allocation_policy != "prefill_complete" or pp_size != 1 or attn_tp_size != 1 or not placement_enabled()
+            or rebind_enabled() or transfer_backend != "mooncake"):
+        # One endpoint per room: decode attention TP1 and PP1 (one receiver per request); only prefill_complete
+        # leaves the KV without a rank until it lands; the eager-recompute endpoint rewrite is Mooncake's.
+        raise ValueError(f"{BIND_AT_LANDING_ENV}=1 needs prefill_complete, decode PP1 and attention TP1, Mooncake, "
+                         f"{ENABLE_ENV}=1 and {REBIND_ENV} off (got {allocation_policy}, pp {pp_size}, attention TP "
+                         f"{attn_tp_size}, {transfer_backend})")
+    return True
+
+
+def _is_plain_ready(frames, status_tag) -> bool:
+    """A prefill status message (common/conn.py ``_encode_kv_status_message``) that only says WaitingForInput."""
+    body = frames[1:] if status_tag is not None and frames[0] == status_tag else frames
+    if len(body) < 3 or not body[0].isdigit() or not body[1].isdigit():
+        return False
+    return int(body[1]) == KVPoll.WaitingForInput and all(not f for f in body[3:])
+
+
+def _room_of(frames) -> int:
+    """The room of a message a prefill sends a bootstrap endpoint: status messages lead with it, tagged ones (ABORT,
+    ABORT_ACK, a backend's status tag) carry it next."""
+    return int(frames[0] if frames[0].isdigit() else frames[1])
+
+
+class LandingBinder:
+    """The controller's side of bind at landing: rooms it holds as their bootstrap endpoint and rooms it dispatched.
+    Pure bookkeeping; the controller does the I/O. Every call is O(1) amortized."""
+
+    def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time):
+        # (host, port) of the controller's input for prefill messages; the BOOTSTRAP names it.
+        self.endpoint = endpoint
+        self.waiting_timeout_s = waiting_timeout_s
+        self.status_tag = status_tag
+        self.clock = clock
+        self.prefills = {}  # bootstrap_addr -> (dp_size, follow_bootstrap_room)
+        self.targets = {}  # (bootstrap_addr, prefill_dp_rank) -> ([(ip, port), ...], fan_in)
+        self.held = {}  # room -> (request, time of its BOOTSTRAP)
+        self.held_rid = {}  # rid -> room
+        self.order = deque()  # (time, room) in BOOTSTRAP order, for the waiting timeout
+        self.owner = {}  # room -> rank it was dispatched to, while the prefill may still message the room
+        self.owned = deque()  # (time, room) in dispatch order
+
+    def learn(self, msg) -> None:
+        """A decode rank resolved a prefill's stage endpoints (DecodeBootstrapEndpointsReq)."""
+        self.prefills[msg.bootstrap_addr] = (msg.dp_size, msg.follow_bootstrap_room)
+        self.targets[(msg.bootstrap_addr, msg.prefill_dp_rank)] = (
+            [(ip, int(port)) for ip, port in msg.endpoints], msg.fan_in)
+
+    def hold(self, req):
+        """Hold ``req`` until its prefill completes: returns (BOOTSTRAP targets, fan_in) to send, or None when the
+        controller cannot be its endpoint yet (no rank resolved its prefill), so it is placed at arrival."""
+        if req.bootstrap_room is None or req.bootstrap_host is None or req.bootstrap_room in self.held:
+            return None
+        addr = f"{req.bootstrap_host}:{req.bootstrap_port}"
+        prefill = self.prefills.get(addr)
+        if prefill is None:
+            return None
+        dp_size, follow = prefill
+        prefill_dp_rank = req.disagg_prefill_dp_rank
+        if prefill_dp_rank is None:
+            if dp_size == 1:
+                prefill_dp_rank = 0
+            elif follow:
+                prefill_dp_rank = req.bootstrap_room % dp_size
+        target = self.targets.get((addr, prefill_dp_rank))
+        if target is None:
+            return None
+        req.disagg_prefill_dp_rank = prefill_dp_rank
+        now = self.clock()
+        self.held[req.bootstrap_room] = (req, now)
+        if req.rid is not None:
+            self.held_rid[req.rid] = req.bootstrap_room
+        self.order.append((now, req.bootstrap_room))
+        return target
+
+    def _release(self, room, landed):
+        req, t0 = self.held.pop(room)
+        self.held_rid.pop(req.rid, None)
+        req.disagg_bootstrap_by = f"{self.endpoint[0]}:{self.endpoint[1]}"
+        req.disagg_bootstrap_age_s = max(0.0, self.clock() - t0)
+        req.disagg_landed = landed
+        return req
+
+    def on_message(self, frames):
+        """A prefill message to the controller's endpoint: ("land", req), ("bootstrapped", req) or ("relay", rank),
+        or None to drop it (a held room's readiness from a later PP stage, an unknown room)."""
+        try:
+            room = _room_of(frames)
+        except (IndexError, ValueError):
+            logger.warning("bind at landing: dropping a malformed prefill message (%d frames)", len(frames))
+            return None
+        ready = _is_plain_ready(frames, self.status_tag)
+        if room in self.held:
+            return ("land", self._release(room, True)) if ready else ("bootstrapped", self._release(room, False))
+        owner = self.owner.get(room)
+        if owner is None or ready:
+            # Each PP stage reports readiness; the first one placed the room.
+            return None
+        return "relay", owner[0]
+
+    def take(self, abort):
+        """Held requests an AbortReq names, released as bootstrapped so their rank aborts them natively."""
+        if abort.abort_all:
+            rooms = list(self.held)
+        else:
+            rooms = [room for rid, room in self.held_rid.items() if abort.matches(rid)]
+        return [self._release(room, False) for room in rooms]
+
+    def expired(self):
+        """Held requests whose prefill has not completed within the waiting timeout, released as bootstrapped
+        (their rank's own timeout then fires)."""
+        horizon, out = self.clock() - self.waiting_timeout_s, []
+        while self.order and self.order[0][0] <= horizon:
+            t0, room = self.order.popleft()
+            held = self.held.get(room)
+            if held is not None and held[1] == t0:
+                out.append(self._release(room, False))
+        return out
+
+    def bound(self, room, rank) -> None:
+        """``room`` was dispatched to ``rank``: relay its prefill's messages there for two waiting timeouts (the
+        rank's own prefill and transfer timeouts end the room before that)."""
+        now = self.clock()
+        self.owner[room] = (rank, now)
+        self.owned.append((now, room))
+        horizon = now - 2 * self.waiting_timeout_s
+        while self.owned and self.owned[0][0] <= horizon:
+            t, old = self.owned.popleft()
+            if self.owner.get(old, (None, None))[1] == t:
+                del self.owner[old]

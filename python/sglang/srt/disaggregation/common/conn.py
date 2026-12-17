@@ -3157,6 +3157,9 @@ class CommonKVReceiver(BaseKVReceiver):
     _lifecycle_lock = nullcontext()
     # Set before init on a decode DP re-bind (dp_decode_placement).
     landed: bool = False
+    # Bind at landing (dp_decode_placement): (host:port, seconds ago) of the DP
+    # controller that sent this room's BOOTSTRAP; it relays the room's messages.
+    bootstrapped_by: Optional[Tuple[str, float]] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3264,6 +3267,10 @@ class CommonKVReceiver(BaseKVReceiver):
             # rank heard WaitingForInput): no BOOTSTRAP, send the TransferInfo.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
+        if self.bootstrapped_by is not None:
+            # The DP controller sent the BOOTSTRAP; the prefill wait runs from then.
+            self._prefill_wait_start = time.time() - self.bootstrapped_by[1]
+            return
         self._prefill_wait_start = time.time()
         try:
             for info in self.bootstrap_infos:
@@ -3325,6 +3332,10 @@ class CommonKVReceiver(BaseKVReceiver):
             return
         record["begun"] = True
         record["receiver"] = self
+        if self.bootstrapped_by is not None:
+            # The prefill knows the room by the endpoint that bootstrapped it.
+            host, port = self.bootstrapped_by[0].rsplit(":", 1)
+            record["endpoint"] = (host, int(port))
         record["prefill_dp_rank"] = self.prefill_dp_rank
         record["required_ranks"] = self.required_prefill_response_num
         # Only this failed instance changes polling. No healthy receiver pays

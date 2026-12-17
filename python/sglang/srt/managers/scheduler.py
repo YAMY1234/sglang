@@ -149,8 +149,9 @@ from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.dp_decode_placement import (
     connect_rebind_send,
+    decode_landing_from_env,
     decode_rebind_from_env,
-    rebind_enabled,
+    rank_input_enabled,
 )
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -170,6 +171,7 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ControlAckOutput,
+    DecodeRoomRelayReq,
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
@@ -948,7 +950,7 @@ class Scheduler(
         # Decode DP re-bind: the io rank hands landing requests to the DP
         # controller (connected for any role, as a role switch keeps the sockets).
         self.rebind_send = None
-        if is_rank_zero and rebind_enabled():
+        if is_rank_zero and rank_input_enabled():
             self.rebind_send = connect_rebind_send(port_args.tokenizer_ipc_name)
 
         if not is_rank_zero:
@@ -1850,6 +1852,9 @@ class Scheduler(
                 send=self.rebind_send,
             )
             self.disagg_rebind = self.disagg_decode_prealloc_queue.rebind is not None
+            self.disagg_decode_prealloc_queue.landing = decode_landing_from_env(
+                send=self.rebind_send
+            )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             # *2 for the headroom.
@@ -2109,6 +2114,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (DecodeRoomRelayReq, self.handle_decode_room_relay),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -3658,6 +3664,12 @@ class Scheduler(
             if self.disagg_rebind:
                 req.rebind_source = recv_req
                 req.disagg_rebound_from = recv_req.disagg_rebound_from
+            if recv_req.disagg_bootstrap_by is not None:
+                req.disagg_bootstrap = (
+                    recv_req.disagg_bootstrap_by,
+                    recv_req.disagg_bootstrap_age_s,
+                    recv_req.disagg_landed,
+                )
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -7069,6 +7081,11 @@ class Scheduler(
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
+
+    def handle_decode_room_relay(self, relay: DecodeRoomRelayReq) -> None:
+        # Bind at landing: the DP controller relays prefill messages for a room
+        # it bootstrapped behind the request (dp_decode_placement).
+        self.disagg_decode_prealloc_queue.relay_prefill_message(relay.frames)
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by

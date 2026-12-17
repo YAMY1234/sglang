@@ -710,6 +710,9 @@ class Req(ReqDllmMixin):
         # over as its KV was about to land, and the input a hand-over resends.
         self.disagg_rebound_from: Optional[int] = None
         self.rebind_source = None
+        # Decode bind at landing (dp_decode_placement): (the DP controller endpoint
+        # that bootstrapped its room, seconds since, whether its prefill completed).
+        self.disagg_bootstrap: Optional[Tuple[str, float, bool]] = None
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 
