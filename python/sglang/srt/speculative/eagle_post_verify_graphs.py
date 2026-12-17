@@ -247,6 +247,8 @@ class EaglePostVerifyGraphs:
             os.environ.get("SGLANG_SAMP1_FUSE", "0"),
             # TSEL3 FS: the select kernel inside the graph body
             os.environ.get("SGLANG_TSEL3_FS", "0"),
+            # TSEL4 K1 slim: the K1 form inside the graph body
+            os.environ.get("SGLANG_TSEL4_K1SLIM", ""),
         )
 
     def _make_slot(
