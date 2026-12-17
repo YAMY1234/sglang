@@ -1632,6 +1632,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             ret_draft_probs = None
         ret_hidden_states = draft_logits_output.hidden_states
+        if _DRAFTX1_DUMP:
+            _draftx1_dump(batch, batch_result, draft_logits_output, ret_topk_index)
 
         # Construct the return values
         next_draft_input = batch_result.next_draft_input
@@ -1653,6 +1655,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.seed_dsa_topk_from_draft_extend and dsa_seed_topk_indices is None
         )
 
+
+_DRAFTX1_DUMP = os.environ.get("SGLANG_DRAFTX1_DUMP", "")
+_DRAFTX1_KEYS: dict = {}  # rid -> prompt key (input length + hash of the first 64 prompt ids)
+
+
+def _draftx1_dump(batch, batch_result, out, top1):
+    """DRAFTX1 gate probe (SGLANG_DRAFTX1_DUMP=<dir>; measurement only, one host sync per round): per request the draft
+    extend's first draft token, its position and this rank's top-2 draft logits, one jsonl per rank (with the q38_ab arm),
+    so arms can be compared at matching (prompt, position) and each disagreement priced by its logit margin."""
+    import json
+    import sys
+
+    logits = out.next_token_logits
+    t2 = torch.topk(logits.float(), 2, dim=-1) if logits is not None and logits.dim() == 2 else None
+    pos = batch_result.new_seq_lens if batch_result.new_seq_lens is not None else batch.seq_lens
+    ab_mod = sys.modules.get("sglang.srt.model_executor.runner_backend.q38_ab")
+    ab = getattr(ab_mod, "_cur", None) if getattr(ab_mod, "ACTIVE", False) else None
+    rank = get_parallel().tp_rank
+    toks, poss = top1.view(-1).tolist(), pos.view(-1).tolist()
+    vals = t2.values.tolist() if t2 is not None else None
+    idxs = t2.indices.tolist() if t2 is not None else None
+    with open(os.path.join(_DRAFTX1_DUMP, "dx1-r%d.jsonl" % rank), "a") as f:
+        for j, req in enumerate(batch.reqs):
+            key = _DRAFTX1_KEYS.get(req.rid)
+            if key is None:
+                ids = list(req.origin_input_ids)
+                key = _DRAFTX1_KEYS[req.rid] = "%d:%x" % (len(ids), hash(tuple(ids[:64])) & 0xFFFFFFFFFFFF)
+            f.write(json.dumps({"k": key, "rid": req.rid, "ab": ab, "pos": poss[j], "tok": toks[j],
+                                "v": vals[j] if vals else None, "i": idxs[j] if idxs else None,
+                                "V": logits.shape[-1] if logits is not None else None, "t": time.time()}) + "\n")
 
 class EAGLEWorkerV2(BaseSpecWorker):
     # Initialized with the post-verify graphs; class defaults let unit-test
