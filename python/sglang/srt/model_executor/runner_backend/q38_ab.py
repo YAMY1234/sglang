@@ -214,6 +214,8 @@ KEYS = {
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
     "SGLANG_TAIL1_TOP20": [],
+    # SAMP1: race select pushes keys, K1 (poll + final + accept), K2 (finish + commit + window); read per call
+    "SGLANG_SAMP1_FUSE": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
     "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
         "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",
