@@ -12,9 +12,15 @@ the routed sum to BF16 before the gated shared add in both forms.
 The stock op's runner, kwargs and tactic come from its own AutoTuner.choose_one call: every eager call first runs the
 stock routed experts once and records them (warmup and capture-warmup calls are eager), so the tuner key, PDL gate and
 tactic are the stock call's. Captured calls whose state is missing take the stock path (MTPENG1_MOE_FALLBACK line).
+
+SGLANG_MTPENG1_MOE=2 (form ii): the same body runs unfinalized through a FlashInfer fused-MoE module rebuilt from the
+image's own sources with only the two DeepSeek FP8 DA-body do_finalize guards removed (SGLANG_MTPENG2_FI_SO, built by
+mtpeng2/bench/fi_build.py). FC2's permuted rows (the prepared gemm2_output), the front's e2p and weights then go to the
+unchanged top-k 10 D6 finalize, as on the target's NVFP4 front path.
 """
 from __future__ import annotations
 
+import copy
 import os
 import types
 
@@ -30,8 +36,31 @@ _RUN: dict = {}  # (id(experts), rows) -> (runner, runner kwargs, tactic) of the
 DEBUG = [None]  # check scripts set a dict: run() then keeps its last front outputs there
 
 
+def mode() -> int:
+    """0 off, 1 finalized DA body + top-k 1 finalize, 2 unfinalized DA body (patched module) + top-k 10 finalize."""
+    v = os.environ.get("SGLANG_MTPENG1_MOE", "0")
+    return int(v) if v in ("1", "2") else 0
+
+
 def on() -> bool:
-    return os.environ.get("SGLANG_MTPENG1_MOE", "0") == "1"
+    return mode() > 0
+
+
+def _fi_op():
+    """The rebuilt FlashInfer fused-MoE module (SGLANG_MTPENG2_FI_SO), loaded once outside capture; None if unset."""
+    if "fi_op" not in _STATE:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        path = os.environ.get("SGLANG_MTPENG2_FI_SO", "")
+        op = None
+        if path:
+            import tvm_ffi
+            from flashinfer.jit.cubin_loader import setup_cubin_loader
+
+            op = tvm_ffi.load_module(path)
+            setup_cubin_loader(path)
+        _STATE["fi_op"] = op
+    return _STATE["fi_op"]
 
 
 def wants(hidden: torch.Tensor, mlp) -> bool:
@@ -139,9 +168,12 @@ def run(hidden: torch.Tensor, mlp):
 
     rows = hidden.shape[0]
     ex = mlp.experts
+    m = mode()
     cap = torch.cuda.is_current_stream_capturing()
     if not cap:
         stock = _record_stock(hidden, mlp)
+        if m == 2:
+            _fi_op()
     rec = _RUN.get((id(ex), rows))
     if rec is None:
         _fallback("no_stock_record", rows)
@@ -173,15 +205,31 @@ def run(hidden: torch.Tensor, mlp):
     flat = MoeRunnerInputs(output=out, routing_logits=logits, topk_ids=tids, expert_weights=tw, hidden_states=xq,
                            hidden_states_scale=xsf, gemm1_lora_delta=None, per_token_scale=None).to_list()
     mdl = list(md.tensors())
-    kwf = dict(kw, do_finalize=True)  # FlashInfer 0.7.2: DeepSeek FP8 DA bodies run finalized only
+    if m == 2:
+        op = _STATE.get("fi_op")
+        if op is None:
+            _fallback("no_fi_so", rows)
+            return mlp._forward_router_experts(hidden, defer_finalize=True)
+        key = ("r2", id(runner))
+        if key not in _STATE:  # the stock runner (tuner state, kwargs) bound to the rebuilt module
+            r2 = copy.copy(runner)
+            r2.moe_op = op
+            _STATE[key] = r2
+        runner = _STATE[key]
+    kwf = dict(kw, do_finalize=m == 1)  # stock FlashInfer 0.7.2: DeepSeek FP8 DA bodies run finalized only
     ws = runner.forward(flat, tactic=tac, do_preparation=True, da_routing_metadata=mdl, **kwf)
     r = runner.forward(flat, tactic=tac, da_routing_metadata=mdl, da_body_workspace=ws, **kwf)
-    if len(r):  # finalized DA bodies write `output` and return []
-        raise RuntimeError("MTPENG2 D2a: the DA body returned %d tensors with do_finalize=True" % len(r))
+    if len(r):  # DA bodies write `output` (finalized) or the prepared gemm2_output, and return []
+        raise RuntimeError("MTPENG2 D2a: the DA body returned %d tensors" % len(r))
+    e2p = md.expanded_idx_to_permuted_idx
     if DEBUG[0] is not None:
-        DEBUG[0].update(logits=logits, xq=xq, xsf=xsf, tids=tids, tw=tw, e2p=md.expanded_idx_to_permuted_idx, tac=tac)
+        DEBUG[0].update(logits=logits, xq=xq, xsf=xsf, tids=tids, tw=tw, e2p=e2p, tac=tac, ws=ws)
     if _q38e._ON[0]:
-        _q38e.site("MTPENG1_MOE", "r%d" % rows, ctx="tile=%d tactic=%s rank_off=%d" % (tile, tac, ex.moe_ep_rank * NL))
+        _q38e.site("MTPENG1_MOE", "f%d_r%d" % (m, rows),
+                   ctx="tile=%d tactic=%s rank_off=%d" % (tile, tac, ex.moe_ep_rank * NL))
+    if m == 2:  # FC2's permuted rows (DeepSeekFP8DABodyBuffers FFI[4]) into the unchanged top-k 10 finalize
+        g2 = ws[4] if isinstance(ws[4], torch.Tensor) else torch.from_dlpack(ws[4])
+        return types.SimpleNamespace(gemm2_out=g2, expanded_idx_to_permuted_idx=e2p, expert_weights=tw)
     return types.SimpleNamespace(gemm2_out=out, expanded_idx_to_permuted_idx=one[0], expert_weights=one[1])
 
 
