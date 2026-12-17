@@ -33,11 +33,12 @@ from sglang.srt.layers.attention.qsa.fold_score import (
     BN, D, DESC_HI, IDESC, RATIO, RD, I32, I64, _epilogue, _x, add, ballot, bar_or, bf4, bsum8, clz, fence_proxy_async,
     gtime, ld32, ld64, ldf, ldsv4, ldv2, ldv4, lds32, mbar_init, mbar_wait, mul, norm_apply, pk, rbf, rope_e4, sel,
     shidx, smid, st32, st64, sts32, stv2, t_alloc, t_commit, t_dealloc, t_fence_after, t_fence_before, t_relinquish,
-    t_st16z, t_wait_st, bar)
+    t_mma, t_st16z, t_wait_st, bar)
 
 C_DEFAULT = 56
 NT_DEFAULT = 512
-PV_DEFAULT = 3  # bit 0: patch scan over the NF newest keys after the wait; bit 1: cos / sin consumed after the wait
+PV_DEFAULT = 3  # bit 0: patch scan over the NF newest keys after the wait; bit 1: cos / sin consumed after the wait;
+# bit 2 (TSA, needs bit 0): warps 8-15 copy the landed keys into tensor memory before the MMA (served TS MMA)
 NF = 4  # keys fresh .. fresh + 3 (fresh = L[0] - 2; a 4-row group's lengths differ by <= 1, so glen - fresh <= 3)
 KEYS_MAX = 65536  # 262144-token context at compress ratio 4; longer page tables fall back to fold_score
 SMAX_CAP = 13  # 13 x 16 KB key subtiles + 4 KB fit in 227 KB
@@ -49,11 +50,18 @@ def smax_for(ctas: int) -> int:
     return -(-((KEYS_MAX + BN - 1) // BN) // int(ctas))
 
 
-def _ncol(smax: int) -> int:
+def _ncol(smax: int, pv: int = 0) -> int:
+    if pv & 4:
+        return 512  # D of every subtile, then the keys (A) of the first ta(smax) subtiles
     n = 32
     while n < smax * DSTR:
         n *= 2
     return n
+
+
+def ta_for(smax: int) -> int:
+    """Subtiles whose keys fit in tensor memory beside every subtile's D (PV bit 2); the rest read shared memory."""
+    return min(smax, (512 - DSTR * smax) // 32)
 
 
 def cpa16(sa, ga, nbytes):
@@ -66,6 +74,21 @@ def cpa_wait_all():
 
 def stsv4(sa, v):
     _x("st.shared.v4.b32 [$0], {$1, $2, $3, $4};", "r,r,r,r,r", [I32(sa)] + [I32(x) for x in v])
+
+
+def t_st16v(taddr, regs):
+    ops = ", ".join(f"${i + 1}" for i in range(16))
+    _x("tcgen05.st.sync.aligned.32x32b.x16.b32 [$0], {" + ops + "};", "r" + ",r" * 16,
+       [I32(taddr)] + [I32(r) for r in regs])
+
+
+def cpa_mbar_arrive(mbar):
+    """The mbarrier gets this thread's arrival once all of its earlier cp.async have landed (count = threads)."""
+    _x("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];", "r", [I32(mbar)])
+
+
+def mbar_init_n(mbar, n):
+    _x(f"mbarrier.init.shared::cta.b64 [$0], {int(n)}; fence.mbarrier_init.release.cluster;", "r", [I32(mbar)])
 
 
 def t_mma_ss(dt, adesc, bdesc):
@@ -104,12 +127,15 @@ def _fg_kernel(
 ):
     tidx, _, _ = cute.arch.thread_idx()
     PS = (PV & 1) != 0  # patch scan over the <= NF newest keys only, decided after the wait
+    TSA = (PV & 4) != 0  # warps 8-15 copy the keys into tensor memory once they land (no PDL wait); served TS MMA
+    TA = min(SMAX, (512 - DSTR * SMAX) // 32) if TSA else 0
+    AOFF = DSTR * SMAX  # first tensor-memory column of the keys (TSA)
     DF = (PV & 2) != 0  # cos / sin rounding and the k cos / sin loads after the wait (no pre-wait stall on them)
     g, cta, _ = cute.arch.block_idx()
     NG = NT // 128  # warpgroups: subtile j's epilogue belongs to warpgroup j % NG
     CPT = 1024 // NT  # 16 B chunks of a subtile per thread
     RSTEP = NT // 8  # key rows between a thread's chunks of one subtile
-    tsa = tsp + (I64(g) * C + I64(cta)) * 64
+    tsa = tsp + (I64(g) * C + I64(cta)) * 128
     if cutlass.const_expr(TS):
         if tidx == 0:
             st64(tsa, gtime(), tidx >= 0)
@@ -123,12 +149,13 @@ def _fg_kernel(
     sA = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((SMAX * SUB,)), byte_alignment=1024)
     sB = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2048,)), byte_alignment=1024)
     sC = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((512,)), byte_alignment=128)
-    sW = smem.allocate_tensor(cutlass.Int64, cute.make_layout((4,)), byte_alignment=16)
+    sW = smem.allocate_tensor(cutlass.Int64, cute.make_layout((4,)), byte_alignment=16)  # TMEM base, MMA, keys
     bA = I32(sA.iterator.toint())
     bB = I32(sB.iterator.toint())
     bC = I32(sC.iterator.toint())
     bW = I32(sW.iterator.toint())  # [0]: TMEM base, [8]: mbarrier
     bM = bW + 8
+    bK = bW + 16  # keys landed (TSA)
     base = g * 4
     is_c = warp < 4  # compress warps after the wait
     is_q = (warp >= 4) & (warp < 8)  # q_prep warps after the wait
@@ -192,16 +219,18 @@ def _fg_kernel(
                     src = kc + I64(sel(kv, pids[CPT * j + i], I32(0))) * 2048 + I64(col % 16) * 128 + I64(qc * 16)
                     cpa16(bA + j * SUB + i * RSTEP * 128 + swz, src, sel(kv, I32(16), I32(0)))
         pjA, dA, pjB, dB = I32(-1), I32(0), I32(-1), I32(0)
-        fpid, fown, fdst, fcol = [], [], [], []
+        fpid, fown, fdst, fcol, fmine, fsub = [], [], [], [], [], []
         if cutlass.const_expr(PS):
             # only keys at or past fresh can sit in a live write slot: this thread's chunk of key fresh + f, if any
             for f in cutlass.range_constexpr(NF):
                 col = fresh + f
                 sf = col // BN
                 rw = col % BN
-                own = score_on & (col >= 0) & (col < glen) & ((sf % C) == cta) & ((rw % RSTEP) == mk)
+                own = score_on & (col >= 0) & (col < glen) & ((sf % C) == cta)  # CTA-uniform
                 fpid.append(ld32(pt + (I64(base + 3) * I64(pt_sr) + I64(col // 16)) * 4, own))
                 fown.append(own)
+                fmine.append((rw % RSTEP) == mk)  # this thread holds the key's 16 B chunk qc
+                fsub.append(sf // C)
                 fcol.append(col)
                 fdst.append(bA + (sf // C) * SUB + (rw // RSTEP) * (RSTEP * 128) + swz)
         else:
@@ -228,6 +257,8 @@ def _fg_kernel(
         if score_on:
             if tidx == 0:
                 mbar_init(bM)
+                if cutlass.const_expr(TSA):
+                    mbar_init_n(bK, NT)
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 56, gtime(), tidx >= 0)
@@ -247,6 +278,23 @@ def _fg_kernel(
                 if jj < cnt:
                     t_st16z(taddr + loff + jj * DSTR)
             t_wait_st()
+            if cutlass.const_expr(TSA):
+                cpa_mbar_arrive(bK)
+                if warp >= 8:  # key warps: shared -> tensor memory as soon as every chunk has landed
+                    mbar_wait(bK, I32(0))
+                    km = (warp % 4) * 32 + lane  # key row = tensor-memory lane
+                    kg = (warp - 8) // 4  # bytes [64 kg, 64 kg + 64) of the row = columns [16 kg, 16 kg + 16)
+                    for j in cutlass.range_constexpr(TA):
+                        if j < cnt:
+                            kv16 = []
+                            for c4 in cutlass.range_constexpr(4):
+                                q4 = kg * 4 + c4
+                                kv16 += ldsv4(bA + j * SUB + (km // 8) * 1024 + (km % 8) * 128 + ((q4 ^ (km % 8)) * 16))
+                            t_st16v(taddr + loff + AOFF + 32 * j + 16 * kg, kv16)
+                    t_wait_st()
+                    if cutlass.const_expr(TS):
+                        if tidx == 256:
+                            st64(tsa + 72, gtime(), tidx >= 0)
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 8, gtime(), tidx >= 0)
@@ -329,19 +377,22 @@ def _fg_kernel(
             fence_proxy_async()
             t_fence_before()
             if cutlass.const_expr(PS):
+                pmask = I32(0)  # CTA-uniform: subtiles holding a patched key
                 for f2 in cutlass.range_constexpr(NF):  # names unique to this branch (DSL joins by name)
                     phf = I64(fpid[f2]) * 16 + I64(fcol[f2] % 16)
                     pjf = I32(-1)
                     for q2 in cutlass.range_constexpr(4):
                         hitf = fown[f2] & (wl[q2] != 0) & (phf == I64(wl[q2])) & (pjf < 0)
                         pjf = sel(hitf, I32(q2), pjf)
-                    tbf = (pjf >= 0) & (pjA >= 0)
-                    taf = (pjf >= 0) & (pjA < 0)
+                    pmask = pmask | sel(pjf >= 0, I32(1) << fsub[f2], I32(0))
+                    tbf = (pjf >= 0) & fmine[f2] & (pjA >= 0)
+                    taf = (pjf >= 0) & fmine[f2] & (pjA < 0)
                     pjB = sel(tbf, pjf, pjB)
                     dB = sel(tbf, fdst[f2], dB)
                     pjA = sel(taf, pjf, pjA)
                     dA = sel(taf, fdst[f2], dA)
-                tail2 = bar_or(pjA >= 0)
+                bar()
+                tail2 = pmask
             else:
                 bar()
                 tail2 = tail
@@ -361,8 +412,16 @@ def _fg_kernel(
             if tidx == 0:
                 for j in cutlass.range_constexpr(SMAX):
                     if cnt > j:
-                        t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16), bdesc)
-                        t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16) + 4, bdesc + 4)
+                        if cutlass.const_expr(j < TA):
+                            if ((tail2 >> j) & 1) == 0:  # keys in tensor memory (the served A-in-TMEM MMA)
+                                t_mma(taddr + j * DSTR, taddr + AOFF + 32 * j, bdesc)
+                                t_mma(taddr + j * DSTR, taddr + AOFF + 32 * j + 16, bdesc + 4)
+                            else:  # a patched key: the patched shared-memory copy
+                                t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16), bdesc)
+                                t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16) + 4, bdesc + 4)
+                        else:
+                            t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16), bdesc)
+                            t_mma_ss(taddr + j * DSTR, adesc + j * (SUB // 16) + 4, bdesc + 4)
                 t_commit(bM)
             mbar_wait(bM, I32(0))
             if cutlass.const_expr(TS):
@@ -411,7 +470,7 @@ def _compiled(device_index: int, C: int, pdl: bool, nax: int, dbg: bool, nt: int
     i = I32(1)
     f = cutlass.Float32(1.0)
     return cute.compile(_fg_launch, *([p] * 19), f, f, f, *([i] * 8), make_fake_stream(), C, pdl, nax, dbg, smax,
-                        nt, hq, _ncol(smax), ts, pv, options="--enable-tvm-ffi")
+                        nt, hq, _ncol(smax, pv), ts, pv, options="--enable-tvm-ffi")
 
 
 def fits(ctas: int, max_pages: int, nt: int = NT_DEFAULT) -> bool:
@@ -431,12 +490,14 @@ def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_
                k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=True, ctas=C_DEFAULT,
                dbg_q=None, dbg_k=None, ts=None, nt=NT_DEFAULT, hq=True, pv=PV_DEFAULT):
     """fold_score.fold_score's contract (same arguments, logits and stores bit for bit), C = ctas CTAs per group.
-    ts: optional int64 [requests * ctas * 8] per-CTA %globaltimer marks (entry, before the wait, after the wait,
-    before the MMA, after the epilogue, MMA done (slot 5), %smid (slot 6), before the pre-wait barrier (slot 7))."""
+    ts: optional int64 [requests * ctas * 16] per-CTA %globaltimer marks (entry, before the wait, after the wait,
+    before the MMA, after the epilogue, MMA done (slot 5), %smid (slot 6), before the pre-wait barrier (slot 7),
+    keys in tensor memory (slot 9, TSA))."""
     n = qk.shape[0]
     if positions.dim() == 1:
         positions = positions.unsqueeze(0)
     dbg = dbg_q is not None
+    assert not (pv & 4) or ((pv & 1) and nt == 512), pv  # TSA: post-wait patch check, 4 warpgroups
     fn = _compiled(qk.device.index, int(ctas), bool(pdl), int(positions.shape[0]), dbg, int(nt), bool(hq),
                    ts is not None, int(pv))
     fn(qk.data_ptr(), cos_sin_cache.data_ptr(), axis_map.data_ptr(), positions.data_ptr(), cache_loc.data_ptr(),
