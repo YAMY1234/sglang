@@ -4169,6 +4169,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
 
     def _on_decode_disconnected(self, endpoint: str, disconnected_at: float) -> None:
+        # PROBE (mooncake-send-sched, not for upstream): wall time of every drop.
+        logger.warning(
+            "PROBE_DISCONNECT endpoint=%s wall=%.3f",
+            endpoint,
+            time.time() - (time.monotonic() - disconnected_at),
+        )
         # A probe of a dead host waits out its connect timeout (5 s): keep it
         # off the watcher thread, which must still see other decodes drop.
         threading.Thread(
