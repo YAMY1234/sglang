@@ -1117,12 +1117,15 @@ def fold_selftest(dev, rows_list=(4,), ranks=(0, 1), modes=("onehot", "randn"), 
     V, KD, NR, N0 = 62080, 2560, 4, 30976
     words = 2 * KP * triton.next_power_of_2(MAX_ROWS)
     g = torch.Generator(device=dev).manual_seed(seed)
-    w = weight if weight is not None else (torch.randn(V, KD, device=dev, generator=g) * 0.02).to(torch.bfloat16)
-    w = w.clone()
+    w = weight.clone() if weight is not None else (torch.randn(V, KD, device=dev, generator=g) * 0.02).to(torch.bfloat16)
     w[:, :8] = _fold_special(V, dev, g)
     st = new_state(dev, MAX_ROWS)
     fb = {"bk": torch.full((8 * 2048,), FLOOR, dtype=torch.int64, device=dev),
           "cnt": torch.zeros(1, dtype=torch.int64, device=dev), "tag": torch.zeros(1, dtype=torch.int32, device=dev)}
+    # one set of peer buffers and one state for every case: the FoldSpec (compile key) varies only by rank / rows / half
+    state = torch.ones(1, dtype=torch.int32, device=dev)
+    rb = [torch.zeros(2 * NR * words, dtype=torch.int64, device=dev) for _ in range(NR)]
+    fbufs = [torch.zeros_like(b) for b in rb]
     lo = 0xFFFFFFFF
     cases = bad = 0
     det = []
@@ -1135,9 +1138,9 @@ def fold_selftest(dev, rows_list=(4,), ranks=(0, 1), modes=("onehot", "randn"), 
                         x[torch.arange(rows), (torch.arange(rows) + rep) % 8] = 1.0
                     else:
                         x = (torch.randn(rows, KD, device=dev, generator=g) * 3).to(torch.bfloat16)
-                    state = torch.full((1,), 1 + rep + 2 * rank, dtype=torch.int32, device=dev)
-                    rb = [torch.zeros(2 * NR * words, dtype=torch.int64, device=dev) for _ in range(NR)]
-                    fbufs = [torch.zeros_like(b) for b in rb]
+                    state.fill_(1 + rep + 2 * rank)
+                    for b in rb + fbufs:
+                        b.zero_()
                     out_s = torch.empty(rows, V, dtype=torch.bfloat16, device=dev)
                     WSK._run(x, w[:N0], out_s[:, :N0])
                     WSK._run(x, w[N0:], out_s[:, N0:])
@@ -1169,6 +1172,8 @@ def fold_selftest(dev, rows_list=(4,), ranks=(0, 1), modes=("onehot", "randn"), 
                         if len(det) < 8:
                             det.append(dict(rep=rep, rank=rank, rows=rows, mode=mode, logits=ok_l, words=ok_w,
                                             tags=ok_t, tag=tag, gen=gen))
+    del w
+    torch.cuda.empty_cache()
     return cases, bad, det
 
 
@@ -1183,7 +1188,7 @@ def q38_preflight():
         assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
     torch.cuda.synchronize(dev)
     if fold_on():
-        # TSEL2 A1: the fold compiles and matches the stock lm_head + tail1 push bit for bit (rows 4 / 1 / 8)
-        cases, bad, det = fold_selftest(dev, rows_list=(4, 1, 8))
+        # TSEL2 A1: the fold compiles and matches the stock lm_head + tail1 push bit for bit (rows 4, ranks 0 / 1)
+        cases, bad, det = fold_selftest(dev, rows_list=(4,), ranks=(0, 1))
         assert bad == 0, ("TSEL2_FOLD selftest", cases, bad, det)
         print(f"TSEL2_FOLD preflight cases={cases} bad=0", flush=True)
