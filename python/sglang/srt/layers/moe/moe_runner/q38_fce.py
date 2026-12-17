@@ -47,6 +47,10 @@ _SHD = os.environ.get("SGLANG_Q38_FCE_SHD", "0") == "1"
 # MOEC12 pg, MOEC14 faithful 4-rank read (SGLANG_Q38_FCE_PG=1, q38_ab key): warps 5-6 start the FC1 -> FC2 line poll
 # after this CTA's own first FC1 accumulator (poll timing only, bitwise)
 _PG = os.environ.get("SGLANG_Q38_FCE_PG", "0") == "1"
+# MOEC14 4-rank reads (q38_ab keys, bitwise; p4b2): tkb = 200 ns backoff between TKE staging polls; sbxn = FC1 SFB cp
+# issued once after x staging on CTAs without a shared pair; k128 = K128 UMMAs in the FC1 / FC2 stage blocks
+_XO = tuple(o for o, k in (("tkb", "TKB"), ("sbxn", "SBXN"), ("k128", "K128"))
+            if os.environ.get(f"SGLANG_Q38_FCE_{k}", "0") == "1")
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -97,12 +101,12 @@ def disarm():
 
 def _opts(ll, pub=False, tk=False, vp=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o != "tkb"))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
     return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()))
+            + (("shd",) if _SHD else ()) + (("pg",) if _PG else ()) + tuple(o for o in _XO if tk or o != "tkb"))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -205,6 +209,9 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
         log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
     if _PG:
         log_captured("SGLANG_Q38_FCE_PG", (rows, ll, tk, pub), "rows=%d tk=%d pub=%d", rows, tk, pub)
+    if _XO:
+        log_captured("SGLANG_Q38_FCE_XO", (rows, ll, tk, pub), "rows=%d tk=%d pub=%d opts=%s", rows, tk, pub,
+                     ",".join(sorted(r.k.opts)))
     if _SHD:
         log_captured("SGLANG_Q38_FCE_SHD", (rows, ll, tk, pub), "rows=%d tk=%d pub=%d opts=%s", rows, tk, pub,
                      ",".join(sorted(r.k.opts)))
