@@ -40,6 +40,7 @@ _visits: dict = {}
 _ndump = [0]
 _nsites = [0]
 _installed = [False]
+_inwrap = [False]  # inside a cute.arch wrapper: its own inline asm is not stamped twice
 # CPATH1 DLYK delay probe. Boot env SGLANG_CPATH1_DLYK="REGEX@POS|..." (read at trace time, at most NT rules) puts a
 # spin at POS (pre: before griddepcontrol.wait, post: after it, trig: before launch_dependents) in every warp that
 # reaches it, in each kernel whose cid description matches REGEX (re.search). Rule r spins table[r] SM clocks, read
@@ -112,21 +113,28 @@ def cuda_defs(name: str, extra: str = "") -> dict:
     return dict(CPATH1_BASE="%dull" % base, CPATH1_LOG2N=LOG2N, CPATH1_CID=c)
 
 
-def _cid() -> int:
-    """Compiled-kernel identity at trace time: the outermost frame of the first run of non-DSL frames (the kernel body)."""
-    f, body = sys._getframe(1), None
-    while f is not None:
+def _cid(deep: bool = False) -> int:
+    """Compiled-kernel identity at trace time: the outermost frame of the first run of non-DSL frames (the kernel body).
+    deep (raw-asm sites, usually inside a @dsl_user_op helper): when that frame has no self, the next run's outermost
+    frame is the body and the helper is kept in the key."""
+    f, runs, cur = sys._getframe(1), [], None
+    while f is not None and len(runs) < 2:
         if _user(f.f_code.co_filename):
-            body = f
-        elif body is not None:
-            break
+            cur = f
+        elif cur is not None:
+            runs.append(cur)
+            cur = None
         f = f.f_back
-    if body is None:
-        key, obj = ("?", "?", 0, 0), None
-    else:
-        obj = body.f_locals.get("self")
-        key = (os.path.basename(body.f_code.co_filename), body.f_code.co_name, body.f_code.co_firstlineno, id(obj))
-    return _register(key, obj)
+    if cur is not None and len(runs) < 2:
+        runs.append(cur)
+    if not runs:
+        return _register(("?", "?", 0, 0), None)
+    body, via = runs[0], ""
+    if deep and "self" not in body.f_locals and len(runs) > 1:
+        via, body = " via %s:%s" % (os.path.basename(body.f_code.co_filename), body.f_code.co_name), runs[1]
+    obj = body.f_locals.get("self")
+    key = (os.path.basename(body.f_code.co_filename), body.f_code.co_name, body.f_code.co_firstlineno, id(obj), via)
+    return _register(key, obj, via)
 
 
 def _asm(fmin: int, fmax: int, cid: int, k: int) -> str:
@@ -219,7 +227,11 @@ def install() -> None:
             _spin(_load(r, loc, ip), loc, ip)
         vs = [_load(r, loc, ip) for r in _rules(c, "post")]  # issued before the wait: its latency stays hidden
         _emit(2, 3, c, loc, ip)
-        ow(loc=loc, ip=ip)
+        _inwrap[0] = True
+        try:
+            ow(loc=loc, ip=ip)
+        finally:
+            _inwrap[0] = False
         _emit(4, 5, c, loc, ip)
         for v in vs:
             _spin(v, loc, ip)
@@ -230,11 +242,43 @@ def install() -> None:
         for r in _rules(c, "trig"):
             _spin(_load(r, loc, ip), loc, ip)
         _emit(6, 7, c, loc, ip)
-        ol(loc=loc, ip=ip)
+        _inwrap[0] = True
+        try:
+            ol(loc=loc, ip=ip)
+        finally:
+            _inwrap[0] = False
 
     for m in (A, W):
         m.griddepcontrol_wait = griddepcontrol_wait
         m.griddepcontrol_launch_dependents = griddepcontrol_launch_dependents
+    if os.environ.get("SGLANG_CPATH1_RAWASM", "1") == "1":
+        from cutlass._mlir.dialects import llvm as LL
+
+        oasm = LL.inline_asm
+
+        def inline_asm(*a, **k):
+            """Raw `griddepcontrol.*` inline asm (kernels that bypass cute.arch): same stamps and DLYK spins."""
+            txt = a[2] if len(a) > 2 else k.get("asm_string", "")
+            if _inwrap[0] or not isinstance(txt, str) or "griddepcontrol" not in txt:
+                return oasm(*a, **k)
+            loc, ip = k.get("loc"), k.get("ip")
+            c = _cid(deep=True)
+            if "griddepcontrol.wait" in txt:
+                for r in _rules(c, "pre"):
+                    _spin(_load(r, loc, ip), loc, ip)
+                vs = [_load(r, loc, ip) for r in _rules(c, "post")]
+                _emit(2, 3, c, loc, ip)
+                res = oasm(*a, **k)
+                _emit(4, 5, c, loc, ip)
+                for v in vs:
+                    _spin(v, loc, ip)
+                return res
+            for r in _rules(c, "trig"):
+                _spin(_load(r, loc, ip), loc, ip)
+            _emit(6, 7, c, loc, ip)
+            return oasm(*a, **k)
+
+        LL.inline_asm = inline_asm
     _installed[0] = True
     logger.info("CPATH1_STAMP installed pid=%d dir=%s slots=%d", os.getpid(), DIR, N)
 
