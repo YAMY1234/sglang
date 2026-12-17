@@ -245,6 +245,7 @@ class FceTep(itp.IslTep):
     opts: nox / nodot / nobar / fw (IslTep's probes), ps = poll with a 64 ns nanosleep between rounds, tmpf = prefetch
     the two tensor maps before the PDL wait, w2mid / w2late = issue the FC2 unit once FC1 stage 1 / 3 has landed,
     spread = FC2 unit j2 on CTA G - 1 - (j2 % G) (fills CTAs without an FC1 job first)."""
+    bd1 = 0  # MOEC18 body-delay probe (FceFront bdl; SM clocks, timing only): warp 7 spins before its first FC1 TMA
 
     def __init__(self, grid, smem_cap, M, nb=8, ts=False, opts=()):
         super().__init__(grid, 232448, M, nb=nb, ts=ts, opts=[o for o in opts if o in ("nox", "nodot", "nobar", "fw")])
@@ -501,6 +502,15 @@ class FceTep(itp.IslTep):
         cute.arch.sync_warp()
 
     @cute.jit
+    def _bspin(self, n: cutlass.Constexpr):
+        """MOEC18 body-delay probe: busy-wait n SM clocks (clock64; VR200 globaltimer ticks are too coarse)."""
+        t0 = cute.arch.clock64()
+        done = Int32(0)
+        while done == Int32(0):
+            if cute.arch.clock64() - t0 >= Int64(n):
+                done = Int32(1)
+
+    @cute.jit
     def _e_produce(self, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """Warp 7: this CTA's first FC1 job and first FC2 unit at once (w2mid / w2late: the FC2 unit after FC1 stage
         1 / 3 lands), L2 prefetch of the rest, trigger + exit count, then the overflow jobs / units as slots free up."""
@@ -508,6 +518,8 @@ class FceTep(itp.IslTep):
         j1n = nv * J1E
         j2n = nv * J2E
         f2 = self._f2(bidx)
+        if cutlass.const_expr(self.bd1 > 0):
+            self._bspin(self.bd1)
         if bidx < j1n:
             self._issue_fc1(bidx, tmap13, w13_sf, base, Int32(0))
             if cutlass.const_expr(self.ts):

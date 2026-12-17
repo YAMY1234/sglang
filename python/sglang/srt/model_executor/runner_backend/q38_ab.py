@@ -275,6 +275,9 @@ KEYS = {
     # MOEC15: front delay probe (ns spin before the router GEMM CTAs' logit stores; part of the compile key)
     "SGLANG_Q38_FRONT_FDL": [("sglang.srt.layers.moe.moe_runner.decode_front", "_FDL", lambda v: int(v or 0))],
     "SGLANG_Q38_FINRED_DLY": [("sglang.srt.layers.q38_hcpf", "_FINRED_DLY", lambda v: int(v or 0))],
+    # MOEC18: FC engine body-delay probe ("<point>:<SM clocks>"; part of the engine runner key)
+    "SGLANG_Q38_FCE_BDL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_BDL",
+                            lambda v: tuple(int(t) for t in v.split(":")) if v else None)],
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],

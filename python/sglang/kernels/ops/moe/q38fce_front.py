@@ -221,10 +221,17 @@ QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
 class FceFront(fe.FceTep):
     """Engine E4 behind the served front. maxt: the front's table capacity (cta -> expert / limit entries)."""
 
-    def __init__(self, grid, M, maxt, ts=False, opts=OPTS):
+    def __init__(self, grid, M, maxt, ts=False, opts=OPTS, bdl=None):
         super().__init__(grid, 232448, M, nb=TILE, ts=ts, opts=[o for o in opts if o not in XOPTS])
         assert NPC * EPI_WARPS == NPT and NPC <= grid and maxt <= NLOC and maxt * TILE <= PMAX_T * TILE
         self.maxt = maxt
+        # MOEC18 body-delay probe (timing only; None = codegen unchanged): bdl = (point, SM clocks). Point 1: warp 7
+        # before its first FC1 TMA; 2: the FC1 epilogue warps before the first job's LL lines; 3: the epilogue warps
+        # before the first FC2 unit's pub stores
+        self.bdl = bdl
+        if bdl is not None:
+            assert bdl[0] in (1, 2, 3) and 0 < bdl[1] <= 20000, bdl
+        self.bd1, self.bd2, self.bd3 = ((bdl[1] if bdl is not None and bdl[0] == p else 0) for p in (1, 2, 3))
         self.opts = frozenset(opts)
         self.pl = "pl" in self.opts
         self.np = "np" in self.opts
@@ -925,6 +932,9 @@ class FceFront(fe.FceTep):
                 e = vinfo[v] & 511
                 self._wait(self._fb(base, BAC1 + i), 0)
                 _fence_after()
+                if cutlass.const_expr(self.bd2 > 0):
+                    if i == 0:
+                        self._bspin(self.bd2)
                 if cutlass.const_expr(self.ts):
                     if i == 0 and lane == 0 and (warp & 1) == 0:
                         self._ts(tsb, 6)
@@ -948,6 +958,9 @@ class FceFront(fe.FceTep):
             e = vinfo[v] & 511
             self._wait(self._fb(base, BAC2 + i), 0)
             _fence_after()
+            if cutlass.const_expr(self.bd3 > 0):
+                if i == 0:
+                    self._bspin(self.bd3)
             if cutlass.const_expr(self.ts):
                 if i == 0 and tidx == 0:
                     self._ts(tsb, 8)
@@ -963,12 +976,13 @@ class FceFrontRunner:
     """Buffers and the compiled FceFront for one device, M rows and front table capacity. Outputs: g2 [maxt * 8, 2560]
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
-    def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
+    def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS, bdl=None):
         assert all(o in OPTS + XOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
         # MOEC11 g1: grid = SMs - 1, so no engine CTA waits for the router CTA's SM (it entered ~0.5 us after the
         # router's exit, and under tk its FC job / shared-down slice became the layer's critical chain)
-        self.k = FceFront(props.multi_processor_count - (1 if "g1" in opts else 0), M, maxt, ts=ts, opts=opts)
+        self.k = FceFront(props.multi_processor_count - (1 if "g1" in opts else 0), M, maxt, ts=ts, opts=opts,
+                          bdl=bdl)
         self.M = M
         self.ctrl = torch.zeros(d3.C_WORDS, dtype=torch.int32, device=dev)
         self.lines = torch.zeros(PMAX_T * NBLK * M * 4, dtype=torch.int64, device=dev)
@@ -983,7 +997,7 @@ class FceFrontRunner:
     def info(self):
         L = self.k.L
         return {"grid": self.k.G, "M": self.M, "maxt": self.k.maxt, "smem": L.smem, "opts": sorted(self.k.opts),
-                "ts": self.k.ts, "engine": "E4/2b"}
+                "ts": self.k.ts, "engine": "E4/2b", **({"bdl": list(self.k.bdl)} if self.k.bdl else {})}
 
     def ready(self, w1) -> bool:
         return self.compiled is not None and w1.data_ptr() in self.tmaps

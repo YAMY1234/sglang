@@ -41,6 +41,17 @@ TK_REPS = 8
 # TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
 # lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
+# MOEC18 body-delay probe (SGLANG_Q38_FCE_BDL=<point>:<SM clocks>, q38_ab key, timing only; unset = served codegen):
+# a clock64 spin at one point inside the engine (q38fce_front.FceFront bdl: 1 before the first FC1 TMA, 2 before the
+# first FC1 job's LL lines, 3 before the first FC2 unit's pub stores)
+def _bdl(v):
+    if not v:
+        return None
+    p, c = (int(t) for t in v.split(":"))
+    return (p, c)
+
+
+_BDL = _bdl(os.environ.get("SGLANG_Q38_FCE_BDL", ""))
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -95,7 +106,8 @@ def _opts(ll, pub=False, tk=False, vp=False):
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+            + ((("bdl",) + _BDL,) if _BDL else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -103,7 +115,7 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key), bdl=_BDL)
     return _R[key]
 
 
@@ -196,6 +208,9 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                     r.info())
     if pub and _VP:
         log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
+    if r.k.bdl:
+        log_captured("SGLANG_Q38_FCE_BDL", (rows, ll, pub, tk) + r.k.bdl, "point=%d clk=%d rows=%d pub=%d tk=%d",
+                     r.k.bdl[0], r.k.bdl[1], rows, pub, tk)
     return g2
 
 
