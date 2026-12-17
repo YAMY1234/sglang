@@ -40,6 +40,9 @@ _VP = True
 # FC1 -> FC2 line poll (q38fce_tep opt pg): warps 5-6 start polling after this CTA's own first FC1 accumulator (poll
 # timing only, bitwise).
 _PG = True
+# MOER1 SX (q38fce_front opt sx; tk runners only, so rows 4): the shared gate_up runs on tensor cores in 10 dedicated
+# engine CTAs, routed jobs on the other 202 (accumulation reorder of the shared gate_up, not bitwise: Q2).
+_SX = True
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -88,14 +91,15 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False, vp=False):
+def _opts(ll, pub=False, tk=False, vp=False, sx=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ())
+            + (("sx",) if tk and sx else ()))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
     return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("pg",) if _PG else ()))
+            + (("pg",) if _PG else ()) + (("sx",) if tk and _SX else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -103,7 +107,7 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key, "sx" in key))
         logger.info("FC engine runner: rows=%d ll=%d pub=%d tk=%d opts=%s", rows, ll, pub, tk,
                     ",".join(sorted(_R[key].k.opts)))
     return _R[key]
@@ -143,14 +147,24 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         for p_ in {False, bool(pub or ll)}:
             _runner(x.device, rows, maxt, ll, p_, True).precompile(quant_info.w13_weight, quant_info.w2_weight,
                                                                    x.stride(0))
+        if _SX:  # the sx gate_up copy too (shared by both)
+            from sglang.kernels.ops.moe.q38fce_front import sx_prep
+
+            sx_prep(a[0])
     if tk:
         rt = _R.get(_key(x.device.index, rows, maxt, ll, pub, True))
         tk = _TK and rt is not None and rt.ready(quant_info.w13_weight)
     rs = _R.get(_key(x.device.index, rows, maxt, ll, pub, tk))
-    if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
+    if (rs is None or not rs.ready(quant_info.w13_weight) or (rs.k.sx and not _sx_ready(a[0]))) and capturing:
         _miss(rows, ll, tk)
         return None  # the selected runner too: never built or compiled inside a capture
     return _runner(x.device, rows, maxt, ll, pub, tk), a, ll, pub, tk
+
+
+def _sx_ready(wgu):
+    from sglang.kernels.ops.moe.q38fce_front import _SXW
+
+    return wgu.data_ptr() in _SXW
 
 
 def _miss(rows, ll, tk):
