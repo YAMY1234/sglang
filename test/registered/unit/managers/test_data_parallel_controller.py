@@ -11,7 +11,7 @@ attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock.
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
 those. The abort-route test also sets `control_message_step` and builds the real
 dispatch table with `init_dispatcher`. The bind-at-landing tests also set `landing`,
-`context`, `_prefill_sockets` and `recv_from_prefill`; their count test runs
+`context`, `_prefill_sockets` and `recv_from_prefill`; their dispatch-number test runs
 `Scheduler.process_input_requests` on a stub scheduler with a no-op dispatcher.
 """
 
@@ -734,14 +734,22 @@ class TestDecodeRebind(CustomTestCase):
 
         with patch.object(io_struct, "_USE_PICKLE_IPC", False):
             sent = msgpack_decode(
-                msgpack_encode(gen(disagg_rebound_from=3, disagg_rebound_loads=[7, 9]))
+                msgpack_encode(
+                    gen(
+                        disagg_rebound_from=3,
+                        disagg_rebound_loads=[7, 9],
+                        dp_dispatch_seq=5,
+                    )
+                )
             )
             plain = msgpack_decode(msgpack_encode(gen()))
         self.assertEqual(
-            (sent.disagg_rebound_from, sent.disagg_rebound_loads), (3, [7, 9])
+            (sent.disagg_rebound_from, sent.disagg_rebound_loads, sent.dp_dispatch_seq),
+            (3, [7, 9], 5),
         )
         self.assertIsNone(plain.disagg_rebound_from)
         self.assertIsNone(plain.disagg_rebound_loads)
+        self.assertIsNone(plain.dp_dispatch_seq)
 
     def test_endpoint_is_port_base_plus_two_on_the_tokenizer_host(self):
         self.assertEqual(rebind_endpoint("tcp://10.0.0.1:5000"), "tcp://10.0.0.1:5002")
@@ -874,35 +882,62 @@ class TestDecodeBindAtLanding(CustomTestCase):
         self.assertEqual((budget.reqs, budget.tokens), ([1, 1], [50, 50]))
         self.assertEqual(list(budget.inflight[1]), [(10.0, 50, 1)])
 
-    def test_snapshot_drops_exactly_the_ledger_entries_its_rank_counted(self):
+    @staticmethod
+    def _snapshot(budget, timestamp, held, last):
+        """Rank 0 reports ``held`` context tokens per request and its last dispatch
+        number; returns the numbers left in its ledger and its budgeted load."""
+        budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=timestamp,
+                    num_running_reqs=len(held),
+                    num_context_tokens=sum(held),
+                    last_dispatch_seq=last,
+                )
+            ]
+        )
+        seqs = [seq for _, _, seq in budget.inflight[0]]
+        return seqs, budget.reqs[0], budget.tokens[0]
+
+    def test_snapshot_drops_exactly_the_ledger_entries_its_rank_received(self):
         budget = TestDecodeRebind._placement(2, [10.0])
         for tokens in (10, 20, 30):
             budget.record(0, tokens)
-
-        def snapshot(timestamp, held, counted):
-            budget.update_budget(
-                [
-                    _load(
-                        dp_rank=0,
-                        timestamp=timestamp,
-                        num_running_reqs=len(held),
-                        num_context_tokens=sum(held),
-                        num_dispatched=counted,
-                    )
-                ]
-            )
-            seqs = [seq for _, _, seq in budget.inflight[0]]
-            return seqs, budget.reqs[0], budget.tokens[0]
-
         # 60 ms on, the rank holds the first two: counted once, not again in the ledger.
-        self.assertEqual(snapshot(10.06, [10, 20], 2), ([3], 3, 60))
-        # The count, not the clock, says what the loads hold.
-        self.assertEqual(snapshot(99.0, [10, 20], 2), ([3], 3, 60))
-        self.assertEqual(snapshot(99.5, [10, 20, 30], 3), ([], 3, 60))
+        self.assertEqual(self._snapshot(budget, 10.06, [10, 20], 2), ([3], 3, 60))
+        # The number, not the clock, says what the loads hold.
+        self.assertEqual(self._snapshot(budget, 99.0, [10, 20], 2), ([3], 3, 60))
+        self.assertEqual(self._snapshot(budget, 99.5, [10, 20, 30], 3), ([], 3, 60))
         self.assertEqual((budget.reqs[1], budget.tokens[1]), (0, 0))
 
-    def test_snapshot_without_a_count_expires_the_ledger_after_the_margin(self):
-        """A scheduler that reports no count (an older one): by time, as before."""
+    def test_a_request_lost_on_the_way_drops_with_the_next_number_received(self):
+        budget = TestDecodeRebind._placement(2, [10.0])
+        for _ in range(6):
+            budget.record(0, 10)
+        self.assertEqual(self._snapshot(budget, 10.1, [10] * 4, 4), ([5, 6], 6, 60))
+        # 5 never reached the rank; 6 did, and its loads hold no 5.
+        self.assertEqual(self._snapshot(budget, 10.2, [10] * 5, 6), ([], 5, 50))
+
+    def test_a_scheduler_that_starts_over_keeps_the_ledger_bounded(self):
+        """A restarted or re-activated scheduler reports 0 until a numbered request
+        reaches it, then that request's number."""
+        budget = TestDecodeRebind._placement(2, [10.0])
+        for _ in range(3):
+            budget.record(0, 10)
+        self.assertEqual(self._snapshot(budget, 11.0, [10] * 3, 3), ([], 3, 30))
+        for _ in range(3):
+            budget.record(0, 10)
+        # 4 and 5 went to the old process; the new one holds nothing yet.
+        self.assertEqual(self._snapshot(budget, 12.0, [], 0), ([4, 5, 6], 3, 30))
+        # 6 reached it: what the old process lost leaves with it.
+        self.assertEqual(self._snapshot(budget, 13.0, [10], 6), ([], 1, 10))
+        self.assertEqual(budget.inflight_tokens[0], 0)
+
+    def test_snapshot_without_a_dispatch_number_expires_the_ledger_after_the_margin(
+        self,
+    ):
+        """A scheduler that reports no number (an older one): by time, as before."""
         budget = TestDecodeRebind._placement(2, [10.0])
         budget.record(0, 10)
         held = dict(dp_rank=0, num_running_reqs=1, num_context_tokens=10)
@@ -913,8 +948,8 @@ class TestDecodeBindAtLanding(CustomTestCase):
         self.assertEqual(list(budget.inflight[0]), [])
 
     @staticmethod
-    def _rank_count(received):
-        """The count a decode rank reports once its scheduler took ``received`` in."""
+    def _rank_last_seq(received):
+        """The number a decode rank reports once its scheduler took ``received`` in."""
         scheduler = object.__new__(Scheduler)
         scheduler.scheduler_stage_metrics = None
         scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
@@ -926,12 +961,12 @@ class TestDecodeBindAtLanding(CustomTestCase):
         scheduler.return_health_check_ipcs = []
         with get_context().override_server_args():
             scheduler.process_input_requests(received)
-        return scheduler.num_dispatched_reqs
+        return scheduler.last_dispatch_seq
 
-    def test_ranks_count_exactly_the_requests_the_controller_numbers(self):
-        """Every path that sends a rank a request numbers it for that rank, and the
-        rank's count of what it received names the same requests: health checks,
-        relays and aborts are neither numbered nor counted."""
+    def test_every_placed_request_carries_its_number_and_ranks_report_the_last(self):
+        """Every path that sends a rank a request numbers it for that rank and stamps
+        the number on it; the rank reports the last number it received. Health
+        checks, relays and aborts carry none."""
         now = [100.0]
         ctl = self._controller(now)
         ctl.control_message_step = 1
@@ -971,19 +1006,36 @@ class TestDecodeBindAtLanding(CustomTestCase):
             (14, 2, 2),
         )
         self.assertEqual(sum(budget.dispatched), 8)
+        stamps = [
+            [
+                m.dp_dispatch_seq
+                for m in msgs
+                if isinstance(m, TokenizedGenerateReqInput)
+            ]
+            for msgs in received
+        ]
+        self.assertEqual(sum(s.count(None) for s in stamps), 2)
         for rank, msgs in enumerate(received):
-            count = self._rank_count(msgs)
+            last = self._rank_last_seq(msgs)
+            numbered = list(range(1, budget.dispatched[rank] + 1))
             with self.subTest(rank=rank):
-                self.assertEqual(count, budget.dispatched[rank])
-                self.assertEqual(
-                    [seq for _, _, seq in budget.inflight[rank]],
-                    list(range(1, count + 1)),
-                )
+                self.assertEqual([s for s in stamps[rank] if s is not None], numbered)
+                self.assertEqual(last, budget.dispatched[rank])
+                self.assertEqual([seq for _, _, seq in budget.inflight[rank]], numbered)
             budget.update_budget(
-                [_load(dp_rank=rank, timestamp=now[0], num_dispatched=count)]
+                [_load(dp_rank=rank, timestamp=now[0], last_dispatch_seq=last)]
             )
         self.assertEqual(budget.inflight_tokens, [0, 0])
         self.assertEqual([len(ledger) for ledger in budget.inflight], [0, 0])
+
+    def test_a_pin_to_a_rank_that_takes_no_requests_is_refused_unnumbered(self):
+        ctl = self._controller([10.0])
+        ctl.landing = None
+        ctl._draining_slots = {1}
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.total_tokens_scheduler(self._gen(5, routed_dp_rank=1))
+        ctl.workers[1].send_pyobj.assert_not_called()
+        self.assertEqual(ctl.decode_placement.dispatched, [0, 0])
 
     def test_hold_waits_until_a_rank_told_the_prefills_endpoints(self):
         binder = self._binder([100.0])

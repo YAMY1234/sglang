@@ -1351,6 +1351,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     disagg_bootstrap_by: Optional[str] = None
     disagg_bootstrap_age_s: Optional[float] = None
     disagg_landed: bool = False
+    # Internal decode DP placement (dp_decode_placement): the DP controller's
+    # number for this request among those it sent its rank; None when unplaced.
+    dp_dispatch_seq: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

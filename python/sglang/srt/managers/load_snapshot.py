@@ -224,10 +224,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # Decode with SGLANG_DP_DECODE_PLACEMENT=1: context tokens (prompt + output) of
     # the running and queued requests, the KV their steps read; None otherwise.
     num_context_tokens: Optional[int] = None
-    # Same condition: the requests this rank has received from the DP controller,
-    # health checks aside, as of the loads above; the controller numbers its
-    # dispatches alike and drops the in-flight entries a snapshot counts.
-    num_dispatched: Optional[int] = None
+    # Same condition: the DP controller's number (dp_dispatch_seq) on the last
+    # request this rank received, as of the loads above (0 before any); the
+    # controller drops the in-flight entries numbered up to it.
+    last_dispatch_seq: Optional[int] = None
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
     token_usage: float = 0.0

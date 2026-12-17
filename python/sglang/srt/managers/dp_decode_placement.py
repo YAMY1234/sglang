@@ -6,10 +6,11 @@ A new request goes to the rank with the least ``context_tokens + req_cost_tokens
 among the ranks where it fits (KV pool and running cap); if it fits nowhere, to the cheapest rank.
 
 The controller learns a rank's load from that rank's scheduler snapshots. Between snapshots each dispatch sits in an
-in-flight ledger, so a burst spreads. The controller numbers its dispatches to each rank, and each rank's snapshot
-reports how many requests it has received (``num_dispatched``, read with the snapshot's loads): an entry leaves the
-ledger once a snapshot counts it, as its loads then hold the request (or it has finished). A scheduler that reports no
-count drops an entry once it reports a snapshot taken ``margin_s`` after the dispatch.
+in-flight ledger, so a burst spreads. The controller numbers its dispatches to each rank and stamps the number on the
+request (``dp_dispatch_seq``); each rank's snapshot reports the last number it received (``last_dispatch_seq``, read
+with the snapshot's loads). An entry leaves the ledger once a snapshot reports its number or a later one: the loads
+then hold the request, or it has finished, or it never arrived. A scheduler that reports no number drops an entry once
+it reports a snapshot taken ``margin_s`` after the dispatch.
 
 Enable with ``SGLANG_DP_DECODE_PLACEMENT=1`` on the decode server together with ``--load-balance-method total_tokens``.
 
@@ -50,7 +51,7 @@ BIND_AT_LANDING_ENV = "SGLANG_DP_DECODE_BIND_AT_LANDING"
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
 DEFAULT_REQ_COST_TOKENS = 164_448
-# For a scheduler that reports no received count: longer than a decode step plus the snapshot's trip, so a snapshot
+# For a scheduler that reports no dispatch number: longer than a decode step plus the snapshot's trip, so a snapshot
 # that drops an entry has seen its request.
 DEFAULT_MARGIN_S = 0.25
 # A re-bound request shows in its new rank's gathered load once its KV has landed and it runs: a few seconds at most.
@@ -235,7 +236,7 @@ class DecodePlacementBudget:
         # Dispatches no snapshot holds yet: (time, tokens, number of the dispatch to its rank).
         self.inflight = [deque() for _ in range(n)]
         self.inflight_tokens = [0] * n
-        # Requests sent to each rank, numbered as the rank counts the ones it receives (LoadSnapshot.num_dispatched).
+        # Requests sent to each rank; the last one's number, stamped on it (TokenizedGenerateReqInput.dp_dispatch_seq).
         self.dispatched = [0] * n
         self.tokens = [0] * n
         self.reqs = [0] * n
@@ -262,8 +263,9 @@ class DecodePlacementBudget:
             self.snap_reqs[r] = load.num_running_reqs + load.num_waiting_reqs
             self.cap_tokens[r] = load.max_total_num_tokens
             self.cap_reqs[r] = load.max_running_requests
-            # The snapshot's loads hold every request its rank counted; without a count, those sent margin_s before it.
-            ledger, acked = self.inflight[r], load.num_dispatched
+            # Requests numbered up to the last one the rank received are in the snapshot's loads (or finished, or
+            # lost); without a number, those sent margin_s before it.
+            ledger, acked = self.inflight[r], load.last_dispatch_seq
             key, bound = (2, acked) if acked is not None else (0, load.timestamp - self.margin_s)
             while ledger and ledger[0][key] <= bound:
                 self.inflight_tokens[r] -= ledger.popleft()[1]
@@ -271,8 +273,8 @@ class DecodePlacementBudget:
             self.reqs[r] = self.snap_reqs[r] + len(ledger)
 
     def record(self, rank, new_tokens):
-        """A request sent to ``rank``. Every controller path that sends a rank a request (health checks aside) records
-        it once, as it sends it, so the rank's count of what it received names the same requests."""
+        """A request about to be sent to ``rank``, numbered ``dispatched[rank]``: every controller path that sends a
+        rank a request (health checks aside) records it once and stamps that number on it."""
         self.dispatched[rank] += 1
         self.inflight[rank].append((self.clock(), new_tokens, self.dispatched[rank]))
         self.inflight_tokens[rank] += new_tokens

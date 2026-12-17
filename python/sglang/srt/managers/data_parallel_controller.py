@@ -989,21 +989,26 @@ class DataParallelController:
         logger.debug(f"Choose worker {slot} for health check")
         sock_send(self.workers[slot], req)
 
+    def _external_dp_rank(self, req: Req) -> int | None:
+        """The DP rank the request names, if any, checked to take requests."""
+        rank = req.routed_dp_rank
+        if rank is not None and (
+            rank < 0
+            or rank >= len(self.workers)
+            or rank not in self._active_workers
+            or rank in self._draining_slots
+            or self.workers[rank] is None
+        ):
+            raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
+        return rank
+
     def maybe_external_dp_rank_routing(self, req: Req):
-        if req.routed_dp_rank is not None:
-            rank = req.routed_dp_rank
-            if (
-                rank < 0
-                or rank >= len(self.workers)
-                or rank not in self._active_workers
-                or rank in self._draining_slots
-                or self.workers[rank] is None
-            ):
-                raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
-            logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
-            return True
-        return False
+        rank = self._external_dp_rank(req)
+        if rank is None:
+            return False
+        logger.debug(f"Direct routing to DP rank {rank}")
+        sock_send(self.workers[rank], req)
+        return True
 
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -1050,18 +1055,22 @@ class DataParallelController:
                 self.landing.counts["arrival"] += 1
                 self._send_placed(req, estimated_tokens)
             return
-        if self.maybe_external_dp_rank_routing(req):
-            if self.decode_placement is not None:
-                self.decode_placement.record(req.routed_dp_rank, estimated_tokens)
-            return
         if self.decode_placement is not None:
-            routable = self._routable_workers()
-            if not routable:
-                raise DPRoutingUnavailable(
-                    "No active DP workers are available for routing."
+            target_worker = self._external_dp_rank(req)
+            if target_worker is not None:
+                self.decode_placement.record(target_worker, estimated_tokens)
+            else:
+                routable = self._routable_workers()
+                if not routable:
+                    raise DPRoutingUnavailable(
+                        "No active DP workers are available for routing."
+                    )
+                target_worker = self.decode_placement.dispatch(
+                    routable, estimated_tokens
                 )
-            target_worker = self.decode_placement.dispatch(routable, estimated_tokens)
-            sock_send(self.workers[target_worker], req)
+            self._send_numbered(target_worker, req)
+            return
+        if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
@@ -1079,7 +1088,7 @@ class DataParallelController:
             len(req.input_ids),
         )
         logger.info("[DPC] rebind rid=%s rank %d -> %d", req.rid, req.disagg_rebound_from, target)
-        sock_send(self.workers[target], req)
+        self._send_numbered(target, req)
 
     def _send_placed(self, req: TokenizedGenerateReqInput, new_tokens: int) -> int:
         """Send a decode request to the rank ``step_pick`` chooses on the current loads."""
@@ -1088,8 +1097,14 @@ class DataParallelController:
             raise DPRoutingUnavailable("No active DP workers are available for routing.")
         self.refresh_load_budget()
         target = self.decode_placement.place_at_landing(routable, new_tokens)
-        sock_send(self.workers[target], req)
+        self._send_numbered(target, req)
         return target
+
+    def _send_numbered(self, rank: int, req: TokenizedGenerateReqInput) -> None:
+        """Send a request the decode placement just recorded for ``rank``, stamped
+        with its number there; the rank's snapshots report the last one received."""
+        req.dp_dispatch_seq = self.decode_placement.dispatched[rank]
+        sock_send(self.workers[rank], req)
 
     def _bootstrap_at_controller(self, req: TokenizedGenerateReqInput) -> bool:
         """Hold a decode request and send its room's BOOTSTRAP naming this
