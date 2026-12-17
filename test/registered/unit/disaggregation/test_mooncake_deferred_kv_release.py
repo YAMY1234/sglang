@@ -4,7 +4,9 @@ The bootstrap thread records the ACK target while a transfer is outstanding.
 Only the transfer worker can send that ACK after its write has drained.
 """
 
+import os
 import threading
+import time
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -25,7 +27,10 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferSche
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -583,6 +588,114 @@ class TestPrefillReleaseBeforeDrain(CustomTestCase):
         target = AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION)
         self.assertEqual(manager._sent, [(ROOM, target)])
         manager.send_kvcache.assert_called_once()
+
+
+class TestKVMemoryReleaseWaitsForSends(CustomTestCase):
+    """Releasing the prefill's KV memory (release_memory_occupation) unmaps what
+    this rank's transfer worker may still read: it waits for a chunk in flight,
+    and for one more transfer timeout after a send that returned unsettled."""
+
+    @staticmethod
+    def _bootstrap_queue(manager, events):
+        manager.deregister_buffer_to_engine = lambda: events.append("deregister")
+        return SimpleNamespace(
+            kv_manager=manager, scheduler=SimpleNamespace(feed_watchdog=MagicMock())
+        )
+
+    def test_waits_for_the_chunk_in_flight(self):
+        manager = _manager()
+        TestMooncakeAbortNotification._prepare_worker(self, manager)
+        events, reading, read_done = [], threading.Event(), threading.Event()
+        # A failed assertion must not leave the worker blocked in the read.
+        self.addCleanup(read_done.set)
+
+        def send(*args, **kwargs):
+            reading.set()
+            read_done.wait()
+            events.append("read returned")
+            return 0
+
+        manager.send_kvcache.side_effect = send
+        queue = TransferScheduler(
+            max_inflight_per_target=1, target_of=lambda chunk: None
+        )
+        queue.put(_chunk())
+        queue.close()
+        worker = threading.Thread(
+            target=manager.transfer_worker, args=(queue, MagicMock())
+        )
+        worker.start()
+        self.assertTrue(reading.wait(timeout=10))
+        sleep, sleeps = time.sleep, []
+
+        # The read ends at the wait's second sleep: a release that waits for
+        # anything shorter unmaps the memory under it.
+        def read_ends(interval):
+            sleeps.append(interval)
+            self.assertLess(len(sleeps), 100000, "the count never fell")
+            if len(sleeps) == 2:
+                read_done.set()
+            sleep(interval)
+
+        with patch("time.sleep", side_effect=read_ends):
+            PrefillBootstrapQueue.release_memory_occupation(
+                self._bootstrap_queue(manager, events)
+            )
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(events, ["read returned", "deregister"])
+
+    def _wait_of_release(self, manager, run_worker, *, after_s):
+        """Run the worker, then release ``after_s`` later, on a fake clock that each
+        wait step advances by 1 s; return how long the release waited."""
+        events, clock = [], [1000.0]
+        queue = self._bootstrap_queue(manager, events)
+
+        def tick(_interval):
+            clock[0] += 1
+            self.assertLess(clock[0], 1100, "the release never gave up")
+
+        with (
+            patch.dict(os.environ, {"MC_TRANSFER_TIMEOUT": "10"}),
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch("time.sleep", side_effect=tick),
+        ):
+            run_worker()
+            clock[0] += after_s
+            start = clock[0]
+            PrefillBootstrapQueue.release_memory_occupation(queue)
+        self.assertEqual(events, ["deregister"])
+        queue.scheduler.feed_watchdog.assert_called()
+        return clock[0] - start
+
+    def test_waits_a_transfer_timeout_after_an_unsettled_send(self):
+        """A send that timed out returns -1 while its batch may still read: the
+        release waits until one transfer timeout has passed since it returned,
+        also when decode does not wait for drain ACKs."""
+        for enabled in (True, False):
+            with self.subTest(deferred_release=enabled):
+                manager = _manager(enabled=enabled)
+                TestMooncakeAbortNotification._prepare_worker(self, manager)
+                manager.send_kvcache.return_value = -1
+
+                def run_worker():
+                    TestMooncakeAbortNotification._run_worker(self, manager, _chunk())
+
+                waited = self._wait_of_release(manager, run_worker, after_s=3)
+                self.assertEqual(waited, 7)
+
+    def test_gives_up_after_two_transfer_timeouts(self):
+        """A worker that died with a chunk dequeued leaves it counted for good: the
+        release waits two transfer timeouts, then warns and goes on."""
+        manager = _manager()
+
+        def run_worker():
+            TestMooncakeAbortNotification._provoke_worker_failure(self, manager)
+
+        with self.assertLogs("sglang.srt.disaggregation.common.conn", "WARNING"):
+            waited = self._wait_of_release(manager, run_worker, after_s=0)
+        self.assertEqual(waited, 20)
+        self.assertEqual(manager._staging_outstanding[ROOM], 1)
 
 
 if __name__ == "__main__":

@@ -3203,12 +3203,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return self._await_transfer_futures(futures)
 
     def _poison_unsettled_send(self, room: int) -> None:
-        """Keep the drain ack from firing after a submitted transfer failed.
+        """Keep the drain ack from firing after a submitted transfer failed, and
+        make a KV memory release wait it out (wait_sends_settled).
 
         batch_transfer_sync returns -1 on its wall-clock timeout with the batch
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
+        self._unsettled_send_time = time.monotonic()
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
