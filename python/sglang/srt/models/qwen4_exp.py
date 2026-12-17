@@ -2334,6 +2334,10 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _attn_mix_served(self, residual, prepared):
         g9 = self.__dict__.pop("_g9_prenorm", None)
+        if g9 is not None and ("used", residual.shape[0]) not in _GLUE9_LOGGED:  # once per row count, at capture
+            _GLUE9_LOGGED.add(("used", residual.shape[0]))
+            logger.info("GLUE9_PLE_TAIL normed %s rows=%d", "unused" if prepared or g9[0] is not residual
+                        else "used", residual.shape[0])
         out = self.attn_hyper_connection.mix(
             residual,
             normalized_input=self._hc_norms.attn_input if prepared
