@@ -767,7 +767,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         from sglang.srt.model_executor.runner_backend import q38_ab
 
-        key = replace(self._make_graph_key(1, attention_variant=None), variant_label="g4m", ab=q38_ab._cur)
+        key = replace(self._make_graph_key(1, attention_variant=None), variant_label="g4m", ab=q38_ab.graph_arm())
         return key if key in self._g4_keys else None
 
     def g5_composed(self, pv_graph, main_done, mkey, commit_graph=None):
@@ -1225,7 +1225,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             from sglang.srt.model_executor.runner_backend import q38_ab
 
-            mkey = replace(shape_key, variant_label="g4m", ab=q38_ab._cur)
+            mkey = replace(shape_key, variant_label="g4m", ab=q38_ab.graph_arm())
             mkey = mkey if mkey in self._g4_keys else None
         if g5 is not None or g5x is not None:
             if mkey != (g5 if g5 is not None else g5x):

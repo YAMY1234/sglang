@@ -95,6 +95,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import ab_variants, q38_ab
+from sglang.srt.speculative import graph1_compose as _g1
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -734,6 +735,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             read_done = self.device_module.Event()
             read_done.record()
+            # GRAPH1: recorded again once a deferred verify is launched
+            _g1.note_event(read_done)
             self.model_runner.shared_read_done_event = read_done
 
     def _build_ragged_verify_token_buckets(self) -> list[int]:

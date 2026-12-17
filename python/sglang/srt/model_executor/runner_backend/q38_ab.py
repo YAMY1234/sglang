@@ -31,6 +31,10 @@ _SEQ = [int(x) for x in (os.environ.get("SGLANG_Q38_AB_SEQ") or "").split(",") i
 # TOOLS16: SGLANG_Q38_AB_CAPTURE_ORDER "i,j,..." (a permutation of the arms) replaces capture order 0..n-1 per shape
 _CAPORD = [int(x) for x in (os.environ.get("SGLANG_Q38_AB_CAPTURE_ORDER") or "").split(",") if x.strip()] or list(
     range(len(_ARMS)))
+# GRAPH1: SGLANG_Q38_AB_SHARE "i,j,..." arms that replay arm 0's graphs (not captured): arms that differ only in how
+# the captured graphs are launched (_LAUNCH_ONLY keys), so no capture-order offset enters their contrast with arm 0
+_SHARE = frozenset(int(x) for x in (os.environ.get("SGLANG_Q38_AB_SHARE") or "").split(",") if x.strip())
+_LAUNCH_ONLY = frozenset({"SGLANG_GRAPH1_COMPOSE", "SGLANG_GLUE5_COMPOSE"})
 _BOOT: dict = {}  # boot values of the toggled keys, read at the first capture (after any env-default hooks)
 _GAP_S = 0.25  # a longer tick gap is idle time, not a round: it closes the block
 
@@ -304,6 +308,9 @@ KEYS = {
     # pv1 -> extend -> next draft composed launch (needs SGLANG_GLUE5_KEEP=1 booted)
     "SGLANG_GLUE5_RSD1": [],
     "SGLANG_GLUE5_COMPOSE": [],
+    # GRAPH1: target verify + post-verify (+ draft extend and next draft) as one parent launch (read per round; boot
+    # SGLANG_GLUE5_KEEP=1)
+    "SGLANG_GRAPH1_COMPOSE": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
@@ -367,6 +374,10 @@ def prepare():
     _BOOT.update({k: os.environ.get(k) for a in _ARMS for k in a})
     assert all(0 <= i < len(_ARMS) for i in _SEQ), f"SGLANG_Q38_AB_SEQ {_SEQ}: index outside 0..{len(_ARMS) - 1}"
     assert sorted(_CAPORD) == list(range(len(_ARMS))), f"SGLANG_Q38_AB_CAPTURE_ORDER {_CAPORD}: not a permutation"
+    for i in _SHARE:
+        assert 0 < i < len(_ARMS) and set(_ARMS[i]) - set(_ARMS[0]) <= _LAUNCH_ONLY and all(
+            _ARMS[i].get(k) == v for k, v in _ARMS[0].items() if k not in _LAUNCH_ONLY), (
+            f"SGLANG_Q38_AB_SHARE arm {i}: may differ from arm 0 only in {sorted(_LAUNCH_ONLY)}")
     bad = sorted({k for a in _ARMS for k in a} - set(KEYS))
     assert not bad, f"SGLANG_Q38_AB_ARMS: keys with no refresh hook {bad}; allowed: {sorted(KEYS)}"
     for k, why in _BOOT_ON.items():
@@ -393,8 +404,8 @@ def prepare():
                 assert got == want, f"q38_ab parser for {k} disagrees with {mod}.{attr}: {got!r} vs {want!r}"
     _ready = True
     apply(0)  # the server rests on arm 0 from the first capture on
-    logger.info("Q38_AB on: %d arms %s, block %d rounds, skip %d, pin file %r, capture order %s, seq %s", len(_ARMS),
-                _ARMS, BLOCK, SKIP, _PIN, _CAPORD, _SEQ)
+    logger.info("Q38_AB on: %d arms %s, block %d rounds, skip %d, pin file %r, capture order %s, seq %s, share %s",
+                len(_ARMS), _ARMS, BLOCK, SKIP, _PIN, _CAPORD, _SEQ, sorted(_SHARE))
 
 
 def apply(i: int) -> None:
@@ -413,13 +424,18 @@ def capture_arms(runner, shape_key):
     if type(runner).__name__ not in _LOGGED:
         _LOGGED.add(type(runner).__name__)
         logger.info("Q38_AB capture %s: %d arms per shape", type(runner).__name__, len(_ARMS))
-    return [(i, replace(shape_key, ab=i)) for i in _CAPORD]
+    return [(i, replace(shape_key, ab=i)) for i in _CAPORD if i not in _SHARE]
+
+
+def graph_arm() -> int:
+    """The arm whose captured graphs this round replays (arm 0 for a SGLANG_Q38_AB_SHARE arm)."""
+    return 0 if _cur in _SHARE else _cur
 
 
 def replay_key(shape_key, graphs):
-    if not ACTIVE or _cur == 0 or shape_key.ab:
+    if not ACTIVE or graph_arm() == 0 or shape_key.ab:
         return shape_key
-    k = replace(shape_key, ab=_cur)
+    k = replace(shape_key, ab=graph_arm())
     return k if k in graphs else shape_key
 
 

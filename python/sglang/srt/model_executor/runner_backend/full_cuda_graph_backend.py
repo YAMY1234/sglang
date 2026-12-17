@@ -30,6 +30,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.model_executor.runner_backend import q38_ab
+from sglang.srt.speculative import graph1_compose as _g1
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
 )
@@ -280,8 +281,11 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         shape_key = q38_ab.replay_key(shape_key, self._graphs)
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.GB)
-        with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+        graph = self._graphs[shape_key]
+        # GRAPH1: a composing round launches the target verify inside the post-verify parent graph
+        if not _g1.defer(graph):
+            with graph_pool_replay_scope():
+                graph.replay()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.GE)
         return self._outputs[shape_key]
