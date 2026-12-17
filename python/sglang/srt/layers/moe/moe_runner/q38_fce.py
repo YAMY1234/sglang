@@ -120,5 +120,5 @@ def q38_preflight():
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
     k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=ENGINE_OPTS)
-    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    cute.compile(k, *([Int64(0)] * 22), Int32(2560), *([Int64(0)] * 5), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem

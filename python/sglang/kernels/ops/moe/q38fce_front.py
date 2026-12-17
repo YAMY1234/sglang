@@ -463,10 +463,11 @@ class FceFrontRunner:
     def ready(self, w1) -> bool:
         return self.compiled is not None and w1.data_ptr() in self.tmaps
 
-    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0):
+    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0, pub=None):
         """w1 / s1 / w2 / s2: the rank's 128 local experts (trtllm-gen layout); a1 / a2: per local expert alphas (fp32);
         norm: the FC2 input scale (fp32 [1]); x [M, 2560] bf16 rows (row stride x.stride(0)); wgu [320, 2560],
-        wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x."""
+        wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x;
+        pub (opt pub): (the 4 ring slot base addresses, e2p [M, 10] int32)."""
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
         assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
         key = w1.data_ptr()
@@ -478,6 +479,7 @@ class FceFrontRunner:
         args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x), P(wgu), P(wd), P(p2t), P(cte), P(ctl),
                 P(nct), P(xq), P(xsf), P(self.act), P(self.sh), P(self.lines), P(self.g2), P(self.ctrl),
                 Int64(self.tsb[ts_slot % self.nts].data_ptr()), Int32(x.stride(0))]
+        args += [Int64(a) for a in pub[0]] + [P(pub[1])] if pub is not None else [Int64(0)] * 5
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:
             self.compiled = cute.compile(self.k, *args, stream)
