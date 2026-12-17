@@ -36,6 +36,16 @@ _visits: dict = {}
 _ndump = [0]
 _nsites = [0]
 _installed = [False]
+# CPATH1 DLYK delay probe. Boot env SGLANG_CPATH1_DLYK="REGEX@POS;..." (read at trace time, at most NT rules) puts a
+# spin at POS (pre: before griddepcontrol.wait, post: after it, trig: before launch_dependents) in every warp that
+# reaches it, in each kernel whose cid description matches REGEX (re.search). Rule r spins table[r] SM clocks, read
+# at run time from the ring tail, so a q38_ab arm sets it with SGLANG_CPATH1_DLYV="c0,c1,..." (set_dlyv; default 0).
+NT = 16
+_DLYK = [(r.rsplit("@", 1)[0], r.rsplit("@", 1)[1]) for r in (os.environ.get("SGLANG_CPATH1_DLYK") or "").split(";")
+         if r.strip()][:NT]
+_DESC: dict = {}
+_nspin = [0]
+_dlyv_seen: set = set()
 
 
 def _rank() -> int:
@@ -55,7 +65,7 @@ def alloc() -> int:
 
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CPATH1 stamp ring must be allocated before graph capture")
-        _ring = torch.zeros(N * 16, dtype=torch.int64, device="cuda")
+        _ring = torch.zeros(N * 16 + NT, dtype=torch.int64, device="cuda")  # tail: DLYK rule table
         _base = _ring.data_ptr()
         logger.info("CPATH1_STAMP ENGAGED rank=%d pid=%d dev=%d base=0x%x slots=%d dir=%s", _rank(), os.getpid(),
                     torch.cuda.current_device(), _base, N, DIR)
@@ -77,6 +87,7 @@ def _register(key, obj, desc_extra: str = "") -> int:
                 attrs[a] = repr(v)
         desc = "%s:%s:%d %s %s%s" % (key[0], key[1], key[2], type(obj).__name__ if obj is not None else "-",
                                      json.dumps(attrs, sort_keys=True), desc_extra)
+        _DESC[c] = desc
         logger.info("CPATH1_STAMP cid=%d rank=%d %s", c, _rank(), desc)
         if DIR:
             try:
@@ -126,6 +137,50 @@ def _asm(fmin: int, fmax: int, cid: int) -> str:
             "@cp1p red.global.max.u64 [cp1a], cp1g;\n}\n")
 
 
+def _rules(cid: int, pos: str) -> list:
+    import re
+
+    rs = [r for r, (rx, p) in enumerate(_DLYK) if p == pos and re.search(rx, _DESC.get(cid, ""))]
+    for r in rs:
+        logger.info("SGLANG_CPATH1_DLYK ENGAGED rank=%d rule=%d cid=%d pos=%s %s", _rank(), r, cid, pos,
+                    _DESC.get(cid, "")[:160])
+    return rs
+
+
+def _load(r: int, loc=None, ip=None):
+    from cutlass._mlir.dialects import llvm
+    from cutlass.cutlass_dsl import T
+
+    alloc()
+    return llvm.inline_asm(T.i64(), [], "ld.global.cg.u64 $0, [%d];" % (_base + N * 128 + 8 * r), "=l,~{memory}",
+                           has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+def _spin(v, loc=None, ip=None) -> None:
+    from cutlass._mlir.dialects import llvm
+
+    _nspin[0] += 1
+    lab = "CP1SPIN%d" % _nspin[0]
+    llvm.inline_asm(None, [v], "{\n.reg .u64 cp1a, cp1b;\n.reg .pred cp1q;\nmov.u64 cp1a, %clock64;\n" + lab + ":\n"
+                    "mov.u64 cp1b, %clock64;\nsub.u64 cp1b, cp1b, cp1a;\nsetp.lt.u64 cp1q, cp1b, $0;\n@cp1q bra "
+                    + lab + ";\n}\n", "l,~{memory}", has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc, ip=ip)
+
+
+def set_dlyv(value) -> None:
+    """q38_ab arm switch (outside capture): rule clocks for the next replays, written in current-stream order."""
+    if not DIR:
+        return
+    import torch
+
+    alloc()
+    v = [int(x) for x in (value or "").split(",") if x.strip()][:NT]
+    _ring[N * 16:].copy_(torch.tensor(v + [0] * (NT - len(v)), dtype=torch.int64))
+    if tuple(v) not in _dlyv_seen:
+        _dlyv_seen.add(tuple(v))
+        logger.info("SGLANG_CPATH1_DLYV ENGAGED rank=%d clocks=%s rules=%s", _rank(), v, _DLYK)
+
+
 def _emit(fmin: int, fmax: int, cid: int, loc=None, ip=None) -> None:
     from cutlass._mlir.dialects import llvm
 
@@ -147,13 +202,21 @@ def install() -> None:
     @dsl_user_op
     def griddepcontrol_wait(*, loc=None, ip=None) -> None:
         c = _cid()
+        for r in _rules(c, "pre"):
+            _spin(_load(r, loc, ip), loc, ip)
+        vs = [_load(r, loc, ip) for r in _rules(c, "post")]  # issued before the wait: its latency stays hidden
         _emit(2, 3, c, loc, ip)
         ow(loc=loc, ip=ip)
         _emit(4, 5, c, loc, ip)
+        for v in vs:
+            _spin(v, loc, ip)
 
     @dsl_user_op
     def griddepcontrol_launch_dependents(*, loc=None, ip=None) -> None:
-        _emit(6, 7, _cid(), loc, ip)
+        c = _cid()
+        for r in _rules(c, "trig"):
+            _spin(_load(r, loc, ip), loc, ip)
+        _emit(6, 7, c, loc, ip)
         ol(loc=loc, ip=ip)
 
     for m in (A, W):
