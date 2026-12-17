@@ -310,8 +310,8 @@ class _SplitKFoldKernel(_SplitKKernel):
         return ent
 
     @cute.jit
-    def _resolve_blocks_f(self, mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs):
-        """_resolve_blocks with the new-token marks."""
+    def _resolve_blocks_f(self, mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs, hook):
+        """_resolve_blocks with the new-token marks; hook() runs between the block-index loads and the map loads."""
         ib: cutlass.Constexpr = self.ib
         ratio: cutlass.Constexpr = self.ratio
         tps: cutlass.Constexpr = self.tps
@@ -324,14 +324,23 @@ class _SplitKFoldKernel(_SplitKKernel):
         tail_start = (qpos + 1) // ratio * ratio
         tail_cnt = cutlass.max(cutlass.min(qpos + 1, length) - tail_start, 0)
         count = n_blk + tail_cnt
-        for ti in cutlass.range_constexpr(-(-(tps * CAP) // THREADS)):
+        nti: cutlass.Constexpr = -(-(tps * CAP) // THREADS)
+        bv = cute.make_rmem_tensor(cute.make_layout((nti,), stride=(1,)), cutlass.Int32)
+        for ti in cutlass.range_constexpr(nti):
+            col = t0 * CAP + tidx + ti * THREADS
+            if const_expr(self.tok_in):
+                bv[ti] = cutlass.Int32(mIdx[row, ratio * cutlass.min(col // ratio, ib - 1)])
+            else:
+                bv[ti] = cutlass.Int32(mIdx[row, cutlass.min(col // ratio, ib - 1)])
+        hook()
+        for ti in cutlass.range_constexpr(nti):
             cl = tidx + ti * THREADS
             col = t0 * CAP + cl
             if const_expr(self.tok_in):
-                tb = mIdx[row, ratio * cutlass.min(col // ratio, ib - 1)]
+                tb = bv[ti]
                 blk = cutlass.Int32(cutlass.select_(tb >= 0, tb // ratio, cutlass.Int32(-1)))
             else:
-                blk = mIdx[row, cutlass.min(col // ratio, ib - 1)]
+                blk = bv[ti]
             toff = col - n_blk
             tail = tail_start + toff
             pos = cutlass.Int32(cutlass.select_(
@@ -353,8 +362,8 @@ class _SplitKFoldKernel(_SplitKKernel):
 
     @cute.jit
     def _resolve_lookup_f(self, mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
-                          lane, row, t0, locs):
-        """_resolve_lookup with the new-token marks."""
+                          lane, row, t0, locs, hook):
+        """_resolve_lookup with the new-token marks; hook() runs once the row's first-level loads are issued."""
         tps: cutlass.Constexpr = self.tps
         width: cutlass.Constexpr = self.width
         req = cutlass.Int32(mReq[row])
@@ -362,8 +371,9 @@ class _SplitKFoldKernel(_SplitKKernel):
         length = mLen[row]
         active = mLoc[row] != 0
         lreq = cutlass.min(cutlass.max(cutlass.Int32(mLreq[row]), 0), cute.size(mIdx, mode=[0]) - 1)
-        base = cutlass.Int32(mCap[lreq])
         lq = cutlass.Int32(mLqpos[row])
+        hook()
+        base = cutlass.Int32(mCap[lreq])
         cnt = cutlass.Float32(0.0)
         for ci in cutlass.range_constexpr(-(-width // THREADS)):
             c = tidx + ci * THREADS
@@ -421,6 +431,19 @@ class _SplitKFoldKernel(_SplitKKernel):
                 _cp16z(ks, k_base + ko, n)
                 _cp16z(vs, v_base + vo, n)
         cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def _load_cs(self, mCS, posv, cs, warp_i, lane):
+        """cos / sin of the rotary lanes (pair j at column j, its sine at j + 32) at their positions."""
+        spw: cutlass.Constexpr = -(-4 * self.nr // WARPS)
+        for si in cutlass.range_constexpr(spw):
+            s = warp_i + si * WARPS
+            if const_expr(not (self.diag & 2)):
+                if s < self.nr:
+                    for h in cutlass.range_constexpr(2):
+                        ca = _addr(mCS, (posv[2 * si + h], (2 * lane + h) % 32))
+                        cs[4 * si + h] = _ldg_f32(ca)
+                        cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
 
     @cute.jit
     def _patch0(self, warp_i, lane, sTok, raw, nk, nv):
@@ -574,25 +597,24 @@ class _SplitKFoldKernel(_SplitKKernel):
         for r in cutlass.range_constexpr(rows):
             locs[r] = cutlass.Int64(mLoc[r])
 
-        # 2. The split's tokens (new tokens' slots marked), as the stock kernel resolves them.
-        if const_expr(self.tail > 0):
-            self._resolve_lookup_f(mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
-                                   lane, row, t0, locs)
-        else:
-            self._resolve_blocks_f(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs)
-
-        # 3. cos / sin of the rotary lanes (in flight through the barrier and tile 0's issue), each segment's sum of
-        # squares (the stock lane tree), v of every new token cast to e4m3 into sNewV.
+        # 2. The split's tokens (new tokens' slots marked), as the stock kernel resolves them; between its first-level
+        # loads and its dependent ones, cos / sin of the rotary lanes (their positions land with the first level).
         cs = cute.make_rmem_tensor(cute.make_layout((4 * spw,), stride=(1,)), cutlass.Float32)
         cs.fill(0.0)
-        for si in cutlass.range_constexpr(spw):
-            s = warp_i + si * WARPS
-            if const_expr(not (self.diag & 2)):
-                if s < nr:
-                    for h in cutlass.range_constexpr(2):
-                        ca = _addr(mCS, (posv[2 * si + h], (2 * lane + h) % 32))
-                        cs[4 * si + h] = _ldg_f32(ca)
-                        cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
+        load_cs = functools.partial(self._load_cs, mCS, posv, cs, warp_i, lane)
+
+        if const_expr(self.tail > 0):
+            self._resolve_lookup_f(mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
+                                   lane, row, t0, locs, load_cs)
+        else:
+            self._resolve_blocks_f(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs, load_cs)
+        cute.arch.sync_threads()
+
+        # 3. Tile 0's pool rows in flight (new-token entries deferred); meanwhile each segment's sum of squares (the
+        # stock lane tree) and v of every new token cast to e4m3 into sNewV.
+        k_base = pK.toint()
+        v_base = pV.toint()
+        self._issue_f(0, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk_addr, nv_addr, True)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             xf = _bf16x2_f32(xr[si])
@@ -616,11 +638,7 @@ class _SplitKFoldKernel(_SplitKKernel):
                 _sts16(nv_addr + t * dim + e, _e4m3x2(vf[0], vf[1]))
         cute.arch.sync_threads()
 
-        # 4. Tile 0's pool rows in flight (new-token entries deferred), then normalize, RoPE, round: q heads into sQ,
-        # new k rows into sNewK (e4m3).
-        k_base = pK.toint()
-        v_base = pV.toint()
-        self._issue_f(0, warp_i, lane, kvh, sTok, raw, k_base, v_base, nk_addr, nv_addr, True)
+        # 4. Normalize, RoPE, round: q heads into sQ, new k rows into sNewK (e4m3).
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             n = s % nr
