@@ -2304,6 +2304,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
             _log_gdn5_once(rows)
         return core, None if lmp else z
 
+    def _gdn5_lmp2_slot(self, layer_id, out):
+        """Per-layer `normalized` slot for GDN5 LMP2 (shaped as `out`), BF16 0xFFFF when allocated; registered with
+        the publish GEMM, which polls only registered inputs."""
+        slots = self.__dict__.setdefault("_gdn5_slots2", {})
+        key = (layer_id, out.device.index)
+        if key not in slots:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("SGLANG_GDN5_LMP2: slots are allocated by an eager verify before graph capture")
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import LMP2_SLOTS
+
+            t = torch.full(tuple(out.shape), -1, dtype=torch.int16, device=out.device).view(torch.bfloat16)
+            LMP2_SLOTS.add(t.data_ptr())
+            slots[key] = t
+            logger.info("GDN5_LMP2_SLOT layer=%d shape=%s", layer_id, tuple(out.shape))
+        return slots[key]
+
     def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels):
         """Per-layer Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free."""
         slots = self.__dict__.setdefault("_gdn5_slots", {})
@@ -3410,7 +3426,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if _g4.admits(seq_len):
                 _g4.log_engaged("core", seq_len, f" grid={seq_len // 4 * HV} fused_norm=1")
 
-            normalized = torch.empty_like(out) if norm_weight is not None else None
+            # GDN5 LMP2 (read per call, q38_ab key; same bits): `normalized` is a per-layer slot the out_proj polls
+            lmp2 = (norm_weight is not None and seq_len == 4 and os.environ.get("SGLANG_GDN5_LMP2", "0") == "1")
+            normalized = (self._gdn5_lmp2_slot(layer.layer_id, out) if lmp2 else torch.empty_like(out)
+                          ) if norm_weight is not None else None
             result = core(
                 packed_qkv, a, b, layer.A_log, layer.dt_bias,
                 layer_cache.temporal, d_cache, layer_cache.replayssm_k,
@@ -3418,7 +3437,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer_cache.replayssm_rawk, cache_indices, replay_indices,
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
-                z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp,
+                z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp, lmp2=lmp2,
             )
             if gdn5_lmp:
                 self._gdn5_lmp_core = True

@@ -64,7 +64,7 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, lmp=0):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1, lmp=0, lmp2=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -73,6 +73,10 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if lmp:
         defs["LMP"] = 1
+        defs["LMP_NR"] = int(lmp == 2)
+    if lmp2:
+        defs["LMP2"] = 1
+        defs["LMP2_NR"] = int(lmp2 == 2)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -100,13 +104,16 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128, lmp=False):
+         normalized=None, eps=1e-6, vrows=128, lmp=False, lmp2=False):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
     Cursors/checkpoint belong to completed prior steps; caller must join commit.
     lmp (GDN5): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet written); the core polls them
     instead of waiting on the front's grid and puts them back to 0xFFFF when it ends. Rows 4, fused norm only.
+    lmp2 (GDN5): `normalized` is a per-layer slot the out_proj polls; each CTA puts its slice back to 0xFFFF and
+    fences before it releases the out_proj. Rows 4, fused norm only.
+    lmp / lmp2 == "nr": rig floors only (no reset: a replay of the same inputs finds the data already there).
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -137,8 +144,10 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused RMS requires a full-head owner")
     if fused and (z is None or norm_weight is None):
         raise ValueError("fused norm needs z and norm_weight")
-    if lmp and (not fused or rows != 4 or vrows != 128):
-        raise ValueError("GDN5 LMP needs rows 4 and the fused norm")
+    if (lmp or lmp2) and (not fused or rows != 4 or vrows != 128):
+        raise ValueError("GDN5 LMP / LMP2 need rows 4 and the fused norm")
+    if lmp2 and (not normalized.is_contiguous() or normalized.data_ptr() % 16):
+        raise ValueError("GDN5 LMP2 needs a contiguous 16-byte aligned normalized slot")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -160,7 +169,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
                     int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o,
-                    int(bool(lmp)))
+                    2 if lmp == "nr" else int(bool(lmp)), 2 if lmp2 == "nr" else int(bool(lmp2)))
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
@@ -170,7 +179,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
     attrs = [attr]
-    if lmp:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
+    if lmp and lmp != "nr":  # GDN5: one cluster per key head's value-head group (the q / k reset waits for it)
         cl = cu.CUlaunchAttribute()
         cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
         cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv // hk, 1, 1

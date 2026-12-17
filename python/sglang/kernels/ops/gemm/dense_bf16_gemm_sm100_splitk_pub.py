@@ -32,6 +32,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
 from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk as _base
+from sglang.kernels.ops.gemm import gdn5_bpoll as _bp
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _AB_BUFFER_ALIGN_BYTES,
     _MAILBOX_ALIGN_BYTES,
@@ -56,8 +57,11 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
 
-    def __init__(self, *, fuse: bool = False, rank: int = 0, **kw) -> None:
+    def __init__(self, *, fuse: bool = False, rank: int = 0, lmp2: bool = False, **kw) -> None:
         super().__init__(**kw)
+        # GDN5 LMP2 (SGLANG_GDN5_LMP2=1): B (the GDN core's per-layer `normalized` slot) by Lamport polls, no
+        # griddepcontrol.wait; needs every k tile resident at once (k tiles per CTA == stages) and mma_n 8.
+        self.lmp2 = bool(lmp2)
         self.fuse = bool(fuse)
         self.rank = int(rank)
         if self.fuse:
@@ -263,17 +267,30 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 True,
             )
         elif warp_idx == 1:
-            self.dma_warp(
-                bar_full,
-                bar_empty,
-                bar_tma_epilog,
-                cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
-                sB,
-                cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
-                k_tile_start,
-                k_tile_count,
-                False,
-            )
+            if cutlass.const_expr(self.lmp2):
+                self.dma_b_lmp(
+                    bar_full,
+                    bar_empty,
+                    Int32(sB.iterator.toint()),
+                    Int64(mB.iterator.toint())
+                    + (Int64(n_idx * self.cta_n) * Int64(cute.crd2idx((1, 0, 0), mB.layout))
+                       + Int64(k_tile_start * self.cta_k)) * 2,
+                    Int64(cute.crd2idx((1, 0, 0), mB.layout)) * 2,
+                    cute.size(mB, mode=[0]) - n_idx * self.cta_n,
+                    k_tile_count,
+                )
+            else:
+                self.dma_warp(
+                    bar_full,
+                    bar_empty,
+                    bar_tma_epilog,
+                    cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
+                    sB,
+                    cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                    k_tile_start,
+                    k_tile_count,
+                    False,
+                )
         elif warp_idx == 2:
             self.mma_warp(
                 bar_full,
@@ -314,6 +331,30 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 mL1.iterator.toint(),
                 mL2.iterator.toint(),
             )
+
+    @cute.experimental.jit
+    def dma_b_lmp(
+        self,
+        bar_full,
+        bar_empty,
+        s_base: cutlass.Int32,
+        g_base: cutlass.Int64,
+        row_stride: cutlass.Int64,
+        rows_valid: cutlass.Int32,
+        k_tile_count: cutlass.Int32,
+    ):
+        """GDN5 LMP2: every B stage by polled loads from this warp (no PDL wait), then one plain arrival per stage on
+        bar_full (the A arrival carries the TMA bytes). Same smem bytes as the TMA path. TAW (early_trigger 2)
+        releases dependents once B is in, where the served path releases them after its wait."""
+        lane = cute.arch.lane_idx()
+        _bp.fill_b_poll(s_base, g_base, row_stride, rows_valid, lane, self.num_ab_stage)
+        cute.arch.sync_warp()
+        if cutlass.const_expr(self.use_pdl and self.early_trigger == 2):
+            cute.arch.griddepcontrol_launch_dependents()
+        with cute.arch.elect_one():
+            for stage in cutlass.range_constexpr(self.num_ab_stage):
+                cute.arch.mbarrier_arrive(bar_full + stage)
+        self._drain_producer(bar_empty, cutlass.Int32(0), k_tile_count)
 
     @cute.experimental.jit
     def epilog_warp_pub(
@@ -534,16 +575,20 @@ def _get_compiled_pub(
     early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
+    lmp2: bool = False,
 ):
     import torch
 
     with torch.cuda.device(device_index):
+        if lmp2:
+            print(f"GDN5_LMP2_COMPILE tactic={tuple(tactic)} pdl={int(use_pdl)} trigger={early_trigger}", flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
-                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank
+                tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
+                lmp2=lmp2,
             ),
             a,
             b,
@@ -562,11 +607,28 @@ def _trigger_mode():
     return 2 if os.environ.get("SGLANG_PDLR1_TAW", "0") == "1" else _base.splitk_early_trigger()
 
 
+#: GDN5 LMP2: data_ptr of every per-layer `normalized` slot (BF16 0xFFFF reset by the core LMP2 build).
+LMP2_SLOTS: set = set()
+
+
+def _lmp2(a, tactic: SplitKTactic, own) -> bool:
+    """GDN5 LMP2 (SGLANG_GDN5_LMP2=1, read per call, q38_ab key): polled B when `a` is a registered slot of 4 rows
+    and every k tile fits the stages."""
+    if os.environ.get("SGLANG_GDN5_LMP2", "0") != "1" or a.data_ptr() not in LMP2_SLOTS:
+        return False
+    ok = (own is None and a.shape[0] == 4 and tactic.mma_n == 8
+          and a.shape[1] // 128 // tactic.split_k == tactic.ab_stages and a.shape[1] % (128 * tactic.split_k) == 0)
+    if not ok:
+        raise RuntimeError(f"SGLANG_GDN5_LMP2: slot input but tactic {tuple(tactic)} / rows {a.shape[0]} unsupported")
+    return True
+
+
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank),
+        _lmp2(a, tactic, None if not fuse else ()),
     )
 
 
@@ -587,7 +649,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, _lmp2(a, tactic, own),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]

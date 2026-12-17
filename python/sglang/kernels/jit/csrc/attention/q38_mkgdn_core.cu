@@ -53,6 +53,18 @@ typedef unsigned int u32;
 #if LMP && !FUSED_NORM
 #error LMP needs the fused norm (z is one of the polled inputs)
 #endif
+#ifndef LMP_NR
+#define LMP_NR 0  // GDN5 rig floor: LMP polls but never resets (a replay of the same step finds the data already there)
+#endif
+#ifndef LMP2_NR
+#define LMP2_NR 0  // GDN5 rig floor: LMP2 without the entry reset (out_proj never waits)
+#endif
+#ifndef LMP2
+#define LMP2 0  // GDN5 LMP2: out_proj polls `normalized` (p.y); this CTA resets its slice before it releases out_proj
+#endif
+#if LMP2 && !(FUSED_NORM && VROWS == VD && TT * 32 == NW * 32 && TRIGGER == 2)
+#error LMP2 needs the fused norm, one CTA a head, TT == NW (one row a warp) and the trigger at entry
+#endif
 #define MT (VROWS / (16 * NW))
 #if FUSED_NORM && VROWS != 128
 #error full-head RMS requires VROWS=128
@@ -260,6 +272,16 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   long long st_[8];
   st_[0] = prof_time();
 #endif
+#if LMP2 && !LMP2_NR
+  {
+    // the step's out_proj polls this slice for non-0xFFFF: put the sentinel back (earlier step's values) and make it
+    // visible before out_proj can launch; every later store to it is after the __syncthreads in program order
+    u16* yr = p.y + (row0 + warp) * p.y_stride + hv * VD + lane * 4;
+    asm volatile("st.global.v2.u32 [%0], {%1, %1};" ::"l"(yr), "r"(0xffffffffu) : "memory");
+    __threadfence();
+    __syncthreads();
+  }
+#endif
 #if TRIGGER == 2
   pdl_launch();
 #endif
@@ -293,7 +315,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       p.o_out[((row0 + t) * HV + hv) * VD + tid] = 0;
 #endif
     }
-#if LMP
+#if LMP && !LMP_NR
     asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
     lmp_tail(p, row0, hv, hk, tid);
 #endif
@@ -439,7 +461,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       if (clock64() - t_lim > (1ll << 33)) __trap();  // ~3.5 s: a front that never stores is a bug, not a wait
     }
   }
+#if !LMP_NR
   asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+#endif
   STAMP(2, bflo(QR[0].x) + bflo(KR[3].w));
 #else
   // ---------------- the wait: the step's activations from here on ----------------
@@ -918,7 +942,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
 #endif
 #endif  // FUSED_NORM
-#if LMP
+#if LMP && !LMP_NR
   lmp_tail(p, row0, hv, hk, tid);
 #endif
 #if PROF
