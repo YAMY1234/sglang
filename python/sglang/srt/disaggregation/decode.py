@@ -216,37 +216,49 @@ def is_decode_local_prefill(req: Req) -> bool:
     )
 
 
-# Bytes per token a local prefill step is assumed to need before one is measured:
-# the activation slope of SGLang's own memory plan (pre_capture_activation_reserve_mb).
+# Bytes per DP-gathered token a local prefill step is assumed to need before one
+# is measured: the activation slope of SGLang's own memory plan
+# (pre_capture_activation_reserve_mb).
 _LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN = 1.5 * (1 << 20)
-# Share of the activation room a local prefill step may use (allocator packing).
+# Share of the activation room a local prefill step may use: the rest is for
+# what a step's first run at a new size allocates beyond the measured scaling
+# (lazily loaded kernels and communicator buffers, grown caches).
 _LOCAL_PREFILL_ROOM_SHARE = 0.9
 
 
 class DecodeLocalPrefillBudget:
-    """Per-rank chunk of a decode-local prefill (`is_decode_local_prefill`).
+    """Per-rank chunk of a decode-local prefill (`is_decode_local_prefill`),
+    the same on every DP rank.
 
-    Under DP attention every rank's MoE runs on the DP-gathered tokens, so a
-    step's memory is the sum of all ranks' chunks times the per-token peak. Each
-    rank takes an equal share of what the activation room (after the KV pool and
-    graphs, minimum over ranks) holds at the peak measured on the largest local
-    step so far.
+    Under DP attention every rank runs the MoE on the DP-gathered tokens, so a
+    step's transient memory on a rank is f + a * own + b * gathered. After each
+    step with an extend in the DP batch, every rank gathers (MLP sync,
+    `local_row`) its transient peak in that step and its free activation room,
+    so every rank holds the same observations and picks the same chunk: the
+    largest whose every-rank-full step fits the smallest room
+    (`per_rank_tokens`), at most twice the largest step measured.
     """
 
     def __init__(self, room_bytes: int, dp_size: int, page_size: int):
-        self.room_bytes = room_bytes
         self.dp_size = dp_size
         self.page_size = page_size
-        self.bytes_per_token = _LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN
-        self.measured_tokens = 0
-        self._pending: Optional[Tuple[ScheduleBatch, int]] = None
+        self.room = room_bytes
+        # Measured steps as (transient bytes, chunk tokens per byte), keeping
+        # only those no other step beats on both.
+        self.steps: List[Tuple[int, float]] = []
+        # Least squares of transient GiB on (1, own, gathered) in kilotokens.
+        self._normal = np.zeros((3, 4))
+        self._largest = 0
+        self._row = (0, room_bytes >> 10)
+        self._armed: Optional[Tuple[int, List[int]]] = None
         if self.per_rank_tokens() < page_size:
             raise RuntimeError(
                 f"SGLANG_DISAGG_DECODE_LOCAL_PREFILL: the activation room "
                 f"({room_bytes / (1 << 30):.2f} GiB, minimum over {dp_size} DP "
                 f"ranks) cannot hold one page per DP rank at "
-                f"{self.bytes_per_token / (1 << 10):.0f} KiB per gathered token; "
-                f"lower --mem-fraction-static or turn the local prefill off."
+                f"{_LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN / (1 << 10):.0f} KiB per "
+                f"gathered token; lower --mem-fraction-static or turn the local "
+                f"prefill off."
             )
 
     @classmethod
@@ -260,44 +272,97 @@ class DecodeLocalPrefillBudget:
         return cls(int(room.item()), dp_size, page_size)
 
     def per_rank_tokens(self) -> int:
-        dp_tokens = self.room_bytes * _LOCAL_PREFILL_ROOM_SHARE / self.bytes_per_token
-        return int(dp_tokens) // self.dp_size // self.page_size * self.page_size
+        share = self.room * _LOCAL_PREFILL_ROOM_SHARE
+        if not self.steps:
+            tokens = share / (_LOCAL_PREFILL_PRIOR_BYTES_PER_TOKEN * self.dp_size)
+            return int(tokens) // self.page_size * self.page_size
+        # A step that ran with transient t, o own and G gathered tokens bounds
+        # one with c per rank by t * max(1, c / o, dp * c / G) (f, a, b >= 0).
+        q = max((q for t, q in self.steps if t <= share), default=min(self.steps)[1])
+        tokens = share * q
+        fit = self._fit()
+        if fit is not None:
+            f, a, b = fit
+            tokens = max(tokens, (share / (1 << 30) - f) / (a + b * self.dp_size) * 1024)
+        tokens = min(tokens, 2 * self._largest)
+        return int(tokens) // self.page_size * self.page_size
 
     def chunk(self, cap: int) -> int:
-        """This rank's chunk for the next local step, after reading the last one."""
-        if self._pending is not None:
-            batch, base = self._pending
-            self._pending = None
-            gathered = sum(batch.global_num_tokens or [batch.extend_num_tokens])
-            peak = torch.cuda.max_memory_allocated() - base
-            if gathered >= self.measured_tokens and peak > 0:
-                before = self.per_rank_tokens()
-                self.measured_tokens = gathered
-                self.bytes_per_token = peak / gathered
-                if self.per_rank_tokens() < self.page_size:
-                    raise RuntimeError(
-                        f"decode local prefill: {gathered} gathered tokens peaked at "
-                        f"{self.bytes_per_token / (1 << 10):.0f} KiB per token; the "
-                        f"activation room {self.room_bytes / (1 << 30):.2f} GiB cannot "
-                        f"hold one page per DP rank."
-                    )
-                if self.per_rank_tokens() != before:
-                    logger.info(
-                        "Decode local prefill budget: %d gathered tokens peaked at "
-                        "%.0f KiB/token; room %.2f GiB -> %d tokens per DP rank (cap %d).",
-                        gathered,
-                        self.bytes_per_token / (1 << 10),
-                        self.room_bytes / (1 << 30),
-                        self.per_rank_tokens(),
-                        cap,
-                    )
-        return min(cap, self.per_rank_tokens())
+        """This rank's chunk for the next local step."""
+        tokens = self.per_rank_tokens()
+        if tokens < self.page_size:
+            raise RuntimeError(
+                f"decode local prefill: the activation room "
+                f"{self.room / (1 << 30):.2f} GiB holds no page per DP rank at the "
+                f"measured cost (f, a, b) = {self._fit()}."
+            )
+        return min(cap, tokens)
 
-    def started(self, batch: ScheduleBatch) -> None:
-        """A local step is about to run: its peak is read at the next ``chunk``."""
-        base = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
-        self._pending = (batch, base)
+    def local_row(self) -> Tuple[int, int]:
+        """(transient peak KiB of the step armed last, free room KiB) this rank
+        gathers; measured only right after a step this budget armed."""
+        if self._armed is not None:
+            free, _ = torch.cuda.mem_get_info()
+            allocated = torch.cuda.memory_allocated()
+            self._row = (
+                (torch.cuda.max_memory_allocated() - self._armed[0]) >> 10,
+                (free + torch.cuda.memory_reserved() - allocated) >> 10,
+            )
+        return self._row
+
+    def on_gather(self, is_extend_in_batch: bool, global_num_tokens, rows) -> None:
+        """After an MLP-sync gather: take every rank's row of the armed step, and
+        arm the step about to run if it has an extend in the DP batch. ``rows``
+        returns [(peak KiB, room KiB)] per DP rank."""
+        if self._armed is not None:
+            gathered = self._armed[1]
+            self._armed = None
+            rows = rows()
+            before = self.per_rank_tokens()
+            self.room = min((room for _, room in rows if room > 0), default=0) << 10
+            total = sum(gathered)
+            for own, (peak, _) in zip(gathered, rows):
+                if peak > 0:
+                    self._observe(own, total, peak << 10)
+            if self.per_rank_tokens() != before:
+                logger.info(
+                    "Decode local prefill budget: step %s peaked at %s KiB; room "
+                    "%.2f GiB, (f GiB, a, b GiB per 1k tokens) %s -> %d tokens per "
+                    "DP rank.",
+                    gathered,
+                    [peak for peak, _ in rows],
+                    self.room / (1 << 30),
+                    self._fit(),
+                    self.per_rank_tokens(),
+                )
+        if is_extend_in_batch:
+            self._armed = (torch.cuda.memory_allocated(), list(global_num_tokens))
+            torch.cuda.reset_peak_memory_stats()
+
+    def _observe(self, own: int, gathered: int, transient: int) -> None:
+        x = np.array([1.0, own / 1024, gathered / 1024])
+        self._normal += np.outer(x, np.append(x, transient / (1 << 30)))
+        per_rank = min(own, gathered / self.dp_size)
+        self._largest = max(self._largest, own, gathered / self.dp_size)
+        if per_rank <= 0:
+            return
+        q = per_rank / transient
+        if any(t <= transient and q2 >= q for t, q2 in self.steps):
+            return
+        self.steps = [
+            (t, q2) for t, q2 in self.steps if not (transient <= t and q >= q2)
+        ] + [(transient, q)]
+
+    def _fit(self) -> Optional[Tuple[float, float, float]]:
+        """(f GiB, a, b GiB per 1k tokens), once steps of three independent
+        shapes have run and every term is non-negative."""
+        normal, rhs = self._normal[:, :3], self._normal[:, 3]
+        if np.linalg.matrix_rank(normal) < 3:
+            return None
+        f, a, b = np.linalg.solve(normal, rhs)
+        if min(f, a, b) < 0:
+            return None
+        return float(f), float(a), float(b)
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -4912,9 +4977,7 @@ class SchedulerDisaggregationDecodeMixin:
             self.waiting_queue, self.chunked_prefill_size, self.max_prefill_tokens = (
                 saved
             )
-        if plan.batch_to_run is not None:
-            budget.started(plan.batch_to_run)
-        elif self.chunked_req is None and local_queue:
+        if plan.batch_to_run is None and self.chunked_req is None and local_queue:
             req = local_queue[0]
             full = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
             window = min(full, chunk)

@@ -47,6 +47,7 @@ class TestDPBalanceStats(CustomTestCase):
         wait_seconds=None,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
+        local_prefill_budget=None,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -132,7 +133,23 @@ class TestDPBalanceStats(CustomTestCase):
                 require_mlp_tp_gather=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                local_prefill_budget=local_prefill_budget,
             )
+
+    def test_local_prefill_rows_are_gathered_for_the_budget(self):
+        budget = Mock()
+        budget.local_row.return_value = (5, 7)
+        self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=4,
+            peer_tokens=8,
+            local_prefill_budget=budget,
+        )
+        is_extend, global_num_tokens, rows = budget.on_gather.call_args.args
+        self.assertFalse(is_extend)
+        self.assertEqual(global_num_tokens, [4, 8])
+        # Both rows carry this rank's (peak, room); the peer copies the local row.
+        self.assertEqual(rows(), [[5, 7], [5, 7]])
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(
@@ -485,6 +502,29 @@ class TestDPShutdownVote(CustomTestCase):
         self.assertEqual(info._get_fallback_tensor(device="cpu")[11].item(), 0)
         info.finalize_local()
         self.assertTrue(info.any_shutting_down)
+
+    def test_local_prefill_columns_precede_departure(self):
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=1,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.IDLE.value,
+            local_prefill_peak_kib=5,
+            local_prefill_room_kib=7,
+        )
+        local = info._get_local_tensor(device="cpu")
+        fallback = info._get_fallback_tensor(device="cpu")
+        self.assertEqual(local.numel(), fallback.numel())
+        self.assertEqual(fallback[13:15].tolist(), [0, 0])
+        info.finalize_local()
+        self.assertEqual(info.local_prefill_rows(), [[5, 7]])
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

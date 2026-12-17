@@ -67,8 +67,15 @@ def _cuda(allocated=0, peak=0, free=0, reserved=0):
     return patch("sglang.srt.disaggregation.decode.torch.cuda", cuda)
 
 
-def _step(global_num_tokens):
-    return SimpleNamespace(global_num_tokens=global_num_tokens, extend_num_tokens=0)
+def _run_step(budgets, global_num_tokens, peaks, rooms):
+    """One step with an extend in the DP batch: every budget arms at its
+    gather, and takes every rank's (peak, room) row at the next one."""
+    for budget in budgets:
+        with _cuda():
+            budget.on_gather(True, global_num_tokens, None)
+    rows = [[int(peak) >> 10, int(room) >> 10] for peak, room in zip(peaks, rooms)]
+    for budget in budgets:
+        budget.on_gather(False, None, lambda: rows)
 
 
 def _scheduler():
@@ -194,8 +201,6 @@ class TestDecodeLocalPrefill(CustomTestCase):
             scheduler.get_new_local_prefill_batch(running)
         self.assertEqual(seen, [(16, 16)])
         queue.local_prefill_budget.chunk.assert_called_once_with(32)
-        # The step that runs is measured at the next pass.
-        queue.local_prefill_budget.started.assert_called_once_with(batch)
 
     def test_budget_is_the_room_over_the_dp_ranks(self):
         budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
@@ -211,51 +216,110 @@ class TestDecodeLocalPrefill(CustomTestCase):
     def test_measure_reads_free_and_cached_memory(self):
         with _cuda(allocated=200 * GIB, free=10 * GIB, reserved=205 * GIB):
             budget = DecodeLocalPrefillBudget.measure(None, dp_size=4, page_size=128)
-        self.assertEqual(budget.room_bytes, 15 * GIB)
+        self.assertEqual(budget.room, 15 * GIB)
 
-    def test_a_measured_step_sets_the_per_token_cost(self):
-        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
-        prior_tokens = budget.per_rank_tokens()
-        gathered = 16 * prior_tokens
-        with _cuda(allocated=100 * GIB, peak=100 * GIB + gathered * 256 * KIB):
-            budget.started(_step([prior_tokens] * 16))
-            chunk = budget.chunk(1 << 20)
-        self.assertEqual(budget.bytes_per_token, 256 * KIB)
-        self.assertEqual(chunk, int(15 * GIB * 0.9 / (256 * KIB)) // 16 // 128 * 128)
-        self.assertGreater(chunk, prior_tokens)
-
-    def test_a_smaller_step_keeps_the_larger_measurement(self):
+    def test_a_decode_step_reads_no_counter(self):
         budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
-        with _cuda(allocated=0, peak=8192 * 300 * KIB):
-            budget.started(_step([2048] * 4))
-            budget.chunk(1 << 20)
-        with _cuda(allocated=0, peak=1024 * 900 * KIB):
-            budget.started(_step([1024, 0, 0, 0]))
-            budget.chunk(1 << 20)
-        self.assertEqual(budget.bytes_per_token, 300 * KIB)
-        self.assertEqual(budget.measured_tokens, 8192)
+        rows = MagicMock()
+        with _cuda() as cuda:
+            budget.on_gather(False, [48] * 4, rows)
+            self.assertEqual(budget.local_row(), (0, 15 * GIB >> 10))
+        cuda.mem_get_info.assert_not_called()
+        cuda.reset_peak_memory_stats.assert_not_called()
+        rows.assert_not_called()
 
-    def test_every_rank_full_never_exceeds_the_room(self):
-        # The DEP16 crash shape: 14.97 GiB room, MoE launcher ~192 KiB per gathered
-        # token plus a fixed 384 MiB (256 experts x 64-row tiles); every rank full.
-        room, fixed, per_token = int(14.97 * GIB), 384 << 20, 240 * KIB
-        budget = DecodeLocalPrefillBudget(room, dp_size=16, page_size=128)
-        gathered = 16 * budget.chunk(8192)
-        for _ in range(4):
-            self.assertLessEqual(fixed + gathered * per_token, room)
-            with _cuda(allocated=0, peak=fixed + gathered * per_token):
-                budget.started(_step([gathered // 16] * 16))
-                gathered = 16 * budget.chunk(8192)
-        self.assertLessEqual(fixed + gathered * per_token, room)
-        self.assertLess(gathered, 131_072)
-        self.assertGreaterEqual(gathered, 32_768)
+    def test_an_extend_step_is_measured_and_gathered(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
+        with _cuda(allocated=100 * GIB) as cuda:
+            budget.on_gather(True, [2048, 0, 0, 0], None)
+        cuda.reset_peak_memory_stats.assert_called_once_with()
+        with _cuda(
+            allocated=101 * GIB, peak=105 * GIB, free=3 * GIB, reserved=110 * GIB
+        ):
+            row = budget.local_row()
+        # Transient over the base it started from; room left for the next step.
+        self.assertEqual(row, (5 * GIB >> 10, 12 * GIB >> 10))
+        budget.on_gather(False, None, lambda: [list(row), [0, 14 * GIB >> 10]] * 2)
+        self.assertEqual(budget.room, 12 * GIB)
+        # One rank of 2048 own (512 per rank gathered) peaked at 5 GiB.
+        self.assertEqual(budget.steps, [(5 * GIB, 512 / (5 * GIB))])
+        tokens = int(12 * GIB * 0.9 * 512 / (5 * GIB)) // 128 * 128
+        self.assertEqual(budget.per_rank_tokens(), tokens)
 
-    def test_a_step_that_cannot_fit_a_page_per_rank_raises(self):
-        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=16, page_size=128)
-        with _cuda(allocated=0, peak=15 * GIB):
-            budget.started(_step([128] * 16))
-            with self.assertRaisesRegex(RuntimeError, r"cannot\s+hold one page"):
-                budget.chunk(8192)
+    def test_growth_is_at_most_twice_the_largest_step(self):
+        budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128)]
+        _run_step(budgets, [1024] * 4, [GIB // 8] * 4, [18 * GIB] * 4)
+        self.assertEqual(budgets[0].chunk(32768), 2048)
+
+    def test_ranks_that_gather_the_same_rows_pick_the_same_chunk(self):
+        budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128) for _ in range(4)]
+        # Uneven steps: each rank's own peak differs, the gathered rows do not.
+        peaks = [9.6 * GIB, 9.6 * GIB, 7.4 * GIB, 7.4 * GIB]
+        _run_step(budgets, [12288, 12288, 2816, 2816], peaks, [18 * GIB] * 4)
+        chunks = {budget.chunk(32768) for budget in budgets}
+        self.assertEqual(len(chunks), 1)
+
+    def test_every_rank_full_fits_the_room_at_any_dp_size(self):
+        # Measured DEP4 shape (v5 DLP diag1): 0.85 GiB + 240 KiB per own token +
+        # 206 KiB per DP-gathered token; every rank full at the chosen chunk.
+        def peak(own, gathered):
+            return int(0.85 * GIB + own * 240 * KIB + gathered * 206 * KIB)
+
+        for dp, room in ((4, int(18.95 * GIB)), (16, int(14.97 * GIB))):
+            budgets = [DecodeLocalPrefillBudget(room, dp, 128)]
+            chunk = budgets[0].chunk(32768)
+            for _ in range(6):
+                self.assertLessEqual(peak(chunk, dp * chunk), room)
+                full = peak(chunk, dp * chunk)
+                _run_step(budgets, [chunk] * dp, [full] * dp, [room] * dp)
+                chunk = budgets[0].chunk(32768)
+            self.assertLessEqual(peak(chunk, dp * chunk), room * 0.9)
+            # Within a page of the largest chunk the share of the room allows.
+            best = (room * 0.9 - 0.85 * GIB) / ((240 + 206 * dp) * KIB)
+            self.assertGreater(chunk, best * 0.9)
+
+    def test_lone_rank_steps_reach_the_every_rank_full_chunk(self):
+        # At DEP16 a lone rank's small step cannot bound the gathered term apart
+        # from the fixed one; a second size lets the fit separate them.
+        def peak(own, gathered):
+            return int(0.85 * GIB + own * 240 * KIB + gathered * 206 * KIB)
+
+        room = int(14.97 * GIB)
+        budgets = [DecodeLocalPrefillBudget(room, 16, 128)]
+        chunk = budgets[0].chunk(8192)
+        for _ in range(6):
+            own = [chunk] + [0] * 15
+            _run_step(budgets, own, [peak(o, chunk) for o in own], [room] * 16)
+            chunk = budgets[0].chunk(8192)
+            self.assertGreaterEqual(chunk, 128)
+        self.assertLessEqual(peak(chunk, 16 * chunk), room * 0.9)
+        self.assertGreater(chunk, (room * 0.9 - 0.85 * GIB) / (3536 * KIB) * 0.9)
+
+    def test_an_uneven_step_still_bounds_every_rank_full(self):
+        # diag1's step before the OOM: ranks at 13440, 13440, 17280, 17280.
+        def peak(own, gathered):
+            return int(0.85 * GIB + own * 240 * KIB + gathered * 206 * KIB)
+
+        budgets = [DecodeLocalPrefillBudget(int(18.95 * GIB), 4, 128)]
+        own = [13440, 13440, 17280, 17280]
+        peaks = [peak(o, sum(own)) for o in own]
+        _run_step(budgets, own, peaks, [int(18.07 * GIB)] * 4)
+        chunk = budgets[0].chunk(32768)
+        self.assertLessEqual(peak(chunk, 4 * chunk), 18.07 * GIB * 0.9)
+
+    def test_the_smallest_room_of_any_rank_binds(self):
+        budgets = [DecodeLocalPrefillBudget(18 * GIB, 4, 128)]
+        rooms = [18 * GIB, 18 * GIB, 9 * GIB, 18 * GIB]
+        _run_step(budgets, [4096] * 4, [5 * GIB] * 4, rooms)
+        self.assertEqual(budgets[0].room, 9 * GIB)
+        tokens = int(9 * GIB * 0.9 * 4096 / (5 * GIB)) // 128 * 128
+        self.assertEqual(budgets[0].per_rank_tokens(), tokens)
+
+    def test_a_room_with_no_page_per_rank_raises(self):
+        budgets = [DecodeLocalPrefillBudget(15 * GIB, 16, 128)]
+        _run_step(budgets, [128] * 16, [15 * GIB] * 16, [GIB // 4] * 16)
+        with self.assertRaisesRegex(RuntimeError, "holds no page per DP rank"):
+            budgets[0].chunk(8192)
 
     def test_takes_turns_with_a_running_decode_batch(self):
         scheduler = _scheduler()
