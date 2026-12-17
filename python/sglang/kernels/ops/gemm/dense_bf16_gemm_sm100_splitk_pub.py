@@ -753,7 +753,7 @@ def _get_compiled_pub(
     with torch.cuda.device(device_index):
         st = _gs.addrs(device_index, 0) if stamp else None
         if out_b:
-            print(f"GDN3_OUT_B_COMPILE tactic={tuple(tactic)} pdl={int(use_pdl)} fuse={int(fuse)} stamp={int(stamp)}",
+            print(f"GDN3_OUT_B_COMPILE tactic={tactic!r} pdl={int(use_pdl)} fuse={int(fuse)} stamp={int(stamp)}",
                   flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
