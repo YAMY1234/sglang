@@ -1,0 +1,10 @@
+0cc2ba5715648fb927a6db166880e5b70eff90f1  python/sglang/kernels/ops/gemm/hcpf_splitk.py
+31166b24baac55c792393d31fe426d5797906a87  python/sglang/kernels/ops/moe/q38fce_front.py
+01ae2362e3c6ca5d46921a6a439756d162361de1  python/sglang/kernels/ops/moe/q38fce_tep.py
+626c20ebb2621beeb5d879b0fa4158d474a8e5e4  python/sglang/kernels/ops/trtllm_cute/moe_decode_front.py
+30f2f7514466766cfd5055a07cfe979d96a37100  python/sglang/srt/layers/attention/qsa/fold_score_fg.py
+95f6ef4019e8d7997b7ad6fed9e847579d46ad6d  python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+99dcfbf55a29a915f4c8aba71c35d274a80be35b  python/sglang/srt/layers/moe/moe_runner/decode_front.py
+009f466a9a2a32d036e6dfb5bc893a824f30b738  python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+b410d9add493372dd522aed52d2ce9c008402564  python/sglang/srt/model_executor/runner_backend/q38_ab.py
+5de1669260624cdd56eb248fd402999c2aed8875  python/sglang/srt/models/qwen4_exp.py

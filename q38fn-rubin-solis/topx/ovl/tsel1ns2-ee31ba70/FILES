@@ -1,0 +1,15 @@
+python/sglang/kernels/ops/gemm/hcpf_splitk.py
+python/sglang/kernels/ops/moe/q38fce_front.py
+python/sglang/kernels/ops/moe/q38fce_tep.py
+python/sglang/kernels/ops/trtllm_cute/moe_decode_front.py
+python/sglang/srt/layers/attention/qsa/fold_score_fg.py
+python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+python/sglang/srt/layers/moe/moe_runner/decode_front.py
+python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+python/sglang/srt/model_executor/runner_backend/q38_ab.py
+python/sglang/srt/models/qwen4_exp.py
+python/sglang/srt/models/qwen4_exp_mtp.py
+python/sglang/srt/speculative/eagle_post_verify_graphs.py
+python/sglang/srt/speculative/eagle_utils.py
+python/sglang/srt/speculative/sharded_topk_race.py
+python/sglang/srt/speculative/sharded_verify.py
