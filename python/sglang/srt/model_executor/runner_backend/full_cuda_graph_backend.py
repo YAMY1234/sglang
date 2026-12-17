@@ -49,26 +49,29 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 _MOE_LOWM_FC2 = get_bool_env_var("SGLANG_Q38_MOE_LOWM_FC2")
 
 # GENT1 probe SGLANG_GENT1_GSTAMP=<dir> (read at capture, TP0 only): a %globaltimer stamp kernel as each graph's first
-# and last node, kept in a per-backend device ring [first, last] x _GS_N + counter; replay() copies the ring to <dir>
-# every _GS_EVERY replays. Measures profiler-off graph entry / inter-graph gaps (Kineto inflates graph entry).
+# and last node plus an eager one right before each replay, kept in a per-backend device ring [first, last, pre] x _GS_N
+# + counter; replay() copies the ring to <dir> every _GS_EVERY replays. Profiler-off graph entry (Kineto inflates it).
 _GS_N = 512
 _GS_EVERY = 256
 
 
 @triton.jit
 def _gent1_gstamp_kernel(ring, N: tl.constexpr, COL: tl.constexpr, BUMP: tl.constexpr):
-    t = tl.inline_asm_elementwise(
-        "mov.u64 $0, %globaltimer;",
-        "=l,l",
-        [tl.zeros([1], dtype=tl.int64)],
-        dtype=tl.int64,
-        is_pure=False,
-        pack=1,
-    )
-    i = tl.load(ring + 2 * N)
-    tl.store(ring + 2 * (i % N) + COL + tl.arange(0, 1), t)
+    z = tl.zeros([1], dtype=tl.int64)
+    if COL == 2:
+        # eager stamp right before a replay: read after the counter load, so it marks this kernel's end
+        i = tl.load(ring + 3 * N)
+        t = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l,l", [z + i], dtype=tl.int64, is_pure=False, pack=1
+        )
+    else:
+        t = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l,l", [z], dtype=tl.int64, is_pure=False, pack=1
+        )
+        i = tl.load(ring + 3 * N)
+    tl.store(ring + 3 * (i % N) + COL + tl.arange(0, 1), t)
     if BUMP:
-        tl.store(ring + 2 * N, i + 1)
+        tl.store(ring + 3 * N, i + 1)
 
 
 def _gent1_gstamp(ring: torch.Tensor, col: int) -> None:
@@ -270,13 +273,13 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._gs_dir = gstamp
             self._gs_tag = f"{type(runner).__name__}-pid{os.getpid()}-{id(self) % 100000}"
             self._gs_ring = torch.zeros(
-                2 * _GS_N + 1, dtype=torch.int64, device=self._device_module.current_device()
+                3 * _GS_N + 1, dtype=torch.int64, device=self._device_module.current_device()
             )
             self._gs_host = [
-                torch.empty(2 * _GS_N + 1, dtype=torch.int64, pin_memory=True)
+                torch.empty(3 * _GS_N + 1, dtype=torch.int64, pin_memory=True)
                 for _ in range(2)
             ]
-            for col in (0, 1):  # JIT both variants outside capture
+            for col in (2, 0, 1):  # JIT every variant outside capture
                 _gent1_gstamp(self._gs_ring, col)
             os.makedirs(gstamp, exist_ok=True)
         with (
@@ -327,6 +330,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         shape_key = q38_ab.replay_key(shape_key, self._graphs)
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.GB)
+        if self._gs_ring is not None:
+            _gent1_gstamp(self._gs_ring, 2)
         with graph_pool_replay_scope():
             self._graphs[shape_key].replay()
         if host_trace.ENABLED:
