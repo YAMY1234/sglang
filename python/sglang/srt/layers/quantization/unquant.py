@@ -447,7 +447,9 @@ def _bf16_splitk_gemm_out(
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
         # GDN3 (read per call, q38_ab key): another split-K tactic for the GDN out_proj "mma_m,mma_n,split_k,stages"
         ov = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
-        if ov:
+        # GDN4: SGLANG_GDN3_OUT_TACTIC_M = comma list of rows m the override applies to (unset: every m <= 8)
+        om = os.environ.get("SGLANG_GDN3_OUT_TACTIC_M") if ov else None
+        if ov and (not om or str(m) in om.split(",")):
             tactic = _splitk_tactic(*(int(v) for v in ov.split(",")))
         views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
