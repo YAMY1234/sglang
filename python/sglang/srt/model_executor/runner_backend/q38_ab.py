@@ -251,6 +251,8 @@ KEYS = {
     "SGLANG_HCX2_GSH": [],
     # HCX3 DX: fold down direct send (1) + gate rows spread over bx (8) (hcpf_splitk, read per call); bitwise
     "SGLANG_HCX3_DX": [],
+    # QSA12 QKF: the MTP draft-decode split-K folds the q/k norm-rope + new-K/V store (qwen4_exp reads it per call)
+    "SGLANG_QSA12_QKF": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],
