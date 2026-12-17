@@ -175,6 +175,38 @@ def _bx_arrive_relaxed(*, loc=None, ip=None):
                     is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
+@dsl_user_op
+def _tks_cp4(saddr, gaddr, *, loc=None, ip=None):
+    """QSA14 TKS: cp.async of one 4-byte req_to_token entry into shared memory (completes on the thread's groups)."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(saddr).ir_value(loc=loc, ip=ip), cutlass.Int64(gaddr).ir_value(loc=loc, ip=ip)],
+        "cp.async.ca.shared.global [$0], [$1], 4;",
+        "r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _tks_pf256(gaddr, *, loc=None, ip=None):
+    """QSA14 PF: L2 prefetch of a 256-byte K or V row (a hint: no ordering, no completion)."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(gaddr).ir_value(loc=loc, ip=ip)],
+        "cp.async.bulk.prefetch.L2.global [$0], 256;",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _dsmem(ptr, rank):
     return cutlass.Int32(cute.arch.map_dsmem_ptr(ptr, rank).toint())
 
@@ -782,6 +814,11 @@ class _SbiKernel(_Tk1Kernel):
 
     @cute.kernel
     def kernel(self, mKeys, mEnd, mTopk, ld_keys: cute.CopyAtom):
+        self._main(mKeys, mEnd, mTopk, ld_keys, None)
+
+    @cute.jit
+    def _main(self, mKeys, mEnd, mTopk, ld_keys: cute.CopyAtom, ent):
+        """The kernel body; `ent` is None (served) or the QSA14 TKS operands (`_SbiEntKernel`)."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp = cute.arch.warp_idx()
@@ -833,6 +870,12 @@ class _SbiKernel(_Tk1Kernel):
                     cute.arch.mbarrier_init(mbar.iterator, 1)
                     cute.arch.mbarrier_arrive_and_expect_tx(mbar.iterator, C * self.bxw * 4)
                 cute.arch.mbarrier_init_fence()
+        smap = hist
+        stail = hist
+        if const_expr(ent is not None):
+            # QSA14 TKS: req_to_token entries of this CTA's candidates (slot-major, `ratio` a slot), the row's tail.
+            smap = buf(CPS * self.ratio)
+            stail = buf(4)
 
         row = bidx // C
         # 0. Zeroed counts and bitmap, the row's length, before the wait; the arrive releases the zeroed counts
@@ -875,6 +918,9 @@ class _SbiKernel(_Tk1Kernel):
         if const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        tks = ent
+        if const_expr(ent is not None):
+            tks = self._tks_meta(ent, smap, stail, row, rank, tidx)
 
         # 1. Group (j * nt + tidx) * C + rank in slot j; -1 past the window.
         n4 = (n + (KPT - 1)) // KPT
@@ -901,10 +947,10 @@ class _SbiKernel(_Tk1Kernel):
         else:
             bufs = (hist, uh1, merged0, merged1, uh2, merged2, bmp, cv, hdr, sub, bpre, ex, wsum, wtot, stc, stu,
                     stf, sbx, rbx, mbar, cw)
-            self._sbi(mKeys, mTopk, ld_keys, bufs, keys, tidx, warp, lane, rank, row, n, n4, kk)
+            self._sbi(mKeys, mTopk, ld_keys, bufs, keys, tidx, warp, lane, rank, row, n, n4, kk, tks)
 
     @cute.jit
-    def _sbi(self, mKeys, mTopk, ld_keys, bufs, keys, tidx, warp, lane, rank, row, n, n4, kk):
+    def _sbi(self, mKeys, mTopk, ld_keys, bufs, keys, tidx, warp, lane, rank, row, n, n4, kk, ent=None):
         hist, uh1, merged0, merged1, uh2, merged2, bmp, cv, hdr, sub, bpre, ex, wsum, wtot, stc, stu, stf, sbx, rbx, mbar, cw = (
             bufs)
         C: cutlass.Constexpr = self.C
@@ -970,7 +1016,11 @@ class _SbiKernel(_Tk1Kernel):
                                 if (kv >> 19) >= b_s:
                                     sbx[4 + 2 * slot] = kv
                                     sbx[5 + 2 * slot] = gi * KPT + c
+                                    if const_expr(ent is not None):
+                                        self._tks_fetch(ent, slot, gi * KPT + c)
                                     slot = slot + 1
+                if const_expr(ent is not None):
+                    cute.arch.cp_async_commit_group()
                 if tidx == 0:
                     sbx[0] = b_s
                     sbx[1] = cnt_s
@@ -1040,17 +1090,19 @@ class _SbiKernel(_Tk1Kernel):
                     cute.arch.cluster_wait()
             else:
                 self._sbi_select(mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4, kk, v, vid, s_t,
-                                 usz, maxb)
+                                 usz, maxb, ent)
                 # 8. The block list's -1 padding over the cluster's threads.
                 for b in cutlass.range_constexpr(-(-k // (C * nt))):
                     pslot = (b * C + rank) * nt + tidx
                     if pslot < k:
                         if pslot >= kk:
                             mTopk[row, pslot] = cutlass.Int32(-1)
+                if const_expr(ent is not None):
+                    self._tks_rest(ent, row, rank, tidx, kk)
 
     @cute.jit
     def _sbi_select(self, mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4, kk, v, vid, s_t, usz,
-                    maxb):
+                    maxb, ent=None):
         hist, uh1, merged0, merged1, uh2, merged2, bmp, cv, hdr, sub, bpre, ex, wsum, wtot, stc, stu, stf, sbx, rbx, mbar, cw = (
             bufs)
         nt: cutlass.Constexpr = self.threads
@@ -1139,6 +1191,8 @@ class _SbiKernel(_Tk1Kernel):
                             sel = cutlass.Int32(1)
                     if sel == 1:
                         cute.arch.atomic_add(bmp.iterator + (vid >> 5), cutlass.Int32(1) << (vid & 31), scope="cta")
+                    if const_expr(ent is not None):
+                        cute.arch.cp_async_wait_group(0)  # TKS: candidates' req_to_token entries landed (smap)
                     cute.arch.sync_threads()
                     pc = cutlass.Int32(0)
                     for w in cutlass.range_constexpr(WPT):
@@ -1160,19 +1214,23 @@ class _SbiKernel(_Tk1Kernel):
                                         pos = pos + _tk1_popc(bmp[t0 * WPT + w])
                                 pos = pos + _tk1_popc(bmp[wd] & ((cutlass.Int32(1) << (vid & 31)) - 1))
                                 mTopk[row, pos] = vid
+                                if const_expr(ent is not None):
+                                    self._tks_put(ent, row, pos, vid, tidx - rank * self.cps, True)
                 if const_expr(self.opt & 2):
                     # Pairs with the relaxed arrive after the exchange: every peer has this CTA's block (and the
                     # fallback's cluster barriers start a fresh phase).
                     cute.arch.cluster_wait()
                 if const_expr(self.stop == 0):
                     if complete == 0:
-                        self._fallback(mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4)
+                        self._fallback(mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4, ent)
 
     @cute.jit
-    def _fallback(self, mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4):
+    def _fallback(self, mKeys, mTopk, ld_keys, bufs, tidx, warp, lane, rank, row, n, n4, ent=None):
         """The served algorithm (rounds 1-3, counts exchange, write) on contiguous slices, keys loaded again."""
         hist, uh1, merged0, merged1, uh2, merged2, bmp, cv, hdr, sub, bpre, ex, wsum, wtot, stc, stu, stf, sbx, rbx, mbar, cw = (
             bufs)
+        if const_expr(ent is not None):
+            cute.arch.cp_async_wait_group(0)
         C: cutlass.Constexpr = self.C
         G: cutlass.Constexpr = self.groups
         nt: cutlass.Constexpr = self.threads
@@ -1231,11 +1289,148 @@ class _SbiKernel(_Tk1Kernel):
                         mk = kv & mask2
                         if mk > prefix2:
                             mTopk[row, base2 + ab + cutlass.max(cb - skip, cutlass.Int32(0))] = gl * KPT + c
+                            if const_expr(ent is not None):
+                                self._tks_put(ent, row, base2 + ab + cutlass.max(cb - skip, cutlass.Int32(0)),
+                                              gl * KPT + c, 0, False)
                             ab = ab + 1
                         if mk == prefix2:
                             if cb >= skip:
                                 mTopk[row, base2 + ab + cb - skip] = gl * KPT + c
+                                if const_expr(ent is not None):
+                                    self._tks_put(ent, row, base2 + ab + cb - skip, gl * KPT + c, 0, False)
                             cb = cb + 1
+
+
+class _SbiEntKernel(_SbiKernel):
+    """QSA14 TKS: the served SBI (opt 2) that also writes the verify split-K's token table `ent` [rows, n_ent] int32,
+    exactly what `pool_decode_e4m3._SplitKKernel._resolve_blocks` derives from this kernel's block ids: a pool slot,
+    -2 for a column inside the row's count that does not resolve, -1 past it (tail and padding columns included).
+    Each CTA fetches the req_to_token entries of the candidates it compacts (cp.async, step 3) and writes the columns
+    of its own selected blocks next to their ids (step 7); exact for any input, the fallback included (direct loads).
+    pf: each resolved token's K and V rows are prefetched to L2 at the write (a hint)."""
+
+    def __init__(self, *, width, key_stride, k, cluster, pdl, opt, ratio, map_width, num_slots, n_ent, kv_heads,
+                 k_strides, v_strides, pf):
+        super().__init__(width=width, key_stride=key_stride, k=k, cluster=cluster, pdl=pdl, stop=0, opt=opt)
+        assert self.opt & 2, "TKS rides on the BX exchange"
+        assert k * ratio + ratio - 1 <= n_ent and ratio - 1 <= 4
+        self.ratio, self.map_width, self.num_slots, self.n_ent = ratio, map_width, num_slots, n_ent
+        self.kv_heads, self.k_strides, self.v_strides, self.pf = kv_heads, k_strides, v_strides, bool(pf)
+
+    def smem_bytes(self) -> int:
+        return super().smem_bytes() + (self.cps * self.ratio + 4) * 4 + 2 * 128
+
+    @cute.jit
+    def __call__(self, keys_t: cute.Tensor, end_ptr: cute.Pointer, topk_ptr: cute.Pointer, rows: cutlass.Int32,
+                 mEnt: cute.Tensor, mMap: cute.Tensor, mReq: cute.Tensor, mLen: cute.Tensor, mQpos: cute.Tensor,
+                 mLoc: cute.Tensor, pK: cute.Pointer, pV: cute.Pointer, stream):
+        mKeys = cute.make_tensor(keys_t.iterator, cute.make_layout((rows, self.width), stride=(self.key_stride, 1)))
+        mEnd = cute.make_tensor(end_ptr, cute.make_layout((rows,), stride=(1,)))
+        mTopk = cute.make_tensor(topk_ptr, cute.make_layout((rows, self.k), stride=(self.k, 1)))
+        ld_keys = cute.make_copy_atom(cute.nvgpu.CopyG2ROp(), cutlass.Int32, num_bits_per_copy=32 * KPT)
+        self.kernel(mKeys, mEnd, mTopk, ld_keys, mEnt, mMap, mReq, mLen, mQpos, mLoc, pK, pV).launch(
+            grid=[rows * self.C, 1, 1],
+            block=[self.threads, 1, 1],
+            cluster=[self.C, 1, 1],
+            smem=self.smem_bytes(),
+            stream=stream,
+            use_pdl=self.pdl,
+        )
+
+    @cute.kernel
+    def kernel(self, mKeys, mEnd, mTopk, ld_keys: cute.CopyAtom, mEnt, mMap, mReq, mLen, mQpos, mLoc, pK, pV):
+        self._main(mKeys, mEnd, mTopk, ld_keys, (mEnt, mMap, mReq, mLen, mQpos, mLoc, pK, pV))
+
+    @cute.jit
+    def _tks_meta(self, ent, smap, stail, row, rank, tidx):
+        """The row's split-K constants (its `_resolve_blocks` expressions) and the tail tokens' entries (rank 0)."""
+        mEnt, mMap, mReq, mLen, mQpos, mLoc, pK, pV = ent
+        ratio: cutlass.Constexpr = self.ratio
+        ib: cutlass.Constexpr = self.k
+        req = cutlass.Int32(mReq[row])
+        safe_req = cutlass.min(cutlass.max(req, 0), cute.size(mMap, mode=[0]) - 1)
+        length = cutlass.Int32(mLen[row])
+        qpos = cutlass.Int32(mQpos[row])
+        active = mLoc[row] != 0
+        n_blk = cutlass.min(length // ratio, ib) * ratio
+        tail_start = (qpos + 1) // ratio * ratio
+        tail_cnt = cutlass.max(cutlass.min(qpos + 1, length) - tail_start, 0)
+        count = n_blk + tail_cnt
+        if rank == 0:
+            if tidx < ratio - 1:
+                tail = tail_start + tidx
+                pos = cutlass.Int32(cutlass.select_(tail < qpos + 1, tail, cutlass.Int32(-1)))
+                p = cutlass.min(cutlass.max(pos, 0), self.map_width - 1)
+                _tks_cp4(_saddr(stail.iterator + tidx), (mMap.iterator + cute.crd2idx((safe_req, p), mMap.layout)).toint())
+        cute.arch.cp_async_commit_group()
+        return (mEnt, mMap, pK, pV, smap, stail, safe_req, length, qpos, active, n_blk, tail_start, count)
+
+    @cute.jit
+    def _tks_fetch(self, ent, slot, gid):
+        """Step 3: block `gid`'s `ratio` req_to_token entries into smap[slot] (clamped as the split-K reads them)."""
+        mEnt, mMap, pK, pV, smap, stail, safe_req, length, qpos, active, n_blk, tail_start, count = ent
+        ratio: cutlass.Constexpr = self.ratio
+        for c in cutlass.range_constexpr(ratio):
+            p = cutlass.min(gid * ratio + c, self.map_width - 1)
+            _tks_cp4(_saddr(smap.iterator + (slot * ratio + c)),
+                     (mMap.iterator + cute.crd2idx((safe_req, p), mMap.layout)).toint())
+
+    @cute.jit
+    def _tks_put(self, ent, row, pos_k, gid, src, from_smem: cutlass.Constexpr):
+        """Columns ratio*pos_k .. +ratio-1 of block `gid` (selected at rank pos_k), if they are block columns."""
+        mEnt, mMap, pK, pV, smap, stail, safe_req, length, qpos, active, n_blk, tail_start, count = ent
+        ratio: cutlass.Constexpr = self.ratio
+        if pos_k * ratio < n_blk:
+            for c in cutlass.range_constexpr(ratio):
+                col = pos_k * ratio + c
+                p = gid * ratio + c
+                slot = cutlass.Int32(0)
+                if const_expr(from_smem):
+                    slot = smap[src * ratio + c]
+                else:
+                    slot = mMap[safe_req, cutlass.min(p, self.map_width - 1)]
+                ok = active & (p < length) & (p < self.map_width) & (col < count)
+                ok = ok & (slot >= 0) & (slot < self.num_slots)
+                mEnt[row, col] = cutlass.Int32(cutlass.select_(
+                    ok, slot, cutlass.Int32(cutlass.select_(col < count, cutlass.Int32(-2), cutlass.Int32(-1)))))
+                if const_expr(self.pf):
+                    if ok:
+                        e = cutlass.Int64(slot)
+                        for h in cutlass.range_constexpr(self.kv_heads):
+                            _tks_pf256(pK.toint() + e * self.k_strides[0] + h * self.k_strides[1])
+                            _tks_pf256(pV.toint() + e * self.v_strides[0] + h * self.v_strides[1])
+
+    @cute.jit
+    def _tks_rest(self, ent, row, rank, tidx, kk):
+        """Step 8: the -1-padded blocks' columns (-2: inside the count) and the columns from n_blk on (tail)."""
+        mEnt, mMap, pK, pV, smap, stail, safe_req, length, qpos, active, n_blk, tail_start, count = ent
+        ratio: cutlass.Constexpr = self.ratio
+        C: cutlass.Constexpr = self.C
+        nt: cutlass.Constexpr = self.threads
+        k: cutlass.Constexpr = self.k
+        cute.arch.cp_async_wait_group(0)
+        for b in cutlass.range_constexpr(-(-k // (C * nt))):
+            pslot = (b * C + rank) * nt + tidx
+            if pslot < k:
+                if pslot >= kk:
+                    if pslot * ratio < n_blk:
+                        for c in cutlass.range_constexpr(ratio):
+                            col = pslot * ratio + c
+                            mEnt[row, col] = cutlass.Int32(
+                                cutlass.select_(col < count, cutlass.Int32(-2), cutlass.Int32(-1)))
+        for b in cutlass.range_constexpr(-(-self.n_ent // (C * nt))):
+            i = (b * C + rank) * nt + tidx
+            col = n_blk + i
+            if col < self.n_ent:
+                tail = tail_start + i
+                pos = cutlass.Int32(cutlass.select_((i < ratio - 1) & (tail < qpos + 1), tail, cutlass.Int32(-1)))
+                ok = active & (pos >= 0) & (pos < length) & (pos < self.map_width) & (col < count)
+                slot = cutlass.Int32(0)
+                if i < ratio - 1:
+                    slot = stail[cutlass.min(i, ratio - 2)]
+                ok = ok & (slot >= 0) & (slot < self.num_slots)
+                mEnt[row, col] = cutlass.Int32(cutlass.select_(
+                    ok, slot, cutlass.Int32(cutlass.select_(col < count, cutlass.Int32(-2), cutlass.Int32(-1)))))
 
 
 class _Tk1Floor:
@@ -1345,4 +1540,46 @@ def launch(scores, row_ends, topk_indices, cluster=0, threads=0, cap_per=128, st
             options="--enable-tvm-ffi",
         )
     fn(keys, row_ends.data_ptr(), topk_indices.data_ptr(), rows)
+    return topk_indices
+
+
+def launch_ent(scores, row_ends, topk_indices, ent, req_to_token, row_requests, seq_lens, query_positions, loc,
+               k_cache, v_cache, ratio=4, pf=False, opt=2):
+    """QSA14 TKS: `launch(..., algo="sbi", opt=opt)` that also writes the verify split-K's token table `ent`
+    ([rows, n_ent] int32, n_ent = pool_decode_e4m3.ent_width) for these rows' req_to_token entries and pool
+    (k_cache / v_cache [slots, kv_heads, 256] E4M3, used only for pf's L2 prefetch of the selected K/V rows)."""
+    rows, width = scores.shape
+    k = topk_indices.shape[1]
+    C = cluster_for(rows)
+    keys = scores.view(torch.int32)
+    key = ("sbient", width, scores.stride(0), k, C, int(opt), int(ratio), tuple(req_to_token.shape),
+           k_cache.shape[0], tuple(ent.shape), k_cache.shape[1], tuple(k_cache.stride()[:2]),
+           tuple(v_cache.stride()[:2]), bool(pf), row_requests.dtype, seq_lens.dtype, query_positions.dtype,
+           loc.dtype)
+    fn = _COMPILED.get(key)
+    if fn is None:
+        gm = cute.AddressSpace.gmem
+        kern = _SbiEntKernel(width=width, key_stride=scores.stride(0), k=k, cluster=C, pdl=True, opt=int(opt),
+                             ratio=int(ratio), map_width=req_to_token.shape[1], num_slots=k_cache.shape[0],
+                             n_ent=ent.shape[1], kv_heads=k_cache.shape[1], k_strides=tuple(k_cache.stride()[:2]),
+                             v_strides=tuple(v_cache.stride()[:2]), pf=bool(pf))
+        fn = _COMPILED[key] = cute.compile(
+            kern,
+            from_dlpack(keys, assumed_align=16).mark_layout_dynamic(leading_dim=1),
+            make_ptr(cutlass.Int32, row_ends.data_ptr(), gm, assumed_align=4),
+            make_ptr(cutlass.Int32, topk_indices.data_ptr(), gm, assumed_align=4),
+            cutlass.Int32(rows),
+            from_dlpack(ent, assumed_align=16),
+            from_dlpack(req_to_token, assumed_align=4),
+            from_dlpack(row_requests, assumed_align=row_requests.element_size()),
+            from_dlpack(seq_lens, assumed_align=seq_lens.element_size()),
+            from_dlpack(query_positions, assumed_align=query_positions.element_size()),
+            from_dlpack(loc, assumed_align=loc.element_size()),
+            make_ptr(cutlass.Uint8, k_cache.data_ptr(), gm, assumed_align=16),
+            make_ptr(cutlass.Uint8, v_cache.data_ptr(), gm, assumed_align=16),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+    fn(keys, row_ends.data_ptr(), topk_indices.data_ptr(), rows, ent, req_to_token, row_requests, seq_lens,
+       query_positions, loc, k_cache.data_ptr(), v_cache.data_ptr())
     return topk_indices

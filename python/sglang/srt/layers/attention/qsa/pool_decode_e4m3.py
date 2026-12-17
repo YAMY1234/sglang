@@ -240,6 +240,7 @@ class _SplitKKernel:
         tok_in=False,
         q_post=False,
         map_pf=False,
+        ent_in=False,
     ):
         assert group <= MAX_GROUP and CAP == 2 * 32 and CAP % WARPS == 0
         assert (CAP // WARPS) % 2 == 0
@@ -268,6 +269,10 @@ class _SplitKKernel:
         # is prefetched to L2 (row ids and lengths are batch metadata, not the grid ahead's output; a stale value
         # only wastes the hint), so the token -> slot lookups after the wait hit L2.
         self.map_pf = map_pf
+        # ent_in (QSA14 TKS): mIdx is the token table [rows, splits * tps * CAP] the SBI top-k wrote (slot, -2, -1:
+        # this kernel's own `_resolve_blocks` values), read in place of the block -> req_to_token resolve.
+        self.ent_in = ent_in
+        assert not (ent_in and (tail or tok_in)), "ent_in replaces the block resolve only"
         assert self.smem_bytes() <= _SMEM_TWO_PER_SM, "two CTAs an SM"
 
     def smem_bytes(self) -> int:
@@ -335,6 +340,15 @@ class _SplitKKernel:
             ))
             if cl < tps * CAP:
                 sTok[cl] = ent
+
+    @cute.jit
+    def _resolve_ent(self, mEnt, sTok, tidx, row, t0):
+        """ent_in: the split's token table, as the SBI top-k resolved it."""
+        tps: cutlass.Constexpr = self.tps
+        for ti in cutlass.range_constexpr(-(-(tps * CAP) // THREADS)):
+            cl = tidx + ti * THREADS
+            if cl < tps * CAP:
+                sTok[cl] = mEnt[row, t0 * CAP + cl]
 
     @cute.jit
     def _prefetch_map(self, mMap, mReq, mLen, tidx, row, split):
@@ -526,11 +540,14 @@ class _SplitKKernel:
         # positions, then the uncompressed tail up to the row's query position) through
         # req_to_token: a pool slot; -2 for an entry inside the row's count that does not resolve
         # (attended as K = V = 0, score 0, as the packed path attends it); -1 past the count.
-        if const_expr(self.tail > 0):
-            self._resolve_lookup(mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
-                                 lane, row, t0)
+        if const_expr(self.ent_in):
+            self._resolve_ent(mIdx, sTok, tidx, row, t0)
         else:
-            self._resolve_blocks(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0)
+            if const_expr(self.tail > 0):
+                self._resolve_lookup(mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
+                                     lane, row, t0)
+            else:
+                self._resolve_blocks(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0)
         cute.arch.sync_threads()
 
         k_base = pK.toint()
@@ -830,13 +847,14 @@ def plan(rows: int, kv_heads: int, width: int) -> tuple[int, int]:
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale, ib, ratio,
                      map_shape, num_slots, k_strides, v_strides, pdl, lookup=None, tok_in=False, q_post=False,
-                     map_pf=False):
+                     map_pf=False, ent_in=False):
     """lookup: None (block indices), or (tail, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype) for an MTP
     draft decode lookup."""
     kern = _SplitKKernel(group=group, width=width, splits=n_splits, tps=tps, scale=scale, ib=ib,
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,
-                         tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post, map_pf=map_pf)
+                         tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post, map_pf=map_pf,
+                         ent_in=ent_in)
     dev = "cuda"
     heads = q_shape[1]
     q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
@@ -847,7 +865,10 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
     part = torch.empty(64, dtype=torch.float32, device=dev)
     lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    if lookup is None:
+    if ent_in:
+        idx = torch.empty(rows, n_splits * tps * CAP, dtype=torch.int32, device=dev)
+        req = lreq = cap = lq = i32
+    elif lookup is None:
         idx = torch.empty(rows, ib * ratio + ratio - 1 if tok_in else ib, dtype=torch.int32, device=dev)
         req = lreq = cap = lq = i32
     else:
@@ -874,6 +895,12 @@ def _compiled_merge(rows, heads, dim, n_splits, gate_stride, dtype, pdl):
     return cute_ext.compile(kern, _dl(part, 16), _dl(lse), _dl(gate, 2), _dl(out, 2), stream)
 
 
+def ent_width(rows: int, kv_heads: int, ib: int, ratio: int) -> int:
+    """Columns of the QSA14 TKS token table for a verify launch: every split's tiles."""
+    n_splits, tps = plan(rows, kv_heads, ib * ratio + ratio - 1)
+    return n_splits * tps * CAP
+
+
 def supports(q, k_cache, rows, ratio, ib) -> bool:
     width = ib * ratio + ratio - 1
     n_tiles = -(-width // CAP)
@@ -893,13 +920,15 @@ def supports(q, k_cache, rows, ratio, ib) -> bool:
 
 def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_indices,
                        sequence_lens, query_positions, loc, scale, ratio=4, gate=None, pdl=True, token_indices=False,
-                       q_post=False, map_pf=False):
+                       q_post=False, map_pf=False, ent=None):
     """q [rows, QH, 256] bf16; k/v_cache [slots, H, 256] E4M3 (the new K/V already written);
     req_to_token [reqs, W] int32; row_requests, sequence_lens, query_positions [rows] int32;
     block_indices [rows, IB] int32; loc [rows] int64 (0 = padding row); gate [rows, QH, 256]
     or None. Returns [rows, QH * 256] in q's dtype. token_indices: block_indices is instead the expanded
     token selection [rows, IB * ratio + ratio - 1] int32 (contiguous), the blocks read in-kernel (bitwise the same).
-    q_post: q comes from the grid ahead (it is read after the PDL wait)."""
+    q_post: q comes from the grid ahead (it is read after the PDL wait).
+    ent: QSA14 TKS token table [rows, ent_width(rows, kv_heads, ib, ratio)] int32 the SBI top-k wrote for these
+    block_indices and row inputs (qsa_topk_fast.launch_ent); read in place of the block resolve (bitwise the same)."""
     rows, ib = block_indices.shape
     tok_in = bool(token_indices)
     if tok_in:
@@ -917,10 +946,13 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits,
                           tps, float(scale), ib, ratio, tuple(req_to_token.shape), k_cache.shape[0],
                           tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in,
-                          bool(q_post), bool(map_pf))
+                          bool(q_post), bool(map_pf), ent is not None)
+    if ent is not None:
+        assert not tok_in and ent.shape == (rows, n_splits * tps * CAP) and ent.is_contiguous(), ent.shape
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
-       _dl(block_indices), _dl(row_requests), _dl(sequence_lens), _dl(query_positions), _dl(loc, 8),
+       _dl(block_indices if ent is None else ent), _dl(row_requests), _dl(sequence_lens), _dl(query_positions),
+       _dl(loc, 8),
        _dl(row_requests), _dl(sequence_lens), _dl(query_positions),
        _ptr(part, cutlass.Float32), _dl(lse), stream)
     gate2d = None if gate is None else gate.reshape(rows, heads * HEAD_DIM)
