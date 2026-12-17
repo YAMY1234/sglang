@@ -9,36 +9,55 @@ tile y), so the served finalize all-reduce reads them through the front's e2p.
 Shared expert (this rank's TP4 shard): gate_up pairs on warps 0-3 of CTAs 0-39 (one pair per warp; x copied to those
 40 CTAs only), act -> global, counter S; every CTA runs its shared-down rows between its FC1 and FC2 epilogues
 (sh only feeds the finalize). The shared gate (sigmoid(x . wg)) stays the served kernel.
-Roles otherwise as FceTep: warps 4 UMMA, 5 x staging + poll, 6 poll, 7 TMA producer. Spins bounded (trap)."""
+Roles otherwise as FceTep: warps 4 UMMA, 5 x staging + poll, 6 poll, 7 TMA producer. Spins bounded (trap).
+
+MOEC8 opt pub (the finalize F form): instead of g2 / sh, every FC2 row value and every shared-down value goes straight
+into the four ranks' finalize rings (hcpf_finred: [slot][src = top-k slot k, or 10 + rank for the shared partial]
+[row][2560] bf16, -0.0 = not ready, so -0.0 is written as +0.0); the reduce-only finred then folds. The top-k slot of
+the row at g2 position p comes from the front's e2p (kmap[p] = k, built with the tables). rb0..rb3: the four rings'
+slot bases (host: ring base + slot * 14 * 8 * 2560 * 2), rank order."""
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from . import q38fce_tcg_moe as d3
 from . import q38fce_tep as fe
 from .q38fce_isl_tep import C_S, DCH_T, IS, NLOC, NPT, PMAX_T
 from . import q38fce_island as isl
 from .q38fce_island import CPL, _RT_BAR, _TAB_BAR, bar_arrive, bar_sync, ld_global_v4
-from .q38fce_tcg_moe import (E, EPI_WARPS, H, MMA_WARP, PROD_WARP, STG_WARP, THREADS, TMEM_COLS, TS_SLOTS,
-                             _fence_after, _fence_before, _ldg, _smem, _smid, gptr, sptr)
+from .q38fce_tcg_moe import (E, EPI_WARPS, H, MMA_WARP, PROD_WARP, STG_WARP, THREADS, TMEM_COLS, TOPK, TS_SLOTS,
+                             _asm, _fence_after, _fence_before, _i32, _ldg, _smem, _smid, gptr, sptr)
 from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetch_tmap)
 
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq")  # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
-                              # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
-                              # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
+XOPTS = ("pl", "np", "ph", "pq", "pub")  # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing
+                              # probe); ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over
+                              # its 4 epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
+                              # pub: MOEC8 F form (rows into the finalize rings, see the module docstring)
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
+RING_MAXR = 8                 # hcpf_finred ring: rows per source
+RING_SRC_BYTES = RING_MAXR * H * 2
+
+
+@dsl_user_op
+def pub_u16x4(a0, a1, a2, a3, v, *, loc=None, ip=None):
+    """The bf16 bits v (zero-extended) to four addresses, -0.0 (0x8000) as +0.0 (the rings' not-ready marker)."""
+    _asm(None, [Int64(a).ir_value(loc=loc, ip=ip) for a in (a0, a1, a2, a3)] + [_i32(v, loc, ip)],
+         "{ .reg .b32 w; .reg .b16 t; .reg .pred p;\n setp.eq.u32 p, $4, 0x8000;\n selp.b32 w, 0, $4, p;\n"
+         " cvt.u16.u32 t, w;\n st.global.u16 [$0], t;\n st.global.u16 [$1], t;\n st.global.u16 [$2], t;\n"
+         " st.global.u16 [$3], t; }", "l,l,l,l,r,~{memory}", loc, ip)
 
 
 class FceFront(fe.FceTep):
     """Engine E4 behind the served front. maxt: the front's table capacity (cta -> expert / limit entries)."""
 
-    def __init__(self, grid, M, maxt, ts=False, opts=OPTS):
+    def __init__(self, grid, M, maxt, ts=False, opts=OPTS, rank=0):
         super().__init__(grid, 232448, M, nb=TILE, ts=ts, opts=[o for o in opts if o not in XOPTS])
         assert NPC * EPI_WARPS == NPT and NPC <= grid and maxt <= NLOC and maxt * TILE <= PMAX_T * TILE
         self.maxt = maxt
@@ -49,20 +68,28 @@ class FceFront(fe.FceTep):
         self.npc = NPT if self.pq else NPC                  # pair CTAs
         self.p0 = grid - self.npc if "ph" in self.opts else 0   # first pair CTA
         assert self.p0 >= 0
+        self.pub = "pub" in self.opts
+        self.rank = rank
+        if self.pub:  # kmap: g2 position -> top-k slot (Int32 words, 8 per tile)
+            assert M <= RING_MAXR and not self.np and 0 <= rank < 4
+            self.L.kmap = self.L.smem
+            self.L.smem = d3._round_up(self.L.smem + TILE * maxt * 4, 16)
+            assert self.L.smem <= 232448, self.L.smem
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                  x: Int64, wgu: Int64, wd: Int64, p2t: Int64, cte: Int64, ctl: Int64, nct: Int64, xq: Int64,
                  xsf: Int64, act: Int64, sh: Int64, lines: Int64, g2: Int64, ctrl: Int64, tsb: Int64, xrow: Int32,
-                 stream: cuda.CUstream):
+                 rb0: Int64, rb1: Int64, rb2: Int64, rb3: Int64, e2p: Int64, stream: cuda.CUstream):
         self.kernel(tmap13, w13_sf, tmap2, w2_sf, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, act, sh,
-                    lines, g2, ctrl, tsb, xrow).launch(
+                    lines, g2, ctrl, tsb, xrow, rb0, rb1, rb2, rb3, e2p).launch(
             grid=[self.G, 1, 1], block=[THREADS, 1, 1], smem=self.L.smem, stream=stream, use_pdl=True)
 
     @cute.kernel
     def kernel(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
                x: Int64, wgu: Int64, wd: Int64, p2t: Int64, cte: Int64, ctl: Int64, nct: Int64, xq: Int64,
-               xsf: Int64, act: Int64, sh: Int64, lines: Int64, g2: Int64, ctrl: Int64, tsb: Int64, xrow: Int32):
+               xsf: Int64, act: Int64, sh: Int64, lines: Int64, g2: Int64, ctrl: Int64, tsb: Int64, xrow: Int32,
+               rb0: Int64, rb1: Int64, rb2: Int64, rb3: Int64, e2p: Int64):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -76,6 +103,7 @@ class FceFront(fe.FceTep):
         smem = alloc.allocate_array(Int32, L.smem // 4, byte_alignment=1024)
         base = smem.toint()
         misc = self._misc(base)
+        self._pubv = (base, rb0, rb1, rb2, rb3)  # trace-time handle for _fc2_g2 / _pub_sh (opt pub)
         xbar = sptr(base + L.xbar, Int64, 8)
         xbar_a = base + L.xbar
         if tidx == 0:
@@ -153,7 +181,7 @@ class FceFront(fe.FceTep):
             bar_sync(_TAB_BAR, THREADS)
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
-            self._front_tables(p2t, cte, ctl, nct, base)
+            self._front_tables(p2t, cte, ctl, nct, base, e2p)
             if cutlass.const_expr(self.ts):
                 if tidx == 128:
                     self._ts(tsb, 2)
@@ -177,9 +205,9 @@ class FceFront(fe.FceTep):
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + d3._M_TMEM), TMEM_COLS)
 
     @cute.jit
-    def _front_tables(self, p2t, cte, ctl, nct, base):
+    def _front_tables(self, p2t, cte, ctl, nct, base, e2p):
         """Warps 4-7: the front's tables in one round of independent loads -> vinfo[y] = local expert of tile y,
-        mask[e] = tokens routed to e (bit m), misc NV = tiles."""
+        mask[e] = tokens routed to e (bit m), misc NV = tiles; pub: kmap[e2p[m * 10 + k]] = k for this rank's rows."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         t4 = tidx - 128
@@ -191,6 +219,11 @@ class FceFront(fe.FceTep):
         e = _ldg(cte + Int64(tt) * 4)
         lim = _ldg(ctl + Int64(tt) * 4) - tt * TILE
         pv = [_ldg(p2t + Int64(tt * TILE + k) * 4) for k in range(TILE)]  # p2t is 8 B aligned at 5 rows
+        if cutlass.const_expr(self.pub):
+            te = cutlass.min(t4, Int32(self.M * TOPK - 1))
+            pos = _ldg(e2p + Int64(te) * 4)
+            if t4 < self.M * TOPK and pos >= 0:
+                _smem(base + L.kmap, TILE * self.maxt)[pos] = te % TOPK
         if t4 < nv:
             mk = Int32(0)
             for k in cutlass.range_constexpr(TILE):
@@ -307,10 +340,43 @@ class FceFront(fe.FceTep):
                     sel = fe.sel_eq(lane, Int32(m), fe.f32_bits(self._wsum(acc[m])), sel)
                 sel = fe.as_f32(sel)
                 if lane < self.M:
-                    fe.st_global_u16(sh + (Int64(lane) * H + hr) * 2, fe.bf16_bits_from_f32(sel))
+                    self._pub_sh(lane, hr, fe.bf16_bits_from_f32(sel), sh)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
+
+    @cute.jit
+    def _pub_sh(self, m, hr, bits, sh):
+        """Shared-down value of row m, column hr: sh, or (pub) the four rings' source 10 + rank."""
+        if cutlass.const_expr(self.pub):
+            _, rb0, rb1, rb2, rb3 = self._pubv
+            off = (Int64(TOPK + self.rank) * RING_MAXR + Int64(m)) * (H * 2) + Int64(hr) * 2
+            pub_u16x4(rb0 + off, rb1 + off, rb2 + off, rb3 + off, bits)
+        else:
+            fe.st_global_u16(sh + (Int64(m) * H + hr) * 2, bits)
+
+    @cute.jit
+    def _fc2_g2(self, ta, u, al, v, mk, g2):
+        """FceTep._fc2_g2; pub: the value of row m (top-k slot k = kmap[g2 position]) into the four rings' source k."""
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.thread_idx()[0] // 32
+        hh = (4 * u + warp) * 32 + 4 * (lane % 8) + lane // 8
+        vv = fe.ld_acc(ta, 8)
+        if cutlass.const_expr(self.pub):
+            base, rb0, rb1, rb2, rb3 = self._pubv
+            kmap = _smem(base + self.L.kmap, TILE * self.maxt)
+            for m in cutlass.range_constexpr(self.M):
+                if ((mk >> m) & 1) != 0:
+                    pos = v * self.nb + fe.popc(mk & Int32((1 << m) - 1))
+                    off = (Int64(kmap[pos]) * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
+                    pub_u16x4(rb0 + off, rb1 + off, rb2 + off, rb3 + off,
+                              d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
+        else:
+            for m in cutlass.range_constexpr(self.M):
+                if ((mk >> m) & 1) != 0:
+                    pos = v * self.nb + fe.popc(mk & Int32((1 << m) - 1))
+                    cute.arch.store(gptr(g2 + (Int64(pos) * H + hh) * 2, cutlass.Int16, 2),
+                                    cutlass.Int16(d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m])))))
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):

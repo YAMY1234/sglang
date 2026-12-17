@@ -83,7 +83,8 @@ SGL_DEVICE uint32_t fr_has_marker(uint4 v) {
   return __vcmpeq2(v.x, kMk) | __vcmpeq2(v.y, kMk) | __vcmpeq2(v.z, kMk) | __vcmpeq2(v.w, kMk);
 }
 
-template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kGateEarly>
+template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kGateEarly,
+          bool kWait, uint32_t kSleepNs>
 __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__ FinRedParams p) {
   using namespace device;
   constexpr uint32_t kHc = 4;
@@ -157,6 +158,7 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
 #pragma unroll
     for (uint32_t s = 0; s < kSrc; ++s) bad |= fr_has_marker(v[s]);
     if (!bad) break;
+    if constexpr (kSleepNs > 0) __nanosleep(kSleepNs);
     if ((++spins & 255u) == 0 && fr_gtimer() - t0 > 2000000000ull) __trap();
   }
 
@@ -212,7 +214,7 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   }
 
   // The predecessor (the FC engine) may still be running: its buffers may alias ours until it completes.
-  PDLWaitPrimary<kUsePDL>();
+  if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // kWait = false: rig probe only (no aliasing there)
   PDLTriggerSecondary<kUsePDL>();
   red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
 #pragma unroll
@@ -230,7 +232,7 @@ __global__ __launch_bounds__(64) void hcpf_finred_kernel(const __grid_constant__
   for (uint32_t s = 0; s < kSrc; ++s) fr_st_volatile(const_cast<bf16_t*>(base + s * kSrcStride), mk);
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kGateEarly>
+template <uint32_t kNpin, bool kUsePDL, bool kGateEarly, bool kWait, uint32_t kSleepNs>
 struct HcpfFinRed {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -271,7 +273,7 @@ struct HcpfFinRed {
             static_cast<float*>(ss.data_ptr()),
         }};
     LaunchKernel(dim3(num_tokens, 5), 64, out.device())
-        .enable_pdl(kUsePDL)(hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly>, p);
+        .enable_pdl(kUsePDL)(hcpf_finred_kernel<H, 10, kNpin, kUsePDL, 8, kGateEarly, kWait, kSleepNs>, p);
   }
 };
 
@@ -349,13 +351,13 @@ def _source_path() -> str:
 _MOD: dict = {}
 
 
-def _module(npin: int, ge: bool):
-    key = (npin, ge)
+def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0):
+    key = (npin, ge, wait, sleep_ns)
     mod = _MOD.get(key)
     if mod is None:
         from sglang.kernels.jit.utils import is_arch_support_pdl, load_jit, make_cpp_args
 
-        args = make_cpp_args(npin, is_arch_support_pdl(), ge)
+        args = make_cpp_args(npin, is_arch_support_pdl(), ge, wait, sleep_ns)
         mod = load_jit("hcpf_finred", *args, cuda_files=[_source_path()],
                        cuda_wrappers=[("run", f"HcpfFinRed<{args}>::run")])
         _MOD[key] = mod
@@ -379,14 +381,15 @@ def warm(npins=(8, 16), ges=(False, True)):
             _module(n, g)
 
 
-def finred(ring, slot, tids, weights, gate, res, part, normw):
-    """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss)."""
+def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0):
+    """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
+    False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
     rows = tids.shape[0]
     y = torch.empty((rows, H), dtype=torch.bfloat16, device=tids.device)
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
-    _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1").run(
+    _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns).run(
         y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
 
