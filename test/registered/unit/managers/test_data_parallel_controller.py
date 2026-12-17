@@ -866,6 +866,15 @@ class TestDecodeBindAtLanding(CustomTestCase):
             step_pick([2, 1], [1000, 100, 100], [5, 2, 2], caps, caps, 50, 10), 1
         )
 
+    def test_step_pick_weighs_only_the_ranks_that_take_requests(self):
+        """The controller passes its routable ranks: an inactive rank's loads are
+        stale and a draining rank's leave."""
+        caps = [0, 0, 0]
+        # Rank 0 out: rank 1 leaves J = 300 + 300, rank 2 200 + 350.
+        self.assertEqual(
+            step_pick([1, 2], [5000, 100, 300], [20, 2, 1], caps, caps, 50, 100), 2
+        )
+
     def test_step_pick_uses_a_rank_that_does_not_fit_only_when_none_fits(self):
         args = ([0, 1], [100, 500], [3, 1])
         # Rank 1, the objective's pick, would hold 550 tokens and a 2nd request.

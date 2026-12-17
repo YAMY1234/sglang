@@ -206,10 +206,12 @@ def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_co
 
 def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
     """The candidate that leaves the lockstep step cheapest once it holds the request: ``req_cost_tokens *
-    max(requests) + max(context tokens)`` over every rank, since the step pays the padded batch at the busiest
+    max(requests) + max(context tokens)`` over the candidates, since the step pays the padded batch at the busiest
     request count and attention at the busiest context separately. Ties to the least own load, then the lower rank;
-    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere."""
-    max_reqs, max_tokens = max(reqs), max(tokens)
+    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere.
+
+    The candidates are the ranks that take requests: an inactive rank's loads are stale and a draining rank's leave."""
+    max_reqs, max_tokens = max(reqs[r] for r in candidates), max(tokens[r] for r in candidates)
     best, best_key = -1, None
     for r in candidates:
         n, c = reqs[r] + 1, tokens[r] + new_tokens
