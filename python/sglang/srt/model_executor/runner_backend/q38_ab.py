@@ -253,6 +253,8 @@ KEYS = {
     "SGLANG_HCX3_DX": [],
     # QSA12 QKF: the MTP draft-decode split-K folds the q/k norm-rope + new-K/V store (qwen4_exp reads it per call)
     "SGLANG_QSA12_QKF": [],
+    # SKEW2 probe: stamped finred_w + HCK4 ARD ring for this arm (read per call; rings set up by SGLANG_SKEW2_STAMP)
+    "SGLANG_SKEW2_ON": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],

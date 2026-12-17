@@ -48,6 +48,10 @@ def prepare(rows, quant_info) -> bool:
         if torch.cuda.is_current_stream_capturing():
             return False
         _ring = _fr().build_ring(dist.get_rank())
+        if os.environ.get("SGLANG_SKEW2_STAMP"):  # SKEW2 probe rings (eager, idempotent)
+            from sglang.srt.layers import q38_skew2
+
+            q38_skew2.setup(torch.cuda.current_device())
         for s in range(_fr().SLOTS):  # device tables now: a capture cannot copy them in
             _ring.pub_table(s)
         for npin in (8, 16):

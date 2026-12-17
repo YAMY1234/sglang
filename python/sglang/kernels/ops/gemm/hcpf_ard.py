@@ -2813,7 +2813,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
     are sized for (fold_rows stays the 1/2/4/8 bucket: the gate warp's butterfly, leaves and epilogue use it)."""
 
     def __init__(self, *, warps: int, prod_rows: int, leaf: int = 0, tsw: int = 0, acc_k: int = 1, pw: int = 0,
-                 **kw):
+                 hk: int | None = None, **kw):
         super().__init__(**kw)
         self.pw = pw  # HCK6 PW: one thread reads every tensor param before the PDL wait (constant-cache warm)
         if acc_k not in (1, 2, 4, 8):
@@ -2831,7 +2831,7 @@ class SplitKArd2Kernel(SplitKArdKernel):
         if self.num_ab_stage < _ARD_KT:
             raise ValueError("ARD v2: warp 0 issues every A stage before it produces (ab_stages >= 5)")
         self.threads_per_cta = 32 * warps
-        self.hk = HK_RING  # HCK4 ring stamps (0: off)
+        self.hk = HK_RING if hk is None else hk  # HCK4 ring stamps (0: off); SKEW2 passes it per call
         self.hk_ctr = HK_CTR
         if self.hk:
             self.stamp = 1
@@ -3394,8 +3394,10 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
         v2x = (int(os.environ.get("SGLANG_HCK5_LEAF", "0")), int(os.environ.get("SGLANG_HCK6_TSW", "0")),
                int(os.environ.get("SGLANG_HCK6_GE", "0")), int(os.environ.get("SGLANG_HCK5_ACC", "1") or 1),
                int(os.environ.get("SGLANG_HCK6_PW", "0")))
+    # SKEW2: the HCK4 ring stamps only where SGLANG_SKEW2_ON=1 (read per call, q38_ab key) once the ring is set up
+    hk = HK_RING if (ver != 1 and os.environ.get("SGLANG_SKEW2_ON", "0") == "1") else 0
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
-           HK_RING if ver != 1 else 0, v2x)
+           hk, v2x)
     if v2x != (0, 0, 0, 1, 0):
         log_captured("SGLANG_HCK6_ARD2", key, "v2x=%d/%d/%d/%d/%d rows=%d warps=%d", *v2x, rows, nw)
     compiled = _ARD_COMPILE_CACHE.get(key)
@@ -3406,7 +3408,7 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
             kernel = SplitKArdKernel(**kw)
         else:
             kernel = SplitKArd2Kernel(warps=nw, prod_rows=pr, leaf=v2x[0], tsw=v2x[1], ge=v2x[2], acc_k=v2x[3],
-                                      pw=v2x[4], **kw)
+                                      pw=v2x[4], hk=hk, **kw)
         f32, bf = _torch.float32, _torch.bfloat16
         nn, kk = 8, _CTA_K * 80
 
