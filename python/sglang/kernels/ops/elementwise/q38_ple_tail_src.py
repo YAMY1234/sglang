@@ -56,6 +56,7 @@ struct Q38PleTailParams {
   float conv_eps;
   float hc_eps;
   int32_t index64;
+  int32_t probe;  // rig only: != 0 returns right after the PDL wait (launch-chain cost)
 };
 
 namespace q38_ple_tail_detail {
@@ -303,6 +304,7 @@ __global__ __launch_bounds__(q38_ple_tail_detail::kThreads, 1) void q38_ple_tail
 
   PDLWaitPrimary<true>();
   PDLTriggerSecondary<true>();
+  if (params.probe != 0) return;
 
   const int64_t row_offset = token * kRow;
   const int64_t slot = params.index64
@@ -421,6 +423,7 @@ struct Q38PleTail {
       int64_t cache_stride1,
       int64_t has_intermediate,
       int64_t index64,
+      int64_t probe,
       float conv_eps,
       float hc_eps) {
     using namespace host;
@@ -454,10 +457,16 @@ struct Q38PleTail {
         cache_stride1,
         conv_eps,
         hc_eps,
-        static_cast<int32_t>(index64)};
+        static_cast<int32_t>(index64),
+        static_cast<int32_t>(probe)};
     const auto grid = static_cast<uint32_t>(rows / kWidth * kHc * kWidth);
-    LaunchKernel(grid, kThreads, dev.unwrap())
-        .config({.use_pdl = true, .cluster_dim = dim3(kWidth, 1, 1)})(q38_ple_tail_kernel, p);
+    // probe 1: as served (cluster of 4, PDL); 2: no cluster, PDL; 3: no cluster, no PDL.
+    if (probe >= 2) {
+      LaunchKernel(grid, kThreads, dev.unwrap()).enable_pdl(probe == 2)(q38_ple_tail_kernel, p);
+    } else {
+      LaunchKernel(grid, kThreads, dev.unwrap())
+          .config({.use_pdl = true, .cluster_dim = dim3(kWidth, 1, 1)})(q38_ple_tail_kernel, p);
+    }
   }
 };
 

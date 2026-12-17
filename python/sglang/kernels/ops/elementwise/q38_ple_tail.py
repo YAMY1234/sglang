@@ -119,7 +119,7 @@ def can_q38_ple_tail(
 def q38_ple_tail(
     key, query, value, residual, conv_norm_w, hc_norm_w, conv_w,
     state, state_indices, valid, width, dilation, intermediate: Optional[torch.Tensor],
-    conv_eps: float, hc_eps: float,
+    conv_eps: float, hc_eps: float, probe: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns (hidden, normed): residual + the PLE output, and hc_norm(hidden)."""
     rows = residual.shape[0]
@@ -146,6 +146,7 @@ def q38_ple_tail(
         intermediate.stride(1) if has_intermediate else 0,
         int(has_intermediate),
         int(state_indices.dtype == torch.int64),
+        int(probe),
         float(conv_eps),
         float(hc_eps),
     )
