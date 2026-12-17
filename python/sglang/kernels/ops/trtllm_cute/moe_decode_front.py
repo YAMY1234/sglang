@@ -659,6 +659,18 @@ def _red_max_u32(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
     )
 
 
+@dsl_user_op
+def _red_add_rel(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(value, loc, ip)],
+        "red.release.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _bitonic_pairs(n: int):
     """Compare-exchange stages of a descending bitonic sort of n (power of two) values: (i, j, i_gets_max)."""
     pairs = []
@@ -713,6 +725,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         ts: bool = False,
         ll: bool = False,
         tk: bool = False,
+        tkc: bool = False,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -762,6 +775,11 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.tk = tk
         if tk and not ll:
             raise ValueError("tk needs ll")
+        # MOEC10 rig variant tkc: each GEMM CTA counts itself done in LL word 2 (unused under tk; the engine's last
+        # reader clears it with the other LL words); the tkc engine waits for it before reading the staging rows
+        self.tkc = tkc
+        if tkc and not tk:
+            raise ValueError("tkc needs tk")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -972,6 +990,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             )
         # This barrier follows the CTA's last global access.
         cute.arch.sync_threads()
+        if const_expr(self.tkc):
+            if tidx == 0:
+                _red_add_rel(tab_ptr + Int64(self.off_aux + LL_TILE) * Int64(4), Int32(1))
         if const_expr(self.ts):
             if tidx == 0:
                 self._stp(tab_ptr, 11, 1)
