@@ -4,6 +4,7 @@ EP experts of any dtype, MTP included)."""
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -25,6 +26,12 @@ from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spe
 
 logger = logging.getLogger(__name__)
 _WIDE_LOGGED: set = set()  # rows above 16 seen in a graph capture
+# FUSE1 SGLANG_FUSE1_NOGATE=1 (q38_ab key, read per capture; timing bound only, numerics wrong): FCE graph captures
+# leave the shared-gate kernel out and the finalize reads the layer's first eager gate (_NG_BUF, never replaced).
+_NOGATE = os.environ.get("SGLANG_FUSE1_NOGATE", "0") == "1"
+_NG_BUF: dict = {}
+_NG_FILL = _NOGATE or "SGLANG_FUSE1_NOGATE" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
+_NG_LOGGED: set = set()
 
 if TYPE_CHECKING:
     from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
@@ -76,6 +83,19 @@ def prepare_qwen4_decode_comm(
     return _get_decode_comm(tp_comm)
 
 
+def _ng_gate(hidden, mlp):
+    key = (id(mlp), hidden.shape[0])
+    if _NOGATE and torch.cuda.is_current_stream_capturing() and key in _NG_BUF:
+        if key not in _NG_LOGGED:
+            _NG_LOGGED.add(key)
+            logger.info("FUSE1_NOGATE_ENGAGED layer=%s rows=%d", getattr(mlp, "layer_id", "?"), hidden.shape[0])
+        return _NG_BUF[key]
+    gate = shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
+    if _NG_FILL and not torch.cuda.is_current_stream_capturing():
+        _NG_BUF.setdefault(key, gate)
+    return gate
+
+
 def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: CustomAllReduceV2
 ) -> torch.Tensor:
@@ -86,7 +106,7 @@ def qwen4_decode_moe(
         # FC2 stays on the consuming stream for its PDL dependency. Both
         # branches read the input and write independently allocated outputs.
         with torch.cuda.stream(mlp.alt_stream):
-            gate = shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
+            gate = _ng_gate(hidden, mlp) if fce else shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
             if not fce:
                 shared = mlp._forward_shared_experts(hidden, apply_gate=False)
         if fce:
