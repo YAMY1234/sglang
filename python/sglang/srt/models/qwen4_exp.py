@@ -222,6 +222,12 @@ def _glue8_say(tag, mode):
         logger.info("GLUE8_PLE_EARLY engaged %s mode=%d", tag, mode)
 
 
+# GLUE9 G8-B (q38_ab key): the PLE target-verify tail (gate reduce, conv norm, verify conv, residual add and
+# the layer's own hc_norm) as one kernel, bit-identical to the stock chain (kernels/ops/elementwise/q38_ple_tail.py).
+_GLUE9_PLE_TAIL = os.environ.get("SGLANG_GLUE9_PLE_TAIL", "0") == "1"
+_GLUE9_LOGGED: set = set()
+
+
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.
 _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
     "SGLANG_ENABLE_Q38_PLE_VERIFY_PREPARE_BATCHED", "False"
@@ -1481,6 +1487,42 @@ class Qwen4ExpPLELayer(nn.Module):
         self._eager_prefetch_buffer = None
         self._prefetch_state = None
 
+    def _glue9_tail(self, hidden_states, key_normed, query_normed, value, batch, hc):
+        """GLUE9: (residual + PLE output, hc.hc_norm of it) from one kernel, or None for the stock chain."""
+        if not (
+            self.ple_embedding.enable_ple_fusion
+            and batch.mode.is_target_verify()
+            and batch.physical_tokens == batch.processed_tokens
+            and hc.config.hc_per_branch_norm
+            and hc.hc_norm._jit_group_size == self.hidden_size
+        ):
+            return None
+        from sglang.kernels.ops.elementwise.q38_ple_tail import can_q38_ple_tail, q38_ple_tail
+
+        short_conv = get_token_to_kv_pool().layer_router.read(self.layer_id, SHORT_CONV_PART)
+        args = (
+            key_normed,
+            query_normed,
+            value,
+            hidden_states,
+            self.norm_conv.weight,
+            hc.hc_norm.weight,
+            self.conv1d.weight,
+            short_conv.view.layer_cache(short_conv.view_layer_id),
+            batch.state_indices,
+            batch.valid_tokens,
+            batch.row_width,
+            self.short_conv_dilation,
+            short_conv.view.layer_intermediate_cache(short_conv.view_layer_id),
+        )
+        if not can_q38_ple_tail(*args):
+            return None
+        rows = hidden_states.shape[0]
+        if rows not in _GLUE9_LOGGED:  # once per row count, at graph capture
+            _GLUE9_LOGGED.add(rows)
+            logger.info("GLUE9_PLE_TAIL engaged rows=%d", rows)
+        return q38_ple_tail(*args, conv_eps=self.norm_conv.eps, hc_eps=hc.hc_norm.variance_epsilon)
+
     def _apply_ple_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         y = norm(x.flatten(-2, -1))
         return y.unflatten(-1, (self.hc_count, self.hidden_size))
@@ -1810,6 +1852,7 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
         k46_residual_out: Optional[torch.Tensor] = None,
+        g9_hc=None,
     ) -> Optional[torch.Tensor]:
         full_hidden = hidden_states
         hidden_states = hidden_states[: batch.processed_tokens]
@@ -1859,6 +1902,10 @@ class Qwen4ExpPLELayer(nn.Module):
             query = hidden_states.reshape(token_count, hc_count, hidden_size)
             key_normed = self._apply_ple_norm(self.norm_key, key)
             query_normed = self._apply_ple_norm(self.norm_query, query)
+        if g9_hc is not None:
+            tail = self._glue9_tail(hidden_states, key_normed, query_normed, value, batch, g9_hc)
+            if tail is not None:
+                return tail
         from sglang.kernels.ops.elementwise.qwen4_gate import (
             can_fuse_qwen4_gate_reduce,
             fused_qwen4_gate_reduce,
@@ -2286,9 +2333,11 @@ class Qwen4ExpLayerExtensionMixin:
         return out
 
     def _attn_mix_served(self, residual, prepared):
+        g9 = self.__dict__.pop("_g9_prenorm", None)
         out = self.attn_hyper_connection.mix(
             residual,
-            normalized_input=self._hc_norms.attn_input if prepared else None,
+            normalized_input=self._hc_norms.attn_input if prepared
+            else (g9[1] if g9 is not None and g9[0] is residual else None),
             partials=self._hc_norms.attn_partials if prepared else None,
             # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
             release=(_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS)
@@ -2530,6 +2579,12 @@ class Qwen4ExpLayerExtensionMixin:
             full_rows = cp_gather_after_forward(residual, forward_batch)
             embedding = self.ple(full_rows, forward_batch, ple_batch)
             return residual + cp_shard_hidden_states(embedding, forward_batch)
+        if _GLUE9_PLE_TAIL:
+            out = self.ple(residual, forward_batch, ple_batch, g9_hc=self.attn_hyper_connection)
+            if isinstance(out, tuple):  # GLUE9: (residual + embedding, its hc_norm) for this layer's read
+                self._g9_prenorm = out
+                return out[0]
+            return residual + out
         return residual + self.ple(residual, forward_batch, ple_batch)
 
     def _prepare_attn_stage(

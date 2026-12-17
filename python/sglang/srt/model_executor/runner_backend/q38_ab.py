@@ -77,6 +77,8 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # GLUE9 G8-B: PLE verify tail (gate reduce .. residual add + hc_norm) as one kernel
+    "SGLANG_GLUE9_PLE_TAIL": [("sglang.srt.models.qwen4_exp", "_GLUE9_PLE_TAIL", lambda v: v == "1")],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],
