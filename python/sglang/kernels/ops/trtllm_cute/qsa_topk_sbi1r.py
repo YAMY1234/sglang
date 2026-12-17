@@ -451,3 +451,16 @@ def launch(scores, row_ends, topk_indices, capc=64, dbg=None):
         )
     fn(keys, row_ends.data_ptr(), topk_indices.data_ptr(), (dbg if dbg is not None else row_ends).data_ptr(), rows)
     return topk_indices
+
+
+def q38_preflight():
+    """ovlpre hook: compile S1R at 4 rows x 65536 and check its ids bitwise against the served SBI (opt 2)."""
+    g = torch.Generator(device="cuda").manual_seed(1)
+    lens = torch.tensor([23250, 23249, 600, 50000], dtype=torch.int32, device="cuda")
+    for s in (torch.randn(4, 65536, generator=g, device="cuda").exp(),
+              torch.randint(0, 8, (4, 65536), generator=g, device="cuda").float()):
+        ref = torch.full((4, 512), -7, dtype=torch.int32, device="cuda")
+        out = ref.clone()
+        TK.launch(s, lens, ref, opt=2)
+        launch(s, lens, out)
+        assert torch.equal(out, ref), "qsa_topk_sbi1r: ids differ from the served SBI"
