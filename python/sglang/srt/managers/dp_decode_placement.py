@@ -10,6 +10,11 @@ in-flight ledger, so a burst spreads; an entry leaves the ledger once the rank r
 after the dispatch (by then the scheduler has received the request, so the snapshot counts it).
 
 Enable with ``SGLANG_DP_DECODE_PLACEMENT=1`` on the decode server together with ``--load-balance-method total_tokens``.
+
+Re-bind at landing (``SGLANG_DP_DECODE_REBIND=1`` on top, prefill_complete allocation only): a request's work starts
+when its prefill completes, not when it arrives, so a rank that receives WaitingForInput while the last MLP-sync gather
+shows a rank that would carry less with the request drops its receiver without an ABORT and hands the request to the
+controller, which places it by those gathered loads; the new rank sends no BOOTSTRAP and sends the TransferInfo.
 """
 
 import logging
@@ -22,16 +27,93 @@ logger = logging.getLogger(__name__)
 ENABLE_ENV = "SGLANG_DP_DECODE_PLACEMENT"
 REQ_COST_ENV = "SGLANG_DP_DECODE_REQ_COST_TOKENS"
 MARGIN_ENV = "SGLANG_DP_DECODE_INFLIGHT_MARGIN_S"
+# Re-bind at landing: a decode rank hands a request whose KV is about to land to the DP controller when another rank
+# carries less work (prefill_complete only: the KV has no rank until the decode allocates it).
+REBIND_ENV = "SGLANG_DP_DECODE_REBIND"
 
 # Fixed per-request work in context-token equivalents: 0.206 ms per request per step over a KV read of
 # 0.176 ms per step per 140.5k tokens (Muse Spark DEP16 decode step model, an estimate).
 DEFAULT_REQ_COST_TOKENS = 164_448
 # Longer than a decode step plus the snapshot's trip, so a snapshot that drops an entry has seen its request.
 DEFAULT_MARGIN_S = 0.25
+# A re-bound request shows in its new rank's gathered load once its KV has landed and it runs: a few seconds at most.
+DEFAULT_REBIND_HORIZON_S = 2.0
 
 
 def placement_enabled() -> bool:
     return os.environ.get(ENABLE_ENV, "0") == "1"
+
+
+def rebind_enabled() -> bool:
+    return os.environ.get(REBIND_ENV, "0") == "1"
+
+
+def gathered_loads(num_reqs, context_tokens, req_cost_tokens):
+    """Each rank's step work in context tokens, from the last decode step's MLP-sync gather: its running requests
+    times the fixed per-request work plus the KV its attention reads."""
+    return [req_cost_tokens * n + c for n, c in zip(num_reqs, context_tokens)]
+
+
+def rebind_endpoint(tokenizer_ipc_name: str) -> str:
+    """The DP controller's re-bind input: DP-attention port_base + 2 (a slot native SGLang leaves unused) on the
+    host of the tokenizer's port_base."""
+    host, port = tokenizer_ipc_name.rsplit(":", 1)
+    return f"{host}:{int(port) + 2}"
+
+
+class DecodeRebind:
+    """A decode rank's side of the re-bind. ``bounds`` reads the last MLP-sync gather once per preallocation pass;
+    then a landing request of cost ``c`` leaves when ``floor + c <= own``, and one that stays adds ``c`` to ``own``."""
+
+    def __init__(self, dp_rank, req_cost_tokens=DEFAULT_REQ_COST_TOKENS, send=None):
+        self.dp_rank = dp_rank
+        self.req_cost_tokens = req_cost_tokens
+        # Sends a TokenizedGenerateReqInput to the controller; None on ranks that do not talk to it.
+        self.send = send
+        self.loads = None
+
+    def bounds(self, load_rows):
+        """(least gathered load, this rank's); None before the first all-decode gather."""
+        if load_rows.num_reqs is None:
+            return None
+        self.loads = gathered_loads(load_rows.num_reqs, load_rows.context_tokens, self.req_cost_tokens)
+        return min(self.loads), self.loads[self.dp_rank]
+
+    def cost(self, req) -> int:
+        return self.req_cost_tokens + len(req.origin_input_ids)
+
+    def hand_off(self, recv_req, prefill_dp_rank):
+        if self.send is None:
+            return
+        recv_req.disagg_rebound_from = self.dp_rank
+        recv_req.disagg_rebound_loads = self.loads
+        recv_req.disagg_prefill_dp_rank = prefill_dp_rank
+        recv_req.wrap_pickle_fields()
+        self.send(recv_req)
+
+
+def connect_rebind_send(tokenizer_ipc_name: str):
+    """A decode io rank's sender of hand-overs to the DP controller's re-bind input."""
+    import zmq
+
+    from sglang.srt.managers.io_struct import sock_send
+    from sglang.srt.utils.network import get_zmq_socket
+
+    socket = get_zmq_socket(zmq.Context.instance(), zmq.PUSH, rebind_endpoint(tokenizer_ipc_name), False)
+    return lambda recv_req: sock_send(socket, recv_req)
+
+
+def decode_rebind_from_env(dp_rank, allocation_policy, pp_size, send=None):
+    """The decode rank's re-bind, or None when off."""
+    if not rebind_enabled():
+        return None
+    if allocation_policy != "prefill_complete" or pp_size != 1 or not placement_enabled():
+        # Only prefill_complete leaves the KV without a rank until it lands; only the placement controller listens;
+        # decode PP stages would each decide without consensus.
+        raise ValueError(f"{REBIND_ENV}=1 needs --disaggregation-decode-allocation-policy prefill_complete, decode PP1 "
+                         f"and {ENABLE_ENV}=1 (got {allocation_policy}, pp {pp_size}, "
+                         f"{ENABLE_ENV}={os.environ.get(ENABLE_ENV)})")
+    return DecodeRebind(dp_rank, req_cost_tokens=int(_env_float(REQ_COST_ENV, DEFAULT_REQ_COST_TOKENS)), send=send)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -60,7 +142,7 @@ class DecodePlacementBudget:
     """Per-rank load from scheduler snapshots plus the in-flight ledger; O(ranks) per dispatch."""
 
     def __init__(self, num_dp_ranks, req_cost_tokens=DEFAULT_REQ_COST_TOKENS, margin_s=DEFAULT_MARGIN_S,
-                 clock=time.time):
+                 clock=time.time, rebind_horizon_s=DEFAULT_REBIND_HORIZON_S):
         n = num_dp_ranks
         self.req_cost_tokens = req_cost_tokens
         self.margin_s = margin_s
@@ -76,6 +158,10 @@ class DecodePlacementBudget:
         self.tokens = [0] * n
         self.reqs = [0] * n
         self._warned_no_context = False
+        # Re-binds not yet visible in the gathered loads (the KV still moving): (time, rank, cost).
+        self.rebind_horizon_s = rebind_horizon_s
+        self.rebound = deque()
+        self.rebound_cost = [0] * n
 
     def update_budget(self, loads):
         for load in loads:
@@ -111,6 +197,30 @@ class DecodePlacementBudget:
                          self.req_cost_tokens)
         self.record(rank, new_tokens)
         return rank
+
+    def place_rebound(self, candidates, loads, origin, new_tokens) -> int:
+        """A request handed back by ``origin`` as its KV is about to land: the rank with the least gathered load
+        (``loads``, from the origin's last MLP-sync gather) plus the re-binds sent to it within ``rebind_horizon_s``,
+        among the ranks where it fits; the origin when no other rank would carry less after taking it."""
+        now = self.clock()
+        while self.rebound and self.rebound[0][0] < now - self.rebind_horizon_s:
+            _, r, cost = self.rebound.popleft()
+            self.rebound_cost[r] -= cost
+        cost = self.req_cost_tokens + new_tokens
+        best, best_key = origin, None
+        for r in candidates:
+            if r == origin:
+                continue
+            fits = self.cap_tokens[r] <= 0 or self.tokens[r] + new_tokens <= self.cap_tokens[r]
+            key = (not fits, loads[r] + self.rebound_cost[r], r)
+            if best_key is None or key < best_key:
+                best, best_key = r, key
+        if best_key is None or best_key[0] or best_key[1] + cost > loads[origin] + self.rebound_cost[origin]:
+            best = origin
+        self.rebound.append((now, best, cost))
+        self.rebound_cost[best] += cost
+        self.record(best, new_tokens)
+        return best
 
 
 def decode_placement_from_env(num_dp_ranks, load_balance_method, disaggregation_mode, clock=time.time):

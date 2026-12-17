@@ -706,6 +706,10 @@ class Req(ReqDllmMixin):
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
+        # Decode DP re-bind (dp_decode_placement): the rank that handed this request
+        # over as its KV was about to land, and the input a hand-over resends.
+        self.disagg_rebound_from: Optional[int] = None
+        self.rebind_source = None
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 

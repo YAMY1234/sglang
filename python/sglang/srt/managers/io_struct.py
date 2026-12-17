@@ -1340,6 +1340,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Internal decode DP re-bind (dp_decode_placement): the decode DP rank that
+    # handed the request back as its KV was about to land, and every rank's load
+    # from that rank's last MLP-sync gather.
+    disagg_rebound_from: Optional[int] = None
+    disagg_rebound_loads: Optional[List[int]] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

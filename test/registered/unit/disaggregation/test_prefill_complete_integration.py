@@ -19,7 +19,8 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
-from sglang.srt.disaggregation.fake.conn import FakeKVSender
+from sglang.srt.disaggregation.fake import conn as fake_conn
+from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -37,6 +38,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.managers.dp_decode_placement import DecodeRebind
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -118,6 +120,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.local_ip, mgr.rank_port = ip, port
         mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
         mgr.request_status = {}
+        mgr._node_failure_count = 0
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr.waiting_timeout = 5
@@ -182,11 +185,18 @@ class TestAllocationIntegration(CustomTestCase):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
     def receiver(
-        self, room=1, policy="prefill_complete", stages=None, decode=None, fan_in=1
+        self,
+        room=1,
+        policy="prefill_complete",
+        stages=None,
+        decode=None,
+        fan_in=1,
+        landed=False,
     ):
         stages = stages or [self.prefill]
         decode = decode or self.decode
         receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
+        receiver.landed = landed
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
@@ -406,6 +416,124 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
+
+    def test_landed_request_rebinds_to_a_lighter_rank_without_abort(self):
+        sender, receiver = self.sender(), self.receiver()
+        recv_req = MagicMock()
+        req = FakeReq(
+            rid="req",
+            bootstrap_room=1,
+            finished_reason=None,
+            return_logprob=False,
+            time_stats=MagicMock(),
+            origin_input_ids=[0] * 100,
+            disagg_rebound_from=None,
+            disagg_prefill_dp_rank=0,
+            rebind_source=recv_req,
+        )
+        entry = DecodeRequest(req=req, kv_receiver=receiver)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [entry])
+        queue.transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING)
+        )
+        queue._num_published_destinations = 0
+        queue.pp_size, queue.tp_rank = 1, 0
+        queue.gloo_group = object()
+        queue._resolve_pending_reqs = Mock()
+        queue._uses_swa_tail_prealloc = Mock(return_value=False)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            pools_share_memory=False, window_pool_names=lambda: ()
+        )
+        queue._allocatable_token_budgets = Mock(return_value=100000)
+        queue._hicache_pending_restore_tokens = Mock(return_value=0)
+        rows = SimpleNamespace(num_reqs=[2, 3], context_tokens=[200, 300])
+        sent = []
+        queue.rebind = DecodeRebind(dp_rank=0, req_cost_tokens=100, send=sent.append)
+        queue.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            enable_priority_scheduling=False,
+            enable_hisparse=False,
+            enable_lora=False,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            dp_attn_adapter=SimpleNamespace(load_rows=rows),
+            request_retirer=leaving_retirer(),
+        )
+        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=Mock(return_value=1)
+        )
+        queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=0))
+        sender.mark_prefill_complete()
+        self.flush()
+        with patch(
+            "sglang.srt.disaggregation.decode.poll_and_all_reduce",
+            side_effect=lambda receivers, group: [r.poll() for r in receivers],
+        ):
+            # This rank is the lighter one: the request lands here.
+            queue.move_preallocated(queue.transfer_queue.queue)
+            self.assertEqual(sent, [])
+            self.assertEqual(list(queue.queue.items()), [entry])
+            # Another rank now carries less even with the request: hand it over.
+            rows.num_reqs = [5, 1]
+            queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertEqual(sent, [recv_req])
+        self.assertEqual(recv_req.disagg_rebound_from, 0)
+        self.assertEqual(recv_req.disagg_rebound_loads, [700, 400])
+        self.assertIsNone(req.rebind_source)
+        self.assertIsNone(entry.kv_receiver)
+        queue.scheduler.request_retirer.release.assert_called_once_with(
+            req, checkpoint=False
+        )
+        self.assertEqual(list(queue.queue.items()), [])
+        # Dropped without an ABORT, so the prefill keeps the room.
+        self.assertEqual(list(self.wire), [])
+        self.assertNotIn(1, self.decode.request_status)
+        self.assertEqual(queue.req_to_token_pool.available_size.call_count, 1)
+
+    def test_rebound_rank_receives_the_landed_kv_without_bootstrap(self):
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        sender, first = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.WaitingForInput)
+        first.abort_notified = True
+        first.clear()
+
+        rebound = self.receiver(decode=second, landed=True)
+        # No BOOTSTRAP: the prefill rejects a second endpoint for the room.
+        self.assertEqual(list(self.wire), [])
+        self.assertEqual(rebound.poll(), KVPoll.WaitingForInput)
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[("decode", 3)]
+        )
+        self.flush()
+        self.assertEqual(rebound.poll(), KVPoll.Success)
+        self.assertNotIn(1, self.decode.request_status)
+
+    def test_fake_receiver_lands_per_room_and_rebound_at_once(self):
+        def receiver(room, landed=False):
+            r = FakeKVReceiver(self.decode, "fake:0", room)
+            r.landed = landed
+            r.init(0)
+            return r
+
+        with patch.object(fake_conn, "_FAKE_READY_DELAY_S", 60.0):
+            pending = receiver(room=1)
+            again = receiver(room=1)
+            rebound = receiver(room=1, landed=True)
+        self.assertEqual(pending.poll(), KVPoll.Bootstrapping)
+        # The same room lands at the same offset on any rank.
+        self.assertAlmostEqual(again.ready_at - pending.ready_at, 0.0, delta=0.5)
+        self.assertEqual(rebound.poll(), KVPoll.WaitingForInput)
+        pending.ready_at = time.monotonic() - 1
+        self.assertEqual(pending.poll(), KVPoll.WaitingForInput)
+        with patch.object(fake_conn, "_FAKE_TRANSFER_DELAY_S", 60.0):
+            pending.send_metadata([])
+        self.assertEqual(pending.poll(), KVPoll.WaitingForInput)
+        pending.landed_at = time.monotonic() - 1
+        self.assertEqual(pending.poll(), KVPoll.Success)
 
     def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
         override = get_context().override_server_args(

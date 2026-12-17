@@ -37,6 +37,11 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.dp_decode_placement import (
+    decode_placement_from_env,
+    rebind_enabled,
+    rebind_endpoint,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -54,7 +59,6 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
-from sglang.srt.managers.dp_decode_placement import decode_placement_from_env
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
@@ -241,6 +245,19 @@ class DataParallelController:
             get_parallel().load_balance_method,
             get_disagg().disaggregation_mode,
         )
+        # Decode DP re-bind: decode ranks hand requests back as their KV is about to land.
+        self.recv_rebound = None
+        if (
+            self.decode_placement is not None
+            and rebind_enabled()
+            and get_parallel().node_rank == 0
+        ):
+            self.recv_rebound = get_zmq_socket(
+                self.context,
+                zmq.PULL,
+                rebind_endpoint(port_args.tokenizer_ipc_name),
+                True,
+            )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -1012,6 +1029,18 @@ class DataParallelController:
         )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
+    def dispatch_rebound(self, req: TokenizedGenerateReqInput) -> None:
+        """Place a request a decode rank handed back as its KV was about to land,
+        by the loads of that rank's last MLP-sync gather (dp_decode_placement)."""
+        self.refresh_load_budget()
+        target = self.decode_placement.place_rebound(
+            self._routable_workers(),
+            req.disagg_rebound_loads,
+            req.disagg_rebound_from,
+            len(req.input_ids),
+        )
+        sock_send(self.workers[target], req)
+
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
         if slot not in self._draining_slots:
@@ -1049,6 +1078,12 @@ class DataParallelController:
                     # Per-request, e.g. a retired-slot pin; other errors still raise.
                     logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
                     self._abort_undispatchable(recv_req, str(exc))
+            while self.recv_rebound is not None:
+                try:
+                    rebound_req = sock_recv(self.recv_rebound, flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    break
+                self.dispatch_rebound(rebound_req)
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):

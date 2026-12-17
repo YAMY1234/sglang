@@ -3155,6 +3155,8 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
+    # Set before init on a decode DP re-bind (dp_decode_placement).
+    landed: bool = False
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3257,7 +3259,9 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if policy == "early" or self.landed:
+            # A re-bound request's prefill already completed (its first decode
+            # rank heard WaitingForInput): no BOOTSTRAP, send the TransferInfo.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()

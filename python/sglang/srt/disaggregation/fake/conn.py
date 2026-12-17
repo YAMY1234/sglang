@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from typing import List, Optional
 
@@ -18,6 +19,12 @@ from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# D-only rigs: a fake prefill completes up to this long after the receiver's init, uniform per bootstrap
+# room so a room lands at the same time on any rank; a fake transfer lands this long after send_metadata.
+# Zero keeps the instant fake path.
+_FAKE_READY_DELAY_S = float(os.environ.get("SGLANG_FAKE_KV_READY_DELAY_S", "0"))
+_FAKE_TRANSFER_DELAY_S = float(os.environ.get("SGLANG_FAKE_KV_TRANSFER_DELAY_S", "0"))
 
 
 # For warmup reqs, we don't kv transfer, we use the fake manager, sender and receiver
@@ -142,6 +149,9 @@ class FakeKVSender(BaseKVSender):
 
 
 class FakeKVReceiver(BaseKVReceiver):
+    # Set before init on a decode DP re-bind (dp_decode_placement).
+    landed: bool = False
+
     def __init__(
         self,
         mgr: BaseKVManager,
@@ -149,21 +159,29 @@ class FakeKVReceiver(BaseKVReceiver):
         bootstrap_room: Optional[int] = None,
     ):
         self.kv_mgr = mgr
+        self.bootstrap_room = bootstrap_room
         self.abort_notified: bool = False
         self.bootstrap_done = False
         self.has_sent_metadata = False
         self.require_staging: bool = False
         self.conclude_state: Optional[KVPoll] = None
+        # time.monotonic() deadlines of the rig delays; 0 when off.
+        self.ready_at = 0.0
+        self.landed_at = 0.0
 
     def poll(self) -> KVPoll:
         if self.conclude_state is not None:
             return self.conclude_state
         if not self.bootstrap_done:
             return KVPoll.Bootstrapping
+        if self.ready_at and time.monotonic() < self.ready_at:
+            return KVPoll.Bootstrapping
         if not self.has_sent_metadata:
             # No deadline needed here, unlike FakeKVSender: send_metadata() is
             # unconditional once the decode side preallocates, and waiting for
             # KV space is not a stalled transfer.
+            return KVPoll.WaitingForInput
+        if self.landed_at and time.monotonic() < self.landed_at:
             return KVPoll.WaitingForInput
         logger.debug("FakeKVReceiver poll success")
         self.conclude_state = KVPoll.Success
@@ -174,6 +192,10 @@ class FakeKVReceiver(BaseKVReceiver):
         prefill_dp_rank: int,
     ):
         self.bootstrap_done = True
+        # A re-bound request's prefill completed on its first decode rank.
+        if _FAKE_READY_DELAY_S and not self.landed:
+            spread = ((self.bootstrap_room or 0) * 2654435761 % 2**32) / 2**32
+            self.ready_at = time.monotonic() + spread * _FAKE_READY_DELAY_S
 
     def send_metadata(
         self,
@@ -183,6 +205,8 @@ class FakeKVReceiver(BaseKVReceiver):
         decode_prefix_len: Optional[int] = None,
     ):
         self.has_sent_metadata = True
+        if _FAKE_TRANSFER_DELAY_S:
+            self.landed_at = time.monotonic() + _FAKE_TRANSFER_DELAY_S
         logger.debug(
             f"FakeKVReceiver send_metadata with kv_indices: {kv_indices}, aux_index: {aux_index}, state_indices: {state_indices}"
         )

@@ -5,8 +5,8 @@ test/registered/disaggregation/test_disaggregation_dp_attention.py.
 
 Fragility: scheduler tests bypass `DataParallelController.__init__` via `__new__` and
 inject only the attrs the schedulers read (`workers`, `_active_workers`, `_draining_slots`,
-`round_robin_counter`, `dp_budget`). `status` / `dp_active` / `max_dp_size` are for
-`update_active_ranks`. Update `_make_controller` if a scheduler starts reading another
+`round_robin_counter`, `dp_budget`, `decode_placement`). `status` / `dp_active` /
+`max_dp_size` are for `update_active_ranks`. Update `_make_controller` if a scheduler starts reading another
 attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock. The
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
 those. The abort-route test also sets `control_message_step` and builds the real
@@ -17,6 +17,7 @@ import importlib
 import threading
 import time
 import unittest
+from array import array
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -36,10 +37,17 @@ from sglang.srt.managers.data_parallel_controller import (
     LoadBalanceMethod,
     WorkerPortHandshake,
 )
+from sglang.srt.managers.dp_decode_placement import (
+    DecodePlacementBudget,
+    DecodeRebind,
+    rebind_endpoint,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
+    msgpack_decode,
+    msgpack_encode,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (
@@ -94,6 +102,7 @@ def _make_controller(
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
+    ctl.decode_placement = None
     return ctl
 
 
@@ -649,6 +658,117 @@ class TestRefreshLoadBudgetThrottle(CustomTestCase):
             after_burst,
             "a stale-timestamp snapshot must not wipe the speculative state",
         )
+
+
+class TestDecodeRebind(CustomTestCase):
+    """Re-bind at landing: a decode rank hands a request back by its last
+    MLP-sync gather; the controller places it with a short ledger."""
+
+    @staticmethod
+    def _placement(num_dp_ranks, now):
+        budget = DecodePlacementBudget(
+            num_dp_ranks, req_cost_tokens=100, clock=lambda: now[0]
+        )
+        budget.update_budget(
+            [
+                _load(dp_rank=i, timestamp=1.0, num_context_tokens=0)
+                for i in range(num_dp_ranks)
+            ]
+        )
+        return budget
+
+    def test_rank_hands_off_only_while_the_lightest_rank_stays_lighter(self):
+        rebind = DecodeRebind(dp_rank=0, req_cost_tokens=100)
+        no_gather = SimpleNamespace(num_reqs=None, context_tokens=None)
+        self.assertIsNone(rebind.bounds(no_gather))
+        rows = SimpleNamespace(num_reqs=[4, 2, 3], context_tokens=[600, 100, 500])
+        floor, own = rebind.bounds(rows)
+        self.assertEqual((floor, own), (300, 1000))
+        self.assertEqual(rebind.loads, [1000, 300, 800])
+        cost = rebind.cost(SimpleNamespace(origin_input_ids=[0] * 500))
+        self.assertLessEqual(floor + cost, own, "600 more on rank 1 is still 900")
+        cost = rebind.cost(SimpleNamespace(origin_input_ids=[0] * 700))
+        self.assertGreater(floor + cost, own, "rank 1 would carry 1100")
+
+    def test_hand_off_carries_origin_loads_and_prefill_rank(self):
+        sent = []
+        rebind = DecodeRebind(dp_rank=2, req_cost_tokens=100, send=sent.append)
+        rebind.bounds(SimpleNamespace(num_reqs=[1, 1, 3], context_tokens=[0, 0, 0]))
+        recv_req = MagicMock()
+        rebind.hand_off(recv_req, prefill_dp_rank=5)
+        self.assertEqual(sent, [recv_req])
+        self.assertEqual(recv_req.disagg_rebound_from, 2)
+        self.assertEqual(recv_req.disagg_rebound_loads, [100, 100, 300])
+        self.assertEqual(recv_req.disagg_prefill_dp_rank, 5)
+        recv_req.wrap_pickle_fields.assert_called_once_with()
+        # A rank that does not talk to the controller only drops its copy.
+        DecodeRebind(dp_rank=1, send=None).hand_off(MagicMock(), prefill_dp_rank=0)
+
+    def test_rebound_fields_survive_the_wire_and_default_to_none(self):
+        def gen(**fields):
+            return TokenizedGenerateReqInput(
+                rid="r",
+                input_text="",
+                input_ids=array("q", [1, 2]),
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=0,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                **fields,
+            )
+
+        with patch.object(io_struct, "_USE_PICKLE_IPC", False):
+            sent = msgpack_decode(
+                msgpack_encode(gen(disagg_rebound_from=3, disagg_rebound_loads=[7, 9]))
+            )
+            plain = msgpack_decode(msgpack_encode(gen()))
+        self.assertEqual(
+            (sent.disagg_rebound_from, sent.disagg_rebound_loads), (3, [7, 9])
+        )
+        self.assertIsNone(plain.disagg_rebound_from)
+        self.assertIsNone(plain.disagg_rebound_loads)
+
+    def test_endpoint_is_port_base_plus_two_on_the_tokenizer_host(self):
+        self.assertEqual(rebind_endpoint("tcp://10.0.0.1:5000"), "tcp://10.0.0.1:5002")
+        self.assertEqual(rebind_endpoint("tcp://[::1]:5000"), "tcp://[::1]:5002")
+
+    def test_controller_places_by_gathered_load_and_spreads_a_burst(self):
+        now = [10.0]
+        budget = self._placement(4, now)
+        loads = [1000, 300, 400, 900]
+        # Origin 0: the lightest other rank takes it, then the ledger makes
+        # rank 2 lighter for the next one inside the horizon.
+        self.assertEqual(budget.place_rebound([0, 1, 2, 3], loads, 0, 50), 1)
+        self.assertEqual(budget.place_rebound([0, 1, 2, 3], loads, 0, 50), 2)
+        # Past the horizon the ledger is empty again.
+        now[0] += budget.rebind_horizon_s + 1
+        self.assertEqual(budget.place_rebound([0, 1, 2, 3], loads, 0, 50), 1)
+        # No rank would carry less than the origin after taking it.
+        self.assertEqual(budget.place_rebound([0, 1], [400, 300], 0, 50), 0)
+        # A rank the request does not fit in is skipped.
+        budget.cap_tokens[1] = 10
+        self.assertEqual(budget.place_rebound([0, 1, 2], [1000, 0, 300], 0, 50), 2)
+
+    def test_dispatch_rebound_ignores_the_routed_pin(self):
+        ctl = _make_controller(num_dp_ranks=3)
+        ctl.decode_placement = self._placement(3, [10.0])
+        ctl.refresh_load_budget = MagicMock()
+        req = _req(routed_dp_rank=0, input_ids=[0] * 50)
+        req.disagg_rebound_from = 0
+        req.disagg_rebound_loads = [1000, 800, 200]
+
+        ctl.dispatch_rebound(req)
+
+        ctl.refresh_load_budget.assert_called_once_with()
+        ctl.workers[2].send_pyobj.assert_called_once()
+        self.assertIs(ctl.workers[2].send_pyobj.call_args.args[0], req)
+        ctl.workers[0].send_pyobj.assert_not_called()
+        self.assertEqual(ctl.decode_placement.reqs[2], 1)
 
 
 _RECEIVER = "sglang.srt.managers.scheduler_components.request_receiver."

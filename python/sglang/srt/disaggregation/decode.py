@@ -99,6 +99,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -541,6 +542,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    # dp_decode_placement.DecodeRebind when the landing re-bind is on.
+    rebind = None
 
     def __init__(
         self,
@@ -1337,6 +1340,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        if self.rebind is not None and req.disagg_rebound_from is not None:
+            # Its prefill completed while another rank held it.
+            kv_receiver.landed = True
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1863,6 +1869,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
 
+        if self.rebind is not None:
+            self._rebind_landing(queue, indices_to_remove)
+
         # HiSparse physical constraint: max requests by device buffer capacity.
         # Each admitted req needs a padded buffer plus its speculative scratch.
         # waiting_queue reqs already have device buffers (allocated in admit_request_direct),
@@ -2180,6 +2189,43 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.note_destinations_queued(len(preallocated_reqs))
 
         return preallocated_reqs, failed_reqs
+
+    def _rebind_landing(self, queue, indices_to_remove) -> None:
+        """Hand each request whose prefill completed to the DP controller while
+        the least loaded rank of the last MLP-sync gather, with the request,
+        carries no more than this rank (dp_decode_placement)."""
+        rebind = self.rebind
+        own = None
+        rebound = []
+        for i, decode_req in enumerate(queue):
+            req = decode_req.req
+            if (
+                i in indices_to_remove
+                or not decode_req.waiting_for_input
+                or req.disagg_rebound_from is not None
+            ):
+                continue
+            if own is None:
+                bounds = rebind.bounds(self.scheduler.dp_attn_adapter.load_rows)
+                if bounds is None:
+                    return
+                floor, own = bounds
+            cost = rebind.cost(req)
+            if floor + cost <= own:
+                rebound.append(decode_req)
+                indices_to_remove.add(i)
+            else:
+                own += cost
+        for decode_req in rebound:
+            req = decode_req.req
+            # No ABORT: the prefill keeps the room for the new rank's TransferInfo.
+            decode_req.kv_receiver.abort_notified = True
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            record_send(req, "rebind")
+            self.scheduler.request_retirer.release(req, checkpoint=False)
+            rebind.hand_off(req.rebind_source, req.disagg_prefill_dp_rank)
+            req.rebind_source = None
 
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,
