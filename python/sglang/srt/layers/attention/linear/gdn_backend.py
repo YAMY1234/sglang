@@ -151,11 +151,12 @@ def _log_split_conv_once(path: str, num_tokens: int) -> None:
 _mk_gdn_logged: set[str] = set()
 
 
-def _log_gdn5_once(rows):
-    if not getattr(_log_gdn5_once, "done", False):
-        _log_gdn5_once.done = True
-        logger.info("GDN5_LMP_ENGAGED rows=%d (front -> core by Lamport slots, core cluster 3)", rows)
-        print(f"GDN5_LMP_ENGAGED rows={rows}", flush=True)
+def _log_gdn5_once(rows, mode=1):
+    if not getattr(_log_gdn5_once, "done", set()) >= {mode}:
+        _log_gdn5_once.done = getattr(_log_gdn5_once, "done", set()) | {mode}
+        form = "core cluster 3" if mode == 1 else "GDN6 LMP_D: no cluster, per-key-head ticket"
+        logger.info("GDN5_LMP_ENGAGED mode=%d rows=%d (front -> core by Lamport slots, %s)", mode, rows, form)
+        print(f"GDN5_LMP_ENGAGED mode={mode} rows={rows}", flush=True)
 
 
 def _log_mk_gdn_once(rows: int, fused_norm: bool) -> None:
@@ -2282,8 +2283,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 raise ValueError("MK_GDN fused norm requires the BF16 circular ReplaySSM path")
         # GDN5 LMP (read per call, q38_ab key; same bits): the front writes per-layer Lamport slots that the core
         # polls instead of waiting on the front's grid; the core puts them back to 0xFFFF before it ends.
-        lmp = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_GDN5_LMP", "0") == "1"
-               and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1")
+        # GDN6: SGLANG_GDN5_LMP=2 is LMP_D (no cluster; the group's last CTA by ticket resets q / k)
+        lmp = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
+               and {"1": 1, "2": 2}.get(os.environ.get("SGLANG_GDN5_LMP", "0"), 0))
+        self._gdn6_lmp_cnt = self._gdn5_lmp_slots(layer.layer_id, x, 0, 0, cnt=True) if lmp == 2 else None
         packed, convolved = run(
             x, weight, layer.conv_weights, layer.bias,
             params.conv[0], meta.mamba_cache_indices[:batch],
@@ -2307,18 +2310,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # a front that wrote the slots with no polling core would leave them non-sentinel for the next step
             raise RuntimeError("SGLANG_GDN5_LMP: the MK core did not take the slots")
         if lmp:
-            _log_gdn5_once(rows)
+            _log_gdn5_once(rows, lmp)
         return core, None if lmp else z
 
-    def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels):
-        """Per-layer Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free."""
+    def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels, cnt=False):
+        """Per-layer Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free;
+        cnt=True: the layer's GDN6 LMP_D ticket counter (int32 per key head, 0 between launches)."""
         slots = self.__dict__.setdefault("_gdn5_slots", {})
-        key = (layer_id, x.device.index)
+        key = (layer_id, x.device.index) + (("cnt",) if cnt else ())
         if key not in slots:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("SGLANG_GDN5_LMP: slots are allocated by an eager verify before graph capture")
-            slots[key] = tuple(torch.full((4, n), -1, dtype=torch.int16, device=x.device).view(torch.bfloat16)
-                               for n in (packed_width, channels))
+            slots[key] = (torch.zeros(64, dtype=torch.int32, device=x.device) if cnt else
+                          tuple(torch.full((4, n), -1, dtype=torch.int16, device=x.device).view(torch.bfloat16)
+                                for n in (packed_width, channels)))
         return slots[key]
 
     # Import-time selection keeps the disabled entry and launch body stock.
@@ -3425,6 +3430,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp,
+                lmp_cnt=self._gdn6_lmp_cnt if gdn5_lmp == 2 else None,
             )
             if gdn5_lmp:
                 self._gdn5_lmp_core = True
