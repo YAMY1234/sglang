@@ -312,7 +312,7 @@ struct HcpfFinRed {
 // branch, ~2.5 sources instead of 10), the 4 partials meet in smem, every warp sums them in rank order (reduce_vec),
 // then warp w folds HC branch w (a fourth of the served fold per lane). Same arithmetic, same ss partition: bitwise.
 template <uint32_t kHiddenDim, uint32_t kTopK, uint32_t kNpin, bool kUsePDL, uint32_t kMaxRows, bool kWait,
-          bool kTrigLate, bool kStamp>
+          bool kTrigLate, uint32_t kStamp>
 __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constant__ FinRedParams p,
                                                             const __grid_constant__ FinRedStampP sp_) {
   using namespace device;
@@ -331,7 +331,11 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   uint64_t* st_rec = nullptr;
   uint32_t st_seq = 0;
   int32_t st_tid = 0;
-  if constexpr (kStamp) {  // everything here is read before the poll (hidden under it in-server)
+  // kStamp bits (SKEW2 ablation; 15 = the full probe): 1 entry reads (record slot), 2 poll-round stamps, 4 per-group
+  // record stores, 8 header + counter at the tail. 4 and 8 need 1.
+  constexpr bool kE = (kStamp & 1u) != 0, kP = (kStamp & 2u) != 0, kS = kE && (kStamp & 4u) != 0;
+  constexpr bool kT = kE && (kStamp & 8u) != 0;
+  if constexpr (kE) {  // everything here is read before the poll (hidden under it in-server)
     st_entry = fr_gtimer();
     asm volatile("mov.u64 %0, %%clock64;" : "=l"(st_c0));
     st_seq = fr_ld_relaxed_u32(sp_.ctr);
@@ -372,14 +376,14 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   while (true) {
     uint32_t bad = 0;
     uint32_t st_tn = 0;
-    if constexpr (kStamp) st_tn = static_cast<uint32_t>(fr_gtimer() - t0) + 1u;  // this round's loads issue now
+    if constexpr (kP) st_tn = static_cast<uint32_t>(fr_gtimer() - t0) + 1u;  // this round's loads issue now
 #pragma unroll
     for (uint32_t k = 0; k < kTopK; ++k) {
       if ((mine >> k) & 1u) {
         v[k] = fr_ld_volatile(base + k * kSrcStride);
         const uint32_t m = fr_has_marker(v[k]);
         bad |= m;
-        if constexpr (kStamp) {
+        if constexpr (kP) {
           if (!m && st_rdy[k] == 0) st_rdy[k] = st_tn;
         }
       }
@@ -388,7 +392,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     {
       const uint32_t m = fr_has_marker(vs);
       bad |= m;
-      if constexpr (kStamp) {
+      if constexpr (kP) {
         if (!m && st_rdy[kTopK] == 0) st_rdy[kTopK] = st_tn;
       }
     }
@@ -419,7 +423,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     pr[j] = cast<bf16x2_t>(fp32x2_t{fmaf(sgate, sh.x, routed.x), fmaf(sgate, sh.y, routed.y)});
   }
   Lamport::clear_pos_zero(pr.data());  // as the served push
-  if constexpr (kStamp) {
+  if constexpr (kS) {
     __syncwarp();
     const uint64_t tx = fr_gtimer();
     if (lane == 0 && row < 4) {
@@ -434,7 +438,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   }
   sp[w][lane] = pr;
   __syncthreads();
-  if constexpr (kStamp) {
+  if constexpr (kS) {
     if (g == 0 && w == 0 && lane < kTopK && row < 4) reinterpret_cast<int32_t*>(st_rec + 8)[row * kTopK + lane] = st_tid;
     if (threadIdx.x == 0 && row < 4) {
       uint64_t* b = st_rec + 28 + (row * 10 + g) * 24;
@@ -466,7 +470,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
 
   if constexpr (kWait) PDLWaitPrimary<kUsePDL>();  // the FC engine's buffers may alias ours until it completes
   uint64_t st_wait = 0;
-  if constexpr (kStamp) st_wait = fr_gtimer();
+  if constexpr (kT) st_wait = fr_gtimer();
   if constexpr (kTrigLate) PDLTriggerSecondary<kUsePDL>();
   if (w == 0) red.store(p.out + static_cast<int64_t>(row) * kHiddenDim, hvec);
   comb.store(p.hc.combined + (static_cast<int64_t>(row) * kHc + w) * kHiddenDim, hvec);
@@ -478,7 +482,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
     if ((mine >> k) & 1u) fr_st_volatile(const_cast<bf16_t*>(base + k * kSrcStride), mk);
   }
   fr_st_volatile(const_cast<bf16_t*>(base + (kTopK + w) * kSrcStride), mk);
-  if constexpr (kStamp) {
+  if constexpr (kT) {
     if (threadIdx.x == 0 && row == 0 && g == 0) {
       st_rec[0] = st_entry;
       st_rec[1] = st_wait;
@@ -492,7 +496,7 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   }
 }
 
-template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, bool kStamp>
+template <uint32_t kNpin, bool kUsePDL, bool kWait, bool kTrigLate, uint32_t kStamp>
 struct HcpfFinRedW {
   using TensorView = tvm::ffi::TensorView;
   static void run(TensorView out, TensorView ring, int64_t slot, TensorView tids, TensorView weights,
@@ -534,7 +538,7 @@ struct HcpfFinRedW {
         }};
     const FinRedStampP sp{static_cast<uint64_t*>(sring.data_ptr()), static_cast<uint32_t*>(sctr.data_ptr()),
                           static_cast<uint32_t>(sring.numel() / kFrRec)};
-    if constexpr (kStamp) {
+    if constexpr (kStamp != 0) {
       CHECK_HOST(sp.n > 0 && (sp.n & (sp.n - 1)) == 0 && sring.numel() % kFrRec == 0) << "finred stamp ring";
     }
     LaunchKernel(dim3(num_tokens, 10), 128, out.device())
@@ -629,7 +633,7 @@ def _module(npin: int, ge: bool, wait: bool = True, sleep_ns: int = 0, probe4: b
     return mod
 
 
-def _module_w(npin: int, wait: bool = True, trig_late: bool = False, stamp: bool = False):
+def _module_w(npin: int, wait: bool = True, trig_late: bool = False, stamp: int = 0):
     key = ("w", npin, wait, trig_late, stamp)
     mod = _MOD.get(key)
     if mod is None:
@@ -680,7 +684,9 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
-        st = stamp_on() if stamp is None else bool(stamp)
+        st = stamp_on() if stamp is None else stamp
+        # stamp: True / None-and-on = the full probe (mask SGLANG_SKEW2_MASK, default 15); an int = that mask (rig)
+        st = 0 if not st else (int(os.environ.get("SGLANG_SKEW2_MASK", "15") or 15) if st is True else int(st))
         mod = _module_w(part.shape[1] // HC, wait, trig_late, st)
         sr, sc = STAMP if st else (ring, ring)
         mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss, sr, sc)
