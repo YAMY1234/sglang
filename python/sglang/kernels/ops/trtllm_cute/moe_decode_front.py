@@ -772,8 +772,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.ts = ts
         # MOEC7 2a-LL: also publish the LL hand-off words (one tile per present expert, each token's k + 1 in 4 bits).
         self.ll = ll
-        if ll and not (num_rows <= 6 and num_rows <= tile and num_local <= 128):
-            raise ValueError("ll: one tile per expert, M <= 6, <= 128 local experts")
+        # ROWS8: 7-8 rows only under tk (no tile words: their (k + 1) nibbles fit 6 tokens; the engine routes itself)
+        if ll and not ((num_rows <= 6 or (tk and num_rows <= 8)) and num_rows <= tile and num_local <= 128):
+            raise ValueError("ll: one tile per expert, M <= 6 (8 under tk), <= 128 local experts")
         # MOEC10 TKE: the FC engine reads the staging rows and routes itself; its last reader clears them (the router
         # leaves them), and of the LL words only the header is written (the engine's PDL trigger waits for it).
         self.tk = tk
@@ -817,7 +818,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.off_nct = self.off_ctl + self.max_ctas
         self.off_npd = self.off_nct + 1
         self.off_aux = self.off_npd + 1 + 64
-        if ll and (self.quant_ctas > LL_TS - LL_QF or self.max_ctas > LL_QF - LL_TILE):
+        if ll and (self.quant_ctas > LL_TS - LL_QF or (not tk and self.max_ctas > LL_QF - LL_TILE)):
             raise ValueError("aux layout")
         self.picks_pad = ((num_rows * top_k + 31) // 32) * 32
 
@@ -1305,7 +1306,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
                 if pick >= Int32(0):
                     mbits = _bit(tok)
-                    if const_expr(self.ll):
+                    if const_expr(self.ll and self.num_rows <= 6):
                         # (k + 1) of this pick, read by the LL tile word (the served tables use the low byte)
                         mbits = mbits | ((lane + Int32(1)) << (Int32(8) + Int32(4) * tok))
                     _red_or_shared(mask_addr + pick * 4, mbits)
