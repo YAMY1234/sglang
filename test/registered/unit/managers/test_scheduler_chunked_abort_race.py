@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -16,13 +16,13 @@ maybe_stub_sgl_kernel()
 
 import threading  # noqa: E402
 
+from sglang.srt.disaggregation import utils as disagg_utils  # noqa: E402
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVManager,
     CommonKVSender,
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
-from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
@@ -224,21 +224,26 @@ class _SendBookkeeping(CommonKVManager):
 
 class TestPrefillAbortRetiresSendRecord(CustomTestCase):
     """REGRESSION: abort paths that never clear the sender still drop the
-    room's send record after its first chunk was sent."""
+    room's send record after its first chunk was sent. The request is parked
+    in the transfer queue until that chunk ends, then released and streamed
+    once; the drained ACK fires once, from the transfer worker."""
 
     ROOM = 42
 
     def setUp(self):
-        enter_scope(self, published_topology())
-        # Leave the chunk outstanding to inspect ACK ownership after the wait.
+        enter_scope(self, published_topology(disaggregation_mode="prefill"))
+        # Single rank: the TP/CP reduction is the identity.
         enter_scope(
-            self, envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0)
+            self,
+            patch.object(disagg_utils, "_all_reduce_polls", lambda polls, group: polls),
         )
 
     def _sender_after_first_chunk(self):
         manager = _SendBookkeeping()
         manager.update_status(self.ROOM, KVPoll.Bootstrapping)
         manager.update_status(self.ROOM, KVPoll.Transferring)
+        manager.send_kv_status_message = Mock()
+        manager._send_abort_ack = Mock()
         sender = CommonKVSender.__new__(CommonKVSender)
         sender.kv_mgr = manager
         sender.bootstrap_room = self.ROOM
@@ -261,34 +266,78 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
     def _req(self, rid, sender):
         req = _FakeReq(rid)
         req.disagg_kv_sender = sender
+        req.bootstrap_room = self.ROOM
         req.metadata_buffer_index = -1
         req.pending_bootstrap = False
         req.cache_request_handle = Mock()
         req.finished_reason = None
         return req
 
-    def _assert_retired(self, manager, sender):
-        # The abort concluded the room failed and cleared it; the drain
-        # acknowledgement stays owed while a chunk is still in flight.
+    def _scheduler(self, pending_req, *, chunked_req):
+        sched = _make_scheduler(pending_req, chunked_req=chunked_req, running_reqs=[])
+        sched.req_to_metadata_buffer_idx_allocator = Mock()
+        sched.attn_cp_cpu_group = sched.attn_tp_cpu_group = object()
+        sched.scheduler_stage_metrics = None
+        sched._release_mm_inputs = Mock()
+        return sched
+
+    def _assert_parked(self, manager, sender):
+        # The abort concluded the room failed and retired its sends; the room
+        # stays failed, and the drain acknowledgement owed, while a chunk is
+        # still in flight.
         self.assertEqual(manager._send_records, {})
         self.assertEqual(sender.conclude_state, KVPoll.Failed)
-        self.assertNotIn(self.ROOM, manager.request_status)
+        self.assertEqual(manager.request_status[self.ROOM], KVPoll.Failed)
         self.assertIn(self.ROOM, manager._deferred_ack_targets)
+        manager._send_abort_ack.assert_not_called()
+
+    def _release_after_the_chunk(self, sched, manager, req):
+        """Poll the transfer queue while the chunk is in flight, then after the
+        transfer worker ended it; return what the queue streamed."""
+        self.assertEqual(sched.process_disagg_prefill_transfer_queue(), [])
+        self.assertEqual(list(sched.disagg_prefill_transfer_queue), [req])
+        # What the transfer worker does when the chunk ends.
+        manager._add_staging_outstanding(self.ROOM, -1)
+        manager._maybe_ack_drained_abort(self.ROOM)
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache") as release_kv_cache,
+        ):
+            self.assertEqual(sched.process_disagg_prefill_transfer_queue(), [req])
+        release_kv_cache.assert_called_once_with(req, ANY, checkpoint=False)
+        self.assertNotIn(self.ROOM, manager.request_status)
+        manager._send_abort_ack.assert_called_once()
+        calls = sched.output_streamer.stream_output.call_args_list
+        return [r for call in calls for r in call.args[0]]
 
     def test_aborted_prefill_result(self):
         manager, sender = self._sender_after_first_chunk()
         req = self._req("aborted-result", sender)
-        sched = _make_scheduler(None, chunked_req=None, running_reqs=[])
-        sched.req_to_metadata_buffer_idx_allocator = Mock()
+        sched = self._scheduler(None, chunked_req=None)
 
-        with (
-            patch.object(sched.request_retirer, "_detach"),
-            patch.object(retirer_mod, "release_kv_cache"),
-            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
-        ):
-            self.assertTrue(sched._retire_aborted_prefill_result(req))
+        self.assertFalse(sched._retire_aborted_prefill_result(req))
 
-        self._assert_retired(manager, sender)
+        self.assertEqual(list(sched.disagg_prefill_transfer_queue), [req])
+        self._assert_parked(manager, sender)
+        self.assertEqual(self._release_after_the_chunk(sched, manager, req), [req])
+
+    def test_chunked_prefill_abort_with_a_chunk_in_flight(self):
+        manager, sender = self._sender_after_first_chunk()
+        req = self._req("aborted-chunk", sender)
+        sched = self._scheduler(req, chunked_req=req)
+
+        sched.process_pending_chunked_abort()
+
+        self.assertIsNone(sched.chunked_req)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+        self.assertEqual(list(sched.disagg_prefill_transfer_queue), [req])
+        self._assert_parked(manager, sender)
+        # The queue streams the abort once; no abort echo goes to the tokenizer.
+        self.assertEqual(self._release_after_the_chunk(sched, manager, req), [req])
+        sched.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+        self.assertEqual(req.finished_reason.message, "Aborted")
+        # The chunk launched before the abort lands after it: nothing to retire.
+        self.assertFalse(sched._retire_aborted_prefill_result(req))
 
 
 if __name__ == "__main__":

@@ -834,6 +834,7 @@ class TestAllocationIntegration(CustomTestCase):
         failed = self.mm_req("failed", sent=False)
         failed.disagg_kv_sender = Mock(
             poll=Mock(return_value=KVPoll.Failed),
+            holds_dequeued_chunk=Mock(return_value=False),
             failed_by_requested_abort=Mock(return_value=False),
         )
         failed.multimodal_inputs = None

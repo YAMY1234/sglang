@@ -170,6 +170,9 @@ class KVArgs:
 
 
 class KVPoll:
+    # Only a prefill release decision: the transfer failed, but a transfer
+    # worker still reads its pages (_agree_transfer_release).
+    Held = -1
     Failed = 0
     Bootstrapping = 1
     WaitingForInput = 2
@@ -286,6 +289,11 @@ class BaseKVSender(ABC):
     def failed_by_requested_abort(self) -> bool:
         """Whether this rank's failure is an abort the client or decode asked
         for; read-only, unlike failure_exception, which consumes the failure."""
+        return False
+
+    def holds_dequeued_chunk(self) -> bool:
+        """Whether a transfer worker still reads a chunk of this transfer; a
+        failed one is released only once none does."""
         return False
 
     def clear(self):

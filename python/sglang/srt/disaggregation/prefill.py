@@ -154,8 +154,8 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
-# A failed or aborted request's release that waits this long for its KV
-# transfer to drain is logged.
+# A failed or aborted request's release held this long for its KV transfer to
+# drain is logged.
 PREFILL_SEND_DRAIN_REPORT_S = 1.0
 
 _is_npu = is_npu()
@@ -874,10 +874,6 @@ class SchedulerDisaggregationPrefillMixin:
     # Event of the newest forward launched before the current iteration of the PP
     # prefill loop, which sets it.
     disagg_prefill_result_wait_event: Optional[object] = None
-    # Seconds the release waits (_wait_sends_drained) took since the last poll of
-    # the transfer queue; they share one timeout, so transfers that never drain
-    # stall a pass once.
-    disagg_prefill_release_waited: float = 0.0
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -929,46 +925,48 @@ class SchedulerDisaggregationPrefillMixin:
                 req.disagg_kv_sender.clear()
             except Exception:
                 logger.exception("Failed to clear KV sender for %s", req.rid)
-        if req.disagg_kv_sender is not None:
-            # The caller frees the KV next, and a last chunk reads the metadata row.
-            self._wait_sends_drained(req.disagg_kv_sender)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
 
-    def _wait_sends_drained(self: Scheduler, sender) -> None:
-        """Before freeing failed or aborted rows, wait for this rank's transfer
-        worker to drop the room's chunks, within the pass's shared timeout.
-        A send the backend could not settle is not waited for."""
+    def park_aborted_prefill(self: Scheduler, req: Req) -> bool:
+        """Fail the room of an aborted request whose chunks a transfer worker may
+        still read, and leave its output and release to the transfer queue,
+        which holds it until none does (KVPoll.Held). False for any other."""
+        # Scheduler state only, so every rank and PP stage parks the same requests.
+        # A pending request's sends wait for bootstrap; a fake sender queues none.
+        if req.pending_bootstrap or not isinstance(
+            req.disagg_kv_sender, CommonKVSender
+        ):
+            return False
+        try:
+            req.disagg_kv_sender.abort()
+        except Exception:
+            logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+        move([req], self.disagg_prefill_transfer_queue)
+        return True
+
+    def _report_held_release(self: Scheduler, sender) -> None:
+        """Log and record a failed request's release that was held for a chunk in
+        flight, or that frees rows a chunk still reads once the hold is capped."""
         # A fake sender queues nothing, also when it is paired with a real manager.
         if not isinstance(sender, CommonKVSender):
             return
-        manager, room = sender.kv_mgr, sender.bootstrap_room
-        if not manager.awaits_dequeued_chunk(room):
+        in_flight = sender.kv_mgr.awaits_dequeued_chunk(sender.bootstrap_room)
+        if sender.held_since is None and not in_flight:
             return
-        start = time.monotonic()
-        deadline = start + (
-            envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.get()
-            - self.disagg_prefill_release_waited
+        held = (
+            0.0 if sender.held_since is None else time.monotonic() - sender.held_since
         )
-        drained = True
-        while manager.awaits_dequeued_chunk(room):
-            if time.monotonic() >= deadline:
-                drained = False
-                break
-            self.feed_watchdog()
-            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
-        waited = time.monotonic() - start
-        self.disagg_prefill_release_waited += waited
-        if not drained or waited >= PREFILL_SEND_DRAIN_REPORT_S:
+        if in_flight or held >= PREFILL_SEND_DRAIN_REPORT_S:
             logger.warning(
-                "The KV release of room %s waited %.3f s for its transfer%s.",
-                room,
-                waited,
-                "" if drained else "; freeing its rows with a chunk still in flight",
+                "The KV release of room %s was held %.3f s for its transfer%s.",
+                sender.bootstrap_room,
+                held,
+                "; freeing its rows with a chunk still in flight" if in_flight else "",
             )
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.observe_prefill_release_drain(
-                waited, "drained" if drained else "timeout"
+                held, "timeout" if in_flight else "drained"
             )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -1690,8 +1688,6 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Poll the requests in the middle of transfer. If done, return the request.
         """
-        # A new pass for the release waits' shared timeout.
-        self.disagg_prefill_release_waited = 0.0
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
 
@@ -1740,6 +1736,12 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
+            if poll == KVPoll.Held:
+                # Failed while a transfer worker still reads its pages: released on
+                # a later pass, at the latest once the hold's cap ends.
+                if req.disagg_kv_sender.held_since is None:
+                    req.disagg_kv_sender.held_since = time.monotonic()
+                continue
             if (
                 req.pending_bootstrap
                 and req.kv_sent_on_transfer_info
@@ -1868,9 +1870,9 @@ class SchedulerDisaggregationPrefillMixin:
         req.disagg_kv_sender.clear()
 
     def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
-        # Recording the failure cleared the room. Hold deferred frees until the
-        # early-sent last chunk no longer reads those pages, or the wait expires.
-        self._wait_sends_drained(req.disagg_kv_sender)
+        # No transfer worker reads the pages, deferred frees included, unless the
+        # hold (KVPoll.Held) reached its cap.
+        self._report_held_release(req.disagg_kv_sender)
         self._apply_deferred_frees(req)
         self.request_retirer.release(req, checkpoint=False)
 
@@ -1914,10 +1916,14 @@ class SchedulerDisaggregationPrefillMixin:
             self.metrics_collector.increment_transfer_failed_reqs()
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
-        """Release an aborted request when its last prefill result is safe."""
+        """Release an aborted request when its last prefill result is safe; one
+        parked in the transfer queue is released there instead (False)."""
         # An early-sent last chunk still in flight is released like any other
         # in-flight chunk of an aborted request.
         self._forget_early_sent_last_chunk(req)
+        if req in self.disagg_prefill_transfer_queue:
+            # Parked by the chunked-prefill abort before this result landed.
+            return False
         owns_resources = (
             req.kv.holds_kv or req.kv.holds_mamba or req.metadata_buffer_index >= 0
         )
@@ -1927,6 +1933,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
+        if self.park_aborted_prefill(req):
+            return False
         self.release_prefill_sender(req, abort_sender=True)
         self.request_retirer.release(req, checkpoint=False)
         return True

@@ -686,7 +686,8 @@ def poll_and_all_reduce_transfer_release(
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> Tuple[List[int], FrozenSet[int]]:
     """Reduced polls, plus the indices of the failed transfers that every attn
-    TP/CP rank saw as a requested abort."""
+    TP/CP rank saw as a requested abort. A failed transfer that a transfer worker
+    of any rank still reads polls as KVPoll.Held."""
     local_polls = _poll_with_failure_injection(pollers)
     return _agree_transfer_release(
         local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
@@ -699,7 +700,16 @@ def _agree_transfer_release(
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> Tuple[List[int], FrozenSet[int]]:
-    polls = all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    # Each sender's flag rides the polls' reduce: a failure waits until no rank's
+    # transfer worker reads the pages, as a success does.
+    held = [-int(poller.holds_dequeued_chunk()) for poller in pollers]
+    reduced = all_reduce_attn_tp_cp(
+        local_polls + held, attn_cp_cpu_group, attn_tp_cpu_group
+    )
+    polls = [
+        KVPoll.Held if poll == KVPoll.Failed and flag else poll
+        for poll, flag in zip(reduced, reduced[len(local_polls) :])
+    ]
     if KVPoll.Failed not in polls:
         return polls, frozenset()
     failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]

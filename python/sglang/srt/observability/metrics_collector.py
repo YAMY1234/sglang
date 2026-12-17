@@ -697,15 +697,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.prefill_release_drain_seconds = Histogram(
             name="sglang:prefill_release_drain_seconds",
             documentation=(
-                "Histogram of time the prefill scheduler waited for a failed or "
-                "aborted request's KV transfer to drain before freeing its rows."
+                "Histogram of time a failed or aborted prefill request was held "
+                "for its KV transfer to drain before its rows were freed."
             ),
             labelnames=labels.keys(),
             buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10),
         )
         self.prefill_release_drain_total = Counter(
             name="sglang:prefill_release_drain_total",
-            documentation="Total prefill KV release waits for a transfer drain.",
+            documentation="Total prefill KV releases held for a transfer drain.",
             labelnames=list(labels.keys()) + ["outcome"],
         )
         self.kv_transfer_speed_gb_s = Histogram(
