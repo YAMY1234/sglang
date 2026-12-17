@@ -258,6 +258,7 @@ KEYS = {
     "SGLANG_HCX2_GSH": [],
     # HCX3 DX: fold down direct send (1) + gate rows spread over bx (8) (hcpf_splitk, read per call); bitwise
     "SGLANG_HCX3_DX": [],
+    "SGLANG_CPATH1_DLYV": [],  # CPATH1 DLYK rule clocks (cpath_stamp.set_dlyv writes the device table)
     # QSA12 QKF: the MTP draft-decode split-K folds the q/k norm-rope + new-K/V store (qwen4_exp reads it per call)
     "SGLANG_QSA12_QKF": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
@@ -354,6 +355,8 @@ def _set(key, value):
             setattr(sys.modules[mod], attr, parse(value))
     if key.startswith(("SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS", "SGLANG_Q38_MID_ROWS")) and _PX in sys.modules:
         sys.modules[_PX].verify_conv_epilogue_rows_ok.cache_clear()  # rows_ok also reads mid_plan (router, _OUT)
+    if key == "SGLANG_CPATH1_DLYV":
+        _cp.set_dlyv(value)
     if key == "SGLANG_Q38_QSAF_STAGE1_KC_MULT" and _S1 in sys.modules:
         sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
     if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
