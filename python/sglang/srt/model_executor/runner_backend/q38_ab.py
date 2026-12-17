@@ -233,6 +233,9 @@ KEYS = {
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
+    "SGLANG_Q38_MOE_RB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_RB", lambda v: v == "1")],
+    # MOEC8b RB-aware F: F under RB (read per call in q38_fce.prepare)
+    "SGLANG_Q38_FIN_F_RB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_RBF", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
     # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
     "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),
@@ -262,7 +265,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot",
-            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot"}
+            "SGLANG_Q38_SPEC_SCALAR_CACHE": "forward_batch_info imports scalar_cache only when on at boot",
+            "SGLANG_Q38_MOE_RB": "the 512-expert copies are gathered at load only when on"}
 
 _cur = 0
 _round = 0

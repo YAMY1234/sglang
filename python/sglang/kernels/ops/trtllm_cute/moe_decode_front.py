@@ -338,6 +338,21 @@ def _scan_add(x: Int32, delta: int, *, loc=None, ip=None) -> Int32:
     )
 
 
+@dsl_user_op
+def _shfl_idx(x: Int32, src: int, *, loc=None, ip=None) -> Int32:
+    """Warp broadcast of lane ``src``'s x."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i32(x, loc, ip)],
+            f"shfl.sync.idx.b32 $0, $1, {src}, 0x1f, 0xffffffff;",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 # Routing arithmetic: bitwise that of the Triton route kernel.
 @dsl_user_op
 def _key_val(key: Int32, *, loc=None, ip=None) -> Float32:
@@ -712,6 +727,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         early: int = 0,
         ts: bool = False,
         ll: bool = False,
+        rb: int = 0,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -754,8 +770,16 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.ts = ts
         # MOEC7 2a-LL: also publish the LL hand-off words (one tile per present expert, each token's k + 1 in 4 bits).
         self.ll = ll
-        if ll and not (num_rows <= 6 and num_rows <= tile and num_local <= 128):
-            raise ValueError("ll: one tile per expert, M <= 6, <= 128 local experts")
+        # MOEB1 rank-balanced MoE (rb = EP ranks, 0 = off): every rank holds all experts (num_local == num_experts,
+        # local_start = this rank's index); the step's routed union, sorted by id, is cut into rb contiguous chunks
+        # (union position p -> rank r when (r U) // rb <= p < ((r + 1) U) // rb), and the tables / e2p / LL words
+        # hold this rank's chunk with global expert ids. LL tile words then carry a 9-bit expert field.
+        self.rb = rb
+        if rb and not (num_local == num_experts and num_rows <= tile and rb in (2, 4, 8)):
+            raise ValueError("rb: every expert on every rank, one tile per expert, 2 / 4 / 8 ranks")
+        self.ll_esh = 9 if rb else 7          # LL tile word: expert field bits; token m's (k + 1) at esh + 4 m
+        if ll and not (num_rows <= (5 if rb else 6) and num_rows <= tile and (rb or num_local <= 128)):
+            raise ValueError("ll: one tile per expert, M <= 6 (rb: 5), <= 128 local experts (rb: global ids)")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -1043,7 +1067,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
 
         # (2) warp 0: per-expert rows / CTAs, exclusive scan of the CTA counts, CTA tables
         if warp == 0:
-            self._tables_warp(tab_ptr, mask_addr, offs_addr, lane, tag)
+            self._tables_warp(tab_ptr, mask_addr, offs_addr, lane, tag, local_start)
         cute.arch.sync_threads()
         if const_expr(self.ts):
             if tidx == 0:
@@ -1055,8 +1079,11 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             p_tok = tidx // top_k
             p_lid0 = cutlass.max(p_lid, Int32(0))
             p_rank = _popc(_ld_shared(mask_addr + p_lid0 * 4) & _below(p_tok))
-            p_row = _ld_shared(offs_addr + p_lid0 * 4) * Int32(tile) + p_rank
+            p_off = _ld_shared(offs_addr + p_lid0 * 4)
+            p_row = p_off * Int32(tile) + p_rank
             perm = _sel_lt(p_lid, Int32(num_local), p_row, Int32(-1))
+            if const_expr(self.rb):
+                perm = _sel_lt(p_off, Int32(1 << 30), p_row, Int32(-1))  # offs -1: another rank's expert
             if perm >= Int32(0):
                 _st_b32(tab_ptr + Int64(self.off_p2t + perm) * Int64(4), p_tok)
             _st_b32(tab_ptr + Int64(tidx) * Int64(4), perm)
@@ -1226,6 +1253,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 _st_b32(ids_ptr + o * Int64(4), my_sel)
                 _st_b16(wts_ptr + o * Int64(2), _div_bf16(my_e, ssum))
                 lid = my_sel - local_start
+                if const_expr(self.rb):
+                    lid = my_sel  # every expert is resident; local_start is the rank index
                 pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
                 if pick >= Int32(0):
                     mbits = _bit(tok)
@@ -1236,7 +1265,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 _st_shared(pick_addr + (tok * top_k + lane) * 4, pick)
 
     @cute.jit
-    def _tables_warp(self, tab_ptr: Int64, mask_addr: Int32, offs_addr: Int32, lane, tag) -> None:
+    def _tables_warp(self, tab_ptr: Int64, mask_addr: Int32, offs_addr: Int32, lane, tag, rank) -> None:
         """Warp 0: lane l owns the local experts [l * EPL, (l + 1) * EPL): rows (popc of the token mask), CTAs,
         a lane-local then warp-wide exclusive scan of the CTA counts, the CTA -> expert / row-limit tables, the
         experts' first CTA in shared memory, and the CTA / padded-row totals."""
@@ -1260,33 +1289,76 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         for d in cutlass.range_constexpr(5):
             incl = _scan_add(incl, 1 << d)
         offs = incl - total
-        if const_expr(self.ll):
-            # LL words first (the engine waits on them; the served tables below follow)
-            aux = tab_ptr + Int64(self.off_aux) * Int64(4)
-            lo = offs
+        if const_expr(self.rb):
+            self._tables_rb(tab_ptr, offs_addr, lane, tag, rank, e0, cnt, nct, msk, offs, incl)
+        else:
+            if const_expr(self.ll):
+                # LL words first (the engine waits on them; the served tables below follow)
+                aux = tab_ptr + Int64(self.off_aux) * Int64(4)
+                lo = offs
+                for j in cutlass.range_constexpr(epl):
+                    if nct[j] != Int32(0):
+                        _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
+                                (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
+                    lo = lo + nct[j]
+                if lane == 31:
+                    _st_rlx(aux + Int64(LL_HDR) * Int64(4), incl | Int32(LL_V))
+                    _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
             for j in cutlass.range_constexpr(epl):
-                if nct[j] != Int32(0):
-                    _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
-                            (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
-                lo = lo + nct[j]
+                e = e0 + j
+                _st_shared(offs_addr + e * 4, offs)
+                for c in cutlass.range_constexpr(self.max_ctas_per_expert):
+                    if Int32(c) < nct[j]:
+                        cta_i = offs + Int32(c)
+                        _st_b32(tab_ptr + Int64(self.off_cte + cta_i) * Int64(4), e)
+                        _st_b32(
+                            tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
+                            cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + cnt[j]),
+                        )
+                offs = offs + nct[j]
             if lane == 31:
-                _st_rlx(aux + Int64(LL_HDR) * Int64(4), incl | Int32(LL_V))
-                _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
+                _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), incl)
+                _st_b32(tab_ptr + Int64(self.off_npd) * Int64(4), incl * Int32(tile))
+                if const_expr(self.ts):
+                    self._stp(tab_ptr, 15, 0)
+
+    @cute.jit
+    def _tables_rb(self, tab_ptr: Int64, offs_addr: Int32, lane, tag, rank, e0, cnt, nct, msk, offs, incl) -> None:
+        """MOEB1 rb: union position p (offs: this lane's first, in expert-id order) belongs to this rank when
+        lo <= p < hi, lo = (rank U) // rb, hi = ((rank + 1) U) // rb (U = the union's size, one tile per expert).
+        Writes this rank's chunk at tile t = p - lo: cta -> global expert / row limit, LL words (9-bit expert),
+        the experts' tile in shared memory (-1: another rank's expert), and the tile / padded-row totals."""
+        num_local: cutlass.Constexpr = self.num_local
+        tile: cutlass.Constexpr = self.tile
+        epl: cutlass.Constexpr = num_local // 32
+        nranks: cutlass.Constexpr = self.rb
+        esh: cutlass.Constexpr = self.ll_esh
+        u = _shfl_idx(incl, 31)
+        lo = (rank * u) // Int32(nranks)
+        hi = ((rank + Int32(1)) * u) // Int32(nranks)
+        aux = tab_ptr + Int64(self.off_aux) * Int64(4)
+        p = offs
         for j in cutlass.range_constexpr(epl):
-            e = e0 + j
-            _st_shared(offs_addr + e * 4, offs)
-            for c in cutlass.range_constexpr(self.max_ctas_per_expert):
-                if Int32(c) < nct[j]:
-                    cta_i = offs + Int32(c)
-                    _st_b32(tab_ptr + Int64(self.off_cte + cta_i) * Int64(4), e)
-                    _st_b32(
-                        tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
-                        cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + cnt[j]),
-                    )
-            offs = offs + nct[j]
+            e = e0 + Int32(j)
+            t = Int32(-1)
+            if nct[j] != Int32(0):
+                if p >= lo:
+                    if p < hi:
+                        t = p - lo
+            _st_shared(offs_addr + e * 4, t)
+            if t >= Int32(0):
+                if const_expr(self.ll):
+                    _st_rlx(aux + Int64(LL_TILE + t) * Int64(4),
+                            e | (((msk[j] >> Int32(8)) & Int32(0xFFFFF)) << Int32(esh)) | Int32(LL_V))
+                _st_b32(tab_ptr + Int64(self.off_cte + t) * Int64(4), e)
+                _st_b32(tab_ptr + Int64(self.off_ctl + t) * Int64(4), t * Int32(tile) + cnt[j])
+            p = p + nct[j]
         if lane == 31:
-            _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), incl)
-            _st_b32(tab_ptr + Int64(self.off_npd) * Int64(4), incl * Int32(tile))
+            if const_expr(self.ll):
+                _st_rlx(aux + Int64(LL_HDR) * Int64(4), (hi - lo) | Int32(LL_V))
+                _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
+            _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), hi - lo)
+            _st_b32(tab_ptr + Int64(self.off_npd) * Int64(4), (hi - lo) * Int32(tile))
             if const_expr(self.ts):
                 self._stp(tab_ptr, 15, 0)
 

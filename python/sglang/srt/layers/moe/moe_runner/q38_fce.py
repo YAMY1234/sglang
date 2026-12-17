@@ -28,6 +28,14 @@ ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 # and the engine polls them instead of its entry PDL wait (q38fce_front opt ll). Front and engine flags always pair:
 # prepare() decides before the front launch.
 _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
+# MOEB1 rank-balanced MoE (SGLANG_Q38_MOE_RB=1, q38_ab key, read per call; boot it at 1 so q38_rb gathers every expert
+# onto every rank): the front cuts the step's routed union into EP-rank chunks (q38fce_front / moe_decode_front opt rb)
+# and the engine runs this rank's chunk on the 512-expert copies. Every rank must take the same decision per call.
+_RB = os.environ.get("SGLANG_Q38_MOE_RB", "0") == "1"
+# MOEC8b RB-aware F (SGLANG_Q38_FIN_F_RB=1, q38_ab key, read per call): allow F (SGLANG_Q38_FIN_F) under rb. finred
+# groups the top-k slots by the static EP owner (tids >> 7) from its own ring, so it needs no RB owner.
+_RBF = os.environ.get("SGLANG_Q38_FIN_F_RB", "0") == "1"
+RB_RANKS = 4
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -76,23 +84,24 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ())
+def _opts(ll, pub=False, rb=False):
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (("rb",) if rb else ())
 
 
-def _runner(dev, rows, maxt, ll, pub=False):
-    key = (dev.index, rows, maxt, ll, pub)
+def _runner(dev, rows, maxt, ll, pub=False, rb=False):
+    key = (dev.index, rows, maxt, ll, pub, rb)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, rb))
     return _R[key]
 
 
 def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
-    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll, pub) when the engine
-    runs for this call, else None (served FC1 / FC2). pub (MOEC8, q38_fin_f): the engine publishes into the finalize
-    rings and the folded finalize runs reduce-only."""
+    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll, pub, rep) when the
+    engine runs for this call, else None (served FC1 / FC2). pub (MOEC8, q38_fin_f): the engine publishes into the
+    finalize rings and the folded finalize runs reduce-only; under rb only with SGLANG_Q38_FIN_F_RB=1 (RB-aware F).
+    rep: the layer's 512-expert copies under rb, else None."""
     global _arm
     a, _arm = _arm, None
     if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != 128:
@@ -104,22 +113,37 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
     ll = _LL
+    rep = None
+    if _RB:
+        from sglang.srt.layers.moe.moe_runner import q38_rb
+
+        rep = q38_rb.get(quant_info.w13_weight)
+        if rows > 5:  # rb: LL words carry M <= 5 tokens; rows 6 (and layers without copies) keep the EP engine
+            rep = None
+    rb = rep is not None
+    w1, w2 = (rep[0], rep[2]) if rb else (quant_info.w13_weight, quant_info.w2_weight)
     capturing = torch.cuda.is_current_stream_capturing()
-    r = _R.get((x.device.index, rows, maxt, ll, False))
-    if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
+    r = _R.get((x.device.index, rows, maxt, ll, False, rb))
+    if (r is None or not r.ready(w1)) and capturing:
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
-    pub = ll and q38_fin_f.prepare(rows, quant_info)
-    if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
-        _runner(x.device, rows, maxt, ll, True).precompile(quant_info.w13_weight, quant_info.w2_weight, x.stride(0))
+    fok = ll and (not rb or _RBF)  # F under rb only as RB-aware F (MOEB2 / MOEC8b guard 12-17)
+    pub = fok and q38_fin_f.prepare(rows, quant_info)
+    if fok and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
+        _runner(x.device, rows, maxt, ll, True, rb).precompile(w1, w2, x.stride(0))
     if pub:
-        rp = _R.get((x.device.index, rows, maxt, ll, True))
-        pub = rp is not None and rp.ready(quant_info.w13_weight)
-    return _runner(x.device, rows, maxt, ll, pub), a, ll, pub
+        rp = _R.get((x.device.index, rows, maxt, ll, True, rb))
+        pub = rp is not None and rp.ready(w1)
+    return _runner(x.device, rows, maxt, ll, pub, rb), a, ll, pub, rep
 
 
 def front_early(plan):
     """decode_front's trigger mode for this call (None: the served default)."""
     return FRONT_EARLY if plan is not None else None
+
+
+def front_rb(plan) -> int:
+    """decode_front's rb (EP ranks the union is cut into; 0 = off) for this call."""
+    return RB_RANKS if plan is not None and plan[4] is not None else 0
 
 
 def front_ctrl(plan) -> int:
@@ -131,30 +155,35 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
     """Called by decode_front.run right after the front launch: the engine's g2 (FC2 rows at the front's e2p; under
     pub nothing is written there: the finalize takes q38_fin_f's rings)."""
     global _out
-    r, (wgu, wd, norm), ll, pub = plan
+    r, (wgu, wd, norm), ll, pub, rep = plan
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
+    w = rep if rep is not None else (quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight,
+                                     quant_info.w2_weight_scale, quant_info.g1_alphas, quant_info.g2_alphas)
     kw = {"pub": q38_fin_f.table(quant_info.w13_weight, tids)} if pub else {}
-    g2, sh = r(quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,
-               quant_info.g1_alphas, quant_info.g2_alphas, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf,
-               **kw)
+    g2, sh = r(*w, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf, **kw)
     _out = sh
     if pub:
         q38_fin_f.say(rows)
-    if (rows, ll) not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add((rows, ll))
+    rb = rep is not None
+    if (rows, ll, rb) not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add((rows, ll, rb))
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d %s", rank, rows, tile, maxt, ll, r.info())
+        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d rb=%d %s", rank, rows, tile, maxt, ll, rb,
+                    r.info())
     return g2
 
 
 def q38_preflight():
-    """ovlpre compile hook: compile the engine for 4 rows (pointer arguments only; nothing is launched)."""
+    """ovlpre compile hook: compile the engine for 4 rows (pointer arguments only; nothing is launched); rb too when
+    SGLANG_Q38_MOE_RB is on, pub too when SGLANG_Q38_FIN_F is on (pub + rb only with SGLANG_Q38_FIN_F_RB)."""
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
     from cutlass import Int32, Int64
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL))
-    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    for rb in (False, True) if _RB else (False,):
+        for pub in (False, True) if (_LL and q38_fin_f._F and (not rb or _RBF)) else (False,):
+            k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL, pub, rb))
+            cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem

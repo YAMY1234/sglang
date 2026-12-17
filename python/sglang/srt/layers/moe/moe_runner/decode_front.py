@@ -63,9 +63,10 @@ def _table_sizes(rows, num_local, tile):
     return [rows * TOP_K, (ctas + 1) * tile, ctas, ctas, 1, 1]
 
 
-def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False):
+def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False, rb=0):
     early = _EARLY if early is None else early
-    key = ("fn", rows, stride, num_local, tile, early) + (("ts",) if ts else ()) + (("ll",) if ll else ())
+    key = (("fn", rows, stride, num_local, tile, early) + (("ts",) if ts else ()) + (("ll",) if ll else ())
+           + (("rb", rb) if rb else ()))
     if key in _STATE:
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -81,7 +82,7 @@ def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False):
     if rows * TOP_K <= 32 * K_WARPS and num_local % 32 == 0 and num_local <= 32 * K_WARPS:
         kern = MoeDecodeFrontKernel(num_rows=rows, k_extent=H, k_warps=K_WARPS, use_pdl=True, num_experts=E,
                                     top_k=TOP_K, num_local=num_local, tile=tile, a_stride=stride, early=early,
-                                    ts=ts, ll=ll)
+                                    ts=ts, ll=ll, rb=rb)
         dev = torch.device("cuda", torch.cuda.current_device())
         a = torch.empty([rows, stride], dtype=torch.bfloat16, device=dev)[:, :H]
         w = torch.empty([E, H], dtype=torch.bfloat16, device=dev)
@@ -140,8 +141,11 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     maxt = _table_sizes(rows, nl, tile)[2]
     plan = q38_fce.prepare(rows=rows, tile=tile, maxt=maxt, quant_info=quant_info, moe_kwargs=moe_kwargs,
                            hidden_states=hidden_states) if q38_fce._arm is not None else None
-    fn = _compile(rows, hidden_states.stride(0), nl, tile, early=q38_fce.front_early(plan),
-                  ll=bool(q38_fce.front_ctrl(plan)))
+    # MOEB1 rb: the front holds all 512 experts (num_local E; local_start = this rank's index); same table sizes
+    rb = q38_fce.front_rb(plan)
+    assert not rb or _table_sizes(rows, E, tile) == _table_sizes(rows, nl, tile)
+    fn = _compile(rows, hidden_states.stride(0), E if rb else nl, tile, early=q38_fce.front_early(plan),
+                  ll=bool(q38_fce.front_ctrl(plan)), rb=rb)
     if fn is None:
         return fallback()
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
@@ -177,7 +181,7 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     P = lambda t: cutlass.Int64(t.data_ptr())  # noqa: E731
     fn(from_dlpack(hidden_states, assumed_align=16), from_dlpack(gate_weight, assumed_align=16),
        from_dlpack(logits, assumed_align=16), P(quant_info.w13_input_scale_quant), P(moe_kwargs["hidden_states"]),
-       P(moe_kwargs["hidden_states_scale"]), P(tids), P(tw), P(tab), P(stage), cutlass.Int32(off),
+       P(moe_kwargs["hidden_states_scale"]), P(tids), P(tw), P(tab), P(stage), cutlass.Int32(off // nl if rb else off),
        cutlass.Int64(q38_fce.front_ctrl(plan)), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     if plan is not None:  # MOEC5: FC engine (+ shared expert) on the front's tables instead of FC1 / FC2
         g2 = q38_fce.run(plan, rows=rows, tile=tile, maxt=maxt, p2t=md.permuted_idx_to_token_idx,
