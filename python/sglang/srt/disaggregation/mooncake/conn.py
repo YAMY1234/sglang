@@ -88,6 +88,7 @@ from sglang.srt.disaggregation.mooncake.tp_up_gather import (
     is_cuda_fatal,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
+    MooncakeHandle,
     MooncakeRemoteBuffers,
     MooncakeTransport,
     Registration,
@@ -104,7 +105,7 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import (
     PrefillInbound,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
-from sglang.srt.disaggregation.transport.base import Copy, Status
+from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.disaggregation.utils import (
     align_window_tails,
     build_dsa_tail_transfer_blocks,
@@ -118,6 +119,9 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.tent_transfer_engine import (
+    mooncake_transfer_timeout_ns,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -168,6 +172,23 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
+
+
+# How often a worker waiting on a send ticket checks whether its decode died.
+_SEND_TICKET_SLICE_S = 0.1
+# Tickets still undrained at teardown: dropping one waits for its DMA with the
+# GIL held.
+_UNDRAINED_AT_TEARDOWN: List[ParkedSend] = []
+
+
+class ParkedSend(msgspec.Struct, eq=False):
+    """A failed send whose scatter ticket has not drained: its DMA may still
+    access memory."""
+
+    handle: MooncakeHandle
+    session_id: str
+    # Held by the one thread draining the ticket.
+    drain_lock: object = msgspec.field(default_factory=threading.Lock)
 
 
 class PeerBuffers(msgspec.Struct, frozen=True):
@@ -267,6 +288,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Set in __init__: failed sends settle by their scatter ticket, not a timer.
+    send_ticket = False
 
     def __init__(
         self,
@@ -283,7 +306,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
-        self.transport = MooncakeTransport(engine=self.engine)
+        # The MSA-v1 page-row send calls the engine directly, without a ticket.
+        self.transport = MooncakeTransport(
+            engine=self.engine,
+            send_ticket=envs.SGLANG_MOONCAKE_SEND_TICKET.get()
+            and not self.kv_args.main_kv_page_row,
+        )
+        self.send_ticket = self.transport.send_ticket
+        self._unsettled_sends: Set[ParkedSend] = set()
+        self._unsettled_lock = threading.Lock()
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
         self._staging_keys: Dict[int, MooncakeBufferKey] = {}
@@ -558,6 +589,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._tp_up_scratch.close()
         except Exception:
             logger.exception("Failed to release TP-up gather scratch on teardown")
+        if self.send_ticket:
+            self._drain_unsettled_sends_for_teardown()
         # Deregister memory from the transfer engine, staging buffers included.
         try:
             self.transport.close()
@@ -890,9 +923,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Write `copies` to a decode peer through the transport; 0 on success."""
         if not any(len(c.ranges) for c in copies):
             return 0
-        result = self.transport.status_all(
-            self.transport.write_all(self._peers[mooncake_session_id].remote, copies)
+        handles = self.transport.write_all(
+            self._peers[mooncake_session_id].remote, copies
         )
+        if self.send_ticket:
+            result = self._wait_send_ticket(handles[0], mooncake_session_id)
+        else:
+            result = self.transport.status_all(handles)
         if result.status is not Status.DONE:
             logger.error(
                 "Transfer to session %s did not complete (%s): %s",
@@ -943,6 +980,64 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and len(set(src_lens)) == 1
             and len(set(dst_lens)) == 1
         )
+
+    def _wait_send_ticket(self, handle: MooncakeHandle, session_id: str) -> Result:
+        """Drain a send ticket in slices until batch_transfer_sync's deadline,
+        or until the decode is known dead or teardown began; then park it if
+        still undrained."""
+        while True:
+            remaining_s = handle.deadline - time.monotonic()
+            result = self.transport.wait(
+                handle, timeout_s=min(_SEND_TICKET_SLICE_S, max(remaining_s, 0))
+            )
+            if result.status is not Status.PENDING:
+                return result
+            if (
+                remaining_s <= _SEND_TICKET_SLICE_S
+                or session_id in self.failed_sessions
+                or self._stopped
+            ):
+                with self._unsettled_lock:
+                    self._unsettled_sends.add(
+                        ParkedSend(handle=handle, session_id=session_id)
+                    )
+                return Result(Status.PENDING, reason="still running; parked")
+
+    def _poll_unsettled_sends(self) -> bool:
+        if not self.send_ticket:
+            return False
+        with self._unsettled_lock:
+            parked = list(self._unsettled_sends)
+        for send in parked:
+            # One drainer per ticket, outside the list lock.
+            if not send.drain_lock.acquire(blocking=False):
+                continue
+            try:
+                drained = (
+                    self.transport.status(send.handle).status is not Status.PENDING
+                )
+            finally:
+                send.drain_lock.release()
+            if drained:
+                with self._unsettled_lock:
+                    self._unsettled_sends.discard(send)
+        return bool(self._unsettled_sends)
+
+    def _has_parked_send(self, session_id: str) -> bool:
+        with self._unsettled_lock:
+            return any(s.session_id == session_id for s in self._unsettled_sends)
+
+    def _drain_unsettled_sends_for_teardown(self) -> None:
+        # A parked ticket may still read the buffers that teardown deregisters.
+        deadline = time.monotonic() + mooncake_transfer_timeout_ns() / 1e9
+        while self._poll_unsettled_sends() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if self._unsettled_sends:
+            logger.warning(
+                "Tearing down with %d Mooncake sends not drained",
+                len(self._unsettled_sends),
+            )
+            _UNDRAINED_AT_TEARDOWN.extend(self._unsettled_sends)
 
     def _state_stride_mismatch(
         self,
@@ -1641,9 +1736,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _await_transfer_futures(self, futures) -> int:
         """Await a chunk's per-layer RDMA writes; return the first non-zero status.
-        cancel() is a no-op for a running future, so with deferred release on we
-        still drain the running ones before returning (no write may outlive this
-        call, which the drain-ack relies on). Off: original early-return."""
+        cancel() is a no-op for a running future, so with deferred release or
+        send tickets on we still drain the running ones before returning (no
+        write may outlive this call unparked, which the drain-ack and the KV
+        release wait rely on). Both off: original early-return."""
         ret = 0
         for future in concurrent.futures.as_completed(futures):
             try:
@@ -1654,7 +1750,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 ret = status
                 for f in futures:
                     f.cancel()
-                if not self.enable_deferred_decode_kv_release:
+                if not (self.enable_deferred_decode_kv_release or self.send_ticket):
                     return ret
         return ret
 
@@ -3444,15 +3540,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return self._await_transfer_futures(futures)
 
-    def _poison_unsettled_send(self, room: int) -> None:
+    def _poison_unsettled_send(
+        self,
+        room: int,
+        session_id: str,
+        state_peer: Optional[KVArgsRegisterInfo] = None,
+    ) -> None:
         """Keep the drain ack from firing after a submitted transfer failed, and
         make a KV memory release wait it out (wait_sends_settled).
 
         batch_transfer_sync returns -1 on its wall-clock timeout with the batch
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
-        falls back to its release timeout instead."""
-        self._unsettled_send_time = time.monotonic()
+        falls back to its release timeout instead. A send ticket tells: only a
+        ticket to the session still parked undrained poisons the room. State
+        gathered for a TP-up state_peer is sent without a ticket."""
+        if not self.send_ticket or (
+            state_peer is not None
+            and self._gathers_state_to(state_peer.dst_attn_tp_size)
+        ):
+            self._unsettled_send_time = time.monotonic()
+        elif not self._has_parked_send(session_id):
+            return
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
@@ -3483,6 +3592,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                # Drop drained parked tickets, so the set stays small.
+                self._poll_unsettled_sends()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3773,7 +3884,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     logger.error(
                                         f"Session {req.mooncake_session_id} failed."
                                     )
-                            self._poison_unsettled_send(kv_chunk.room)
+                            self._poison_unsettled_send(
+                                kv_chunk.room, req.mooncake_session_id
+                            )
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room,
                                 failure_reason=(
@@ -3804,7 +3917,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
                                 if state_rc != 0:
-                                    self._poison_unsettled_send(kv_chunk.room)
+                                    self._poison_unsettled_send(
+                                        kv_chunk.room,
+                                        req.mooncake_session_id,
+                                        target_rank_registration_info,
+                                    )
                                 if (
                                     self.request_status.get(
                                         kv_chunk.room, KVPoll.Failed
@@ -3858,7 +3975,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
-                                self._poison_unsettled_send(req.room)
+                                self._poison_unsettled_send(
+                                    req.room, req.mooncake_session_id
+                                )
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
 

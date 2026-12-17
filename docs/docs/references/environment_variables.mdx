@@ -370,6 +370,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` | Path to the HiCache Mooncake store config file. | Not set |
 | `SGLANG_HICACHE_MOONCAKE_REUSE_TE` | Reuse the Mooncake transfer engine across HiCache operations. | `true` |
 | `SGLANG_MOONCAKE_SEND_AUX_TCP` | Send Mooncake AUX data over TCP. | `false` |
+| `SGLANG_MOONCAKE_SEND_TICKET` | Send PD KV with Mooncake's `submit_scatter_write` and settle a failed send by its ticket's drained state: a send that failed and drained lets decode free the room's pages at once, and releasing KV memory waits only for sends still running, not a transfer timeout. Falls back to `batch_transfer_sync` when the engine lacks it (Mooncake older than 0.3.14, `SGLANG_MOONCAKE_TRANSFER_ENGINE=tent`), for the MSA-v1 page-row KV, and for state that a decode with a larger attention TP size takes as gathered head slices. | `false` |
 | `SGLANG_ENABLE_FAILED_SESSION_PROBE` | Periodically probe blacklisted Mooncake sessions and un-blacklist the ones that answer. Probes run on their own thread, off the KV transfer path. | `true` |
 | `SGLANG_FAILED_SESSION_PROBE_INTERVAL_S` | How often (seconds) the probe loop runs, and the first retry interval of a failing session. | `30.0` |
 | `SGLANG_FAILED_SESSION_PROBE_MAX_INTERVAL_S` | Cap (seconds) on a session's probe interval, which doubles after each failed probe. | `300.0` |
