@@ -2786,6 +2786,8 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        tks_arm = getattr(sparse_backend, "q38_tks_arm", None)  # QSA14 TKS (off: None)
+        tks = tks_arm(self.layer_id, forward_batch, self.indexer.block_topk) if tks_arm is not None else None
         topk_indices = self.indexer(
             hidden_states,
             positions,
@@ -2793,6 +2795,8 @@ class Qwen4ExpAttentionDecoderLayer(
             indexer_metadata,
             **indexer_kwargs,
         )
+        if tks is not None:
+            sparse_backend.q38_tks_done(self.layer_id, tks)
         should_capture = getattr(
             sparse_backend, "should_capture_mtp_sparse_indices", None
         )

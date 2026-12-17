@@ -18,6 +18,10 @@ _TOPK1 = os.environ.get("SGLANG_TOPK1_FAST", "0") == "1"
 #: QSA8 build bits for the SBI kernel (q38_ab key): 2 = BX bulk cluster exchange, 4 = NW one-warp narrows.
 _TOPK1_OPT = int(os.environ.get("SGLANG_TOPK1_OPT", "0") or 0)
 _TOPK1_LOGGED: set = set()
+#: QSA14 TKS (q38_ab key): 1 = the verify SBI top-k also writes the split-K's token table, 2 = and L2-prefetches the
+#: selected K/V rows. Armed per QSA layer by the sparse backend (`q38_tks_arm`), which sets TKS_CTX around the indexer.
+_QSA14_TKS = int(os.environ.get("SGLANG_QSA14_TKS", "0") or 0)
+TKS_CTX = None
 logger = logging.getLogger(__name__)
 
 
@@ -28,7 +32,14 @@ def _topk1(logits, lens, k):
         return None
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)
     out = torch.empty(logits.shape[0], k, dtype=torch.int32, device=logits.device)
-    _fast.launch(logits, n, out, opt=_TOPK1_OPT)
+    ctx = TKS_CTX
+    if ctx is not None and ctx["rows"] == logits.shape[0] and ctx["ib"] == k and _TOPK1_OPT & 2:
+        ent = torch.empty(logits.shape[0], ctx["n_ent"], dtype=torch.int32, device=logits.device)
+        _fast.launch_ent(logits, n, out, ent, ctx["req_to_token"], ctx["row_requests"], ctx["seq"], ctx["qpos"],
+                         ctx["loc"], ctx["kc"], ctx["vc"], ratio=ctx["ratio"], pf=ctx["pf"], opt=_TOPK1_OPT)
+        ctx["ent"], ctx["topk"] = ent, out
+    else:
+        _fast.launch(logits, n, out, opt=_TOPK1_OPT)
     key = (tuple(logits.shape), _TOPK1_OPT)
     if key not in _TOPK1_LOGGED:
         _TOPK1_LOGGED.add(key)
