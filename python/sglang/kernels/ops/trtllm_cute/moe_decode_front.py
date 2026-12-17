@@ -712,6 +712,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         early: int = 0,
         ts: bool = False,
         ll: bool = False,
+        tk: bool = False,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -756,6 +757,11 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.ll = ll
         if ll and not (num_rows <= 6 and num_rows <= tile and num_local <= 128):
             raise ValueError("ll: one tile per expert, M <= 6, <= 128 local experts")
+        # MOEC10 TKE: the FC engine reads the staging rows and routes itself; its last reader clears them (the router
+        # leaves them), and of the LL words only the header is written (the engine's PDL trigger waits for it).
+        self.tk = tk
+        if tk and not ll:
+            raise ValueError("tk needs ll")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -1120,13 +1126,14 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 if lane == 0:
                     self._stp(tab_ptr, 2, 1)
                     self._stp(tab_ptr, 3, 2)
-            zero = Int32(0)
-            for v in cutlass.range_constexpr(4):
-                _st_v4(src0 + Int64(16 * v), zero, zero, zero, zero)
-            if const_expr(tpw == 2):
-                if tok1 != warp:
-                    for v in cutlass.range_constexpr(4):
-                        _st_v4(src1 + Int64(16 * v), zero, zero, zero, zero)
+            if const_expr(not self.tk):
+                zero = Int32(0)
+                for v in cutlass.range_constexpr(4):
+                    _st_v4(src0 + Int64(16 * v), zero, zero, zero, zero)
+                if const_expr(tpw == 2):
+                    if tok1 != warp:
+                        for v in cutlass.range_constexpr(4):
+                            _st_v4(src1 + Int64(16 * v), zero, zero, zero, zero)
             e0 = lane * 16
             keys = cute.make_rmem_tensor(cute.make_layout((16 * tpw,)), Int32)
             for r in cutlass.range_constexpr(tpw):
@@ -1263,15 +1270,21 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if const_expr(self.ll):
             # LL words first (the engine waits on them; the served tables below follow)
             aux = tab_ptr + Int64(self.off_aux) * Int64(4)
-            lo = offs
-            for j in cutlass.range_constexpr(epl):
-                if nct[j] != Int32(0):
-                    _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
-                            (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
-                lo = lo + nct[j]
+            if const_expr(not self.tk):
+                lo = offs
+                for j in cutlass.range_constexpr(epl):
+                    if nct[j] != Int32(0):
+                        _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
+                                (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
+                    lo = lo + nct[j]
             if lane == 31:
+                if const_expr(self.tk):
+                    # tk: the header releases this CTA's staging reads (the engine's last reader clears the rows)
+                    # and its ids / wts stores (the finalize reads them before its wait)
+                    _fence_acq_rel_gpu()
                 _st_rlx(aux + Int64(LL_HDR) * Int64(4), incl | Int32(LL_V))
-                _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
+                if const_expr(not self.tk):
+                    _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
         for j in cutlass.range_constexpr(epl):
             e = e0 + j
             _st_shared(offs_addr + e * 4, offs)
