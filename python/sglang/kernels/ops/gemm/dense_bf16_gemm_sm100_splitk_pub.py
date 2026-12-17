@@ -61,7 +61,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         super().__init__(**kw)
         # GDN5 LMP2 (SGLANG_GDN5_LMP2=1): B (the GDN core's per-layer `normalized` slot) by Lamport polls, no
         # griddepcontrol.wait; needs every k tile resident at once (k tiles per CTA == stages) and mma_n 8.
-        self.lmp2 = bool(lmp2)
+        self.lmp2 = int(lmp2)  # 1: every lane polls its chunks; 2: light (one lane a stage with backoff first)
         self.fuse = bool(fuse)
         self.rank = int(rank)
         if self.fuse:
@@ -347,7 +347,7 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         bar_full (the A arrival carries the TMA bytes). Same smem bytes as the TMA path. TAW (early_trigger 2)
         releases dependents once B is in, where the served path releases them after its wait."""
         lane = cute.arch.lane_idx()
-        _bp.fill_b_poll(s_base, g_base, row_stride, rows_valid, lane, self.num_ab_stage)
+        _bp.fill_b_poll(s_base, g_base, row_stride, rows_valid, lane, self.num_ab_stage, hint=self.lmp2 == 2)
         cute.arch.sync_warp()
         if cutlass.const_expr(self.use_pdl and self.early_trigger == 2):
             cute.arch.griddepcontrol_launch_dependents()
@@ -575,7 +575,7 @@ def _get_compiled_pub(
     early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
-    lmp2: bool = False,
+    lmp2: int = 0,
 ):
     import torch
 
@@ -611,16 +611,17 @@ def _trigger_mode():
 LMP2_SLOTS: set = set()
 
 
-def _lmp2(a, tactic: SplitKTactic, own) -> bool:
+def _lmp2(a, tactic: SplitKTactic, own) -> int:
     """GDN5 LMP2 (SGLANG_GDN5_LMP2=1, read per call, q38_ab key): polled B when `a` is a registered slot of 4 rows
     and every k tile fits the stages."""
-    if os.environ.get("SGLANG_GDN5_LMP2", "0") != "1" or a.data_ptr() not in LMP2_SLOTS:
-        return False
+    mode = os.environ.get("SGLANG_GDN5_LMP2", "0")
+    if mode not in ("1", "2") or a.data_ptr() not in LMP2_SLOTS:
+        return 0
     ok = (own is None and a.shape[0] == 4 and tactic.mma_n == 8
           and a.shape[1] // 128 // tactic.split_k == tactic.ab_stages and a.shape[1] % (128 * tactic.split_k) == 0)
     if not ok:
-        raise RuntimeError(f"SGLANG_GDN5_LMP2: slot input but tactic {tuple(tactic)} / rows {a.shape[0]} unsupported")
-    return True
+        raise RuntimeError(f"SGLANG_GDN5_LMP2: slot input but tactic {tactic!r} / rows {a.shape[0]} unsupported")
+    return int(mode)
 
 
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):

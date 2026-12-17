@@ -3427,7 +3427,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 _g4.log_engaged("core", seq_len, f" grid={seq_len // 4 * HV} fused_norm=1")
 
             # GDN5 LMP2 (read per call, q38_ab key; same bits): `normalized` is a per-layer slot the out_proj polls
-            lmp2 = (norm_weight is not None and seq_len == 4 and os.environ.get("SGLANG_GDN5_LMP2", "0") == "1")
+            lmp2 = (norm_weight is not None and seq_len == 4 and os.environ.get("SGLANG_GDN5_LMP2", "0") in ("1", "2"))
             normalized = (self._gdn5_lmp2_slot(layer.layer_id, out) if lmp2 else torch.empty_like(out)
                           ) if norm_weight is not None else None
             result = core(

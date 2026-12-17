@@ -10,6 +10,7 @@ the served K-major SW128 TMA would (GDN3 gdn3_bload.fill_b map: chunk c of row r
 
 from __future__ import annotations
 
+import cutlass.cute as cute
 from cutlass import Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -52,6 +53,25 @@ def _poll_rows(gaddrs, rows_valid: Int32, ok: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _poll_hint(gaddr: Int64, ok: Int32, *, loc=None, ip=None) -> None:
+    """LMP2 light mode: one 16-byte chunk polled with a 64 ns backoff until no lane is 0xFFFF (if ok > 0). Bounded."""
+    _asm(
+        None,
+        [_v(gaddr, loc, ip), _v(ok, loc, ip)],
+        "{\n.reg .pred p;\n.reg .b32 ha, hb, hc, he, t, d, k;\nsetp.le.s32 p, $1, 0;\n@p bra GDN5_HDONE;\nmov.b32 k, 0;\n"
+        "GDN5_HPOLL:\nld.volatile.global.v4.b32 {ha, hb, hc, he}, [$0];\nmov.b32 d, 0;\n"
+        + "".join(f"and.b32 t, {w}, 0xFFFF;\nsetp.eq.u32 p, t, 0xFFFF;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+                  f"shr.u32 t, {w}, 16;\nsetp.eq.u32 p, t, 0xFFFF;\nselp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+                  for w in ("ha", "hb", "hc", "he"))
+        + "setp.eq.u32 p, d, 0;\n@p bra GDN5_HDONE;\nnanosleep.u32 64;\nadd.u32 k, k, 1;\n"
+        "setp.gt.u32 p, k, 67108864;\n@p trap;\nbra GDN5_HPOLL;\nGDN5_HDONE:\n}\n",
+        "l,r",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def _st_shared_v4_if(saddr: Int32, ok: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -69,11 +89,17 @@ def _fence_async_smem(*, loc=None, ip=None) -> None:
     _asm(None, [], "fence.proxy.async.shared::cta;", "", loc, ip)
 
 
-def fill_b_poll(s_base, g_base, row_stride_bytes, rows_valid, lane, stages: int):
+def fill_b_poll(s_base, g_base, row_stride_bytes, rows_valid, lane, stages: int, hint: bool = False):
     """Warp-level (all 32 lanes): fill `stages` (8, 128) bf16 SW128 stages at smem address s_base from the global
     rows of g_base (k-tile 0 of this CTA's slice; row stride row_stride_bytes), polling each valid row until written.
     Lanes 0-15 serve even stages, 16-31 odd ones (an odd stage count leaves lanes 16-31 idle on the last pair).
+    hint (light mode): lane s < stages first polls one chunk of stage s (last valid row) with a backoff, so the bulk
+    poll below normally passes on its first round (32x less polling traffic on lines the producer is writing).
     Returns after this lane's stores were fenced; the caller syncs the warp and arrives."""
+    if hint:
+        _poll_hint(Int64(g_base) + Int64(row_stride_bytes) * (Int64(rows_valid) - 1) + Int64(lane) * 256,
+                   Int32(stages) - lane)
+        cute.arch.sync_warp()
     ch = lane & 7
     half = lane >> 4
     loff = half * 2048 + ((lane >> 3) & 1) * 1024
