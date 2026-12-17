@@ -54,6 +54,7 @@ class Params(ctypes.Structure):
         ("y_stride", ctypes.c_int64),
         ("o_out", ctypes.c_void_p),
         ("prof", ctypes.c_void_p),
+        ("lmp_cnt", ctypes.c_void_p),  # GDN6 LMP_D only (other builds end at prof and never read it)
     ]
 
 
@@ -73,6 +74,8 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if lmp:
         defs["LMP"] = 1
+    if lmp == 2:
+        defs["LMP_D"] = 1  # GDN6: no cluster; per-key-head ticket for the q / k reset
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -100,13 +103,14 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128, lmp=False):
+         normalized=None, eps=1e-6, vrows=128, lmp=False, lmp_cnt=None):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
     Cursors/checkpoint belong to completed prior steps; caller must join commit.
     lmp (GDN5): qkv / z / a / b are the front's Lamport slots (BF16 0xFFFF = not yet written); the core polls them
     instead of waiting on the front's grid and puts them back to 0xFFFF when it ends. Rows 4, fused norm only.
+    lmp=2 (GDN6 LMP_D): the same without the cluster; lmp_cnt is an int32 [hk] counter, zero between launches.
     """
     from cuda.bindings import driver as cu
     hk, hv = ring_k.shape[1], checkpoint.shape[1]
@@ -139,6 +143,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         raise ValueError("fused norm needs z and norm_weight")
     if lmp and (not fused or rows != 4 or vrows != 128):
         raise ValueError("GDN5 LMP needs rows 4 and the fused norm")
+    if (lmp == 2) != (lmp_cnt is not None) or (lmp_cnt is not None and lmp_cnt.numel() < hk):
+        raise ValueError("GDN6 LMP_D (lmp=2) needs an [hk] ticket counter, other modes none")
     ptr = lambda t: 0 if t is None else t.data_ptr()
     stride = lambda t: 0 if t is None else t.stride(0)
     y = out if not fused else normalized
@@ -152,7 +158,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         replay_index64=int(replay_indices.dtype==torch.int64), write_pos=ptr(write_pos),
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
-        o_out=ptr(out), prof=0)
+        o_out=ptr(out), prof=0, lmp_cnt=ptr(lmp_cnt))
     # GDN1 (read per call, in the compile key; same bits): EARLY_HIST loads the committed ring history before the PDL
     # wait; NO_O drops the raw o_out store, which nothing reads when the norm is fused.
     early_hist = int(os.environ.get("SGLANG_Q38_MK_GDN_EARLY_HIST", "0") == "1")
@@ -160,7 +166,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
                     int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o,
-                    int(bool(lmp)))
+                    int(lmp))
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
@@ -170,7 +176,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
     attr.value.programmaticStreamSerializationAllowed = 1
     attrs = [attr]
-    if lmp:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
+    if lmp == 1:  # GDN5: one cluster per key head's value-head group (the q / k reset waits for the whole group)
         cl = cu.CUlaunchAttribute()
         cl.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
         cl.value.clusterDim.x, cl.value.clusterDim.y, cl.value.clusterDim.z = hv // hk, 1, 1
