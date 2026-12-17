@@ -197,7 +197,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -895,7 +895,9 @@ class FceFrontRunner:
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
         assert all(o in OPTS + XOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
-        self.k = FceFront(props.multi_processor_count, M, maxt, ts=ts, opts=opts)
+        # MOEC11 g1: grid = SMs - 1, so no engine CTA waits for the router CTA's SM (it entered ~0.5 us after the
+        # router's exit, and under tk its FC job / shared-down slice became the layer's critical chain)
+        self.k = FceFront(props.multi_processor_count - (1 if "g1" in opts else 0), M, maxt, ts=ts, opts=opts)
         self.M = M
         self.ctrl = torch.zeros(d3.C_WORDS, dtype=torch.int32, device=dev)
         self.lines = torch.zeros(PMAX_T * NBLK * M * 4, dtype=torch.int64, device=dev)
