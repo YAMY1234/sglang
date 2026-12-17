@@ -179,11 +179,24 @@ def _sds_ll_kernel(
     POLL: tl.constexpr,
     POLLER_LAST: tl.constexpr,
     ACC: tl.constexpr = True,
+    EMU: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
     rows = tl.num_programs(0)
     parts = tl.num_programs(1)
+    if EMU:
+        # 1-GPU rig: emulated rank = grid axis 2 of ONE launch (equal shards side by side; per-rank epoch and
+        # outputs). The pollers then wait only on CTAs of their own grid, never on another kernel being resident.
+        rk = tl.program_id(2)
+        logits_ptr += rk * valid
+        start += rk * valid
+        epoch_ptr += rk
+        tokens_ptr += rk * rows
+        qx_ptr += rk * rows
+        logz_ptr += rk * rows
+    else:
+        rk = RANK
     tag = (tl.load(epoch_ptr) + 1).to(tl.uint64)
     slot = (tag % 3).to(tl.int64)
     # rs off: topk / temp are 4-row dummies (rows <= 4)
@@ -271,7 +284,7 @@ def _sds_ll_kernel(
             ),
         ),
     )
-    widx = ((slot * WORLD + RANK) * MAXN + row * parts + part) * 5 + lane
+    widx = ((slot * WORLD + rk) * MAXN + row * parts + part) * 5 + lane
     _st_words(mc_addr, uc_addr, widx, pay | (tag << 32), lane < nw, IO)
     if POLLER_LAST:
         poller = (row == rows - 1) & (part == parts - 1)
@@ -419,15 +432,25 @@ def launch(
     poll: bool = True,
     poller_last: bool = False,
     out: Optional[tuple] = None,
+    emu: int = 0,
 ):
-    """One SDS launch (also the rig's entry): returns (tokens [rows] int64, qx [rows] fp32, logz [rows] fp32)."""
+    """One SDS launch (also the rig's entry): returns (tokens [rows] int64, qx [rows] fp32, logz [rows] fp32).
+    emu = world > 0 (1-GPU rig): all ranks in one launch, rank r's shard = logits columns [r * valid, (r + 1) *
+    valid), epoch [emu] int32, outputs [emu, rows]."""
     rows = logits.shape[0]
     dev = logits.device
+    if io == 1 and world > 1 and poll and emu != world:
+        # sdsrig1: per-rank spinning launches on one GPU deadlock unless every rank's kernel is co-resident, which
+        # CUDA does not guarantee (lazy module load, kernel serialization); emulate the ranks inside one grid.
+        raise ValueError("q10_sds IO=1 with world > 1 needs emu=world (all ranks in one launch)")
+    if emu:
+        assert shard.start == 0 and logits.shape[-1] >= emu * shard.valid and epoch.numel() >= emu, "emu layout"
+    oshape = (emu, rows) if emu else (rows,)
     if out is None:
         out = (
-            torch.empty(rows, dtype=torch.int64, device=dev),
-            torch.empty(rows, dtype=torch.float32, device=dev),
-            torch.empty(rows, dtype=torch.float32, device=dev),
+            torch.empty(oshape, dtype=torch.int64, device=dev),
+            torch.empty(oshape, dtype=torch.float32, device=dev),
+            torch.empty(oshape, dtype=torch.float32, device=dev),
         )
     tokens, qx, logz = out
     tk_d, t_d, i64_d = _dummies(dev)
@@ -442,7 +465,7 @@ def launch(
         hpos = args.positions if seeded else i64_d
         col_off = (args.draft_step * shard.vocab_size) & 0xFFFFFFFF
         hadd = args.hpos_add
-    _sds_ll_kernel[(rows, splits)](
+    _sds_ll_kernel[(rows, splits, max(emu, 1))](
         logits,
         logits.stride(0),
         shard.start,
@@ -481,6 +504,7 @@ def launch(
         POLL=poll,
         POLLER_LAST=poller_last,
         ACC=io != 2,
+        EMU=emu > 0,
         num_warps=_WARPS,
     )
     return tokens, qx, logz
