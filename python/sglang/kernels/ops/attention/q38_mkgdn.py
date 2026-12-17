@@ -72,7 +72,7 @@ def _check(result, what):
 
 @cache
 def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1,
-            fo_g=0, pub=0, fo_nrm=0):
+            fo_g=0, pub=0, fo_nrm=0, fo_il=0, prof=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -80,7 +80,10 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if fo_g:
-        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm)
+        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il)
+    if prof:
+        # %globaltimer stamps [cta][warp][PROF_N + 1] (checks only)
+        defs.update(PROF=1, PROF_GT=1, PROF_N=16)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -118,11 +121,12 @@ def _fo_smem(hv, g, out_n=2560):
 
 
 def fuse_out_groups():
-    """SGLANG_Q38_MK_GDN_FUSE_OUT (GDN2 R1, read per call): 0 = off, else the channel groups G (1 -> 16)."""
+    """SGLANG_Q38_MK_GDN_FUSE_OUT (GDN2 R1, read per call): 0 = off, else the channel groups G
+    (SGLANG_Q38_MK_GDN_FUSE_OUT_G, default 8). SGLANG_Q38_MK_GDN_FO_IL=1 interleaves the warp's m-tiles."""
     v = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT", "0") or 0)
     if not v:
         return 0
-    g = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT_G", "16") or 16)
+    g = int(os.environ.get("SGLANG_Q38_MK_GDN_FUSE_OUT_G", "8") or 8)
     if g not in (8, 10, 16, 20):
         raise ValueError(f"SGLANG_Q38_MK_GDN_FUSE_OUT_G={g}: 8, 10, 16 or 20")
     return g
@@ -131,7 +135,7 @@ def fuse_out_groups():
 def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
          ring_dlo, ring_klo, state_indices, replay_indices, write_pos,
          cache_base, is_flush, out, *, z=None, norm_weight=None,
-         normalized=None, eps=1e-6, vrows=128, out_weight=None, y_out=None, pub=None, fo_g=0):
+         normalized=None, eps=1e-6, vrows=128, out_weight=None, y_out=None, pub=None, fo_g=0, prof=None):
     """Write raw BF16 O; optionally write BF16 RMSNorm*sigmoid(z).
 
     qkv is convolved [M,(2*HK+HV)*128], a/b are packed-row-strided.
@@ -186,7 +190,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         replay_index64=int(replay_indices.dtype==torch.int64), write_pos=ptr(write_pos),
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
-        o_out=ptr(out), prof=0)
+        o_out=ptr(out), prof=ptr(prof))
     fo_nrm = 0
     if out_weight is not None:
         fo_nrm = int(normalized is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_NRM", "0") == "1")
@@ -200,7 +204,9 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
                     int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
-                    early_hist, store_o, fo_g if out_weight is not None else 0, int(pub is not None), fo_nrm)
+                    early_hist, store_o, fo_g if out_weight is not None else 0, int(pub is not None), fo_nrm,
+                    int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
+                    int(prof is not None))
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1

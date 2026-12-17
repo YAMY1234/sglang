@@ -295,7 +295,12 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   __shared__ float s_norm[NW][8];
 
 #if PROF
-  long long st_[8];
+#ifndef PROF_N
+#define PROF_N 8
+#endif
+  long long st_[PROF_N];
+#pragma unroll
+  for (int i = 0; i < PROF_N; ++i) st_[i] = 0;
   st_[0] = prof_time();
 #endif
 #if TRIGGER == 2
@@ -951,6 +956,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   // ---------------- out_proj: this head's K slice of y = nrm . W_out^T, summed over the cluster's heads ----------------
   asm volatile("cp.async.wait_group 0;" ::: "memory");
   __syncthreads();
+  STAMP(8, 0.f);
   u32 bfr[8][2];  // B = nrm^T (k = v, n = token r); tokens >= TT zero
 #pragma unroll
   for (int ks = 0; ks < 8; ++ks) {
@@ -958,6 +964,46 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     bfr[ks][1] = r < TT ? *reinterpret_cast<const u32*>(sY + r * FO_YS + 16 * ks + 8 + 2 * q) : 0u;
   }
   cluster_wait();  // every cluster CTA's barrier is initialised (arrived before the PDL wait)
+  STAMP(9, bflo(bfr[7][1]));
+#ifndef FO_IL
+#define FO_IL 0
+#endif
+#if FO_IL
+  {
+    // the warp's m-tiles in lockstep over k (independent mma chains interleaved)
+    constexpr int MTW = (FO_MT + NW - 1) / NW;
+    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lhalf = lane >> 4;
+    const u32 sW0 = smem_u32(sW);
+    float d[MTW][4];
+#pragma unroll
+    for (int j = 0; j < MTW; ++j) d[j][0] = d[j][1] = d[j][2] = d[j][3] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      u32 a[MTW][4];
+#pragma unroll
+      for (int j = 0; j < MTW; ++j) {
+        const int row = (warp + j * NW) * 16 + lrow;
+        if (warp + j * NW < FO_MT) ldsm4(a[j], sW0 + (u32)(row * VD * 2 + (((2 * ks + lhalf) ^ (row & 7)) << 4)));
+      }
+#pragma unroll
+      for (int j = 0; j < MTW; ++j)
+        if (warp + j * NW < FO_MT) mma16816(d[j], a[j][0], a[j][1], a[j][2], a[j][3], bfr[ks][0], bfr[ks][1]);
+    }
+    STAMP(10, d[0][3]);
+    const u32 red0 = smem_u32(sRed) + (u32)(hv * 64 + r * 4 + 2 * q) * 4u;
+    const u32 bar0 = smem_u32(fo_bar);
+#pragma unroll
+    for (int j = 0; j < MTW; ++j) {
+      const int mt = warp + j * NW;
+      if (mt < FO_MT && q < 2) {
+        const u32 la = red0 + (u32)((mt / HV) * HV * 64) * 4u;
+        const u32 ra = mapa_u32(la, mt % HV), rb = mapa_u32(bar0, mt % HV);
+        st_async2(ra, d[j][0], d[j][1], rb);
+        st_async2(ra + 128u, d[j][2], d[j][3], rb);
+      }
+    }
+  }
+#else
   {
     const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lhalf = lane >> 4;
     const u32 sW0 = smem_u32(sW);
@@ -981,8 +1027,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       }
     }
   }
+#endif
+  STAMP(11, 0.f);
   if (nmine) {
     mbar_wait0(smem_u32(fo_bar));
+    STAMP(12, 0.f);
     for (int e = tid; e < nmine * 64; e += NW * 32) {
       const int s = e >> 6, j = e & 63, tok = j & 3;
       if (tok < TT) {
@@ -993,16 +1042,17 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         fo_store(p, (row0 + tok) * p.yo_stride + grp * FO_NSL + (s * HV + hv) * 16 + (j >> 2), f2bf(acc));
       }
     }
+    STAMP(13, 0.f);
   }
 #endif
 #endif  // FUSED_NORM
 #if PROF
   if (lane == 0) {
     const long long end = prof_time();
-    long long* pw = p.prof + ((long long)cta * NW + warp) * 9;
+    long long* pw = p.prof + ((long long)cta * NW + warp) * (PROF_N + 1);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) pw[i] = st_[i];
-    pw[8] = end;
+    for (int i = 0; i < PROF_N; ++i) pw[i] = st_[i];
+    pw[PROF_N] = end;
   }
 #endif
 }
