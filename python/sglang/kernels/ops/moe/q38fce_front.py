@@ -35,7 +35,7 @@ from .q38fce_tep import (A1_STAGE, A2_BYTES, B2_BYTES, B2SLOT, BAC1, BAC2, BB2, 
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "bal")  # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
+XOPTS = ("pl", "np", "ph", "pq", "bal", "wu")  # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
@@ -153,6 +153,7 @@ class FceFront(fe.FceTep):
         self.p0 = grid - self.npc if "ph" in self.opts else 0   # first pair CTA
         assert self.p0 >= 0
         self.bal = "bal" in self.opts
+        self.wu = "wu" in self.opts
         self.nvb0 = grid // J1E + 1                             # first nv whose 64-row jobs overflow the grid
         self.nvb1 = self.nvb0 + 3
         self.nbw = 2 * (self.nvb1 - self.nvb0 + 1)              # table words per CTA (8)
@@ -183,7 +184,7 @@ class FceFront(fe.FceTep):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         if cutlass.const_expr(self.ts):
             if tidx == 0:
@@ -369,7 +370,7 @@ class FceFront(fe.FceTep):
         act[m, j] = bf16(silu(bf16 g) * bf16 u)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         ag = [Float32(0.0)] * self.M
         au = [Float32(0.0)] * self.M
@@ -411,7 +412,7 @@ class FceFront(fe.FceTep):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         h0 = bidx * H // self.G
         h1 = (bidx + 1) * H // self.G
         if tidx == 0:
@@ -454,7 +455,7 @@ class FceFront(fe.FceTep):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         tl = self._misc(base)[d3._M_TMEM] + ((warp * 32) << 16)
         nc = _ldg(norm, Float32)
@@ -547,9 +548,18 @@ class FceFront(fe.FceTep):
                 self._ts(tsb, 12)
 
     @cute.jit
+    def _warp(self, tidx):
+        """Role index. wu / bal: warp-uniform (make_warp_uniform) so ptxas can prove tcgen05 operands uniform and does
+        not wrap each UTCCP / UTCMMA in an ELECT + VOTEU + R2UR waterfall (MOEC7 b07d43de: ~3 us/layer at nv >= 11)."""
+        w = tidx // 32
+        if cutlass.const_expr(self.bal or self.wu):
+            w = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        return w
+
+    @cute.jit
     def _e_warps(self, xq, xsf, lines, tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb):
         """Warps 4-7 on E4's job map (j % G)."""
-        warp = cute.arch.thread_idx()[0] // 32
+        warp = self._warp(cute.arch.thread_idx()[0])
         if warp == MMA_WARP:
             self._e_mma(base, nv, tsb)
         if warp == STG_WARP:
