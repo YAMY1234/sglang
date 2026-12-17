@@ -541,7 +541,8 @@ def _s1_k1_kernel(
 ):
     # the accept's tree check, loaded before the poll (inputs of the round, not of the sample)
     acols = tl.arange(0, WB)
-    canon = _chain_is_canonical(retrieve_index, retrieve_next_token, retrieve_next_sibling, 0, acols, W)
+    abase = tl.program_id(0).to(tl.int64) * W  # 0, typed as chain_accept's base
+    canon = _chain_is_canonical(retrieve_index, retrieve_next_token, retrieve_next_sibling, abase, acols, W)
     # _gather_keys_kernel's poll (the select kernels pushed every rank's words), the same gathered layout
     pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
     epoch = tl.load(state_ptr, volatile=True)
@@ -581,10 +582,10 @@ def _s1_k1_kernel(
     # chain_accept's LINEAR path), the walk otherwise
     in_row = acols < W
     if canon:
-        first, acc, pred, num = _chain_linear(candidates, target_ptr, 0, acols, W)
+        first, acc, pred, num = _chain_linear(candidates, target_ptr, abase, acols, W)
     else:
         first, acc, pred, num = _chain_walk(retrieve_index, retrieve_next_token, retrieve_next_sibling, candidates,
-                                            target_ptr, 0, acols, W, WB)
+                                            target_ptr, abase, acols, W, WB)
     tl.store(accept_index + acols, acc.to(tl.int32), mask=in_row)
     tl.store(predict + acols, pred.to(tl.int32), mask=in_row)
     tl.store(num_correct_drafts, num.to(tl.int32))
