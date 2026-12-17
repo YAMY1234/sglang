@@ -51,7 +51,6 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
     DecodeBootstrapEndpointsReq,
-    DecodeRoomRelayReq,
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     ProfileReq,
@@ -1133,7 +1132,8 @@ class DataParallelController:
 
     def _dispatch_released(self, req: TokenizedGenerateReqInput) -> int | None:
         """Place a request the controller held, now that its prefill completed
-        (or it failed, timed out or was aborted), and relay its room there."""
+        (or it failed, timed out or was aborted). The rank takes the room's
+        endpoint over at the prefill (REBIND), which then messages it directly."""
         # dispatching_with_trace unwrapped the stats after the arrival dispatch.
         stats = req.time_stats
         req.time_stats = wrap_as_pickle(stats)
@@ -1146,7 +1146,6 @@ class DataParallelController:
             self._abort_undispatchable(req, str(exc))
             return None
         req.time_stats = stats
-        self.landing.bound(req.bootstrap_room, target)
         if req.routed_dp_rank is not None and req.routed_dp_rank != target:
             self.landing.counts["moved"] += 1
         return target
@@ -1158,14 +1157,9 @@ class DataParallelController:
                 frames = self.recv_from_prefill.recv_multipart(flags=zmq.NOBLOCK)
             except zmq.ZMQError:
                 break
-            action = self.landing.on_message(frames)
-            if action is None:
-                continue
-            kind, what = action
-            target = what if kind == "relay" else self._dispatch_released(what)
-            if kind != "land" and target is not None:
-                # Behind the request on the rank's input: its receiver exists first.
-                sock_send(self.workers[target], DecodeRoomRelayReq(frames=frames))
+            req = self.landing.on_message(frames)
+            if req is not None:
+                self._dispatch_released(req)
         for req in self.landing.expired():
             self._dispatch_released(req)
 

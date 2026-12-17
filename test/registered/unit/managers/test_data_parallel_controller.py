@@ -53,7 +53,6 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     DecodeBootstrapEndpointsReq,
-    DecodeRoomRelayReq,
     TokenizedGenerateReqInput,
     msgpack_decode,
     msgpack_encode,
@@ -700,19 +699,23 @@ class TestDecodeRebind(CustomTestCase):
         cost = rebind.cost(SimpleNamespace(origin_input_ids=[0] * 700))
         self.assertGreater(floor + cost, own, "rank 1 would carry 1100")
 
-    def test_hand_off_carries_origin_loads_and_prefill_rank(self):
+    def test_hand_off_carries_origin_loads_prefill_rank_and_endpoint(self):
         sent = []
         rebind = DecodeRebind(dp_rank=2, req_cost_tokens=100, send=sent.append)
         rebind.bounds(SimpleNamespace(num_reqs=[1, 1, 3], context_tokens=[0, 0, 0]))
         recv_req = MagicMock()
-        rebind.hand_off(recv_req, prefill_dp_rank=5)
+        rebind.hand_off(recv_req, prefill_dp_rank=5, endpoint="10.0.0.3:7002")
         self.assertEqual(sent, [recv_req])
         self.assertEqual(recv_req.disagg_rebound_from, 2)
         self.assertEqual(recv_req.disagg_rebound_loads, [100, 100, 300])
         self.assertEqual(recv_req.disagg_prefill_dp_rank, 5)
+        # The new rank takes the room over from this endpoint at the prefill.
+        self.assertEqual(recv_req.disagg_bootstrap_by, "10.0.0.3:7002")
         recv_req.wrap_pickle_fields.assert_called_once_with()
         # A rank that does not talk to the controller only drops its copy.
-        DecodeRebind(dp_rank=1, send=None).hand_off(MagicMock(), prefill_dp_rank=0)
+        DecodeRebind(dp_rank=1, send=None).hand_off(
+            MagicMock(), prefill_dp_rank=0, endpoint="10.0.0.1:7000"
+        )
 
     def test_rebound_fields_survive_the_wire_and_default_to_none(self):
         def gen(**fields):
@@ -1008,7 +1011,7 @@ class TestDecodeBindAtLanding(CustomTestCase):
     def test_every_placed_request_carries_its_number_and_ranks_report_the_last(self):
         """Every path that sends a rank a request numbers it for that rank and stamps
         the number on it; the rank reports the last number it received. Health
-        checks, relays and aborts carry none."""
+        checks and aborts carry none."""
         now = [100.0]
         ctl = self._controller(now)
         ctl.control_message_step = 1
@@ -1022,8 +1025,8 @@ class TestDecodeBindAtLanding(CustomTestCase):
         now[0] = 130.0  # room 11 times out
         ctl.recv_from_prefill.recv_multipart.side_effect = [
             [b"7", b"2", b"0"],  # lands
-            [b"9", b"0", b"0", b"boom"],  # bootstrapped, the failure relayed behind
-            [b"7", b"4", b"0"],  # relayed to room 7's rank
+            [b"9", b"0", b"0", b"boom"],  # bootstrapped
+            [b"7", b"4", b"0"],  # dropped: room 7's rank takes it over
             zmq.Again(),
         ]
         ctl.poll_prefill_messages()
@@ -1042,11 +1045,8 @@ class TestDecodeBindAtLanding(CustomTestCase):
             [c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers
         ]
         kinds = [type(m).__name__ for msgs in received for m in msgs]
-        # 8 placed requests, 2 health checks, 2 relays and the abort on each rank.
-        self.assertEqual(
-            (len(kinds), kinds.count("DecodeRoomRelayReq"), kinds.count("AbortReq")),
-            (14, 2, 2),
-        )
+        # 8 placed requests, 2 health checks and the abort on each rank.
+        self.assertEqual((len(kinds), kinds.count("AbortReq")), (12, 2))
         self.assertEqual(sum(budget.dispatched), 8)
         stamps = [
             [
@@ -1103,12 +1103,11 @@ class TestDecodeBindAtLanding(CustomTestCase):
             binder.hold(req)
         now[0] = 104.0
 
-        self.assertEqual(binder.on_message([b"7", b"2", b"0", b""]), ("land", land))
-        self.assertEqual(
-            binder.on_message([b"9", b"0", b"0", b"boom"]), ("bootstrapped", failed)
-        )
+        self.assertIs(binder.on_message([b"7", b"2", b"0", b""]), land)
+        self.assertIs(binder.on_message([b"9", b"0", b"0", b"boom"]), failed)
         ready_with_key = [b"11", b"2", b"0", b"WINDOW_KEY", b"k"]
-        self.assertEqual(binder.on_message(ready_with_key), ("bootstrapped", keyed))
+        self.assertIs(binder.on_message(ready_with_key), keyed)
+        self.assertEqual((binder.counts["land"], binder.counts["bootstrapped"]), (1, 2))
 
         self.assertEqual(
             (land.disagg_bootstrap_by, land.disagg_bootstrap_age_s, land.disagg_landed),
@@ -1120,23 +1119,25 @@ class TestDecodeBindAtLanding(CustomTestCase):
             )
         self.assertEqual((binder.held, binder.held_rid), ({}, {}))
 
-    def test_dispatched_room_relays_to_its_rank_and_drops_a_later_ready(self):
+    def test_dispatched_room_forwards_nothing(self):
+        """Its rank takes the room over at the prefill (REBIND), which resends
+        there what the room still needs; the controller forwards nothing."""
         binder = self._binder([100.0])
         binder.learn(self._endpoints())
         binder.hold(self._gen(7))
         binder.on_message([b"7", b"2", b"0"])
-        binder.bound(7, 3)
 
-        self.assertIsNone(binder.on_message([b"7", b"2", b"1"]))
-        self.assertEqual(binder.on_message([b"7", b"4", b"0"]), ("relay", 3))
-        self.assertEqual(
-            binder.on_message([b"ABORT_ACK", b"7", b"8", b"REQUEST"]), ("relay", 3)
-        )
-        # Unknown rooms and malformed messages are dropped.
-        self.assertIsNone(binder.on_message([b"8", b"0", b"0"]))
-        self.assertIsNone(binder.on_message([b"BOOTSTRAP"]))
+        for late in (
+            [b"7", b"2", b"1"],
+            [b"7", b"4", b"0"],
+            [b"ABORT_ACK", b"7", b"8", b"REQUEST", b"EAGER_RECOMPUTE"],
+            [b"8", b"0", b"0"],
+            [b"BOOTSTRAP"],
+        ):
+            self.assertIsNone(binder.on_message(late))
         counts = binder.counts
-        self.assertEqual((counts["land"], counts["relay"], counts["dropped"]), (1, 2, 2))
+        self.assertEqual((counts["land"], counts["dropped"]), (1, 4))
+        self.assertNotIn("relay", counts)
 
     def test_expired_releases_rooms_held_past_the_waiting_timeout(self):
         now = [100.0]
@@ -1180,18 +1181,6 @@ class TestDecodeBindAtLanding(CustomTestCase):
         )
         self.assertEqual((binder.held, binder.held_rid), ({}, {}))
 
-    def test_bound_rooms_relay_for_two_waiting_timeouts(self):
-        now = [100.0]
-        binder = self._binder(now, timeout_s=30.0)
-        binder.bound(7, 3)
-        now[0] = 159.0
-        binder.bound(9, 1)
-        self.assertEqual(binder.on_message([b"7", b"4", b"0"]), ("relay", 3))
-        now[0] = 160.0
-        binder.bound(11, 0)
-        self.assertIsNone(binder.on_message([b"7", b"4", b"0"]))
-        self.assertEqual(binder.on_message([b"9", b"4", b"0"]), ("relay", 1))
-
     def test_scheduler_bootstraps_at_the_controller_whatever_the_pin(self):
         ctl = self._controller([100.0])
         socks = {}
@@ -1229,7 +1218,7 @@ class TestDecodeBindAtLanding(CustomTestCase):
         ctl.workers[1].send_pyobj.assert_not_called()
         self.assertEqual((ctl.decode_placement.reqs, ctl.landing.held), ([1, 0], {}))
 
-    def test_poll_lands_bootstraps_relays_and_expires(self):
+    def test_poll_lands_bootstraps_drops_and_expires(self):
         now = [100.0]
         ctl = self._controller(now)
         land, failed, late = self._gen(7), self._gen(9), self._gen(11)
@@ -1247,17 +1236,13 @@ class TestDecodeBindAtLanding(CustomTestCase):
         ctl.poll_prefill_messages()
 
         sent = [[c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers]
-        # Rank 0, then rank 1 (the cheaper step), then the tie again; each relay
-        # follows its request on the same rank.
-        self.assertEqual(sent[0], [land, DecodeRoomRelayReq(frames=success), late])
-        self.assertEqual(sent[1], [failed, DecodeRoomRelayReq(frames=failure)])
+        # Rank 0, then rank 1 (the cheaper step), then the tie again; the later
+        # Success for the dispatched room 7 is dropped, not forwarded.
+        self.assertEqual(sent, [[land, late], [failed]])
         self.assertEqual(
             [r.disagg_landed for r in (land, failed, late)], [True, False, False]
         )
-        self.assertEqual(
-            {room: owner[0] for room, owner in ctl.landing.owner.items()},
-            {7: 0, 9: 1, 11: 0},
-        )
+        self.assertEqual(ctl.landing.counts["dropped"], 1)
 
     def test_poll_aborts_a_held_request_no_rank_can_take(self):
         ctl = self._controller([100.0])
@@ -1277,7 +1262,7 @@ class TestDecodeBindAtLanding(CustomTestCase):
         )
         for worker in ctl.workers:
             worker.send_pyobj.assert_not_called()
-        self.assertEqual(ctl.landing.owner, {})
+        self.assertEqual(ctl.landing.held, {})
 
     def test_abort_dispatches_held_requests_before_forwarding(self):
         ctl = self._controller([100.0])

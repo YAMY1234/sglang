@@ -171,7 +171,6 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ControlAckOutput,
-    DecodeRoomRelayReq,
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
@@ -1852,6 +1851,7 @@ class Scheduler(
                 get_parallel().attn_dp_rank,
                 get_disagg().disaggregation_decode_allocation_policy,
                 get_parallel().pp_size,
+                get_parallel().attn_tp_size,
                 send=self.rebind_send,
             )
             self.disagg_rebind = self.disagg_decode_prealloc_queue.rebind is not None
@@ -2117,7 +2117,6 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
-                (DecodeRoomRelayReq, self.handle_decode_room_relay),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -7091,11 +7090,6 @@ class Scheduler(
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
-
-    def handle_decode_room_relay(self, relay: DecodeRoomRelayReq) -> None:
-        # Bind at landing: the DP controller relays prefill messages for a room
-        # it bootstrapped behind the request (dp_decode_placement).
-        self.disagg_decode_prealloc_queue.relay_prefill_message(relay.frames)
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by

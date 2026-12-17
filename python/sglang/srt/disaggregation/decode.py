@@ -55,7 +55,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    ROOM_TRACE,
+    CommonKVManager,
+    CommonKVReceiver,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -1343,8 +1347,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_room=req.bootstrap_room,
         )
         if self.rebind is not None and req.disagg_rebound_from is not None:
-            # Its prefill completed while another rank held it.
+            # Its prefill completed while another rank held it, whose endpoint
+            # the prefill registered for the room.
             kv_receiver.landed = True
+            if req.disagg_bootstrap is not None:
+                kv_receiver.bootstrapped_by = (req.disagg_bootstrap[0], 0.0)
+                req.disagg_bootstrap = None
         elif self.landing is not None and req.disagg_bootstrap is not None:
             if not is_rebootstrap:
                 # The DP controller bootstrapped the room (bind at landing).
@@ -1352,6 +1360,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_receiver.bootstrapped_by = (endpoint, age_s)
                 kv_receiver.landed = landed
             req.disagg_bootstrap = None
+        if ROOM_TRACE:
+            logger.info(
+                "[room-trace] decode rid=%s room=%s rank=%s:%s bootstrapped_by=%s landed=%s",
+                req.rid, req.bootstrap_room, self.kv_manager.local_ip,
+                self.kv_manager.rank_port, kv_receiver.bootstrapped_by, kv_receiver.landed,
+            )
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1588,14 +1602,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # source ready. Keep the existing leader election and error path.
             if decode_req.is_rebootstrap:
                 self._submit_prefill_recompute(decode_req)
-
-    def relay_prefill_message(self, frames: List[bytes]) -> None:
-        """Bind at landing: a prefill message the DP controller relayed for a room
-        it bootstrapped, fed to this rank's KV manager input as if sent here."""
-        na = NetworkAddress(self.kv_manager.local_ip, self.kv_manager.rank_port)
-        self.kv_manager._send_multipart_locked(
-            na.to_tcp(), list(frames), is_ipv6=na.is_ipv6
-        )
 
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
@@ -2243,7 +2249,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.kv_receiver = None
             record_send(req, "rebind")
             self.scheduler.request_retirer.release(req, checkpoint=False)
-            rebind.hand_off(req.rebind_source, req.disagg_prefill_dp_rank)
+            rebind.hand_off(
+                req.rebind_source,
+                req.disagg_prefill_dp_rank,
+                f"{self.kv_manager.local_ip}:{self.kv_manager.rank_port}",
+            )
             req.rebind_source = None
 
     def publish_pending_destinations(self) -> None:

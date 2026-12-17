@@ -4708,8 +4708,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _eager_begin_receive(self, record) -> None:
         receiver = record["receiver"]
         targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
-        host, port = record.get("endpoint", (self.local_ip, self.rank_port))
-        self._eager_send_control(ABORT_TAG, record["old_room"], record["new_room"], b"REVOKE", targets, host, port)
+        self._eager_send_control(ABORT_TAG, record["old_room"], record["new_room"], b"REVOKE", targets, self.local_ip, self.rank_port)
 
     def _eager_advance_receiver(self, room: int, record) -> None:
         if len(record["drained_ranks"]) < record["required_ranks"]:
@@ -4783,9 +4782,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not record.get("ready") or receiver.bootstrap_room != record["new_room"]:
             raise RuntimeError("fresh eager receiver bound without old writer proof")
         targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
-        # The old room's registered endpoint: the DP controller's under bind at landing.
-        host, port = record.get("endpoint", (self.local_ip, self.rank_port))
-        self._eager_send_control(ABORT_TAG, old_room, receiver.bootstrap_room, b"BOUND", targets, host, port)
+        self._eager_send_control(ABORT_TAG, old_room, receiver.bootstrap_room, b"BOUND", targets, self.local_ip, self.rank_port)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:

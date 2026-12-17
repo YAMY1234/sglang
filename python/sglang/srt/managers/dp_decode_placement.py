@@ -109,10 +109,12 @@ class DecodeRebind:
     def cost(self, req) -> int:
         return self.req_cost_tokens + len(req.origin_input_ids)
 
-    def hand_off(self, recv_req, prefill_dp_rank):
+    def hand_off(self, recv_req, prefill_dp_rank, endpoint):
+        """``endpoint``: this rank's KV endpoint, which the prefill registered for the room."""
         if self.send is None:
             return
         recv_req.disagg_rebound_from = self.dp_rank
+        recv_req.disagg_bootstrap_by = endpoint
         recv_req.disagg_rebound_loads = self.loads
         recv_req.disagg_prefill_dp_rank = prefill_dp_rank
         recv_req.wrap_pickle_fields()
@@ -167,16 +169,16 @@ def decode_landing_from_env(send=None):
     return DecodeLanding(send) if bind_at_landing_enabled() else None
 
 
-def decode_rebind_from_env(dp_rank, allocation_policy, pp_size, send=None):
+def decode_rebind_from_env(dp_rank, allocation_policy, pp_size, attn_tp_size, send=None):
     """The decode rank's re-bind, or None when off."""
     if not rebind_enabled():
         return None
-    if allocation_policy != "prefill_complete" or pp_size != 1 or not placement_enabled():
+    if allocation_policy != "prefill_complete" or pp_size != 1 or attn_tp_size != 1 or not placement_enabled():
         # Only prefill_complete leaves the KV without a rank until it lands; only the placement controller listens;
-        # decode PP stages would each decide without consensus.
+        # decode PP stages would each decide without consensus; one endpoint per room carries the REBIND.
         raise ValueError(f"{REBIND_ENV}=1 needs --disaggregation-decode-allocation-policy prefill_complete, decode PP1 "
-                         f"and {ENABLE_ENV}=1 (got {allocation_policy}, pp {pp_size}, "
-                         f"{ENABLE_ENV}={os.environ.get(ENABLE_ENV)})")
+                         f"and attention TP1, and {ENABLE_ENV}=1 (got {allocation_policy}, pp {pp_size}, attention TP "
+                         f"{attn_tp_size}, {ENABLE_ENV}={os.environ.get(ENABLE_ENV)})")
     return DecodeRebind(dp_rank, req_cost_tokens=int(_env_float(REQ_COST_ENV, DEFAULT_REQ_COST_TOKENS)), send=send)
 
 
@@ -381,8 +383,9 @@ def _room_of(frames) -> int:
 
 
 class LandingBinder:
-    """The controller's side of bind at landing: rooms it holds as their bootstrap endpoint and rooms it dispatched.
-    Pure bookkeeping; the controller does the I/O. Every call is O(1) amortized."""
+    """The controller's side of bind at landing: rooms it holds as their bootstrap endpoint until their prefill
+    completes. A dispatched room's rank takes the endpoint over at the prefill (REBIND), so the controller never
+    forwards a prefill message. Pure bookkeeping; the controller does the I/O. Every call is O(1) amortized."""
 
     def __init__(self, endpoint, waiting_timeout_s, status_tag=None, clock=time.time):
         # (host, port) of the controller's input for prefill messages; the BOOTSTRAP names it.
@@ -395,10 +398,11 @@ class LandingBinder:
         self.held = {}  # room -> (request, time of its BOOTSTRAP)
         self.held_rid = {}  # rid -> room
         self.order = deque()  # (time, room) in BOOTSTRAP order, for the waiting timeout
-        self.owner = {}  # room -> rank it was dispatched to, while the prefill may still message the room
-        self.owned = deque()  # (time, room) in dispatch order
-        # Totals logged once a minute: how each request was placed and what was relayed.
-        self.counts = dict.fromkeys(("land", "bootstrapped", "relay", "dropped", "expired", "arrival", "moved"), 0)
+        from sglang.srt.environ import envs
+
+        self.trace = envs.SGLANG_DISAGG_ROOM_TRACE.get()
+        # Totals logged once a minute: how each request was placed and what was dropped.
+        self.counts = dict.fromkeys(("land", "bootstrapped", "dropped", "expired", "arrival", "moved"), 0)
         self.next_report = clock() + 60.0
 
     def learn(self, msg) -> None:
@@ -443,25 +447,20 @@ class LandingBinder:
         return req
 
     def on_message(self, frames):
-        """A prefill message to the controller's endpoint: ("land", req), ("bootstrapped", req) or ("relay", rank),
-        or None to drop it (a held room's readiness from a later PP stage, an unknown room)."""
+        """A prefill message to the controller's endpoint: the held request it releases, or None to drop it (a
+        later PP stage's message for a dispatched room, sent before its rank's REBIND; the prefill sends the rank
+        what that room still needs at the REBIND)."""
         try:
             room = _room_of(frames)
         except (IndexError, ValueError):
             logger.warning("bind at landing: dropping a malformed prefill message (%d frames)", len(frames))
             return None
         ready = _is_plain_ready(frames, self.status_tag)
-        if room in self.held:
-            kind = "land" if ready else "bootstrapped"
-            self.counts[kind] += 1
-            return kind, self._release(room, ready)
-        owner = self.owner.get(room)
-        if owner is None or ready:
-            # Each PP stage reports readiness; the first one placed the room.
-            self.counts["dropped"] += 1
-            return None
-        self.counts["relay"] += 1
-        return "relay", owner[0]
+        kind = "dropped" if room not in self.held else "land" if ready else "bootstrapped"
+        self.counts[kind] += 1
+        if self.trace:
+            logger.info("[room-trace] controller room=%s ready=%s -> %s", room, ready, kind)
+        return None if kind == "dropped" else self._release(room, ready)
 
     def take(self, abort):
         """Held requests an AbortReq names, released as bootstrapped so their rank aborts them natively."""
@@ -487,15 +486,3 @@ class LandingBinder:
             logger.info("[DPC] bind at landing: %s held=%d",
                         " ".join(f"{k}={v}" for k, v in self.counts.items()), len(self.held))
         return out
-
-    def bound(self, room, rank) -> None:
-        """``room`` was dispatched to ``rank``: relay its prefill's messages there for two waiting timeouts (the
-        rank's own prefill and transfer timeouts end the room before that)."""
-        now = self.clock()
-        self.owner[room] = (rank, now)
-        self.owned.append((now, room))
-        horizon = now - 2 * self.waiting_timeout_s
-        while self.owned and self.owned[0][0] <= horizon:
-            t, old = self.owned.popleft()
-            if self.owner.get(old, (None, None))[1] == t:
-                del self.owner[old]

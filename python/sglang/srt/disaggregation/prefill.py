@@ -38,7 +38,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
+from sglang.srt.disaggregation.common.conn import (
+    ROOM_TRACE,
+    CommonKVManager,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -596,6 +600,8 @@ class PrefillBootstrapQueue:
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
         req.pending_bootstrap = True
+        if ROOM_TRACE:
+            logger.info("[room-trace] prefill rid=%s room=%s", req.rid, req.bootstrap_room)
 
     def ensure_metadata_buffer(self, req: Req) -> bool:
         if req.metadata_buffer_index >= 0:

@@ -120,6 +120,58 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.close(1, self.owner, success=True)
         self.assertEqual(self.table.register(1, self.endpoint), ([self.endpoint], True))
 
+    def test_landed_rebind_takes_the_endpoint_over_without_a_reply(self):
+        """A landed rank takes over the endpoint that heard the readiness; the
+        failure and later messages go to the rank, and no readiness is resent."""
+        rank = ("decode", 3)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.assertEqual(self.table.complete(1, self.owner), ([self.endpoint], False))
+        self.assertIsNone(self.table.rebind(1, self.endpoint, rank, landed=True))
+        self.assertEqual(self.table.rooms[1].endpoints, [rank])
+        self.assertIsNone(self.table.rebind(1, self.endpoint, rank, landed=True))
+        self.assertEqual(self.table.fail(1), ([rank], True))
+
+    def test_unlanded_rebind_gets_what_the_room_owes_it(self):
+        rank = ("decode", 3)
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                table = DeferredBootstrap(10)
+                table.open(1, self.owner)
+                table.register(1, self.endpoint)
+                table.fail(1) if failed else table.complete(1, self.owner)
+                self.assertEqual(
+                    table.rebind(1, self.endpoint, rank, landed=False), ([rank], failed)
+                )
+                self.assertEqual(table.rooms[1].endpoints, [rank])
+        table = DeferredBootstrap(10)
+        table.register(1, self.endpoint)
+        # Before the readiness, the rank waits for it like a native registration.
+        self.assertIsNone(table.rebind(1, self.endpoint, rank, landed=False))
+        table.open(1, self.owner)
+        self.assertEqual(table.complete(1, self.owner), ([rank], False))
+
+    def test_rebind_without_the_old_registration_registers_natively(self):
+        rank = ("decode", 3)
+        self.table.open(1, self.owner)
+        self.assertIsNone(self.table.rebind(1, self.endpoint, rank, landed=True))
+        self.assertEqual(self.table.rooms[1].endpoints, [rank])
+        self.assertEqual(self.table.complete(1, self.owner), ([rank], False))
+
+    def test_rebind_of_the_next_request_waits_for_release(self):
+        rank = ("decode", 3)
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.assertIsNone(self.table.register(1, self.endpoint))
+        self.assertIsNone(self.table.rebind(1, self.endpoint, rank, landed=False))
+        self.assertEqual(self.table.rooms[1].endpoints, [self.endpoint])
+        self.table.close(1, self.owner, success=True)
+        new_owner = object()
+        self.table.open(1, new_owner)
+        self.assertEqual(self.table.complete(1, new_owner), ([rank], False))
+
     def test_no_lock_escapes_any_operation(self):
         for operation in (
             lambda: self.table.open(1, self.owner),
@@ -128,6 +180,7 @@ class TestDeferredBootstrap(unittest.TestCase):
             lambda: self.table.fail(1),
             lambda: self.table.cancel(1),
             lambda: self.table.close(1, self.owner),
+            lambda: self.table.rebind(1, ("decode", 3), ("decode", 4), landed=True),
         ):
             operation()
             self.assertTrue(self.table.lock.acquire(blocking=False))
