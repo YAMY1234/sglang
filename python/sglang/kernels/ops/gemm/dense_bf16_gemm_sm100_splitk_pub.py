@@ -27,7 +27,7 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Float32, Int32, Int64
 from cutlass.cute import experimental as cute_ext
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
@@ -52,6 +52,42 @@ def _bar_epilog(*, loc=None, ip=None) -> None:
     _tar._asm(None, [], "bar.sync 15, 128;", "", loc, ip)
 
 
+#: PUB1 probe ring (SGLANG_HCK4_STAMP; set by q38_hcpf.hk_setup before the first compile; 0 = off, served code
+#: unchanged): ring[seq % HK_N][owner CTA bidx < HK_CTAS][pt] globaltimer u64; seq = int32 at HK_CTR read by every
+#: thread at CTA start, bumped by owner CTA (0, 0) after its stamps. Points: 0 epilogue start, 1 MMA done seen,
+#: 2 split-K reduce done, 3 epilogue warp 0 after its local output store, 4..7 epilogue warp 0..3 after its last
+#: peer (P2) store (bar.warp.sync first, so all its lanes have issued).
+HK_RING = 0
+HK_CTR = 0
+HK_N = 8192
+HK_CTAS = 40
+HK_PTS = 8
+
+
+@dsl_user_op
+def _pk_ld(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(_tar._asm(T.i32(), [addr.ir_value(loc=loc, ip=ip)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l",
+                           loc, ip))
+
+
+@dsl_user_op
+def _pk_bump(addr: Int64, ok: Int32, *, loc=None, ip=None) -> None:
+    _tar._asm(None, [addr.ir_value(loc=loc, ip=ip), ok.ir_value(loc=loc, ip=ip)],
+              "{\n.reg .pred q;\nsetp.ne.u32 q, $1, 0;\n@q red.relaxed.gpu.global.add.u32 [$0], 1;\n}\n", "l,r", loc, ip)
+
+
+@dsl_user_op
+def _pk_st(base: Int64, seq: Int32, cta: Int32, pt: Int32, ok: Int32, *, loc=None, ip=None) -> None:
+    """Lane 0 of the warp (after bar.warp.sync; every lane must call it) stores %globaltimer at
+    ring[seq % HK_N][cta][pt] when ok != 0."""
+    text = ("{\n.reg .pred q, r;\n.reg .u32 hs, hl;\n.reg .u64 ha, ht;\nbar.warp.sync -1;\nmov.u32 hl, %laneid;\n"
+            "setp.eq.u32 q, hl, 0;\nsetp.ne.u32 r, $4, 0;\nand.pred q, q, r;\n"
+            f"and.b32 hs, $1, {HK_N - 1};\nmad.lo.u32 hs, hs, {HK_CTAS}, $2;\nmad.lo.u32 hs, hs, {HK_PTS}, $3;\n"
+            "mul.wide.u32 ha, hs, 8;\nadd.u64 ha, ha, $0;\nmov.u64 ht, %globaltimer;\n@q st.global.u64 [ha], ht;\n}\n")
+    _tar._asm(None, [base.ir_value(loc=loc, ip=ip), seq.ir_value(loc=loc, ip=ip), cta.ir_value(loc=loc, ip=ip),
+                     pt.ir_value(loc=loc, ip=ip), ok.ir_value(loc=loc, ip=ip)], text, "l,r,r,r,r", loc, ip)
+
+
 class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
@@ -60,6 +96,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         super().__init__(**kw)
         self.fuse = bool(fuse)
         self.rank = int(rank)
+        self.hk = HK_RING  # PUB1 probe ring (0: off)
+        self.hk_ctr = HK_CTR
         if self.fuse:
             assert self.cta_m % 8 == 0 and self.cta_n * (self.cta_m // 8) <= self.epilog_threads
 
@@ -342,6 +380,15 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
         own1: cutlass.Int64,
         own2: cutlass.Int64,
     ):
+        if cutlass.const_expr(self.hk != 0):
+            # PUB1: this call's ring slot; stamps only from the owner CTAs of the first n tile, bidx < HK_CTAS
+            hk_seq = _pk_ld(Int64(self.hk_ctr))
+            hk_ok = cutlass.select_(split_rank == Int32(OWNER_RANK), Int32(1), Int32(0))
+            hk_ok = cutlass.select_(bidx < Int32(HK_CTAS), hk_ok, Int32(0))
+            hk_ok = cutlass.select_(n_idx == Int32(0), hk_ok, Int32(0))
+            hk_w = epi_tid // Int32(32)
+            hk_ok0 = cutlass.select_(hk_w == Int32(0), hk_ok, Int32(0))
+            _pk_st(Int64(self.hk), hk_seq, bidx, Int32(0), hk_ok0)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -409,6 +456,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        if cutlass.const_expr(self.hk != 0):
+            _pk_st(Int64(self.hk), hk_seq, bidx, Int32(1), hk_ok0)
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
@@ -455,6 +504,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                                 + value_idx
                             ]
                         )
+        if cutlass.const_expr(self.hk != 0):
+            _pk_st(Int64(self.hk), hk_seq, bidx, Int32(2), hk_ok0)
 
         if split_rank == OWNER_RANK:
             if cutlass.const_expr(self.has_bias):
@@ -463,6 +514,8 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             rD.store(rAcc.load().to(c_dtype))
             # Preserve TMEM coordinates; the copy predicates output tails.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+            if cutlass.const_expr(self.hk != 0):
+                _pk_st(Int64(self.hk), hk_seq, bidx, Int32(3), hk_ok0)
             # AR1 PUB1: the same bf16 values to the three peers' TP-sum slot, -0.0 as +0.0 (the not-ready
             # marker); f32(bf16) is exact and x + 0.0 changes only -0.0.
             rP = cute_ext.allocate(
@@ -475,6 +528,9 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP0, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP1, epi_tile)[None, None, 0, 0])
             cute_ext.partition_and_copy(thr_t2r, rP, cute.flat_divide(gP2, epi_tile)[None, None, 0, 0])
+            if cutlass.const_expr(self.hk != 0):
+                _pk_st(Int64(self.hk), hk_seq, bidx, Int32(4) + hk_w, hk_ok)
+                _pk_bump(Int64(self.hk_ctr), cutlass.select_(bidx == Int32(0), hk_ok0, Int32(0)))
             if cutlass.const_expr(self.fuse):
                 # AR1 F: every epilogue thread's output stores land before any thread reads its vector back.
                 _bar_epilog()
@@ -534,6 +590,7 @@ def _get_compiled_pub(
     early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
+    hk: int = 0,
 ):
     import torch
 
@@ -564,9 +621,13 @@ def _trigger_mode():
 
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
+    if os.environ.get("SGLANG_HCK4_STAMP"):  # PUB1 probe: rings before the first compile
+        from sglang.srt.layers import q38_hcpf
+
+        q38_hcpf.hk_setup(a.device)
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank), HK_RING
     )
 
 
@@ -587,7 +648,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), own is not None,
-            int(rank) if own is not None else 0,
+            int(rank) if own is not None else 0, HK_RING,
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]
