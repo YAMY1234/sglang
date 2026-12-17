@@ -37,7 +37,7 @@ from .q38fce_tep import (A1_STAGE, A2_BYTES, B2_BYTES, B2SLOT, BAC1, BAC2, BB2, 
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "bal", "wu", "alt", "pg")  # alt: bal_jobmap(alt=True) (host table only); pg: bal
+XOPTS = ("pl", "np", "ph", "pq", "bal", "wu", "alt", "pg", "lo")  # alt: bal_jobmap(alt=True) (host table only); pg: bal
                               # poll warps sleep on this CTA's first FC1 commit before polling (lever-2 probe);
                               # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -195,7 +195,9 @@ class FceFront(fe.FceTep):
         self.bal = "bal" in self.opts
         self.wu = "wu" in self.opts
         self.pg = "pg" in self.opts
-        self.nvb0 = 1                                           # table for every nv <= nvb1 (one code path)
+        # table for every nv <= nvb1 (one code path); lo (MOEC6b j4 probe): table only where E4 overflows (nv >= 11),
+        # E4's own warps-4..7 path below (j4: the table path cost +0.29 us at nv <= 10 for the same work)
+        self.nvb0 = grid // J1E + 1 if "lo" in self.opts else 1
         self.nvb1 = grid // J1E + 4                             # E4's 64-row jobs overflow the grid from nv 11
         self.nbw = 2 * (self.nvb1 - self.nvb0 + 1)              # table words per CTA (28)
         L = self.L
