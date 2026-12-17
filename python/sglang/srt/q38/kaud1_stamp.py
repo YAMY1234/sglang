@@ -127,30 +127,40 @@ _t = [0.0]
 _n = [0]
 
 
+def _write(rank: int, n: int, c, r, sites: dict) -> None:
+    import numpy as np
+
+    os.makedirs(DIR, exist_ok=True)
+    np.save(f"{DIR}/r{rank}_d{n}_ctr.npy", c)
+    np.save(f"{DIR}/r{rank}_d{n}_ring.npy", r)
+    with open(f"{DIR}/r{rank}_d{n}_sites.json", "w") as f:
+        json.dump(sites, f)
+    print(f"KAUD1_STAMP_DUMP rank={rank} n={n} sites={len(sites)} dir={DIR}", flush=True)
+
+
 def tick() -> None:
-    """Scheduler thread, before each target-verify replay: dump after an idle gap once the busiest site has wrapped twice."""
+    """Scheduler thread, before each target-verify replay: after an idle gap >= 0.25 s, once the busiest site has wrapped
+    twice, copy the used sites' rings to the host (a few ms, GPU idle) and write them from a thread."""
     t = time.perf_counter()
     gap, _t[0] = t - _t[0], t
     if gap < 0.25 or _n[0] >= DUMPS or not _bufs:
         return
-    import numpy as np
+    import threading
+
     import torch
     import torch.distributed as dist
 
     if torch.cuda.is_current_stream_capturing():
         return
-
     rank = dist.get_rank() if dist.is_initialized() else 0
     if rank not in RANKS:
         return
-    for dev, (ring, ctr) in _bufs.items():
-        c = ctr.cpu().numpy()
-        if int(c[:, 0, 0].max()) < 2 * SLOTS:
-            return
-        os.makedirs(DIR, exist_ok=True)
-        np.save(f"{DIR}/r{rank}_d{_n[0]}_ctr.npy", c)
-        np.save(f"{DIR}/r{rank}_d{_n[0]}_ring.npy", ring.cpu().numpy())
-        with open(f"{DIR}/r{rank}_d{_n[0]}_sites.json", "w") as f:
-            json.dump({k: list(v) for k, v in _sites.items()}, f)
-    print(f"KAUD1_STAMP_DUMP rank={rank} n={_n[0]} dir={DIR}", flush=True)
+    ring, ctr = _bufs[torch.cuda.current_device()]
+    k = len(_sites)
+    c = ctr[:k].cpu().numpy()
+    if k == 0 or int(c[:, 0, 0].max()) < 2 * SLOTS:
+        return
+    r = ring[:k].cpu().numpy()
+    threading.Thread(target=_write, args=(rank, _n[0], c, r, {a: list(b) for a, b in _sites.items()}),
+                     daemon=True).start()
     _n[0] += 1
