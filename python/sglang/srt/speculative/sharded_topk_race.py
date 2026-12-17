@@ -324,7 +324,44 @@ def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
         tl.store(out_ptr + row * KP + j, res)
 
 
-def tail1_top20(x, start, state, push=None):
+_fs_state = [None]  # TSEL3 FS: None = not tried, True = compiled and loaded, False = unavailable
+
+
+def fs_wanted():
+    return os.environ.get("SGLANG_TSEL3_FS", "0") == "1" or "SGLANG_TSEL3_FS" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
+
+
+def fs_prepare(device):
+    """compile FS and launch it once eagerly (module load outside any graph capture)"""
+    if _fs_state[0] is None:
+        try:
+            from sglang.srt.speculative import tsel3_fs
+
+            x = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
+            bk = torch.full((_T1_NBP,), FLOOR, dtype=torch.int64, device=device)
+            out = torch.empty((1, KP), dtype=torch.int64, device=device)
+            tsel3_fs.launch(x, 0, bk, 32, out)
+            torch.cuda.synchronize(device)
+            _fs_state[0] = True
+        except Exception as e:
+            import logging
+
+            logging.getLogger(__name__).warning("TSEL3_FS unavailable: %s", e)
+            _fs_state[0] = False
+    return _fs_state[0]
+
+
+def _fs_ready(x, push):
+    from sglang.srt.speculative import tsel3_fs
+
+    if not tsel3_fs.takes(x, 1 if push is None else push.nranks):
+        return False
+    if _fs_state[0] is None and not torch.cuda.is_current_stream_capturing():
+        fs_prepare(x.device)
+    return _fs_state[0] is True
+
+
+def tail1_top20(x, start, state, push=None, fs=None):
     """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
     the shard is wider than the state's bucket slots."""
     rows, S = x.shape
@@ -337,6 +374,13 @@ def tail1_top20(x, start, state, push=None):
         x, x.stride(0), S, start, state["t1_bk"], NBP=_T1_NBP, SPAN=_T1_SPAN, BK=_T1_BK, FLOOR=FLOOR,
         num_warps=_T1_W1,
     )
+    if (os.environ.get("SGLANG_TSEL3_FS", "0") == "1" if fs is None else fs) and _fs_ready(x, push):
+        from sglang.kernels.ops.q38_engaged import log_captured
+        from sglang.srt.speculative import tsel3_fs
+
+        tsel3_fs.launch(x, start, state["t1_bk"], nbr, out, push, None if push is None else push.peer_ptrs)
+        log_captured("TSEL3_FS", (rows, push is not None), "rows=%d S=%d push=%d", rows, S, push is not None)
+        return out
     extra = {} if push is None else dict(
         pv_ptr=push.peers, state_ptr=push.state, rank=push.rank, NRANKS=push.nranks, WORDS=push.words, PUSH=True,
         REV=push.nranks > 1 and push.rank % 2 == 0,
@@ -408,7 +452,10 @@ class KeyGather:
         torch.cuda.synchronize()
         dist.barrier(group=barrier_group if barrier_group is not None else group)
         self.peers = torch.tensor(list(self.hdl.buffer_ptrs), dtype=torch.int64, device=device)
+        self.peer_ptrs = tuple(int(p) for p in self.hdl.buffer_ptrs)  # TSEL3 FS kernel arguments
         self.state = torch.ones(1, dtype=torch.int32, device=device)
+        if fs_wanted():
+            fs_prepare(device)
 
     def __call__(self, keys):
         rows = keys.shape[0]
@@ -1008,6 +1055,10 @@ def q38_preflight():
     g = torch.Generator(device=dev).manual_seed(7)
     for rows, S, dt in ((4, 62080, torch.bfloat16), (1, 62080, torch.bfloat16), (4, 62080, torch.float32)):
         x = torch.randn(rows, S + 64, device=dev, generator=g).to(dt)[:, :S]
-        a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st)
+        a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st, fs=False)
         assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
+        if fs_wanted() and dt is torch.bfloat16:
+            assert fs_prepare(dev), "TSEL3 FS unavailable"
+            c = tail1_top20(x, 124160, st, fs=True)
+            assert torch.equal(a, c), ("TSEL3 FS top20 differs from shard_top20", rows, S)
     torch.cuda.synchronize(dev)
