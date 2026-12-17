@@ -234,6 +234,8 @@ KEYS = {
     # skips its zero pad MMAs (PADK, k_real from q38_hcpf); both bitwise
     "SGLANG_HCX1_BLD": [],
     "SGLANG_HCX1_PADK": [],
+    # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (hcpf_splitk, read per call); bitwise
+    "SGLANG_HCX1_TS": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],
