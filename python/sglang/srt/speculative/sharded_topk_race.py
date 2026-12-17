@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.standard import _bitonic_merge_hypercube
+from triton.language.standard import _log2 as _ilog2
 
 KP = 32  # key slots per row list (top-20 + floor padding)
 FLOOR = -(2**63)
@@ -280,7 +282,7 @@ def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
                       NBP: tl.constexpr, G: tl.constexpr, BK: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
                       CAP: tl.constexpr, FLOOR: tl.constexpr,
                       pv_ptr=None, state_ptr=None, rank=0, NRANKS: tl.constexpr = 1, WORDS: tl.constexpr = 0,
-                      PUSH: tl.constexpr = False):
+                      PUSH: tl.constexpr = False, REV: tl.constexpr = False):
     # Keys are unique and carry their column, so the K largest group maxima name K groups, the K largest bucket maxima
     # inside them name K buckets (T = the K-th of those, <= the row's K-th key), and every top-K key sits in one of
     # those K buckets: one re-read of K * BK columns, whatever the logits look like.
@@ -315,8 +317,9 @@ def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
         top = _first(tl.sort(tl.where(cm, kf, FLOOR), descending=True), KP * BK, KP)
     res = tl.where(j < K, top, FLOOR)
     if PUSH:
-        # SAMP1: the row's KP words straight into every rank's exchange slot (the _gather_keys_kernel protocol)
-        _s1_push(res, row * KP + j, pv_ptr, state_ptr, rank, NRANKS, WORDS, KP)
+        # SAMP1: the row's KP words straight into every rank's exchange slot (the _gather_keys_kernel protocol); REV
+        # (even ranks) lays the run out ascending, the direction tl.sort's stage log2(KP) leaves it in (_s1_merge)
+        _s1_push(res, row * KP + (KP - 1 - j if REV else j), pv_ptr, state_ptr, rank, NRANKS, WORDS, KP)
     else:
         tl.store(out_ptr + row * KP + j, res)
 
@@ -335,7 +338,8 @@ def tail1_top20(x, start, state, push=None):
         num_warps=_T1_W1,
     )
     extra = {} if push is None else dict(
-        pv_ptr=push.peers, state_ptr=push.state, rank=push.rank, NRANKS=push.nranks, WORDS=push.words, PUSH=True
+        pv_ptr=push.peers, state_ptr=push.state, rank=push.rank, NRANKS=push.nranks, WORDS=push.words, PUSH=True,
+        REV=push.nranks > 1 and push.rank % 2 == 0,
     )
     _t1_select_kernel[(rows,)](
         x, x.stride(0), S, start, state["t1_bk"], nbr, state["t1_ck"], out,
@@ -416,12 +420,26 @@ class KeyGather:
 
 
 @triton.jit
+def _s1_merge(x, BR: tl.constexpr, NK: tl.constexpr, LOG_RUN: tl.constexpr):
+    # tl.sort(x, dim=1, descending=True) for rows made of sorted runs of 2**LOG_RUN, each already in the direction
+    # sort_impl's stage LOG_RUN leaves it (ascending where bit LOG_RUN of the column is 0, descending where 1; one run
+    # per row: descending): only sort_impl's own last merge stages, on the same hypercube
+    LOG_N: tl.constexpr = _ilog2(NK)
+    N_DIMS: tl.constexpr = _ilog2(BR) + LOG_N
+    h = tl.reshape(x, [2] * N_DIMS)
+    for i in tl.static_range(LOG_RUN + 1, LOG_N + 1):
+        h = _bitonic_merge_hypercube(h, i, 2 if i < LOG_N else True)
+    return tl.reshape(h, x.shape)
+
+
+@triton.jit
 def _final_kernel(
     keys_ptr, cval_ptr, cid_ptr, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr,
     cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
     G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
     BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
     fticket_ptr, amax_ptr=None, AMAX: tl.constexpr = False, SINGLE: tl.constexpr = False,
+    MERGE: tl.constexpr = False,
 ):
     seed = tl.load(seed_ptr)
     pos = tl.arange(0, NK)
@@ -439,7 +457,10 @@ def _final_kernel(
             kk = tl.where(ok, _key(cv, cid), FLOOR)
         else:
             kk = tl.load(keys_ptr + r[:, None] * NK + pos[None, :], mask=rm[:, None], other=FLOOR)
-        ks = tl.sort(kk, dim=1, descending=True)
+        if MERGE:
+            ks = _s1_merge(kk, BR, NK, 5)
+        else:
+            ks = tl.sort(kk, dim=1, descending=True)
         v = _key_val(ks)
         tid = 4294967295 - (ks & 4294967295)
         if AMAX:
@@ -537,7 +558,7 @@ def _s1_k1_kernel(
     retrieve_next_sibling,
     NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, G: tl.constexpr, NK: tl.constexpr,
     K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, AMAX: tl.constexpr,
-    LINEAR: tl.constexpr,
+    LINEAR: tl.constexpr, MERGE: tl.constexpr = False,
 ):
     # the accept's tree check, loaded before the poll (inputs of the round, not of the sample)
     acols = tl.arange(0, WB)
@@ -576,7 +597,7 @@ def _s1_k1_kernel(
         gk_ptr, gk_ptr, gk_ptr, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr,
         gk_ptr, gk_ptr, gk_ptr, gk_ptr, gk_ptr, 0,
         G=G, NK=NK, K=K, W=W, WB=WB, BR=BR, BB=16, VALIDX=False, ACCEPT=False, FLOOR=FLOOR,
-        fticket_ptr=fticket_ptr, amax_ptr=amax_ptr, AMAX=AMAX, SINGLE=True,
+        fticket_ptr=fticket_ptr, amax_ptr=amax_ptr, AMAX=AMAX, SINGLE=True, MERGE=MERGE,
     )
     # chain_accept(verify, not finish) for the one request: the linear form on a canonical chain (the walk's result,
     # chain_accept's LINEAR path), the walk otherwise
@@ -814,7 +835,7 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
         amax if amax is not None else target, predict, accept_index, num, candidates, ri, rnt, rns,
         NRANKS=world, WORDS=pk.words, BLOCK_M=triton.next_power_of_2(rows * KP), G=world, NK=nk, K=20, W=width,
         WB=triton.next_power_of_2(width), BR=br, FLOOR=FLOOR, AMAX=amax is not None, LINEAR=_LINEAR_ACCEPT,
-        num_warps=4,
+        MERGE=nk == world * KP and KP == 32, num_warps=4,
     )
     _s1_log("K1 ENGAGED", rows=rows)
     if SAMP1_CHECK:
