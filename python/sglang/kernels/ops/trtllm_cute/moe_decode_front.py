@@ -726,6 +726,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         ll: bool = False,
         tk: bool = False,
         tkc: bool = False,
+        tkr: int = 1,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -780,6 +781,11 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.tkc = tkc
         if tkc and not tk:
             raise ValueError("tkc needs tk")
+        # MOEC11 tkr: the GEMM CTAs also write replicas 1 .. tkr - 1 of their staging words (rows r * M + m of the
+        # [32, E] buffer; the router keeps replica 0) so the FC engine's readers spread over tkr - 1 copies
+        self.tkr = tkr
+        if tkr > 1 and not (tk and not tkc and tkr * num_rows <= 32):
+            raise ValueError("tkr needs tk (not tkc) and tkr * rows <= 32")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -975,19 +981,39 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             red[warp, 16 * t + r + 8, col] = acc[t, 2]
             red[warp, 16 * t + r + 8, col + 1] = acc[t, 3]
         cute.arch.sync_threads()
-        for idx in cutlass.range(tidx, num_rows * N_TILE, 32 * k_warps):
-            out_row = idx // N_TILE
-            out_col = idx % N_TILE
-            value = Float32(0.0)
-            for w in cutlass.range_constexpr(k_warps):
-                value = value + red[w, out_row, out_col]
-            value = value * alpha
-            gC[out_row, n0 + out_col] = value.to(gC.element_type)
-            _st_b32(
-                sync_ptr
-                + (Int64(out_row) * Int64(self.num_experts) + Int64(n0 + out_col)) * Int64(4),
-                _tagged_bf16(value),
-            )
+        if const_expr(self.tkr == 1):
+            for idx in cutlass.range(tidx, num_rows * N_TILE, 32 * k_warps):
+                out_row = idx // N_TILE
+                out_col = idx % N_TILE
+                value = Float32(0.0)
+                for w in cutlass.range_constexpr(k_warps):
+                    value = value + red[w, out_row, out_col]
+                value = value * alpha
+                gC[out_row, n0 + out_col] = value.to(gC.element_type)
+                _st_b32(
+                    sync_ptr
+                    + (Int64(out_row) * Int64(self.num_experts) + Int64(n0 + out_col)) * Int64(4),
+                    _tagged_bf16(value),
+                )
+        else:
+            # MOEC11 tkr: one (replica, word) per thread, same summation order as above (bitwise equal words)
+            for idx in cutlass.range(tidx, self.tkr * num_rows * N_TILE, 32 * k_warps):
+                rep = idx // (num_rows * N_TILE)
+                jj = idx % (num_rows * N_TILE)
+                out_row = jj // N_TILE
+                out_col = jj % N_TILE
+                value = Float32(0.0)
+                for w in cutlass.range_constexpr(k_warps):
+                    value = value + red[w, out_row, out_col]
+                value = value * alpha
+                if rep == 0:
+                    gC[out_row, n0 + out_col] = value.to(gC.element_type)
+                _st_b32(
+                    sync_ptr
+                    + (Int64(rep * num_rows + out_row) * Int64(self.num_experts) + Int64(n0 + out_col))
+                    * Int64(4),
+                    _tagged_bf16(value),
+                )
         # This barrier follows the CTA's last global access.
         cute.arch.sync_threads()
         if const_expr(self.tkc):

@@ -42,6 +42,8 @@ from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, 
 # aux offset: [0] tiles | V, [1] launch tag | V, [2 + y] local expert | (k + 1) of token m << (7 + 4 m) | V (0: not
 # routed; M <= 6), [62 + q] quant CTA q done.
 LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
+_QX_BAR = 5                   # MOEC11 tq: warp 0 (quant acquired, tag, x copy) -> warps 4-7 (160 threads)
+TK_REPS = 8                   # MOEC11 tr: staging replicas (rows 4 r + m of the front's [32, 512] buffer; 0 = router)
 C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
 
 
@@ -195,7 +197,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -248,6 +250,12 @@ class FceFront(fe.FceTep):
         # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
         self.tkb = 200 if "tkb" in self.opts else 0
         self.tkc = "tkc" in self.opts
+        # MOEC11 (bitwise): tq = warp 0 acquires the quant flag, reads the tag and starts the pair x copy, so the four
+        # token warps only poll their rows (warp 5 no longer serializes quant -> row); tr = engine CTA b reads staging
+        # replica 1 + b % 7 (front tkr 8; the router keeps replica 0), the last reader clears all 8
+        self.tq = "tq" in self.opts
+        self.tr = "tr" in self.opts
+        assert not (self.tq or self.tr) or (self.tk and not self.tkc)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -357,6 +365,9 @@ class FceFront(fe.FceTep):
                             d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         cute.arch.barrier()
         if warp < EPI_WARPS:
+            if cutlass.const_expr(self.tq):
+                if warp == 0:
+                    self._tq_quant(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             if cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
             bar_sync(_TAB_BAR, THREADS)
@@ -404,6 +415,8 @@ class FceFront(fe.FceTep):
                     self._tsv(tsb, TS_SLOTS + 5, p1)
                     self._tsv(tsb, TS_SLOTS + 7, tt[5])
                     self._tsv(tsb, TS_SLOTS + 8, tt[6])
+                    self._tsv(tsb, TS_SLOTS + 4, tt[7])   # MOEC11: quant poll exit, before the fence
+                    self._tsv(tsb, TS_SLOTS + 11, tt[2])  # MOEC11: warp 5's (token 1) row seen
         if warp == MMA_WARP:
             _fence_after()
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + d3._M_TMEM), TMEM_COLS)
@@ -515,27 +528,34 @@ class FceFront(fe.FceTep):
         tkm = base + L.tkm
         tkt = _smem(base + L.tkt, 8)   # stamped builds only (a tensor, not a call, as the store target)
         tg = Int32(0)
-        if warp == STG_WARP:
-            ql = cutlass.min(lane, Int32(self.nq - 1))
-            _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
-            _fence_acq_rel()
-            if cutlass.const_expr(self.ts):
+        if cutlass.const_expr(not self.tq):
+            if warp == STG_WARP:
+                ql = cutlass.min(lane, Int32(self.nq - 1))
+                _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
+                if cutlass.const_expr(self.ts):
+                    if lane == 0:
+                        tkt[7] = _gtimer()
+                _fence_acq_rel()
+                if cutlass.const_expr(self.ts):
+                    if lane == 0:
+                        tkt[0] = _gtimer()
+                tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")   # consumed after the top-k
                 if lane == 0:
-                    tkt[0] = _gtimer()
-            tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")   # consumed after the top-k
-            if lane == 0:
-                if cutlass.const_expr(not self.np):
-                    if bidx >= self.p0 and bidx < self.p0 + self.npc:
-                        _fence_proxy_async_global()
-                        cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
-                        for m in cutlass.range_constexpr(self.M):
-                            d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+                    if cutlass.const_expr(not self.np):
+                        if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                            _fence_proxy_async_global()
+                            cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                            for m in cutlass.range_constexpr(self.M):
+                                d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         tok = warp - 4
         if cutlass.const_expr(self.tkc):
             if warp == MMA_WARP:
                 _tk_poll_ge(aux + Int64(LL_TILE) * 4, 64, 64)
             cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
-        wd = _tk_poll16(stage + Int64(tok * 512 + lane * 16) * 4, self.tkb)
+        row = tok
+        if cutlass.const_expr(self.tr):
+            row = (Int32(1) + bidx % Int32(TK_REPS - 1)) * Int32(4) + tok
+        wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
         if cutlass.const_expr(self.ts):
             if lane == 0:
                 tkt[1 + tok] = _gtimer()
@@ -587,9 +607,43 @@ class FceFront(fe.FceTep):
                 y = y + pc[j]
             if lane == 31:
                 misc[d3._M_NV] = incl
+            if cutlass.const_expr(not self.tq):
+                if lane == 0:
+                    misc[d3._M_TAG] = tg + 1
+        if cutlass.const_expr(self.tq):
+            bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
+        else:
+            cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+
+    @cute.jit
+    def _tq_quant(self, p2t, ctrl, x, xrow, base, xbar, xbar_a):
+        """MOEC11 tq, warp 0: acquire the quant flag(s) (x and the previous launch's ctrl tag are visible after it), read
+        the tag into misc, start the pair CTAs' x copy, then release warps 4-7 (_QX_BAR)."""
+        L = self.L
+        bidx, _, _ = cute.arch.block_idx()
+        lane = cute.arch.lane_idx()
+        aux = p2t + Int64(self.aux_off)
+        misc = self._misc(base)
+        tkt = _smem(base + L.tkt, 8)
+        ql = cutlass.min(lane, Int32(self.nq - 1))
+        _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
+        if cutlass.const_expr(self.ts):
             if lane == 0:
-                misc[d3._M_TAG] = tg + 1
-        cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+                tkt[7] = _gtimer()
+        _fence_acq_rel()
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[0] = _gtimer()
+        tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")
+        if lane == 0:
+            misc[d3._M_TAG] = tg + 1
+            if cutlass.const_expr(not self.np):
+                if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                    _fence_proxy_async_global()
+                    cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                    for m in cutlass.range_constexpr(self.M):
+                        d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        bar_arrive(_QX_BAR, 160)
 
     @cute.jit
     def _tk_tail(self, p2t, stage, ctrl, base):
@@ -609,7 +663,8 @@ class FceFront(fe.FceTep):
         if old == Int32(self.G - 1):
             isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
             z = Int32(0)
-            for i in cutlass.range_constexpr(self.M * 512 // 128):
+            nrow = (TK_REPS if self.tr else 1) * self.M
+            for i in cutlass.range_constexpr(nrow * 512 // 128):
                 _st_v4(stage + Int64(i * 128 + lane * 4) * 4, z, z, z, z)
             if lane == 0:
                 cute.arch.store(gptr(ctrl + C_LL * 4), Int32(0), sem="relaxed", scope="gpu")
