@@ -161,6 +161,8 @@ KEYS = {
     "SGLANG_GDN3_OUT_TACTIC": [],  # GDN3: GDN out_proj split-K tactic (unquant dispatch, per call)
     # PDLR1: pub split-K GEMM releases its PDL dependents after its own griddepcontrol.wait (per call, compile key)
     "SGLANG_PDLR1_TAW": [],
+    # QKN1: qwen3_5.forward_prepare_cuda_fused and the QSA backend's split-K calls read it per call
+    "SGLANG_QKN1_EPI": [],
     "SGLANG_Q38_MK_GDN_EARLY_HIST": [],
     "SGLANG_Q38_MK_GDN_NO_O": [],
     # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,

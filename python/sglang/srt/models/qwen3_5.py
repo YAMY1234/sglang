@@ -1783,6 +1783,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
     def forward_prepare_cuda_fused(self, positions, hidden_states, kv_fold=None, qkv=None):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave.
         ``qkv``: a precomputed (possibly row-strided) qkv_proj output to use instead."""
+        if qkv is None and kv_fold is not None and os.environ.get("SGLANG_QKN1_EPI", "0") == "1":
+            # QKN1 (read per call, q38_ab key): the norm / RoPE / gate / K-V store in the qkv GEMM's epilogue
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_qkn import prepare_qkn
+
+            out = prepare_qkn(self, positions, hidden_states, kv_fold)
+            if out is not None:
+                return out
         if qkv is None:
             qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
