@@ -15,6 +15,12 @@ of a step: the warp split-K loads take an L2 range policy, evict_last on the fir
 math (Q1). SGLANG_Q38_LMHEAD_L2PIN_SETASIDE_MB (default: the pin size; 0 = leave the limit alone; arm = follow the
 q38_ab arm's pin) sets the context's persisting-L2 set-aside at load. SGLANG_Q38_LMHEAD_L2PIN_T0=1 issues tile 0
 hinted too (after the CTA barrier).
+
+SGLANG_Q38_LMHEAD_XPF_MB=S (LMH9, default 0 = off; q38_ab key) is the lm_head JIT L2 prefetch: Qwen4ExpModel calls
+prefetch(rows) right after its last layer (the last finred has been issued), which forks the per-LD green streams off
+the current stream and issues per-line prefetch.global.L2 over the first S * n_half / vocab MB of each placed half
+(kernels/ops/gemm/q38_l2_prefetch.py) while the terminal mix runs; the next matmul joins them first. Hints only, the
+head reads the same bytes in the same order (Q1). SGLANG_Q38_LMHEAD_XPF_CTAS (default 128) CTAs per half.
 """
 
 from __future__ import annotations
@@ -41,6 +47,9 @@ _split: dict[int, int] = {}  # data_ptr of a placed weight -> N0
 _keep: list = []
 _logged: set = set()
 _sa = [0]  # last set-aside request (bytes)
+XPF_MB = float(os.environ.get("SGLANG_Q38_LMHEAD_XPF_MB") or 0)  # q38_ab key: read per call (capture)
+_XPF_CTAS = int(os.environ.get("SGLANG_Q38_LMHEAD_XPF_CTAS", "128"))
+_xpf = {"pending": False, "w": None, "fn": None}  # w = (data_ptr, n0, vocab, hidden) of the placed weight
 
 
 def place_model(model) -> bool:
@@ -68,6 +77,9 @@ def place_model(model) -> bool:
     torch.cuda.empty_cache()
     K.streams()
     logger.info("Q38_LMHEAD_WSK die-local: %d x %d, rows [0, %d) on LD 0, %d on LD 1", v, h, n0, v - n0)
+    _xpf["w"] = (w.data_ptr(), n0, v, h)
+    if "SGLANG_Q38_LMHEAD_XPF_MB" in os.environ:
+        _xpf_fn()  # compile at load, never inside a capture
     setaside = PIN_MB if _SETASIDE_MB in ("", "arm") else float(_SETASIDE_MB)
     if setaside > 0:
         set_persisting_l2(int(setaside * 1e6))
@@ -150,14 +162,69 @@ def _run(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, vocab: Optional[in
       _cuda.CUstream(torch.cuda.current_stream().cuda_stream))
 
 
+def _xpf_fn():
+    if _xpf["fn"] is None:
+        import cuda.bindings.driver as _cuda
+
+        from sglang.kernels.ops.gemm import q38_l2_prefetch as P
+
+        _xpf["fn"] = P.compile_prefetch(_XPF_CTAS, _cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    return _xpf["fn"]
+
+
+def _xpf_lines(rows: int, v: int, h: int) -> int:
+    return min(rows * h * 2, int(XPF_MB * 1e6 * rows / v)) // 32
+
+
+def prefetch(rows: int) -> None:
+    """LMH9: fork the per-LD green streams here and prefetch each placed half's first lines into L2 (decode rows only);
+    matmul joins the streams before its own fork."""
+    if XPF_MB <= 0 or _xpf["w"] is None or rows <= 0 or rows > MAX_ROWS:
+        return
+    import cuda.bindings.driver as _cuda
+    from cutlass import Int32, Int64
+
+    from sglang.srt.layers.moe.moe_runner import k39_die_local as K
+
+    base, n0, v, h = _xpf["w"]
+    halves = [(base, _xpf_lines(n0, v, h)), (base + n0 * h * 2, _xpf_lines(v - n0, v, h))]
+    cap = torch.cuda.is_current_stream_capturing()
+    ckey = ("xpf", rows, XPF_MB, cap)
+    if ckey not in _logged:
+        _logged.add(ckey)
+        logger.info("Q38_LMHEAD_XPF_ENGAGED rows=%d mb=%g captured=%d lines=%s ctas=%d", rows, XPF_MB, int(cap),
+                    [n for _, n in halves], _XPF_CTAS)
+    fn = _xpf_fn()
+    cur = torch.cuda.current_stream()
+    for s, (b, n) in zip(K.streams(), halves):
+        s.wait_stream(cur)
+        with torch.cuda.stream(s):
+            fn(Int64(b), Int32(n), _cuda.CUstream(s.cuda_stream))
+    _xpf["pending"] = True
+
+
+def _xpf_join() -> None:
+    if _xpf["pending"]:
+        from sglang.srt.layers.moe.moe_runner import k39_die_local as K
+
+        cur = torch.cuda.current_stream()
+        for s in K.streams():
+            cur.wait_stream(s)
+        _xpf["pending"] = False
+
+
 def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
     m = hidden_states.shape[0]
     n0 = _split.get(weight.data_ptr())
+    if n0 is None:
+        _xpf_join()  # the placed path below orders each half after its prefetch on the same stream and joins at the end
     if hidden_states.dim() != 2 or m == 0 or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        _xpf_join()
         return None
     small = m <= MAX_ROWS
     if n0 is None and not small:
         return None
+    _xpf["pending"] = False
     x = hidden_states.to(weight.dtype).contiguous()
     v = weight.shape[0]
     out = torch.empty(m, v, dtype=weight.dtype, device=weight.device)

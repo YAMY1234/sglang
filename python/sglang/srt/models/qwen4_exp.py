@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers import q38_lmhead_wsk as _q38_lmh
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
@@ -3656,6 +3657,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
             normalized_input = norms.output
             gate_partials = norms.output_partials
+
+        if _q38_lmh.XPF_MB > 0 and self.pp_group.is_last_rank:
+            # LMH9: the lm_head's first lines go to L2 beside the PLE commit and the terminal mix (joined by the head)
+            _q38_lmh.prefetch(hidden_states.shape[0])
 
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)

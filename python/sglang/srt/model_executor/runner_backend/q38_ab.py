@@ -190,6 +190,8 @@ KEYS = {
     # LMH1 lm_head L2 pin (q38_lmhead_wsk.matmul reads PIN_MB per call; the compile cache is keyed by the pin bytes).
     # _set resets persisting lines per switch; SGLANG_Q38_LMHEAD_L2PIN_SETASIDE_MB=arm: the set-aside follows the arm.
     _LMH: [(_LMHM, "PIN_MB", lambda v: float(v or 0))],
+    # LMH9 lm_head JIT per-line L2 prefetch (Qwen4ExpModel.forward calls q38_lmhead_wsk.prefetch when XPF_MB > 0; capture)
+    "SGLANG_Q38_LMHEAD_XPF_MB": [(_LMHM, "XPF_MB", lambda v: float(v or 0))],
     # HCK2: hcpf_kern P' fold gate before the cluster poll (finalize) / branch-free after it (TP sum); bitwise
     "SGLANG_Q38_HC_GE": [],
     # AR1 D6: Qwen4 MTP draft FP8 block-scale experts on the fused finalize all-reduce (read per call)
