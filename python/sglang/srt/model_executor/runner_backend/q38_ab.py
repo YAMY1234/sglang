@@ -97,6 +97,9 @@ KEYS = {
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
     "SGLANG_QSA4_FS": [(_QI, "_QSA4_FS", _b())],  # QSA4: fold + rows4 score in one launch (TEP verify)
     "SGLANG_QSA11_FG": [(_QI, "_QSA11_FG", _b())],  # QSA11: FS on a fixed grid (fold_score_fg.py)
+    # QSA14 TKS: 1 = SBI writes the verify split-K's token table, 2 = and prefetches the selected K/V rows to L2.
+    "SGLANG_QSA14_TKS": [("sglang.srt.layers.attention.qsa.cluster_topk", "_QSA14_TKS",
+                          lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_QSA11_FG_CTAS": [(_QI, "_QSA11_FG_CTAS", lambda v: int(("48" if v is None else v) or 48))],
     "SGLANG_QSA11_FG_PV": [(_QI, "_QSA11_FG_PV", lambda v: int(("3" if v is None else v) or 3))],
     # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form

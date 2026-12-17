@@ -107,6 +107,14 @@ _QSA5_DDXF = os.environ.get("SGLANG_QSA5_DDXF", "0") == "1"
 # QSA5 MAPPF (default off, q38_ab key): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
 # before its PDL wait (verify, DEX, DDX).
 _QSA5_MAPPF = os.environ.get("SGLANG_QSA5_MAPPF", "0") == "1"
+_Q38_TKS_FALLBACK_LOGGED: set = set()
+
+
+def _q38_tks_fallback_once(reason):
+    """QSA14 TKS armed but the verify split-K resolved its own tokens (served path, still exact)."""
+    if reason not in _Q38_TKS_FALLBACK_LOGGED:
+        _Q38_TKS_FALLBACK_LOGGED.add(reason)
+        logger.info("QSA14_TKS_FALLBACK reason=%s", reason)
 # QSA5 DEXF (default off, q38_ab key; needs DEX): the same for the draft extend: its rope launch stores the new K/V and
 # DEX's split-K reads q after its PDL wait (drops the extend's write launch).
 _QSA5_DEXF = os.environ.get("SGLANG_QSA5_DEXF", "0") == "1"
@@ -2043,6 +2051,69 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         return True
 
+    def q38_tks_arm(self, layer_id, forward_batch, ib):
+        """QSA14 TKS: before a verify layer's indexer, hand the SBI top-k (cluster_topk.TKS_CTX) the operands the
+        block split-K resolves its tokens from, so the top-k writes the split-K's token table. None: off / not verify."""
+        from sglang.srt.layers.attention.qsa import cluster_topk, pool_decode_e4m3
+
+        mode = cluster_topk._QSA14_TKS
+        if not mode or not forward_batch.forward_mode.is_target_verify() or not self._fused_kv_pool_eligible:
+            return None
+        loc = forward_batch.out_cache_loc
+        metadata = self._resolve_metadata(forward_batch)
+        indexer = metadata.indexer_metadata
+        if (not isinstance(loc, torch.Tensor) or loc.ndim != 1 or indexer is None
+                or indexer.decode_logical_positions is None or metadata.sequence_lengths.numel() != loc.numel()):
+            return None
+        router = self.token_to_kv_pool.layer_router.read(layer_id)
+        kc, vc = router.key(), router.value()
+        if kc.ndim != 3 or kc.dtype != torch.float8_e4m3fn or not kc.is_contiguous() or vc.shape != kc.shape:
+            return None
+        reqs = metadata.row_req_pool_indices
+        if reqs is None:
+            reqs = forward_batch.req_pool_indices
+        rows = loc.numel()
+        ctx = dict(layer=layer_id, rows=rows, ib=ib, ratio=self.compress_ratio, pf=mode == 2,
+                   n_ent=pool_decode_e4m3.ent_width(rows, kc.shape[1], ib, self.compress_ratio),
+                   req_to_token=self.req_to_token_pool.req_to_token, row_requests=reqs,
+                   seq=metadata.sequence_lengths, qpos=indexer.decode_logical_positions, loc=loc, kc=kc, vc=vc,
+                   ent=None, topk=None)
+        cluster_topk.TKS_CTX = ctx
+        return ctx
+
+    def q38_tks_done(self, layer_id, ctx):
+        from sglang.srt.layers.attention.qsa import cluster_topk
+
+        cluster_topk.TKS_CTX = None
+        if ctx["ent"] is not None:
+            self.__dict__.setdefault("_q38_tks", {})[layer_id] = ctx
+        else:
+            _q38_tks_fallback_once("no_sbi_ent")
+
+    def _q38_tks_take(self, tks, indices, row_requests, metadata, indexer, loc, kc, vc, rows):
+        """The TKS token table, only if it was resolved from exactly the operands this split-K reads."""
+        def same(a, b):
+            return (a.data_ptr() == b.data_ptr() and a.shape == b.shape and a.stride() == b.stride()
+                    and a.dtype == b.dtype)
+
+        reason = None
+        if tks["rows"] != rows or not same(indices, tks["topk"]):
+            reason = "indices"
+        elif not all(same(a, tks[n]) for a, n in (
+                (self.req_to_token_pool.req_to_token, "req_to_token"), (row_requests, "row_requests"),
+                (metadata.sequence_lengths, "seq"), (indexer.decode_logical_positions, "qpos"), (loc, "loc"),
+                (kc, "kc"), (vc, "vc"))):
+            reason = "operands"
+        if reason is not None:
+            _q38_tks_fallback_once(reason)
+            return None
+        from sglang.kernels.ops.q38_engaged import log_captured
+
+        log_captured("QSA14_TKS", (rows, tks["pf"], tks["layer"]), "pf=%d rows=%d layer=%d n_ent=%d", int(tks["pf"]),
+                     rows, tks["layer"], tks["n_ent"])
+        tks["ent"].record_stream(torch.cuda.current_stream())
+        return tks["ent"]
+
     def _pool_e4m3_verify(
         self, q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
         output_gate, kv_prestored, tok_in=False, q_post=False, qkf=None,
@@ -2052,6 +2123,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         row_requests = metadata.row_req_pool_indices
         if row_requests is None:
             row_requests = forward_batch.req_pool_indices
+        tks = self.__dict__.get("_q38_tks")
+        tks = tks.pop(layer.layer_id, None) if tks else None
         merge_gate = None
         if (
             output_gate is not None
@@ -2078,6 +2151,12 @@ class QwenSparseAttnBackend(AttentionBackend):
 
             indices = draft_extend_union.block_indices_of(indices, ratio=self.compress_ratio, block_topk=ib)
             tok_in = False
+        ent = None
+        if tks is not None:
+            if tok_in or not pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib):
+                _q38_tks_fallback_once("path")
+            else:
+                ent = self._q38_tks_take(tks, indices, row_requests, metadata, indexer, loc, kc, vc, rows)
         if qkf is not None:
             from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
 
@@ -2087,7 +2166,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
                     indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                     indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
-                    ratio=self.compress_ratio, token_indices=tok_in, map_pf=_QSA5_MAPPF,
+                    ratio=self.compress_ratio, token_indices=tok_in, map_pf=_QSA5_MAPPF, ent=ent,
                 )
                 _log_qsa_mtp_batched_once("QSA12 QKF fold %s tok_in=%s" % (forward_batch.forward_mode, tok_in), rows)
                 return output, True
@@ -2105,6 +2184,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                 indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
                 ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in, q_post=q_post, map_pf=_QSA5_MAPPF,
+                ent=ent,
             )
         else:
             from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode

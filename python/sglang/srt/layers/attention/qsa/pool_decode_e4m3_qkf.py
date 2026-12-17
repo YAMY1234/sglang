@@ -361,6 +361,26 @@ class _SplitKFoldKernel(_SplitKKernel):
                 sTok[cl] = ent
 
     @cute.jit
+    def _resolve_ent_f(self, mEnt, sTok, tidx, row, t0, locs, hook):
+        """ent_in (QSA14 TKS): the split's entries as the SBI top-k resolved them (slot, -2, -1), then the same marks
+        (an entry >= 0 is a resolved slot); hook() runs between the loads and the marks."""
+        tps: cutlass.Constexpr = self.tps
+        nti: cutlass.Constexpr = -(-(tps * CAP) // THREADS)
+        ev = cute.make_rmem_tensor(cute.make_layout((nti,), stride=(1,)), cutlass.Int32)
+        for ti in cutlass.range_constexpr(nti):
+            cl = tidx + ti * THREADS
+            ev[ti] = cutlass.Int32(-1)
+            if cl < tps * CAP:
+                ev[ti] = cutlass.Int32(mEnt[row, t0 * CAP + cl])
+        hook()
+        for ti in cutlass.range_constexpr(nti):
+            cl = tidx + ti * THREADS
+            e = ev[ti]
+            e = self._mark(e, e >= 0, e, locs)
+            if cl < tps * CAP:
+                sTok[cl] = e
+
+    @cute.jit
     def _resolve_lookup_f(self, mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
                           lane, row, t0, locs, hook):
         """_resolve_lookup with the new-token marks; hook() runs once the row's first-level loads are issued."""
@@ -606,6 +626,8 @@ class _SplitKFoldKernel(_SplitKKernel):
         if const_expr(self.tail > 0):
             self._resolve_lookup_f(mMap, mIdx, mReq, mLen, mLoc, mLreq, mCap, mLqpos, sTok, sStat, tidx, warp_i,
                                    lane, row, t0, locs, load_cs)
+        elif const_expr(self.ent_in):
+            self._resolve_ent_f(mIdx, sTok, tidx, row, t0, locs, load_cs)
         else:
             self._resolve_blocks_f(mMap, mIdx, mReq, mLen, mQpos, mLoc, sTok, tidx, row, t0, locs, load_cs)
         cute.arch.sync_threads()
@@ -923,11 +945,12 @@ def _compile_args(qf, rows):
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk_f(rows, heads, group, width, n_splits, tps, scale, ib, ratio, map_shape, num_slots, k_strides,
-                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs, diag=0):
+                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs, diag=0, ent_in=False):
     kern = _SplitKFoldKernel(rows=rows, heads=heads, eps=eps, mrope=mrope, diag=diag, group=group, width=width,
                              splits=n_splits, tps=tps, scale=scale, ib=ib, ratio=ratio, map_width=map_shape[1],
                              num_slots=num_slots, k_strides=k_strides, v_strides=v_strides, pdl=pdl,
-                             tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=True, map_pf=map_pf)
+                             tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=True, map_pf=map_pf,
+                             ent_in=ent_in)
     dev = "cuda"
     qg_shape, qg_stride, k_shape, k_stride, v_shape, v_stride, cs_shape, cs_stride, p_shape, p_stride, p_dtype = cargs
     big = max(qg_stride[0] * qg_shape[0], k_stride[0] * k_shape[0], v_stride[0] * v_shape[0]) + 8192
@@ -946,7 +969,10 @@ def _compiled_splitk_f(rows, heads, group, width, n_splits, tps, scale, ib, rati
     part = torch.empty(64, dtype=torch.float32, device=dev)
     lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
-    if lookup is None:
+    if ent_in:
+        idx = torch.empty(rows, n_splits * tps * CAP, dtype=torch.int32, device=dev)
+        req = lreq = cap = lq = i32
+    elif lookup is None:
         idx = torch.empty(rows, ib * ratio + ratio - 1 if tok_in else ib, dtype=torch.int32, device=dev)
         req = lreq = cap = lq = i32
     else:
@@ -1050,8 +1076,10 @@ def _fold_inputs(qf: QkfArgs):
 
 
 def sparse_decode_e4m3_qkf(qf: QkfArgs, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
-                           query_positions, loc, scale, ratio=4, pdl=True, token_indices=False, map_pf=False):
-    """pde.sparse_decode_e4m3 (gated, q_post) with the qk-norm launch folded in: returns [rows, QH * 256]."""
+                           query_positions, loc, scale, ratio=4, pdl=True, token_indices=False, map_pf=False,
+                           ent=None):
+    """pde.sparse_decode_e4m3 (gated, q_post) with the qk-norm launch folded in: returns [rows, QH * 256].
+    ent: the QSA14 TKS token table (see pde.sparse_decode_e4m3), read in place of the block resolve."""
     qf.used = True
     rows, ib = block_indices.shape
     tok_in = bool(token_indices)
@@ -1068,11 +1096,13 @@ def sparse_decode_e4m3_qkf(qf: QkfArgs, k_cache, v_cache, req_to_token, row_requ
     fn = _compiled_splitk_f(rows, heads, heads // kv_heads, width, n_splits, tps, float(scale), ib, ratio,
                             tuple(req_to_token.shape), k_cache.shape[0], tuple(k_cache.stride()[:2]),
                             tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in, bool(map_pf), float(qf.eps), mrope,
-                            _compile_args(qf, rows), _diag())
+                            _compile_args(qf, rows), _diag(), ent is not None)
+    if ent is not None:
+        assert not tok_in and ent.shape == (rows, n_splits * tps * CAP) and ent.is_contiguous(), ent.shape
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(qf.q_gate, 4), _dl(qf.k, 4), _dl(qf.v, 4), _dl(qf.q_weight, 4), _dl(qf.k_weight, 4),
        _dl(qf.cos_sin_cache, 4), _dl(pos, 8), _dl(ax), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8),
-       _dl(req_to_token), _dl(block_indices), _dl(row_requests), _dl(sequence_lens), _dl(query_positions),
+       _dl(req_to_token), _dl(block_indices if ent is None else ent), _dl(row_requests), _dl(sequence_lens), _dl(query_positions),
        _dl(loc, 8), _dl(row_requests), _dl(sequence_lens), _dl(query_positions),
        _ptr(part, cutlass.Float32), _dl(lse), stream)
     mfn = _compiled_merge_f(rows, heads, HEAD_DIM, n_splits, tuple(qf.q_gate.shape), tuple(qf.q_gate.stride()),
