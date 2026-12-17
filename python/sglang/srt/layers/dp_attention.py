@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import sys
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -538,9 +539,20 @@ def is_sm107_tp1() -> bool:
     return is_sm107() and p.tp_size == 1 and p.attn_dp_size == 1 and p.attn_cp_size == 1 and p.moe_ep_size == 1
 
 
+_TP1_SEEN: set = set()
+
+
 def sm107_tep_or_tp1(flag: str) -> bool:
-    """is_sm107_tep(), or Rubin TP1 with the MIDX3 module flag ``flag`` (TP1_*) on."""
-    return is_sm107_tep() or (globals()[flag] and is_sm107_tp1())
+    """is_sm107_tep(), or Rubin TP1 with the MIDX3 module flag ``flag`` (TP1_*) on (logged once per flag and site)."""
+    if is_sm107_tep():
+        return True
+    if not (globals()[flag] and is_sm107_tp1()):
+        return False
+    code = sys._getframe(1).f_code
+    if (flag, code) not in _TP1_SEEN:
+        _TP1_SEEN.add((flag, code))
+        logging.getLogger(__name__).info("MIDX3_TP1 engaged: %s at %s (%s)", flag, code.co_name, code.co_filename.rsplit("/", 1)[-1])
+    return True
 
 
 def get_dp_tp_group() -> GroupCoordinator:
