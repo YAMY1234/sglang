@@ -237,6 +237,10 @@ class DecodeLocalPrefillBudget:
     so every rank holds the same observations and picks the same chunk: the
     largest whose every-rank-full step fits the smallest room
     (`per_rank_tokens`), at most twice the largest step measured.
+
+    Local steps never share a DP step with a decode: `turn` is set, the same on
+    every rank, only when the last gather showed local work on some rank and a
+    decode batch on none. A decode batch that arrives during a turn waits it out.
     """
 
     def __init__(self, room_bytes: int, dp_size: int, page_size: int):
@@ -251,6 +255,9 @@ class DecodeLocalPrefillBudget:
         self._largest = 0
         self._row = (0, room_bytes >> 10)
         self._armed: Optional[Tuple[int, List[int]]] = None
+        # Whether this rank has a decode batch / local work, for the next gather.
+        self._work = (0, 0)
+        self.turn = False
         if self.per_rank_tokens() < page_size:
             raise RuntimeError(
                 f"SGLANG_DISAGG_DECODE_LOCAL_PREFILL: the activation room "
@@ -298,9 +305,13 @@ class DecodeLocalPrefillBudget:
             )
         return min(cap, tokens)
 
-    def local_row(self) -> Tuple[int, int]:
-        """(transient peak KiB of the step armed last, free room KiB) this rank
-        gathers; measured only right after a step this budget armed."""
+    def note_work(self, has_decode: bool, has_local: bool) -> None:
+        self._work = (int(has_decode), int(has_local))
+
+    def local_row(self) -> Tuple[int, int, int, int]:
+        """(transient peak KiB of the step armed last, free room KiB, has a
+        decode batch, has local work) this rank gathers; the memory is measured
+        only right after a step this budget armed."""
         if self._armed is not None:
             free, _ = torch.cuda.mem_get_info()
             allocated = torch.cuda.memory_allocated()
@@ -308,20 +319,22 @@ class DecodeLocalPrefillBudget:
                 (torch.cuda.max_memory_allocated() - self._armed[0]) >> 10,
                 (free + torch.cuda.memory_reserved() - allocated) >> 10,
             )
-        return self._row
+        return self._row + self._work
 
-    def on_gather(self, is_extend_in_batch: bool, global_num_tokens, rows) -> None:
-        """After an MLP-sync gather: take every rank's row of the armed step, and
-        arm the step about to run if it has an extend in the DP batch. ``rows``
-        returns [(peak KiB, room KiB)] per DP rank."""
+    def on_gather(
+        self, is_extend_in_batch: bool, global_num_tokens, rows: torch.Tensor
+    ) -> None:
+        """After an MLP-sync gather: take every rank's row of the armed step, arm
+        the step about to run if it has an extend in the DP batch, and set the
+        next iteration's `turn`. ``rows``: every DP rank's `local_row`."""
         if self._armed is not None:
             gathered = self._armed[1]
             self._armed = None
-            rows = rows()
+            memory = rows[:, :2].tolist()
             before = self.per_rank_tokens()
-            self.room = min((room for _, room in rows if room > 0), default=0) << 10
+            self.room = min((room for _, room in memory if room > 0), default=0) << 10
             total = sum(gathered)
-            for own, (peak, _) in zip(gathered, rows):
+            for own, (peak, _) in zip(gathered, memory):
                 if peak > 0:
                     self._observe(own, total, peak << 10)
             if self.per_rank_tokens() != before:
@@ -330,14 +343,19 @@ class DecodeLocalPrefillBudget:
                     "%.2f GiB, (f GiB, a, b GiB per 1k tokens) %s -> %d tokens per "
                     "DP rank.",
                     gathered,
-                    [peak for peak, _ in rows],
+                    [peak for peak, _ in memory],
                     self.room / (1 << 30),
                     self._fit(),
                     self.per_rank_tokens(),
                 )
+            if not is_extend_in_batch:
+                # The local steps are over: give the room they cached back.
+                torch.cuda.empty_cache()
         if is_extend_in_batch:
             self._armed = (torch.cuda.memory_allocated(), list(global_num_tokens))
             torch.cuda.reset_peak_memory_stats()
+        decode, local = rows[:, 2:].amax(0).tolist()
+        self.turn = local > 0 and decode == 0
 
     def _observe(self, own: int, gathered: int, transient: int) -> None:
         x = np.array([1.0, own / 1024, gathered / 1024])
@@ -4922,17 +4940,26 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
+        budget = self.disagg_decode_prealloc_queue.local_prefill_budget
+        if budget is not None and not self.require_mlp_sync:
+            budget.turn = running_batch.is_empty()
         local_plan = self.get_new_local_prefill_batch(running_batch)
         if local_plan is not None:
             running_batch = local_plan.running_batch
         if local_plan is not None and local_plan.batch_to_run is not None:
             ret = local_plan.batch_to_run
         # Schedule decode batch
-        elif running_batch.is_empty():
+        elif running_batch.is_empty() or (budget is not None and budget.turn):
             ret = None
         else:
             running_batch = self.update_running_batch(running_batch)
             ret = running_batch if not running_batch.is_empty() else None
+        if budget is not None:
+            budget.note_work(
+                not running_batch.is_empty(),
+                self.chunked_req is not None
+                or bool(self.disagg_decode_prealloc_queue.local_prefill_queue),
+            )
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
@@ -4944,17 +4971,14 @@ class SchedulerDisaggregationDecodeMixin:
     ) -> Optional[NextBatchPlan]:
         """The next chunk of the prefill-only requests this server prefills
         itself, through the aggregated prefill path; None when there are none.
-        It takes turns with a non-empty decode batch."""
+        It runs only on a local turn (`DecodeLocalPrefillBudget.turn`)."""
         local_queue = self.disagg_decode_prealloc_queue.local_prefill_queue
         if not local_queue and self.chunked_req is None:
             return None
-        if (
-            not running_batch.is_empty()
-            and self.last_batch is not None
-            and self.last_batch.forward_mode.is_extend()
-        ):
-            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
         self.process_pending_chunked_abort()
+        budget = self.disagg_decode_prealloc_queue.local_prefill_budget
+        if not budget.turn:
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
         if self.chunked_req is not None:
             # As get_next_batch_to_run: its KV so far joins its prefix.
             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
@@ -4962,7 +4986,6 @@ class SchedulerDisaggregationDecodeMixin:
         # The aggregated pass reads self.waiting_queue, which on a decode
         # server holds landed requests: point it at the local queue for it,
         # and bound its chunk by this rank's share of the DP-wide budget.
-        budget = self.disagg_decode_prealloc_queue.local_prefill_budget
         chunk = budget.chunk(
             envs.SGLANG_DISAGG_DECODE_LOCAL_PREFILL_CHUNK.get()
             or self.chunked_prefill_size

@@ -179,9 +179,12 @@ class MLPSyncBatchInfo:
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
     # DecodeLocalPrefillBudget.local_row: transient peak of the last step with
-    # an extend in the DP batch, and the free activation room, in KiB.
+    # an extend in the DP batch and the free activation room, in KiB; whether
+    # this rank has a decode batch and decode-local prefill work.
     local_prefill_peak_kib: int = 0
     local_prefill_room_kib: int = 0
+    local_prefill_decode: int = 0
+    local_prefill_work: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -215,6 +218,8 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.local_prefill_peak_kib,
                 self.local_prefill_room_kib,
+                self.local_prefill_decode,
+                self.local_prefill_work,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,15 +245,17 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # local_prefill_peak_kib
                 0,  # local_prefill_room_kib: none, an absent slot bounds nothing
+                0,  # local_prefill_decode
+                0,  # local_prefill_work
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
             dtype=dtype,
         )
 
-    def local_prefill_rows(self) -> list[list[int]]:
-        """[local_prefill_peak_kib, local_prefill_room_kib] of every DP rank."""
-        return self.tp0_info_cpu[:, 13:15].tolist()
+    def local_prefill_rows(self) -> torch.Tensor:
+        """Every DP rank's DecodeLocalPrefillBudget.local_row."""
+        return self.tp0_info_cpu[:, 13:17]
 
     def finalize_local(self):
         """Populate gather-derived metadata from the sole attention-DP rank."""
@@ -772,6 +779,8 @@ def prepare_mlp_sync_batch_raw(
         (
             mlp_sync_info.local_prefill_peak_kib,
             mlp_sync_info.local_prefill_room_kib,
+            mlp_sync_info.local_prefill_decode,
+            mlp_sync_info.local_prefill_work,
         ) = local_prefill_budget.local_row()
 
     if num_dp_ranks == 1:
@@ -794,7 +803,7 @@ def prepare_mlp_sync_batch_raw(
         local_prefill_budget.on_gather(
             mlp_sync_info.is_extend_in_batch,
             mlp_sync_info.global_num_tokens,
-            mlp_sync_info.local_prefill_rows,
+            mlp_sync_info.local_prefill_rows(),
         )
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (

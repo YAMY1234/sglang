@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.disaggregation.decode import (
     DecodeLocalPrefillBudget,
     DecodePreallocQueue,
@@ -51,6 +53,7 @@ def _prealloc_queue(scheduler):
     queue._local_prefill_fits = MagicMock(return_value=False)
     queue.local_prefill_budget = MagicMock()
     queue.local_prefill_budget.chunk.side_effect = lambda cap: cap
+    queue.local_prefill_budget.turn = True
     return queue
 
 
@@ -67,15 +70,21 @@ def _cuda(allocated=0, peak=0, free=0, reserved=0):
     return patch("sglang.srt.disaggregation.decode.torch.cuda", cuda)
 
 
+def _rows(*rows):
+    return torch.tensor(rows, dtype=torch.int64)
+
+
 def _run_step(budgets, global_num_tokens, peaks, rooms):
     """One step with an extend in the DP batch: every budget arms at its
     gather, and takes every rank's (peak, room) row at the next one."""
+    idle = _rows(*[[0, 0, 0, 1]] * len(peaks))
     for budget in budgets:
         with _cuda():
-            budget.on_gather(True, global_num_tokens, None)
-    rows = [[int(peak) >> 10, int(room) >> 10] for peak, room in zip(peaks, rooms)]
+            budget.on_gather(True, global_num_tokens, idle)
+    rows = _rows(*[[int(p) >> 10, int(r) >> 10, 0, 1] for p, r in zip(peaks, rooms)])
     for budget in budgets:
-        budget.on_gather(False, None, lambda: rows)
+        with _cuda():
+            budget.on_gather(True, global_num_tokens, rows)
 
 
 def _scheduler():
@@ -95,6 +104,22 @@ def _scheduler():
     scheduler.request_retirer = leaving_retirer()
     scheduler.disagg_decode_prealloc_queue = _prealloc_queue(scheduler)
     return scheduler
+
+
+def _decode_scheduler(running):
+    """A decode scheduler whose iteration runs up to the MLP-sync gather."""
+    scheduler = _scheduler()
+    scheduler.running = running
+    scheduler.require_mlp_sync = True
+    scheduler.get_new_prebuilt_batch = lambda running_batch: None
+    scheduler.update_running_batch = MagicMock(side_effect=lambda b: b)
+    scheduler.dp_attn_adapter = SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda b: b)
+    return scheduler
+
+
+def _next_batch(scheduler):
+    with patch("sglang.srt.disaggregation.decode.set_schedule_time_batch"):
+        return scheduler.get_next_disagg_decode_batch_to_run(scheduler.running)
 
 
 class TestDecodeLocalPrefill(CustomTestCase):
@@ -220,26 +245,29 @@ class TestDecodeLocalPrefill(CustomTestCase):
 
     def test_a_decode_step_reads_no_counter(self):
         budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
-        rows = MagicMock()
+        budget.note_work(True, False)
         with _cuda() as cuda:
-            budget.on_gather(False, [48] * 4, rows)
-            self.assertEqual(budget.local_row(), (0, 15 * GIB >> 10))
+            budget.on_gather(False, [48] * 4, _rows(*[[0, 0, 1, 0]] * 4))
+            self.assertEqual(budget.local_row(), (0, 15 * GIB >> 10, 1, 0))
         cuda.mem_get_info.assert_not_called()
         cuda.reset_peak_memory_stats.assert_not_called()
-        rows.assert_not_called()
+        cuda.empty_cache.assert_not_called()
+        self.assertFalse(budget.turn)
 
     def test_an_extend_step_is_measured_and_gathered(self):
         budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
+        budget.note_work(False, True)
         with _cuda(allocated=100 * GIB) as cuda:
-            budget.on_gather(True, [2048, 0, 0, 0], None)
+            budget.on_gather(True, [2048, 0, 0, 0], _rows(*[[0, 0, 0, 1]] * 4))
         cuda.reset_peak_memory_stats.assert_called_once_with()
         with _cuda(
             allocated=101 * GIB, peak=105 * GIB, free=3 * GIB, reserved=110 * GIB
         ):
             row = budget.local_row()
         # Transient over the base it started from; room left for the next step.
-        self.assertEqual(row, (5 * GIB >> 10, 12 * GIB >> 10))
-        budget.on_gather(False, None, lambda: [list(row), [0, 14 * GIB >> 10]] * 2)
+        self.assertEqual(row, (5 * GIB >> 10, 12 * GIB >> 10, 0, 1))
+        with _cuda():
+            budget.on_gather(False, None, _rows(row, [0, 14 * GIB >> 10, 0, 0]).repeat(2, 1))
         self.assertEqual(budget.room, 12 * GIB)
         # One rank of 2048 own (512 per rank gathered) peaked at 5 GiB.
         self.assertEqual(budget.steps, [(5 * GIB, 512 / (5 * GIB))])
@@ -321,35 +349,57 @@ class TestDecodeLocalPrefill(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "holds no page per DP rank"):
             budgets[0].chunk(8192)
 
-    def test_takes_turns_with_a_running_decode_batch(self):
+    def test_a_local_step_waits_for_a_local_turn(self):
         scheduler = _scheduler()
         queue = scheduler.disagg_decode_prealloc_queue
         move([_req()], queue.local_prefill_queue)
+        queue.local_prefill_budget.turn = False
         scheduler.get_new_batch_prefill = MagicMock()
-        scheduler.last_batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend=lambda: True)
-        )
-        running = SimpleNamespace(is_empty=lambda: False)
+        running = SimpleNamespace(is_empty=lambda: True)
         plan = scheduler.get_new_local_prefill_batch(running)
         self.assertIsNone(plan.batch_to_run)
         self.assertIs(plan.running_batch, running)
         scheduler.get_new_batch_prefill.assert_not_called()
 
+    def test_a_turn_needs_local_work_somewhere_and_a_decode_nowhere(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
+        for rows, turn in (
+            ([[0, 0, 0, 0]] * 4, False),
+            ([[0, 0, 0, 1]] + [[0, 0, 0, 0]] * 3, True),
+            ([[0, 0, 0, 1]] + [[0, 0, 1, 0]] + [[0, 0, 0, 0]] * 2, False),
+            ([[0, 0, 1, 1]] * 4, False),
+        ):
+            budget.on_gather(False, [0] * 4, _rows(*rows))
+            self.assertEqual(budget.turn, turn, rows)
+
+    def test_a_decode_batch_waits_out_a_local_turn(self):
+        scheduler = _decode_scheduler(running=SimpleNamespace(is_empty=lambda: False))
+        budget = scheduler.disagg_decode_prealloc_queue.local_prefill_budget
+        self.assertIsNone(_next_batch(scheduler).batch_to_run)
+        scheduler.update_running_batch.assert_not_called()
+        budget.note_work.assert_called_once_with(True, False)
+        budget.turn = False
+        self.assertIs(_next_batch(scheduler).batch_to_run, scheduler.running)
+
+    def test_the_cached_room_is_released_when_the_local_steps_end(self):
+        budget = DecodeLocalPrefillBudget(15 * GIB, dp_size=4, page_size=128)
+        local = _rows(*[[0, 0, 0, 1]] * 4)
+        with _cuda() as cuda:
+            budget.on_gather(True, [128] * 4, local)
+            budget.local_row()
+            budget.on_gather(True, [128] * 4, local)
+            cuda.empty_cache.assert_not_called()
+            budget.local_row()
+            budget.on_gather(False, [0] * 4, local)
+            cuda.empty_cache.assert_called_once_with()
+
     def test_decode_step_runs_the_local_batch(self):
-        scheduler = _scheduler()
-        running = SimpleNamespace(is_empty=lambda: False)
+        scheduler = _decode_scheduler(running=SimpleNamespace(is_empty=lambda: False))
         batch = MagicMock()
-        scheduler.get_new_prebuilt_batch = lambda running_batch: None
         scheduler.get_new_local_prefill_batch = lambda running_batch: NextBatchPlan(
             batch_to_run=batch, running_batch=running_batch
         )
-        scheduler.update_running_batch = MagicMock()
-        scheduler.dp_attn_adapter = SimpleNamespace(
-            maybe_prepare_mlp_sync_batch=lambda b: b
-        )
-        with patch("sglang.srt.disaggregation.decode.set_schedule_time_batch"):
-            plan = scheduler.get_next_disagg_decode_batch_to_run(running)
-        self.assertIs(plan.batch_to_run, batch)
+        self.assertIs(_next_batch(scheduler).batch_to_run, batch)
         scheduler.update_running_batch.assert_not_called()
 
     def test_abort_retires_a_queued_local_request(self):
