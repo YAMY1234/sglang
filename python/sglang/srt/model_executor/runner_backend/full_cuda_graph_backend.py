@@ -236,6 +236,9 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         rootk = os.environ.get("SGLANG_Q38_G3_ROOTK", "0") == "1"
         if rootk and self._g3_root is None:
             self._g3_root = torch.zeros(1, dtype=torch.int32, device=self._device_module.current_device())
+            import logging
+
+            logging.getLogger(__name__).info("SGLANG_Q38_G3_ROOTK ENGAGED")
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
