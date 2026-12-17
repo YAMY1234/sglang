@@ -119,7 +119,7 @@ TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile pe
 OPTS = ("tmpf", "w2mid", "xu")
 _M_SHX = 6                    # misc word: SHX1 decision (0: shared down before the FC1 epilogues, 1: after)
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "shx")         # shx: SHX1 (with ll, pq): the pair CTAs' x copy starts at the front's quant flag (x
+         "pub", "shx", "npk")  # shx: SHX1 (with ll, pq): the pair CTAs' x copy starts at the front's quant flag (x
                               # ready), so the pairs run under the routing; on CTAs with two FC1 jobs the shared down
                               # runs in the FC1 window once S is complete (else after the FC1 epilogues, as before);
                               # same arithmetic
@@ -143,7 +143,8 @@ class FceFront(fe.FceTep):
         self.maxt = maxt
         self.opts = frozenset(opts)
         self.pl = "pl" in self.opts
-        self.np = "np" in self.opts
+        self.npk = "npk" in self.opts   # SHX1 rig probe: np, but the pre-wait shared weight loads kept (pq lifetimes)
+        self.np = "np" in self.opts or self.npk
         self.pq = "pq" in self.opts
         self.npc = NPT if self.pq else NPC                  # pair CTAs
         self.p0 = grid - self.npc if "ph" in self.opts else 0   # first pair CTA
@@ -273,6 +274,8 @@ class FceFront(fe.FceTep):
         if warp < EPI_WARPS:
             if cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
+            if cutlass.const_expr(self.npk):
+                self._keep(wv, 4, 2 * CPL, misc)
             bar_sync(_TAB_BAR, THREADS)
             tag = misc[d3._M_TAG]
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
@@ -496,6 +499,16 @@ class FceFront(fe.FceTep):
                 isl.st_global_u16(act + (Int64(lane) * IS + j) * 2, d3.bf16_bits_from_f32(isl.silu_mul(gb, ub)))
 
     @cute.jit
+    def _keep(self, t, n0: cutlass.Constexpr, n1: cutlass.Constexpr, misc):
+        """npk probe: consume register tensor t (xor of all words) so its loads are not dead code; never stores."""
+        acc = Int32(0)
+        for z in cutlass.range_constexpr(n0):
+            for i in cutlass.range_constexpr(n1):
+                acc = acc ^ t[z, i]
+        if acc == Int32(0x5A5A5A5A):
+            misc[7] = acc
+
+    @cute.jit
     def _shx_decide(self, base, ctrl, tag, tsb):
         """SHX1, warps 0-3 of a CTA with two FC1 jobs, after the tables: tidx 0 polls S (acquire) and this CTA's first
         FC1 accumulator (non-blocking test); 0 = S complete first (shared down now, in the FC1 window, off the second
@@ -650,6 +663,8 @@ class FceFront(fe.FceTep):
                 self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)   # S not seen yet: spin as before
         elif cutlass.const_expr(not self.np):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
+        if cutlass.const_expr(self.npk):
+            self._keep(dv, 4, 4, self._misc(base))
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
