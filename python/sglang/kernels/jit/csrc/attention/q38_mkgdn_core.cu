@@ -75,6 +75,13 @@ typedef unsigned int u32;
 #define FO_MT (FO_NSL / 16)            // m16 tiles of one group
 #define FO_OWN ((FO_MT + HV - 1) / HV) // most m-tiles one cluster CTA owns
 #define FO_YS (VD + 8)                 // sY row (BF16), padded against bank conflicts
+#ifndef FO_BULK
+#define FO_BULK 0
+#endif
+// FO_BULK: the W slice comes by one warp's 256 B cp.async.bulk rows into rows padded to 272 B (ldmatrix conflict-free)
+// and completes on its own mbarrier; else cp.async 16 B chunks, XOR-swizzled rows
+#define FO_WS (FO_BULK ? VD + 8 : VD)
+#define FO_WADDR(row, ch) (FO_BULK ? (row) * FO_WS * 2 + ((ch) << 4) : (row) * VD * 2 + (((ch) ^ ((row) & 7)) << 4))
 #if FO_NSL % 16 || VROWS != 128 || !FUSED_NORM || FLAT_STORES || TT > 8
 #error FUSE_OUT needs 16-channel tiles, full heads, the fused norm, TT <= 8
 #endif
@@ -326,18 +333,36 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
         H[m][h][c] = live ? ld16(sp + (vb + 16 * m + 8 * h + r) * KD + 32 * c + 8 * q) : zero4();
 #if FUSE_OUT
   extern __shared__ __align__(128) unsigned char fo_smem[];
-  u16* sW = reinterpret_cast<u16*>(fo_smem);                                  // [FO_NSL][VD], 16 B chunks XOR row
-  u16* sY = reinterpret_cast<u16*>(fo_smem + FO_NSL * VD * 2);                // [8][FO_YS]
-  float* sRed = reinterpret_cast<float*>(fo_smem + FO_NSL * VD * 2 + 8 * FO_YS * 2);  // [FO_OWN][HV][64]
+  u16* sW = reinterpret_cast<u16*>(fo_smem);                                  // [FO_NSL][FO_WS]
+  u16* sY = reinterpret_cast<u16*>(fo_smem + FO_NSL * FO_WS * 2);             // [8][FO_YS]
+  float* sRed = reinterpret_cast<float*>(fo_smem + FO_NSL * FO_WS * 2 + 8 * FO_YS * 2);  // [FO_OWN][HV][64]
   unsigned long long* fo_bar = reinterpret_cast<unsigned long long*>(sRed + FO_OWN * HV * 64);
+  unsigned long long* w_bar = fo_bar + 1;  // FO_BULK: the W slice landed
   const int nmine = hv < FO_MT ? (FO_MT - 1 - hv) / HV + 1 : 0;  // m-tiles hv, hv + HV, ... this CTA sums
   if (tid == 0) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(fo_bar)) : "memory");
+#if FO_BULK
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(w_bar)) : "memory");
+#endif
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     if (nmine)
       asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                    :: "r"(smem_u32(fo_bar)), "r"(nmine * HV * 256) : "memory");
+#if FO_BULK
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(smem_u32(w_bar)), "r"(FO_NSL * VD * 2) : "memory");
+#endif
   }
+#if FO_BULK
+  if (warp == 0) {
+    __syncwarp();
+    const u16* ws = p.wout + (long long)grp * FO_NSL * p.wout_stride + hv * VD;
+    for (int row = lane; row < FO_NSL; row += 32)
+      asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                   :: "r"(smem_u32(sW + row * FO_WS)), "l"(ws + row * p.wout_stride), "n"(VD * 2),
+                      "r"(smem_u32(w_bar)) : "memory");
+  }
+#else
   {
     const u16* ws = p.wout + (long long)grp * FO_NSL * p.wout_stride + hv * VD;
     for (int i = tid; i < FO_NSL * 16; i += NW * 32) {
@@ -348,6 +373,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
   }
+#endif
   cluster_arrive();
 #endif
   long long rid = 0;
@@ -364,7 +390,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #if FUSE_OUT
     // the whole cluster is this request: each owner stores zeros for its m-tiles (out_proj of zero rows)
     cluster_wait();
+#if FO_BULK
+    mbar_wait0(smem_u32(w_bar));  // no bulk copy in flight into an exiting CTA
+#else
     asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
     for (int e = tid; e < nmine * 32; e += NW * 32) {
       const int mt = (e >> 5) * HV + hv, j = e & 31;
       if ((j & 3) < TT) fo_store2(p, (row0 + (j & 3)) * p.yo_stride + grp * FO_NSL + mt * 16 + (j >> 2) * 2, 0u);
@@ -959,8 +989,13 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
 #if FUSE_OUT
   // ---------------- out_proj: this head's K slice of y = nrm . W_out^T, summed over the cluster's heads ----------------
+#if FO_BULK
+  __syncthreads();
+  mbar_wait0(smem_u32(w_bar));
+#else
   asm volatile("cp.async.wait_group 0;" ::: "memory");
   __syncthreads();
+#endif
   STAMP(8, 0.f);
   u32 bfr[8][2];  // B = nrm^T (k = v, n = token r); tokens >= TT zero
 #pragma unroll
@@ -988,7 +1023,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #pragma unroll
       for (int j = 0; j < MTW; ++j) {
         const int row = (warp + j * NW) * 16 + lrow;
-        if (warp + j * NW < FO_MT) ldsm4(a[j], sW0 + (u32)(row * VD * 2 + (((2 * ks + lhalf) ^ (row & 7)) << 4)));
+        if (warp + j * NW < FO_MT) ldsm4(a[j], sW0 + (u32)FO_WADDR(row, 2 * ks + lhalf));
       }
 #pragma unroll
       for (int j = 0; j < MTW; ++j)
@@ -1020,7 +1055,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         u32 a[4];
-        ldsm4(a, sW0 + (u32)(row * VD * 2 + (((2 * ks + lhalf) ^ (row & 7)) << 4)));
+        ldsm4(a, sW0 + (u32)FO_WADDR(row, 2 * ks + lhalf));
         mma16816(d, a[0], a[1], a[2], a[3], bfr[ks][0], bfr[ks][1]);
       }
       const int owner = mt % HV;

@@ -72,7 +72,7 @@ def _check(result, what):
 
 @cache
 def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1,
-            fo_g=0, pub=0, fo_nrm=0, fo_il=0, prof=0):
+            fo_g=0, pub=0, fo_nrm=0, fo_il=0, prof=0, fo_bulk=0):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
@@ -80,7 +80,7 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
                 VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if fo_g:
-        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il)
+        defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il, FO_BULK=fo_bulk)
     if prof:
         # %globaltimer stamps [cta][warp][PROF_N + 1] (checks only)
         defs.update(PROF=1, PROF_N=16, **({"PROF_MIX": 1} if prof == 2 else {"PROF_GT": 1}))
@@ -107,17 +107,19 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
     fn = _check(cu.cuModuleGetFunction(module, b"q38_mkgdn_core"), "function")
     if fo_g:
         _check(cu.cuFuncSetAttribute(
-            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _fo_smem(hv, fo_g)), "smem")
+            fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, _fo_smem(hv, fo_g, fo_bulk)),
+            "smem")
         _check(cu.cuFuncSetAttribute(
             fn, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1), "cluster")
     return module, fn
 
 
-def _fo_smem(hv, g, out_n=2560):
-    """FUSE_OUT dynamic smem: W slice + normalized rows + the owner's partials + its mbarrier."""
+def _fo_smem(hv, g, bulk=0, out_n=2560):
+    """FUSE_OUT dynamic smem: W slice (rows padded to 136 with FO_BULK) + normalized rows + the owner's partials +
+    two mbarriers."""
     nsl = out_n // g
     own = -(-(nsl // 16) // hv)
-    return nsl * 128 * 2 + 8 * 136 * 2 + own * hv * 64 * 4 + 16
+    return nsl * (136 if bulk else 128) * 2 + 8 * 136 * 2 + own * hv * 64 * 4 + 16
 
 
 def fuse_out_groups():
@@ -209,7 +211,8 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
              int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
              early_hist, store_o, fo_g if out_weight is not None else 0)
     ktail = (fo_nrm, int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
-             0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1)
+             0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1,
+             int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_BULK", "0") == "1"))
     if (out_weight is not None and pub is None and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2")
             and not torch.cuda.is_current_stream_capturing()):
         _kernel(*kargs, 1, *ktail)  # the AR1 SR (publishing) build, loaded outside capture
@@ -220,7 +223,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
     cfg.sharedMemBytes = 0
     if out_weight is not None:
         cfg.gridDimX = rows // 4 * hv * fo_g
-        cfg.sharedMemBytes = _fo_smem(hv, fo_g)
+        cfg.sharedMemBytes = _fo_smem(hv, fo_g, ktail[3])
     cfg.hStream = cu.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream)
     attr = cu.CUlaunchAttribute()
     attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
