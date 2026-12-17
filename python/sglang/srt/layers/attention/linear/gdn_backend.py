@@ -154,7 +154,8 @@ _mk_gdn_logged: set[str] = set()
 def _log_gdn5_once(rows, mode=1):
     if not getattr(_log_gdn5_once, "done", set()) >= {mode}:
         _log_gdn5_once.done = getattr(_log_gdn5_once, "done", set()) | {mode}
-        form = "core cluster 3" if mode == 1 else "GDN6 LMP_D: no cluster, per-key-head ticket"
+        form = {1: "core cluster 3", 2: "GDN6 LMP_D: no cluster, per-key-head ticket",
+                5: "GDN8 LMP_R: no cluster or tail; the next GDN core resets the slots"}[mode]
         logger.info("GDN5_LMP_ENGAGED mode=%d rows=%d (front -> core by Lamport slots, %s)", mode, rows, form)
         print(f"GDN5_LMP_ENGAGED mode={mode} rows={rows}", flush=True)
 
@@ -2284,19 +2285,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # GDN5 LMP (read per call, q38_ab key; same bits): the front writes per-layer Lamport slots that the core
         # polls instead of waiting on the front's grid; the core puts them back to 0xFFFF before it ends.
         # GDN6: SGLANG_GDN5_LMP=2 is LMP_D (no cluster; the group's last CTA by ticket resets q / k)
+        # GDN8: SGLANG_GDN5_LMP=5 is LMP_R (own slots; the next GDN layer's core resets this layer's slots at entry)
         lmp = (norm_weight is not None and rows == 4 and os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
-               and {"1": 1, "2": 2}.get(os.environ.get("SGLANG_GDN5_LMP", "0"), 0))
+               and {"1": 1, "2": 2, "5": 5}.get(os.environ.get("SGLANG_GDN5_LMP", "0"), 0))
         self._gdn6_lmp_cnt = self._gdn5_lmp_slots(layer.layer_id, x, 0, 0, cnt=True) if lmp == 2 else None
+        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+        z_end = qkv_dim + layer.v_dim
+        self._gdn8_prev = (self._gdn8_prev_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0],
+                                                 qkv_dim, z_end, layer.num_v_heads) if lmp == 5 else None)
         packed, convolved = run(
             x, weight, layer.conv_weights, layer.bias,
             params.conv[0], meta.mamba_cache_indices[:batch],
             params.intermediate_conv_window[0],
             self.verify_intermediate_state_indices[:batch], pad_slot=PAD_SLOT_ID,
-            **({"out": self._gdn5_lmp_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0])}
+            **({"out": self._gdn5_lmp_slots(layer.layer_id, x, weight.shape[0], layer.conv_weights.shape[0],
+                                            r=lmp == 5)}
                if lmp else {}),
         )
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        z_end = qkv_dim + layer.v_dim
         z = packed[:, qkv_dim:z_end].view(rows, layer.num_v_heads, 128)
         b = packed[:, z_end:z_end + layer.num_v_heads]
         a = packed[:, z_end + layer.num_v_heads:]
@@ -2313,11 +2318,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             _log_gdn5_once(rows, lmp)
         return core, None if lmp else z
 
-    def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels, cnt=False):
+    def _gdn5_lmp_slots(self, layer_id, x, packed_width, channels, cnt=False, r=False):
         """Per-layer Lamport slots (packed [4, packed_width], conv_out [4, channels]), BF16 0xFFFF when free;
-        cnt=True: the layer's GDN6 LMP_D ticket counter (int32 per key head, 0 between launches)."""
+        cnt=True: the layer's GDN6 LMP_D ticket counter (int32 per key head, 0 between launches).
+        r=True: GDN8 LMP_R's own slots (its protocol leaves the last layer's taken until the next step's first core)."""
         slots = self.__dict__.setdefault("_gdn5_slots", {})
-        key = (layer_id, x.device.index) + (("cnt",) if cnt else ())
+        key = (layer_id, x.device.index) + (("cnt",) if cnt else ()) + (("r",) if r else ())
         if key not in slots:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("SGLANG_GDN5_LMP: slots are allocated by an eager verify before graph capture")
@@ -2325,6 +2331,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                           tuple(torch.full((4, n), -1, dtype=torch.int16, device=x.device).view(torch.bfloat16)
                                 for n in (packed_width, channels)))
         return slots[key]
+
+    def _gdn8_prev_slots(self, layer_id, x, packed_width, channels, qkv_dim, z_end, nv):
+        """GDN8 LMP_R: (conv_out, z, a, b) views of the previous LMP_R layer's slots (the largest layer id below this
+        one, else the largest: the last layer's, taken in the previous step). The first eager call of the first layer
+        has none yet (nothing taken either) and resets a spare slot; graph capture always follows two eager warmups."""
+        dev = x.device.index
+        ids = sorted(k[0] for k in self.__dict__.get("_gdn5_slots", {})
+                     if len(k) == 3 and k[1:] == (dev, "r") and isinstance(k[0], int) and k[0] != layer_id)
+        below = [i for i in ids if i < layer_id]
+        pid = below[-1] if below else (ids[-1] if ids else None)
+        if pid is None and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("SGLANG_GDN5_LMP=5: no previous GDN layer's slots at graph capture")
+        packed, conv = self._gdn5_lmp_slots("spare" if pid is None else pid, x, packed_width, channels, r=True)
+        return conv, packed[:, qkv_dim:z_end], packed[:, z_end + nv:], packed[:, z_end:z_end + nv]
 
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
@@ -3428,6 +3448,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mamba_pool.replayssm_is_flush, out,
                 z=norm_z, norm_weight=norm_weight, normalized=normalized, eps=norm_eps, lmp=gdn5_lmp,
                 lmp_cnt=self._gdn6_lmp_cnt if gdn5_lmp == 2 else None,
+                lmp_prev=self._gdn8_prev if gdn5_lmp == 5 else None,
             )
             if gdn5_lmp:
                 self._gdn5_lmp_core = True
