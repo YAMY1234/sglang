@@ -48,6 +48,11 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+try:   # MOEC21 rm: the front's NVFP4 block arithmetic (bitwise the same xq / xsf)
+    from ..trtllm_cute import moe_decode_front as _mdf
+except ImportError:   # standalone load (desktop compile checks set it)
+    _mdf = None
+
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = 227 * 1024
 
@@ -485,6 +490,31 @@ def _rcp_nr(d: Float32, *, loc=None, ip=None) -> Float32:
         "=f,f", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
 
 
+@dsl_user_op
+def _ld_b64(addr: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(_fasm(T.i64(), [addr.ir_value(loc=loc, ip=ip)], "ld.global.b64 $0, [$1];", "=l,l", loc, ip))
+
+
+@dsl_user_op
+def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_fasm(T.f32(), [x.ir_value(loc=loc, ip=ip) for x in (a, b, c)], "fma.rn.f32 $0, $1, $2, $3;",
+                         "=f,f,f,f", loc, ip))
+
+
+@dsl_user_op
+def _red_add_v4_f32(addr: Int64, a: Float32, b: Float32, c: Float32, d: Float32, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip)] + [x.ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
+          "red.relaxed.gpu.global.add.v4.f32 [$0], {$1, $2, $3, $4};", "l,f,f,f,f", loc, ip)
+
+
+@dsl_user_op
+def _bf16_pack2(a: Float32, b: Float32, *, loc=None, ip=None) -> Int32:
+    """Two bf16-exact floats -> one word (a in the low half), the front's x staging order."""
+    return Int32(_fasm(T.i32(), [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+                       "{\n.reg .b32 x, y;\nmov.b32 x, $1;\nmov.b32 y, $2;\nshr.b32 x, x, 16;\n"
+                       "and.b32 y, y, 0xFFFF0000;\nor.b32 $0, x, y;\n}\n", "=r,f,f", loc, ip))
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -496,6 +526,15 @@ REL_FLAG, REL_CNT, REL_V = 62, 127, -(1 << 31)
 # MOEC17 relp (rel mode 2): one x-ready flag per CTA at aux word RELP_OFF + CTA id (the rig's aux buffer carries 128
 # extra words); the engine (q38fce_front relp) polls RELP_N flags and its LL last-CTA clear zeroes them.
 RELP_OFF, RELP_N = 128, 80
+# MOEC21 rm (rel modes 3-5, fold up, rig mock of the front-less MoE #2): the dead mSS slot carries an int64 table
+# [router weight bf16 [512, 2560], logits fp32 [RM_ROWS, 512], xq u8 [rows, 1280], xsf u8 [rows, 160], global scale
+# fp32, private partial slots fp32 [80, RM_ROWS, 512]]. Each epilogue thread owns experts 4 t .. 4 t + 3 of this CTA's
+# 32 x columns (weights in registers before any wait); after the x stores the CTA stages its bf16 x tile in smem and
+#   3: router partials (fp32 fma.rn over the 32 columns in order) red.add.v4.f32 into the logits + NVFP4 quant of its
+#      two 16-column blocks per row (moe_decode_front._nvfp4_block arithmetic) into xq / xsf;
+#   4: the same reds of unmultiplied weights (no partial math, no quant): the red cost alone;
+#   5: the partials and the quant, with plain v4 stores into this CTA's private slot (no red): the compute cost alone.
+RM_ROWS, RM_H, RM_E = 4, 2560, 512
 
 
 def _gptr32(addr):
@@ -554,6 +593,8 @@ class SplitKDenseGemmKernel:
         if rel and fold != "up":
             raise ValueError("rel needs fold up")
         self.rel = int(rel)
+        if self.rel >= 3 and not (tactic.mma_m == 128 and tactic.mma_n == 8 and epilogue_group == 4):
+            raise ValueError("MOEC21 rm needs the fold up tile 128 x 8, group 4 (32 x columns per CTA)")
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -813,19 +854,22 @@ class SplitKDenseGemmKernel:
         else:
             gate_tile = mailbox
 
-        if cutlass.const_expr(self.fold == "down"):
+        if cutlass.const_expr(self.fold == "down" or (self.fold == "up" and self.rel >= 3)):
             fold_tile = cute_ext.allocate(
                 cutlass.Float32,
                 cute.AddressSpace.smem,
                 cute.make_layout((self.cta_m, self.cta_n)),
                 alignment=_GATE_TILE_ALIGN_BYTES,
             )
-            fold_rstd = cute_ext.allocate(
-                cutlass.Float32,
-                cute.AddressSpace.smem,
-                cute.make_layout(self.cta_n),
-                alignment=_GATE_TILE_ALIGN_BYTES,
-            )
+            if cutlass.const_expr(self.fold == "down"):
+                fold_rstd = cute_ext.allocate(
+                    cutlass.Float32,
+                    cute.AddressSpace.smem,
+                    cute.make_layout(self.cta_n),
+                    alignment=_GATE_TILE_ALIGN_BYTES,
+                )
+            else:
+                fold_rstd = mailbox
         else:
             fold_tile = mailbox
             fold_rstd = mailbox
@@ -1285,6 +1329,17 @@ class SplitKDenseGemmKernel:
         fold_tile,
         fold_rstd,
     ):
+        rm_w, rm_p = [], []
+        if cutlass.const_expr(self.fold == "up" and self.rel >= 3):
+            # MOEC21 rm: table pointers, global scale and this thread's router weights (static) before any wait
+            rp0 = mSS.iterator.toint()
+            for k_ in cutlass.range_constexpr(6):
+                rm_p.append(_ld_b64(rp0 + Int64(8 * k_)))
+            rm_p.append(_ld_f32(rm_p[4]))
+            for q_ in cutlass.range_constexpr(4):
+                wa = rm_p[0] + (Int64(4 * epi_tid + q_) * Int64(RM_H) + Int64(bidx * 32)) * Int64(2)
+                for c_ in cutlass.range_constexpr(4 if self.rel != 4 else 1):
+                    rm_w.extend(_ld_v4_b32(wa + Int64(16 * c_)))
         if cutlass.const_expr(self.fold == "down"):
             # rstd of this split's branch for the tile's rows, before the MMA completes.
             if cutlass.const_expr(not (self.ko & 16)):
@@ -1540,6 +1595,11 @@ class SplitKDenseGemmKernel:
                             mOut[m_global, j_global] = (gated * self.epilogue_scale).to(
                                 c_dtype
                             )
+                            if cutlass.const_expr(self.rel >= 3):
+                                fold_tile[j_local, m_local] = (gated * self.epilogue_scale).to(c_dtype).to(Float32)
+                        else:
+                            if cutlass.const_expr(self.rel >= 3):
+                                fold_tile[j_local, m_local] = Float32(0.0)
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(11)
@@ -1571,12 +1631,55 @@ class SplitKDenseGemmKernel:
                                 _fence_acq_rel_gpu()
                                 cute.arch.store(_gptr32(rp + Int64(REL_FLAG * 4)), Int32(REL_V), sem="relaxed",
                                                 scope="gpu")
+                    if cutlass.const_expr(self.rel >= 3):
+                        self._rm_tail(fold_tile, rm_w, rm_p, epi_tid, bidx)
                 else:
                     rD.store(rAcc.load().to(c_dtype))
                     # Preserve TMEM coordinates; the copy predicates output tails.
                     cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
+
+    @cute.experimental.jit
+    def _rm_tail(self, xt, rm_w, rm_p, epi_tid, bidx):
+        """MOEC21 rm (rel 3-5): router partials of this CTA's 32 x columns + NVFP4 quant of its blocks (see RM_ROWS)."""
+        cute.arch.barrier(barrier_id=_GATE_BARRIER_ID, number_of_threads=self.epilog_threads)
+        acc = []
+        for q_ in cutlass.range_constexpr(4):
+            for m_ in cutlass.range_constexpr(RM_ROWS):
+                acc.append(Float32(0.0))
+        if cutlass.const_expr(self.rel == 4):
+            for q_ in cutlass.range_constexpr(4):
+                lo_, hi_ = _bf16x2_f32(rm_w[4 * q_])
+                for m_ in cutlass.range_constexpr(RM_ROWS):
+                    acc[q_ * RM_ROWS + m_] = lo_
+        else:
+            for j_ in cutlass.range_constexpr(32):
+                xm = []
+                for m_ in cutlass.range_constexpr(RM_ROWS):
+                    xm.append(xt[j_, m_])
+                for q_ in cutlass.range_constexpr(4):
+                    wl, wh = _bf16x2_f32(rm_w[q_ * 16 + j_ // 2])
+                    wf = wl if j_ % 2 == 0 else wh
+                    for m_ in cutlass.range_constexpr(RM_ROWS):
+                        acc[q_ * RM_ROWS + m_] = _fma_rn(wf, xm[m_], acc[q_ * RM_ROWS + m_])
+        for m_ in cutlass.range_constexpr(RM_ROWS):
+            a0, a1, a2, a3 = acc[m_], acc[RM_ROWS + m_], acc[2 * RM_ROWS + m_], acc[3 * RM_ROWS + m_]
+            if cutlass.const_expr(self.rel == 5):
+                _st_v4_f32(rm_p[5] + (Int64(bidx * RM_ROWS + m_) * Int64(RM_E) + Int64(4 * epi_tid)) * Int64(4),
+                           a0, a1, a2, a3)
+            else:
+                _red_add_v4_f32(rm_p[1] + (Int64(m_ * RM_E) + Int64(4 * epi_tid)) * Int64(4), a0, a1, a2, a3)
+        if cutlass.const_expr(self.rel != 4):
+            if epi_tid < 2 * RM_ROWS:
+                qm = epi_tid // 2
+                qh = epi_tid % 2
+                ws = []
+                for i_ in cutlass.range_constexpr(8):
+                    ws.append(_bf16_pack2(xt[qh * 16 + 2 * i_, qm], xt[qh * 16 + 2 * i_ + 1, qm]))
+                lo, hi, sf = _mdf._nvfp4_block(*ws, rm_p[6])
+                _mdf._st_v2(rm_p[2] + Int64(qm * (RM_H // 2)) + Int64((2 * bidx + qh) * 8), lo, hi)
+                _mdf._st_u8(rm_p[3] + Int64(qm * (RM_H // 16)) + Int64(2 * bidx + qh), sf)
 
     @cute.experimental.jit
     def fold_reduce_store(
@@ -2114,6 +2217,8 @@ def _get_compiled_splitk_kernel(
             need = _align_up(need, _GATE_TILE_ALIGN_BYTES) + tactic.mma_m * tactic.mma_n * _FP32_BYTES
         if fold == "down":
             need = _align_up(need, _GATE_TILE_ALIGN_BYTES) + tactic.mma_m * tactic.mma_n * _FP32_BYTES + 64
+        if fold == "up" and rel >= 3:   # MOEC21 rm: the x tile
+            need = _align_up(need, _GATE_TILE_ALIGN_BYTES) + tactic.mma_m * tactic.mma_n * _FP32_BYTES
         kernel.launch_smem = int(need) + 1024
     compile_tensors = _make_compile_repr_tensors(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode, fold=fold, fold_npp=fold_npp
@@ -2361,7 +2466,8 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
                                k_real: int = 0, rel=None, rel_mode: int = 1):
     """LLHC2 fold up: run_splitk_dense_gate with ``xv = fp32(x[m, g * hs + j]) * rstd[m, g]`` (x = y_w). k_real > 0:
     columns k_real.. of a and b are zero (HCX1 PADK may skip their MMAs). rel (MOEC15, int32 [128] = the MoE layer's
-    table aux words): release the engine's x acquire from this grid's end (REL_FLAG / REL_CNT)."""
+    table aux words): release the engine's x acquire from this grid's end (REL_FLAG / REL_CNT). MOEC21 rm (rel_mode 3-5):
+    rel = int32 view of the int64 [8] table described at RM_ROWS."""
     m, n, k = _validate_runtime_tensors(a, b, None, x)
     validate_tactic(tactic, m, n, k)
     hs = n // group
