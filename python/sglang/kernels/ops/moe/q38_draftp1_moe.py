@@ -567,3 +567,12 @@ def runner(device, fast=1):
     if key not in _RUNNERS:
         _RUNNERS[key] = DraftP1Moe(device, fast)
     return _RUNNERS[key]
+
+
+def q38_preflight():
+    """bin/ovlpre.py hook: compile K1 / K2 at the served shapes (rows 1 and 4, finalized and deferred), no launch."""
+    r = runner(torch.cuda.current_device())
+    for t in (1, 4):
+        r._compiled(("k1", t), lambda: (K1(t, r.fast), 12))
+        for d in (False, True):
+            r._compiled(("k2", t, d), lambda: (K2(t, d), 7))
