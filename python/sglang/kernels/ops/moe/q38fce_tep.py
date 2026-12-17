@@ -156,20 +156,25 @@ def stage_x_unrolled(xq, xsf, b1, sfb1, M: cutlass.Constexpr):
             st_shared_u32(sfb1 + c * 128 + (k - c * M) * 16, ss[it])
 
 
-def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, mma: bool = True, sbm: str = "") -> str:
+def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, mma: bool = True, sbm: str = "",
+                   k128: bool = False) -> str:
     """One stage: nkk SFA + SFB scale copies, nkk UMMAs (M 128, N 8, K 64 each, K order), optional commit; one elected
     thread. Operands: A smem base, accumulator, SFA / SFB TMEM, first-UMMA accumulate flag, instruction descriptor,
     SFA smem (nkk x 512 B atoms), B smem ([16 B K column][8 rows][16 B]), SFB smem (nkk x 128 B), commit mbarrier
     (0 = none). A: SW64 K-major, 64 B chunks `a_pitch` apart (8 rows per 512 B). sbm (MOEC14): SFB of K steps c, c+1 in
     one cp from the same smem atoms (LBO 128), UMMA columns unchanged: "4" = .4x256b (B rows 0-3 only, M <= 4), "r" =
-    .128x256b with SBO 0 (rows 0-7 replicated into all 128 lanes)."""
+    .128x256b with SBO 0 (rows 0-7 replicated into all 128 lanes). k128 (MOEC14): nkk / 2 UMMAs of K 128 (idesc bit 3,
+    sm_107f), each over K steps 2j, 2j + 1 (one 64 B A chunk, SF columns 8j..8j+7). mma False: copies only (MOEC14 fix:
+    the UMMA loop used to run anyway, because the instruction string reused the name `mma`)."""
     cpb = desc_bits(0, 128, SW_NONE)
     ab = desc_bits(16, 512, SW_64B)
     bb = desc_bits(16 * 8, 128, SW_NONE)
-    t = ["{ .reg .pred e, p, q, r; .reg .b32 l, ta, tb; .reg .b64 dA, dSA, dB, dSB, da, db;",
+    t = ["{ .reg .pred e, p, q, r; .reg .b32 l, ta, tb" + (", ik" if k128 else "") + "; .reg .b64 dA, dSA, dB, dSB, da, db;",
          "elect.sync l|e, 0xffffffff; setp.ne.b32 p, $4, 0; setp.eq.b32 q, $4, $4; setp.ne.and.b32 r, $9, 0, e;",
          "cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; cvt.u64.u32 dSA, $6; shr.u64 dSA, dSA, 4;",
          "cvt.u64.u32 dB, $7; shr.u64 dB, dB, 4; cvt.u64.u32 dSB, $8; shr.u64 dSB, dSB, 4;"]
+    if k128:
+        t.append("or.b32 ik, $5, 8;")
     cp = "tcgen05.cp.cta_group::1.32x128b.warpx4"
     sbd = desc_bits(128, 128 if sbm == "4" else 0, SW_NONE)
     sbs = "tcgen05.cp.cta_group::1." + ("4x256b" if sbm == "4" else "128x256b")
@@ -187,12 +192,17 @@ def _fce_stage_ptx(nkk: int, a_pitch: int, sfa: bool = True, sfb: bool = True, m
             t.append(f"add.s64 da, dSA, {cpb + c * 512 // 16}; add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;")
         elif sfb:
             t.append(f"add.s64 db, dSB, {cpb + c * 128 // 16}; add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;")
-    mma = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
-    for kk in range(nkk if mma else 0):
+    mi = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+    assert not k128 or nkk % 2 == 0
+    for j in range((nkk // 2 if k128 else 0) if mma else 0):
+        t.append(f"add.s64 da, dA, {ab + (j * a_pitch) // 16}; add.s64 db, dB, {bb + (j * 512) // 16};"
+                 f" add.u32 ta, $2, {8 * j}; add.u32 tb, $3, {8 * j};"
+                 f" @e {mi} [$1], da, db, ik, [ta], [tb], {'p' if j == 0 else 'q'};")
+    for kk in range((0 if k128 else nkk) if mma else 0):
         t.append(f"add.s64 da, dA, {ab + ((kk // 2) * a_pitch + (kk % 2) * 32) // 16};"
                  f" add.s64 db, dB, {bb + (kk * 256) // 16};"
                  f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {4 * kk};"
-                 f" @e {mma} [$1], da, db, $5, [ta], [tb], {'p' if kk == 0 else 'q'};")
+                 f" @e {mi} [$1], da, db, $5, [ta], [tb], {'p' if kk == 0 else 'q'};")
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64"
     t.append(f"@r {commit} [$9]; }}")
     return " ".join(t)
@@ -301,6 +311,8 @@ class FceTep(itp.IslTep):
         self.sbm = "4" if "sb4" in self.opts else ("r" if "sbr" in self.opts else "")
         assert not (self.sbm and (self.sfh or self.sfb or self.sbx or self.fs or self.fsn)), self.opts
         assert self.sbm != "4" or M <= 4, M
+        self.k128 = "k128" in self.opts   # MOEC14: K 128 UMMAs in the FC1 / FC2 stages (5 per stage instead of 10)
+        assert not (self.k128 and (self.fs or self.fsn)), self.opts
         self.L = _FceLayout(M, nb)
         if self.sfh:   # one extra mbarrier: the FC1 job's 4 SFA stages
             self.L.bsf = d3._round_up(self.L.smem, 8)
@@ -309,13 +321,13 @@ class FceTep(itp.IslTep):
             self.L.bbg = d3._round_up(self.L.smem, 8)
             self.L.smem = d3._round_up(self.L.bbg + 20 * 8, 16)
         assert self.L.smem <= smem_cap, (self.L.smem, smem_cap)
-        self.t1 = _fce_stage_ptx(10, 4096, sbm=self.sbm)
-        self.t2 = _fce_stage_ptx(10, 8192, sbm=self.sbm)
-        self.t1m = _fce_stage_ptx(10, 4096, sfa=False, sfb=False)        # sfh: UMMAs only
+        self.t1 = _fce_stage_ptx(10, 4096, sbm=self.sbm, k128=self.k128)
+        self.t2 = _fce_stage_ptx(10, 8192, sbm=self.sbm, k128=self.k128)
+        self.t1m = _fce_stage_ptx(10, 4096, sfa=False, sfb=False, k128=self.k128)   # sfh: UMMAs only
         self.tcpa = _fce_stage_ptx(10, 4096, sfb=False, mma=False)       # sfh: 10 SFA cps (no commit: cbar 0)
         self.tcpb = _fce_stage_ptx(10, 4096, sfa=False, mma=False)       # sfh: 10 SFB cps
-        self.t2b = _fce_stage_ptx(10, 8192, sfa=False, sbm=self.sbm)     # sfh: FC2 SFB cps + UMMAs
-        self.t1a = _fce_stage_ptx(10, 4096, sfb=False)                   # sfb: FC1 SFA cps + UMMAs
+        self.t2b = _fce_stage_ptx(10, 8192, sfa=False, sbm=self.sbm, k128=self.k128)   # sfh: FC2 SFB cps + UMMAs
+        self.t1a = _fce_stage_ptx(10, 4096, sfb=False, k128=self.k128)                 # sfb: FC1 SFA cps + UMMAs
         self.t2s = _fce_stage_ptx(1, 8192, sfa=not self.s2a)             # fs / fsn: one FC2 K group (cps + UMMA)
         self.nu = NBLK * M                # LL lines per expert
         self.ku = (self.nu + 63) // 64    # lines per polling lane
