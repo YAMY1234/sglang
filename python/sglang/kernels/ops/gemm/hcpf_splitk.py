@@ -33,6 +33,7 @@ HCK2 options (off by default; read per call, compile-cache key; all bitwise):
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 
 import cuda.bindings.driver as _cuda
@@ -2003,6 +2004,7 @@ def _to_cute_swap(a, b, out, bias):
 
 # Tactic hashes all compile-time tile, split, and stage fields.
 _SPLITK_COMPILE_CACHE: dict = {}
+_GSH_LOGGED = []  # HCX2 GSH: non-empty once the ENGAGED line is logged
 
 
 def _get_compiled_splitk_kernel(
@@ -2019,6 +2021,7 @@ def _get_compiled_splitk_kernel(
     fold_eps: float = 1e-6,
     fold_slots: int = 16,
     fold_rows: int = 8,
+    log_rows: int = 0,
     bld_ok: bool = False,
     fold_kreal: int = 0,
 ):
@@ -2047,6 +2050,12 @@ def _get_compiled_splitk_kernel(
     # HCX2 GSH: up' gate by warp shuffles (SGLANG_HCX2_GSH=1, read per call; fold up gate M128 N8 group 4 with UPF)
     gsh = int(fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
               and tactic.mma_n == 8 and bool(upf) and os.environ.get("SGLANG_HCX2_GSH", "0") == "1")
+    if gsh and log_rows and not _GSH_LOGGED:
+        _GSH_LOGGED.append(1)  # once per process (rank), at the first launch or capture that selects GSH
+        logging.getLogger(__name__).info(
+            "SGLANG_HCX2_GSH ENGAGED rank=%d rows=%d tactic=%d,%d,%d,%d ts=%d", _torch.distributed.get_rank()
+            if _torch.distributed.is_initialized() else 0, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
+            tactic.ab_stages, ts)
     key = (
         gsh,
         ko,
@@ -2366,6 +2375,7 @@ def run_splitk_dense_gate_fold(a, b, x, out, pdl: bool, tactic: SplitKTactic, sc
         epilogue_scale=scale,
         epilogue_group=group,
         fold="up",
+        log_rows=m,
         bld_ok=a.stride(0) == k and m <= 8 and k == 3 * _CTA_K,
         fold_kreal=k_real if k - _CTA_K < k_real < k else 0,
     )
