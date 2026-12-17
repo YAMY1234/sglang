@@ -1954,7 +1954,10 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    # TAIL1 c2 (boot only): SGLANG_TAIL1_MAX_CONN sets the hardware work-queue count instead of 8
+    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ.get("SGLANG_TAIL1_MAX_CONN", "8")
+    if "SGLANG_TAIL1_MAX_CONN" in os.environ:
+        logger.info("TAIL1_MAX_CONN CUDA_DEVICE_MAX_CONNECTIONS=%s", os.environ["CUDA_DEVICE_MAX_CONNECTIONS"])
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
