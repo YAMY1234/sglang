@@ -193,30 +193,36 @@ def fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens) -> bool:
     return (cap_tokens[r] <= 0 or tokens[r] + new_tokens <= cap_tokens[r]) and (cap_reqs[r] <= 0 or reqs[r] < cap_reqs[r])
 
 
-def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
-    """The candidate where the request fits with the least cost; ties to fewer requests, then the lower rank."""
+def pick_rank(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens, pool=None) -> int:
+    """The candidate where the request fits with the least cost; ties to fewer requests, the least KV pool in use
+    (``pool``, held pages included), then the lower rank."""
+    pool = pool or [0] * len(tokens)
     best, best_key = -1, None
     for r in candidates:
         key = (not fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens), tokens[r] + req_cost_tokens * reqs[r],
-               reqs[r], r)
+               reqs[r], pool[r], r)
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
 
 
-def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens) -> int:
+def step_pick(candidates, tokens, reqs, cap_tokens, cap_reqs, new_tokens, req_cost_tokens, pool=None) -> int:
     """The candidate that leaves the lockstep step cheapest once it holds the request: ``req_cost_tokens *
     max(requests) + max(context tokens)`` over the candidates, since the step pays the padded batch at the busiest
-    request count and attention at the busiest context separately. Ties to the least own load, then the lower rank;
-    a rank where the request does not fit (KV pool, running cap) only when it fits nowhere.
+    request count and attention at the busiest context separately. Among equal steps, the one that leaves the fullest
+    KV pool (``pool``: pages in use, held ones included) least full, since a rank copies held pages out only once its
+    pool nears the limit; then the least own load, the least own pool, the lower rank. A rank where the request does
+    not fit (KV pool, running cap) only when it fits nowhere.
 
     The candidates are the ranks that take requests: an inactive rank's loads are stale and a draining rank's leave."""
+    pool = pool or [0] * len(tokens)
     max_reqs, max_tokens = max(reqs[r] for r in candidates), max(tokens[r] for r in candidates)
+    max_pool = max(pool[r] for r in candidates)
     best, best_key = -1, None
     for r in candidates:
-        n, c = reqs[r] + 1, tokens[r] + new_tokens
+        n, c, p = reqs[r] + 1, tokens[r] + new_tokens, pool[r] + new_tokens
         key = (not fits(r, tokens, reqs, cap_tokens, cap_reqs, new_tokens),
-               req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), req_cost_tokens * n + c, r)
+               req_cost_tokens * max(max_reqs, n) + max(max_tokens, c), max(max_pool, p), req_cost_tokens * n + c, p, r)
         if best_key is None or key < best_key:
             best, best_key = r, key
     return best
@@ -244,6 +250,8 @@ class DecodePlacementBudget:
         self.dispatched = [0] * n
         self.tokens = [0] * n
         self.reqs = [0] * n
+        # KV pool in use, pages a finished request left held included (num_total_tokens), plus the in-flight tokens.
+        self.pool = [0] * n
         self._warned_no_context = False
         # Re-binds not yet visible in the gathered loads (the KV still moving): (time, rank, cost).
         self.rebind_horizon_s = rebind_horizon_s
@@ -275,6 +283,7 @@ class DecodePlacementBudget:
                 self.inflight_tokens[r] -= ledger.popleft()[1]
             self.tokens[r] = context + self.inflight_tokens[r]
             self.reqs[r] = self.snap_reqs[r] + len(ledger)
+            self.pool[r] = load.num_total_tokens + self.inflight_tokens[r]
 
     def record(self, rank, new_tokens):
         """A request about to be sent to ``rank``, numbered ``dispatched[rank]``: every controller path that sends a
@@ -284,10 +293,11 @@ class DecodePlacementBudget:
         self.inflight_tokens[rank] += new_tokens
         self.tokens[rank] += new_tokens
         self.reqs[rank] += 1
+        self.pool[rank] += new_tokens
 
     def dispatch(self, candidates, new_tokens) -> int:
         rank = pick_rank(candidates, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens,
-                         self.req_cost_tokens)
+                         self.req_cost_tokens, self.pool)
         self.record(rank, new_tokens)
         return rank
 
@@ -295,7 +305,7 @@ class DecodePlacementBudget:
         """A request whose prefill just completed: ``step_pick`` on the snapshot loads plus the in-flight ledger
         (under bind at landing every request a rank holds has landed)."""
         rank = step_pick(candidates, self.tokens, self.reqs, self.cap_tokens, self.cap_reqs, new_tokens,
-                         self.req_cost_tokens)
+                         self.req_cost_tokens, self.pool)
         self.record(rank, new_tokens)
         return rank
 
