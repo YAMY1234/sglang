@@ -1,0 +1,7 @@
+python/sglang/kernels/ops/moe/q38fce_front.py
+python/sglang/kernels/ops/moe/q38fce_tep.py
+python/sglang/kernels/ops/trtllm_cute/moe_decode_front.py
+python/sglang/srt/layers/moe/moe_runner/decode_front.py
+python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+python/sglang/srt/layers/moe/moe_runner/q38_fin_f.py
+python/sglang/srt/model_executor/runner_backend/q38_ab.py

@@ -1,0 +1,7 @@
+344596038cb77e6a7661adad1ddd04634b2f03e3  python/sglang/kernels/ops/moe/q38fce_front.py
+d2697caa8662f4a14c0ff3eae3a0bc65b3648965  python/sglang/kernels/ops/moe/q38fce_tep.py
+4aeb91cb4826e5b8b4068b85326cda86e0c3e71d  python/sglang/kernels/ops/trtllm_cute/moe_decode_front.py
+bee9dbcbf96c32aa259e0bbcaa280c4875e1961a  python/sglang/srt/layers/moe/moe_runner/decode_front.py
+028a92fa4a3d308dc31480a1abae16836b180bef  python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+d99034de4ff3c860dad43f4a7f2a2950493a9e4a  python/sglang/srt/layers/moe/moe_runner/q38_fin_f.py
+34a167f8fecae4d600511b617472d11bfa659d2d  python/sglang/srt/model_executor/runner_backend/q38_ab.py
