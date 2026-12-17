@@ -37,7 +37,7 @@ def _split_k(rows, channels, width):
 
 
 def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
-        window, intermediate_indices, pad_slot=-1):
+        window, intermediate_indices, pad_slot=-1, out=None):
     """Return packed BF16[M,Npacked] and convolved BF16[M,Nqkv].
 
     State/window are mutated exactly at their supplied strides. Padded sequence
@@ -45,6 +45,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     the native conv; z/b/a projection still executes. All packed output
     columns currently contain the raw BF16 projection, including q/k/v.
     PDL consumers must issue their existing grid-dependency wait.
+    out (GDN5 LMP): (packed, conv_out) to write instead of new tensors, e.g. Lamport slots a core polls.
     """
     rows, width = x.shape
     channels = conv_weight.shape[0]
@@ -66,8 +67,15 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         raise ValueError('native width-four convolution required')
     if conv_state.shape[2] < 3 or window.shape[1:4] != (4, channels, 3):
         raise ValueError('native three-history/four-step window required')
-    packed = torch.empty((rows, packed_width), device=x.device, dtype=x.dtype)
-    conv_out = torch.empty((rows, channels), device=x.device, dtype=x.dtype)
+    if out is not None:
+        packed, conv_out = out
+        if (packed.shape != (rows, packed_width) or conv_out.shape != (rows, channels)
+                or not packed.is_contiguous() or not conv_out.is_contiguous()
+                or packed.dtype != x.dtype or conv_out.dtype != x.dtype):
+            raise ValueError("out must be contiguous BF16 [rows, packed] and [rows, channels]")
+    else:
+        packed = torch.empty((rows, packed_width), device=x.device, dtype=x.dtype)
+        conv_out = torch.empty((rows, channels), device=x.device, dtype=x.dtype)
     # GEMM kernel-M = output channel; kernel-N = token. No repack/copy.
     a = packed_weight.unsqueeze(-1)
     b = x.unsqueeze(-1)

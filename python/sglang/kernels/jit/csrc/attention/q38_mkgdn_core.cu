@@ -47,6 +47,12 @@ typedef unsigned int u32;
 #ifndef VROWS
 #define VROWS 128
 #endif
+#ifndef LMP
+#define LMP 0  // GDN5: the step's activations by Lamport polls (sentinel 0xFFFF), not after griddepcontrol.wait
+#endif
+#if LMP && !FUSED_NORM
+#error LMP needs the fused norm (z is one of the polled inputs)
+#endif
 #define MT (VROWS / (16 * NW))
 #if FUSED_NORM && VROWS != 128
 #error full-head RMS requires VROWS=128
@@ -145,6 +151,43 @@ __device__ __forceinline__ void kred(float (&acc)[4], const U4 (&A)[4], const U4
       mma16816(acc, word(A[c], 2 * e), 0u, word(A[c], 2 * e + 1), 0u, word(B[c], 2 * e), word(B[c], 2 * e + 1));
 }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+#if LMP
+// GDN5 LMP: the front stores BF16 with cvt.rn (NaN -> 0x7FFF), so 0xFFFF never is a stored value. Every polled
+// element is checked on its own, so the front's store width does not matter. The loads bypass L1.
+__device__ __forceinline__ U4 ldv16(const void* p) {
+  U4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)
+               : "memory");
+  return v;
+}
+__device__ __forceinline__ u16 ldv2(const void* p) {
+  u16 v;
+  asm volatile("ld.volatile.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ bool sent32(u32 w) { return (w & 0xffffu) == 0xffffu || (w >> 16) == 0xffffu; }
+__device__ __forceinline__ bool sent16(const U4& v) { return sent32(v.x) | sent32(v.y) | sent32(v.z) | sent32(v.w); }
+// After the front's grid completed (griddepcontrol.wait: all its stores visible, including slots this CTA does not
+// poll) and every CTA of the value-head group loaded the shared q / k (cluster barrier), the slots go back to the
+// sentinel: v, z, a, b of this head; q and k of the key head by the group's first CTA.
+__device__ __forceinline__ void lmp_tail(const Params& p, long long row0, int hv, int hk, int tid) {
+  pdl_wait();
+  asm volatile("barrier.cluster.wait;" ::: "memory");
+  U4 S;
+  S.x = S.y = S.z = S.w = 0xffffffffu;
+  const int t = (tid & 63) >> 4, c = (tid & 15) * 8;
+  if (tid < 64)
+    st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + c, S);
+  else
+    st16(const_cast<u16*>(p.z) + (row0 + t) * p.z_stride + hv * VD + c, S);
+  if (hv % (HV / HK) == 0)
+    st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + (tid < 64 ? 0 : HK * KD) + hk * KD + c, S);
+  if (tid < TT) {
+    const_cast<u16*>(p.a)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+    const_cast<u16*>(p.b)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
+  }
+}
+#endif
 __device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 
 // Holds the loads that `dep` reads (one word of each) ahead of griddepcontrol.wait, which ptxas may otherwise sink
@@ -250,6 +293,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       p.o_out[((row0 + t) * HV + hv) * VD + tid] = 0;
 #endif
     }
+#if LMP
+    asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+    lmp_tail(p, row0, hv, hk, tid);
+#endif
     return;
   }
   const float negAexp = -__expf(p.A_log[hv]);
@@ -346,6 +393,55 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #endif
 
   STAMP(1, bflo(H[1][1][3].w) + bflo(H[0][0][0].x) + rscale);
+#if LMP
+  const u16* xr = p.x + (row0 + (r < TT ? r : 0)) * p.x_stride;
+  const bool rowok = r < TT;
+  const bool ok0 = t0 < TT, ok1 = t1 < TT;
+  U4 QN[4], KR[4];  // normalized q (BF16) and raw k rows; rows r >= TT zero
+  U4 QR[4];
+  // v / z of this lane's (v, t): [m][(h, t)] = (h0, t0), (h0, t1), (h1, t0), (h1, t1)
+  u16 vr[MT][4], zr[MT][4];
+  u16 ar = 0, br_ = 0;
+  // ---------------- no wait: poll the step's activations until no element holds the sentinel ----------------
+  {
+    const long long t_lim = clock64();
+    for (;;) {
+      bool bad = false;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        QR[c] = rowok ? ldv16(xr + hk * KD + 32 * c + 8 * q) : zero4();
+        KR[c] = rowok ? ldv16(xr + HK * KD + hk * KD + 32 * c + 8 * q) : zero4();
+      }
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int v = vb + 16 * m + 8 * h + r;
+          const u16* xv = p.x + 2 * HK * KD + hv * VD + v;
+          const u16* zv = p.z + hv * VD + v;
+          vr[m][2 * h] = ok0 ? ldv2(xv + (row0 + t0) * p.x_stride) : (u16)0;
+          vr[m][2 * h + 1] = ok1 ? ldv2(xv + (row0 + t1) * p.x_stride) : (u16)0;
+          zr[m][2 * h] = ok0 ? ldv2(zv + (row0 + t0) * p.z_stride) : (u16)0;
+          zr[m][2 * h + 1] = ok1 ? ldv2(zv + (row0 + t1) * p.z_stride) : (u16)0;
+        }
+      if (lane < TT) {
+        ar = ldv2(p.a + (row0 + lane) * p.ab_stride + hv);
+        br_ = ldv2(p.b + (row0 + lane) * p.ab_stride + hv);
+        bad |= ar == 0xffff || br_ == 0xffff;
+      }
+#pragma unroll
+      for (int c = 0; c < 4; ++c) bad |= sent16(QR[c]) || sent16(KR[c]);
+#pragma unroll
+      for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) bad |= vr[m][i] == 0xffff || zr[m][i] == 0xffff;
+      if (!bad) break;
+      if (clock64() - t_lim > (1ll << 33)) __trap();  // ~3.5 s: a front that never stores is a bug, not a wait
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+  STAMP(2, bflo(QR[0].x) + bflo(KR[3].w));
+#else
   // ---------------- the wait: the step's activations from here on ----------------
   pdl_wait();
   STAMP(2, 0.f);
@@ -383,6 +479,7 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     ar = p.a[(row0 + lane) * p.ab_stride + hv];
     br_ = p.b[(row0 + lane) * p.ab_stride + hv];
   }
+#endif
   float kmul;       // 1 / |k_r|
   {
     float sq[4] = {0.f, 0.f, 0.f, 0.f}, sk[4] = {0.f, 0.f, 0.f, 0.f};
@@ -821,6 +918,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
 #endif
 #endif  // FUSED_NORM
+#if LMP
+  lmp_tail(p, row0, hv, hk, tid);
+#endif
 #if PROF
   if (lane == 0) {
     const long long end = prof_time();
