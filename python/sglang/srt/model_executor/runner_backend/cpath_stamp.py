@@ -1,15 +1,17 @@
 """CPATH1 profiler-off per-launch stamps for CuTe DSL kernels (measurement only; off unless SGLANG_CPATH1_STAMP=<dir>).
 
 install() wraps cute.arch.griddepcontrol_wait / griddepcontrol_launch_dependents at trace time. Lane 0 of every warp
-that executes one records %globaltimer into a device ring slot picked by %gridid (slot = gridid mod N, 16 x u64):
+of the first and the last CTA of a launch records %globaltimer into line 0 / 1 of the launch's ring slot (slot =
+%gridid mod N, 2 lines x 16 u64; one line per sampled CTA keeps red contention at ~warps x stamps per line):
   0 gridid | 1 epoch<<40 | cid | 2/3 PRE min/max (arrival at the wait) | 4/5 RET min/max (return from the wait) |
   6/7 TRIG min/max (launch_dependents) | 8/9 ENTRY | 10/11 EXIT | 12/13 X1 | 14/15 X2 (the last four: NVRTC kernels
   built with cuda_defs(), e.g. q38_mkgdn_core: X1 = prologue loads landed, X2 = first activation data used).
 Times are globaltimer ns mod 2^40; max fields hold epoch<<40 | t and min fields epoch<<40 | (2^40-1-t), with
-epoch = (gridid >> log2 N) mod 2^24, so red.max keeps the newest launch's extreme over its CTAs and warps.
+epoch = (gridid >> log2 N) mod 2^24. A CUDA graph node keeps its %gridid on every replay, so the ring is sampled one
+round at a time: q38_ab.tick() calls sample() every round; at block position SGLANG_CPATH1_SAMPLE_AT it zeroes the
+ring before that round's replay, and at the next round it copies the ring (that one round: verify + draft island)
+to pinned memory in stream order; the copy is written later to <dir>/d-r<rank>-p<pid>-<n>.npz.
 The ring address is baked into every traced kernel: boot with the CuTe DSL disk cache off (tep4ab MB_DSLCC=0).
-q38_ab.tick() calls on_switch() at each arm switch: the ring (holding the finished block) is copied to pinned host
-memory in stream order, and the copy is written at the next switch to <dir>/d-r<rank>-p<pid>-<n>.npz.
 Kernel identities (cid) go to <dir>/cid-p<pid>.tsv at trace time.
 """
 
@@ -23,9 +25,11 @@ import sys
 logger = logging.getLogger(__name__)
 
 DIR = os.environ.get("SGLANG_CPATH1_STAMP", "")
-LOG2N = int(os.environ.get("SGLANG_CPATH1_RING_LOG2") or 16)
+LOG2N = int(os.environ.get("SGLANG_CPATH1_RING_LOG2") or 14)
 N = 1 << LOG2N
-MAXV = int(os.environ.get("SGLANG_CPATH1_VISITS") or 3)  # dumps per arm: block visits 1..MAXV (visit 0 skipped)
+MAXV = int(os.environ.get("SGLANG_CPATH1_VISITS") or 40)  # sampled rounds per arm (block visit 0 skipped)
+SAMPLE_AT = int(os.environ.get("SGLANG_CPATH1_SAMPLE_AT") or 20)  # block position of the sampled round
+W = N * 32  # ring words (2 lines x 16 u64 per slot); the DLYK table follows
 M40 = (1 << 40) - 1
 
 _ring = None
@@ -36,12 +40,12 @@ _visits: dict = {}
 _ndump = [0]
 _nsites = [0]
 _installed = [False]
-# CPATH1 DLYK delay probe. Boot env SGLANG_CPATH1_DLYK="REGEX@POS;..." (read at trace time, at most NT rules) puts a
+# CPATH1 DLYK delay probe. Boot env SGLANG_CPATH1_DLYK="REGEX@POS|..." (read at trace time, at most NT rules) puts a
 # spin at POS (pre: before griddepcontrol.wait, post: after it, trig: before launch_dependents) in every warp that
 # reaches it, in each kernel whose cid description matches REGEX (re.search). Rule r spins table[r] SM clocks, read
 # at run time from the ring tail, so a q38_ab arm sets it with SGLANG_CPATH1_DLYV="c0,c1,..." (set_dlyv; default 0).
 NT = 16
-_DLYK = [(r.rsplit("@", 1)[0], r.rsplit("@", 1)[1]) for r in (os.environ.get("SGLANG_CPATH1_DLYK") or "").split(";")
+_DLYK = [(r.rsplit("@", 1)[0], r.rsplit("@", 1)[1]) for r in (os.environ.get("SGLANG_CPATH1_DLYK") or "").split("|")
          if r.strip()][:NT]
 _DESC: dict = {}
 _nspin = [0]
@@ -65,7 +69,7 @@ def alloc() -> int:
 
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CPATH1 stamp ring must be allocated before graph capture")
-        _ring = torch.zeros(N * 16 + NT, dtype=torch.int64, device="cuda")  # tail: DLYK rule table
+        _ring = torch.zeros(W + NT, dtype=torch.int64, device="cuda")  # tail: DLYK rule table
         _base = _ring.data_ptr()
         logger.info("CPATH1_STAMP ENGAGED rank=%d pid=%d dev=%d base=0x%x slots=%d dir=%s", _rank(), os.getpid(),
                     torch.cuda.current_device(), _base, N, DIR)
@@ -125,16 +129,25 @@ def _cid() -> int:
     return _register(key, obj)
 
 
-def _asm(fmin: int, fmax: int, cid: int) -> str:
-    return ("{\n.reg .pred cp1p;\n.reg .u32 cp1l;\n.reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
-            "mov.u32 cp1l, %laneid;\nsetp.eq.u32 cp1p, cp1l, 0;\nmov.u64 cp1g, %gridid;\nmov.u64 cp1t, %globaltimer;\n"
+def _asm(fmin: int, fmax: int, cid: int, k: int) -> str:
+    go, end = "CP1G%d" % k, "CP1E%d" % k
+    return ("{\n.reg .pred cp1p;\n.reg .u32 cp1l, cp1x, cp1y, cp1z, cp1n, cp1m, cp1k, cp1i;\n"
+            ".reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
+            "mov.u32 cp1l, %laneid;\nsetp.ne.u32 cp1p, cp1l, 0;\n@cp1p bra " + end + ";\n"
+            "mov.u32 cp1x, %ctaid.x;\nmov.u32 cp1y, %ctaid.y;\nmov.u32 cp1z, %ctaid.z;\n"
+            "mov.u32 cp1n, %nctaid.x;\nmov.u32 cp1m, %nctaid.y;\nmov.u32 cp1k, %nctaid.z;\n"
+            "mad.lo.u32 cp1i, cp1z, cp1m, cp1y;\nmad.lo.u32 cp1i, cp1i, cp1n, cp1x;\n"
+            "mul.lo.u32 cp1m, cp1m, cp1n;\nmul.lo.u32 cp1k, cp1k, cp1m;\nsub.u32 cp1k, cp1k, 1;\n"
+            "mov.u64 cp1s, 0;\nsetp.eq.u32 cp1p, cp1i, 0;\n@cp1p bra " + go + ";\n"
+            "mov.u64 cp1s, 128;\nsetp.ne.u32 cp1p, cp1i, cp1k;\n@cp1p bra " + end + ";\n" + go + ":\n"
+            f"mov.u64 cp1g, %gridid;\nmov.u64 cp1t, %globaltimer;\n"
             f"and.b64 cp1t, cp1t, {M40};\nshr.u64 cp1e, cp1g, {LOG2N};\nand.b64 cp1e, cp1e, 16777215;\n"
-            f"shl.b64 cp1e, cp1e, 40;\nand.b64 cp1s, cp1g, {N - 1};\nshl.b64 cp1s, cp1s, 7;\n"
-            f"mov.u64 cp1a, {_base};\nadd.u64 cp1a, cp1a, cp1s;\n"
-            f"or.b64 cp1v, cp1e, cp1t;\n@cp1p red.global.max.u64 [cp1a+{8 * fmax}], cp1v;\n"
-            f"sub.u64 cp1v, {M40}, cp1t;\nor.b64 cp1v, cp1e, cp1v;\n@cp1p red.global.max.u64 [cp1a+{8 * fmin}], cp1v;\n"
-            f"or.b64 cp1v, cp1e, {cid};\n@cp1p red.global.max.u64 [cp1a+8], cp1v;\n"
-            "@cp1p red.global.max.u64 [cp1a], cp1g;\n}\n")
+            f"shl.b64 cp1e, cp1e, 40;\nand.b64 cp1a, cp1g, {N - 1};\nshl.b64 cp1a, cp1a, 8;\nadd.u64 cp1a, cp1a, cp1s;\n"
+            f"mov.u64 cp1v, {_base};\nadd.u64 cp1a, cp1a, cp1v;\n"
+            f"or.b64 cp1v, cp1e, cp1t;\nred.global.max.u64 [cp1a+{8 * fmax}], cp1v;\n"
+            f"sub.u64 cp1v, {M40}, cp1t;\nor.b64 cp1v, cp1e, cp1v;\nred.global.max.u64 [cp1a+{8 * fmin}], cp1v;\n"
+            f"or.b64 cp1v, cp1e, {cid};\nred.global.max.u64 [cp1a+8], cp1v;\n"
+            "red.global.max.u64 [cp1a], cp1g;\n" + end + ":\n}\n")
 
 
 def _rules(cid: int, pos: str) -> list:
@@ -152,7 +165,7 @@ def _load(r: int, loc=None, ip=None):
     from cutlass.cutlass_dsl import T
 
     alloc()
-    return llvm.inline_asm(T.i64(), [], "ld.global.cg.u64 $0, [%d];" % (_base + N * 128 + 8 * r), "=l,~{memory}",
+    return llvm.inline_asm(T.i64(), [], "ld.global.cg.u64 $0, [%d];" % (_base + 8 * W + 8 * r), "=l,~{memory}",
                            has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
@@ -175,7 +188,7 @@ def set_dlyv(value) -> None:
 
     alloc()
     v = [int(x) for x in (value or "").split(",") if x.strip()][:NT]
-    _ring[N * 16:].copy_(torch.tensor(v + [0] * (NT - len(v)), dtype=torch.int64))
+    _ring[W:].copy_(torch.tensor(v + [0] * (NT - len(v)), dtype=torch.int64))
     if tuple(v) not in _dlyv_seen:
         _dlyv_seen.add(tuple(v))
         logger.info("SGLANG_CPATH1_DLYV ENGAGED rank=%d clocks=%s rules=%s", _rank(), v, _DLYK)
@@ -186,7 +199,7 @@ def _emit(fmin: int, fmax: int, cid: int, loc=None, ip=None) -> None:
 
     alloc()
     _nsites[0] += 1
-    llvm.inline_asm(res=None, operands_=[], asm_string=_asm(fmin, fmax, cid), constraints="~{memory}",
+    llvm.inline_asm(res=None, operands_=[], asm_string=_asm(fmin, fmax, cid, _nsites[0]), constraints="~{memory}",
                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
@@ -235,31 +248,43 @@ def _flush(wait: bool = False) -> None:
             keep.append((ev, hb, meta))
             continue
         ev.synchronize()
-        a = hb.numpy().reshape(N, 16)
-        rows = a[a[:, 0] != 0].copy()
+        a = hb.numpy().reshape(2 * N, 16)
+        nz = np.nonzero(a[:, 0])[0]
         try:
-            np.savez(os.path.join(DIR, "d-r%d-p%d-%03d.npz" % (meta["rank"], os.getpid(), meta["n"])), rows=rows,
-                     meta=np.array(json.dumps(meta)))
+            np.savez(os.path.join(DIR, "d-r%d-p%d-%03d.npz" % (meta["rank"], os.getpid(), meta["n"])), rows=a[nz].copy(),
+                     line=nz.astype(np.int32), meta=np.array(json.dumps(meta)))
         except OSError as e:
             logger.warning("CPATH1_STAMP dump failed: %s", e)
+        _free.append(hb)
     _pending[:] = keep
 
 
-def on_switch(arm: int, bs: int, rnd: int) -> None:
-    """Arm `arm` just finished a block (q38_ab.tick, before the next arm is applied): copy the ring in stream order."""
+_armed: list = []  # [arm, bs, round, visit] of the round whose replay the cleared ring is recording
+_free: list = []
+
+
+def sample(arm: int, bs: int, rnd: int, pos: int) -> None:
+    """Every q38_ab round, after its arm is applied and before its replay (current stream)."""
     if _ring is None or not DIR:
         return
     import torch
 
+    if _armed:
+        a, b, r, v = _armed.pop()
+        hb = _free.pop() if _free else torch.empty(W, dtype=torch.int64, pin_memory=True)
+        hb.copy_(_ring[:W], non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        _ndump[0] += 1
+        _pending.append((ev, hb, dict(arm=a, visit=v, bs=b, round=r, rank=_rank(), n=_ndump[0], sites=_nsites[0],
+                                      cids=len(_cids), log2n=LOG2N, lines=2)))
+        return
     _flush()
+    if pos != SAMPLE_AT:
+        return
     v = _visits.get(arm, 0)
     _visits[arm] = v + 1
     if not 1 <= v <= MAXV:
         return
-    hb = torch.empty(N * 16, dtype=torch.int64, pin_memory=True)
-    hb.copy_(_ring, non_blocking=True)
-    ev = torch.cuda.Event()
-    ev.record()
-    _ndump[0] += 1
-    _pending.append((ev, hb, dict(arm=arm, visit=v, bs=bs, round=rnd, rank=_rank(), n=_ndump[0], sites=_nsites[0],
-                                  cids=len(_cids), log2n=LOG2N)))
+    _ring[:W].zero_()
+    _armed.append([arm, bs, rnd, v])

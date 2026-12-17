@@ -144,21 +144,26 @@ __device__ __forceinline__ void kred(float (&acc)[4], const U4 (&A)[4], const U4
     for (int e = 0; e < 2; ++e)
       mma16816(acc, word(A[c], 2 * e), 0u, word(A[c], 2 * e + 1), 0u, word(B[c], 2 * e), word(B[c], 2 * e + 1));
 }
-// CPATH1 (measurement only, off unless the host passes CPATH1_BASE): profiler-off %globaltimer stamps into the
-// cpath_stamp ring slot of this launch (%gridid mod 2^CPATH1_LOG2N, 16 x u64; fields as cpath_stamp.py).
+// CPATH1 (measurement only, off unless the host passes CPATH1_BASE): profiler-off %globaltimer stamps, lane 0 of every
+// warp of the first and the last CTA only, into line (first: 0, last: 1) of this launch's cpath_stamp ring slot
+// (%gridid mod 2^CPATH1_LOG2N, 2 lines x 16 x u64; fields as cpath_stamp.py).
 #ifdef CPATH1_BASE
 template <int FMIN, int FMAX>
 __device__ __forceinline__ void cp1_stamp() {
+  const unsigned lin = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+  if ((threadIdx.x & 31) != 0 || (lin != 0 && lin != gridDim.x * gridDim.y * gridDim.z - 1)) return;
+  const unsigned long long line = lin == 0 ? 0ull : 128ull;
   asm volatile(
-      "{\n.reg .pred cp1p;\n.reg .u32 cp1l;\n.reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
-      "mov.u32 cp1l, %%laneid;\nsetp.eq.u32 cp1p, cp1l, 0;\nmov.u64 cp1g, %%gridid;\nmov.u64 cp1t, %%globaltimer;\n"
+      "{\n.reg .u64 cp1g, cp1e, cp1s, cp1t, cp1a, cp1v;\n"
+      "mov.u64 cp1g, %%gridid;\nmov.u64 cp1t, %%globaltimer;\n"
       "and.b64 cp1t, cp1t, 1099511627775;\nshr.u64 cp1e, cp1g, %2;\nand.b64 cp1e, cp1e, 16777215;\n"
-      "shl.b64 cp1e, cp1e, 40;\nand.b64 cp1s, cp1g, %3;\nshl.b64 cp1s, cp1s, 7;\nadd.u64 cp1a, %4, cp1s;\n"
-      "or.b64 cp1v, cp1e, cp1t;\n@cp1p red.global.max.u64 [cp1a+%1], cp1v;\n"
-      "sub.u64 cp1v, 1099511627775, cp1t;\nor.b64 cp1v, cp1e, cp1v;\n@cp1p red.global.max.u64 [cp1a+%0], cp1v;\n"
-      "or.b64 cp1v, cp1e, %5;\n@cp1p red.global.max.u64 [cp1a+8], cp1v;\n@cp1p red.global.max.u64 [cp1a], cp1g;\n}\n"
+      "shl.b64 cp1e, cp1e, 40;\nand.b64 cp1s, cp1g, %3;\nshl.b64 cp1s, cp1s, 8;\nadd.u64 cp1s, cp1s, %6;\n"
+      "add.u64 cp1a, %4, cp1s;\n"
+      "or.b64 cp1v, cp1e, cp1t;\nred.global.max.u64 [cp1a+%1], cp1v;\n"
+      "sub.u64 cp1v, 1099511627775, cp1t;\nor.b64 cp1v, cp1e, cp1v;\nred.global.max.u64 [cp1a+%0], cp1v;\n"
+      "or.b64 cp1v, cp1e, %5;\nred.global.max.u64 [cp1a+8], cp1v;\nred.global.max.u64 [cp1a], cp1g;\n}\n"
       ::"n"(8 * FMIN), "n"(8 * FMAX), "n"(CPATH1_LOG2N), "n"((1 << CPATH1_LOG2N) - 1),
-      "l"((unsigned long long)CPATH1_BASE), "n"(CPATH1_CID)
+      "l"((unsigned long long)CPATH1_BASE), "n"(CPATH1_CID), "l"(line)
       : "memory");
 }
 #define CP1(a, b) cp1_stamp<a, b>()
