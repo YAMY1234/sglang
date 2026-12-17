@@ -980,11 +980,9 @@ def fold_logits(lp, hidden, lm_head, shard, tp_group):
         raise RuntimeError(f"TSEL2_FOLD: the lm_head did not take the fold (rows {rows})")
     key = (rows, torch.cuda.is_current_stream_capturing())
     if key not in _fold_logged:
-        import logging
-
         _fold_logged.add(key)
-        logging.getLogger(__name__).info("TSEL2_FOLD ENGAGED site=lmhead rows=%d capturing=%d rank=%d start=%d",
-                                         rows, int(key[1]), pk.rank, shard.start)
+        print(f"TSEL2_FOLD ENGAGED site=lmhead rows={rows} capturing={int(key[1])} rank={pk.rank} start={shard.start}",
+              flush=True)
     return logits
 
 
@@ -1054,12 +1052,11 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
     )
     _s1_log("K1 ENGAGED", rows=rows, fold=int(fold))
     if fold:
-        if ("k1", rows, torch.cuda.is_current_stream_capturing()) not in _fold_logged:
-            import logging
-
-            _fold_logged.add(("k1", rows, torch.cuda.is_current_stream_capturing()))
-            logging.getLogger(__name__).info("TSEL2_FOLD ENGAGED site=k1 rows=%d capturing=%d rank=%d", rows,
-                                             int(torch.cuda.is_current_stream_capturing()), pk.rank)
+        cap = torch.cuda.is_current_stream_capturing()
+        if ("k1", rows, cap) not in _fold_logged:
+            _fold_logged.add(("k1", rows, cap))
+            print(f"TSEL2_FOLD ENGAGED site=k1 rows={rows} capturing={int(cap)} rank={pk.rank} check={int(FOLD_CHECK)}",
+                  flush=True)
         if FOLD_CHECK:
             # this rank's pushed words (as K1 gathered them) vs tail1_top20 on the served logits; device-side
             ref = tail1_top20(x, shard.start, st)
