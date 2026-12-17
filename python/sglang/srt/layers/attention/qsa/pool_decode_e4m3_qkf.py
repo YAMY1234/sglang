@@ -275,9 +275,10 @@ def _addr(t, crd):
 class _SplitKFoldKernel(_SplitKKernel):
     """_SplitKKernel with the q/k norm-rope and the new-K/V store folded in (see the module notes)."""
 
-    def __init__(self, *, rows, heads, eps, mrope, **kw):
+    def __init__(self, *, rows, heads, eps, mrope, diag=0, **kw):
         assert 1 <= rows <= MAX_ROWS
         self.rows, self.heads, self.eps, self.mrope = rows, heads, float(eps), bool(mrope)
+        self.diag = int(diag)  # timing bisection only (wrong output): 1 no norm math, 2 no cos/sin, 4 no x/v, 8 no patch
         self.nr = kw["group"] + rows  # norm rows: the CTA's query heads, then every new token's k row
         super().__init__(**kw)
 
@@ -540,10 +541,11 @@ class _SplitKFoldKernel(_SplitKKernel):
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             n = s % nr
-            if s < nr:  # quarter 0 = the rotary dims
-                tok = cutlass.select_(n < group, row, cutlass.min(cutlass.max(n - group, 0), rows - 1))
-                for h in cutlass.range_constexpr(2):
-                    posv[2 * si + h] = cutlass.Int32(_ldg_b64(_addr(mPos, (axv[2 * si + h], tok))))
+            if const_expr(not (self.diag & 2)):
+                if s < nr:  # quarter 0 = the rotary dims
+                    tok = cutlass.select_(n < group, row, cutlass.min(cutlass.max(n - group, 0), rows - 1))
+                    for h in cutlass.range_constexpr(2):
+                        posv[2 * si + h] = cutlass.Int32(_ldg_b64(_addr(mPos, (axv[2 * si + h], tok))))
         xv = cute.make_rmem_tensor(cute.make_layout((2 * spw,), stride=(1,)), cutlass.Float32)
         xr = cute.make_rmem_tensor(cute.make_layout((spw,), stride=(1,)), cutlass.Int32)
         for si in cutlass.range_constexpr(spw):
@@ -554,8 +556,9 @@ class _SplitKFoldKernel(_SplitKKernel):
             ka = _addr(mKR, (cutlass.min(cutlass.max(n - group, 0), rows - 1), kvh * dim + e))
             xa = cutlass.Int64(cutlass.select_(n < group, qa, ka))
             x2 = cutlass.Int32(0)
-            if s < nseg:
-                x2 = _ldg_b32(xa)
+            if const_expr(not (self.diag & 4)):
+                if s < nseg:
+                    x2 = _ldg_b32(xa)
             xr[si] = x2
         vr = cute.make_rmem_tensor(cute.make_layout((vpw,), stride=(1,)), cutlass.Int32)
         for si in cutlass.range_constexpr(vpw):
@@ -563,8 +566,9 @@ class _SplitKFoldKernel(_SplitKKernel):
             t = cutlass.min(s // 4, rows - 1)
             e = (s % 4) * 64 + 2 * lane
             v2 = cutlass.Int32(0)
-            if s < vseg:
-                v2 = _ldg_b32(_addr(mVR, (t, kvh * dim + e)))
+            if const_expr(not (self.diag & 4)):
+                if s < vseg:
+                    v2 = _ldg_b32(_addr(mVR, (t, kvh * dim + e)))
             vr[si] = v2
         locs = cute.make_rmem_tensor(cute.make_layout((rows,), stride=(1,)), cutlass.Int64)
         for r in cutlass.range_constexpr(rows):
@@ -583,24 +587,26 @@ class _SplitKFoldKernel(_SplitKKernel):
         cs.fill(0.0)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
-            if s < nr:
-                for h in cutlass.range_constexpr(2):
-                    ca = _addr(mCS, (posv[2 * si + h], (2 * lane + h) % 32))
-                    cs[4 * si + h] = _ldg_f32(ca)
-                    cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
+            if const_expr(not (self.diag & 2)):
+                if s < nr:
+                    for h in cutlass.range_constexpr(2):
+                        ca = _addr(mCS, (posv[2 * si + h], (2 * lane + h) % 32))
+                        cs[4 * si + h] = _ldg_f32(ca)
+                        cs[4 * si + 2 + h] = _ldg_f32(ca + 4 * 32)
         for si in cutlass.range_constexpr(spw):
             s = warp_i + si * WARPS
             xf = _bf16x2_f32(xr[si])
             xv[2 * si] = xf[0]
             xv[2 * si + 1] = xf[1]
-            p = _sq2(xf[0], xf[1])
-            p = _bfly_add(p, 16)
-            p = _bfly_add(p, 8)
-            p = _bfly_add(p, 4)
-            p = _bfly_add(p, 2)
-            p = _bfly_add(p, 1)
-            if (lane == 0) & (s < nseg):
-                _stsf(part_addr + 4 * s, p)
+            if const_expr(not (self.diag & 1)):
+                p = _sq2(xf[0], xf[1])
+                p = _bfly_add(p, 16)
+                p = _bfly_add(p, 8)
+                p = _bfly_add(p, 4)
+                p = _bfly_add(p, 2)
+                p = _bfly_add(p, 1)
+                if (lane == 0) & (s < nseg):
+                    _stsf(part_addr + 4 * s, p)
         for si in cutlass.range_constexpr(vpw):
             s = warp_i + si * WARPS
             t = cutlass.min(s // 4, rows - 1)
@@ -620,17 +626,23 @@ class _SplitKFoldKernel(_SplitKKernel):
             n = s % nr
             qq = s // nr
             e = qq * 64 + 2 * lane
-            sn = cutlass.min(s, nseg - 1) % nr
-            pw0 = _ldsf(part_addr + 4 * sn)
-            pw1 = _ldsf(part_addr + 4 * (sn + nr))
-            pw2 = _ldsf(part_addr + 4 * (sn + 2 * nr))
-            pw3 = _ldsf(part_addr + 4 * (sn + 3 * nr))
-            inv = _inv_rms(_add_rn(_add_rn(pw0, pw2), _add_rn(pw1, pw3)), cutlass.Float32(self.eps))
-            b0 = _norm(inv, xv[2 * si], wv[2 * si])
-            b1 = _norm(inv, xv[2 * si + 1], wv[2 * si + 1])
+            b0 = xv[2 * si]
+            b1 = xv[2 * si + 1]
+            if const_expr(not (self.diag & 1)):
+                sn = cutlass.min(s, nseg - 1) % nr
+                pw0 = _ldsf(part_addr + 4 * sn)
+                pw1 = _ldsf(part_addr + 4 * (sn + nr))
+                pw2 = _ldsf(part_addr + 4 * (sn + 2 * nr))
+                pw3 = _ldsf(part_addr + 4 * (sn + 3 * nr))
+                inv = _inv_rms(_add_rn(_add_rn(pw0, pw2), _add_rn(pw1, pw3)), cutlass.Float32(self.eps))
+                b0 = _norm(inv, xv[2 * si], wv[2 * si])
+                b1 = _norm(inv, xv[2 * si + 1], wv[2 * si + 1])
             o0 = b0
             o1 = b1
-            if s < nr:
+            rot = s < nr
+            if const_expr(self.diag & 1):
+                rot = s < 0
+            if rot:
                 p0 = _shfl_bfly(b0, 16)
                 p1 = _shfl_bfly(b1, 16)
                 if lane < 16:
@@ -648,20 +660,22 @@ class _SplitKFoldKernel(_SplitKKernel):
 
         # 5. Tile 0's new-token entries from sNewK / sNewV (the tile loop's first barrier publishes them); split 0
         # stores this row's new K/V (head kvh) at its write slot (no entry of this launch reads it there).
-        self._patch0(warp_i, lane, sTok, raw, nk_addr, nv_addr)
+        if const_expr(not (self.diag & 8)):
+            self._patch0(warp_i, lane, sTok, raw, nk_addr, nv_addr)
         ks0, ks1 = self.k_strides
         vs0, vs1 = self.v_strides
-        if (split == 0) & (tidx < 32):
-            lr = cutlass.Int64(mLoc[row])
-            if lr != 0:
-                c = tidx % 16
-                src = row * dim + 16 * c
-                if tidx < 16:
-                    kq = _lds128(nk_addr + src)
-                    _stg128(k_base + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kq[0], kq[1], kq[2], kq[3])
-                else:
-                    vq = _lds128(nv_addr + src)
-                    _stg128(v_base + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vq[0], vq[1], vq[2], vq[3])
+        if const_expr(not (self.diag & 8)):
+            if (split == 0) & (tidx < 32):
+                lr = cutlass.Int64(mLoc[row])
+                if lr != 0:
+                    c = tidx % 16
+                    src = row * dim + 16 * c
+                    if tidx < 16:
+                        kq = _lds128(nk_addr + src)
+                        _stg128(k_base + lr * ks0 + cutlass.Int64(kvh * ks1 + 16 * c), kq[0], kq[1], kq[2], kq[3])
+                    else:
+                        vq = _lds128(nv_addr + src)
+                        _stg128(v_base + lr * vs0 + cutlass.Int64(kvh * vs1 + 16 * c), vq[0], vq[1], vq[2], vq[3])
 
         # The rest is _SplitKKernel.kernel's steps 3..6 unchanged (scores, softmax, P V, partial store).
         accd = cute.make_rmem_tensor(cute.make_layout((16,), stride=(1,)), cutlass.Float32)
@@ -891,8 +905,8 @@ def _compile_args(qf, rows):
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk_f(rows, heads, group, width, n_splits, tps, scale, ib, ratio, map_shape, num_slots, k_strides,
-                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs):
-    kern = _SplitKFoldKernel(rows=rows, heads=heads, eps=eps, mrope=mrope, group=group, width=width,
+                       v_strides, pdl, lookup, tok_in, map_pf, eps, mrope, cargs, diag=0):
+    kern = _SplitKFoldKernel(rows=rows, heads=heads, eps=eps, mrope=mrope, diag=diag, group=group, width=width,
                              splits=n_splits, tps=tps, scale=scale, ib=ib, ratio=ratio, map_width=map_shape[1],
                              num_slots=num_slots, k_strides=k_strides, v_strides=v_strides, pdl=pdl,
                              tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=True, map_pf=map_pf)
@@ -1005,6 +1019,10 @@ def materialize(qf: QkfArgs):
     qf.gate_out.copy_(g.reshape(qf.gate_out.shape))
 
 
+def _diag() -> int:
+    return int(os.environ.get("SGLANG_QSA12_QKF_DIAG", "0"))
+
+
 def _fold_inputs(qf: QkfArgs):
     pos = _pos2(qf.positions)
     mrope = qf.positions.dim() == 2
@@ -1032,7 +1050,7 @@ def sparse_decode_e4m3_qkf(qf: QkfArgs, k_cache, v_cache, req_to_token, row_requ
     fn = _compiled_splitk_f(rows, heads, heads // kv_heads, width, n_splits, tps, float(scale), ib, ratio,
                             tuple(req_to_token.shape), k_cache.shape[0], tuple(k_cache.stride()[:2]),
                             tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in, bool(map_pf), float(qf.eps), mrope,
-                            _compile_args(qf, rows))
+                            _compile_args(qf, rows), _diag())
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(qf.q_gate, 4), _dl(qf.k, 4), _dl(qf.v, 4), _dl(qf.q_weight, 4), _dl(qf.k_weight, 4),
        _dl(qf.cos_sin_cache, 4), _dl(pos, 8), _dl(ax), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8),
@@ -1064,7 +1082,7 @@ def sparse_decode_e4m3_lookup_qkf(qf: QkfArgs, k_cache, v_cache, req_to_token, r
     fn = _compiled_splitk_f(rows, heads, heads // kv_heads, width, n_splits, tps, float(scale), width, 1,
                             tuple(req_to_token.shape), k_cache.shape[0], tuple(k_cache.stride()[:2]),
                             tuple(v_cache.stride()[:2]), bool(pdl), lookup, False, bool(map_pf), float(qf.eps),
-                            mrope, _compile_args(qf, rows))
+                            mrope, _compile_args(qf, rows), _diag())
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(qf.q_gate, 4), _dl(qf.k, 4), _dl(qf.v, 4), _dl(qf.q_weight, 4), _dl(qf.k_weight, 4),
        _dl(qf.cos_sin_cache, 4), _dl(pos, 8), _dl(ax), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8),
