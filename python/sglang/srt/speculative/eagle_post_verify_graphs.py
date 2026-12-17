@@ -558,6 +558,8 @@ class _PostVerifyGraphs:
                 "track_indices" in slot.staged, slot.load_plan is not None,
             )
             slot.replay_attested = True
+        if self._g6_late is not None:  # GLUE6: a round without a join launches the pending commit first, in order
+            self.join()
         # GLUE5: this graph, the commit event, the draft extend and the next draft as one launch
         composed = None if g5 is None else g5(slot, self._main_done)
         if host_trace.ENABLED:
@@ -573,7 +575,6 @@ class _PostVerifyGraphs:
 
             if g5_compose.late_commit():
                 # GLUE6 diagnostic: the commit leaves the post-verify -> draft extend window (launched at the join)
-                assert self._g6_late is None, "GLUE6 late commit: a round ran without a join"
                 self._g6_late = slot
                 return slot.outputs[:6]
             self._main_done.record()

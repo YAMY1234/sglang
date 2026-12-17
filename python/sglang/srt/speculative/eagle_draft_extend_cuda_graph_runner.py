@@ -752,14 +752,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             with torch.cuda.graph(graph, capture_error_mode="thread_local"):
                 self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
             n = g5_compose.num_nodes(graph)
-            hs = torch.cuda.Stream(priority=-100)
-            graph_h = torch.cuda.CUDAGraph(keep_graph=True)
-            with torch.cuda.graph(graph_h, stream=hs, capture_error_mode="thread_local"):
-                self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
-            self._g6_one = torch.zeros(1, dtype=torch.int32, device=self.device)
-            dummy = torch.cuda.CUDAGraph(keep_graph=True)
-            with torch.cuda.graph(dummy, capture_error_mode="thread_local"):
-                self._g6_one.add_(1)
         except Exception as e:  # noqa: BLE001 - any capture failure keeps the stock launches
             self._g5_meta_refused = True
             logger.warning("GLUE5 refused: draft extend metadata capture failed: %s", e)
@@ -768,20 +760,33 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             self._g5_meta_refused = True
             logger.warning("GLUE5 refused: draft extend metadata graph has %d nodes", n)
             return
-        self._g5_meta, self._g6_meta_h, self._g6_dummy = graph, graph_h, dummy
-        cs = torch.cuda.graphs.graph.default_capture_stream
-        logger.info(
-            "GLUE5 captured the draft extend metadata graph (%d nodes); GLUE6 prios meta=%s meta_h=%s dummy=%s "
-            "streams: current=%d default_capture=%s high=%d range=%s",
-            n, g5_compose.node_prios(graph.raw_cuda_graph()), g5_compose.node_prios(graph_h.raw_cuda_graph()),
-            g5_compose.node_prios(dummy.raw_cuda_graph()), torch.cuda.current_stream().priority,
-            None if cs is None else cs.priority, hs.priority, torch.cuda.Stream.priority_range(),
-        )
-        gdump = os.environ.get("SGLANG_GLUE6_GDUMP", "") if get_parallel().tp_rank == 0 else ""
-        if gdump:
-            os.makedirs(gdump, exist_ok=True)
-            for tag, g in (("meta", graph), ("meta_h", graph_h), ("dummy", dummy)):
-                g5_compose.dot(g.raw_cuda_graph(), os.path.join(gdump, f"g6-{tag}.dot"))
+        self._g5_meta = graph
+        graph_h = dummy = hs = None
+        try:  # GLUE6 diagnostics: a failure here only refuses modes 4h / 1h / 4z
+            hs = torch.cuda.Stream(priority=-100)
+            graph_h = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(graph_h, stream=hs, capture_error_mode="thread_local"):
+                self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
+            self._g6_one = torch.zeros(1, dtype=torch.int32, device=self.device)
+            dummy = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(dummy, capture_error_mode="thread_local"):
+                self._g6_one.add_(1)
+            self._g6_meta_h, self._g6_dummy = graph_h, dummy
+            cs = torch.cuda.graphs.graph.default_capture_stream
+            logger.info(
+                "GLUE5 captured the draft extend metadata graph (%d nodes); GLUE6 prios meta=%s meta_h=%s dummy=%s "
+                "streams: current=%d default_capture=%s high=%d range=%s",
+                n, g5_compose.node_prios(graph.raw_cuda_graph()), g5_compose.node_prios(graph_h.raw_cuda_graph()),
+                g5_compose.node_prios(dummy.raw_cuda_graph()), torch.cuda.current_stream().priority,
+                None if cs is None else cs.priority, hs.priority, torch.cuda.Stream.priority_range(),
+            )
+            gdump = os.environ.get("SGLANG_GLUE6_GDUMP", "") if get_parallel().tp_rank == 0 else ""
+            if gdump:
+                os.makedirs(gdump, exist_ok=True)
+                for tag, g in (("meta", graph), ("meta_h", graph_h), ("dummy", dummy)):
+                    g5_compose.dot(g.raw_cuda_graph(), os.path.join(gdump, f"g6-{tag}.dot"))
+        except Exception as e:  # noqa: BLE001 - diagnostics only
+            logger.warning("GLUE6 refused: high-priority / stand-in metadata capture failed: %s", e)
 
     def g5_key(self):
         """GLUE5: this round's merged (GLUE4) bs-1 key if captured for the current q38_ab arm, else None."""
