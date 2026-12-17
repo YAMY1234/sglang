@@ -122,7 +122,8 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "vp", "vs", "ntr")  # ntr: rig probe, no early trigger          # TEP8H vectorized pub (same ring bits): vp = FC2 rows by a 4x4 lane-group transpose,
+         "pub", "vp", "vs", "ntr", "fsm")  # rig probes: ntr = no early trigger; fsm = whole-SM smem (no dependent
+                              # CTA co-resides with an engine CTA)          # TEP8H vectorized pub (same ring bits): vp = FC2 rows by a 4x4 lane-group transpose,
                               # one 8 B store per lane per ring; vs = shared-down values staged in smem, then
                               # coalesced 2 B stores (one warp per ring)                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
@@ -177,6 +178,8 @@ class FceFront(fe.FceTep):
             self.L.shst = self.L.smem
             self.L.smem = d3._round_up(self.L.shst + RING_MAXR * 16 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
+        if "fsm" in self.opts:
+            self.L.smem = 232448
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
 
     @cute.jit
