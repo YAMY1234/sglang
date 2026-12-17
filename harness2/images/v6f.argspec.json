@@ -1,0 +1,4265 @@
+{
+"--abort-on-priority-when-disabled": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--admin-api-key": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--allow-auto-truncate": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--allowed-media-domains": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--api-key": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--asr-max-buffer-seconds": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--asr-max-concurrent-sessions": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--attention-backend": {
+"choices": [
+"triton",
+"torch_native",
+"flex_attention",
+"dsa",
+"nsa",
+"qsa",
+"dsv4",
+"compressed",
+"fa3",
+"fa4",
+"flashinfer",
+"llada2_cfg_flashinfer",
+"flashmla",
+"trtllm_mla",
+"cutedsl_mla",
+"tokenspeed_mla",
+"trtllm_mha",
+"hpc_ops",
+"minicpm_flashattn",
+"minicpm_flashinfer",
+"aiter",
+"wave",
+"intel_amx",
+"ascend",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--attention-context-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--attention-data-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--attn-cp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--attn-dp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--base-gpu-id": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--batch-notify-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--bf16-gemm-backend": {
+"choices": [
+"auto",
+"cutedsl",
+"gemv",
+"torch"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--boundary-reduction": {
+"choices": [
+"auto",
+"ar",
+"rs",
+"rsv",
+"rs+rsv"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--bucket-e2e-request-latency": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--bucket-inter-token-latency": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--bucket-time-to-first-token": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--c128-page-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--chat-template": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--checkpoint-engine-wait-weights-before-ready": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--chunked-prefill-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--completion-template": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--constrained-json-disable-any-whitespace": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--constrained-json-max-whitespace-cnt": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--constrained-json-whitespace-pattern": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--context-bucket": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--context-length": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cp-strategy": {
+"choices": [
+"zigzag",
+"interleave"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cpu-offload-gb": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--crash-dump-folder": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-backend-decode": {
+"choices": [
+"full",
+"breakable",
+"disabled"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-backend-prefill": {
+"choices": [
+"full",
+"breakable",
+"disabled"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-bs-decode": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--cuda-graph-bs-prefill": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--cuda-graph-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-max-bs-decode": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-max-bs-prefill": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-max-seq-len-prefill": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--cuda-graph-prefill-max-context": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--custom-weight-loader": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "*",
+"takes_value": true
+},
+"--data-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dcp-comm-backend": {
+"choices": [
+"ag_rs",
+"a2a",
+"fi_a2a"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dcp-replicate-q-proj": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--dcp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--debug-cuda-graph": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--debug-tensor-dump-input-file": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--debug-tensor-dump-layers": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--debug-tensor-dump-output-folder": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decode-attention-backend": {
+"choices": [
+"triton",
+"torch_native",
+"flex_attention",
+"dsa",
+"nsa",
+"qsa",
+"dsv4",
+"compressed",
+"fa3",
+"fa4",
+"flashinfer",
+"llada2_cfg_flashinfer",
+"flashmla",
+"trtllm_mla",
+"cutedsl_mla",
+"tokenspeed_mla",
+"trtllm_mha",
+"hpc_ops",
+"minicpm_flashattn",
+"minicpm_flashinfer",
+"aiter",
+"wave",
+"intel_amx",
+"ascend",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decode-context-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decode-log-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decode-warmup-batch-sizes": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--decode-warmup-prompt-len": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decoupled-spec-bind-endpoint": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decoupled-spec-connect-endpoints": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decoupled-spec-rank": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decoupled-spec-role": {
+"choices": [
+"null",
+"verifier",
+"drafter"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decrypted-config-file": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--decrypted-draft-config-file": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--deepep-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--deepep-dispatcher-output-dtype": {
+"choices": [
+"auto",
+"bf16",
+"fp8",
+"int8",
+"nvfp4"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--deepep-mode": {
+"choices": [
+"auto",
+"normal",
+"low_latency"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--deepep-v2-mode": {
+"choices": [
+"direct",
+"hybrid"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--default-chat-template-kwargs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--default-priority-value": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--delete-ckpt-after-loading": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--detokenizer-worker-num": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--device": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disable-aiter-allreduce-fusion-in-decode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-aiter-allreduce-fusion-in-prefill": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-attn-tp-gather": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-chunked-prefix-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-cuda-graph": {
+"choices": null,
+"kind": "DeprecatedStoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-cuda-graph-padding": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-custom-all-reduce": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-decode-cuda-graph": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-fast-image-processor": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-flashinfer-autotune": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-flashinfer-cutlass-moe-fp4-allgather": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-hybrid-swa-memory": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-outlines-disk-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-overlap-schedule": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-prefill-cuda-graph": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-priority-preemption": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-radix-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-shared-experts-fusion": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disable-tokenizer-batch-decode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-bootstrap-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-decode-allocation-policy": {
+"choices": [
+"early",
+"prefill_complete"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-decode-enable-offload-kvcache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-decode-enable-radix-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-decode-extra-slots": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-decode-host-receive-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-decode-late-cuda-context": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-decode-polling-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-decode-retraction-backup": {
+"choices": [
+"cpu_tensor",
+"host_pool",
+"none"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-enable-kv-checksum": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-ib-device": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-mode": {
+"choices": [
+"null",
+"prefill",
+"decode"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--disaggregation-nosync-qsa-publish": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--disaggregation-transfer-backend": {
+"choices": [
+"mooncake",
+"nixl",
+"ascend",
+"fake",
+"mori",
+"mooncake_tcp"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dist-init-addr": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dist-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dllm-algorithm": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dllm-algorithm-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dllm-fdfo": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--download-dir": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsa-decode-backend": {
+"choices": [
+"flashmla_sparse",
+"flashmla_sparse_q8",
+"flashmla_kv",
+"flashmla_auto",
+"flashinfer_sparse_mla",
+"fa3",
+"tilelang",
+"triton",
+"aiter",
+"trtllm",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsa-paged-mqa-logits-backend": {
+"choices": [
+"auto",
+"deepgemm",
+"cutedsl",
+"aiter"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsa-prefill-backend": {
+"choices": [
+"flashmla_sparse",
+"flashmla_sparse_q8",
+"flashmla_kv",
+"flashmla_auto",
+"flashinfer_sparse_mla",
+"triton_sparse_mla",
+"fa3",
+"tilelang",
+"triton",
+"aiter",
+"trtllm",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsa-topk-backend": {
+"choices": [
+"sgl-kernel",
+"torch",
+"flashinfer"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsa-triton-union": {
+"choices": [
+"0",
+"2",
+"4"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsv4-attn-backend": {
+"choices": [
+"auto",
+"flashmla",
+"flashmla_mega",
+"trtllm"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dsv4-prefill-backend": {
+"choices": [
+"auto",
+"flashmla_sparse",
+"flashmla_sparse_q8"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dtype": {
+"choices": [
+"auto",
+"half",
+"float16",
+"bfloat16",
+"float",
+"float32"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dwdp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dynamic-batch-tokenizer-batch-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--dynamic-batch-tokenizer-batch-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--elastic-ep-backend": {
+"choices": [
+"none",
+"mooncake",
+"nixl"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--elastic-ep-initial-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--elastic-ep-join-mode": {
+"choices": [
+"scale",
+"recover"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--elastic-ep-join-rank-offset": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--elastic-ep-scale-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--enable-adaptive-dispatch-to-encoder": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-aiter-allreduce-fusion": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-amd-monokernel": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-attn-tp-input-scattered": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-broadcast-mm-inputs-process": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-cache-report": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-cp-decode-attn-tp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-cudagraph-gc": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-custom-logit-processor": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-decode-warmup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-decoder-swa-bounded-replay": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-deepseek-v4-fp4-indexer": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dense-mlp-attn-tp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-deterministic-inference": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dp-attention": {
+"choices": null,
+"kind": "DeprecatedStoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dp-attention-local-control-broadcast": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dp-lm-head": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-draft-weights-cpu-backup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dsa-cache-layer-split": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dsa-fused-indexer": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dynamic-batch-tokenizer": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-dynamic-chunking": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-elastic-expert-backup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-encoder-swa-bounded-replay": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-eplb": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-flashinfer-allreduce-fusion": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-flexkv": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-forward-pass-metrics": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-fp32-lm-head": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-fused-moe-sum-all-reduce": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-fused-qk-norm-rope": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-gdn-replayssm-ucache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-hicache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-hierarchical-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-hisparse": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-http-worker-reuseport": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-http2": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-int8-mamba-checkpoint": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-kv-cache-sharding": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-layernorm-sp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-layerwise-nvtx-marker": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-lean-attention": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-linear-replayssm": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-linear-replayssm-spec": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-linker-mla-dedup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-lmcache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-lora": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-lora-overlap-loading": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mamba-cache-stochastic-rounding": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-megamoe-for-layernorm-sp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-memory-saver": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-metrics": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-metrics-for-all-schedulers": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mfu-metrics": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mis": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mixed-chunk": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mm-global-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-mscclpp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-multi-layer-eagle": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-multimodal": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-nccl-nvls": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-nvidia-megakernel": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-p2p-check": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-page-major-kv-layout": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-paged-experts": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-pd-role-switch": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-pdmux": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-precise-embedding-interpolation": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-prefill-cp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-prefill-delayer": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-prefix-mm-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-priority-scheduling": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-profile-cuda-graph": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-quant-communications": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-request-time-stats-logging": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-response-store": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-return-aux-hidden-states": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-return-hidden-states": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-return-indexer-topk": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-return-routed-experts": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-scattered-sconv": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-session-radix-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-shared-experts-attn-tp": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-single-batch-overlap": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-ssl-refresh": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-streaming-session": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-strict-thinking": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-symm-mem": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-tf32-matmul": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-tokenizer-batch-encode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-torch-compile": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-torch-compile-debug-mode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-torch-symm-mem": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-tp-lm-head-all-to-all": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-trace": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-two-batch-overlap": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-unified-cache-external-linker": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-unified-memory": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-w4a4-mxfp4-megamoe": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-waterfill": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-watermark": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enable-weights-cpu-backup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--encoder-bootstrap-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--encoder-only": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--encoder-register-urls": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--encoder-transfer-backend": {
+"choices": [
+"auto",
+"zmq_to_scheduler",
+"zmq_to_tokenizer",
+"mooncake"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--encoder-urls": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--enforce-disable-flashinfer-allreduce-fusion": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--enforce-shared-experts-fusion": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--engine-info-bootstrap-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--engram-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ep": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ep-dispatch-algorithm": {
+"choices": [
+"static",
+"dynamic",
+"fake",
+"lp"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ep-num-redundant-experts": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ep-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--eplb-algorithm": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--eplb-min-rebalancing-utilization-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--eplb-rebalance-layers-per-chunk": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--eplb-rebalance-num-iterations": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--expert-balancedness-report-mode": {
+"choices": [
+"off",
+"server_log",
+"prometheus",
+"both"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--expert-distribution-recorder-buffer-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--expert-distribution-recorder-mode": {
+"choices": [
+"stat",
+"stat_approx",
+"per_pass",
+"per_token"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--expert-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--experts-shared-outer-loras": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--export-metrics-to-file": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--export-metrics-to-file-dir": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--extra-metric-labels": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--fastapi-root-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--file-storage-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--flashinfer-a2a-dispatch-type": {
+"choices": [
+"auto",
+"bf16",
+"nvfp4",
+"mxfp8"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--flashinfer-allreduce-fusion-backend": {
+"choices": [
+"auto",
+"trtllm",
+"mnnvl",
+"cutedsl"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--flashinfer-autotune-skip-ops": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--flashinfer-mla-disable-ragged": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--flashinfer-mxfp4-moe-precision": {
+"choices": [
+"default",
+"bf16",
+"fp8"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--flexkv-config-file": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--forward-hooks": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--forward-pass-metrics-ipc-name": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--forward-pass-metrics-worker-id": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--fp4-gemm-backend": {
+"choices": [
+"auto",
+"flashinfer_cudnn",
+"flashinfer_cutedsl",
+"flashinfer_cutlass",
+"flashinfer_trtllm",
+"marlin"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--fp8-gemm-backend": {
+"choices": [
+"auto",
+"deep_gemm",
+"flashinfer_trtllm",
+"flashinfer_cutlass",
+"flashinfer_deepgemm",
+"flashinfer_cutedsl",
+"cutlass",
+"triton",
+"aiter"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--freeze-gc-after-startup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--fuseep-mode": {
+"choices": [
+"1",
+"2"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--gated-launch-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--gc-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--gc-warning-threshold-secs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--generation-tokens-buckets": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--gpu-id-step": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--grammar-backend": {
+"choices": [
+"xgrammar",
+"outlines",
+"llguidance",
+"none"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--grpc-http-sidecar-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--grpc-mode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--grpc-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--grpc-response-timeout-secs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--help": {
+"choices": null,
+"kind": "_HelpAction",
+"nargs": 0,
+"takes_value": false
+},
+"--hf-chat-template-name": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-host-memory-fraction": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-host-memory-mode": {
+"choices": [
+"cache",
+"buffer_only"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-host-pin-stagger-secs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-io-backend": {
+"choices": [
+"direct",
+"kernel",
+"kernel_ascend"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-mamba-size-gb": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-mem-layout": {
+"choices": [
+"layer_first",
+"page_first",
+"page_first_direct",
+"page_first_kv_split",
+"page_head",
+"page_unified"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-ratio": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-backend": {
+"choices": [
+"file",
+"sim",
+"mooncake",
+"npu_memcache",
+"hf3fs",
+"nixl",
+"aibrix",
+"dynamic",
+"eic",
+"simm",
+"mori",
+"shm",
+"tensorcast",
+"seaweedfs"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-backend-extra-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-head-partition": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-key-scheme": {
+"choices": [
+"rank-suffix",
+"unified"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-layer-partition": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-prefetch-policy": {
+"choices": [
+"best_effort",
+"wait_complete",
+"timeout"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-prefetch-retry-max-attempts": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-storage-prefetch-retry-poll-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hicache-write-policy": {
+"choices": [
+"write_back",
+"write_through",
+"write_through_selective"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hierarchical-sparse-attention-extra-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--hisparse-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--host": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--http2-initial-connection-window-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--http2-max-concurrent-streams": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--image-processor-backend": {
+"choices": [
+"auto",
+"torchvision",
+"pil"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--incremental-streaming-output": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--init-expert-location": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--int8-mamba-ckpt-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--is-embedding": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--json-model-override-args": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-cpuinfer": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-max-deferred-experts-per-token": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-method": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-num-gpu-experts": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-threadpool-count": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kt-weight-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kv-cache-dtype": {
+"choices": [
+"auto",
+"fp8_e5m2",
+"fp8_e4m3",
+"mxfp8",
+"bf16",
+"bfloat16",
+"nvfp4",
+"fp4_mx_block16"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kv-canary": {
+"choices": [
+"none",
+"log",
+"raise"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kv-canary-real-data": {
+"choices": [
+"none",
+"partial",
+"all"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kv-canary-sweep-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--kv-events-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--language-model-only": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--language-only": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--limit-mm-data-per-request": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--linear-attn-backend": {
+"choices": [
+"triton",
+"cutedsl",
+"flashinfer",
+"flashkda",
+"nvidia_kda",
+"ptx_kda",
+"helion",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--linear-attn-decode-backend": {
+"choices": [
+"triton",
+"cutedsl",
+"flashinfer",
+"flashkda",
+"nvidia_kda",
+"ptx_kda",
+"helion",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--linear-attn-prefill-backend": {
+"choices": [
+"triton",
+"cutedsl",
+"flashinfer",
+"flashkda",
+"nvidia_kda",
+"ptx_kda",
+"helion",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--linear-attn-verify-backend": {
+"choices": [
+"triton",
+"cutedsl",
+"flashinfer",
+"flashkda",
+"nvidia_kda",
+"ptx_kda",
+"helion",
+"intel_xpu",
+"nv_cutedsl"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--linear-replayssm-cache-len": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--lmcache-config-file": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--load-balance-method": {
+"choices": [
+"auto",
+"round_robin",
+"follow_bootstrap_room",
+"total_requests",
+"total_tokens"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--load-format": {
+"choices": [
+"auto",
+"pt",
+"safetensors",
+"instanttensor",
+"npcache",
+"dummy",
+"sharded_state",
+"presharded",
+"gguf",
+"expert_pack",
+"bitsandbytes",
+"mistral",
+"layered",
+"flash_rl",
+"remote",
+"remote_instance",
+"fastsafetensors",
+"private",
+"runai_streamer"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--load-publish-endpoint": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--load-snapshot-publish-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--log-level": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--log-level-http": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--log-requests": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--log-requests-format": {
+"choices": [
+"text",
+"json"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--log-requests-level": {
+"choices": [
+"0",
+"1",
+"2",
+"3"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--log-requests-target": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--lora-backend": {
+"choices": [
+"triton",
+"csgmv",
+"ascend",
+"torch_native",
+"triton_v2"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--lora-drain-wait-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--lora-eviction-policy": {
+"choices": [
+"lru",
+"fifo"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--lora-paths": {
+"choices": null,
+"kind": "LoRAPathAction",
+"nargs": "*",
+"takes_value": true
+},
+"--lora-strict-loading": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--lora-target-modules": {
+"choices": [
+"q_proj",
+"k_proj",
+"v_proj",
+"o_proj",
+"q_a_proj",
+"kv_a_proj_with_mqa",
+"q_b_proj",
+"kv_b_proj",
+"wq_b",
+"wk",
+"weights_proj",
+"gate_proj",
+"up_proj",
+"down_proj",
+"qkv_proj",
+"gate_up_proj",
+"embed_tokens",
+"lm_head",
+"qkvr",
+"wo_ud",
+"all"
+],
+"kind": "_StoreAction",
+"nargs": "*",
+"takes_value": true
+},
+"--lora-use-virtual-experts": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--mamba-backend": {
+"choices": [
+"triton",
+"flashinfer"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-cache-philox-rounds": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-full-memory-ratio": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-max-states-per-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-radix-cache-strategy": {
+"choices": [
+"auto",
+"no_buffer",
+"extra_buffer",
+"extra_buffer_lazy"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-ssm-dtype": {
+"choices": [
+"float32",
+"bfloat16",
+"float16"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mamba-track-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-ep-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-loaded-loras": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-lora-chunk-size": {
+"choices": [
+"16",
+"32",
+"64",
+"128"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-lora-rank": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-loras-per-batch": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-mamba-cache-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-prefill-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-queued-requests": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-running-requests": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--max-total-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--media-url-max-file-size-mb": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mem-fraction-static": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--min-free-slots-delay": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mlx-enable-sampling": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--mm-attention-backend": {
+"choices": [
+"sdpa",
+"fa3",
+"fa4",
+"triton_attn",
+"ascend_attn",
+"aiter_attn",
+"flashinfer_cudnn",
+"amx_attn",
+"xpu_attn"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-enable-dp-encoder": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--mm-feature-transport": {
+"choices": [
+"cpu",
+"cuda_ipc",
+"cuda_vmm"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-global-cache-backend": {
+"choices": [
+"mooncake"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-io-worker-num": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-preprocess-cache-size-mb": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-process-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--mm-processor-worker-num": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--model": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--model-checksum": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "?",
+"takes_value": true
+},
+"--model-config-parser": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--model-impl": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--model-loader-extra-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--model-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--modelexpress-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--modelopt-checkpoint-restore-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--modelopt-checkpoint-save-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--modelopt-export-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--modelopt-quant": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-a2a-backend": {
+"choices": [
+"none",
+"deepep",
+"mooncake",
+"nixl",
+"mori",
+"ascend_fuseep",
+"flashinfer",
+"megamoe",
+"deepep_v2",
+"pplx",
+"ascend_ops",
+"flashinfer_megamoe"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-ascend-ops-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-data-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-dense-tp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-dp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--moe-runner-backend": {
+"choices": [
+"auto",
+"deep_gemm",
+"triton",
+"triton_kernel",
+"flashinfer_trtllm",
+"experimental_sgl_trtllm",
+"flashinfer_trtllm_routed",
+"flashinfer_cutlass",
+"flashinfer_mxfp4",
+"flashinfer_cutedsl",
+"flashinfer_megamoe",
+"cutlass",
+"aiter",
+"marlin",
+"humming",
+"experimental_sgl_marlin",
+"lora_cutedsl",
+"lora_triton",
+"lora_marlin",
+"hpc_ops",
+"megamoe",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--monokernel-backend": {
+"choices": [
+"amd"
+],
+"kind": "DeprecatedStoreConstAction",
+"nargs": null,
+"takes_value": true
+},
+"--mooncake-ib-device": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--msprobe-dump-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--nccl-init-addr": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--nccl-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--nnodes": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--no-dcp-replicate-q-proj": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-dllm-fdfo": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-enable-decoder-swa-bounded-replay": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-enable-dsa-fused-indexer": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-enable-fused-qk-norm-rope": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-enable-tf32-matmul": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-enable-tp-lm-head-all-to-all": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-experts-shared-outer-loras": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-lora-strict-loading": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-mm-enable-dp-encoder": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-ple-offload-embedding": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--no-speculative-enable-w4a4-mxfp4-megamoe": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--node-rank": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--num-continuous-decode-steps": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--num-reserved-decode-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--numa-node": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--offload-group-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--offload-mode": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--offload-num-in-group": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--offload-prefetch-step": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--optimistic-prefill-attempts": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--otlp-service-name": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--otlp-traces-endpoint": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--page-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--paged-experts-num-resident": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pdmux-config-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pipeline-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-backend": {
+"choices": [
+"pinned",
+"file",
+"shared"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-dir": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-embedding": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--ple-offload-shared-creator-hicache-mamba-size-gb": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-shared-creator-hicache-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-shared-name": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ple-offload-shared-role": {
+"choices": [
+"auto",
+"creator",
+"attacher"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pp-async-batch-depth": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pp-max-micro-batch-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--pre-warm-nccl": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--preferred-sampling-params": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-attention-backend": {
+"choices": [
+"triton",
+"torch_native",
+"flex_attention",
+"dsa",
+"nsa",
+"qsa",
+"dsv4",
+"compressed",
+"fa3",
+"fa4",
+"flashinfer",
+"llada2_cfg_flashinfer",
+"flashmla",
+"trtllm_mla",
+"cutedsl_mla",
+"tokenspeed_mla",
+"trtllm_mha",
+"hpc_ops",
+"minicpm_flashattn",
+"minicpm_flashinfer",
+"aiter",
+"wave",
+"intel_amx",
+"ascend",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-decode-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-decode-interval-min-bs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-delayer-forward-passes-buckets": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--prefill-delayer-max-delay-ms": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-delayer-max-delay-passes": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-delayer-queue-min-ratio": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-delayer-token-usage-low-watermark": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-delayer-wait-seconds-buckets": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--prefill-kv-cache-dequant-dtype": {
+"choices": [
+"auto",
+"nvfp4",
+"fp8_e4m3"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-max-requests": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prefill-only-disable-kv-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--priority-scheduling-preemption-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--prompt-tokens-buckets": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--qsa-indexer-dtype": {
+"choices": [
+"auto",
+"bfloat16",
+"fp8_e4m3"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--quantization": {
+"choices": [
+"awq",
+"fp8",
+"mxfp8",
+"gptq",
+"gptq_marlin",
+"awq_marlin",
+"bitsandbytes",
+"gguf",
+"modelopt",
+"modelopt_fp8",
+"modelopt_fp4",
+"nvfp4_online",
+"modelopt_mixed",
+"petit_nvfp4",
+"w8a8_int8",
+"w8a8_fp8",
+"moe_wna16",
+"w4afp8",
+"mxfp4",
+"auto-round",
+"auto-round-int8",
+"compressed-tensors",
+"modelslim",
+"mxfp_w4a8",
+"quark",
+"quark_int4fp8_moe",
+"quark_mxfp4",
+"mlx_q4",
+"mlx_q8",
+"unquant",
+"humming"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--quantization-param-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--quantize-and-serve": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--radix-cache-backend": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--radix-cache-skip-decode-insert": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--radix-eviction-policy": {
+"choices": [
+"lru",
+"lfu",
+"slru",
+"priority",
+"tlru"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--radix-eviction-policy-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--random-seed": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--reasoning-parser": {
+"choices": [
+"auto",
+"apertus2509",
+"beam",
+"deepseek-r1",
+"deepseek-v3",
+"deepseek-v4",
+"deepseek-v41",
+"dots",
+"glm45",
+"ling3",
+"hunyuan",
+"gpt-oss",
+"k2_horizon",
+"kimi",
+"kimi_k2",
+"kimi_k3",
+"mimo",
+"muse",
+"poolside_v1",
+"qwen3",
+"qwen3-thinking",
+"minimax",
+"minimax-append-think",
+"minimax-m3",
+"nanbeige",
+"step3",
+"step3p5",
+"mistral",
+"nemotron_3",
+"granite_thinking_parser",
+"interns1",
+"gemma4",
+"inkling",
+"iquest_q1",
+"flint",
+"cohere_command4",
+"gigachat35",
+"response_template"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--remote-instance-weight-loader-backend": {
+"choices": [
+"transfer_engine",
+"nccl",
+"modelexpress"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--remote-instance-weight-loader-seed-instance-ip": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--remote-instance-weight-loader-seed-instance-service-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--remote-instance-weight-loader-send-weights-group-ports": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--remote-instance-weight-loader-start-seed-via-transfer-engine": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--retraction-policy": {
+"choices": [
+"length",
+"priority"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--return-aux-hidden-state-layer-ids": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--return-hidden-states-mode": {
+"choices": [
+"last",
+"full"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--return-input-ids": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--return-output-ids": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--revision": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--rl-on-policy-target": {
+"choices": [
+"fsdp"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--rl-quant-profile": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--sampling-backend": {
+"choices": [
+"flashinfer",
+"intel_xpu",
+"ascend",
+"pytorch"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--sampling-defaults": {
+"choices": [
+"openai",
+"model"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--sampling-mask-max-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--schedule-conservativeness": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--schedule-low-priority-values-first": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--schedule-policy": {
+"choices": [
+"lpm",
+"random",
+"fcfs",
+"dfs-weight",
+"lof",
+"priority",
+"routing-key",
+"hrrn",
+"shortest-prefill-first"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--scheduler-recv-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--served-model-name": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--shared-experts-tp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--show-time-cost": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--sidecar": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--sidecar-args": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--skip-server-warmup": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--skip-tokenizer-init": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--sleep-on-idle": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--sm-group-num": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--smg-grpc-mode": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--smg-http-sidecar-port": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--soft-watchdog-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--spec-trace-dir": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-accept-threshold-acc": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-accept-threshold-single": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-adaptive": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--speculative-adaptive-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-algorithm": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-attention-mode": {
+"choices": [
+"prefill",
+"decode"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-dflash-block-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-domino-candidate-pool-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-attention-backend": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-kv-cache-dtype": {
+"choices": [
+"auto",
+"fp8_e5m2",
+"fp8_e4m3",
+"bf16",
+"bfloat16"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-load-format": {
+"choices": [
+"auto",
+"pt",
+"safetensors",
+"instanttensor",
+"npcache",
+"dummy",
+"sharded_state",
+"presharded",
+"gguf",
+"expert_pack",
+"bitsandbytes",
+"mistral",
+"layered",
+"flash_rl",
+"remote",
+"remote_instance",
+"fastsafetensors",
+"private",
+"runai_streamer"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-model": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-model-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-model-quantization": {
+"choices": [
+"awq",
+"fp8",
+"mxfp8",
+"gptq",
+"gptq_marlin",
+"awq_marlin",
+"bitsandbytes",
+"gguf",
+"modelopt",
+"modelopt_fp8",
+"modelopt_fp4",
+"nvfp4_online",
+"modelopt_mixed",
+"petit_nvfp4",
+"w8a8_int8",
+"w8a8_fp8",
+"moe_wna16",
+"w4afp8",
+"mxfp4",
+"auto-round",
+"auto-round-int8",
+"compressed-tensors",
+"modelslim",
+"mxfp_w4a8",
+"quark",
+"quark_int4fp8_moe",
+"quark_mxfp4",
+"mlx_q4",
+"mlx_q8",
+"unquant",
+"humming"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-model-revision": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-sink-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-draft-window-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-dsa-topk-backend": {
+"choices": [
+"sgl-kernel",
+"torch",
+"flashinfer"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-dspark-align-verify-tokens-to-graph-tier": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--speculative-dspark-block-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-dspark-confidence-sts-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-dspark-sps-table-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-eagle-topk": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-enable-w4a4-mxfp4-megamoe": {
+"choices": null,
+"kind": "BooleanOptionalAction",
+"nargs": 0,
+"takes_value": false
+},
+"--speculative-moe-a2a-backend": {
+"choices": [
+"none",
+"deepep",
+"mooncake",
+"nixl",
+"mori",
+"ascend_fuseep",
+"flashinfer",
+"megamoe",
+"deepep_v2",
+"pplx",
+"ascend_ops"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-moe-runner-backend": {
+"choices": [
+"auto",
+"deep_gemm",
+"triton",
+"triton_kernel",
+"flashinfer_trtllm",
+"experimental_sgl_trtllm",
+"flashinfer_trtllm_routed",
+"flashinfer_cutlass",
+"flashinfer_mxfp4",
+"flashinfer_cutedsl",
+"flashinfer_megamoe",
+"cutlass",
+"aiter",
+"marlin",
+"humming",
+"experimental_sgl_marlin",
+"lora_cutedsl",
+"lora_triton",
+"lora_marlin",
+"hpc_ops",
+"megamoe",
+"intel_xpu"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-capacity": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-external-corpus-max-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-external-corpus-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-external-sam-budget": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-match-type": {
+"choices": [
+"BFS",
+"PROB"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-max-bfs-breadth": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-max-trie-depth": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-ngram-min-bfs-breadth": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-num-draft-tokens": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-num-steps": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-token-map": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--speculative-use-block-verification": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--speculative-use-rejection-sampling": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--ssl-ca-certs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ssl-certfile": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ssl-keyfile": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--ssl-keyfile-password": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--startup-weight-load-mode": {
+"choices": [
+"serial",
+"overlap"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--stream-interval": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--stream-response-default-include-usage": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--strip-thinking-cache": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--swa-full-tokens-ratio": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--swa-prefix-tails": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tbo-token-distribution-threshold": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tensor-parallel-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tokenizer-backend": {
+"choices": [
+"huggingface",
+"fastokens"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tokenizer-metrics-allowed-custom-labels": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "+",
+"takes_value": true
+},
+"--tokenizer-metrics-custom-labels-header": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tokenizer-mode": {
+"choices": [
+"auto",
+"slow"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tokenizer-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tokenizer-worker-num": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tool-call-parser": {
+"choices": [
+"auto",
+"apertus2509",
+"beam",
+"cohere_command4",
+"deepseekv3",
+"deepseekv31",
+"deepseekv32",
+"deepseekv4",
+"deepseekv41",
+"dots",
+"glm",
+"glm45",
+"glm47",
+"flint",
+"gpt-oss",
+"k2_horizon",
+"kimi_k2",
+"kimi_k3",
+"lfm2",
+"ling3",
+"llama3",
+"mimo",
+"minicpm5",
+"mistral",
+"muse",
+"poolside_v1",
+"pythonic",
+"qwen",
+"qwen25",
+"qwen3_coder",
+"spark25",
+"step3",
+"step3p5",
+"minimax-m2",
+"minimax-m3",
+"nanbeige",
+"trinity",
+"interns1",
+"hermes",
+"hunyuan",
+"gigachat3",
+"gigachat35",
+"gemma4",
+"inkling",
+"iquest_q1",
+"response_template"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tool-server": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--torch-compile-max-bs": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--tp-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--trace-modules": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--triton-attention-num-kv-splits": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--triton-attention-reduce-in-fp32": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--triton-attention-split-tile-size": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--trust-mm-content-hashes": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--trust-remote-code": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--trust-request-chat-template": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--unified-cache-external-linker-backend": {
+"choices": [
+"mooncake",
+"mori",
+"dynamic"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--unified-cache-external-linker-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--uno-lora-path": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--use-ray": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--uvicorn-access-log-exclude-prefixes": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": "*",
+"takes_value": true
+},
+"--warmups": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--watchdog-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--watermark-config": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--weight-cache-mode": {
+"choices": [
+"off",
+"daemon",
+"client"
+],
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--weight-cache-socket": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--weight-cache-timeout": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--weight-loader-disable-mmap": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--weight-loader-drop-cache-after-load": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--weight-loader-prefetch-checkpoints": {
+"choices": null,
+"kind": "_StoreTrueAction",
+"nargs": 0,
+"takes_value": false
+},
+"--weight-loader-prefetch-num-threads": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"--weight-version": {
+"choices": null,
+"kind": "_StoreAction",
+"nargs": null,
+"takes_value": true
+},
+"-h": {
+"choices": null,
+"kind": "_HelpAction",
+"nargs": 0,
+"takes_value": false
+}
+}

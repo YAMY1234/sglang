@@ -1,0 +1,36 @@
+#!/bin/bash
+# HEC1 (12-17) srun shim for Hecate. Login nodes run Slurm client 26.05.5, every compute slurmd 25.11.8, so a step
+# launched from a login node fails ("Insane message length"). On a login node this runs /usr/bin/srun ON the target
+# node over the intra-cluster ssh hop (pam_slurm_adopt), with the caller's environment and cwd; on a compute node it
+# is plain /usr/bin/srun. Target node = first node of -w/--nodelist, else the BatchHost of --jobid.
+# Use: PATH=/lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/hec1/shim:$PATH (shim/srun -> ../bin/hsrun),
+# or TEP4_SRUN=<this file>. TOOLS18: login-node use runs holdchk.py first (see below). The srun client then lives on the node, so a login-node outage still kills it: for long
+# runs prefer hec1/bin/onnode.sh (detached on the node).
+case "$(hostname -s)" in login*) ;; *) exec /usr/bin/srun "$@" ;; esac
+N=""; J=""; prev=""
+for a in "$@"; do
+  case "$prev" in -w|--nodelist) N=$a ;; --jobid) J=$a ;; esac
+  case "$a" in --nodelist=*) N=${a#*=} ;; -w?*) N=${a#-w} ;; --jobid=*) J=${a#*=} ;; esac
+  prev=$a
+done
+case "$N" in *\[*) N=$(scontrol show hostnames "$N" | head -1) ;; *) N=${N%%,*} ;; esac
+[ -z "$N" ] && [ -n "$J" ] && N=$(squeue -h -j "$J" -o %B)
+[ -z "$N" ] && { echo "hsrun: no target node (need -w NODE or --jobid J)" >&2; exit 2; }
+# TOOLS18 (AUDIT32 F8): no step on a node under a scored hold in force or with a live f13*- step, unless
+# ONNODE_HOLD_OWNER names that owner (hec1/bin/holdchk.py; rc 7 = refused, any other failure of the check warns)
+python3 -I "$(dirname "$(readlink -f "$0")")/holdchk.py" "$N" >&2
+HC=$?
+[ $HC = 7 ] && { echo "hsrun: HOLD-REFUSED $N, no srun started" >&2; exit 7; }
+[ $HC = 0 ] || echo "hsrun: HOLDCHK-ERROR rc=$HC, launching unchecked" >&2
+T=/lustre/fsw/coreai_comparch_inferencex/yangminl/q38fn-rubin-solis/hec1/tmp
+mkdir -p $T
+E=$(mktemp -p $T hsrun.XXXXXX) || exit 2
+python3 -I -c '
+import os, shlex, sys
+skip = ("SLURM_", "SSH_", "BASH_FUNC_")
+drop = {"HOSTNAME", "DISPLAY", "TERM", "SHLVL", "PWD", "OLDPWD", "_", "MAIL", "LOGNAME", "HOME", "USER", "SHELL"}
+sys.stdout.write("".join("export %s=%s\n" % (k, shlex.quote(v)) for k, v in os.environ.items()
+                         if k.isidentifier() and k not in drop and not k.startswith(skip)))' > "$E"
+Q=$(printf '%q ' "$@")
+C=$(printf '%q' "$PWD")
+ssh -o BatchMode=yes -o ConnectTimeout=20 "$N" "cd $C 2>/dev/null || cd /tmp; . $E; rm -f $E; exec /usr/bin/srun $Q"

@@ -1,0 +1,2 @@
+7672aa34da3b26cc2f669c62c28a08f635883c6f  python/sglang/kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_pub.py
+7ab459a9f83406a8ae7e93aed9f585d70fd0143f  python/sglang/srt/layers/q38_hcpf.py

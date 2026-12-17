@@ -1,0 +1,17 @@
+54a053bf4d0b6be25b7692285bee07cde9b05350  python/sglang/kernels/jit/csrc/attention/q38_mkgdn_core.cu
+855a5da999e72d1796e73c8649a3679b9cdcd346  python/sglang/kernels/ops/attention/q38_mkgdn.py
+e576269752625a30bd28e6e34096cff6752033c8  python/sglang/kernels/ops/gemm/dense_bf16_gemm_sm100_splitk.py
+e1539be6627ba6dcde0a1f9d64cc8715d5767efe  python/sglang/kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py
+182d170f2a466cfc7a1f256ca6827147459170ee  python/sglang/kernels/ops/gemm/hcpf_ard.py
+425e514f8ee6c6cc97721694402cc568f9b65ce4  python/sglang/kernels/ops/gemm/hcpf_splitk.py
+9aaa2084cbf78d2849c52624c8fbadf8ef21db07  python/sglang/kernels/ops/moe/q38fce_front.py
+c638d1a15c8583afc16258df9664d8d28f639cf6  python/sglang/kernels/ops/q38_engaged.py
+bd09bfa46285a6ed62fcfb68b2b2e12b0906f1f8  python/sglang/srt/layers/attention/qsa/pool_decode_e4m3_qkf.py
+2e9cb4e9fd66512a53d085b3ba35030153881632  python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+335611751613488d7ccbcea4d2d6d22a78eecf41  python/sglang/srt/layers/moe/moe_runner/decode_front.py
+27ae0cf28ad9df7594c541fc989a9806cd470f4a  python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+dbbb091343c9d6aa85bc2a464b2ca95ebc004f94  python/sglang/srt/layers/quantization/unquant.py
+48677bcd0ab1560366a7de5c044ada1f3a2cb2b0  python/sglang/srt/layers/vocab_parallel_embedding.py
+9abb394a411bde4e438c5edc84884a47fc9dc618  python/sglang/srt/model_executor/runner_backend/cpath_stamp.py
+15a5e567de478c0e9c8fe7a1d4ad28aac2293959  python/sglang/srt/model_executor/runner_backend/q38_ab.py
+5b6e2c2c0b332c3f1e2e0079371228a247add85e  python/sglang/srt/models/qwen4_exp.py

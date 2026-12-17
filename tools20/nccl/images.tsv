@@ -1,0 +1,5 @@
+# image basename	pip libnccl.so.2 md5 (12)	version  (tools20/bin/ncclbuild.sh nb107 08:38 PT: both ship the same pip NCCL)
+sglang-v6f-rubin-2778443.sqsh	8776b9bc3a44	2.30.7+cuda13.3
+sglang-f13-rubin-b390a5f.sqsh	8776b9bc3a44	2.30.7+cuda13.3
+sglang-f13-rubin-cde5138.sqsh	8776b9bc3a44	2.30.7+cuda13.3 (TOOLS23 13:3x PT: unsquashfs md5, same bytes as b390a5f)
+sglang-f13-rubin-fff414d.sqsh	8776b9bc3a44	2.30.7+cuda13.3 (TOOLS23 13:3x PT: unsquashfs md5, same bytes as b390a5f)

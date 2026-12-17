@@ -1,0 +1,17 @@
+e576269752625a30bd28e6e34096cff6752033c8  python/sglang/kernels/ops/gemm/dense_bf16_gemm_sm100_splitk.py
+e1539be6627ba6dcde0a1f9d64cc8715d5767efe  python/sglang/kernels/ops/gemm/dense_bf16_gemm_sm100_splitk_epilogue.py
+182d170f2a466cfc7a1f256ca6827147459170ee  python/sglang/kernels/ops/gemm/hcpf_ard.py
+cda93bf0a201ea90443f2075bccd79ce3536fc7d  python/sglang/kernels/ops/gemm/hcpf_finred.py
+9fc48ecf138feeaac519d5b83a737864058014f8  python/sglang/kernels/ops/gemm/hcpf_splitk.py
+9aaa2084cbf78d2849c52624c8fbadf8ef21db07  python/sglang/kernels/ops/moe/q38fce_front.py
+c638d1a15c8583afc16258df9664d8d28f639cf6  python/sglang/kernels/ops/q38_engaged.py
+f348b7dedf1fd6de7754324243f55b4f8fa565fc  python/sglang/kernels/ops/trtllm_cute/moe_decode_front.py
+bd09bfa46285a6ed62fcfb68b2b2e12b0906f1f8  python/sglang/srt/layers/attention/qsa/pool_decode_e4m3_qkf.py
+2e9cb4e9fd66512a53d085b3ba35030153881632  python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+e7dd4b91fed81421490c689a894431ffd8115dda  python/sglang/srt/layers/moe/moe_runner/decode_front.py
+27ae0cf28ad9df7594c541fc989a9806cd470f4a  python/sglang/srt/layers/moe/moe_runner/q38_fce.py
+06d9a832a3922a473a7ac6e19857f9b8de1d93f5  python/sglang/srt/layers/q38_hcpf.py
+dbbb091343c9d6aa85bc2a464b2ca95ebc004f94  python/sglang/srt/layers/quantization/unquant.py
+48677bcd0ab1560366a7de5c044ada1f3a2cb2b0  python/sglang/srt/layers/vocab_parallel_embedding.py
+bc4315d4067d03b30e64f8a555eedfc7f6f1912a  python/sglang/srt/model_executor/runner_backend/q38_ab.py
+5b6e2c2c0b332c3f1e2e0079371228a247add85e  python/sglang/srt/models/qwen4_exp.py
