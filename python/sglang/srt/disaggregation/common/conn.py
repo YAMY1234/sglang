@@ -2860,9 +2860,10 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
-    # Set by the prefill scheduler when the release first holds the failed
-    # transfer for a chunk in flight (KVPoll.Held).
+    # Set by hold(), when the release first holds the failed transfer for a
+    # chunk in flight (KVPoll.Held).
     held_since: Optional[float] = None
+    held_requested_abort: bool = False
 
     def __init__(
         self,
@@ -3119,6 +3120,21 @@ class CommonKVSender(BaseKVSender):
     def poll_pp_consensus(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
+    def hold(self, requested_abort: bool) -> None:
+        """The ranks agreed the transfer failed, but a transfer worker still reads
+        it (KVPoll.Held). As a failure released at once would, this rank sends
+        none of the room's queued chunks; its failure record stays for release."""
+        self.held_since = time.monotonic()
+        self.held_requested_abort = requested_abort
+        if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
+            return
+        if self.kv_mgr.request_status.get(self.bootstrap_room) in (
+            KVPoll.Bootstrapping,
+            KVPoll.WaitingForInput,
+            KVPoll.Transferring,
+        ):
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+
     def holds_dequeued_chunk(self) -> bool:
         # Past the cap the rows are freed anyway: a send that never settles
         # must not hold them for good.
@@ -3282,6 +3298,9 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
     def failed_by_requested_abort(self) -> bool:
+        if self.held_since is not None:
+            # Agreed when the hold began, before it failed this rank's room.
+            return self.held_requested_abort
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
             return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
         with self.kv_mgr.failure_lock:

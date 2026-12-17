@@ -687,7 +687,7 @@ def poll_and_all_reduce_transfer_release(
 ) -> Tuple[List[int], FrozenSet[int]]:
     """Reduced polls, plus the indices of the failed transfers that every attn
     TP/CP rank saw as a requested abort. A failed transfer that a transfer worker
-    of any rank still reads polls as KVPoll.Held."""
+    of any rank still reads polls as KVPoll.Held, classified when first held."""
     local_polls = _poll_with_failure_injection(pollers)
     return _agree_transfer_release(
         local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
@@ -710,9 +710,16 @@ def _agree_transfer_release(
         KVPoll.Held if poll == KVPoll.Failed and flag else poll
         for poll, flag in zip(reduced, reduced[len(local_polls) :])
     ]
-    if KVPoll.Failed not in polls:
+    # A held failure is classified on the pass that first holds it, as one
+    # released at once is: the hold then fails every rank's room.
+    failed = [
+        i
+        for i, poll in enumerate(polls)
+        if poll == KVPoll.Failed
+        or (poll == KVPoll.Held and pollers[i].held_since is None)
+    ]
+    if not failed:
         return polls, frozenset()
-    failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
     # A rank whose own poll did not fail holds no reason and stays neutral;
     # the MIN reduce lets a transfer error on any rank outrank an abort.
     aborted = [

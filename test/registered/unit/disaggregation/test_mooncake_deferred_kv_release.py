@@ -522,9 +522,9 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
     """The release of an aborted room waits on the count the drained ACK relies
     on, through the transfer queue's polls, never in the scheduler."""
 
-    def _abort_while_reading(self):
+    def _read_with_a_chunk_queued(self):
         """This rank's worker reads one chunk of the room and has one more
-        queued when the client aborts the request."""
+        queued."""
         manager = _manager()
         TestMooncakeAbortNotification._prepare_worker(self, manager)
         # The manager's own status handling: a failed room stays failed.
@@ -558,6 +558,11 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
         sender = CommonKVSender.__new__(CommonKVSender)
         sender.kv_mgr, sender.bootstrap_room = manager, ROOM
         sender.conclude_state, sender.trace_ctx = None, MagicMock()
+        return manager, sender, read_done, worker
+
+    def _abort_while_reading(self):
+        """As above, when the client aborts the request."""
+        manager, sender, read_done, worker = self._read_with_a_chunk_queued()
         sender.abort()
         return manager, sender, read_done, worker
 
@@ -596,6 +601,37 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
         self.assertEqual(counted_at_release, [False])
         # The chunk queued behind it found the room failed: never read.
         manager.send_kvcache.assert_called_once()
+
+    def test_a_peer_failure_drops_this_ranks_queued_chunk(self):
+        """A peer rank aborted the room while this rank still reads it: the pass
+        that first holds the room fails it here too, so this rank's worker ends
+        its chunk and drops the queued one. The abort agreed on that pass is the
+        one released, though this rank recorded no reason."""
+        manager, sender, read_done, worker = self._read_with_a_chunk_queued()
+        peer = {2: [KVPoll.Failed, 0], 1: [1]}
+
+        def poll():
+            with patch.object(
+                utils,
+                "_all_reduce_polls",
+                lambda flags, group: [
+                    min(f, p) for f, p in zip(flags, peer[len(flags)])
+                ],
+            ):
+                return poll_and_all_reduce_transfer_release([sender], None, None)
+
+        self.assertEqual(poll(), ([KVPoll.Held], {0}))
+        # As the prefill scheduler does on the first held pass.
+        sender.hold(requested_abort=True)
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+
+        read_done.set()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        manager.send_kvcache.assert_called_once()
+        self.assertEqual(manager.failure_records, {})
+        manager.send_kv_status_message.assert_not_called()
+        self.assertEqual(poll(), ([KVPoll.Failed], {0}))
 
     def test_a_held_room_is_not_reopened(self):
         """New transfer info for a held room's number must not open it anew: its
