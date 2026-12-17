@@ -137,7 +137,7 @@ class KVArgs:
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
     rust_http_port: Optional[int]
-    # A decode's PortArgs.instance_id, the same on every rank of one launch;
+    # A decode's launch id, node 0's on every node of an attention-DP launch;
     # prefill caps a decode instance's in-flight transfers by it.
     instance_id: Optional[str] = None
     # for pp prefill

@@ -103,6 +103,9 @@ class WorkerPortHandshake:
     worker_ports: list[int]
     attn_tp_size: int
     attn_cp_size: int
+    # Node 0's PortArgs.instance_id: every node's decode ranks register it with
+    # PD prefills as their instance's.
+    instance_id: str
 
 
 class DPRoutingUnavailable(RuntimeError):
@@ -544,20 +547,22 @@ class DataParallelController:
             time.sleep(30 * 24 * 3600)
 
     def _broadcast_worker_ports(
-        self, server_args: ServerArgs, worker_ports: list[int] | None = None
-    ) -> list[int]:
-        """Broadcast worker ports from node 0 to all other nodes.
+        self,
+        server_args: ServerArgs,
+        handshake: WorkerPortHandshake | None = None,
+    ) -> WorkerPortHandshake:
+        """Broadcast node 0's worker-port handshake to all other nodes.
 
         Node 0 acts as the server, waiting for all other nodes to connect and
-        sending them the pre-allocated worker ports. Other nodes act as clients,
-        connecting to node 0 to receive their copy of the worker ports.
+        sending them its handshake with the pre-allocated worker ports. Other
+        nodes act as clients, connecting to node 0 to receive their copy.
 
         Args:
             server_args: Server arguments containing node configuration.
-            worker_ports: Pre-allocated worker ports to broadcast.
+            handshake: Node 0's handshake to broadcast.
 
         Returns:
-            List of worker ports (same on all nodes after broadcast).
+            The handshake (same on all nodes after broadcast).
         """
         is_joiner = get_exec().moe.is_ep_offset_joiner
         if get_parallel().dist_init_addr is None or is_joiner:
@@ -573,28 +578,30 @@ class DataParallelController:
         if get_parallel().node_rank == 0:
             # Node 0: Broadcast worker ports to all other nodes
             return self._broadcast_ports_as_server(
-                endpoint, get_parallel().nnodes - 1, worker_ports
+                endpoint, get_parallel().nnodes - 1, handshake
             )
         else:
             # Other nodes: Receive worker ports from node 0
-            return self._receive_ports_as_client(endpoint).worker_ports
+            return self._receive_ports_as_client(endpoint)
 
     @staticmethod
-    def _make_worker_port_handshake(worker_ports: list[int]) -> WorkerPortHandshake:
+    def _make_worker_port_handshake(
+        worker_ports: list[int], instance_id: str
+    ) -> WorkerPortHandshake:
         parallel = get_parallel()
         return WorkerPortHandshake(
             worker_ports=worker_ports,
             attn_tp_size=parallel.attn_tp_size,
             attn_cp_size=parallel.attn_cp_size,
+            instance_id=instance_id,
         )
 
     def _broadcast_ports_as_server(
-        self, endpoint: str, expected_clients: int, worker_ports: list[int]
-    ) -> list[int]:
+        self, endpoint: str, expected_clients: int, handshake: WorkerPortHandshake
+    ) -> WorkerPortHandshake:
         """Broadcast worker ports to all client nodes."""
         logger.debug(f"Broadcasting worker ports to {expected_clients} client nodes")
-        logger.debug(f"Worker ports: {worker_ports}")
-        handshake = self._make_worker_port_handshake(worker_ports)
+        logger.debug(f"Worker ports: {handshake.worker_ports}")
 
         rep_socket = get_zmq_socket(self.context, zmq.REP, endpoint, True)
 
@@ -613,7 +620,7 @@ class DataParallelController:
                 )
 
             logger.debug("Worker port broadcast completed")
-            return worker_ports
+            return handshake
         finally:
             if get_exec().moe.elastic_ep_backend is None:
                 rep_socket.close()
@@ -728,9 +735,15 @@ class DataParallelController:
                     slot,
                     bind_host,
                 )
-            broadcasted_ports = self._broadcast_worker_ports(server_args, worker_ports)
+            handshake = self._broadcast_worker_ports(
+                server_args,
+                self._make_worker_port_handshake(worker_ports, port_args.instance_id),
+            )
+            broadcasted_ports = handshake.worker_ports
         else:
-            broadcasted_ports = self._broadcast_worker_ports(server_args, None)
+            handshake = self._broadcast_worker_ports(server_args)
+            broadcasted_ports = handshake.worker_ports
+        port_args.node0_instance_id = handshake.instance_id
 
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports
@@ -803,6 +816,7 @@ class DataParallelController:
                     # so all dp ranks should use the same nccl port.
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
+                    rank_port_args.node0_instance_id = port_args.node0_instance_id
 
                 gpu_id = local_worker_gpu_id(
                     get_device().base_gpu_id,

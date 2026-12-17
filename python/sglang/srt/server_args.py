@@ -913,6 +913,10 @@ class PortArgs:
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
 
+    # Node 0's instance_id on every node of a multi-node attention-DP launch,
+    # from the worker-port handshake; empty elsewhere.
+    node0_instance_id: str = ""
+
     @staticmethod
     def init_new(
         server_args: ServerArgs,
