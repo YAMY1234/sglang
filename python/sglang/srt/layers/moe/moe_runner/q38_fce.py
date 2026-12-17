@@ -41,6 +41,11 @@ TK_REPS = 8
 # TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
 # lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
+# SKEW3 (SGLANG_Q38_FCE_OV=ovs,ovp; q38_ab key, read per call; bitwise, rank skew at nv >= 11): ovs = FC1 jobs stride
+# SMs - 1, so the router's SM runs none; ovp = a CTA's second FC1 job loads stage by stage and its second FC2 unit
+# into the FC1 operand area (q38fce_front OVOPTS); the runner key carries them
+OV_OPTS = ("ovs", "ovp")
+_OV = tuple(o for o in os.environ.get("SGLANG_Q38_FCE_OV", "").split(",") if o)
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -89,13 +94,14 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False, vp=False):
+def _opts(ll, pub=False, tk=False, vp=False, ov=()):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()))
+            + (("vp", "vs") if pub and vp else ()) + tuple(ov))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+    assert all(o in OV_OPTS for o in _OV), _OV
+    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ()) + _OV
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -103,7 +109,7 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key, [o for o in key if o in OV_OPTS]))
     return _R[key]
 
 
@@ -196,6 +202,8 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
                     r.info())
     if pub and _VP:
         log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
+    if _OV:
+        log_captured("SGLANG_Q38_FCE_OV", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
     return g2
 
 
@@ -207,7 +215,7 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    o = _opts(_LL, tk=_LL and _TK)
+    o = _opts(_LL, tk=_LL and _TK, ov=_OV)
     k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count - (1 if "g1" in o else 0), 4, 40, opts=o)
     cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem

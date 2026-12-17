@@ -213,6 +213,7 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
                               # pub: MOEC8 F form (see the module docstring); tk: MOEC10 TKE (top-k in the engine,
                               # see _front_tables_tk; needs ll, M == 4)
+OVOPTS = ("ovs", "ovp")         # SKEW3 overflow placement / pipelining (FceTep; bitwise)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
@@ -311,6 +312,7 @@ class FceFront(fe.FceTep):
                     cnt = 2
                 cute.arch.mbarrier_init(self._fb(base, i), cnt)
             cute.arch.mbarrier_init(xbar, 1)
+            self._ov_init(base)
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
@@ -917,7 +919,7 @@ class FceFront(fe.FceTep):
         j1n = nv * J1E
         j2n = nv * J2E
         i = Int32(0)
-        j = bidx
+        j = self._j1_0(bidx, j1n)
         while j < j1n:
             v = j // J1E
             r = j - v * J1E
@@ -935,7 +937,7 @@ class FceFront(fe.FceTep):
                     if lane == 0:
                         self._ts(tsb, 7)
             i += 1
-            j += self.G
+            j += self.G1
         if cutlass.const_expr(self.pl and not self.np):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
         if cutlass.const_expr(not self.np):
@@ -964,7 +966,7 @@ class FceFrontRunner:
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
-        assert all(o in OPTS + XOPTS for o in opts), opts
+        assert all(o in OPTS + XOPTS + OVOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
         # MOEC11 g1: grid = SMs - 1, so no engine CTA waits for the router CTA's SM (it entered ~0.5 us after the
         # router's exit, and under tk its FC job / shared-down slice became the layer's critical chain)
