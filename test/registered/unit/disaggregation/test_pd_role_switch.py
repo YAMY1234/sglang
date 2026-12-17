@@ -272,6 +272,9 @@ import time  # noqa: E402
 import zmq  # noqa: E402
 
 try:
+    from sglang.srt.disaggregation.common.conn import (  # noqa: E402
+        PeerDisconnectWatcher,
+    )
     from sglang.srt.disaggregation.common.utils import (  # noqa: E402,F811
         TransferScheduler,
     )
@@ -298,8 +301,8 @@ except Exception:  # pragma: no cover - environment dependent
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")
 class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
-    """teardown() must stop+join the transfer workers it started, so a P->D->P
-    flip loop does not leak transfer threads per cycle."""
+    """teardown() must stop+join the transfer workers and the disconnect watcher
+    it started, so a P->D->P flip loop does not leak threads per cycle."""
 
     def _manager(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
@@ -316,6 +319,9 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._socket_lock = threading.Lock()
         m._socket_cache = {}
         m._monitor_cache = {}
+        m._disconnect_watcher = PeerDisconnectWatcher(on_disconnect=MagicMock())
+        m._disconnect_watcher.thread.start()
+        m._worker_threads.append(m._disconnect_watcher.thread)
         m.transport = MagicMock()
         m._tp_up_scratch = MagicMock()
         m.request_status = MagicMock(spec=PPConsensusStore)

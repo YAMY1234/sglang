@@ -1,17 +1,22 @@
-"""Backoff and idle pruning in the Mooncake failed-session probe loop."""
+"""Mooncake failed sessions: blacklisting a decode whose connection drops, and
+the probe loop's backoff and idle pruning."""
 
 import threading
+import time
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common.conn import PeerDisconnectWatcher
 from sglang.srt.disaggregation.common.utils import TransferKVChunk, TransferScheduler
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
+from sglang.srt.utils.network import NetworkAddress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -181,6 +186,89 @@ class TestMooncakeFailedSessionProbe(CustomTestCase):
         _send_chunk(manager, now=1)
 
         self.assertEqual(manager.request_status[ROOM], KVPoll.Transferring)
+
+
+class TestMooncakeDecodeDisconnect(CustomTestCase):
+    """A decode rank whose status socket drops is blacklisted only once its
+    session also fails a probe; real ZMQ sockets, watcher and probe threads."""
+
+    OTHER = "10.0.0.3:15000"
+
+    def setUp(self):
+        manager = self.manager = _manager(probe_rc=-102)
+        # No session is blacklisted before its decode drops.
+        manager.failed_sessions.clear()
+        manager.session_failures.clear()
+        manager._zmq_ctx = zmq.Context()
+        # Also closes the decodes' PULL sockets, made in this context.
+        self.addCleanup(manager._zmq_ctx.destroy, linger=0)
+        manager._socket_lock = threading.Lock()
+        manager._socket_cache = {}
+        manager._monitor_cache = {}
+        manager._socket_send_locks = {}
+        manager.defer_decode_allocation = False
+        manager.decode_kv_args_table = {}
+        watcher = manager._disconnect_watcher = PeerDisconnectWatcher(
+            on_disconnect=manager._on_decode_disconnected
+        )
+        watcher.thread.start()
+        self.addCleanup(watcher.thread.join, 5)
+        self.addCleanup(watcher.stop)
+        self.decodes = {}
+
+    def _start_decode(self, session: str) -> str:
+        """A decode rank with one status message received; its endpoint."""
+        pull = self.decodes[session] = self.manager._zmq_ctx.socket(zmq.PULL)
+        port = pull.bind_to_random_port("tcp://127.0.0.1")
+        self.manager.decode_kv_args_table[session] = SimpleNamespace(
+            endpoint="127.0.0.1", dst_port=port
+        )
+        endpoint = NetworkAddress("127.0.0.1", port).to_tcp()
+        self.manager._send_multipart_locked(endpoint, [b"status"])
+        self.assertTrue(pull.poll(5000))
+        pull.recv_multipart()
+        return endpoint
+
+    def _kill_decode_and_wait_for_probe(self, session: str) -> None:
+        self.decodes.pop(session).close(linger=0)
+        probe = self.manager.transport.send_probe
+        deadline = time.monotonic() + 5
+        while not probe.called:
+            self.assertLess(time.monotonic(), deadline, "no probe after the drop")
+            time.sleep(0.01)
+        for thread in threading.enumerate():
+            if thread.name == "MooncakeDisconnectProbe":
+                thread.join(5)
+
+    def test_failed_probe_fails_queued_sends_of_that_decode_only(self):
+        self._start_decode(SESSION)
+        other = self._start_decode(self.OTHER)
+        other_sock = self.manager._socket_cache[other]
+
+        with self.assertLogs("sglang.srt.disaggregation.mooncake.conn") as logs:
+            self._kill_decode_and_wait_for_probe(SESSION)
+
+        self.manager.transport.send_probe.assert_called_once_with(SESSION)
+        self.assertEqual(self.manager.failed_sessions, {SESSION})
+        (dead,) = [r for r in logs.records if "failed a probe" in r.getMessage()]
+        self.assertEqual(dead.levelname, "WARNING")
+        self.assertIn(f"session {SESSION}", dead.getMessage())
+        self.assertIs(self.manager._connect(other), other_sock)
+        # The next chunk for the dead decode fails without a transfer.
+        _request_blacklisted_session(self.manager, now=0)
+
+    def test_answering_probe_fails_nothing_and_reconnects(self):
+        """A drop whose session still answers is a network blip: nothing
+        fails, and the next status send opens a new socket."""
+        self.manager.transport.send_probe.return_value = 0
+        endpoint = self._start_decode(SESSION)
+        sock = self.manager._socket_cache[endpoint]
+
+        self._kill_decode_and_wait_for_probe(SESSION)
+
+        self.assertFalse(self.manager.failed_sessions)
+        self.assertFalse(self.manager.session_failures)
+        self.assertIsNot(self.manager._connect(endpoint), sock)
 
 
 if __name__ == "__main__":
