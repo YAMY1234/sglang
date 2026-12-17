@@ -53,6 +53,12 @@ typedef unsigned int u32;
 #if LMP && !FUSED_NORM
 #error LMP needs the fused norm (z is one of the polled inputs)
 #endif
+#ifndef LMP_D
+#define LMP_D 0  // GDN6: LMP without the cluster; a per-key-head ticket picks the group's last CTA to reset q / k
+#endif
+#if LMP_D && !LMP
+#error LMP_D needs LMP
+#endif
 #define MT (VROWS / (16 * NW))
 #if FUSED_NORM && VROWS != 128
 #error full-head RMS requires VROWS=128
@@ -98,6 +104,9 @@ struct Params {
   long long y_stride;
   u16* o_out;            // [rows, HV, V] replay output (STORE_O)
   long long* prof;       // PROF: clock64 stamps [cta][warp][8]
+#if LMP_D
+  unsigned* lmp_cnt;     // GDN6 LMP_D: one ticket counter per key head, 0 between launches
+#endif
 };
 
 __device__ __forceinline__ float bflo(u32 x) { return __int_as_float(x << 16); }
@@ -216,9 +225,17 @@ __device__ __forceinline__ bool sent16(const U4& v) { return sent32(v.x) | sent3
 // After the front's grid completed (griddepcontrol.wait: all its stores visible, including slots this CTA does not
 // poll) and every CTA of the value-head group loaded the shared q / k (cluster barrier), the slots go back to the
 // sentinel: v, z, a, b of this head; q and k of the key head by the group's first CTA.
-__device__ __forceinline__ void lmp_tail(const Params& p, long long row0, int hv, int hk, int tid) {
+// GDN6 LMP_D: no cluster. Every CTA polled its own v / z / a / b, so it resets them without waiting; the CTA that drew
+// the group's last ticket (taken after its CTA barrier, so every CTA of the group has its q / k in registers) resets
+// q / k and the counter. The grid wait stays last so this grid still completes after the front's.
+__device__ __forceinline__ void lmp_tail(const Params& p, long long row0, int hv, int hk, int tid, unsigned tk) {
+#if LMP_D
+  const bool qk = tk % (HV / HK) == HV / HK - 1;
+#else
   pdl_wait();
   asm volatile("barrier.cluster.wait;" ::: "memory");
+  const bool qk = hv % (HV / HK) == 0;
+#endif
   U4 S;
   S.x = S.y = S.z = S.w = 0xffffffffu;
   const int t = (tid & 63) >> 4, c = (tid & 15) * 8;
@@ -226,12 +243,16 @@ __device__ __forceinline__ void lmp_tail(const Params& p, long long row0, int hv
     st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + 2 * HK * KD + hv * VD + c, S);
   else
     st16(const_cast<u16*>(p.z) + (row0 + t) * p.z_stride + hv * VD + c, S);
-  if (hv % (HV / HK) == 0)
+  if (qk)
     st16(const_cast<u16*>(p.x) + (row0 + t) * p.x_stride + (tid < 64 ? 0 : HK * KD) + hk * KD + c, S);
   if (tid < TT) {
     const_cast<u16*>(p.a)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
     const_cast<u16*>(p.b)[(row0 + tid) * p.ab_stride + hv] = 0xffff;
   }
+#if LMP_D
+  if (qk && tid == 0) p.lmp_cnt[hk] = 0u;
+  pdl_wait();
+#endif
 }
 #endif
 __device__ __forceinline__ void pdl_launch() { CP1(6, 7); asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
@@ -301,6 +322,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   __shared__ float s_F[8][8];    // F[s][t] = e^{G_t - G_s} k_s.q_t, s <= t
   __shared__ u32 s_sc[2][2][32]; // history scores (q / k, history tile) as BF16 B fragments
   __shared__ float s_norm[NW][8];
+#if LMP_D
+  __shared__ unsigned s_tk;
+  unsigned tk0 = 0u;
+#endif
 
   CP1_ENTRY();
 #if PROF
@@ -340,9 +365,13 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       p.o_out[((row0 + t) * HV + hv) * VD + tid] = 0;
 #endif
     }
-#if LMP
+#if LMP_D
+    if (tid == 0) s_tk = atomicAdd(p.lmp_cnt + hk, 1u);
+    __syncthreads();
+    lmp_tail(p, row0, hv, hk, tid, s_tk);
+#elif LMP
     asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
-    lmp_tail(p, row0, hv, hk, tid);
+    lmp_tail(p, row0, hv, hk, tid, 0u);
 #endif
     return;
   }
@@ -490,7 +519,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
       if (clock64() - t_lim > (1ll << 33)) __trap();  // ~3.5 s: a front that never stores is a bug, not a wait
     }
   }
+#if !LMP_D
   asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
+#endif
   STAMP(2, bflo(QR[0].x) + bflo(KR[3].w));
 #else
   // ---------------- the wait: the step's activations from here on ----------------
@@ -707,6 +738,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
   }
   STAMP(4, HQ[MT - 1][3] + HKs[MT - 1][3]);
   __syncthreads();
+#if LMP_D
+  if (tid == 0) tk0 = atomicAdd(p.lmp_cnt + hk, 1u);  // the result is read only in the tail
+#endif
   STAMP(5, 0.f);
 
   if (wp > 0) {
@@ -973,8 +1007,12 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
     }
 #endif
 #endif  // FUSED_NORM
-#if LMP
-  lmp_tail(p, row0, hv, hk, tid);
+#if LMP_D
+  if (tid == 0) s_tk = tk0;
+  __syncthreads();
+  lmp_tail(p, row0, hv, hk, tid, s_tk);
+#elif LMP
+  lmp_tail(p, row0, hv, hk, tid, 0u);
 #endif
 #if PROF
   if (lane == 0) {
