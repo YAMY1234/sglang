@@ -98,6 +98,21 @@ def _make_controller(
     return ctl
 
 
+def _make_launch_controller() -> DataParallelController:
+    """Bypass __init__; inject only the attrs launch_tensor_parallel_group reads."""
+    ctl = DataParallelController.__new__(DataParallelController)
+    ctl.env_lock = threading.Lock()
+    ctl._scheduler_init_info_lock = threading.Lock()
+    ctl._scheduler_init_infos = []
+    ctl.scheduler_procs = []
+    ctl.local_kv_hint_sources = []
+    ctl.local_kv_event_sources = []
+    ctl.run_scheduler_process_func = MagicMock()
+    ctl.attn_replica_size = 1
+    ctl.prelaunched_schedulers = None
+    return ctl
+
+
 def _req(
     routed_dp_rank=None,
     bootstrap_room=None,
@@ -208,6 +223,7 @@ class TestJoinerWorkerPortAdmission(CustomTestCase):
                     worker_ports=[1000, 1001, 1002, 1003],
                     attn_tp_size=primary[0],
                     attn_cp_size=primary[1],
+                    instance_id="primary",
                 )
                 launch = MagicMock()
 
@@ -215,6 +231,73 @@ class TestJoinerWorkerPortAdmission(CustomTestCase):
                     self._launch_joiner(parallel, handshake, launch)
 
                 launch.assert_not_called()
+
+
+class TestWorkerPortHandshake(CustomTestCase):
+    def test_every_node_hands_its_schedulers_node0_instance_id(self):
+        """PD prefills cap in-flight transfers per decode instance by the id its
+        ranks register, so all nodes of one launch must register node 0's id."""
+        from sglang.srt.managers import data_parallel_controller as module
+
+        handshakes = []
+        rank_ids = {}
+        for node_rank in (0, 1):
+            controller = _make_launch_controller()
+            controller.context = MagicMock()
+            controller.workers = [None] * 4
+            # Node 0 serves its handshake; node 1 receives that handshake.
+            controller._broadcast_ports_as_server = MagicMock(
+                side_effect=lambda endpoint, clients, handshake: (
+                    handshakes.append(handshake) or handshake
+                )
+            )
+            controller._receive_ports_as_client = MagicMock(
+                side_effect=lambda endpoint: handshakes[0]
+            )
+            reader = MagicMock()
+            reader.recv.return_value = {
+                "max_total_num_tokens": 64,
+                "max_req_len": 38,
+                "max_req_input_len": 32,
+            }
+            port_args = SimpleNamespace(nccl_port=1234, instance_id=f"node{node_rank}")
+            # TP8/DP4 over two nodes: each node launches four schedulers.
+            with (
+                get_context().override_server_args(
+                    tp_size=8,
+                    attn_dp_size=4,
+                    nnodes=2,
+                    node_rank=node_rank,
+                    pp_size=1,
+                    attn_cp_size=1,
+                ),
+                patch.object(
+                    module, "get_zmq_socket_on_host", return_value=(7000, MagicMock())
+                ),
+                patch.object(module.mp, "Process") as process,
+                patch.object(module.mp, "Pipe", return_value=(reader, MagicMock())),
+                patch.object(
+                    module.PortArgs,
+                    "init_new",
+                    side_effect=lambda *args: SimpleNamespace(),
+                ),
+                patch.object(module.TorchMemorySaverAdapter, "create"),
+                patch.object(module.numa_utils, "configure_subprocess"),
+                patch.object(
+                    module, "maybe_reindex_device_id", return_value=nullcontext(0)
+                ),
+            ):
+                controller.launch_dp_attention_schedulers(MagicMock(), port_args)
+            rank_ids[node_rank] = [
+                (args.instance_id, args.node0_instance_id)
+                for args in (c.kwargs["args"][1] for c in process.call_args_list)
+            ]
+
+        # Each node keeps its own instance_id, which names its /dev/shm files.
+        self.assertEqual(
+            rank_ids,
+            {0: [("node0", "node0")] * 4, 1: [("node1", "node0")] * 4},
+        )
 
 
 class TestLocalKvHintSources(CustomTestCase):
@@ -230,16 +313,7 @@ class TestLocalKvHintSources(CustomTestCase):
     def test_controller_collects_all_scheduler_sources(self):
         from sglang.srt.managers import data_parallel_controller as module
 
-        controller = DataParallelController.__new__(DataParallelController)
-        controller.env_lock = threading.Lock()
-        controller._scheduler_init_info_lock = threading.Lock()
-        controller._scheduler_init_infos = []
-        controller.scheduler_procs = []
-        controller.local_kv_hint_sources = []
-        controller.local_kv_event_sources = []
-        controller.run_scheduler_process_func = MagicMock()
-        controller.attn_replica_size = 1
-        controller.prelaunched_schedulers = None
+        controller = _make_launch_controller()
         # TP8/DP4 over two nodes: this follower's four schedulers own ranks 2,3.
         readers = [
             MagicMock(
