@@ -28,9 +28,11 @@ from sglang.kernels.ops.gemm import hcpf_kern as K
 # MOEC15 #6 probe (q38_ab key, timing only): SM-clock spin in hcpf_finred_w before its stores
 _FINRED_DLY = int(os.environ.get("SGLANG_Q38_FINRED_DLY", "0") or 0)
 # MOEC17 #6 rung 1 (q38_ab key, bitwise): finred_w counts its blocks into a per-site int32 and the down' polls it
-# instead of the PDL grid wait; the up' zeroes it after its grid wait. 64 counters per device, a site takes the next.
+# instead of the PDL grid wait; the up' zeroes it after its grid wait. Every captured site owns one counter (never
+# shared across sites or graphs), so a site whose y_w reaches no down' only leaves its own counter growing, unread.
 _FINRED_FW = int(os.environ.get("SGLANG_Q38_FINRED_FW", "0") or 0)
-_FW_BUF: dict = {}  # device -> int32 [64] zeros (allocated outside capture)
+_FW_N = 4096
+_FW_BUF: dict = {}  # device -> int32 [_FW_N] zeros (allocated outside capture)
 _FW_SEQ = [0]
 _FW_PEND = None  # the counter of the finred_w whose y_w the next read's down' consumes
 from sglang.kernels.ops.gemm import hcpf_splitk as FK
@@ -129,6 +131,12 @@ def _inject(hc):
         assert not torch.cuda.is_current_stream_capturing(), "HCPF terminal mixer: zero inject first built in capture"
         _ZINJ[dev] = torch.zeros((K.HC, K.HC * K.H), dtype=torch.bfloat16, device=dev)
     return _ZINJ[dev]
+
+
+def _fw_drop(rows):
+    """A finred_w counter whose y_w reached no FW down': it is this site's own, so it only grows, unread."""
+    from sglang.kernels.ops.q38_engaged import log_captured
+    log_captured("SGLANG_Q38_FINRED_FW_DROP", rows, "rows=%d", rows)
 
 
 def _fw_maybe() -> bool:
@@ -231,7 +239,7 @@ def arm(kind, R, part, next_hc):
                 _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc, slots)
             if _fw_maybe():  # MOEC17 FW: counters and the FW down' / up' / finred_w builds, outside capture
                 if R.device not in _FW_BUF:
-                    _FW_BUF[R.device] = torch.zeros(64, dtype=torch.int32, device=R.device)
+                    _FW_BUF[R.device] = torch.zeros(_FW_N, dtype=torch.int32, device=R.device)
                 from sglang.kernels.ops.gemm import hcpf_finred as FR
                 for slots in {K.NPIN, _slots(next_hc, rows)}:
                     _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc,
@@ -299,11 +307,13 @@ def finalize_f(fin, weights, gate):
     fw = None
     if _FINRED_FW:
         if _FW_PEND is not None:
-            raise RuntimeError("MOEC17 FW: the previous finred_w counter reached no down'")
+            _fw_drop(rows)
         if R.device not in _FW_BUF:
             raise RuntimeError("MOEC17 FW: counters not built outside capture")
-        i = _FW_SEQ[0] % 64
+        i = _FW_SEQ[0]
         _FW_SEQ[0] += 1
+        if i >= _FW_N:
+            raise RuntimeError("MOEC17 FW: more captured finred_w sites than counters")
         fw = _FW_BUF[R.device][i:i + 1]
     y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data,
                                 dly_clk=_FINRED_DLY, fw=fw)
@@ -368,7 +378,7 @@ def mix(normed, hc, next_hc=None):
     fw, _FW_PEND = _FW_PEND, None
     if pend is None:
         if fw is not None:
-            raise RuntimeError("MOEC17 FW: a finred_w counter with no pending read")
+            _fw_drop(-1)
         return None
     yw, ss, nxt = pend
     ard = ss if isinstance(ss, _Ard) else None
@@ -376,7 +386,7 @@ def mix(normed, hc, next_hc=None):
         if ard is not None:  # ARD: y / combined / y_w are still unwritten and the slot unread
             ard.late(yw)
         if fw is not None:
-            raise RuntimeError("MOEC17 FW: finred_w's y_w reached no folded read")
+            _fw_drop(yw.shape[0])
         return None
     if nxt is not hc:
         raise RuntimeError("LLHC2 HC fold: y_w reached a read other than the one its write-back was armed for")
