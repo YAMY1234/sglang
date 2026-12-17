@@ -14,6 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -53,6 +54,7 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import _worker_device_capability
+from sglang.srt.runtime_context import max_prefill_buffer_tokens
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
@@ -69,6 +71,13 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+
+@functools.cache
+def _tune_max_num_tokens() -> int:
+    # Tune up to the prefill chunk: a chunk above 8192 would otherwise run the
+    # tactic tuned for 8192 tokens.
+    return max(8192, max_prefill_buffer_tokens())
 
 
 class _DirectDispatcher:
@@ -787,6 +796,7 @@ class MuseSpark1xFp4Experts(nn.Module):
                 routed_scaling_factor=1.0,
                 routing_method_type=1,  # unused on this path, must be 1
                 do_finalize=False,  # we need the per-expert outputs
+                tune_max_num_tokens=_tune_max_num_tokens(),
                 activation_type=3,  # SwiGLU
             )[:3]
         )
