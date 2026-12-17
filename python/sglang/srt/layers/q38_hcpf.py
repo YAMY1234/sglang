@@ -40,8 +40,9 @@ _HK = None  # HCK4 probe state (SGLANG_HCK4_STAMP=<dir>): (device, counters, rin
 
 def _hk_setup(dev):
     """HCK4 in-server stamps, probe only: allocate the ARD / up' / finalize rings (eager, before any capture), point the
-    kernels at them and start a thread that copies them to <dir> (side stream, pinned) once the ARD counter passes
-    SGLANG_HCK4_START, then every >= 4096 ARD calls and >= 5 s, SGLANG_HCK4_DUMPS times."""
+    kernels at them and start a thread that copies them to <dir> (side stream, pinned) at wall-clock multiples of
+    SGLANG_HCK4_PERIOD s (shared by every rank on the node, so the 4 ranks' rings cover the same calls) once the ARD
+    counter passes SGLANG_HCK4_START, SGLANG_HCK4_DUMPS times."""
     global _HK
     d = os.environ.get("SGLANG_HCK4_STAMP", "")
     if not d or _HK is not None:
@@ -71,23 +72,31 @@ def _hk_loop(dev, ctr, bufs, d, rank):
     import json
     import time
 
+    import ctypes
+
+    m = ctypes.c_int(2)  # CU_STREAM_CAPTURE_MODE_RELAXED for this thread: its copies and syncs never break a capture
+    rc = ctypes.CDLL("libcuda.so.1").cuThreadExchangeStreamCaptureMode(ctypes.byref(m))
+    print(f"HCK4_STAMP rank={rank} loop capture mode relaxed rc={rc} was={m.value}", flush=True)
     torch.cuda.set_device(dev)
     st = torch.cuda.Stream(dev)
     hc = torch.empty(16, dtype=torch.int32, pin_memory=True)
     hosts = [torch.empty(b.numel(), dtype=b.dtype, pin_memory=True) for _, b in bufs]
     start = int(os.environ.get("SGLANG_HCK4_START", "20000"))
     ndump = int(os.environ.get("SGLANG_HCK4_DUMPS", "4"))
-    last, tl, nd = -(1 << 30), 0.0, 0
+    period = float(os.environ.get("SGLANG_HCK4_PERIOD", "4"))
+    nd, tg = 0, (int(time.time() / period) + 1) * period  # grid times k * period: the same on every rank of the node
     while nd < ndump:
-        time.sleep(1.0)
+        while tg < time.time():
+            tg += period
+        while (dt := tg - time.time()) > 0:
+            time.sleep(dt if dt < 0.002 else min(dt - 0.001, 0.5))
+        t0 = time.time()
         with torch.cuda.stream(st):
             hc.copy_(ctr, non_blocking=True)
         st.synchronize()
-        a = int(hc[0])
-        if a < start or a - last < 4096 or time.time() - tl < 5.0:
-            continue
         c0 = hc.tolist()
-        t0 = time.time()
+        if c0[0] < start:
+            continue
         with torch.cuda.stream(st):
             for h, (_, b) in zip(hosts, bufs):
                 h.copy_(b, non_blocking=True)
@@ -97,9 +106,9 @@ def _hk_loop(dev, ctr, bufs, d, rank):
         for h, (name, _) in zip(hosts, bufs):
             h.numpy().tofile(os.path.join(d, f"hk4-r{rank}-d{nd}-{name}.bin"))
         with open(os.path.join(d, f"hk4-r{rank}-d{nd}.json"), "w") as f:
-            json.dump({"rank": rank, "ctr_before": c0[:2], "ctr_after": c1[:2], "t": t0, "copy_s": time.time() - t0},
-                      f)
-        last, tl, nd = a, time.time(), nd + 1
+            json.dump({"rank": rank, "ctr_before": c0[:2], "ctr_after": c1[:2], "t": t0, "tg": tg,
+                       "copy_s": time.time() - t0}, f)
+        nd += 1
 
 
 def _ard_on() -> bool:
