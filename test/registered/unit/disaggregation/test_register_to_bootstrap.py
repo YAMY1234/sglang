@@ -5,9 +5,17 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+import asyncio
+import json
 import unittest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVBootstrapServer,
+    CommonKVManager,
+)
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import CustomTestCase
@@ -138,6 +146,57 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_a_rank_session_reaches_the_decode_and_old_rows_still_work(self, mock_put):
+        """A decode fences a dead prefill rank by the Mooncake session the rank
+        registered; a prefill that predates the field is served as before."""
+        mock_put.return_value = MagicMock(status_code=200)
+        engine = SimpleNamespace(get_session_id=lambda: "10.0.0.5:15000")
+        row = {"rank_ip": "127.0.0.1", "rank_port": 12345}
+        cases = {
+            "mooncake prefill": (
+                MooncakeKVManager._registered_session_id,
+                {**row, "mooncake_session_id": "10.0.0.5:15000"},
+                {"tcp://127.0.0.1:12345": "10.0.0.5:15000"},
+            ),
+            "prefill that predates the field": (
+                CommonKVManager._registered_session_id,
+                row,
+                {},
+            ),
+        }
+        query = {
+            "prefill_dp_rank": "0",
+            "prefill_cp_rank": "0",
+            "target_tp_rank": "0",
+            "target_pp_rank": "0",
+        }
+        for name, (session_hook, served, sessions) in cases.items():
+            with (
+                self.subTest(name),
+                patch(
+                    "sglang.srt.disaggregation.mooncake.conn.get_mooncake_transfer_engine",
+                    return_value=engine,
+                ),
+                patch.object(CommonKVBootstrapServer, "run"),
+            ):
+                prefill = self._make_manager()
+                prefill._registered_session_id = session_hook.__get__(prefill)
+                prefill.register_to_bootstrap()
+                server = CommonKVBootstrapServer("127.0.0.1", 0)
+                put = SimpleNamespace(
+                    json=AsyncMock(return_value=mock_put.call_args.kwargs["json"])
+                )
+                self.assertEqual(asyncio.run(server._handle_route_put(put)).status, 200)
+                get = SimpleNamespace(query=query)
+                info = json.loads(asyncio.run(server._handle_route_get(get)).text)
+                decode = CommonKVManager.__new__(CommonKVManager)
+                decode._prefill_sessions = {}
+                decode.note_prefill_sessions([info])
+
+                self.assertEqual(info, served)
+                self.assertEqual(decode._prefill_sessions, sessions)
+
     def _make_manager(self, dist_init_addr=None):
         """Create a lightweight mock manager that has the attributes needed
         by register_to_bootstrap, without going through CommonKVManager.__init__
@@ -157,6 +216,9 @@ class TestRegisterToBootstrap(CustomTestCase):
             mgr, CommonKVManager
         )
         mgr._required_aux_item_lens = CommonKVManager._required_aux_item_lens.__get__(
+            mgr, CommonKVManager
+        )
+        mgr._registered_session_id = CommonKVManager._registered_session_id.__get__(
             mgr, CommonKVManager
         )
 

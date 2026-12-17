@@ -4093,7 +4093,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _failed_receive_quiescent(self, decode_req: DecodeRequest) -> bool:
         """Whether no prefill rank still writes a failed receive's rows, by
-        deferred release's rule: every bootstrap peer's ack or confirmed death,
+        deferred release's rule: every bootstrap peer's ack or fenced death,
         or the deadline from the first sight of the failure, which a later hold
         keeps."""
         # TODO(ch-wan): neither the deadline nor a release without deferred
@@ -4121,12 +4121,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 decode_req.receive_failed_at = time.monotonic()
             deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
         room = decode_req.req.bootstrap_room
-        if receiver.kv_mgr.is_abort_release_safe(room, required_acks):
-            return True
-        now = time.monotonic()
         # Once the deadline passes the answer stays true, so ranks that saw
         # the failure at different times still agree in the waiter's reduction.
-        return receiver.kv_mgr.abort_peers_dead(room, now=now) or now >= deadline
+        return (
+            receiver.kv_mgr.is_abort_release_safe(room, required_acks)
+            or receiver.kv_mgr.abort_peers_dead(room)
+            or time.monotonic() >= deadline
+        )
 
     def _unregister_staging_room(self, room: int) -> None:
         if self.enable_staging and self.staging_handler.is_staging_room(room):
@@ -4177,7 +4178,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         room = decode_req.req.bootstrap_room
         if kv_mgr.is_abort_release_safe(room, required_acks):
             return "drained"
-        if kv_mgr.abort_peers_dead(room, now=now):
+        if kv_mgr.abort_peers_dead(room):
             return "peer_dead"
         if now >= deadline:
             return "timeout"

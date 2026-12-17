@@ -91,6 +91,7 @@ def _fetching_receiver(connection_pool):
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
         is_mla_backend=False,
+        note_prefill_sessions=lambda bootstrap_infos: None,
     )
     receiver.bootstrap_addr = "prefill:8998"
     receiver.bootstrap_room = 1
