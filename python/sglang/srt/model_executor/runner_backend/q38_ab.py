@@ -478,9 +478,9 @@ def tick(bs: int) -> None:
     if _blk is not None and (gap > _GAP_S or bs != _blk[1] or want != _cur):
         _close()
     if want != _cur:
-        _cp.on_switch(_cur, bs, _round)  # CPATH1: the ring holds the block that just ended (no-op when off)
         apply(want)
         _switch_round = _round
+    _cp.sample(_cur, bs, _round, _round % BLOCK)  # CPATH1: one sampled round per block (no-op when off)
     hd = os.environ.get("SGLANG_HCX4_HDLY_US")
     if hd:  # HCX4 HDLY probe: host busy-wait before this round's replay
         t_end = time.perf_counter() + float(hd) * 1e-6
