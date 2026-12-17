@@ -91,7 +91,10 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
     # GDN3 rung 0 (SGLANG_GDN3_STAMP=1, boot-only): phase stamps in the TP4 rows-4 split-K front.
     stamp = _gs.ON and rows == 4 and channels == 2560 and split_k == 2
-    key = (stages, split_k, conv_pre, stamp, x.device.index, conv_bias is not None, int(pad_slot),
+    # GDN3 R2 (read per call, in the compile key; same bits): x by one warp's cp.async when all k tiles fit.
+    front_b = (os.environ.get("SGLANG_GDN3_FRONT_B", "0") == "1" and cta_n == 8
+               and width // 128 // split_k == stages and stages % 2 == 0)
+    key = (stages, split_k, conv_pre, stamp, front_b, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -99,7 +102,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     compiled = _CACHE.get(key)
     if compiled is None:
         import logging
-        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d conv_pre=%d arch=%s", stages, rows, channels, int(conv_pre), torch.cuda.get_device_capability(x.device))
+        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d conv_pre=%d front_b=%d arch=%s", stages, rows, channels, int(conv_pre), int(front_b), torch.cuda.get_device_capability(x.device))
         op = MkGdnFront(
             cta_m=64, cta_n=cta_n, cta_k=128, num_ab_stage=stages,
             use_2cta=False, use_pdl=True, has_bias=False,
@@ -109,6 +112,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
         op.conv_preload = conv_pre
+        op.front_b = front_b
         if stamp:
             op.stamp, op.stamp_addrs, op.stamp_gx = True, _gs.addrs(x.device.index, 1), -(-packed_width // 64)
         compiled = cute_ext.compile(op, *args, stream)

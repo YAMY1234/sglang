@@ -54,6 +54,7 @@ from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _mbarrier_wait_acquire_cluster,
     _store_shared_remote_v4,
 )
+from sglang.kernels.ops.gemm import gdn3_bload as _gb
 from sglang.kernels.ops.gemm import gdn3_stamp as _gs
 
 @dsl_user_op
@@ -229,6 +230,9 @@ class MkGdnFront:
         self.stamp = False
         self.stamp_addrs = None
         self.stamp_gx = 0
+        # GDN3 R2 (SGLANG_GDN3_FRONT_B=1, set by the caller): B (x) by one warp's cp.async after the PDL wait, not
+        # one TMA per k-tile stage; needs cta_n 8 and every k tile of the CTA resident (k tiles == stages, even).
+        self.front_b = False
         if split_k > 1:
             values_per_thread = cta_m * cta_n // 128
             if use_2cta or has_bias or values_per_thread % 4:
@@ -757,33 +761,46 @@ class MkGdnFront:
             st_g1 = _gs.gt()
             st_c1 = _gs.clk()
 
-        # See dma_a_warp for empty_phase + fused arrive-and-expect-tx logic.
-        empty_phase = cutlass.Int32(1)
-        for k_tile in cutlass.range(k_tile_count, unroll=1):
-            stage = k_tile % DMA_Stage
-            cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
-
+        if cutlass.const_expr(self.front_b):
+            # GDN3 R2: all B stages in one cp.async round (same smem bytes as the TMA); plain arrivals, the A
+            # arrival carries the TMA byte count.
+            _gb.fill_b(cutlass.Int32(sB.iterator.toint()),
+                       cutlass.Int64(gB_tile.iterator.toint()) + cutlass.Int64(k_tile_start * self.cta_k) * 2,
+                       cutlass.Int64(cute.crd2idx((1, 0, 0), gB_tile.layout)) * 2,
+                       cutlass.Int32(self.verify_rows), cute.arch.lane_idx(), DMA_Stage)
+            cute.arch.sync_warp()
             with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive_and_expect_tx(
-                    bar_full + stage,
-                    # 1 stage of B SMEM = sizeof(bf16) × CTA_N × CTA_K
-                    cute.size_in_bytes(
-                        sB.element_type,
-                        cute.slice_(sB.layout, (None, None, None, 0)),
-                    ),
-                    peer_cta_rank_in_cluster=leader_rank if self.use_2cta else None,
-                )
-            cute_ext.tma_load(
-                gB_tile[None, None, k_tile_start + k_tile],  # (CTA_N, CTA_K) GMEM slice
-                sB[None, None, None, stage],  # ((Mma_N,Mma_K),NumMma_N,NumMma_K)
-                (bar_full + stage).value,
-                cta_v_map=b_cta_v_map,
-                tma_operation_type=self.tma_op,
-                update_expect_tx=False,
-            )
+                for stage in cutlass.range_constexpr(DMA_Stage):
+                    cute.arch.mbarrier_arrive(bar_full + stage)
+            empty_phase = cutlass.Int32(0)
+        else:
+            # See dma_a_warp for empty_phase + fused arrive-and-expect-tx logic.
+            empty_phase = cutlass.Int32(1)
+            for k_tile in cutlass.range(k_tile_count, unroll=1):
+                stage = k_tile % DMA_Stage
+                cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
 
-            if stage == (DMA_Stage - 1):
-                empty_phase = empty_phase ^ 1
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        bar_full + stage,
+                        # 1 stage of B SMEM = sizeof(bf16) × CTA_N × CTA_K
+                        cute.size_in_bytes(
+                            sB.element_type,
+                            cute.slice_(sB.layout, (None, None, None, 0)),
+                        ),
+                        peer_cta_rank_in_cluster=leader_rank if self.use_2cta else None,
+                    )
+                cute_ext.tma_load(
+                    gB_tile[None, None, k_tile_start + k_tile],  # (CTA_N, CTA_K) GMEM slice
+                    sB[None, None, None, stage],  # ((Mma_N,Mma_K),NumMma_N,NumMma_K)
+                    (bar_full + stage).value,
+                    cta_v_map=b_cta_v_map,
+                    tma_operation_type=self.tma_op,
+                    update_expect_tx=False,
+                )
+
+                if stage == (DMA_Stage - 1):
+                    empty_phase = empty_phase ^ 1
 
         if cutlass.const_expr(self.stamp):
             _gs.put_row(self.stamp_addrs, 1, st_cta, st_slot,

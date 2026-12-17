@@ -18,6 +18,7 @@ served TP sum), stores the sum over the output in place and writes the marker ba
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -31,6 +32,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
 
 from sglang.kernels.ops.gemm import dense_bf16_gemm_sm100_splitk as _base
+from sglang.kernels.ops.gemm import gdn3_bload as _gb
 from sglang.kernels.ops.gemm import gdn3_stamp as _gs
 from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
     _AB_BUFFER_ALIGN_BYTES,
@@ -56,8 +58,11 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
     """SplitKDenseGemmKernel plus the PUB1 publish of the owner's output tile to three peer tensors; with `fuse` (AR1
     F) the owner CTAs also reduce the peers' tiles from this rank's slot (`rank` = this rank in the TP group)."""
 
-    def __init__(self, *, fuse: bool = False, rank: int = 0, stamp=None, **kw) -> None:
+    def __init__(self, *, fuse: bool = False, rank: int = 0, stamp=None, out_b: bool = False, **kw) -> None:
         super().__init__(**kw)
+        # GDN3 R4 (SGLANG_GDN3_OUT_B=1): B (activations) by one warp's cp.async after the PDL wait, not one TMA
+        # per k-tile stage; needs every k tile resident at once (k tiles per CTA == stages, even) and mma_n 8.
+        self.out_b = bool(out_b)
         self.fuse = bool(fuse)
         self.rank = int(rank)
         # GDN3 rung 0: (ring, counter) device addresses of gdn3_stamp family 0, or None (no stamp code).
@@ -266,7 +271,20 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 True,
             )
         elif warp_idx == 1:
-            if cutlass.const_expr(self.stamp):
+            if cutlass.const_expr(self.out_b):
+                self.dma_b_cp(
+                    bar_full,
+                    bar_empty,
+                    Int32(sB.iterator.toint()),
+                    Int64(mB.iterator.toint())
+                    + (Int64(n_idx * self.cta_n) * Int64(cute.crd2idx((1, 0, 0), mB.layout))
+                       + Int64(k_tile_start * self.cta_k)) * 2,
+                    Int64(cute.crd2idx((1, 0, 0), mB.layout)) * 2,
+                    cute.size(mB, mode=[0]) - n_idx * self.cta_n,
+                    k_tile_count,
+                    bidx + block_idx[1] * Int32(2560 // self.cta_m),
+                )
+            elif cutlass.const_expr(self.stamp):
                 self.dma_b_st(
                     bar_full,
                     bar_empty,
@@ -346,6 +364,38 @@ class SplitKDenseGemmPubKernel(SplitKDenseGemmKernel):
                 mL2.iterator.toint(),
                 bidx + block_idx[1] * Int32(2560 // self.cta_m),
             )
+
+    @cute.experimental.jit
+    def dma_b_cp(
+        self,
+        bar_full,
+        bar_empty,
+        s_base: cutlass.Int32,
+        g_base: cutlass.Int64,
+        row_stride: cutlass.Int64,
+        rows_valid: cutlass.Int32,
+        k_tile_count: cutlass.Int32,
+        cta: cutlass.Int32,
+    ):
+        """GDN3 R4: every B stage by cp.async from this warp (one L2 round trip), then one plain arrival per stage on
+        bar_full (the A arrival carries the TMA bytes). Same smem bytes as the TMA path. Optional rung-0 stamps."""
+        lane = cute.arch.lane_idx()
+        if cutlass.const_expr(self.stamp):
+            g0 = _gs.gt()
+            c0 = _gs.clk()
+            slot = _gs.take(self.stamp_addrs, cta, 0, lane)
+        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.stamp):
+            g1 = _gs.gt()
+            c1 = _gs.clk()
+        _gb.fill_b(s_base, g_base, row_stride, rows_valid, lane, self.num_ab_stage)
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            for stage in cutlass.range_constexpr(self.num_ab_stage):
+                cute.arch.mbarrier_arrive(bar_full + stage)
+        if cutlass.const_expr(self.stamp):
+            _gs.put_row(self.stamp_addrs, 0, cta, slot, {0: g0, 1: c0, 2: g1, 3: c1, 4: _gs.clk()}, lane)
+        self._drain_producer(bar_empty, cutlass.Int32(0), k_tile_count)
 
     @cute.experimental.jit
     def dma_b_st(
@@ -695,18 +745,22 @@ def _get_compiled_pub(
     fuse: bool = False,
     rank: int = 0,
     stamp: bool = False,
+    out_b: bool = False,
 ):
     import torch
 
     with torch.cuda.device(device_index):
         st = _gs.addrs(device_index, 0) if stamp else None
+        if out_b:
+            print(f"GDN3_OUT_B_COMPILE tactic={tuple(tactic)} pdl={int(use_pdl)} fuse={int(fuse)} stamp={int(stamp)}",
+                  flush=True)
         a, b, c, _ = _base._make_compile_repr_tensors(dtype, False, *leading_dims)
         ps = [_base._make_compile_repr_tensors(dtype, False, *leading_dims)[2] for _ in range(6)]
         return cute_ext.compile(
             _bmm_no_bias_pub,
             SplitKDenseGemmPubKernel(
                 tactic=tactic, use_pdl=use_pdl, has_bias=False, early_trigger=early_trigger, fuse=fuse, rank=rank,
-                stamp=st,
+                stamp=st, out_b=out_b,
             ),
             a,
             b,
@@ -720,6 +774,13 @@ def _swap_c(t):
     return t.unsqueeze(0).transpose(-2, -1)
 
 
+def _out_b(tactic: SplitKTactic, k: int) -> bool:
+    """GDN3 R4 (SGLANG_GDN3_OUT_B=1, read per call, q38_ab key): cp.async B when all k tiles fit the stages."""
+    tiles = k // 128 // tactic.split_k
+    return (os.environ.get("SGLANG_GDN3_OUT_B", "0") == "1" and tactic.mma_n == 8 and tiles == tactic.ab_stages
+            and tiles % 2 == 0)
+
+
 def _stamp(a, b) -> bool:
     """GDN3 rung 0: stamp the GDN out_proj (K 1536 -> N 2560) launches when SGLANG_GDN3_STAMP=1."""
     return _gs.ON and tuple(b.shape) == (1536, 2560) and a.shape[0] <= 8
@@ -730,7 +791,7 @@ def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, 
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
         a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank),
-        _stamp(a, b),
+        _stamp(a, b), _out_b(tactic, a.shape[1]),
     )
 
 
@@ -751,7 +812,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
             a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
-            int(rank) if own is not None else 0, _stamp(a, b),
+            int(rank) if own is not None else 0, _stamp(a, b), _out_b(tactic, a.shape[1]),
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else
                                                                                  views + views)]
