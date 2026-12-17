@@ -500,6 +500,15 @@ def _stamp_at(addr: Int64, *, loc=None, ip=None) -> None:
           "st.global.v2.u64 [$0], {hk2t, hk2c};\n}\n", "l", loc, ip)
 
 
+@dsl_user_op
+def _spin_clk(n: Int32, *, loc=None, ip=None) -> None:
+    """HCX4 DLY probe: spin until n SM clocks have passed (clock64)."""
+    _fasm(None, [n.ir_value(loc=loc, ip=ip)],
+          "{\n.reg .u64 hx4a;\n.reg .u64 hx4b;\n.reg .u64 hx4n;\n.reg .pred hx4p;\ncvt.u64.u32 hx4n, $0;\n"
+          "mov.u64 hx4a, %clock64;\nHX4_SPIN:\nmov.u64 hx4b, %clock64;\nsub.u64 hx4b, hx4b, hx4a;\n"
+          "setp.lt.u64 hx4p, hx4b, hx4n;\n@hx4p bra HX4_SPIN;\n}\n", "r", loc, ip)
+
+
 #: HCK2 SGF: d below this takes the branch-free reciprocal (normal result, no rcp.rn slow path).
 SIG_FAST_LIM = 8.507059173023462e37  # 2^126
 
@@ -563,7 +572,11 @@ class SplitKDenseGemmKernel:
         ts: int = 0,
         gsh: int = 0,
         dx: int = 0,
+        dly: int = 0,
     ) -> None:
+        # HCX4 DLY probe (default 0 = served code): spin dly SM clocks just before the output stores (fold down: the
+        # DX 16 owner's t stores; fold up: the GSH gate stores), to price a later output at this slot in-server.
+        self.dly = dly
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
         self.bld = bld
@@ -1590,6 +1603,8 @@ class SplitKDenseGemmKernel:
                             xv = pf_vals[it * self.epilogue_group] if self.upf else Float32(1.0)
                             mOut[m_global, j_global] = (rAcc[it] * xv).to(c_dtype)
                 if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh != 0):
+                    if cutlass.const_expr(self.dly != 0):
+                        _spin_clk(Int32(self.dly))
                     self.gsh_gate(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
                 if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh == 0):
                     group = self.epilogue_group
@@ -1863,6 +1878,8 @@ class SplitKDenseGemmKernel:
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
                             self._st(10)
+                    if cutlass.const_expr(self.dly != 0):
+                        _spin_clk(Int32(self.dly))
                     self._dx_silu_store_h(mine, c0, m16, gD_tile, n_idx, rows)
                     if cutlass.const_expr(self.stamp != 0):
                         if epi_tid == 0:
@@ -2273,6 +2290,7 @@ def _to_cute_swap(a, b, out, bias):
 _SPLITK_COMPILE_CACHE: dict = {}
 _GSH_LOGGED = []  # HCX2 GSH: non-empty once the ENGAGED line is logged
 _DX_LOGGED = []  # HCX3 DX: non-empty once the ENGAGED line is logged
+_DLY_SEEN: dict = {}  # HCX4 DLY probe: (fold, clk) -> launches / captures that selected it
 
 
 def _get_compiled_splitk_kernel(
@@ -2335,7 +2353,18 @@ def _get_compiled_splitk_kernel(
             "SGLANG_HCX3_DX ENGAGED rank=%d dx=%d rows=%d tactic=%d,%d,%d,%d", _torch.distributed.get_rank()
             if _torch.distributed.is_initialized() else 0, dx, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
             tactic.ab_stages)
+    # HCX4 DLY probe (read per call, q38_ab keys SGLANG_HCX4_DLY_D / _U, SM clocks; 0 = served): engages only on the
+    # served forms (down: DX 16 owner path; up: GSH); numerics unchanged (a spin before the stores).
+    dly = int(os.environ.get("SGLANG_HCX4_DLY_D" if fold == "down" else "SGLANG_HCX4_DLY_U", "0")) if (
+        (fold == "down" and (dx & 16) != 0) or (fold == "up" and gsh)) else 0
+    if dly and log_rows:
+        _DLY_SEEN[(fold, dly)] = _DLY_SEEN.get((fold, dly), 0) + 1
+        if _DLY_SEEN[(fold, dly)] == 1:
+            logging.getLogger(__name__).info(
+                "SGLANG_HCX4_DLY ENGAGED rank=%d fold=%s clk=%d rows=%d", _torch.distributed.get_rank()
+                if _torch.distributed.is_initialized() else 0, fold, dly, log_rows)
     key = (
+        dly,
         dx,
         gsh,
         ko,
@@ -2396,6 +2425,7 @@ def _get_compiled_splitk_kernel(
         ts=ts,
         gsh=gsh,
         dx=dx,
+        dly=dly,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
