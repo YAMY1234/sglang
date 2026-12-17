@@ -27,6 +27,7 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Float32, Int32, Int64
 from cutlass.cute import experimental as cute_ext
+from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from sglang.kernels.ops.trtllm_cute import tep_allreduce as _tar
