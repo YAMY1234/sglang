@@ -103,10 +103,11 @@ def _gdc_wait_asm(*, loc=None, ip=None):
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu", "bal", "alt")  # ll: MOEC7 2a-LL hand-off (poll the front's LL
-                              # words, PDL wait at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept,
-                              # wu = warp-uniform role index without ll; bal: MOEC6 byte-balanced job map at nv 11-14;
-                              # alt: bal_jobmap(alt=True) (host table only);
+XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu", "bal", "alt", "pg")  # ll: MOEC7 2a-LL hand-off (poll the
+                              # front's LL words, PDL wait at exit; implies wu); rig probes: llw = ll + the entry PDL
+                              # wait kept, wu = warp-uniform role index without ll; bal: MOEC6 byte-balanced job map at
+                              # nv 11-14; alt: bal_jobmap(alt=True) (host table only); pg: bal poll warps sleep on this
+                              # CTA's first FC1 commit before polling (lever-2 probe);
                               # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
@@ -268,6 +269,7 @@ class FceFront(fe.FceTep):
         self.nq = -(-(M * (H // 16)) // 640)
         assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
         self.bal = "bal" in self.opts
+        self.pg = "pg" in self.opts
         self.nvb0 = 1                                           # table for every nv <= nvb1 (one code path)
         self.nvb1 = grid // J1E + 4                             # E4's 64-row jobs overflow the grid from nv 11
         self.nbw = 2 * (self.nvb1 - self.nvb0 + 1)              # table words per CTA (28)
@@ -419,7 +421,7 @@ class FceFront(fe.FceTep):
                         if (w0 & 0x6000) != 0:
                             self._b_stage_x(xq, xsf, base)
                     if warp == STG_WARP or warp == STG_WARP + 1:
-                        self._b_poll(lines, base, w1, tag)
+                        self._b_poll(lines, base, w0, w1, tag)
                     if warp == PROD_WARP:
                         self._b_produce(tmap13, tmq, tmt, w13_sf, tmap2, w2_sf, ctrl, base, w0, w1, tag, tsb)
             else:
@@ -963,9 +965,13 @@ class FceFront(fe.FceTep):
             cute.arch.mbarrier_arrive(self._fb(base, BBX))
 
     @cute.jit
-    def _b_poll(self, lines, base, w1, tag):
-        """Warps 5-6: per FC2 unit s, the LL lines of its tile into B operand slot s."""
+    def _b_poll(self, lines, base, w0, w1, tag):
+        """Warps 5-6: per FC2 unit s, the LL lines of its tile into B operand slot s. pg: first sleep (mbarrier
+        try_wait) until this CTA's first FC1 piece commits, so the pollers do not spin through FC1."""
         lane = cute.arch.lane_idx()
+        if cutlass.const_expr(self.pg):
+            if (w0 & 0x6000) != 0:
+                self._wait(self._fb(base, BAC1), 0)
         pl = (self._warp(cute.arch.thread_idx()[0]) - STG_WARP) * 32 + lane
         nun = self._b_count(w1)
         s = Int32(0)
