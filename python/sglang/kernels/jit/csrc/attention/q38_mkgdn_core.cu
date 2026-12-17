@@ -302,6 +302,10 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #pragma unroll
   for (int i = 0; i < PROF_N; ++i) st_[i] = 0;
   st_[0] = prof_time();
+#ifdef PROF_MIX
+  // clock64 stamps; %globaltimer at entry / end in the last two slots (cycle rate, cross-SM order)
+  { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); st_[PROF_N - 2] = (long long)t; }
+#endif
 #endif
 #if TRIGGER == 2
   pdl_launch();
@@ -1049,6 +1053,9 @@ extern "C" __global__ void __launch_bounds__(NW * 32, MINB) q38_mkgdn_core(const
 #if PROF
   if (lane == 0) {
     const long long end = prof_time();
+#ifdef PROF_MIX
+    { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); st_[PROF_N - 1] = (long long)t; }
+#endif
     long long* pw = p.prof + ((long long)cta * NW + warp) * (PROF_N + 1);
 #pragma unroll
     for (int i = 0; i < PROF_N; ++i) pw[i] = st_[i];

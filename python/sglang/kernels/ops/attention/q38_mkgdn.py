@@ -83,7 +83,7 @@ def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, ear
         defs.update(FUSE_OUT=1, FO_G=fo_g, PUB=pub, FO_NRM=fo_nrm, FO_IL=fo_il)
     if prof:
         # %globaltimer stamps [cta][warp][PROF_N + 1] (checks only)
-        defs.update(PROF=1, PROF_GT=1, PROF_N=16)
+        defs.update(PROF=1, PROF_N=16, **({"PROF_MIX": 1} if prof == 2 else {"PROF_GT": 1}))
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -206,7 +206,7 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
                     int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused and out_weight is None),
                     early_hist, store_o, fo_g if out_weight is not None else 0, int(pub is not None), fo_nrm,
                     int(out_weight is not None and os.environ.get("SGLANG_Q38_MK_GDN_FO_IL", "0") == "1"),
-                    int(prof is not None))
+                    0 if prof is None else 2 if os.environ.get("SGLANG_Q38_MK_GDN_PROF_CLK", "0") == "1" else 1)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1
