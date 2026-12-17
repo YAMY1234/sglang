@@ -14,6 +14,10 @@ published (AR1 SR), tp_sum launches nothing; the next read's down' (hcpf_ard, 16
 slot rows itself, sums in rank order and writes y, combined and y_w (bitwise the TP-sum fold -> down'). A read that
 cannot take it (8 slots: its write-back stays served) launches the reduce-only TP-sum fold late into the same tensors.
 
+MOEC9 true-F (SGLANG_Q38_TRUEF=1 with SGLANG_Q38_FIN_F, read per call, q38_ab key): the same for a MoE site in F
+form. finalize_f launches nothing; the next read's down' (hcpf_ardf) polls the F ring, rebuilds each rank's partial,
+sums and folds (bitwise finred -> down'); a read that cannot take it runs finred late into the same tensors.
+
 DRAFTS1 (qwen4_exp passes the reads; keys read per call, q38_ab): the next read may be a terminal mixer (no
 block_inject_weight: down' gets zero inject columns and its partials go unused), and entry() runs a read with no folded
 write-back before it (the MTP layer's first) as yw_ss + down' / up'.
@@ -39,6 +43,8 @@ _seen: set = set()
 _warm: set = set()
 _ard_warm: set = set()  # (rows, npin, rank) with hcpf_ard compiled
 _ARD_CNT: dict = {}  # device -> hcpf_ard reader counters (int32 [16], allocated outside capture)
+_tf_warm: set = set()  # (rows, npin) with hcpf_ardf compiled
+_TF_CNT: dict = {}  # device -> hcpf_ardf reader counters + zeros (allocated outside capture)
 
 
 def _ard_on() -> bool:
@@ -48,6 +54,15 @@ def _ard_on() -> bool:
 def _ard_maybe() -> bool:
     return SLOTS == 16 and (os.environ.get("SGLANG_Q38_HC_ARD", "0") == "1"
                             or "SGLANG_Q38_HC_ARD" in os.environ.get("SGLANG_Q38_AB_ARMS", ""))
+
+
+def _tf_on() -> bool:
+    return SLOTS == 16 and os.environ.get("SGLANG_Q38_TRUEF", "0") == "1"
+
+
+def _tf_maybe() -> bool:
+    return SLOTS == 16 and (os.environ.get("SGLANG_Q38_TRUEF", "0") == "1"
+                            or "SGLANG_Q38_TRUEF" in os.environ.get("SGLANG_Q38_AB_ARMS", ""))
 
 
 def _ard_ok(hc, rows) -> bool:
@@ -75,6 +90,26 @@ class _Ard:
             op.peers[3], int(self.slot), self.R.data_ptr(), self.part.data_ptr(), self.normw.data_ptr(),
             self.comb.data_ptr(), yw.data_ptr(), ss.data_ptr(), op.state, int(rows), K.TA._stream())
         _say("ard-late", rows)
+        return ss
+
+
+class _ArdF:
+    """MOEC9 true-F: a MoE finalize site (F form) left to the next read's down' (y / combined / y_w allocated, not yet
+    written; the ring slot unread)."""
+
+    __slots__ = ("ring", "slot", "tids", "weights", "gate", "R", "part", "normw", "y", "comb")
+
+    def __init__(self, ring, slot, tids, weights, gate, R, part, normw, y, comb):
+        self.ring, self.slot, self.tids, self.weights, self.gate = ring, slot, tids, weights, gate
+        self.R, self.part, self.normw, self.y, self.comb = R, part, normw, y, comb
+
+    def late(self, yw):
+        """The served F finalize (finred) into this site's tensors; returns its ss."""
+        from sglang.kernels.ops.gemm import hcpf_finred as FR
+
+        ss = FR.finred(self.ring.buffer, self.slot, self.tids, self.weights, self.gate, self.R, self.part, self.normw,
+                       outs=(self.y, self.comb, yw))[3]
+        _say("tf-late", self.y.shape[0])
         return ss
 
 
@@ -163,6 +198,55 @@ def _run_mix_ard(yw, ard, hc):
     return mixed, part
 
 
+def _run_mix_ardf(yw, tf, hc):
+    """hcpf_ardf down' (the F finalize + fold of `tf`'s site, then the served down') and the served up'."""
+    from sglang.kernels.ops.gemm import hcpf_ardf as AF
+    from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
+
+    rows = yw.shape[0]
+    td, tu = _tactics(hc, rows)
+    w_down = hc.input_mix_weight_down.weight.data
+    low = w_down.shape[0]
+    t_pad = _get_scratch(low, yw.dtype, yw.device)
+    rstd = torch.empty((rows, K.HC), dtype=torch.float32, device=yw.device)
+    part = torch.empty((rows, 16 * K.HC), dtype=torch.float32, device=yw.device)
+    AF.run_splitk_dense_silu_ardf(tf.ring.buffer[tf.slot], tf.tids, tf.weights, tf.gate, tf.R, tf.part, tf.normw,
+                                  w_down.T, t_pad[:rows, :low], td, 1.0 / hc.hc_count, rstd,
+                                  hc.block_inject_weight.weight.data, part, yw, tf.comb, tf.y, _TF_CNT[yw.device],
+                                  eps=hc.hc_norm.variance_epsilon, slots=16)
+    mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
+    FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
+                                  hc.hc_count, rstd)
+    return mixed, part
+
+
+def _tf_compile(R, hc):
+    """Eager warmup: compile hcpf_ardf for this row count (no launch: it would wait for a publish)."""
+    from sglang.kernels.ops.gemm import hcpf_ardf as AF
+    from sglang.kernels.ops.gemm.hc_mix_splitk import _get_scratch
+
+    rows, dev = R.shape[0], R.device
+    if dev not in _TF_CNT:
+        _TF_CNT[dev] = AF.ardf_counter(dev)
+    td, _ = _tactics(hc, rows)
+    w_down = hc.input_mix_weight_down.weight.data
+    low = w_down.shape[0]
+    t_pad = _get_scratch(low, torch.bfloat16, dev)
+    bf, f32 = torch.bfloat16, torch.float32
+    for npin in sorted({K.NPIN, SLOTS}):
+        AF.run_splitk_dense_silu_ardf(
+            torch.zeros((AF._F_SRC, AF._F_MAXR, K.H), dtype=bf, device=dev),
+            torch.zeros((rows, AF._F_TOPK), dtype=torch.int32, device=dev),
+            torch.zeros((rows, AF._F_TOPK), dtype=bf, device=dev), torch.zeros((rows,), dtype=f32, device=dev),
+            torch.zeros((rows, K.HC * K.H), dtype=bf, device=dev), torch.zeros((rows, npin * K.HC), dtype=f32, device=dev),
+            hc.hc_norm.weight.data, w_down.T, t_pad[:rows, :low], td, 1.0 / hc.hc_count,
+            torch.zeros((rows, K.HC), dtype=f32, device=dev), hc.block_inject_weight.weight.data,
+            torch.zeros((rows, 16 * K.HC), dtype=f32, device=dev), torch.zeros((rows, K.HC * K.H), dtype=bf, device=dev),
+            torch.zeros((rows, K.HC * K.H), dtype=bf, device=dev), torch.zeros((rows, K.H), dtype=bf, device=dev),
+            _TF_CNT[dev], eps=hc.hc_norm.variance_epsilon, slots=16, compile_only=True)
+        _tf_warm.add((rows, npin))
+
+
 def _ard_compile(R, hc):
     """Eager warmup: compile hcpf_ard for this row count (no launch: it would wait for a publish)."""
     from sglang.kernels.ops.gemm import hcpf_ard as A
@@ -215,6 +299,9 @@ def arm(kind, R, part, next_hc):
                 _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc, slots)
         if kind == "attn" and _ard_maybe() and _ard_ok(next_hc, rows) and not any(k[0] == rows for k in _ard_warm):
             _ard_compile(R, next_hc)
+        if (kind == "ffn" and _tf_maybe() and rows in _fin_f_rows() and _ard_ok(next_hc, rows) and _tf_inj(next_hc)
+                and not any(k[0] == rows for k in _tf_warm)):
+            _tf_compile(R, next_hc)
         return
     wide = part is not None and part.numel() == rows * 16 * K.HC
     if (part is None or part.dtype != torch.float32 or part.numel() not in (rows * K.NPIN * K.HC, rows * 16 * K.HC)
@@ -224,6 +311,16 @@ def arm(kind, R, part, next_hc):
             raise RuntimeError("LLHC2 HC fold: 16-slot partials for a write-back that cannot fold")
         return
     _arm = (kind, rows, R, part.view(rows, -1), next_hc)
+
+
+def _fin_f_rows():
+    from sglang.srt.layers.moe.moe_runner import q38_fin_f
+
+    return q38_fin_f.ROWS
+
+
+def _tf_inj(hc) -> bool:
+    return hc._modules.get("block_inject_weight") is not None
 
 
 def wants(kind, rows) -> bool:
@@ -270,6 +367,13 @@ def finalize_f(fin, weights, gate):
 
     (_, rows, R, part, nxt), _arm = _arm, None
     ring, slot, tids = fin
+    if _tf_on() and (rows, part.shape[1] // K.HC) in _tf_warm and _ard_ok(nxt, rows) and _tf_inj(nxt):
+        y = torch.empty((rows, K.H), dtype=torch.bfloat16, device=R.device)
+        comb = torch.empty((rows, K.HC * K.H), dtype=torch.bfloat16, device=R.device)
+        yw = torch.empty_like(comb)
+        _out = (y, comb, yw, _ArdF(ring, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data, y, comb), nxt)
+        _say("ffn-tf", rows)
+        return y
     y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data)
     _out = (y, comb, yw, ss, nxt)
     _say("ffn-f", rows)
@@ -325,7 +429,7 @@ def mix(normed, hc, next_hc=None):
     if pend is None:
         return None
     yw, ss, nxt = pend
-    ard = ss if isinstance(ss, _Ard) else None
+    ard = ss if isinstance(ss, (_Ard, _ArdF)) else None
     if normed is None or normed.data_ptr() != yw.data_ptr():
         if ard is not None:  # ARD: y / combined / y_w are still unwritten and the slot unread
             ard.late(yw)
@@ -334,7 +438,7 @@ def mix(normed, hc, next_hc=None):
         raise RuntimeError("LLHC2 HC fold: y_w reached a read other than the one its write-back was armed for")
     slots = _slots(hc, yw.shape[0]) if _will_arm(yw.shape[0], next_hc) else K.NPIN
     if ard is not None and slots == 16:
-        mixed, part = _run_mix_ard(yw, ard, hc)
+        mixed, part = _run_mix_ard(yw, ard, hc) if isinstance(ard, _Ard) else _run_mix_ardf(yw, ard, hc)
     else:
         mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots)
     _say("mix", yw.shape[0])

@@ -573,13 +573,17 @@ def warm(npins=(8, 16), ges=(False, True)):
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
-           impl="w"):
+           impl="w", outs=None):
     """The reduce-only finalize + fold of one site. Returns (y, combined, yw, ss). wait / sleep_ns: rig probes (wait
-    False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers)."""
+    False skips the PDL wait before the stores: only where no output can alias the predecessor's buffers). outs:
+    (y, combined, yw) to write instead of new tensors (MOEC9 true-F's late path)."""
     rows = tids.shape[0]
-    y = torch.empty((rows, H), dtype=torch.bfloat16, device=tids.device)
-    comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
-    yw = torch.empty_like(comb)
+    if outs is None:
+        y = torch.empty((rows, H), dtype=torch.bfloat16, device=tids.device)
+        comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=tids.device)
+        yw = torch.empty_like(comb)
+    else:
+        y, comb, yw = outs
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=tids.device)
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
         mod = _module_w(part.shape[1] // HC, wait, trig_late)
