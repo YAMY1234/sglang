@@ -523,6 +523,15 @@ def _tc_ld8(taddr: Int32, *, loc=None, ip=None):
     return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)]
 
 
+@dsl_user_op
+def _tc_ld4(taddr: Int32, *, loc=None, ip=None):
+    """UTAIL1 UT 4: this thread's TMEM lane x 4 fp32 columns (32x32b.x4: thread = lane), waited."""
+    res = _fasm(llvm.StructType.get_literal([T.f32()] * 4), [taddr.ir_value(loc=loc, ip=ip)],
+                "tcgen05.ld.sync.aligned.32x32b.x4.b32 {$0, $1, $2, $3}, [$4];\n"
+                "tcgen05.wait::ld.sync.aligned;", "=f,=f,=f,=f,r", loc, ip)
+    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -563,6 +572,7 @@ class SplitKDenseGemmKernel:
         ts: int = 0,
         gsh: int = 0,
         dx: int = 0,
+        ut: int = 0,
     ) -> None:
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
@@ -607,6 +617,28 @@ class SplitKDenseGemmKernel:
         if gsh and not (fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
                         and tactic.mma_n == 8 and upf and not has_bias):
             raise ValueError("HCX2 gsh needs fold up gate, group 4, mma 128 x 8, UPF, no bias")
+        # UTAIL1 UT (GSH gate tail; bitwise, bits): 1 = round 0 of the GSH transpose takes the lane's own value (the
+        # served shuffle reads its own lane); 2 = send order: the lane-dependent select moves from the 4 sigmoids to the 4
+        # accumulators, so round r's shuffle waits only for its own sigmoid; 4 = TMEM load 32x32b.x4 of token columns
+        # 0..3, plus a second x4 load of columns 4..7 only when the tile has > 4 live rows; 8 = transpose the raw
+        # accumulators first (same rounds, before the sigmoids), so each lane forms the 4 sigmoids of its own output in g
+        # order; 16 = the SGF out-of-range fallback is taken warp-uniformly (vote.any), so the common path has no
+        # divergent branch. Rig knockouts (timing only, up): KOU 128 = no transpose (output j uses the lane's own 4
+        # sigmoids), 256 = no sigmoid (identity), 512 = no SGF fallback branch.
+        # UT 32 = hoisted range check: each epilogue warp votes once, right after its TMEM load, whether any of its 8
+        # accumulators is below -80 (or NaN). If none is, every d = exp(-v) + 1 lies in [1, 2^126), where the SGF fast
+        # reciprocal equals rcp.rn (HCK2 exhaustive check), so the warp runs the tail with no fallback branch; otherwise
+        # it runs the served gsh_gate. Same bits either way. UT 64 (test, with 32) sends every warp down the served path.
+        # UT 128 (needs SGF) = speculative store: the warp stores the fast-form gate first, then votes once whether any
+        # lane had a d outside [1, 2^126); only then does it redo the served form and store again (same final bits;
+        # the up' output is read only after this grid completes). The common path runs straight to EXIT with no jump
+        # over the fallback code (the served layout jumps over ~1 KB of cold code there). UT 192 (test) = 128 with
+        # every warp taking the redo path.
+        self.ut = ut
+        if ut and not gsh:
+            raise ValueError("UTAIL1 ut needs HCX2 gsh")
+        if (ut & 128) and not sgf:
+            raise ValueError("UTAIL1 ut 128 needs SGF")
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
@@ -1488,9 +1520,18 @@ class SplitKDenseGemmKernel:
             # GSH: the served copy is 16x256b (2 rows x 2 columns per thread); the shuffle map needs thread = row
             g_ta = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr).toint() + (
                 ((epi_tid // 32) * Int32(32)) << Int32(16))
-            g_v = _tc_ld8(g_ta)
-            for g_i in cutlass.range_constexpr(8):
-                rAcc[g_i] = g_v[g_i]
+            if cutlass.const_expr((self.ut & 4) != 0):
+                g_v4 = _tc_ld4(g_ta)
+                for g_i in cutlass.range_constexpr(4):
+                    rAcc[g_i] = g_v4[g_i]
+                if n_idx * self.cta_n + Int32(4) < cute.size(mOut, mode=[0]):
+                    g_v5 = _tc_ld4(g_ta + Int32(4))
+                    for g_i in cutlass.range_constexpr(4):
+                        rAcc[4 + g_i] = g_v5[g_i]
+            else:
+                g_v = _tc_ld8(g_ta)
+                for g_i in cutlass.range_constexpr(8):
+                    rAcc[g_i] = g_v[g_i]
         elif cutlass.const_expr((self.dx & 1) != 0):
             # HCX3 DX 1: thread = TMEM lane: lane l < 16 of epilogue warp w holds row m = 16 w + l (layout F, lane
             # alignment 0), columns n = 0..7; lanes 16-31 load lanes the M64 MMA never writes and send nothing.
@@ -1591,7 +1632,20 @@ class SplitKDenseGemmKernel:
                             xv = pf_vals[it * self.epilogue_group] if self.upf else Float32(1.0)
                             mOut[m_global, j_global] = (rAcc[it] * xv).to(c_dtype)
                 if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh != 0):
-                    self.gsh_gate(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                    if cutlass.const_expr((self.ut & 128) != 0):
+                        self.gsh_gate_sp(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                    elif cutlass.const_expr((self.ut & 32) != 0):
+                        ut_ok = Int32(1)
+                        for ut_c in cutlass.range_constexpr(8):
+                            ut_ok = ut_ok & Int32(cutlass.select_(rAcc[ut_c] >= Float32(3.0e38 if (self.ut & 64) else -80.0), Int32(1), Int32(0)))
+                        if cute.arch.vote_any_sync(ut_ok == Int32(0)):
+                            self.gsh_gate(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                        else:
+                            self.gsh_gate_ut(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                    elif cutlass.const_expr(self.ut != 0 or (self.ko & 896) != 0):
+                        self.gsh_gate_ut(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                    else:
+                        self.gsh_gate(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
                 if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh == 0):
                     group = self.epilogue_group
                     rSig = cute_ext.allocate(
@@ -1701,6 +1755,162 @@ class SplitKDenseGemmKernel:
                             rr == 2, got[2], got[3])))
                         gated = gated + sg * pf_vals[it * 4 + g]
                     mOut[m_global, jg] = (gated * self.epilogue_scale).to(c_dtype)
+
+    @cute.experimental.jit
+    def gsh_gate_ut(self, rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype: cutlass.Constexpr):
+        """UTAIL1 UT / KOU 128 / 256 forms of gsh_gate (see __init__); per value the served expression and order."""
+        rows = cute.size(mOut, mode=[0])
+        lane = epi_tid % 32
+        q = lane % 4
+        base = lane - q
+        jg = bidx * (self.cta_m // 4) + (epi_tid // 32) * 8 + lane // 4
+        for it in cutlass.range_constexpr(2):
+            if n_idx * self.cta_n + Int32(4 * it) < rows:
+                src = []
+                if cutlass.const_expr((self.ut & 8) != 0):
+                    # raw transpose: round r sends accumulator column (q - r) % 4; the lane receives g = (q + r) % 4 of
+                    # its own output (token q); src[g] = acc[4 j + g, token q]
+                    raw = []
+                    for r in cutlass.range_constexpr(4):
+                        si8 = (q + Int32(4 - r)) % 4
+                        v8 = cutlass.select_(si8 == 0, rAcc[4 * it], cutlass.select_(si8 == 1, rAcc[4 * it + 1],
+                                             cutlass.select_(si8 == 2, rAcc[4 * it + 2], rAcc[4 * it + 3])))
+                        if cutlass.const_expr((self.ut & 1) != 0 and r == 0):
+                            raw.append(v8)
+                        else:
+                            raw.append(cute.arch.shuffle_sync(v8, base + (q + Int32(r)) % 4))
+                    for g in cutlass.range_constexpr(4):
+                        rr8 = (Int32(g + 4) - q) % 4
+                        src.append(cutlass.select_(rr8 == 0, raw[0], cutlass.select_(rr8 == 1, raw[1],
+                                   cutlass.select_(rr8 == 2, raw[2], raw[3]))))
+                for r in cutlass.range_constexpr(0 if (self.ut & 8) else 4):
+                    if cutlass.const_expr((self.ut & 2) != 0):
+                        # round r sends the sigmoid of token column (q - r) % 4 (= the served sig[(q + 4 - r) % 4])
+                        si = (q + Int32(4 - r)) % 4
+                        src.append(cutlass.select_(si == 0, rAcc[4 * it], cutlass.select_(si == 1, rAcc[4 * it + 1],
+                                   cutlass.select_(si == 2, rAcc[4 * it + 2], rAcc[4 * it + 3]))))
+                    else:
+                        src.append(rAcc[4 * it + r])
+                rSig = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, cute.make_layout(4), alignment=16)
+                if cutlass.const_expr((self.ko & 256) != 0):
+                    for si in cutlass.range_constexpr(4):
+                        rSig[si] = src[si]
+                elif cutlass.const_expr(self.sgf):
+                    nbad = Int32(0)
+                    for si in cutlass.range_constexpr(4):
+                        sd = cute_math.exp(src[si] * -1.0) + 1.0
+                        rSig[si] = _rcp_nr(sd)
+                        if cutlass.const_expr((self.ut & 32) == 0):
+                            nbad = nbad + Int32(cutlass.select_(sd < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    if cutlass.const_expr((self.ko & 512) == 0 and (self.ut & 16) != 0 and (self.ut & 32) == 0):
+                        if cute.arch.vote_any_sync(nbad != Int32(0)):
+                            for si in cutlass.range_constexpr(4):
+                                rSig[si] = _sigmoid_f32(src[si])
+                    if cutlass.const_expr((self.ko & 512) == 0 and (self.ut & 16) == 0 and (self.ut & 32) == 0):
+                        if nbad != Int32(0):
+                            for si in cutlass.range_constexpr(4):
+                                rSig[si] = _sigmoid_f32(src[si])
+                else:
+                    for si in cutlass.range_constexpr(4):
+                        rSig[si] = _sigmoid_f32(src[si])
+                sig = [rSig[si] for si in range(4)]
+                if cutlass.const_expr((self.ut & 8) != 0):
+                    m8 = n_idx * self.cta_n + Int32(4 * it) + q
+                    if m8 < rows:
+                        gated8 = cutlass.Float32(0.0)
+                        for g in cutlass.range_constexpr(4):
+                            gated8 = gated8 + sig[g] * pf_vals[it * 4 + g]
+                        mOut[m8, jg] = (gated8 * self.epilogue_scale).to(c_dtype)
+                got = []
+                if cutlass.const_expr((self.ko & 128) == 0 and (self.ut & 8) == 0):
+                    for r in cutlass.range_constexpr(4):
+                        if cutlass.const_expr((self.ut & 2) != 0):
+                            val = sig[r]
+                        else:
+                            si = (q + Int32(4 - r)) % 4
+                            val = cutlass.select_(si == 0, sig[0], cutlass.select_(si == 1, sig[1], cutlass.select_(
+                                si == 2, sig[2], sig[3])))
+                        if cutlass.const_expr((self.ut & 1) != 0 and r == 0):
+                            got.append(val)
+                        else:
+                            got.append(cute.arch.shuffle_sync(val, base + (q + Int32(r)) % 4))
+                if cutlass.const_expr((self.ut & 8) == 0):
+                    m_global = n_idx * self.cta_n + Int32(4 * it) + q
+                    if m_global < rows:
+                        gated = cutlass.Float32(0.0)
+                        for g in cutlass.range_constexpr(4):
+                            if cutlass.const_expr((self.ko & 128) != 0):
+                                sg = sig[g]
+                            else:
+                                rr = (Int32(g + 4) - q) % 4  # the round that carried g
+                                sg = cutlass.select_(rr == 0, got[0], cutlass.select_(rr == 1, got[1],
+                                                     cutlass.select_(rr == 2, got[2], got[3])))
+                            gated = gated + sg * pf_vals[it * 4 + g]
+                        mOut[m_global, jg] = (gated * self.epilogue_scale).to(c_dtype)
+
+    @cute.experimental.jit
+    def gsh_store_half(self, rSig, it: cutlass.Constexpr, pf_vals, mOut, n_idx, bidx, epi_tid,
+                       c_dtype: cutlass.Constexpr):
+        """UTAIL1 UT 128: gsh_gate's rounds, gate sum and store for half `it` (rSig = its 4 sigmoids)."""
+        rows = cute.size(mOut, mode=[0])
+        lane = epi_tid % 32
+        q = lane % 4
+        base = lane - q
+        jg = bidx * (self.cta_m // 4) + (epi_tid // 32) * 8 + lane // 4
+        sig = [rSig[si] for si in range(4)]
+        got = []
+        for r in cutlass.range_constexpr(4):
+            si = (q + Int32(4 - r)) % 4
+            val = cutlass.select_(si == 0, sig[0], cutlass.select_(si == 1, sig[1], cutlass.select_(
+                si == 2, sig[2], sig[3])))
+            got.append(cute.arch.shuffle_sync(val, base + (q + Int32(r)) % 4))
+        m_global = n_idx * self.cta_n + Int32(4 * it) + q
+        if m_global < rows:
+            gated = cutlass.Float32(0.0)
+            for g in cutlass.range_constexpr(4):
+                rr = (Int32(g + 4) - q) % 4  # the round that carried g
+                sg = cutlass.select_(rr == 0, got[0], cutlass.select_(rr == 1, got[1], cutlass.select_(
+                    rr == 2, got[2], got[3])))
+                gated = gated + sg * pf_vals[it * 4 + g]
+            mOut[m_global, jg] = (gated * self.epilogue_scale).to(c_dtype)
+
+    @cute.experimental.jit
+    def gsh_gate_sp(self, rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype: cutlass.Constexpr):
+        """UTAIL1 UT 128 (see __init__): fast-form store first; a warp with a d outside [1, 2^126) stores the served
+        form again. Half 1 (tile rows > 4) and both redos sit behind one branch, so at rows <= 4 the common path ends
+        in a predicated EXIT."""
+        rows = cute.size(mOut, mode=[0])
+        rSp0 = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, cute.make_layout(4), alignment=16)
+        nbad0 = Int32(0)
+        if n_idx * self.cta_n < rows:
+            for si in cutlass.range_constexpr(4):
+                sd0 = cute_math.exp(rAcc[si] * -1.0) + 1.0
+                rSp0[si] = _rcp_nr(sd0)
+                nbad0 = nbad0 + Int32(cutlass.select_(sd0 < SIG_FAST_LIM, Int32(0), Int32(1)))
+            if cutlass.const_expr((self.ut & 64) != 0):  # test: every warp takes the redo path
+                nbad0 = nbad0 + Int32(1)
+            self.gsh_store_half(rSp0, 0, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+        bad0 = Int32(cutlass.select_(cute.arch.vote_any_sync(nbad0 != Int32(0)), Int32(1), Int32(0)))
+        g1 = Int32(cutlass.select_(n_idx * self.cta_n + Int32(4) < rows, Int32(1), Int32(0)))
+        if (bad0 | g1) != Int32(0):
+            if bad0 != Int32(0):
+                for si in cutlass.range_constexpr(4):
+                    rSp0[si] = _sigmoid_f32(rAcc[si])
+                self.gsh_store_half(rSp0, 0, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+            if g1 != Int32(0):
+                rSp1 = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, cute.make_layout(4), alignment=16)
+                nbad1 = Int32(0)
+                for si in cutlass.range_constexpr(4):
+                    sd1 = cute_math.exp(rAcc[4 + si] * -1.0) + 1.0
+                    rSp1[si] = _rcp_nr(sd1)
+                    nbad1 = nbad1 + Int32(cutlass.select_(sd1 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                if cutlass.const_expr((self.ut & 64) != 0):
+                    nbad1 = nbad1 + Int32(1)
+                self.gsh_store_half(rSp1, 1, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                if cute.arch.vote_any_sync(nbad1 != Int32(0)):
+                    for si in cutlass.range_constexpr(4):
+                        rSp1[si] = _sigmoid_f32(rAcc[4 + si])
+                    self.gsh_store_half(rSp1, 1, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
 
     @cute.experimental.jit
     def fold_reduce_store(
@@ -2325,6 +2535,8 @@ def _get_compiled_splitk_kernel(
             "SGLANG_HCX2_GSH ENGAGED rank=%d rows=%d tactic=%d,%d,%d,%d ts=%d", _torch.distributed.get_rank()
             if _torch.distributed.is_initialized() else 0, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
             tactic.ab_stages, ts)
+    # UTAIL1 UT: GSH gate tail forms (SGLANG_HCX5_UT, bits, read per call; needs gsh). Default 0 = served code.
+    ut = int(os.environ.get("SGLANG_HCX5_UT", "0")) if gsh else 0
     # HCX3 DX (fold down 64 x 8 split_k 16 with RS 1; read per call, q38_ab key): bits 1 direct send, 2 hand-built SS
     # MMA loop, 4 A on its own barriers. Default 0 = served code.
     dx = int(os.environ.get("SGLANG_HCX3_DX", "0")) if (
@@ -2337,6 +2549,7 @@ def _get_compiled_splitk_kernel(
             if _torch.distributed.is_initialized() else 0, dx, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
             tactic.ab_stages)
     key = (
+        ut,
         dx,
         gsh,
         ko,
@@ -2397,6 +2610,7 @@ def _get_compiled_splitk_kernel(
         ts=ts,
         gsh=gsh,
         dx=dx,
+        ut=ut,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
