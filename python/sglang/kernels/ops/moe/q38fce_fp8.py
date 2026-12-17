@@ -58,12 +58,15 @@ def instr_desc_f8(n: int) -> int:
 def _stage_ptx(q: int, chunk: int) -> str:
     """Stage q's 10 UMMAs (K steps 10 q ..): A chunk kk // 2 (+ 32 B for odd kk) of the stage, B K columns 2k, 2k + 1,
     D = TMEM columns 16 (k // 4) (fresh at k % 4 == 0); commit to $4 if nonzero. One elected thread. Operands: stage
-    A smem, B smem, TMEM base, instruction descriptor, commit mbarrier."""
+    A smem, B smem, TMEM base, instruction descriptor, commit mbarrier. MOEC19 fix (d2b1-dbg1): the descriptor start
+    address is the 14-bit field (addr >> 4) & 0x3FFF; in a cluster the CTA's shared address carries its rank above bit
+    18 (rank 1: bit 24), which unmasked spilled into the LBO field (B's 256 B K stride read as 512 on rank 1)."""
     ab = desc_bits(16, 512, SW_64B)
     bb = desc_bits(16 * NCOL, 128, SW_NONE)
     t = ["{ .reg .pred e, z, o, r; .reg .b32 l, ta; .reg .b64 dA, dB, da, db;",
          "elect.sync l|e, 0xffffffff; setp.ne.b32 z, $3, $3; setp.eq.b32 o, $3, $3; setp.ne.and.b32 r, $4, 0, e;",
-         "cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; cvt.u64.u32 dB, $1; shr.u64 dB, dB, 4;"]
+         "cvt.u64.u32 dA, $0; shr.u64 dA, dA, 4; and.b64 dA, dA, 16383;"
+         " cvt.u64.u32 dB, $1; shr.u64 dB, dB, 4; and.b64 dB, dB, 16383;"]
     mi = "tcgen05.mma.cta_group::1.kind::f8f6f4"
     for kk in range(2 * CH):
         k = 10 * q + kk
