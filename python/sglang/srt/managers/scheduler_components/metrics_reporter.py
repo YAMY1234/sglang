@@ -778,6 +778,17 @@ class SchedulerMetricsReporter:
             )
             num_optimistic = sum(1 for r in batch.reqs if r.pending_bootstrap)
             msg += f"#optimistic-req: {num_optimistic}, "
+            kv_manager = self.scheduler.disagg_prefill_bootstrap_queue.kv_manager
+            # Decodes with a room queued or held; a decode's done count restarts
+            # each time it has none.
+            send_targets = kv_manager.send_target_counts()
+            if send_targets:
+                msg += "#send-target(inflight/done): "
+                msg += " ".join(
+                    f"{name}={inflight}/{done}"
+                    for name, (inflight, done) in send_targets.items()
+                )
+                msg += ", "
 
         if (
             get_disagg().language_only

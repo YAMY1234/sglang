@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -197,6 +197,11 @@ class BaseKVManager(ABC):
         """Whether a lookup that try_ensure_parallel_info left running has landed,
         so the next call answers at once. A backend whose call waits has none."""
         return False
+
+    def send_target_counts(self) -> Dict[str, Tuple[int, int]]:
+        """(rooms in flight, chunks done) of each decode this prefill has a room
+        queued or held for, by its name. A backend that does not count has none."""
+        return {}
 
     @abstractmethod
     def __init__(
