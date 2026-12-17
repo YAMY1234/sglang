@@ -366,13 +366,13 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
   uint4 vs;
   const uint64_t t0 = fr_gtimer();
   uint32_t spins = 0;
-  uint64_t st_rdy[kTopK + 1];
+  uint32_t st_rdy[kTopK + 1];  // 1 + ns after t0 of the first round that saw the source (0: not yet); u32 = fewer regs
 #pragma unroll
   for (uint32_t k = 0; k <= kTopK; ++k) st_rdy[k] = 0;
   while (true) {
     uint32_t bad = 0;
-    uint64_t st_tn = 0;
-    if constexpr (kStamp) st_tn = fr_gtimer();  // this round's loads issue now
+    uint32_t st_tn = 0;
+    if constexpr (kStamp) st_tn = static_cast<uint32_t>(fr_gtimer() - t0) + 1u;  // this round's loads issue now
 #pragma unroll
     for (uint32_t k = 0; k < kTopK; ++k) {
       if ((mine >> k) & 1u) {
@@ -426,9 +426,9 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
       uint64_t* b = st_rec + 28 + (row * 10 + g) * 24;
 #pragma unroll
       for (uint32_t k = 0; k < kTopK; ++k) {
-        if ((mine >> k) & 1u) b[k] = st_rdy[k];
+        if ((mine >> k) & 1u) b[k] = t0 + st_rdy[k] - 1u;
       }
-      b[kTopK + w] = st_rdy[kTopK];
+      b[kTopK + w] = t0 + st_rdy[kTopK] - 1u;
       b[14 + w] = tx;
     }
   }

@@ -4,7 +4,7 @@ SGLANG_SKEW2_STAMP=<dir> (boot): allocate the finred_w record ring (hcpf_finred.
 (hcpf_ard.HK_RING, unless SGLANG_SKEW2_ARD=0) in an eager call before any capture, and start a thread that copies them,
 compacted on the device, to <dir> at wall-clock multiples of SGLANG_SKEW2_PERIOD s (the same grid on every rank of the
 node, so the 4 ranks' rings cover the same calls), once the finred call counter passes SGLANG_SKEW2_START, at most
-SGLANG_SKEW2_DUMPS times. SGLANG_SKEW2_ON=1 (read per call, q38_ab key) selects the stamped kernels for that call.
+SGLANG_SKEW2_DUMPS times. SGLANG_SKEW2_ON=1 / SGLANG_SKEW2_ARD_ON=1 (read per call, q38_ab keys) select the stamped finred / ARD (v3: ring points 0, 1, 15 only) for that call.
 """
 from __future__ import annotations
 
