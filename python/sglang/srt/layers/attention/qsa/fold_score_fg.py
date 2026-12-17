@@ -35,7 +35,7 @@ from sglang.srt.layers.attention.qsa.fold_score import (
     shidx, smid, st32, st64, sts32, stv2, t_alloc, t_commit, t_dealloc, t_fence_after, t_fence_before, t_relinquish,
     t_mma, t_st16z, t_wait_st, bar)
 
-C_DEFAULT = 56
+C_DEFAULT = 48
 NT_DEFAULT = 512
 PV_DEFAULT = 3  # bit 0: patch scan over the NF newest keys after the wait; bit 1: cos / sin consumed after the wait;
 # bit 2 (TSA, needs bit 0): warps 8-15 copy the landed keys into tensor memory before the MMA (served TS MMA)
