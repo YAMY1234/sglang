@@ -1668,7 +1668,8 @@ def _draftx1_dump(batch, batch_result, out, top1):
     import sys
 
     logits = out.next_token_logits
-    t2 = torch.topk(logits.float(), 2, dim=-1) if logits is not None and logits.dim() == 2 else None
+    t2 = (torch.topk(logits.float(), 2, dim=-1)
+          if logits is not None and logits.dim() == 2 and logits.shape[-1] >= 2 else None)
     pos = batch_result.new_seq_lens if batch_result.new_seq_lens is not None else batch.seq_lens
     ab_mod = sys.modules.get("sglang.srt.model_executor.runner_backend.q38_ab")
     ab = getattr(ab_mod, "_cur", None) if getattr(ab_mod, "ACTIVE", False) else None

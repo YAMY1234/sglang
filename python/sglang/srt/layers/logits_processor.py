@@ -116,6 +116,7 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
 # every rank's rows, keeps a local top-K and exchanges candidates, so the weight is read once
 # per step instead of tp times. Off by default.
 _HEAD_SHARD = os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
+_DRAFTX1_DUMP = os.environ.get("SGLANG_DRAFTX1_DUMP", "")  # DRAFTX1 probe, measurement only
 _HEAD_SHARD_K = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_K", "20"))
 # SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard engage under SGLANG_BF16_GEMM_PIN_FILE (the pins then keep
 # serving their non-lm_head shapes; the full-vocab lm_head pins go unused). Off by default.
@@ -968,6 +969,8 @@ class LogitsProcessor(nn.Module):
         nan_mode = 1 if mode.is_decode() else 2  # draft_topk1_postprocess / torch.argmax NaN order
         logits = self._get_shard_logits(pruned_states, lm_head)
         ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
+        if _DRAFTX1_DUMP and nan_mode == 2:  # DRAFTX1 probe: this rank's top-2 shard logits instead of the zeros
+            return torch.topk(logits.float(), 2, dim=-1).values, ids
         # Graph warmups run eagerly before each capture, so the zeros are written before any graph reads them.
         values = self._draft_top1_values
         if values is None or values.shape[0] < rows:
