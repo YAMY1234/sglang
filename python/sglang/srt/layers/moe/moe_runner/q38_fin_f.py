@@ -21,6 +21,8 @@ ROWS = (4, 5, 6)
 _ring = None
 _slot: dict = {}  # engine weight pointer -> ring slot (first-seen layer order, mod SLOTS: the same on every rank)
 _pend = None  # (ring, slot, tids) of the engine call that published, until its finalize takes it
+_lid: dict = {}  # RBFIX1 v5: engine weight pointer -> pub-layer ordinal (first-seen order, the same on every rank)
+LAST = -1  # pub-layer ordinal of the latest engine call (the SKEW2 v5 sampler reads it; host only)
 _seen: set = set()
 
 
@@ -63,10 +65,11 @@ def prepare(rows, quant_info) -> bool:
 def table(w1, tids) -> torch.Tensor:
     """The engine's pub table for this layer's slot; marks the call pending for its finalize (tids: the front's
     global top-k ids [rows, 10] int32)."""
-    global _pend
+    global _pend, LAST
     key = w1.data_ptr()
     if key not in _slot:
         _slot[key] = len(_slot) % _fr().SLOTS
+    LAST = _lid.setdefault(key, len(_lid))
     _pend = (_ring, _slot[key], tids)
     return _ring.pub_table(_slot[key])
 

@@ -670,8 +670,20 @@ STAMP = None
 STAMP_REC = 992
 
 
+def sample(j: int) -> bool:
+    """RBFIX1 v5: SGLANG_SKEW2_EVERY=k (q38_ab key) stamps only pub-layer ordinals j with j % k == SGLANG_SKEW2_PHASE,
+    so the probe's tail cost lands on 1/k of the sites and the record order within a step names the layer."""
+    k = int(os.environ.get("SGLANG_SKEW2_EVERY", "1") or 1)
+    return k <= 1 or (j >= 0 and j % k == int(os.environ.get("SGLANG_SKEW2_PHASE", "0") or 0) % k)
+
+
 def stamp_on() -> bool:
-    return STAMP is not None and os.environ.get("SGLANG_SKEW2_ON", "0") == "1"
+    if STAMP is None or os.environ.get("SGLANG_SKEW2_ON", "0") != "1":
+        return False
+    import sys
+
+    ff = sys.modules.get("sglang.srt.layers.moe.moe_runner.q38_fin_f")
+    return sample(ff.LAST if ff is not None else -1)
 
 
 def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_ns=0, probe4=False, trig_late=False,
@@ -687,6 +699,15 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
         st = stamp_on() if stamp is None else stamp
         # stamp: True / None-and-on = the full probe (mask SGLANG_SKEW2_MASK, default 15); an int = that mask (rig)
         st = 0 if not st else (int(os.environ.get("SGLANG_SKEW2_MASK", "15") or 15) if st is True else int(st))
+        if st and stamp is None:  # RBFIX1 v5: one line per rank and sampled layer at capture (engaged.py counts it)
+            import sys
+
+            from sglang.kernels.ops.q38_engaged import log_captured
+
+            ff = sys.modules.get("sglang.srt.layers.moe.moe_runner.q38_fin_f")
+            j = ff.LAST if ff is not None else -1
+            log_captured("SGLANG_SKEW2_V5", (j, st), "pub=%d mask=%d every=%s phase=%s rows=%d", j, st,
+                         os.environ.get("SGLANG_SKEW2_EVERY", "1"), os.environ.get("SGLANG_SKEW2_PHASE", "0"), rows)
         mod = _module_w(part.shape[1] // HC, wait, trig_late, st)
         sr, sc = STAMP if st else (ring, ring)
         mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss, sr, sc)

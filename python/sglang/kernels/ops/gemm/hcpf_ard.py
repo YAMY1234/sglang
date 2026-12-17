@@ -3399,6 +3399,16 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     # SKEW2: the HCK4 ring stamps (slim: points 0, 1, 15) only where SGLANG_SKEW2_ARD_ON=1 (read per call, q38_ab key)
     # once the ring is set up
     hk = HK_RING if (ver != 1 and os.environ.get("SGLANG_SKEW2_ARD_ON", "0") == "1") else 0
+    if hk and int(os.environ.get("SGLANG_SKEW2_EVERY", "1") or 1) > 1:  # RBFIX1 v5: ARDs around a sampled finred
+        import sys
+
+        from sglang.kernels.ops.gemm import hcpf_finred as _FR
+
+        ff = sys.modules.get("sglang.srt.layers.moe.moe_runner.q38_fin_f")
+        j, n = (ff.LAST, len(ff._lid)) if ff is not None else (-1, 0)
+        hk = hk if n > 0 and (_FR.sample((j + 1) % n) or _FR.sample(j)) else 0
+        if hk:
+            log_captured("SGLANG_SKEW2_V5_ARD", j, "after_pub=%d n=%d", j, n)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            hk, v2x)
     if v2x != (0, 0, 0, 1, 0):
