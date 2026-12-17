@@ -470,6 +470,7 @@ class SplitKDenseGemmKernel:
         fold_eps: float = 1e-6,
         fold_slots: int = 16,
         fold_rows: int = 8,
+        fold_live: int = 0,
         upf: bool = False,
         rs: int = 0,
         sgf: int = 0,
@@ -484,6 +485,9 @@ class SplitKDenseGemmKernel:
         self.fold = fold
         self.fold_slots = fold_slots
         self.fold_rows = fold_rows
+        self.fold_live = fold_live or fold_rows
+        if not 1 <= self.fold_live <= fold_rows:
+            raise ValueError("fold_live must be in 1..fold_rows")
         if fold == "down" and (fold_slots not in (8, 16) or fold_rows not in (1, 2, 4, 8)):
             raise ValueError("fold=down: slots 8 or 16, rows bucket 1/2/4/8")
         self.fold_npp = fold_npp
@@ -862,7 +866,7 @@ class SplitKDenseGemmKernel:
         cute.arch.griddepcontrol_wait()
         yw_base = mYw.iterator.toint()
         yws = []
-        for j in cutlass.range_constexpr(self.fold_rows):
+        for j in cutlass.range_constexpr(self.fold_live):
             row_j = cutlass.select_(n_idx * self.cta_n + j < rows, n_idx * self.cta_n + j, rows - 1)
             for vi in cutlass.range_constexpr(nlv):
                 yws.append(_ld_v4_b32(yw_base + (Int64(row_j) * Int64(kdim) + Int64(k0 + vecs[vi] * 8)) * Int64(2)))
@@ -879,7 +883,8 @@ class SplitKDenseGemmKernel:
                     mRstd[row_l, branch] = rstd
         live = cutlass.const_expr(self.fold_rows * _FOLD_HC)
         d = [Float32(0.0)] * live
-        for j in cutlass.range_constexpr(self.fold_rows):
+        # DRAFTK3 HCG: rows fold_live..fold_rows-1 of the bucket keep 0 sums (never stored); live rows' bits unchanged.
+        for j in cutlass.range_constexpr(self.fold_live):
             for vi in cutlass.range_constexpr(nlv):
                 for q in cutlass.range_constexpr(4):
                     y_lo, y_hi = _bf16x2_f32(yws[j * nlv + vi][q])
@@ -1344,7 +1349,8 @@ class SplitKDenseGemmKernel:
             vals.append(fold_tile[m, n] * fold_rstd[n])
         values_per_peer = cutlass.const_expr(self.epilog_threads * vpt)
         # Live threads: tile rows n < fold_rows (16 threads per row of 64 values).
-        live = cutlass.const_expr(min(self.epilog_threads, (self.cta_m // vpt) * self.fold_rows))
+        live = cutlass.const_expr(min(self.epilog_threads, (self.cta_m // vpt) * (
+            self.fold_rows if self.rs == 2 else self.fold_live)))
         if cutlass.const_expr(self.rs == 2):
             tpo = cutlass.const_expr(live // self.split_k)  # threads per owner rank
             owner = epi_tid // Int32(tpo)
@@ -1734,6 +1740,7 @@ def _get_compiled_splitk_kernel(
     fold_eps: float = 1e-6,
     fold_slots: int = 16,
     fold_rows: int = 8,
+    fold_live: int = 0,
 ):
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
@@ -1762,6 +1769,7 @@ def _get_compiled_splitk_kernel(
         fold_eps,
         fold_slots,
         fold_rows,
+        fold_live,
         *leading_dims,
     )
     cached = _SPLITK_COMPILE_CACHE.get(key)
@@ -1785,6 +1793,7 @@ def _get_compiled_splitk_kernel(
         fold_eps=fold_eps,
         fold_slots=fold_slots,
         fold_rows=fold_rows,
+        fold_live=fold_live,
         upf=upf,
         rs=rs,
         sgf=sgf,
@@ -2026,6 +2035,9 @@ def run_splitk_dense_silu_fold(a, b, out, pdl: bool, tactic: SplitKTactic, scale
         fold_eps=eps,
         fold_slots=slots,
         fold_rows=next(r for r in (1, 2, 4, 8) if r >= min(m, 8)),
+        # DRAFTK3 (SGLANG_DK3_HCG, read per call, compile-cache key): exact live rows (k4-k7 verify: 5-7 of bucket 8)
+        # in the gate-partial loads / FMAs and the HC_RS=1 live-row gather; bitwise. Buckets 1/2/4/8 unchanged.
+        fold_live=min(m, 8) if os.environ.get("SGLANG_DK3_HCG", "0") == "1" else 0,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     compiled(*cute_tensors[:3], _from_dlpack_dynamic(ss, 1, 16), _from_dlpack_dynamic(rstd, 1, 16),

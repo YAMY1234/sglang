@@ -242,6 +242,8 @@ KEYS = {
     # DRAFTK3: deferred MTP lookup at k4-k7 (backend property, per call); DEX at k + 1 rows a request (per call)
     "SGLANG_DK3_LOOKUP": [],
     "SGLANG_DK3_DEXW": [],
+    # DRAFTK3: hcpf_splitk fold down at the exact live rows (read per call, compile-cache key)
+    "SGLANG_DK3_HCG": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
